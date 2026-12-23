@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notice_stopped_title">Les nouveaux signalements ne sont pas vérifiés</string>
+    <string name="dod_notice_stopped_meaning">Les capteurs enregistrent peut-être encore, mais les nouveaux signalements ne sont pas évalués.</string>
+    <string name="dod_notice_stopped_advice">Exécutez « harw dod doctor » sur le serveur pour voir ce qui ne va pas. Redémarrez ensuite Harw sur ce serveur.</string>
+    <string name="dod_notice_stopped_storage_advice">Vérifiez l’espace de stockage libre sur le serveur. Redémarrez ensuite Harw sur ce serveur.</string>
+
+    <string name="dod_notice_waiting_title">La vérification des nouveaux signalements a du retard</string>
+    <string name="dod_notice_waiting_meaning">Les nouveaux signalements seront peut-être évalués tardivement.</string>
+
+    <string name="dod_notice_health_title">Les capteurs n’ont rien signalé récemment</string>
+    <string name="dod_notice_health_meaning">Une nouvelle activité sur le serveur peut passer inaperçue.</string>
+
+    <string name="dod_notice_unverified_title">Les données de sécurité n’ont pas pu être confirmées</string>
+    <string name="dod_notice_health_age_title">L’ancienneté des données des capteurs n’est pas connue</string>
+    <string name="dod_notice_state_title">L’état de la vérification n’est pas connu</string>
+    <string name="dod_notice_unverified_meaning">Ce que vous voyez ici est peut-être incomplet ou n’est plus à jour.</string>
+
+    <string name="dod_notice_legacy_title">Les signalements ne sont peut-être pas tous vérifiés</string>
+    <string name="dod_notice_legacy_unknown">Le serveur n’indique ni pourquoi ni depuis quand.</string>
+    <string name="dod_notice_legacy_advice">Mettez à jour Harw sur le serveur pour voir la raison ici.</string>
+
+    <string name="dod_notice_catching_title">Les anciens signalements ne sont pas entièrement vérifiés</string>
+    <string name="dod_notice_catching_meaning">Des signalements manquent ou sont encore en cours de traitement. Les chiffres sont peut-être incomplets.</string>
+    <string name="dod_notice_catching_advice">Vous n’avez rien à faire pour le moment. Regardez à nouveau plus tard.</string>
+
+    <string name="dod_notice_starting_title">En attente de la prochaine vérification</string>
+    <string name="dod_notice_working_title">Les signalements sont évalués</string>
+
+    <string name="dod_notice_setup_title">La surveillance de sécurité n’est pas configurée</string>
+    <string name="dod_notice_setup_advice">Pour la configurer, exécutez « harw dod config suggest » sur le serveur, puis « sudo harw dod enable ».</string>
+
+    <string name="dod_notice_assessment_title">Les signalements ne sont pas évalués automatiquement</string>
+    <string name="dod_notice_assessment_meaning">La vérification automatique n’est pas configurée ou ne fonctionne pas sur ce serveur. Les capteurs enregistrent peut-être encore.</string>
+
+    <string name="dod_notice_check_advice">Si le problème persiste, exécutez « harw dod doctor » sur le serveur.</string>
+
+    <string name="dod_notice_since_at_least">Au moins depuis : %1$s.</string>
+    <string name="dod_notice_since_check">Dernière vérification complète : %1$s.</string>
+    <string name="dod_notice_since_report">Dernier signalement des capteurs : %1$s.</string>
+    <string name="dod_notice_since_gap">Constaté : %1$s.</string>
+    <string name="dod_notice_since_unknown">On ne sait pas depuis quand.</string>
+
+    <string name="dod_notice_past_between">Entre %1$s et %2$s, des signalements n’ont pas pu être lus ou manquent. Les nouveaux signalements ne sont pas concernés.</string>
+    <string name="dod_notice_past_until">Jusqu’à %1$s, des signalements n’ont pas pu être lus ou manquent. Les nouveaux signalements ne sont pas concernés.</string>
+    <plurals name="dod_notice_past_lines">
+        <item quantity="one">%1$d ligne n’a pas pu être lue.</item>
+        <item quantity="other">%1$d lignes n’ont pas pu être lues.</item>
+    </plurals>
+    <plurals name="dod_notice_past_missing">
+        <item quantity="one">%1$d signalement manque.</item>
+        <item quantity="other">%1$d signalements manquent.</item>
+    </plurals>
+
+    <string name="dod_notice_show">Afficher les détails</string>
+    <string name="dod_notice_dismiss">Masquer sur ce téléphone</string>
+    <string name="dod_notice_close">Fermer</string>
+    <string name="dod_notice_not_saved">L’enregistrement a échoué, l’avis reste donc visible.</string>
+
+    <string name="dod_notice_alert_message">Ouvrez l’espace de sécurité pour voir ce que cela signifie et ce qu’il faut faire.</string>
+</resources>

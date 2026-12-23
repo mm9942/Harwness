@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_scheduling">Manage reminders and schedules</string>
+    <string name="schedule_snooze_rule">Enter a later time before expiry in %1$s. Use YYYY-MM-DD HH:mm and avoid ambiguous clock changes.</string>
+    <string name="schedule_when">Due time</string>
+    <string name="schedule_expiry">Expiry time</string>
+    <string name="schedule_grant_end">Grant ends %1$s · times shown in device time</string>
+    <string name="schedule_new_hint">One-time reminder from a shared plain note you wrote, up to 4,096 UTF-8 bytes.</string>
+    <string name="schedule_pick_note">Choose note for reminder</string>
+    <string name="schedule_busy">Already running or awaiting publication. Changes unavailable.</string>
+    <string name="schedule_pause">Pause schedule</string>
+    <string name="schedule_cancel">Cancel schedule</string>
+    <string name="schedule_snooze">Move reminder later</string>
+    <string name="schedule_notebook">Notebook sharing revision %1$s</string>
+    <string name="schedule_no_notes">No eligible notes on this page.</string>
+    <string name="schedule_use">Use %1$s</string>
+    <string name="schedule_id">New schedule ID</string>
+    <string name="schedule_zone">Time zone · e.g. Europe/Berlin</string>
+    <string name="schedule_times_hint">Use YYYY-MM-DD HH:mm in the chosen zone. Expiry must follow the reminder and fall within 366 days and the grant ending %1$s.</string>
+    <string name="schedule_times_hint_permanent">Use YYYY-MM-DD HH:mm in the chosen zone. Expiry must follow the reminder and fall within 366 days.</string>
+    <string name="schedule_time_rule">Enter an ID and two future times. Choose UTC for ambiguous or skipped hours.</string>
+    <string name="schedule_create">Create reminder %1$s?</string>
+    <string name="schedule_message">Exact reminder text</string>
+    <string name="schedule_move">Move to %1$s?</string>
+    <string name="schedule_pause_confirm">Pause this schedule? Resuming requires local access.</string>
+    <string name="schedule_cancel_confirm">Cancel this schedule and its future runs?</string>
+</resources>

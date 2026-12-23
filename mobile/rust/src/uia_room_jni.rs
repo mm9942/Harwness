@@ -122,15 +122,25 @@ fn open<'local>(
             // resolve the actual Application's private path. No argument path.
             let path = match vault_root(env, &app) {
                 Ok(Some(path)) => path,
-                Ok(None) => return Ok(mode.enrollment_error(NativeError::Denied, NativeError::EnrollmentApp) as i64),
+                Ok(None) => {
+                    return Ok(
+                        mode.enrollment_error(NativeError::Denied, NativeError::EnrollmentApp)
+                            as i64,
+                    );
+                }
                 Err(_) => {
                     env.exception_clear();
-                    return Ok(mode.enrollment_error(NativeError::Unavailable, NativeError::EnrollmentApp) as i64);
+                    return Ok(mode
+                        .enrollment_error(NativeError::Unavailable, NativeError::EnrollmentApp)
+                        as i64);
                 }
             };
             #[cfg(feature = "vault-uia-chat")]
             let library = match crate::private_library_jni::profile(env, &app) {
-                Ok(Some(profile)) => proof.library_authority(profile).ok().map(|authority| (profile, authority)),
+                Ok(Some(profile)) => proof
+                    .library_authority(profile)
+                    .ok()
+                    .map(|authority| (profile, authority)),
                 Ok(None) => None,
                 Err(_) => {
                     env.exception_clear();
@@ -174,7 +184,9 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_provisionNew
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_resumeEnrollmentNative<'local>(
+pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_resumeEnrollmentNative<
+    'local,
+>(
     caller: EnvUnowned<'local>,
     _instance: JObject<'local>,
     app: JObject<'local>,
@@ -200,7 +212,9 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_openExisting
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_openExistingBiometricNative<'local>(
+pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_openExistingBiometricNative<
+    'local,
+>(
     caller: EnvUnowned<'local>,
     _instance: JObject<'local>,
     app: JObject<'local>,
@@ -209,7 +223,15 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_openExisting
     generation: i64,
     frame: JByteBuffer<'local>,
 ) -> i64 {
-    open(caller, app, most, least, generation, frame, Mode::ExistingBiometric)
+    open(
+        caller,
+        app,
+        most,
+        least,
+        generation,
+        frame,
+        Mode::ExistingBiometric,
+    )
 }
 
 fn restart_uncommitted<'local>(
@@ -226,7 +248,9 @@ fn restart_uncommitted<'local>(
         };
         match vault_root(env, &app) {
             Ok(Some(root)) => Ok(i32::from(
-                UIA_ROOM_REGISTRY.restart_uncommitted(&root, scope, retire).is_ok(),
+                UIA_ROOM_REGISTRY
+                    .restart_uncommitted(&root, scope, retire)
+                    .is_ok(),
             )),
             Ok(None) => Ok(0),
             Err(_) => {
@@ -242,7 +266,9 @@ fn restart_uncommitted<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_canRestartUncommittedNative<'local>(
+pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_canRestartUncommittedNative<
+    'local,
+>(
     caller: EnvUnowned<'local>,
     _instance: JObject<'local>,
     app: JObject<'local>,
@@ -254,7 +280,9 @@ pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_canRestartUn
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_retireUncommittedNative<'local>(
+pub extern "system" fn Java_dev_harw_mobile_AndroidUiaRoomPinNative_retireUncommittedNative<
+    'local,
+>(
     caller: EnvUnowned<'local>,
     _instance: JObject<'local>,
     app: JObject<'local>,

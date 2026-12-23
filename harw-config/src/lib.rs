@@ -22,6 +22,7 @@ pub mod dotenv;
 pub mod error;
 pub mod harness_config;
 // Crypto-Infrastruktur H4: `[infrastructure]` — Daemon-Sockets.
+pub mod admin_toml;
 pub mod infrastructure_toml;
 pub mod internal_models;
 pub mod loader;
@@ -40,7 +41,6 @@ pub mod retention_toml;
 mod role_models;
 pub mod scope;
 mod serde_defaults;
-pub mod admin_toml;
 pub mod session_listener_toml;
 // Runde 5, Teil N: `[shell] max_timeout_secs`.
 pub mod shell_limits;
@@ -68,8 +68,8 @@ pub use discovery::{
 };
 pub use dod_home::{ensure_dod_defaults, set_dod_triage_model};
 pub use dod_toml::{
-    DodApproveSection, DodSection, DodTriageSection, DodWatchMode, DodWatchSection,
-    parse_triage_model,
+    DodApproveSection, DodDispatchSection, DodSection, DodTriageSection, DodWatchMode,
+    DodWatchSection, parse_triage_model,
 };
 pub use dotenv::{
     check_dotenv_permissions, load_dotenv, load_env_layer, parse_dotenv_text, resolve_env_ref,
@@ -93,14 +93,16 @@ pub use harness_config::StatusExpiryMode;
 pub use infrastructure_toml::InfrastructureSection;
 // Runde 5, Teil E: `ANTHROPIC_FAST_MODEL`/`fast_model_for_active_provider`
 // (Vorgabe-Modell des Auto-Modus-Klassifizierers).
+pub use admin_toml::AdminSection;
 pub use internal_models::{
     ANTHROPIC_FAST_MODEL, InternalModelChoice, InternalModelPoint, InternalModelSource,
     InternalModelsToml, OPENROUTER_PROVIDER, ResolvedInternalModel, fast_model_for_active_provider,
     openrouter_available, resolve_internal_model,
 };
 pub use loader::{
-    MAX_AGENT_INSTRUCTIONS_BYTES, load_agent_instructions, load_skill_instructions,
-    load_system_prompt, load_uia_personalization, load_uia_user_name,
+    MAX_AGENT_INSTRUCTIONS_BYTES, PersonalizationPart, load_agent_instructions,
+    load_skill_instructions, load_system_prompt, load_uia_personalization,
+    load_uia_personalization_parts, load_uia_user_name,
 };
 pub use mcp_toml::{McpServerToml, McpTransportToml};
 pub use memory_toml::MemorySection;
@@ -122,8 +124,7 @@ pub use research_toml::ResearchSection;
 pub use retention_toml::{RetentionClassToml, RetentionSection};
 pub use role_models::*;
 pub use scope::{FIELD_TABLE, FieldScope, MergeRule, Scope, SettingScope};
-pub use admin_toml::AdminSection;
-pub use session_listener_toml::SessionListenerSection;
+pub use session_listener_toml::{RequiredTransportToml, SessionListenerSection};
 pub use skill_toml::SkillToml;
 pub use skills_toml::{
     DEFAULT_SKILLS_PER_SESSION_BYTES, DEFAULT_SKILLS_PER_TURN_BYTES, SkillsSection,

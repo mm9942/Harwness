@@ -17,19 +17,18 @@ pub enum McpCredentialError {
     MissingEnvironment { name: String },
     #[msg("MCP credential '{reference}' resolved to an empty value")]
     EmptyCredential { reference: String },
-    #[msg("could not read MCP credential file '{path}': {source}")]
-    FileRead {
-        path: String,
-        source: std::io::Error,
-    },
+    #[msg(
+        "MCP credential must be a private regular file below the selected home secrets directory"
+    )]
+    FileRead,
+    #[msg("invalid MCP bearer credential")]
+    InvalidCredential,
     #[msg("MCP credential backend is not available: {reference}")]
     UnsupportedReference { reference: String },
     #[msg("MCP keyring credential reference must be service/account: {reference}")]
     InvalidKeyringReference { reference: String },
     #[msg("could not access MCP keyring credential '{reference}'")]
     KeyringAccess { reference: String },
-    #[msg("MCP credential JSON pointer '{pointer}' not found or not a string in '{path}'")]
-    JsonField { path: String, pointer: String },
     #[msg("could not resolve MCP credential '{reference}': {reason}")]
     SecretResolution { reference: String, reason: String },
 }
@@ -41,44 +40,37 @@ pub fn resolve_mcp_credential_with_resolver(
     reference: &SecretRef,
     resolver: Option<&dyn SecretResolver>,
 ) -> Result<Vec<u8>, McpCredentialError> {
-    let reference_string = reference.as_ref_string();
+    resolve_mcp_credential_for_home(None, reference, resolver)
+}
+
+/// File credentials always need a trusted home. Unlike inference adapters,
+/// an MCP login never inherits an external CLI credential exception.
+pub fn resolve_mcp_credential_for_home(
+    home: Option<&Path>,
+    reference: &SecretRef,
+    resolver: Option<&dyn SecretResolver>,
+) -> Result<Vec<u8>, McpCredentialError> {
+    let reference_string = match reference {
+        SecretRef::File(_) | SecretRef::FileJson { .. } => "file:<redacted>".to_owned(),
+        _ => reference.as_ref_string(),
+    };
     let value = match reference {
         SecretRef::Env(name) => std::env::var(name)
             .map_err(|_| McpCredentialError::MissingEnvironment { name: name.clone() })?,
-        SecretRef::File(path) => std::fs::read_to_string(Path::new(path)).map_err(|source| {
-            McpCredentialError::FileRead {
-                path: path.clone(),
-                source,
-            }
-        })?,
-        SecretRef::FileJson { path, pointer } => {
-            let raw = std::fs::read_to_string(Path::new(path)).map_err(|source| {
-                McpCredentialError::FileRead {
-                    path: path.clone(),
-                    source,
-                }
-            })?;
-            let doc: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|_| McpCredentialError::JsonField {
-                    path: path.clone(),
-                    pointer: pointer.clone(),
-                })?;
-            doc.pointer(pointer)
-                .and_then(|value| value.as_str())
-                .map(str::to_owned)
-                .ok_or_else(|| McpCredentialError::JsonField {
-                    path: path.clone(),
-                    pointer: pointer.clone(),
-                })?
+        SecretRef::File(_) | SecretRef::FileJson { .. } => {
+            harw_provider_http::resolve_local_credential_file(home, reference)
+                .map_err(|_| McpCredentialError::FileRead)?
+                .expose_secret()
+                .to_owned()
         }
         SecretRef::Secrets(name) => resolver
             .ok_or_else(|| McpCredentialError::UnsupportedReference {
                 reference: reference_string.clone(),
             })?
             .resolve(name)
-            .map_err(|reason| McpCredentialError::SecretResolution {
+            .map_err(|_| McpCredentialError::SecretResolution {
                 reference: reference_string.clone(),
-                reason,
+                reason: "sealed secret resolver unavailable".to_owned(),
             })?
             .expose_secret()
             .to_owned(),
@@ -106,6 +98,9 @@ pub fn resolve_mcp_credential_with_resolver(
         return Err(McpCredentialError::EmptyCredential {
             reference: reference_string,
         });
+    }
+    if trimmed.len() > 8192 || !trimmed.as_bytes().iter().all(u8::is_ascii_graphic) {
+        return Err(McpCredentialError::InvalidCredential);
     }
     Ok(trimmed.as_bytes().to_vec())
 }
@@ -191,7 +186,7 @@ mod tests {
     fn resolver_failure_keeps_safe_diagnostic_without_secret_value() -> TestResult {
         let secret = "must-not-appear-in-error";
         let resolver = FakeSecretResolver {
-            result: Err("sealed secret resolver unavailable".to_owned()),
+            result: Err(format!("sealed secret resolver unavailable {secret}")),
         };
 
         let Err(error) = resolve_mcp_credential_with_resolver(
@@ -226,6 +221,29 @@ mod tests {
         };
 
         assert!(matches!(error, McpCredentialError::EmptyCredential { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bearer_controls_and_arbitrary_file_paths() -> TestResult {
+        let resolver = FakeSecretResolver {
+            result: Ok(SecretString::new("one\r\ntwo".into())),
+        };
+        assert!(matches!(
+            resolve_mcp_credential_with_resolver(
+                &SecretRef::Secrets("mcp".to_owned()),
+                Some(&resolver),
+            ),
+            Err(McpCredentialError::InvalidCredential)
+        ));
+        let home = tempfile::tempdir().map_err(ctx("fixture home"))?;
+        let path = home.path().join("unrelated");
+        std::fs::write(&path, "unrelated-fixture").map_err(ctx("fixture file"))?;
+        let reference = SecretRef::File(path.display().to_string());
+        assert!(
+            super::resolve_mcp_credential_for_home(Some(home.path()), &reference, None).is_err()
+        );
+        assert!(resolve_mcp_credential(&reference).is_err());
         Ok(())
     }
 

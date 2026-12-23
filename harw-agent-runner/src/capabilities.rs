@@ -20,8 +20,11 @@
 
 use serde::Serialize;
 
-use harw_agent_artifact::FORMAT_VERSION;
+use harw_agent_artifact::{FORMAT_VERSION, TRANSPORT_MANIFEST_VERSION};
 use harw_agent_dsl::AGENT_IR_SCHEMA;
+use harw_agent_dsl::ir_v2::{
+    PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY, SELECTION_IR_CAPABILITY,
+};
 use harw_job_runtime::{HostReport, SandboxReport};
 
 /// Schema label of the capabilities answer (mirrors
@@ -131,6 +134,8 @@ struct Capabilities {
     interfaces: Vec<&'static str>,
     features: Vec<&'static str>,
     child_protocol: Option<&'static str>,
+    transport_manifest_versions: [u16; 1],
+    transport_profiles: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_enforcement: Option<SandboxReport>,
 }
@@ -145,8 +150,20 @@ fn capabilities() -> Capabilities {
         artifact_formats: vec![FORMAT_VERSION],
         ir_schema: AGENT_IR_SCHEMA,
         interfaces: compiled_interfaces(),
-        features: compiled_features(),
+        features: compiled_features()
+            .into_iter()
+            .chain([
+                PERSONA_IR_CAPABILITY,
+                PERSONA_FIELDS_IR_CAPABILITY,
+                SELECTION_IR_CAPABILITY,
+            ])
+            .collect(),
         child_protocol: Some(CHILD_PROTOCOL),
+        transport_manifest_versions: [TRANSPORT_MANIFEST_VERSION],
+        transport_profiles: harw_runtime::deployment::compiled_transport_profiles()
+            .into_iter()
+            .map(harw_runtime::deployment::TransportProfile::as_str)
+            .collect(),
         host_enforcement: Some(HostReport::probe().best_report),
     }
 }
@@ -174,6 +191,8 @@ mod tests {
         assert_eq!(value["child_protocol"], CHILD_PROTOCOL);
         assert_eq!(value["ir_schema"], AGENT_IR_SCHEMA);
         assert_eq!(value["artifact_formats"][0], FORMAT_VERSION);
+        assert_eq!(value["transport_manifest_versions"][0], 1);
+        assert_eq!(value["transport_profiles"][0], "offline");
         for dimension in [
             "filesystem",
             "network",
@@ -216,6 +235,25 @@ mod tests {
         );
         assert!(parsed.artifact_formats.contains(&FORMAT_VERSION));
         assert_eq!(parsed.ir_schema, AGENT_IR_SCHEMA);
+        Ok(())
+    }
+
+    #[test]
+    fn test_announces_each_ir_capability_once() -> TestResult {
+        let parsed = harw_agent_compiler::backend::runner::RunnerCapabilities::parse(&render()?)
+            .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        for capability in [
+            PERSONA_IR_CAPABILITY,
+            PERSONA_FIELDS_IR_CAPABILITY,
+            SELECTION_IR_CAPABILITY,
+        ] {
+            let announced = parsed
+                .features
+                .iter()
+                .filter(|feature| *feature == capability)
+                .count();
+            assert_eq!(announced, 1, "{capability}: {:?}", parsed.features);
+        }
         Ok(())
     }
 

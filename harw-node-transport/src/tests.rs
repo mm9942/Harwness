@@ -35,7 +35,7 @@ use crate::uplink::{
 };
 use crate::{
     AuthenticatedPeer, ML_DSA_65_PUBLIC_KEY_LEN, NodeTransportClient, NodeTransportServer,
-    ServerOptions, empty_body,
+    ObservedTransport, ServerOptions, TransportClass, empty_body,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -635,6 +635,102 @@ mod loopback {
             Err(err) => ensure(is_rejection(&err), format!("unexpected error {err}"))?,
             Ok(_) => return Err(TestError::Unexpected("misaddressed hello accepted".into())),
         }
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn test_required_transport_is_only_ever_raised() -> TestResult {
+        let local = test_node("node-a", 1)?.local;
+        assert_eq!(local.required_transport(), None);
+        local.admit_transport(ObservedTransport::ENCRYPTED_IPC)?;
+
+        let local = local.with_required_transport(Some(TransportClass::RemoteTls));
+        for lower in [None, Some(TransportClass::InProcess)] {
+            let local = local.clone().with_required_transport(lower);
+            assert_eq!(local.required_transport(), Some(TransportClass::RemoteTls));
+        }
+        local.admit_transport(ObservedTransport::REMOTE_TLS)?;
+        assert!(matches!(
+            local.admit_transport(ObservedTransport::ENCRYPTED_IPC),
+            Err(TransportError::InsufficientTransport {
+                required: TransportClass::RemoteTls,
+                observed: TransportClass::EncryptedIpc,
+            })
+        ));
+
+        let local = local.with_required_transport(Some(TransportClass::RecipientE2ee));
+        assert_eq!(
+            local.required_transport(),
+            Some(TransportClass::RecipientE2ee)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_compares_its_requirement_with_the_connection() -> TestResult {
+        let a = test_node("node-a", 1)?;
+        let b = test_node("node-b", 2)?;
+        let (addr, server) =
+            spawn_server(a.local.clone(), pinned(&[&b.identity])?, whoami_service()).await?;
+        let trust = pinned(&[&a.identity])?;
+
+        let local = b
+            .local
+            .clone()
+            .with_required_transport(Some(TransportClass::RemoteTls));
+        let client = NodeTransportClient::connect(addr, &local, &a.id, &trust).await?;
+        assert_eq!(
+            client.observed_transport().class(),
+            TransportClass::RemoteTls
+        );
+
+        let local = local.with_required_transport(Some(TransportClass::RecipientE2ee));
+        let verdict = NodeTransportClient::connect(addr, &local, &a.id, &trust).await;
+        ensure(
+            matches!(
+                &verdict,
+                Err(TransportError::InsufficientTransport {
+                    required: TransportClass::RecipientE2ee,
+                    observed: TransportClass::RemoteTls,
+                })
+            ),
+            format!("{:?}", verdict.map(|c| c.peer().clone())),
+        )?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_server_refuses_an_insufficient_connection_before_its_service() -> TestResult {
+        let a = test_node("node-a", 1)?;
+        let b = test_node("node-b", 2)?;
+        let calls = Arc::new(Mutex::new(0_usize));
+        let counter = Arc::clone(&calls);
+        let service = TestService::new(move |_request| {
+            let counter = Arc::clone(&counter);
+            async move {
+                if let Ok(mut calls) = counter.lock() {
+                    *calls += 1;
+                }
+                text_response(StatusCode::OK, "")
+            }
+        });
+        let local = a
+            .local
+            .clone()
+            .with_required_transport(Some(TransportClass::RecipientE2ee));
+        let (addr, server) = spawn_server(local, pinned(&[&b.identity])?, service).await?;
+
+        match NodeTransportClient::connect(addr, &b.local, &a.id, &pinned(&[&a.identity])?).await {
+            Err(err) => ensure(is_rejection(&err), format!("unexpected error {err}"))?,
+            Ok(_) => {
+                return Err(TestError::Unexpected(
+                    "server accepted an insufficient transport".into(),
+                ));
+            }
+        }
+        assert_eq!(*calls.lock().map_err(ctx("calls"))?, 0);
         server.abort();
         Ok(())
     }

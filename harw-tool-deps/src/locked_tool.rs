@@ -206,6 +206,7 @@ pub fn locked_detail(
                    gewährt — den aufgelösten lokalen Quellpfad sowie alle im Cache verfügbaren \
                    Versionen. Das ist der Weg von einem Crate-Namen zur exakt gebauten Version, \
                    bevor deps.source_read den Quellcode liest. Nur lesend.",
+    model_description = "Reads the workspace Cargo.lock: external package list (max 200), or with crate_name its exact entry. Local source path and cached versions only if registry read access is also granted. Read-only.",
     permission = "read_workspace",
     parallel_safe
 )]

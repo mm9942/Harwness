@@ -1,7 +1,7 @@
 //! An in-memory media source, for tests and for embedders without a disk.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use harw_protocol::MediaRef;
 
@@ -30,7 +30,7 @@ impl MemorySource {
     /// See [`crate::MediaStore::put`].
     pub fn put(&self, bytes: &[u8]) -> Result<MediaRef, MediaError> {
         let (media, clean) = ingest(bytes, self.limits)?;
-        let mut images = self.images.lock().map_err(|_| MediaError::Corrupt)?;
+        let mut images = self.images.lock().map_err(poisoned)?;
         // Hard resident-byte bound, including repeated model-initiated image reads.
         const MAX_RESIDENT_BYTES: usize = 64 * 1024 * 1024;
         let key = media.digest().to_string();
@@ -50,9 +50,16 @@ impl MemorySource {
     }
 }
 
+/// A poisoned lock says nothing about the stored bytes, so it is no `Corrupt`.
+fn poisoned<T>(_: PoisonError<T>) -> MediaError {
+    MediaError::Io(std::io::Error::other(
+        "the in-memory image lock is poisoned",
+    ))
+}
+
 impl MediaSource for MemorySource {
     fn load(&self, media: &MediaRef) -> Result<Vec<u8>, MediaError> {
-        let images = self.images.lock().map_err(|_| MediaError::Corrupt)?;
+        let images = self.images.lock().map_err(poisoned)?;
         let bytes = images
             .get(&media.digest().to_string())
             .ok_or(MediaError::NotFound)?;
@@ -67,5 +74,32 @@ impl MediaSource for MemorySource {
             return Err(MediaError::Corrupt);
         }
         Ok(bytes.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{TestError, TestResult, png};
+
+    #[test]
+    fn a_poisoned_lock_is_not_a_corrupt_image() -> TestResult {
+        let source = MemorySource::new();
+        let image = png(16, 16, &[], &[]);
+        let media = source
+            .put(&image)
+            .map_err(|error| TestError::Unexpected(format!("put: {error}")))?;
+        let holder: std::thread::Result<()> = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _images = source.images.lock();
+                    std::panic::resume_unwind(Box::new(()));
+                })
+                .join()
+        });
+        assert!(holder.is_err());
+        assert!(matches!(source.put(&image), Err(MediaError::Io(_))));
+        assert!(matches!(source.load(&media), Err(MediaError::Io(_))));
+        Ok(())
     }
 }

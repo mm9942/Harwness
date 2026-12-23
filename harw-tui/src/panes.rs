@@ -22,6 +22,10 @@
 //! den Fokus reihum; `Esc` gibt ihn an den Chat zurück. Die Tasten sind über `[tui].keybindings_file` umbelegbar
 //! (siehe [`crate::keybindings`]).
 //!
+//! Die Fläche des persönlichen Assistenten gehört nicht zu dieser
+//! Aufteilung und nicht zur `F4`-Runde: [`assistant_column`] trennt sie
+//! rechts ab, bevor der Chat samt Panels die übrigen Spalten bekommt.
+//!
 //! Dieses Modul ist außerdem die einzige Stelle, an der `harw-tui` in die
 //! Geometrie-Crate `harw-tui-layout` hineinschaut: [`classify_screen`]
 //! wandelt deren Klassifikation (breite Seitenspalte, oben angedockter
@@ -59,6 +63,10 @@ pub(crate) const EXPLORER_WIDTH: u16 = 36;
 pub(crate) const WORKBENCH_MIN_ROWS: u16 = 8;
 /// Mindesthöhe der Agenten über der Workbench.
 pub(crate) const AGENTS_MIN_ROWS: u16 = 3;
+/// Mindestbreite der Assistenten-Fläche neben dem Chat.
+pub(crate) const ASSISTANT_MIN_WIDTH: u16 = 44;
+/// Höchstbreite der Assistenten-Fläche; der Rest gehört dem Chat.
+pub(crate) const ASSISTANT_MAX_WIDTH: u16 = 96;
 
 /// Ratatui-Fassung von `harw_tui_layout::ScreenLayout`: dieselbe
 /// Platzierung, aber Rechtecke als `ratatui::layout::Rect` — dies ist die
@@ -433,6 +441,31 @@ pub(crate) struct PaneAreas {
     pub workbench: Option<Rect>,
 }
 
+/// Trennt die Assistenten-Fläche rechts vom Chat ab: `(Chat, Assistent)`.
+///
+/// Sie bekommt zwei Fünftel der Breite in den Grenzen
+/// [`ASSISTANT_MIN_WIDTH`] und [`ASSISTANT_MAX_WIDTH`]; der Chat behält
+/// mindestens [`MIN_CHAT_WIDTH`] Spalten. `None`, wenn nicht beide
+/// nebeneinander passen.
+pub(crate) fn assistant_column(area: Rect) -> Option<(Rect, Rect)> {
+    if area.width < MIN_CHAT_WIDTH + ASSISTANT_MIN_WIDTH {
+        return None;
+    }
+    let width = (area.width.saturating_mul(2) / 5)
+        .clamp(ASSISTANT_MIN_WIDTH, ASSISTANT_MAX_WIDTH)
+        .min(area.width - MIN_CHAT_WIDTH);
+    let chat = Rect {
+        width: area.width - width,
+        ..area
+    };
+    let assistant = Rect {
+        x: chat.x.saturating_add(chat.width),
+        width,
+        ..area
+    };
+    Some((chat, assistant))
+}
+
 /// Teilt `area` gemäß `state` auf.
 pub(crate) fn split(area: Rect, state: &PanelState) -> PaneAreas {
     if state.maximized {
@@ -552,6 +585,23 @@ mod tests {
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+    #[test]
+    fn assistant_column_keeps_the_chat_readable_at_every_width() -> TestResult {
+        assert_eq!(assistant_column(Rect::new(0, 0, 91, 30)), None);
+        for (cols, expected) in [(92u16, 44u16), (120, 48), (300, 96)] {
+            let area = Rect::new(3, 2, cols, 30);
+            let (chat, assistant) = assistant_column(area).ok_or("columns must fit")?;
+            assert_eq!(assistant.width, expected, "{cols}");
+            assert!(chat.width >= MIN_CHAT_WIDTH, "{cols}");
+            assert_eq!(chat.width + assistant.width, cols);
+            assert_eq!(chat.x, area.x);
+            assert_eq!(assistant.x, chat.x + chat.width, "no overlap, no gap");
+            assert_eq!((chat.y, chat.height), (area.y, area.height));
+            assert_eq!((assistant.y, assistant.height), (area.y, area.height));
+        }
+        Ok(())
+    }
+
     /// Cross-check gegen die heutige `split`-Geometrie: `classify_screen`
     /// darf für breite Terminals keine andere Aufteilung liefern.
     #[test]
@@ -643,12 +693,12 @@ mod tests {
             );
         }
         let narrow = classify_mission(Rect::new(0, 0, 67, 40), &state, mission_rows(0));
-        assert_eq!(narrow.agents, Some(Rect::new(0, 0, 33, 17)));
-        assert_eq!(narrow.jobs, Some(Rect::new(33, 0, 34, 17)));
+        assert_eq!(narrow.agents, Some(Rect::new(0, 0, 33, 11)));
+        assert_eq!(narrow.jobs, Some(Rect::new(33, 0, 34, 11)));
         Ok(())
     }
 
-    /// 46x78 (reference portrait): squares (agents | jobs, 12 rows), the
+    /// 46x78 (reference portrait): panels (agents | jobs, 8 rows), the
     /// bordered Reasoning window (10 rows), the finished strip, then the chat
     /// with the rest; all rects follow the origin of the input area. The wanted
     /// body lines no longer influence the geometry.
@@ -662,21 +712,21 @@ mod tests {
                 out.placement,
                 harw_tui_layout::MissionPlacement::PortraitStack
             );
-            assert_eq!(out.agents, Some(Rect::new(0, 0, 23, 12)), "w={wanted}");
-            assert_eq!(out.jobs, Some(Rect::new(23, 0, 23, 12)), "w={wanted}");
-            assert_eq!(out.live, Some(Rect::new(0, 12, 46, 10)), "w={wanted}");
+            assert_eq!(out.agents, Some(Rect::new(0, 0, 23, 8)), "w={wanted}");
+            assert_eq!(out.jobs, Some(Rect::new(23, 0, 23, 8)), "w={wanted}");
+            assert_eq!(out.live, Some(Rect::new(0, 8, 46, 10)), "w={wanted}");
             assert_eq!(out.live_body_lines, max, "w={wanted}");
-            assert_eq!(out.finished, Some(Rect::new(0, 22, 46, 1)), "w={wanted}");
-            assert_eq!(out.chat, Rect::new(0, 23, 46, 51), "w={wanted}");
+            assert_eq!(out.finished, Some(Rect::new(0, 18, 46, 1)), "w={wanted}");
+            assert_eq!(out.chat, Rect::new(0, 19, 46, 55), "w={wanted}");
             assert_eq!(out.status, Rect::new(0, 74, 46, 1), "w={wanted}");
             assert_eq!(out.composer, Rect::new(0, 75, 46, 3), "w={wanted}");
         }
 
         let shifted = classify_mission(Rect::new(3, 2, 46, 78), &state, mission_rows(2));
-        assert_eq!(shifted.agents, Some(Rect::new(3, 2, 23, 12)));
-        assert_eq!(shifted.live, Some(Rect::new(3, 14, 46, 10)));
-        assert_eq!(shifted.finished, Some(Rect::new(3, 24, 46, 1)));
-        assert_eq!(shifted.chat, Rect::new(3, 25, 46, 51));
+        assert_eq!(shifted.agents, Some(Rect::new(3, 2, 23, 8)));
+        assert_eq!(shifted.live, Some(Rect::new(3, 10, 46, 10)));
+        assert_eq!(shifted.finished, Some(Rect::new(3, 20, 46, 1)));
+        assert_eq!(shifted.chat, Rect::new(3, 21, 46, 55));
         Ok(())
     }
 

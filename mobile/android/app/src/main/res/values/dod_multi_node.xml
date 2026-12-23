@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_assigned">Assignments only</string>
+    <string name="dod_multi_limit">Selection limit reached.</string>
+    <string name="dod_multi_pin">Pinned key · SHA-256 · %1$s</string>
+    <string name="dod_multi_offline">Offline or unreachable</string>
+    <string name="dod_multi_denied">Access denied or revoked</string>
+    <string name="dod_multi_busy">Busy. Try again later.</string>
+    <string name="dod_multi_expired">Stale or expired. Refresh to check again.</string>
+    <string name="dod_multi_no_assignment">No visible assignment</string>
+    <string name="dod_multi_unverified">Source or access could not be verified.</string>
+    <string name="dod_multi_epoch">Coordinator epoch · %1$s</string>
+    <string name="dod_multi_rule_id">Rule · %1$s</string>
+    <string name="dod_multi_skipped">Some saved sources could not be verified and are unavailable.</string>
+</resources>

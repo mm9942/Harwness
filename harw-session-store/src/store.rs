@@ -41,6 +41,13 @@
 //! [`SessionStoreError::LeaseHeld`] fehl, bevor irgendetwas geschrieben wird.
 //! Lock-Reihenfolge: Lease, dann Transcript-Lock. Lesen nimmt keine Lease.
 //!
+//! # Isolierte Teile
+//! Eine an einen Teil gebundene Session liegt unter `<root>/.isolated/<PartId>/`
+//! statt direkt in `root` (siehe [`crate::session_route`]). Jeder Aufruf löst
+//! den Ort neu auf; ein Schreibaufruf gibt das gefundene Verzeichnis an die
+//! Lease weiter. Eine nicht prüfbare Zuordnung ist ein Fehler, nie der
+//! gewöhnliche Ort.
+//!
 //! # Beispiel
 //! ```rust,no_run
 //! use harw_session_store::store::TailRepair;
@@ -67,19 +74,50 @@ use std::path::{Path, PathBuf};
 use fs4::FileExt;
 use harw_fsutil::OpenMode;
 use harw_types::{SessionId, ThreadRef};
-use tempfile::NamedTempFile;
 
 use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lease::{HolderKind, SessionLease};
 pub use crate::reader::MAX_RECORD_BYTES;
 use crate::reader::TranscriptReader;
 use crate::record::{RecordKind, SessionPurpose, TranscriptRecord};
+use crate::session_route::{shown_path, temp_file_in};
 
 /// A purpose marker is a tiny header; never scan text/history for classification.
 const SESSION_PURPOSE_READ_BYTES: u64 = 4096;
+// Historical Dream opening messages include their context.
+const LEGACY_OPENING_LIMIT: u64 = 128 * 1024;
+// Preserve the profile index's existing allowance for reading thread provenance.
+const CATALOG_THREAD_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Check transcript and sidecar inputs both at lookup and on the opened file.
+/// Callers inspecting a path must use `symlink_metadata` and open without following links.
+///
+/// # Errors
+/// Reject non-regular files and, on Unix, files without exactly one directory entry.
+pub fn check_session_file(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// The independently interpreted purpose and display provenance of the first record.
+pub struct CatalogSessionOpening {
+    /// A recognized typed marker or an exact historical Dream opening.
+    pub purpose: Option<SessionPurpose>,
+    /// The opening record's thread, when requested and readable.
+    pub thread: Option<String>,
+}
 
 /// File extension used for every session transcript.
-const TRANSCRIPT_EXT: &str = "jsonl";
+pub(crate) const TRANSCRIPT_EXT: &str = "jsonl";
 
 /// Historical TUI session IDs persisted before transcript names were restricted.
 const LEGACY_TUI_ID_PREFIX: &str = "local-tui:";
@@ -160,15 +198,16 @@ impl TranscriptStore {
     }
 
     /// Besitz-Sperre für einen Schreibaufruf: das Handle dieses Prozesses,
-    /// sonst ein Short-Take mit [`Self::writer_kind`].
+    /// sonst ein Short-Take mit [`Self::writer_kind`]. `dir` ist das schon
+    /// aufgelöste Verzeichnis des Transcripts.
     ///
     /// # Errors
     /// [`SessionStoreError::LeaseHeld`], wenn ein anderer Prozess die Lease
     /// hält; sonst Fehler von [`SessionLease::acquire`].
-    fn writer_lease(&self, session_id: &SessionId) -> SessionStoreResult<SessionLease> {
-        match SessionLease::held_here(&self.root, session_id) {
+    fn writer_lease(&self, dir: &Path, session_id: &SessionId) -> SessionStoreResult<SessionLease> {
+        match SessionLease::held_in(dir, session_id) {
             Some(lease) => Ok(lease),
-            None => SessionLease::acquire(&self.root, session_id, self.writer_kind),
+            None => SessionLease::acquire_in(dir, session_id, self.writer_kind),
         }
     }
 
@@ -178,10 +217,14 @@ impl TranscriptStore {
         &self.root
     }
 
-    /// Derives the transcript file path for a session (`<root>/<id>.jsonl`).
+    /// Derives the transcript file path for a session: `<root>/<id>.jsonl`, or
+    /// `<root>/.isolated/<PartId>/<id>.jsonl` for a session bound to a part.
+    ///
+    /// # Errors
+    /// [`SessionStoreError::UnsafeTranscriptPath`] for an unsafe id, otherwise
+    /// as [`crate::session_route::session_part`].
     pub fn transcript_path(&self, session_id: &SessionId) -> SessionStoreResult<PathBuf> {
-        Ok(self
-            .root
+        Ok(crate::session_route::session_dir(&self.root, session_id)?
             .join(safe_session_component(session_id)?)
             .with_extension(TRANSCRIPT_EXT))
     }
@@ -213,38 +256,88 @@ impl TranscriptStore {
     /// is the only wait), then the exclusive `fs4` try-lock on
     /// `<id>.jsonl.lock`, which never blocks.
     pub fn append(&self, record: &TranscriptRecord) -> SessionStoreResult<()> {
-        self.append_positioned(record, false).map(|_| ())
+        self.append_positioned(record, false, |_| Ok(None))
+            .map(|_| ())
     }
 
     /// Same durable writer; return integrity-addressed metadata only when requested.
-    pub fn append_title_item(&self, record: &TranscriptRecord)
-        -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
-    {
-        self.append_positioned(record, true)
+    pub fn append_title_item(
+        &self,
+        record: &TranscriptRecord,
+    ) -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>> {
+        self.append_positioned(record, true, |_| Ok(None))
     }
 
-    fn append_positioned(&self, record: &TranscriptRecord, locate: bool)
-        -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
-    {
+    /// Append only if the caller's validated transcript horizon is still
+    /// current under the same writer fence as the append. An absent horizon
+    /// requires an empty transcript and a first record at sequence zero.
+    pub fn append_after_snapshot(
+        &self,
+        record: &TranscriptRecord,
+        snapshot: Option<&TranscriptReader>,
+    ) -> SessionStoreResult<()> {
+        self.append_after_snapshot_with_deadline(record, snapshot, None)
+    }
+
+    /// Check the snapshot under the writer fence and, if bounded, require a
+    /// live deadline when starting the write. A completed write is never
+    /// rejected because the deadline elapsed while syncing it.
+    pub fn append_after_snapshot_with_deadline(
+        &self,
+        record: &TranscriptRecord,
+        snapshot: Option<&TranscriptReader>,
+        deadline: Option<jiff::Timestamp>,
+    ) -> SessionStoreResult<()> {
+        self.append_positioned(record, false, |file| {
+            let metadata = file.metadata()?;
+            let current = match snapshot {
+                Some(snapshot) => snapshot.matches_snapshot(&metadata),
+                None => record.sequence == 0 && metadata.is_file() && metadata.len() == 0,
+            };
+            if !current {
+                return Err(SessionStoreError::LockContended {
+                    session: record.session_id.clone(),
+                });
+            }
+            Ok(deadline)
+        })
+        .map(|_| ())
+    }
+
+    fn append_positioned(
+        &self,
+        record: &TranscriptRecord,
+        locate: bool,
+        authorize: impl FnOnce(&File) -> SessionStoreResult<Option<jiff::Timestamp>>,
+    ) -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>> {
         let path = self.transcript_path(&record.session_id)?;
         let line = record.to_jsonl_line()?;
         ensure_record_within_limit(&record.session_id, &line)?;
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
         // Lock-Reihenfolge: Lease vor Transcript-Lock; fällt nach dem Unlock.
-        let _lease = self.writer_lease(&record.session_id)?;
+        let _lease = self.writer_lease(parent, &record.session_id)?;
         let lock = lock_transcript(&path, &record.session_id)?;
 
         let write_result = (|| {
             reject_symlink(&path, "transcript")?;
             let mut file = open_transcript_for_append(&path)?;
+            let deadline = authorize(&file)?;
             repair_open_tail(&mut file, &path)?;
             let location = if locate && record.kind == crate::RecordKind::Item {
                 // Failure to certify an optional byte location is not a journal write failure.
                 file.metadata().ok().and_then(|meta| {
                     crate::title_seed::TitleSeedLocation::from_line(record, meta.len(), &line)
                 })
-            } else { None };
+            } else {
+                None
+            };
+            if deadline.is_some_and(|until| jiff::Timestamp::now() >= until) {
+                return Err(SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transcript append authorization expired",
+                )));
+            }
             file.write_all(line.as_bytes())
                 .map_err(SessionStoreError::Io)?;
             file.sync_data().map_err(SessionStoreError::Io)?;
@@ -297,7 +390,6 @@ impl TranscriptStore {
         }
         // The original Dream user item includes context and can exceed the
         // marker limit. The larger read applies only to an exact producer ID.
-        const LEGACY_OPENING_LIMIT: u64 = 128 * 1024;
         let path = self.transcript_path(session_id)?;
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => {}
@@ -314,7 +406,22 @@ impl TranscriptStore {
             Err(error) => return Err(error),
         };
         let record = opening_record_bounded(file, LEGACY_OPENING_LIMIT)?;
-        Ok(record.filter(|row| legacy_dream_opening(session_id, row)).map(|_| SessionPurpose::Dream))
+        Ok(record
+            .filter(|row| legacy_dream_opening(session_id, row))
+            .map(|_| SessionPurpose::Dream))
+    }
+
+    /// Read purpose and optional thread provenance from one opening record.
+    /// The thread can be available in older records that cannot establish a purpose.
+    /// # Errors
+    /// Returns a store error for an invalid path or an unreadable or non-regular file.
+    pub fn catalog_session_opening(
+        &self,
+        session_id: &SessionId,
+        include_thread: bool,
+    ) -> SessionStoreResult<CatalogSessionOpening> {
+        let path = self.transcript_path(session_id)?;
+        read_catalog_opening(&path, session_id, include_thread)
     }
 
     /// Reserve a new typed internal transcript under the same writer fences
@@ -344,7 +451,7 @@ impl TranscriptStore {
             });
         }
         std::fs::create_dir_all(parent)?;
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(parent, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
         let written = (|| -> SessionStoreResult<()> {
             match std::fs::symlink_metadata(&path) {
@@ -405,7 +512,7 @@ impl TranscriptStore {
         }
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
-        let _lease = self.writer_lease(sid)?;
+        let _lease = self.writer_lease(parent, sid)?;
         let lock = lock_transcript(&path, sid)?;
         let write_result = (|| -> SessionStoreResult<()> {
             reject_symlink(&path, "transcript")?;
@@ -444,6 +551,24 @@ impl TranscriptStore {
     ) -> SessionStoreResult<bool> {
         let path = self.transcript_path(sid)?;
         Ok(snapshot.matches_snapshot(&std::fs::symlink_metadata(path)?))
+    }
+
+    /// Certify the caller's validated snapshot under the transcript writer
+    /// lock, including after a restart without an in-memory commit cursor.
+    /// A concurrent append or replacement requires a fresh read.
+    pub fn confirm_snapshot_durable(
+        &self,
+        sid: &SessionId,
+        snapshot: &TranscriptReader,
+    ) -> SessionStoreResult<bool> {
+        let path = self.transcript_path(sid)?;
+        let _lock = lock_transcript(&path, sid)?;
+        if !self.snapshot_is_current(sid, snapshot)? {
+            return Ok(false);
+        }
+        snapshot.sync_snapshot_data()?;
+        sync_parent_directory(transcript_parent(&path)?)?;
+        self.snapshot_is_current(sid, snapshot)
     }
 
     /// Cuts off a torn final JSONL line under the exclusive transcript lock.
@@ -502,7 +627,7 @@ impl TranscriptStore {
             }
             Err(error) => return Err(SessionStoreError::Io(error)),
         }
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(transcript_parent(&path)?, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
         let repair_result = (|| -> SessionStoreResult<TailRepair> {
             reject_symlink(&path, "transcript")?;
@@ -557,13 +682,14 @@ impl TranscriptStore {
         }
         let parent = transcript_parent(&path)?;
         std::fs::create_dir_all(parent).map_err(SessionStoreError::Io)?;
-        let _lease = self.writer_lease(session_id)?;
+        let _lease = self.writer_lease(parent, session_id)?;
         let lock = lock_transcript(&path, session_id)?;
 
         let rewrite_result = (|| -> SessionStoreResult<()> {
             reject_symlink(&path, "transcript")?;
-            let mut temp = NamedTempFile::new_in(parent).map_err(SessionStoreError::Io)?;
-            temp.write_all(buf.as_bytes())
+            let mut temp = temp_file_in(parent).map_err(SessionStoreError::Io)?;
+            temp.as_file_mut()
+                .write_all(buf.as_bytes())
                 .map_err(SessionStoreError::Io)?;
             temp.as_file().sync_all().map_err(SessionStoreError::Io)?;
             temp.persist(&path)
@@ -580,6 +706,8 @@ impl TranscriptStore {
     /// (`SessionTranscripts` or `SessionCorruptBackups`); see
     /// [`crate::retention`]. Opt-in: nothing is deleted unless the class
     /// config says `enabled = true` and `mode` is `Apply`.
+    /// Isolated parts are not included; sweep each through its own
+    /// [`crate::session_route::part_sessions_root`].
     ///
     /// # Errors
     /// See [`crate::retention::retention_sweep`].
@@ -620,59 +748,158 @@ fn opening_record_bounded(
     source: impl Read,
     max_bytes: u64,
 ) -> SessionStoreResult<Option<TranscriptRecord>> {
+    let line = read_opening_line(source, max_bytes)?;
+    Ok(decode_complete_opening(&line))
+}
+
+fn read_opening_line(source: impl Read, max_bytes: u64) -> SessionStoreResult<Vec<u8>> {
     let mut reader = BufReader::new(source.take(max_bytes));
     let mut line = Vec::new();
-    if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
-        return Ok(None);
+    reader.read_until(b'\n', &mut line)?;
+    Ok(line)
+}
+
+fn decode_complete_opening(line: &[u8]) -> Option<TranscriptRecord> {
+    if line.last() != Some(&b'\n') {
+        return None;
     }
-    let record = std::str::from_utf8(&line)
-        .ok()
-        .and_then(|text| TranscriptRecord::from_jsonl_line(text).ok());
-    Ok(record)
+    let text = std::str::from_utf8(line).ok()?;
+    TranscriptRecord::from_jsonl_line(text).ok()
+}
+
+fn read_catalog_opening(
+    path: &Path,
+    session_id: &SessionId,
+    include_thread: bool,
+) -> SessionStoreResult<CatalogSessionOpening> {
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("catalog opening requires a regular transcript").into());
+    }
+    let file = open_without_following_symlinks(OpenMode::read_only(), path)?;
+    check_session_file(&file.metadata()?)?;
+    let legacy = legacy_dream_id(session_id.as_str());
+    let purpose_limit = if legacy {
+        LEGACY_OPENING_LIMIT
+    } else {
+        SESSION_PURPOSE_READ_BYTES
+    };
+    let limit = if include_thread {
+        CATALOG_THREAD_READ_BYTES
+    } else {
+        purpose_limit
+    };
+    let line = read_opening_line(file, limit)?;
+    let bytes = line.len() as u64;
+    let record = if bytes <= purpose_limit {
+        decode_complete_opening(&line)
+    } else {
+        None
+    };
+    let purpose = record.as_ref().and_then(|record| {
+        if record.session_id != *session_id {
+            return None;
+        }
+        let typed = if bytes <= SESSION_PURPOSE_READ_BYTES {
+            SessionPurpose::from_opening_record(record)
+        } else {
+            None
+        };
+        typed.or_else(|| {
+            (legacy && legacy_dream_opening(session_id, record)).then_some(SessionPurpose::Dream)
+        })
+    });
+    let thread = if include_thread {
+        record
+            .map(|record| record.thread.0)
+            .or_else(|| decode_catalog_thread(&line))
+    } else {
+        None
+    };
+    Ok(CatalogSessionOpening { purpose, thread })
+}
+
+fn decode_catalog_thread(line: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct First {
+        thread: String,
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    let first = serde_json::from_str::<First>(text.trim_end()).ok()?;
+    Some(first.thread)
 }
 
 // Exact historical allocation grammar of harw-ops::dream_run:
 // dream-<UTC YYYYMMDDTHHMMSS>[-2..99|-v4 UUID][-repair].
 fn legacy_dream_id(id: &str) -> bool {
     let id = id.strip_suffix("-repair").unwrap_or(id);
-    let Some(body) = id.strip_prefix("dream-") else { return false; };
-    let Some((stamp, suffix)) = body.split_at_checked(15) else { return false; };
-    if !stamp.is_ascii() || stamp.as_bytes()[8] != b'T'
-        || !stamp.bytes().enumerate().all(|(i, ch)| i == 8 || ch.is_ascii_digit())
+    let Some(body) = id.strip_prefix("dream-") else {
+        return false;
+    };
+    let Some((stamp, suffix)) = body.split_at_checked(15) else {
+        return false;
+    };
+    if !stamp.is_ascii()
+        || stamp.as_bytes()[8] != b'T'
+        || !stamp
+            .bytes()
+            .enumerate()
+            .all(|(i, ch)| i == 8 || ch.is_ascii_digit())
     {
         return false;
     }
-    if suffix.is_empty() { return true; }
-    let Some(suffix) = suffix.strip_prefix('-') else { return false; };
+    if suffix.is_empty() {
+        return true;
+    }
+    let Some(suffix) = suffix.strip_prefix('-') else {
+        return false;
+    };
     if suffix.len() <= 2 {
-        return !suffix.starts_with('0') && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            && suffix.parse::<u8>().is_ok_and(|value| (2..=99).contains(&value));
+        return !suffix.starts_with('0')
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            && suffix
+                .parse::<u8>()
+                .is_ok_and(|value| (2..=99).contains(&value));
     }
     // WorkId::new() historically produces a lowercase v4 UUID.
     suffix.len() == 36
         && suffix.as_bytes()[14] == b'4'
         && matches!(suffix.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
         && suffix.bytes().enumerate().all(|(i, ch)| {
-            if matches!(i, 8 | 13 | 18 | 23) { ch == b'-' }
-            else { ch.is_ascii_digit() || matches!(ch, b'a'..=b'f') }
+            if matches!(i, 8 | 13 | 18 | 23) {
+                ch == b'-'
+            } else {
+                ch.is_ascii_digit() || matches!(ch, b'a'..=b'f')
+            }
         })
 }
 
 fn legacy_dream_opening(sid: &SessionId, row: &TranscriptRecord) -> bool {
     let id = sid.as_str();
-    if row.session_id != *sid || row.sequence != 0 || row.kind != RecordKind::Item
+    if row.session_id != *sid
+        || row.sequence != 0
+        || row.kind != RecordKind::Item
         || row.thread.as_str().strip_prefix("gateway-dream:") != Some(id)
         || row.payload.get("type").and_then(serde_json::Value::as_str) != Some("user_message")
     {
         return false;
     }
-    let Some(content) = row.payload.get("content").and_then(serde_json::Value::as_array)
-        else { return false; };
-    let [part] = content.as_slice() else { return false; };
+    let Some(content) = row
+        .payload
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let [part] = content.as_slice() else {
+        return false;
+    };
     if part.get("type").and_then(serde_json::Value::as_str) != Some("text") {
         return false;
     }
-    let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else { return false; };
+    let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
     // Stable, producer-written signatures, not user-entered title words.
     if id.ends_with("-repair") {
         text.starts_with("Deine letzte Antwort war nach dem Traum-Vertrag ungültig:\n")
@@ -786,9 +1013,9 @@ fn repair_open_tail(file: &mut File, path: &Path) -> SessionStoreResult<TailRepa
     file.set_len(keep).map_err(SessionStoreError::Io)?;
     file.sync_all().map_err(SessionStoreError::Io)?;
     tracing::warn!(
-        path = %path.display(),
+        path = %shown_path(path),
         removed_bytes = removed_len,
-        quarantine = %quarantine.display(),
+        quarantine = %shown_path(&quarantine),
         "torn transcript tail repaired under exclusive lock"
     );
     Ok(TailRepair::Repaired {
@@ -860,13 +1087,15 @@ pub fn persist_noclobber(path: &Path, bytes: &[u8]) -> SessionStoreResult<()> {
     let parent = path.parent().ok_or_else(|| {
         SessionStoreError::Io(std::io::Error::other("store file path has no parent"))
     })?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(SessionStoreError::Io)?;
-    temp.write_all(bytes).map_err(SessionStoreError::Io)?;
+    let mut temp = temp_file_in(parent).map_err(SessionStoreError::Io)?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .map_err(SessionStoreError::Io)?;
     temp.as_file().sync_all().map_err(SessionStoreError::Io)?;
     temp.persist_noclobber(path).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             SessionStoreError::PersistTargetExists {
-                path: path.display().to_string(),
+                path: shown_path(path).to_string(),
             }
         } else {
             SessionStoreError::Io(error.error)
@@ -889,7 +1118,7 @@ fn quarantine_bytes(path: &Path, bytes: &[u8]) -> SessionStoreResult<PathBuf> {
         }
     }
     Err(SessionStoreError::PersistTargetExists {
-        path: last_candidate.display().to_string(),
+        path: shown_path(&last_candidate).to_string(),
     })
 }
 
@@ -933,7 +1162,7 @@ pub(crate) fn quarantine_file(path: &Path) -> SessionStoreResult<Option<PathBuf>
         }
     }
     Err(SessionStoreError::PersistTargetExists {
-        path: last_candidate.display().to_string(),
+        path: shown_path(&last_candidate).to_string(),
     })
 }
 
@@ -1013,7 +1242,7 @@ fn symlink_error(path: &Path, description: &str) -> SessionStoreError {
         std::io::ErrorKind::InvalidInput,
         format!(
             "{description} must not be a symbolic link: {}",
-            path.display()
+            shown_path(path)
         ),
     ))
 }
@@ -1044,6 +1273,53 @@ mod tests {
     }
 
     #[test]
+    fn catalog_opening_preserves_thin_provenance_without_granting_a_purpose() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = TranscriptStore::new(dir.path());
+        let missing = SessionId::from_str("missing");
+        assert_eq!(store.catalog_session_purpose(&missing)?, None);
+        assert!(store.catalog_session_opening(&missing, true).is_err());
+
+        let thin = SessionId::from_str("thin");
+        std::fs::write(store.transcript_path(&thin)?, br#"{"thread":"web:older"}"#)?;
+        let opening = store.catalog_session_opening(&thin, true)?;
+        assert_eq!(opening.thread.as_deref(), Some("web:older"));
+        assert_eq!(opening.purpose, None);
+
+        let marker = SessionId::from_str("dream-20261123T193501");
+        let record = TranscriptRecord::new(
+            marker.clone(),
+            ThreadRef::from_str("gateway-dream:older"),
+            0,
+            jiff::Timestamp::now(),
+            RecordKind::Lifecycle,
+            serde_json::json!({"marker": "harw_session_purpose", "version": 1, "purpose": "dream"}),
+        );
+        let line = record.to_jsonl_line()?;
+        let path = store.transcript_path(&marker)?;
+        let no_newline = line.trim_end_matches('\n');
+        for invalid in [
+            no_newline.to_owned(),
+            format!(
+                "{}{}",
+                " ".repeat(SESSION_PURPOSE_READ_BYTES as usize),
+                line
+            ),
+        ] {
+            std::fs::write(&path, invalid)?;
+            let opening = store.catalog_session_opening(&marker, true)?;
+            assert_eq!(opening.thread.as_deref(), Some("gateway-dream:older"));
+            assert_eq!(opening.purpose, None);
+            assert_eq!(store.catalog_session_purpose(&marker)?, None);
+        }
+        std::fs::write(&path, line)?;
+        let opening = store.catalog_session_opening(&marker, false)?;
+        assert_eq!(opening.thread, None);
+        assert_eq!(opening.purpose, Some(SessionPurpose::Dream));
+        Ok(())
+    }
+
+    #[test]
     fn purpose_marker_is_idempotent_and_cannot_reclassify_a_legacy_transcript() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let store = TranscriptStore::new(tmp.path());
@@ -1060,7 +1336,11 @@ mod tests {
         let legacy_file = store.transcript_path(&legacy)?;
         store.append(&record(legacy.as_str(), 0))?;
         let unchanged = std::fs::read(&legacy_file)?;
-        assert!(store.ensure_session_purpose(&legacy, &thread, purpose).is_err());
+        assert!(
+            store
+                .ensure_session_purpose(&legacy, &thread, purpose)
+                .is_err()
+        );
         assert_eq!(store.session_purpose(&legacy)?, None);
         assert_eq!(std::fs::read(legacy_file)?, unchanged);
         Ok(())
@@ -1093,6 +1373,102 @@ mod tests {
         assert!(!store.snapshot_is_current(&sid, &snapshot)?);
         assert_eq!(store.reader(&sid)?.count(), 2);
         assert!(store.snapshot_is_current(&sid, &store.snapshot_reader(&sid, 4096)?)?);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_certification_requires_an_unchanged_unlocked_transcript() -> SessionStoreResult<()>
+    {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("certification-test");
+        store.append(&record(sid.as_str(), 0))?;
+
+        let mut snapshot = store.snapshot_reader(&sid, 4096)?;
+        assert_eq!(
+            snapshot.next().transpose()?.map(|row| row.sequence),
+            Some(0)
+        );
+        assert!(snapshot.next().is_none());
+
+        let path = store.transcript_path(&sid)?;
+        let writer = lock_transcript(&path, &sid)?;
+        assert!(matches!(
+            store.confirm_snapshot_durable(&sid, &snapshot),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        drop(writer);
+        assert!(store.confirm_snapshot_durable(&sid, &snapshot)?);
+
+        store.append(&record(sid.as_str(), 1))?;
+        assert!(!store.confirm_snapshot_durable(&sid, &snapshot)?);
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_append_rejects_stale_transcript_without_writing() -> SessionStoreResult<()> {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("conditional-append-test");
+        store.append(&record(sid.as_str(), 0))?;
+        let stale = store.snapshot_reader(&sid, 4096)?;
+
+        store.append(&record(sid.as_str(), 1))?;
+        let path = store.transcript_path(&sid)?;
+        let before = std::fs::read(&path)?;
+        let next = record(sid.as_str(), 2);
+        assert!(matches!(
+            store.append_after_snapshot(&next, Some(&stale)),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        assert_eq!(std::fs::read(&path)?, before);
+
+        let current = store.snapshot_reader(&sid, 4096)?;
+        store.append_after_snapshot(&next, Some(&current))?;
+        let sequences = store
+            .reader(&sid)?
+            .map(|record| record.map(|record| record.sequence))
+            .collect::<SessionStoreResult<Vec<_>>>()?;
+        assert_eq!(sequences, [0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_is_checked_after_snapshot_validation_before_writing() -> SessionStoreResult<()> {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("append-deadline-test");
+        store.append(&record(sid.as_str(), 0))?;
+        let stale = store.snapshot_reader(&sid, 4096)?;
+        store.append(&record(sid.as_str(), 1))?;
+        let current = store.snapshot_reader(&sid, 4096)?;
+        let path = store.transcript_path(&sid)?;
+        let before = std::fs::read(&path)?;
+        let next = record(sid.as_str(), 2);
+        let expired = Some(jiff::Timestamp::MIN);
+
+        // A stale snapshot still fails first. Expiry is enforced inside the
+        // writer fence even when a caller has already admitted the append.
+        assert!(matches!(
+            store.append_after_snapshot_with_deadline(&next, Some(&stale), expired),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        assert!(matches!(
+            store.append_after_snapshot_with_deadline(&next, Some(&current), expired),
+            Err(SessionStoreError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read(&path)?, before);
+        assert!(store.snapshot_is_current(&sid, &current)?);
+        store.append_after_snapshot_with_deadline(
+            &next,
+            Some(&current),
+            Some(jiff::Timestamp::MAX),
+        )?;
+        let replayed = store
+            .reader(&sid)?
+            .map(|record| record.map(|record| record.sequence))
+            .collect::<SessionStoreResult<Vec<_>>>()?;
+        assert_eq!(replayed, [0, 1, 2]);
         Ok(())
     }
 

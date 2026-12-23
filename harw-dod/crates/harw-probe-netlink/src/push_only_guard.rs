@@ -25,7 +25,10 @@
 //! sucht die beiden Zeichenketten. [`tests::test_every_implementation_file_is_scanned`]
 //! hält die Liste vollständig: es listet `src/` zur Testzeit auf und
 //! scheitert, sobald eine `*.rs`-Datei außer dieser Datei und
-//! `test_support.rs` fehlt.
+//! `test_support.rs` fehlt. Quelltext, den diese Crate mit `#[path]` aus
+//! einer anderen übernimmt (`log_gate.rs` aus `harw-sentinel`), liegt nicht in
+//! `src/` und steht deshalb in einer eigenen, ebenso durchsuchten Liste
+//! (`SHARED_FILES`).
 //!
 //! **Diese Datei selbst ist bewusst nicht Teil der durchsuchten Liste:** die
 //! gesuchten Zeichenketten stehen hier als Literale. Aus demselben Grund
@@ -57,6 +60,13 @@ mod tests {
         ("sink.rs", include_str!("sink.rs")),
     ];
 
+    /// Quelltext, der mit `#[path]` aus einer anderen Crate stammt. Er liegt
+    /// nicht in `src/`, also nicht in [`SOURCE_FILES`], wird aber durchsucht.
+    const SHARED_FILES: &[(&str, &str)] = &[(
+        "harw-sentinel/src/log_gate.rs",
+        include_str!("../../harw-sentinel/src/log_gate.rs"),
+    )];
+
     /// Dateien in `src/`, die bewusst nicht in [`SOURCE_FILES`] stehen.
     const EXEMPT_FILES: &[&str] = &["push_only_guard.rs", "test_support.rs"];
 
@@ -68,7 +78,7 @@ mod tests {
 
     #[test]
     fn test_no_socket_receive_path_exists_in_source() {
-        for &(name, contents) in SOURCE_FILES {
+        for &(name, contents) in SOURCE_FILES.iter().chain(SHARED_FILES) {
             for &forbidden in FORBIDDEN_SUBSTRINGS {
                 assert!(
                     !contents.contains(forbidden),

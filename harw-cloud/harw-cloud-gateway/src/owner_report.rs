@@ -67,7 +67,11 @@ pub(crate) fn body_len<B>(request: &Request<B>) -> Result<usize, HubIngressError
     request_len(request, OWNER_REPORT_PATH, MAX_BYTES)
 }
 
-pub(crate) fn request_len<B>(request: &Request<B>, path: &str, cap: usize) -> Result<usize, HubIngressError> {
+pub(crate) fn request_len<B>(
+    request: &Request<B>,
+    path: &str,
+    cap: usize,
+) -> Result<usize, HubIngressError> {
     let uri = request.uri();
     if request.method() != Method::POST
         || uri.path() != path
@@ -96,10 +100,13 @@ pub(crate) fn json_len(headers: &http::HeaderMap, cap: usize) -> Result<usize, H
         .next()
         .and_then(|value| value.to_str().ok())
         .ok_or(HubIngressError::InvalidReport)?;
-    if lengths.next().is_some() || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+    if lengths.next().is_some() || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(HubIngressError::InvalidReport);
     }
-    let length = length.parse::<usize>().map_err(|_| HubIngressError::BodyLimit)?;
+    let length = length
+        .parse::<usize>()
+        .map_err(|_| HubIngressError::BodyLimit)?;
     match length {
         0 => Err(HubIngressError::InvalidReport),
         length if length > cap => Err(HubIngressError::BodyLimit),

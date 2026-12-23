@@ -167,7 +167,7 @@ pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &["skills.search", "skills.load"];
 /// act.enable_tool(ToolName::new("shell.exec"));
 /// assert!(act.is_tool_enabled(&ToolName::new("shell.exec")));
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionActivation {
     tool_profile: ToolProfile,
     /// Tools explicitly toggled off by this session (overrides profile allowlist).
@@ -176,6 +176,8 @@ pub struct SessionActivation {
     tools_enabled_extra: HashSet<ToolName>,
     /// Instruction-provider labels currently disabled for this session.
     instructions_disabled: BTreeSet<String>,
+    /// Versioned instruction families can also suppress a single stable member.
+    instruction_members_disabled: BTreeSet<(&'static str, String)>,
     /// Context-provider labels currently disabled for this session.
     context_disabled: BTreeSet<String>,
 }
@@ -259,6 +261,18 @@ impl SessionActivation {
         }
     }
 
+    /// Evaluate the original tool's ceiling while honoring alias-specific denials.
+    #[must_use]
+    pub fn is_tool_enabled_as(&self, alias: &ToolName, original: &str) -> bool {
+        !self.tools_disabled.contains(alias) && self.is_tool_enabled(&ToolName::new(original))
+    }
+
+    /// Generated tools have their own default admission. A session's explicit
+    /// deny still applies to them.
+    pub(crate) fn explicitly_denies_tool(&self, name: &ToolName) -> bool {
+        self.tools_disabled.contains(name)
+    }
+
     /// Disables a specific tool for this session, overriding the profile.
     ///
     /// # Arguments
@@ -314,6 +328,23 @@ impl SessionActivation {
     /// - `label` (`impl Into<String>`): label of the provider to suppress.
     pub fn disable_instructions(&mut self, label: impl Into<String>) {
         self.instructions_disabled.insert(label.into());
+    }
+
+    /// Suppress one named fragment independently of provider and fragment order.
+    /// A disabled family still suppresses all its members.
+    pub fn disable_instruction_member(&mut self, family: &'static str, member: impl Into<String>) {
+        self.instruction_members_disabled
+            .insert((family, member.into()));
+    }
+
+    /// Honor both the family filter and the exact optional member.
+    #[must_use]
+    pub fn is_instruction_source_enabled(&self, family: &str, member: Option<&str>) -> bool {
+        self.is_instructions_enabled(family)
+            && !self
+                .instruction_members_disabled
+                .iter()
+                .any(|(id, name)| *id == family && member == Some(name.as_str()))
     }
 
     /// Re-enables a previously disabled instructions provider.
@@ -437,12 +468,21 @@ impl SessionActivation {
                 }
             } else if allowed_by_both {
                 result.enable_tool(name);
+            } else if self.tools_disabled.contains(&name) || other.tools_disabled.contains(&name) {
+                // Aliases inherit an admitted tool's profile, but explicit
+                // alias denials still survive a finite profile intersection.
+                result.disable_tool(name);
             }
         }
 
         result.instructions_disabled = self
             .instructions_disabled
             .union(&other.instructions_disabled)
+            .cloned()
+            .collect();
+        result.instruction_members_disabled = self
+            .instruction_members_disabled
+            .union(&other.instruction_members_disabled)
             .cloned()
             .collect();
         result.context_disabled = self
@@ -465,6 +505,19 @@ mod tests {
 
     fn tool(name: &str) -> ToolName {
         ToolName::new(name)
+    }
+
+    #[test]
+    fn scoped_alias_respects_canonical_and_explicit_disable_after_mode_intersection() {
+        let alias = tool("remote_wiki_fs_read");
+        let mut local = SessionActivation::new(ToolProfile::Full);
+        let mode = SessionActivation::new(ToolProfile::Coding);
+        assert!(local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.disable_tool(alias.clone());
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
+        local.enable_tool(alias.clone());
+        local.disable_tool(tool("fs.read"));
+        assert!(!local.intersect(&mode).is_tool_enabled_as(&alias, "fs.read"));
     }
 
     #[test]

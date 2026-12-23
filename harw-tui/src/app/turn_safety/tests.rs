@@ -19,7 +19,8 @@ fn key(code: KeyCode) -> TuiEvent {
 
 /// Sichtbarer Verlauf, eine Zeile je gerenderter Zeile.
 fn visible(app: &ChatApp) -> String {
-    app.cells
+    app.conversation
+        .cells
         .iter()
         .flat_map(|cell| cell.display_lines(400, crate::style::Theme::Dark))
         .map(|line| {
@@ -38,16 +39,17 @@ fn visible(app: &ChatApp) -> String {
 fn enter_during_a_running_turn_queues_and_never_cancels() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.esc_confirm.children_override = Some(2);
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui.esc_confirm.children_override = Some(2);
     for text in ["check aus wie weit er kam", "plane zuerst!"] {
-        app.input.insert_str(text);
+        app.interaction.input.insert_str(text);
         let outcome = handle_busy_event(&mut app, key(KeyCode::Enter));
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
     }
     assert!(!cancel.is_cancelled(), "Enter darf den Turn nie abbrechen");
     assert_eq!(
-        app.pending_turns
+        app.turn_ui
+            .pending_turns
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
@@ -63,15 +65,15 @@ fn enter_during_a_running_turn_queues_and_never_cancels() -> TestResult {
 fn a_first_esc_with_running_children_only_asks_for_confirmation() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.esc_confirm.children_override = Some(2);
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui.esc_confirm.children_override = Some(2);
 
     assert_eq!(
         handle_busy_event(&mut app, key(KeyCode::Esc)),
         BusyKeyOutcome::Redraw
     );
     assert!(!cancel.is_cancelled(), "das erste Esc darf nicht abbrechen");
-    assert!(app.esc_confirm.is_armed());
+    assert!(app.turn_ui.esc_confirm.is_armed());
     let shown = visible(&app);
     assert!(
         shown
@@ -88,7 +90,7 @@ fn a_first_esc_with_running_children_only_asks_for_confirmation() -> TestResult 
         "das zweite Esc bestätigt den Abbruch"
     );
     assert_eq!(cancel.reason(), Some(CancelReason::User));
-    assert!(!app.esc_confirm.is_armed());
+    assert!(!app.turn_ui.esc_confirm.is_armed());
     Ok(())
 }
 
@@ -97,8 +99,8 @@ fn a_first_esc_with_running_children_only_asks_for_confirmation() -> TestResult 
 fn esc_without_children_still_interrupts_immediately() -> TestResult {
     let mut app = test_chat_app()?;
     let cancel = CancelToken::new();
-    app.active_cancel = Some(cancel.clone());
-    app.esc_confirm.children_override = Some(0);
+    app.turn_ui.active_cancel = Some(cancel.clone());
+    app.turn_ui.esc_confirm.children_override = Some(0);
 
     handle_busy_event(&mut app, key(KeyCode::Esc));
     assert!(cancel.is_cancelled());
@@ -159,7 +161,8 @@ fn requested(turn: &harw_types::TurnId, call: &harw_types::ToolCallId) -> harw_p
 
 /// Die Export-Ergebnisse zu `call`.
 fn exported_results(app: &ChatApp, call: &harw_types::ToolCallId) -> Vec<(bool, Option<u64>)> {
-    app.export_entries
+    app.session_ui
+        .export_entries
         .iter()
         .filter_map(|entry| match entry {
             crate::export::ExportEntry::ToolResult {

@@ -53,6 +53,14 @@
 //!   documented with the invariant it watches and the production path it
 //!   hangs on.
 //!
+//! # Origin of knowledge
+//! [`artifact::KnowledgeOrigin`] has three classes: general, one project, and
+//! unknown. A missing label is unknown, never general. Labels come only from a
+//! store that trusted code bound with [`store::KnowledgeStore::with_write_origin`];
+//! labels in caller-supplied input are dropped. Artifacts carry the label in
+//! `Frontmatter::extra`, diary entries as a metadata line. The text form is the
+//! one `harw-memory` uses, without a dependency between the crates.
+//!
 //! # Errors
 //! Every fallible path returns [`error::KnowledgeError`] / [`error::KnowledgeResult`].
 //!
@@ -130,7 +138,8 @@ pub mod visibility;
 pub mod workbench;
 
 pub use artifact::{
-    ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, RecallQuery, artifact_visible,
+    ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, KnowledgeOrigin, ORIGIN_LABEL_KEY,
+    OriginFilter, OriginProjectId, OriginProjects, RecallQuery, artifact_visible,
 };
 pub use context_provider::{
     KNOWLEDGE_CONTEXT_MAX_TRUST, KNOWLEDGE_CONTEXT_MAY_CARRY_USER_CONTENT,

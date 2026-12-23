@@ -72,6 +72,12 @@ mod cli;
 mod collect;
 mod error;
 mod landlock;
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+mod log_gate;
 mod sink;
 
 #[cfg(test)]

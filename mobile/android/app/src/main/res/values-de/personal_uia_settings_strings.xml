@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_settings_title">Servermodell und Denkaufwand</string>
+    <string name="personal_uia_settings_applied">Modellwechsel bestätigt. Öffne diese UIA erneut, um die neuen Einstellungen zu verwenden.</string>
+    <string name="personal_uia_settings_unsupported">Dieser Koordinator unterstützt keine Modelleinstellungen.</string>
+    <string name="personal_uia_settings_denied">Die Modelleinstellungen benötigen eine eigene Berechtigung für diese UIA und dieses Gerät. Prüfe Freigabe und Konfiguration.</string>
+    <string name="personal_uia_settings_revoked">Zugriff widerrufen. Prüfe die ausgewählte UIA erneut.</string>
+    <string name="personal_uia_settings_busy">Eine andere Anfrage läuft. Versuche es danach erneut.</string>
+    <string name="personal_uia_settings_unavailable">Die Modelleinstellungen konnten nicht geprüft werden. Keine Änderung wurde vorgemerkt.</string>
+    <string name="personal_uia_settings_stale">Die Auswahl ist veraltet. Öffne die UIA erneut, um die aktuelle Konfiguration zu prüfen.</string>
+    <string name="personal_uia_settings_unconfirmed">Änderung unbestätigt. Öffne die UIA erneut und prüfe vor einer weiteren Änderung ihre Einstellungen.</string>
+    <string name="personal_uia_settings_coordinator">Koordinator · %1$s</string>
+    <string name="personal_uia_settings_loading">Modelleinstellungen werden geprüft…</string>
+    <string name="personal_uia_settings_revision">Konfigurationsstand %1$s</string>
+    <string name="personal_uia_settings_current">Aktuelles Modell</string>
+    <string name="personal_uia_settings_unset">Kein Modell eingerichtet</string>
+    <string name="personal_uia_settings_review">Neues Modell prüfen</string>
+    <string name="personal_uia_settings_scope">Künftige Nachrichten an diese UIA können an den gewählten Anbieter gehen. Die Änderung gilt auf allen berechtigten Geräten. Private Räume behalten ihre eigenen Einstellungen.</string>
+    <string name="personal_uia_settings_empty">Keine weiteren freigegebenen Modelle verfügbar.</string>
+    <string name="personal_uia_settings_pending">Schließe deinen Entwurf ab oder prüfe den ausstehenden Nachrichtenbeleg vor dem Modellwechsel.</string>
+    <string name="personal_uia_settings_saving">Wird übernommen…</string>
+    <string name="personal_uia_settings_apply">Für diese UIA übernehmen</string>
+    <string name="personal_uia_settings_choice">Anbieter · %1$s\nModell · %2$s\nDenkaufwand · %3$s</string>
+    <string name="personal_uia_settings_default">Standard</string>
+    <string name="personal_uia_history_outreach">Gespräch von der UIA begonnen</string>
+    <string name="personal_uia_unsent_recovery">Sicherer Speicher nicht verfügbar. Es wurde nichts gesendet. Öffne das Gespräch erneut, um den Entwurf zu prüfen.</string>
+    <string name="personal_uia_reopen_active">%1$s erneut öffnen</string>
+</resources>

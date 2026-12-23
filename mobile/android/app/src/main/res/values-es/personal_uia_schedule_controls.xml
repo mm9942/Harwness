@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_scheduling">Gestionar recordatorios y tareas programadas</string>
+    <string name="schedule_snooze_rule">Introduce una hora posterior y anterior al vencimiento en %1$s. Usa AAAA-MM-DD HH:mm y evita horas ambiguas por el cambio horario.</string>
+    <string name="schedule_when">Fecha y hora</string>
+    <string name="schedule_expiry">Vencimiento</string>
+    <string name="schedule_grant_end">Permiso hasta %1$s · horas del dispositivo</string>
+    <string name="schedule_new_hint">Recordatorio único de una nota tuya de texto simple compartida de hasta 4096 bytes UTF-8.</string>
+    <string name="schedule_pick_note">Elegir nota para el recordatorio</string>
+    <string name="schedule_busy">En curso o pendiente de publicación. Cambios no disponibles.</string>
+    <string name="schedule_pause">Pausar programación</string>
+    <string name="schedule_cancel">Cancelar programación</string>
+    <string name="schedule_snooze">Posponer recordatorio</string>
+    <string name="schedule_notebook">Uso compartido del cuaderno · revisión %1$s</string>
+    <string name="schedule_no_notes">No hay notas aptas en esta página.</string>
+    <string name="schedule_use">Usar %1$s</string>
+    <string name="schedule_id">Nuevo ID de programación</string>
+    <string name="schedule_zone">Zona horaria · p. ej. Europe/Madrid</string>
+    <string name="schedule_times_hint">Usa AAAA-MM-DD HH:mm en la zona elegida. El vencimiento debe ser posterior al aviso, dentro de 366 días y antes del fin del permiso el %1$s.</string>
+    <string name="schedule_times_hint_permanent">Usa AAAA-MM-DD HH:mm en la zona elegida. El vencimiento debe ser posterior al aviso y dentro de 366 días.</string>
+    <string name="schedule_time_rule">Introduce un ID y dos fechas futuras. Elige UTC si hay horas duplicadas u omitidas.</string>
+    <string name="schedule_create">¿Crear recordatorio %1$s?</string>
+    <string name="schedule_message">Texto exacto del recordatorio</string>
+    <string name="schedule_move">¿Mover a %1$s?</string>
+    <string name="schedule_pause_confirm">¿Pausar esta programación? Para reanudarla se necesita acceso local.</string>
+    <string name="schedule_cancel_confirm">¿Cancelar esta programación y sus futuras ejecuciones?</string>
+</resources>

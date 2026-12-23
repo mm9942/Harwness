@@ -9,10 +9,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+harw-agent-dsl = { path = "../harw-agent-dsl" }
 harw-authority = { path = "../harw-authority" }
 harw-config = { path = "../harw-config" }
 harw-core = { path = "../harw-core" }
 harw-extension-api = { path = "../harw-extension-api" }
+harw-home = { path = "../harw-home" }
+harw-memory = { path = "../harw-memory" }
 harw-registry-defaults = { path = "../harw-registry-defaults" }
 # Phone-portable: no `browser` default feature (concept AP 1.1).
 harw-runtime = { path = "../harw-runtime", default-features = false }
@@ -26,6 +29,7 @@ harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
 jiff = { workspace = true }
 thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

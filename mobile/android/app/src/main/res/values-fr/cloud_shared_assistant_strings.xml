@@ -6,7 +6,7 @@
     <string name="cloud_shared_assistant_status_tab">État du salon</string>
     <string name="cloud_shared_assistant_conversation_tab">Conversation</string>
     <string name="cloud_shared_assistant_host">Serveur : %1$s</string>
-    <string name="cloud_shared_assistant_disclosure">Ce salon distinct et facultatif se trouve sur le serveur choisi. Seuls les appareils approuvés de votre compte vérifié y ont accès. Aucune conversation locale ou propre à un appareil n’est copiée.</string>
+    <string name="cloud_shared_assistant_disclosure">Ce salon distinct et facultatif se trouve sur le serveur choisi. Seuls les appareils approuvés de votre compte vérifié y ont accès. Aucune conversation locale ou propre à un appareil n’est copiée. Le serveur déchiffre, traite et conserve les messages et les réponses, et le fournisseur du modèle sélectionné reçoit ce qui est envoyé au modèle. Onion/TLS protège uniquement le transport.</string>
     <string name="cloud_shared_assistant_unprovisioned">Aucun salon partagé n’a été créé pour ce compte sur ce serveur.</string>
     <string name="cloud_shared_assistant_not_granted">Cet appareil n’a pas accès au salon. Demandez au propriétaire d’approuver la demande depuis son appareil.</string>
     <string name="cloud_shared_assistant_fingerprint_missing">Impossible de vérifier la clé de cet appareil. Reconnectez-vous avant de demander l’accès.</string>
@@ -21,7 +21,7 @@
     <string name="cloud_shared_assistant_message">Message</string>
     <string name="cloud_shared_assistant_answer">Assistant partagé</string>
     <string name="cloud_shared_assistant_prompt">Message à l’assistant partagé</string>
-    <string name="cloud_shared_assistant_recipient_disclosure">Les appareils approuvés peuvent lire les messages et réponses de ce salon.</string>
+    <string name="cloud_shared_assistant_recipient_disclosure">Les appareils approuvés et le serveur peuvent lire les messages et réponses de ce salon. Le fournisseur du modèle sélectionné reçoit ce qui est envoyé au modèle.</string>
     <string name="cloud_shared_assistant_send">Envoyer au salon partagé</string>
     <string name="cloud_shared_assistant_retry">Renvoyer le même message</string>
     <string name="cloud_shared_assistant_retry_checked">L’identifiant du message ne figure pas dans l’historique renvoyé par le serveur. Vous pouvez réessayer avec le même identifiant.</string>

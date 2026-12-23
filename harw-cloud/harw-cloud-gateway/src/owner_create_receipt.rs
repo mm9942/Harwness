@@ -137,7 +137,8 @@ impl OwnerCreationKeyPin {
         {
             return Err(OwnerCreationVerificationError::ScopeMismatch);
         }
-        let canonical = claims.signing_bytes()
+        let canonical = claims
+            .signing_bytes()
             .map_err(|_| OwnerCreationVerificationError::InvalidReceipt)?;
         if receipt.signature().len() != ML_DSA_65_SIGNATURE_LEN {
             return Err(OwnerCreationVerificationError::InvalidReceipt);
@@ -170,7 +171,9 @@ impl VerifiedOwnerCreation<'_> {
     }
 }
 
-fn checked_key(bytes: &[u8]) -> Result<[u8; ML_DSA_65_PUBLIC_KEY_LEN], OwnerCreationVerificationError> {
+fn checked_key(
+    bytes: &[u8],
+) -> Result<[u8; ML_DSA_65_PUBLIC_KEY_LEN], OwnerCreationVerificationError> {
     let key: [u8; ML_DSA_65_PUBLIC_KEY_LEN] = bytes
         .try_into()
         .map_err(|_| OwnerCreationVerificationError::InvalidPin)?;

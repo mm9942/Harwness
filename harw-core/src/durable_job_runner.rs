@@ -181,6 +181,15 @@ pub struct CommittedJob {
     pub completion: JobCompletion,
 }
 
+/// Optional authority for publishing a successful result. Invoked anew on
+/// the blocking pool for each commit attempt, before the job lock is taken.
+pub trait JobSuccessAuthority: Send + Sync {
+    /// Invoke `publish` synchronously, under current authority for this token,
+    /// with its exclusive deadline. Returning without invoking it refuses
+    /// the result. The runner can then commit only a redacted blocked state.
+    fn with_current(&self, token: &LeaseToken, publish: Box<dyn FnOnce(Timestamp) + '_>);
+}
+
 /// Outbox hook invoked after a durable job status commit.
 ///
 /// # Description
@@ -248,6 +257,7 @@ pub struct DurableJobRunner {
     store: Arc<JobStore>,
     executions: Arc<JobExecutionRegistry>,
     outbox: Arc<dyn JobOutbox>,
+    success_authority: Option<Arc<dyn JobSuccessAuthority>>,
     cancel_root: CancelToken,
     lease_lost_grace: Duration,
 }
@@ -261,6 +271,7 @@ impl DurableJobRunner {
             store,
             executions,
             outbox: Arc::new(NoopJobOutbox),
+            success_authority: None,
             cancel_root: CancelToken::new(),
             lease_lost_grace: DEFAULT_LEASE_LOST_GRACE,
         }
@@ -270,6 +281,13 @@ impl DurableJobRunner {
     #[must_use]
     pub fn with_outbox(mut self, outbox: Arc<dyn JobOutbox>) -> Self {
         self.outbox = outbox;
+        self
+    }
+
+    /// Require additional authority for each successful completion.
+    #[must_use]
+    pub fn with_success_authority(mut self, authority: Arc<dyn JobSuccessAuthority>) -> Self {
+        self.success_authority = Some(authority);
         self
     }
 
@@ -405,6 +423,59 @@ impl DurableJobRunner {
             let request = request.clone();
             blocking("claim", move || store.claim(&work_id, &request)).await??
         };
+        self.drive_claim(claim, request.lease_ttl, operation).await
+    }
+
+    /// Drive exactly the lease established by an independently authorized
+    /// claim. Re-read the owned claim from the store before invoking effects.
+    pub async fn run_existing_claim<F, Fut>(
+        &self,
+        token: LeaseToken,
+        lease_ttl: SignedDuration,
+        operation: F,
+    ) -> Result<JobCompletion, DurableJobRunnerError>
+    where
+        F: FnOnce(JobClaim, CancelToken) -> (Arc<dyn ExecutionControl>, Fut),
+        Fut: Future<Output = JobOutcome> + Send,
+    {
+        let store = Arc::clone(&self.store);
+        let claim = blocking("validate existing claim", move || {
+            let held = store.hold_live_lease(&token)?;
+            let record = store.get(&token.work_id)?;
+            let lease = record
+                .lease
+                .ok_or_else(|| SessionStoreError::LeaseTokenMismatch {
+                    work_id: token.work_id.clone(),
+                })?;
+            if lease.ttl != lease_ttl {
+                return Err(SessionStoreError::LeaseTokenMismatch {
+                    work_id: token.work_id,
+                });
+            }
+            held.still_live()?;
+            Ok::<_, SessionStoreError>(JobClaim {
+                job: record.job,
+                scope: record.scope,
+                lease,
+                token,
+            })
+        })
+        .await??;
+        self.drive_claim(claim, lease_ttl, operation).await
+    }
+
+    async fn drive_claim<F, Fut>(
+        &self,
+        claim: JobClaim,
+        lease_ttl: SignedDuration,
+        operation: F,
+    ) -> Result<JobCompletion, DurableJobRunnerError>
+    where
+        F: FnOnce(JobClaim, CancelToken) -> (Arc<dyn ExecutionControl>, Fut),
+        Fut: Future<Output = JobOutcome> + Send,
+    {
+        let id = claim.job.id.clone();
+        let work_id = &id;
         let lease_token: LeaseToken = claim.token.clone();
         let mut lease_expires_at = claim.lease.expires_at;
         let scope = claim.scope.clone();
@@ -412,7 +483,7 @@ impl DurableJobRunner {
         info!(
             work_id = %work_id,
             epoch = lease_token.epoch,
-            ttl = %request.lease_ttl,
+            ttl = %lease_ttl,
             "durable job claimed"
         );
 
@@ -436,7 +507,7 @@ impl DurableJobRunner {
                     reason: "execution registration rejected".to_owned(),
                 };
                 if let Err(commit_error) = self
-                    .commit(work_id, &lease_token, failed, &scope, &kind)
+                    .commit(work_id, &lease_token, failed, &scope, &kind, &job_token)
                     .await
                 {
                     warn!(
@@ -455,9 +526,9 @@ impl DurableJobRunner {
             finished: false,
         };
 
-        let interval = heartbeat_interval(request.lease_ttl);
+        let interval = heartbeat_interval(lease_ttl);
         let retry_after = (interval / 4).max(MIN_HEARTBEAT_INTERVAL);
-        let lock_grace = contention_grace(request.lease_ttl);
+        let lock_grace = contention_grace(lease_ttl);
         let mut operation = std::pin::pin!(operation);
         let mut next_beat = tokio::time::Instant::now() + interval;
         let mut lost: Option<LeaseLoss> = None;
@@ -531,7 +602,7 @@ impl DurableJobRunner {
         };
 
         let commit = self
-            .commit(work_id, &lease_token, outcome, &scope, &kind)
+            .commit(work_id, &lease_token, outcome, &scope, &kind, &job_token)
             .await;
         let release = guard.finish();
 
@@ -661,21 +732,55 @@ impl DurableJobRunner {
         &self,
         work_id: &WorkId,
         token: &LeaseToken,
-        outcome: JobOutcome,
+        mut outcome: JobOutcome,
         scope: &JobScope,
         kind: &JobKind,
+        cancellation: &CancelToken,
     ) -> Result<JobCompletion, DurableJobRunnerError> {
         let mut attempt: u32 = 0;
         let completion = loop {
             let store = Arc::clone(&self.store);
             let target = work_id.clone();
-            let request = CompleteRequest {
-                token: token.clone(),
-                completed_at: Timestamp::now(),
-                outcome: outcome.clone(),
-            };
-            match blocking("complete", move || store.complete(&target, &request)).await? {
-                Ok(completion) => break completion,
+            let token = token.clone();
+            let candidate = outcome.clone();
+            let authority = self.success_authority.clone();
+            let success = matches!(&candidate, JobOutcome::Succeeded { .. });
+            let cancellation = cancellation.clone();
+            let attempt_result = blocking("complete", move || {
+                let request = || CompleteRequest {
+                    token: token.clone(),
+                    completed_at: Timestamp::now(),
+                    outcome: candidate,
+                };
+                let Some(guard) = authority else {
+                    return store.complete(&target, &request()).map(Some);
+                };
+                if !success {
+                    return complete_guarded_status(&store, &target, &request()).map(Some);
+                }
+                let mut result = None;
+                guard.with_current(
+                    &token,
+                    Box::new(|deadline| {
+                        result = Some(store.complete_checked(&target, &request(), |lease| {
+                            !cancellation.is_cancelled() && Timestamp::now() < lease.min(deadline)
+                        }));
+                    }),
+                );
+                match result {
+                    None | Some(Err(SessionStoreError::JobCompletionRefused { .. })) => Ok(None),
+                    Some(result) => result.map(Some),
+                }
+            })
+            .await?;
+            match attempt_result {
+                Ok(Some(completion)) => break completion,
+                Ok(None) => {
+                    // A refused result must stay refused across lock retries.
+                    outcome = JobOutcome::Blocked {
+                        reason: "job completion authority unavailable".to_owned(),
+                    };
+                }
                 Err(SessionStoreError::JobLockContended { .. })
                     if attempt < COMPLETE_CONTENTION_RETRIES =>
                 {
@@ -702,6 +807,16 @@ impl DurableJobRunner {
         }
         Ok(completion)
     }
+}
+
+// Even a redacted fallback needs the same live job lease through rename.
+// A refusal here must propagate, never retry as yet another blocked status.
+fn complete_guarded_status(
+    store: &JobStore,
+    target: &WorkId,
+    request: &CompleteRequest,
+) -> Result<JobCompletion, SessionStoreError> {
+    store.complete_checked(target, request, |lease| Timestamp::now() < lease)
 }
 
 // Runs one blocking store call on the blocking pool.
@@ -1170,6 +1285,116 @@ mod tests {
             contention_grace(SignedDuration::from_secs(-5)),
             SignedDuration::from_millis(10)
         );
+    }
+
+    #[test]
+    fn guarded_blocked_status_cannot_outlive_the_lease() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = JobStore::new(temp.path());
+        let mut job = record("guarded-blocked")?;
+        let started = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(-120))
+            .map_err(ctx("past claim time"))?;
+        job.job.created_at = started;
+        job.job.updated_at = started;
+        job.not_before = started;
+        job.submitted_at = started;
+        store.admit(&job).map_err(ctx("admit"))?;
+        let id = &job.job.id;
+        let claim = store.claim(id, &request(started)).map_err(ctx("claim"))?;
+        let before = store.get(id).map_err(ctx("before refusal"))?;
+        // Simulate a request prepared while live and stalled until after expiry.
+        let blocked = CompleteRequest {
+            token: claim.token,
+            completed_at: started,
+            outcome: JobOutcome::Blocked {
+                reason: "job completion authority unavailable".into(),
+            },
+        };
+        assert!(matches!(
+            complete_guarded_status(&store, id, &blocked),
+            Err(SessionStoreError::JobCompletionRefused { .. })
+        ));
+        assert_eq!(store.get(id).map_err(ctx("after refusal"))?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guarded_success_publishes_only_the_durable_outcome_once() -> TestResult {
+        struct Guard(Option<Timestamp>);
+        impl JobSuccessAuthority for Guard {
+            fn with_current(&self, _: &LeaseToken, publish: Box<dyn FnOnce(Timestamp) + '_>) {
+                if let Some(deadline) = self.0 {
+                    publish(deadline);
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct Published(std::sync::Mutex<Vec<CommittedJob>>);
+        impl JobOutbox for Published {
+            fn on_committed(&self, event: &CommittedJob) {
+                if let Ok(mut events) = self.0.lock() {
+                    events.push(event.clone());
+                }
+            }
+        }
+
+        for (deadline, cancel) in [
+            (None, false),
+            (Some(Timestamp::MIN), false),
+            (Some(Timestamp::MAX), true),
+            (Some(Timestamp::MAX), false),
+        ] {
+            let (_temp, store, runner, id) = runner("guarded-success")?;
+            let published = Arc::new(Published::default());
+            let runner = runner
+                .with_success_authority(Arc::new(Guard(deadline)))
+                .with_outbox(published.clone());
+            let request = request(Timestamp::now());
+            let claim = store.claim(&id, &request).map_err(ctx("claim"))?;
+            let drive = || {
+                runner.run_existing_claim(claim.token.clone(), request.lease_ttl, |_, token| {
+                    if cancel {
+                        token.cancel(CancelReason::User);
+                    }
+                    (FakeControl::new(), async {
+                        JobOutcome::Succeeded {
+                            result: serde_json::json!({"ok": true}),
+                        }
+                    })
+                })
+            };
+            let committed = drive().await.map_err(ctx("commit"))?;
+            if deadline == Some(Timestamp::MAX) && !cancel {
+                assert_eq!(
+                    committed.outcome,
+                    JobOutcome::Succeeded {
+                        result: serde_json::json!({"ok": true}),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    committed.outcome,
+                    JobOutcome::Blocked {
+                        reason: "job completion authority unavailable".into(),
+                    }
+                );
+            }
+            assert!(drive().await.is_err(), "a consumed claim cannot republish");
+            let stored = store.get(&id).map_err(ctx("read completion"))?;
+            assert_eq!(stored.completion.as_ref(), Some(&committed));
+            let events = published
+                .0
+                .lock()
+                .map_err(|_| TestError::Missing("outbox"))?;
+            assert_eq!(events.len(), 1);
+            let event = events.first().ok_or(TestError::Missing("commit"))?;
+            assert_eq!(event.completion, committed);
+            assert_eq!(event.token, claim.token);
+            assert!(runner.executions().is_empty());
+        }
+        Ok(())
     }
 
     #[tokio::test]

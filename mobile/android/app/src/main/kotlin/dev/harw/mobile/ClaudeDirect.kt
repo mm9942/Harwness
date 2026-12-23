@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,6 +24,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -35,12 +37,9 @@ import uniffi.harw_mobile_ffi.ProviderStore
 
 /** Id der Provider-Route, die `ClaudeLocal` im App-Home anlegt. */
 private const val CLAUDE_ROUTE = "claude"
-private const val CLAUDE_FAILED = "Die Claude-Anmeldung wurde nicht abgeschlossen. Versuche es erneut."
 
-private fun claudeError(error: Exception): String = when (error) {
-    is MobileException -> error.message ?: CLAUDE_FAILED
-    else -> CLAUDE_FAILED
-}
+private fun claudeError(context: Context, error: Exception): String =
+    (error as? MobileException)?.message ?: context.getString(R.string.provider_screen_claude_failed)
 
 /**
  * "Claude" im Standalone-Modus: Anmeldung mit dem Claude-Abo auf dem Telefon (Code aus dem Browser
@@ -70,7 +69,7 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
         try {
             reload()
         } catch (e: Exception) {
-            message = claudeError(e)
+            message = claudeError(context, e)
         }
     }
 
@@ -84,7 +83,7 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                 block()
                 reload()
             } catch (e: Exception) {
-                message = claudeError(e)
+                message = claudeError(context, e)
             }
             busy = false
         }
@@ -93,10 +92,9 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
     val linked = status?.linked == true
     Surface(tonalElevation = 2.dp, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Claude direkt", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.provider_screen_claude_title), style = MaterialTheme.typography.titleMedium)
             Text(
-                "Verbinde dein Claude-Abo direkt mit harw. Verfügbare Modelle und Nutzung richten sich nach deinem " +
-                    "Abo. Das Token bleibt verschlüsselt auf diesem Telefon.",
+                stringResource(R.string.provider_screen_claude_intro),
                 style = MaterialTheme.typography.bodyMedium,
             )
             message?.let { StatusMessage(it, error = true) }
@@ -104,14 +102,14 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
 
             val current = status
             if (current != null && linked) {
-                Text("Verbunden mit dem Claude-Abo.", style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.provider_screen_claude_connected), style = MaterialTheme.typography.bodyMedium)
                 if (current.active && current.model.isNotEmpty()) {
-                    Text("Aktives Modell: ${current.model}", color = MaterialTheme.colorScheme.primary)
+                    Text(stringResource(R.string.provider_screen_active_model, current.model), color = MaterialTheme.colorScheme.primary)
                 } else {
-                    Text("Noch kein Modell aktiv.", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.provider_screen_no_model_active), style = MaterialTheme.typography.labelMedium)
                 }
             } else if (current != null) {
-                Text("Nicht angemeldet.", style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.provider_screen_not_signed_in), style = MaterialTheme.typography.bodyMedium)
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -121,13 +119,19 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                         launchOp {
                             val url = withContext(Dispatchers.IO) { local.beginSignIn() }
                             if (openInBrowser(context, url)) {
-                                notice = "Browser geöffnet. Melde dich an und füge den angezeigten Code unten ein."
+                                notice = context.getString(R.string.provider_screen_claude_browser_code)
                             } else {
-                                message = "Kein Browser gefunden, der die Claude-Anmeldung öffnen könnte."
+                                message = context.getString(R.string.provider_screen_claude_no_browser)
                             }
                         }
                     },
-                ) { Text(if (linked) "Neu anmelden" else "Mit Claude anmelden") }
+                ) {
+                    Text(stringResource(if (linked) {
+                        R.string.provider_screen_sign_in_again
+                    } else {
+                        R.string.provider_screen_claude_sign_in
+                    }))
+                }
                 if (linked) {
                     OutlinedButton(
                         enabled = !busy,
@@ -136,13 +140,12 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                                 models = withContext(Dispatchers.IO) { local.listModels() }
                                 modelQuery = ""
                                 if (models.isEmpty()) {
-                                    notice = "Für dieses Konto sind aktuell keine Modelle verfügbar. " +
-                                        "Du kannst eine Modell-ID von Hand eintragen."
+                                    notice = context.getString(R.string.provider_screen_no_models)
                                 }
                             }
                         },
-                    ) { Text("Modelle laden") }
-                    TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text("Abmelden") }
+                    ) { Text(stringResource(R.string.provider_screen_load_models)) }
+                    TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text(stringResource(R.string.provider_screen_sign_out)) }
                 }
             }
 
@@ -150,7 +153,7 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                 OutlinedTextField(
                     value = pastedCode,
                     onValueChange = { pastedCode = it.trim().take(4096) },
-                    label = { Text("Code aus dem Browser") },
+                    label = { Text(stringResource(R.string.provider_screen_claude_code_label)) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
@@ -162,17 +165,17 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                         launchOp {
                             withContext(Dispatchers.IO) { local.completeSignIn(code) }
                             pastedCode = ""
-                            notice = "Claude ist verbunden. Wähle jetzt ein Modell."
+                            notice = context.getString(R.string.provider_screen_claude_connected_pick)
                         }
                     },
-                ) { Text("Anmeldung abschließen") }
+                ) { Text(stringResource(R.string.provider_screen_claude_complete)) }
             }
 
             if (!linked) {
                 OutlinedTextField(
                     value = pastedToken,
                     onValueChange = { pastedToken = it.trim().take(8192) },
-                    label = { Text("Oder Setup-Token einfügen (sk-ant-oat…)") },
+                    label = { Text(stringResource(R.string.provider_screen_claude_token_label)) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
@@ -184,10 +187,10 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                         launchOp {
                             withContext(Dispatchers.IO) { local.linkToken(token) }
                             pastedToken = ""
-                            notice = "Claude ist verbunden. Wähle jetzt ein Modell."
+                            notice = context.getString(R.string.provider_screen_claude_connected_pick)
                         }
                     },
-                ) { Text("Token speichern") }
+                ) { Text(stringResource(R.string.provider_screen_claude_save_token)) }
             }
 
             if (linked) {
@@ -200,20 +203,20 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                     onPick = { id ->
                         launchOp {
                             withContext(Dispatchers.IO) { providers.activateRoute(CLAUDE_ROUTE, id) }
-                            notice = "Modell $id ist aktiv."
+                            notice = context.getString(R.string.provider_screen_model_is_active, id)
                         }
                     },
                 )
             }
-            TextButton(onClick = onOpenConnection) { Text("Stattdessen mit Rechner verbinden") }
+            TextButton(onClick = onOpenConnection) { Text(stringResource(R.string.provider_screen_connect_computer_instead)) }
         }
     }
 
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Von Claude abmelden?") },
-            text = { Text("Das Token wird von diesem Telefon gelöscht. Widerrufen kannst du es in deinen Claude-Kontoeinstellungen.") },
+            title = { Text(stringResource(R.string.provider_screen_claude_sign_out_title)) },
+            text = { Text(stringResource(R.string.provider_screen_claude_sign_out_body)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -221,12 +224,12 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                         launchOp {
                             withContext(Dispatchers.IO) { local.unlink() }
                             models = emptyList()
-                            notice = "Auf diesem Telefon abgemeldet."
+                            notice = context.getString(R.string.provider_screen_signed_out_here)
                         }
                     },
-                ) { Text("Abmelden") }
+                ) { Text(stringResource(R.string.provider_screen_sign_out)) }
             },
-            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

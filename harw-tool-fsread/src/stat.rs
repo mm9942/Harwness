@@ -129,6 +129,7 @@ pub fn run(root: &Path, args: &StatArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "fsread.stat",
     description = "Shows file metadata like stat: type, size, permissions (octal and rwx), uid/gid with names, atime/mtime/ctime, inode, link count, blocks, device; follow=true is -L (only targets inside the workspace). Use when you need exact metadata of up to 64 paths instead of running stat. Returns JSON {results:[{path, ok, type, size, mode, owner, mtime, ...}], failed}. Symlinks are described, not followed, unless follow is set.",
+    model_description = "Reports metadata (type, size, mode, owner, timestamps, inode and blocks) for up to 64 workspace paths. Describes symlinks unless follow is set. Targets stay in the workspace.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"

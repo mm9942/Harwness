@@ -253,6 +253,49 @@ pub fn child_agent_launch(
     })
 }
 
+/// Prepares a broker worker with verified no-network confinement. The
+/// legacy child route has a different trust model and is never a fallback.
+///
+/// # Errors
+/// A dedicated workspace or a Bubblewrap backend is unavailable.
+#[cfg(target_os = "linux")]
+pub fn isolated_worker_launch(
+    manager: &crate::JobManager,
+    mut job: PreparedJob,
+    workspace_root: &Path,
+) -> Result<PreparedLaunch, String> {
+    let root = workspace_root
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !root.is_dir() || root == Path::new("/") {
+        return Err("isolated worker requires a dedicated workspace".to_owned());
+    }
+    let profile = SandboxProfileName::NoNetwork;
+    let backend = manager
+        .workspace_backend_with_job_cgroup(profile)
+        .filter(|backend| *backend == harw_command::BackendKind::BwrapTrampoline)
+        .ok_or(
+            "isolated worker requires Bubblewrap with write confinement and a delegated cgroup",
+        )?;
+    job.command.current_dir(&root);
+    job.executed_on_host = false;
+    let mut sandbox = WorkspaceSandbox::new(root, profile, SandboxRequirement::Required);
+    sandbox.requires_job_cgroup = true;
+    sandbox.write_scope = Some(
+        harw_command::JobWriteScope::new(Vec::<std::path::PathBuf>::new())
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(PreparedLaunch {
+        job,
+        warnings: Vec::new(),
+        sandboxed: Some(SandboxedLaunch::new(
+            sandbox,
+            ResourceRequest::default(),
+            backend,
+        )),
+    })
+}
+
 /// Startet `/bin/sh -c <command>` direkt auf dem Host in eigener
 /// Prozessgruppe — **nur für Tests**, ohne Freigabe und ohne Sandbox.
 #[cfg(test)]

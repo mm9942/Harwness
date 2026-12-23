@@ -126,6 +126,42 @@ pub(crate) struct CredentialPool<T> {
     cooldown: Duration,
 }
 
+/// Validate every configured processor before any candidate can resolve a
+/// secret. Auxiliary headers and identity grants belong only to the base
+/// origin. Distinct HTTPS failover requires a distinct credential.
+pub(crate) fn validate_routes(
+    auth: &AuthConfig,
+    provider_name: &str,
+    provider: &harw_config::ProviderToml,
+) -> HttpProviderResult<()> {
+    let entries = auth.credential_pool_ordered(provider_name);
+    for (index, entry) in entries.iter().enumerate() {
+        let url = entry.base_url.as_deref().unwrap_or(&provider.base_url);
+        crate::validate_endpoint_with(url, provider.allow_insecure_lan)?;
+        let alternate = !crate::same_origin(url, &provider.base_url);
+        let unsafe_alternate = alternate
+            && (!harw_sandbox::EgressUrl::parse(url)
+                .is_ok_and(|parsed| parsed.is_https() && !parsed.host().is_loopback())
+                || provider.gateway_identity_headers
+                || !provider.headers.is_empty()
+                || provider.auth.as_ref() == Some(&entry.secret));
+        if unsafe_alternate
+            || entries[..index].iter().any(|previous| {
+                previous.secret == entry.secret
+                    && !crate::same_origin(
+                        previous.base_url.as_deref().unwrap_or(&provider.base_url),
+                        url,
+                    )
+            })
+        {
+            return Err(crate::HttpProviderError::Decode(
+                "unapproved credential pool origin".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<T> CredentialPool<T> {
     /// Löst `auth.credential_pool[provider_name]` auf und baut daraus einen
     /// [`CredentialPool`].
@@ -176,16 +212,20 @@ impl<T> CredentialPool<T> {
             // dem Wechsel auf die API-Route) darf den Start nicht blockieren:
             // Pool-Einträge sind Failover, das primäre Credential wird vom
             // Aufrufer separat und hart aufgelöst. Geloggt werden nur
-            // Provider, Index/Label und der Fehlergrund — nie ein Secret.
-            let resolved = crate::resolve_secret(&entry.secret, sources).and_then(&build);
+            // Provider und Index.
+            // The external CLI credential exception checks the exact receiving
+            // origin, even when it differs from the primary provider URL.
+            let scoped = crate::SecretSources {
+                endpoint: entry.base_url.as_deref().or(sources.endpoint),
+                ..sources
+            };
+            let resolved = crate::resolve_secret(&entry.secret, scoped).and_then(&build);
             let value = match resolved {
                 Ok(value) => value,
-                Err(error) => {
+                Err(_) => {
                     tracing::warn!(
                         provider = provider_name,
                         entry = index,
-                        label = entry.label.as_deref().unwrap_or(""),
-                        reason = %error,
                         "credential_pool.entry_skipped: nicht auflösbarer Failover-Eintrag \
                          übersprungen; entferne ihn aus credential_pool.{provider_name} in \
                          auth.toml oder führe `harw onboard` erneut aus"

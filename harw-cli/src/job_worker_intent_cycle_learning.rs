@@ -6,8 +6,8 @@
 //!
 //! The intent-cycle driver commits typed, text-free
 //! [`RunObservationV1`]s into the record's outbox together with the step's
-//! checkpoint. [`drain_cycle_observations`] reads the pending ones and turns
-//! every *learnable* failure category into one deterministic project
+//! checkpoint. [`drain_cycle_observations_with`] reads the pending ones and
+//! turns every *learnable* failure category into one deterministic project
 //! [`FactType::Pitfall`] fact. The fact text is built from enum names and
 //! ids only (never from anything a model or an executor wrote), runs through
 //! the learning gate, and is written under the project memories root the job
@@ -64,7 +64,7 @@
 //!   [`CycleStore::pending_observations`] takes the claim's [`LeaseToken`]
 //!   and refuses, *before* any payload leaves the store, unless the record
 //!   belongs to `token.work_id` and is fenced under `token.epoch`. On a
-//!   refusal [`drain_cycle_observations`] returns without opening the
+//!   refusal [`drain_cycle_observations_with`] returns without opening the
 //!   project memories, writing or acknowledging anything, so a superseded
 //!   epoch or another job's lease can never copy the current owner's
 //!   observations into memory.
@@ -105,6 +105,7 @@ use harw_knowledge::learning_recall::{
 use harw_memory::facts::{Fact, FactScope, FactStore, FactType, slugify};
 use harw_memory::learning_gate::{GateVerdict, screen};
 use harw_memory::types::Timestamp;
+use harw_memory::{MemoryError, OriginLabel};
 use harw_plan_bridge::intent_cycle::is_prompt_safe_char;
 use harw_plan_bridge::{CycleStore, DeliveryState, ObservationCategory, RunObservationV1};
 use serde::{Deserialize, Serialize};
@@ -143,7 +144,7 @@ const MAX_FACT_NAME_CHARS: usize = 60;
 /// Hex characters of the dedupe-key hash that end every fact name.
 const NAME_HASH_HEX_CHARS: usize = 12;
 
-/// What one [`drain_cycle_observations`] call did.
+/// What one [`drain_cycle_observations_with`] call did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct DrainReport {
     /// Outbox entries acknowledged (removed): screened and non-learnable ones
@@ -407,9 +408,11 @@ fn accepted_fact(observation: &RunObservationV1, now: Timestamp) -> Option<Fact>
 ///    ([`CycleStore::decide_observations`]); a refusal ends the drain with
 ///    nothing accepted, acknowledged or written.
 /// 3. If there is something to materialise, [`FactScope::Project`] under
-///    `learning_root` is opened and every accepted fact is written
-///    (idempotently: the name derives from the dedupe key). A write that
-///    fails is logged; its entry stays accepted (`pending_materialization`).
+///    `learning_root` is opened and every accepted fact is written with the
+///    label `origin` (idempotently: the name derives from the dedupe key).
+///    `allowed` is asked before opening and before each write; a refusal ends
+///    the writing. A write that fails is logged. In both cases the entries
+///    stay accepted (`pending_materialization`).
 /// 4. Exactly the entries whose fact was written are acknowledged.
 ///
 /// The global scope is never opened.
@@ -418,15 +421,17 @@ fn accepted_fact(observation: &RunObservationV1, now: Timestamp) -> Option<Fact>
 /// The lease does not own the record (stale epoch, another job, not yet
 /// rebound), is not live, or the pending list cannot be read, or the
 /// decision is refused: nothing is accepted, acknowledged or written. The
-/// project memories cannot be opened: the accepted entries stay accepted,
-/// no fact is written. The final acknowledgement is refused or fails: the
-/// facts are durable, their entries stay accepted and the next drain
-/// rewrites the same files before acknowledging them.
-pub(super) fn drain_cycle_observations(
+/// project memories cannot be opened or `allowed` refuses that: the accepted
+/// entries stay accepted, no fact is written. The final acknowledgement is
+/// refused or fails: the facts are durable, their entries stay accepted and
+/// the next drain rewrites the same files before acknowledging them.
+pub(super) fn drain_cycle_observations_with(
     store: &CycleStore,
     cycle_id: &str,
     token: &LeaseToken,
     learning_root: &Path,
+    origin: Option<OriginLabel>,
+    allowed: &dyn Fn() -> Result<(), String>,
 ) -> Result<DrainReport, String> {
     // Read under the lease: a stale, foreign or dead lease gets an error,
     // never a payload.
@@ -512,19 +517,35 @@ pub(super) fn drain_cycle_observations(
         return Ok(report);
     }
     // Phase 2, materialise the accepted lessons idempotently.
-    let project = FactStore::open(learning_root, FactScope::Project).map_err(|error| {
+    let unopened = |reason: String| {
         format!(
-            "open project memories: {error}; {} accepted lessons stay pending",
+            "open project memories: {reason}; {} accepted lessons stay pending",
             lessons.len()
         )
-    })?;
+    };
+    // Before opening: the store creates its directory.
+    allowed().map_err(&unopened)?;
+    let project = FactStore::open(learning_root, FactScope::Project)
+        .map_err(|error| unopened(storage_error(&error)))?;
+    let project = match origin {
+        Some(origin) => project.with_origin(origin),
+        None => project,
+    };
     let mut durable: Vec<String> = Vec::with_capacity(lessons.len());
     for (key, fact) in &lessons {
+        if let Err(reason) = allowed() {
+            tracing::warn!(
+                cycle_id,
+                reason = %reason,
+                "intent cycle lessons may not be written any more; they stay accepted"
+            );
+            break;
+        }
         match project.write(fact) {
             Ok(()) => durable.push(key.clone()),
             Err(error) => tracing::warn!(
                 cycle_id,
-                error = %error,
+                error = %storage_error(&error),
                 "intent cycle lesson could not be written; it stays accepted for the next drain"
             ),
         }
@@ -544,6 +565,25 @@ pub(super) fn drain_cycle_observations(
             )
         })?;
     Ok(report)
+}
+
+/// [`drain_cycle_observations_with`] without a label and without a check.
+#[cfg(test)]
+fn drain_cycle_observations(
+    store: &CycleStore,
+    cycle_id: &str,
+    token: &LeaseToken,
+    learning_root: &Path,
+) -> Result<DrainReport, String> {
+    drain_cycle_observations_with(store, cycle_id, token, learning_root, None, &|| Ok(()))
+}
+
+/// A memory store failure without its path, which can name a project part.
+fn storage_error(error: &MemoryError) -> String {
+    match error {
+        MemoryError::Io { source, .. } => source.kind().to_string(),
+        _ => "the stored memories are not usable".to_owned(),
+    }
 }
 
 /// Lowercase words of at least [`MIN_KEYWORD_CHARS`] characters, de-duplicated,
@@ -636,7 +676,7 @@ fn ranked_lessons(facts: Vec<Fact>, words: &[String]) -> Vec<Fact> {
 }
 
 /// Lesson lines for the next proposer prompt: project pitfalls written by
-/// [`drain_cycle_observations`] that match the keywords of `objective`.
+/// [`drain_cycle_observations_with`] that match the keywords of `objective`.
 ///
 /// At most [`MAX_RECALL_TOP_K`] lines within [`MAX_RECALL_TOKENS`] estimated
 /// tokens, best match first, each a single printable line of at most
@@ -654,7 +694,7 @@ pub(super) fn lesson_lines(learning_root: &Path, objective: &str, now_unix: i64)
     let store = match FactStore::open(learning_root, FactScope::Project) {
         Ok(store) => store,
         Err(error) => {
-            tracing::warn!(error = %error, "intent cycle lessons: project memories unavailable");
+            tracing::warn!(error = %storage_error(&error), "intent cycle lessons: project memories unavailable");
             return Vec::new();
         }
     };
@@ -663,7 +703,7 @@ pub(super) fn lesson_lines(learning_root: &Path, objective: &str, now_unix: i64)
     let facts = match store.list() {
         Ok(facts) => facts,
         Err(error) => {
-            tracing::warn!(error = %error, "intent cycle lessons: project memories unreadable");
+            tracing::warn!(error = %storage_error(&error), "intent cycle lessons: project memories unreadable");
             return Vec::new();
         }
     };
@@ -1846,6 +1886,75 @@ mod tests {
         );
         assert_eq!(fact_files(&fx.learning_root)?.len(), 2);
         assert!(pending_keys(&fx)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_lessons_accepted_and_written_ones_carry_the_label() -> TestResult {
+        let fx = fixture(&TWO_LEARNABLE)?;
+        let label = OriginLabel::Project(
+            harw_memory::ProjectId::parse(&"a".repeat(32)).map_err(ctx("project id"))?,
+        );
+        let drain_while = |allowed: &dyn Fn() -> Result<(), String>| {
+            drain_cycle_observations_with(
+                &fx.store,
+                CYCLE_ID,
+                &fx.token,
+                &fx.learning_root,
+                Some(label.clone()),
+                allowed,
+            )
+        };
+
+        // Refused before the project memories are opened: nothing is created.
+        let refused = drain_while(&|| Err("not allowed any more".to_owned()));
+        let Err(reason) = refused else {
+            return Err(TestError::Missing("a refused drain fails"));
+        };
+        assert!(
+            reason.contains("not allowed any more")
+                && reason.contains("2 accepted lessons stay pending"),
+            "{reason}"
+        );
+        assert!(!fx.learning_root.exists());
+        assert_eq!(entry_states(&fx)?, vec![DeliveryState::Accepted; 2]);
+
+        // Refused between two writes: the first lesson is durable, the second
+        // stays accepted.
+        let asked = AtomicUsize::new(0);
+        let report = drain_while(&|| {
+            if asked.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err("not allowed any more".to_owned())
+            }
+        })
+        .map_err(TestError::Unexpected)?;
+        assert_eq!(
+            report,
+            DrainReport {
+                acked: 1,
+                written: 1,
+                screened_out: 0,
+                pending_materialization: 1
+            }
+        );
+        assert_eq!(fact_files(&fx.learning_root)?.len(), 1);
+        assert_eq!(entry_states(&fx)?, vec![DeliveryState::Accepted]);
+
+        let report = drain_while(&|| Ok(())).map_err(TestError::Unexpected)?;
+        assert_eq!(report.written, 1);
+        let facts = FactStore::open(&fx.learning_root, FactScope::Project)
+            .map_err(ctx("open facts"))?
+            .with_origin(label.clone());
+        let stored = facts.list().map_err(ctx("list facts"))?;
+        assert_eq!(stored.len(), 2);
+        for fact in &stored {
+            assert_eq!(
+                facts.origin_of(fact, |_| false),
+                harw_memory::Origin::from(&label)
+            );
+        }
         Ok(())
     }
 

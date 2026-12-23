@@ -144,7 +144,9 @@
 //! # Fehler
 //! [`crate::error::WardenBinError::LandlockUnavailable`], siehe oben.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, doc))]
+use std::path::PathBuf;
 
 use landlock::{
     ABI, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, PathFdError,
@@ -156,13 +158,16 @@ use crate::isolation::SandboxNeeds;
 
 /// Bibliotheks- und Laderverzeichnisse, die `nft` (und sein dynamischer
 /// Lader) zum Start lesen bzw. ausführen muss; fehlende werden übersprungen.
+#[cfg(any(test, doc))]
 const LIBRARY_DIRS: [&str; 4] = ["/usr/lib", "/lib", "/lib64", "/usr/lib64"];
 
 /// Cache des dynamischen Laders (`ld.so`), nur lesend.
+#[cfg(any(test, doc))]
 const LD_SO_CACHE: &str = "/etc/ld.so.cache";
 
 /// Mögliche Konfigurationspfade von nftables, nur lesend; fehlende werden
 /// übersprungen.
+#[cfg(any(test, doc))]
 const NFTABLES_CONFIG_PATHS: [&str; 3] = ["/etc/nftables.conf", "/etc/nftables", "/etc/nftables.d"];
 
 /// Zählt die Pfade auf, auf die dieser Prozess zusätzlich zur cgroup-Wurzel
@@ -186,6 +191,7 @@ const NFTABLES_CONFIG_PATHS: [&str; 3] = ["/etc/nftables.conf", "/etc/nftables",
 ///
 /// # Returns
 /// Die Kandidatenliste in obiger Reihenfolge, ohne Duplikate.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn read_exec_paths(nft_binary: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> =

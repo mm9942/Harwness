@@ -3,6 +3,8 @@ package dev.harw.mobile
 import android.app.Application
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private const val FrameBytes = 89
 private const val SnapshotBytes = 256 * 1024 + 9 * 128 + 56
@@ -220,6 +222,11 @@ internal class AndroidUiaRoomPinNative private constructor(
         val library: (Long, Int, Int, ByteBuffer) -> Long,
         val memory: (Long, Long, Long, Int, Int, ByteBuffer) -> Long,
         val cloudWork: (Long, String, String, Int, ByteBuffer) -> Long,
+        val selectUia: (Long, String) -> Long,
+        val segment: (Long) -> Long,
+        val readSegment: (Long, Int, ByteBuffer) -> Long,
+        val continueRoom: (Long, Int) -> Long,
+        val book: (Long, Int, Long, Int, ByteBuffer) -> Long,
     )
 
     private fun bindRoomCalls(): RoomCalls {
@@ -246,6 +253,15 @@ internal class AndroidUiaRoomPinNative private constructor(
             memory = { handle, roomRevision, memoryRevision, ordinal, operation, frame ->
                 memoryNative(handle, most, least, generation, roomRevision, memoryRevision, ordinal, operation, frame)
             },
+            selectUia = { handle, uiaId -> selectUiaRoomNative(app, handle, most, least, generation, uiaId) },
+            segment = { handle -> uiaSegmentNative(handle, most, least, generation) },
+            readSegment = { handle, segment, frame ->
+                readUiaSegmentNative(handle, most, least, generation, segment, frame)
+            },
+            continueRoom = { handle, expected -> continueUiaRoomNative(handle, most, least, generation, expected) },
+            book = { handle, operation, expectedRevision, length, frame ->
+                uiaBookNative(handle, most, least, generation, operation, expectedRevision, length, frame)
+            },
         )
     }
 
@@ -259,6 +275,7 @@ internal class AndroidUiaRoomPinNative private constructor(
         // Not a read handle: native removes it from the reader registry before
         // installing it here. This exact pair can only address native Stop.
         private var parkedAttempt: ParkedRoomAttempt? = null
+        private var uiaSelected = false
 
         override fun library(): AndroidPrivateLibraryPort? = synchronized(this) {
             if (token == 0L) return@synchronized null
@@ -294,10 +311,67 @@ internal class AndroidUiaRoomPinNative private constructor(
             }
         }
 
+        override fun book(): LocalUiaBookPort? = synchronized(this) {
+            if (token == 0L || !uiaSelected) return@synchronized null
+            object : LocalUiaBookPort {
+                override suspend fun read(): LocalUiaBookResult = bookCall(0L, null)
+
+                override suspend fun replace(
+                    expectedRevision: Long, entries: List<LocalUiaBookEntry>,
+                ): LocalUiaBookResult = bookCall(expectedRevision, entries)
+            }
+        }
+
+        /** Reads without [entries], otherwise replaces all of them once. */
+        private suspend fun bookCall(
+            expectedRevision: Long, entries: List<LocalUiaBookEntry>?,
+        ): LocalUiaBookResult = withContext(Dispatchers.IO) {
+            val owned = tokenNow()
+            if (owned == 0L) return@withContext LocalUiaBookResult.Locked
+            fun failure(code: Long): LocalUiaBookResult = when {
+                tokenNow() != owned || code == -1L -> LocalUiaBookResult.Locked
+                code == -8L -> LocalUiaBookResult.Changed
+                code == -9L -> LocalUiaBookResult.Limit
+                else -> LocalUiaBookResult.Unavailable
+            }
+            val frame = ByteBuffer.allocateDirect(LocalUiaBookFrameBytes).order(ByteOrder.BIG_ENDIAN)
+            try {
+                val status = if (entries == null) calls.book(owned, 0, 0L, 0, frame) else {
+                    // No stored book has such a revision.
+                    if (expectedRevision <= 0L) return@withContext failure(-8L)
+                    val segment = calls.segment(owned)
+                    if (segment !in 0L until Int.MAX_VALUE.toLong()) return@withContext failure(segment)
+                    val length = encodeLocalUiaBook(frame, expectedRevision, segment.toInt() + 1, entries)
+                        ?: return@withContext failure(-9L)
+                    calls.book(owned, 1, expectedRevision, length, frame)
+                }
+                if (tokenNow() != owned || status !in 0L..LocalUiaBookFrameBytes.toLong()) failure(status)
+                else decodeLocalUiaBook(frame, status.toInt()) ?: LocalUiaBookResult.Unavailable
+            } catch (_: LinkageError) {
+                failure(-2L)
+            } catch (_: Exception) {
+                failure(-2L)
+            } finally { wipeRoomFrame(frame) }
+        }
+
         private fun tokenNow(): Long = synchronized(this) { token }
 
+        override fun selectUia(uiaId: String): Long {
+            val owned = synchronized(this) {
+                if (token == 0L) return -1L
+                // The connection reads at once; the room must not change under it.
+                if (connection != null) return -2L
+                token
+            }
+            val code = calls.selectUia(owned, uiaId)
+            return synchronized(this) {
+                if (token != owned) -1L else code.also { if (it == 1L) uiaSelected = true }
+            }
+        }
+
         override fun chat(): UiaRoomChatConnection? = synchronized(this) {
-            if (token == 0L) null else connection ?: UiaRoomChatConnection(this, vaultScope = scope).also { connection = it }
+            if (token == 0L) null else connection
+                ?: UiaRoomChatConnection(this, vaultScope = scope, uiaRoom = uiaSelected).also { connection = it }
         }
 
         override fun revoke() {
@@ -320,12 +394,29 @@ internal class AndroidUiaRoomPinNative private constructor(
             }
         }
 
-        override fun snapshot(): UiaNativeRead {
+        override fun snapshot(): UiaNativeRead = readRoom(calls.read)
+
+        override fun readSegment(segment: Int): UiaNativeRead =
+            readRoom { owned, frame -> calls.readSegment(owned, segment, frame) }
+
+        override fun segment(): Long = guarded(calls.segment)
+
+        override fun continueRoom(expectedSegment: Int): Long =
+            guarded { owned -> calls.continueRoom(owned, expectedSegment) }
+
+        private inline fun guarded(call: (Long) -> Long): Long {
+            val owned = tokenNow()
+            if (owned == 0L) return -1L
+            val result = call(owned)
+            return if (tokenNow() == owned) result else -1L
+        }
+
+        private fun readRoom(read: (Long, ByteBuffer) -> Long): UiaNativeRead {
             val owned = tokenNow()
             if (owned == 0L) return UiaNativeRead.Failure(-1L)
             val frame = ByteBuffer.allocateDirect(SnapshotBytes).order(ByteOrder.BIG_ENDIAN)
             try {
-                val count = calls.read(owned, frame)
+                val count = read(owned, frame)
                 if (tokenNow() != owned) return UiaNativeRead.Failure(-1L)
                 if (count !in 55L..SnapshotBytes.toLong()) return UiaNativeRead.Failure(count)
                 frame.limit(count.toInt())
@@ -458,12 +549,14 @@ internal class AndroidUiaRoomPinNative private constructor(
             return true
         }
 
-        override fun cancel(attempt: Long) = synchronized(this) {
+        override fun cancel(attempt: Long): Boolean = synchronized(this) {
             val owned = token
             val hidden = parkedAttempt
-            if (owned > 0L) calls.cancel(owned, attempt)
-            else if (hidden != null && hidden.attempt == attempt) calls.cancelParked(hidden.handle, attempt)
-            Unit
+            when {
+                owned > 0L -> calls.cancel(owned, attempt) == 1L
+                hidden != null && hidden.attempt == attempt -> calls.cancelParked(hidden.handle, attempt) == 1L
+                else -> false
+            }
         }
     }
 
@@ -477,6 +570,25 @@ internal class AndroidUiaRoomPinNative private constructor(
             bytes.decodeToString(throwOnInvalidSequence = true)
         } finally { bytes.fill(0) }
     }
+
+    private external fun selectUiaRoomNative(
+        app: Application, token: Long, most: Long, least: Long, generation: Long, uiaId: String,
+    ): Long
+
+    private external fun uiaSegmentNative(token: Long, most: Long, least: Long, generation: Long): Long
+
+    private external fun readUiaSegmentNative(
+        token: Long, most: Long, least: Long, generation: Long, segment: Int, frame: ByteBuffer,
+    ): Long
+
+    private external fun continueUiaRoomNative(
+        token: Long, most: Long, least: Long, generation: Long, expectedSegment: Int,
+    ): Long
+
+    private external fun uiaBookNative(
+        token: Long, most: Long, least: Long, generation: Long,
+        operation: Int, expectedRevision: Long, length: Int, frame: ByteBuffer,
+    ): Long
 
     private external fun cloudWorkNative(
         app: Application, token: Long, most: Long, least: Long, generation: Long,

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_turn_purpose">Zweck: %1$s</string>
+    <string name="uia_turn_restriction">Einschränkung: %1$s</string>
+    <string name="uia_turn_applied">Angewendet: %1$s</string>
+    <string name="uia_turn_unsupported">Diese Verbindung wendet Zweck und Einschränkung nicht an. Setze beides zurück, um zu senden.</string>
+    <string name="uia_turn_purpose_research">Recherchieren</string>
+    <string name="uia_turn_purpose_recall">Früheres abrufen</string>
+    <string name="uia_turn_purpose_execute">Etwas erledigen</string>
+    <string name="uia_turn_purpose_follow_up">Daran anknüpfen</string>
+</resources>

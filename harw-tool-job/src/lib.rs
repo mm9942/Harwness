@@ -113,6 +113,8 @@ pub use freeze::{
 pub use freeze::{CgroupFreezer, MarkerDirHolds};
 pub use launcher::{JobLauncher, LaunchFuture, PreparedJob, ShellJobLauncher};
 pub use logs::{LogQuery, LogSlice};
+#[cfg(target_os = "linux")]
+pub use manager::WorkerProcessBinding;
 pub use manager::{
     Caller, DEFAULT_MAX_PIPED_LINE_BYTES, DetachSummary, JobError, JobManager, JobManagerConfig,
     JobOrigin, PipedJob, PipedLineError, StartRequest, SuspendOutcome, SuspendTransition,

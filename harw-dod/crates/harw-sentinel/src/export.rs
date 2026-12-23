@@ -52,7 +52,12 @@
 //!   be rendered safely (PL-100 WP0.9): the scope is then withheld instead of
 //!   silently dropped;
 //! - `evidence_card` (optional, [`EvidenceCard`]): a small summary of the
-//!   triggering events, at most [`MAX_EVIDENCE_CARD_BYTES`] serialized.
+//!   triggering events, at most [`MAX_EVIDENCE_CARD_BYTES`] serialized;
+//! - `origin` (optional, [`ExportOrigin`], always the last field): sensor,
+//!   listener endpoint and process that **all** matching events share, also
+//!   without `dispatch`. It is display evidence, is not covered by
+//!   `record_digest` and is dropped first when the line would exceed
+//!   [`MAX_LINE_BYTES`]. It does not change `schema_version`.
 //!
 //! Die Feldtypen sind dieselben, die der Hub deserialisiert:
 //! [`harw_types::FindingId`], [`harw_types::HostId`],
@@ -68,7 +73,9 @@
 //! [`MAX_SUMMARY_BYTES`] Bytes), `scope` über [`sanitize_scope`] (wird nie
 //! umgeschrieben, nur zurückgehalten) und jede Zeichenkette der
 //! `evidence_card` über `harw_untrusted_text::escape_line`. Unsichtbare und
-//! steuernde Zeichen erscheinen als sichtbares `\u{…}`.
+//! steuernde Zeichen erscheinen als sichtbares `\u{…}`. `origin` trägt nur
+//! typisierte Werte, einen geprüften Sensornamen und einen escapten
+//! Programmnamen; keiner dieser Werte steht in einer Logzeile.
 //!
 //! # Datei
 //! - geöffnet mit `O_APPEND | O_CREAT`, neu angelegt mit Modus
@@ -76,6 +83,14 @@
 //!   Modus wird auf höchstens `0640` verengt,
 //! - kein Symlink, keine Nicht-Datei am Zielpfad (sonst Schreibfehler),
 //! - jede Zeile geht in einem einzigen `write_all` hinaus,
+//! - bei jedem Öffnen wird das Dateiende geprüft: eine begonnene letzte
+//!   Zeile (Absturz, voller Datenträger) wird auf das Ende der letzten
+//!   vollständigen Zeile zurückgeschnitten; geht das nicht oder ist der Rest
+//!   nicht als eigene Zeile erkennbar, trennt ihn ein Zeilenumbruch von der
+//!   nächsten Zeile,
+//! - vollständige Zeilen werden dabei nie entfernt (fehlt nur der
+//!   Umbruch, wird er ergänzt); Schäden mitten in älteren Dateien bleiben
+//!   unangetastet,
 //! - Rotation: würde eine Zeile die Datei über [`MAX_EXPORT_BYTES`]
 //!   (16 MiB) wachsen lassen, wird sie nach `<pfad>.1` umbenannt (ein
 //!   älteres `.1` wird ersetzt) und neu angelegt.
@@ -83,8 +98,12 @@
 //! # Fehler
 //! Ein Schreib-, Öffnungs- oder Rotationsfehler bricht den Sentinel nie ab:
 //! er wird gezählt ([`FindingsExporter::failures`] und der Zähler
-//! [`FINDINGS_EXPORT_FAILURE_TOTAL`]) und per `tracing::warn!` gemeldet; die
-//! nächste Zeile versucht die Datei neu zu öffnen.
+//! [`FINDINGS_EXPORT_FAILURE_TOTAL`]) und per `tracing::warn!` gemeldet (die
+//! erste Störung, dann höchstens stündlich eine Anzahl, dann das Ende; der
+//! Pfad nur auf `debug`); die nächste Zeile versucht die Datei neu zu öffnen.
+//! Was eine gescheiterte Zeile schon in die Datei geschrieben hat, wird sofort
+//! zurückgeschnitten. Sie wird nicht nachgeholt: die Lücke in `seq` und
+//! [`FindingsExporter::lost`] zeigen den Verlust.
 //!
 //! # Nebenläufigkeit
 //! [`FindingsExporter`] lebt ausschließlich im Sammelthread (`&mut self`),
@@ -102,12 +121,15 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use harw_dod_rules::{Finding, FindingKind, RuleChecked};
-use harw_dod_signals::{EventKind, Hardness, SecurityEvent, Severity};
+use harw_dod_signals::{
+    EventKind, Hardness, ListenerOwner, ListenerTransport, SecurityEvent, Severity,
+};
 use harw_observe::{MetricValue, TelemetrySink};
 use harw_types::{ContentDigest, FindingId, HostId, ImpactSeverity};
 use harw_untrusted_text::{escape_line, is_clean};
@@ -115,10 +137,15 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::findings::event_kind_label;
+use crate::log_gate::{LogGate, LogStep};
 use crate::throttle::ThrottleStamp;
 
 /// Größenschwelle, ab der die Exportdatei nach `<pfad>.1` rotiert wird.
 pub const MAX_EXPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// So weit vor dem Dateiende wird der Anfang einer begonnenen Zeile gesucht
+/// ([`seal_tail`]); die Leser nehmen Zeilen bis 16 KiB an.
+const MAX_TORN_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Längste exportierte `summary` in Bytes (UTF-8, Escapes und `…`
 /// eingerechnet).
@@ -142,6 +169,8 @@ pub const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 /// PL-100 WP0.12 fields. Every change is additive (see the module
 /// documentation).
 pub const EXPORT_SCHEMA_VERSION: u32 = 3;
+/// v4 adds complete dispatch attribution; otherwise the writer keeps v3.
+pub const DISPATCH_SCHEMA_VERSION: u32 = 4;
 
 /// Longest exported `scope` (cgroup path) in bytes; a longer value is
 /// withheld (`scope_obfuscated`) rather than truncated, because a cut path
@@ -204,6 +233,20 @@ struct ExportLine<'a> {
     scope_obfuscated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence_card: Option<&'a EvidenceCard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispatch: Option<&'a DispatchOrigin>,
+    /// Only present for complete probe-attributed, resolved cgroup records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_boot: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_digest: Option<ContentDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener_history_digest: Option<ContentDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
+    /// Immer das letzte Feld; fällt zuerst weg ([`MAX_LINE_BYTES`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a ExportOrigin>,
 }
 
 /// Alles, was eine Exportzeile über einen Befund trägt (Schema v3).
@@ -252,6 +295,207 @@ pub struct LineFields<'a> {
     pub record_digest: Option<ContentDigest>,
     /// Zusammenfassung der auslösenden Ereignisse.
     pub evidence_card: Option<&'a EvidenceCard>,
+    /// Complete trigger-set attribution, not inferred from a rule or summary.
+    pub dispatch: Option<&'a DispatchOrigin>,
+    /// Was alle passenden Ereignisse gemeinsam haben; optional und das erste
+    /// Feld, das bei einer zu langen Zeile wegfällt.
+    pub origin: Option<&'a ExportOrigin>,
+}
+
+/// A v4 attribution. Mixed/unknown sensors do not get a dispatch identity.
+/// An absent actor is not silently discarded when deciding the uid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DispatchOrigin {
+    sensor: String,
+    uid: Option<u32>,
+    loopback: bool,
+}
+
+impl DispatchOrigin {
+    #[must_use]
+    pub fn from_events(events: &[&SecurityEvent]) -> Option<Self> {
+        let sensor = agreed(events.iter().map(|event| event.sensor.as_str()))?;
+        if !is_sensor_name(sensor) {
+            return None;
+        }
+        let uid = agreed(
+            events
+                .iter()
+                .map(|event| event.actor.as_ref().map(|actor| actor.uid)),
+        )
+        .flatten();
+        // True only when every trigger is an actual loopback egress event.
+        // Never derive an exemption from an evidence card's partial fields.
+        let loopback = events.iter().all(|event| match &event.kind {
+            EventKind::EgressFlow { destination, .. } => destination
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            _ => false,
+        });
+        Some(Self {
+            sensor: sensor.to_owned(),
+            uid,
+            loopback,
+        })
+    }
+}
+
+/// Ob `sensor` als Sensorname exportiert werden darf: 1 bis 64 Bytes aus
+/// ASCII-Buchstaben, Ziffern, `-`, `_` und `.`.
+fn is_sensor_name(sensor: &str) -> bool {
+    !sensor.is_empty()
+        && sensor.len() <= 64
+        && sensor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Längste Zeile ohne Zeilenumbruch, die die Leser annehmen
+/// (`harw_dod_client::findings::MAX_LINE_BYTES`).
+pub const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Woher ein Befund stammt (`origin`): Sensor, Listener und Prozess.
+///
+/// # Description
+/// Trägt nur, was **alle** passenden Ereignisse gemeinsam haben — nie
+/// geraten. Ein fehlender Wert ist unbekannt; mit `several_sources`
+/// unterscheiden sich die Quellen in mindestens einem Merkmal.
+/// `socket_uid` ist der Besitzer des Sockets, kein Beleg für das Programm.
+///
+/// Nur zur Anzeige: `record_digest` deckt diese Angaben nicht ab. Vertrauen
+/// verdienen sie nur so weit wie die geprüfte Exportdatei (Eigentümer und
+/// festgehaltenes Verzeichnis). Die Feldreihenfolge ist die
+/// Schreibreihenfolge.
+///
+/// # Concurrency
+/// Reiner Werttyp, `Send + Sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportOrigin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sensor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listener: Option<OriginListener>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<OriginProcess>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    several_sources: bool,
+}
+
+/// Der lauschende Socket eines [`ExportOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OriginListener {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<&'static str>,
+}
+
+/// Der beobachtete Prozess eines [`ExportOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OriginProcess {
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl ExportOrigin {
+    /// Was ein einzelnes Ereignis über seine Herkunft sagt.
+    #[must_use]
+    pub fn of_event(event: &SecurityEvent) -> Self {
+        let sensor = event.sensor.as_str();
+        let listener = match &event.kind {
+            EventKind::ListenerOpened { port, endpoint } => {
+                let endpoint = endpoint.as_ref();
+                Some(OriginListener {
+                    protocol: endpoint.map(|endpoint| transport_label(endpoint.protocol)),
+                    address: endpoint.map(|endpoint| endpoint.address),
+                    port: Some(*port),
+                    socket_uid: endpoint.map(|endpoint| endpoint.socket_uid),
+                    owner: endpoint.map(|endpoint| owner_label(endpoint.owner)),
+                })
+            }
+            _ => None,
+        };
+        let process = event
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.process.as_ref())
+            .filter(|process| process.pid != 0)
+            .map(|process| OriginProcess {
+                pid: process.pid,
+                name: process
+                    .comm
+                    .as_deref()
+                    .map(|comm| escape_line(comm, MAX_EVIDENCE_COMM_CHARS))
+                    .filter(|name| !name.is_empty()),
+            });
+        Self {
+            sensor: is_sensor_name(sensor).then(|| sensor.to_owned()),
+            listener,
+            process,
+            several_sources: false,
+        }
+    }
+
+    /// Behält nur, was `self` und `other` gemeinsam haben. Jede Abweichung
+    /// löscht das Merkmal und setzt `several_sources` dauerhaft.
+    pub fn merge(&mut self, other: &Self) {
+        let mut differs = keep_shared(&mut self.sensor, other.sensor.as_ref());
+        differs |= match (self.listener.as_mut(), other.listener.as_ref()) {
+            (Some(own), Some(other)) => own.merge(other),
+            _ => keep_shared(&mut self.listener, other.listener.as_ref()),
+        };
+        differs |= keep_shared(&mut self.process, other.process.as_ref());
+        self.several_sources |= differs || other.several_sources;
+    }
+
+    /// Übernimmt zusätzlich eine anderswo festgestellte Abweichung der
+    /// Quellen; ein gesetztes `several_sources` bleibt gesetzt.
+    #[must_use]
+    pub fn with_several_sources(mut self, several: bool) -> Self {
+        self.several_sources |= several;
+        self
+    }
+}
+
+impl OriginListener {
+    /// Vergleicht jedes Merkmal für sich; `true` bei einer Abweichung.
+    fn merge(&mut self, other: &Self) -> bool {
+        // `0.0.0.0` und `::` heißen zusammen „jede Adresse": der übliche
+        // Dienst auf IPv4 und IPv6, keine zweite Quelle.
+        let everywhere = match (self.address, other.address) {
+            (Some(own), Some(other)) => {
+                own != other && own.is_unspecified() && other.is_unspecified()
+            }
+            _ => false,
+        };
+        let mut differs = if everywhere {
+            self.address = Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+            false
+        } else {
+            keep_shared(&mut self.address, other.address.as_ref())
+        };
+        differs |= keep_shared(&mut self.protocol, other.protocol.as_ref());
+        differs |= keep_shared(&mut self.port, other.port.as_ref());
+        differs |= keep_shared(&mut self.socket_uid, other.socket_uid.as_ref());
+        differs |= keep_shared(&mut self.owner, other.owner.as_ref());
+        differs
+    }
+}
+
+/// Leert `own`, wenn `other` abweicht, und meldet dann `true`.
+fn keep_shared<T: PartialEq>(own: &mut Option<T>, other: Option<&T>) -> bool {
+    let differs = own.as_ref() != other;
+    if differs {
+        *own = None;
+    }
+    differs
 }
 
 impl<'a> LineFields<'a> {
@@ -263,8 +507,8 @@ impl<'a> LineFields<'a> {
     /// - `stamp` (`ThrottleStamp`): seine Entscheidung im Throttle.
     ///
     /// # Returns
-    /// Die Felder; `scope`, `cgroup_kid`, `record_digest` und
-    /// `evidence_card` sind `None`.
+    /// Die Felder; `scope`, `cgroup_kid`, `record_digest`, `evidence_card`,
+    /// `dispatch` und `origin` sind `None`.
     #[must_use]
     pub fn of(finding: &'a Finding<RuleChecked>, stamp: ThrottleStamp) -> Self {
         Self {
@@ -280,6 +524,8 @@ impl<'a> LineFields<'a> {
             stamp,
             record_digest: None,
             evidence_card: None,
+            dispatch: None,
+            origin: None,
         }
     }
 }
@@ -321,12 +567,15 @@ pub struct EvidenceCard {
 ///
 /// # Description
 /// Abgeleitet aus `harw_dod_signals::ProcessContext` (`Actor::process`):
-/// nur `pid` und `comm`; `ppid` und `euid` bleiben im Spool-Record und
+/// `pid`, `comm` und beobachtete Startzeit. `ppid` und `euid` bleiben im Spool-Record und
 /// erreichen die Exportzeile nicht.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EvidenceProcess {
     /// Prozess-ID zum Beobachtungszeitpunkt.
     pub pid: u32,
+    /// Start des Threadgruppenleiters in Nanosekunden seit dem Boot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_boottime_ns: Option<u64>,
     /// Escapter Prozessname, höchstens [`MAX_EVIDENCE_COMM_CHARS`] Zeichen;
     /// leer, wenn die Quelle keinen kennt.
     pub comm: String,
@@ -389,10 +638,25 @@ impl EvidenceCard {
         .filter(|path| !path.is_empty());
         let process = agreed(events.iter().filter_map(|event| {
             let process = event.actor.as_ref()?.process.as_ref()?;
-            Some((process.pid, process.comm.as_deref()))
+            Some((
+                process.pid,
+                process.comm.as_deref(),
+                process.start_boottime_ns,
+            ))
         }))
-        .map(|(pid, comm)| EvidenceProcess {
+        .map(|(pid, comm, start)| EvidenceProcess {
             pid,
+            start_boottime_ns: start.filter(|value| {
+                *value != 0
+                    && pid != 0
+                    && uid.is_some()
+                    && events.iter().all(|event| {
+                        event
+                            .actor
+                            .as_ref()
+                            .is_some_and(|actor| actor.process.is_some() && actor.cgroup.is_some())
+                    })
+            }),
             comm: escape_line(comm.unwrap_or_default(), MAX_EVIDENCE_COMM_CHARS),
         });
         let mut card = Self {
@@ -460,6 +724,27 @@ pub const fn hardness_label(hardness: Hardness) -> &'static str {
     }
 }
 
+/// Die Export-Schreibweise von `origin.listener.protocol`.
+///
+/// Erschöpfendes `match` ohne Wildcard, wie [`impact_severity`].
+const fn transport_label(transport: ListenerTransport) -> &'static str {
+    match transport {
+        ListenerTransport::Tcp => "tcp",
+        ListenerTransport::Udp => "udp",
+    }
+}
+
+/// Die Export-Schreibweise von `origin.listener.owner`.
+///
+/// Erschöpfendes `match` ohne Wildcard, wie [`impact_severity`].
+const fn owner_label(owner: ListenerOwner) -> &'static str {
+    match owner {
+        ListenerOwner::Resolved => "resolved",
+        ListenerOwner::NoPermission => "no_permission",
+        ListenerOwner::NotFound => "not_found",
+    }
+}
+
 /// Escapt eine Befund-Zusammenfassung für den Export.
 ///
 /// # Description
@@ -515,7 +800,8 @@ pub fn sanitize_scope(raw: Option<&str>) -> Option<&str> {
 /// # Description
 /// `summary` geht durch [`sanitize_summary`], `scope` durch
 /// [`sanitize_scope`]; ein nicht leerer, aber nicht darstellbarer Scope wird
-/// weggelassen und als `scope_obfuscated: true` gemeldet.
+/// weggelassen und als `scope_obfuscated: true` gemeldet. Wäre die Zeile mit
+/// `origin` länger als [`MAX_LINE_BYTES`], fällt `origin` weg.
 ///
 /// # Arguments
 /// - `fields` (`&LineFields`): der Befund samt Stempel, Herkunft, Record und
@@ -527,16 +813,33 @@ pub fn sanitize_scope(raw: Option<&str>) -> Option<&str> {
 /// # Errors
 /// `serde_json::Error`, falls die Serialisierung scheitert (für diese
 /// Feldtypen praktisch unerreichbar, aber nicht als Panik behandelt).
+// The short form without origin; the exporter itself calls `encode_attributed`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_line(
     fields: &LineFields<'_>,
     host: &HostId,
     instance: &str,
     seq: u64,
 ) -> Result<String, serde_json::Error> {
+    encode_attributed(fields, host, instance, seq, None, Revisions::default())
+}
+
+fn encode_attributed(
+    fields: &LineFields<'_>,
+    host: &HostId,
+    instance: &str,
+    seq: u64,
+    scope_boot: Option<&str>,
+    revisions: Revisions,
+) -> Result<String, serde_json::Error> {
     let scope = sanitize_scope(fields.scope);
     let scope_obfuscated = scope.is_none() && fields.scope.is_some_and(|raw| !raw.is_empty());
-    let line = ExportLine {
-        schema_version: EXPORT_SCHEMA_VERSION,
+    let mut line = ExportLine {
+        schema_version: if fields.dispatch.is_some() {
+            DISPATCH_SCHEMA_VERSION
+        } else {
+            EXPORT_SCHEMA_VERSION
+        },
         finding_id: fields.finding_id,
         host,
         rule_id: fields.rule_id,
@@ -555,8 +858,26 @@ pub fn encode_line(
         cgroup_kid: fields.cgroup_kid,
         scope_obfuscated,
         evidence_card: fields.evidence_card,
+        dispatch: fields.dispatch,
+        config_digest: revisions.config,
+        listener_history_digest: revisions
+            .listener_history
+            .filter(|_| fields.rule_id == "listener-new"),
+        listener_baseline: revisions
+            .listener_baseline
+            .filter(|_| fields.rule_id == "listener-new"),
+        scope_boot: scope_boot.filter(|_| {
+            fields.dispatch.is_some()
+                && scope.is_some()
+                && fields.cgroup_kid.is_some_and(|id| id != 0)
+                && fields.record_digest.is_some()
+        }),
+        origin: fields.origin,
     };
     let mut encoded = serde_json::to_string(&line)?;
+    if encoded.len() > MAX_LINE_BYTES && line.origin.take().is_some() {
+        encoded = serde_json::to_string(&line)?;
+    }
     encoded.push('\n');
     Ok(encoded)
 }
@@ -607,7 +928,8 @@ fn open_export_file(path: &Path) -> io::Result<File> {
         Err(error) => return Err(error),
     }
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    // Lesend nur für die Prüfung des Dateiendes ([`seal_tail`]).
+    options.read(true).append(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -616,6 +938,82 @@ fn open_export_file(path: &Path) -> io::Result<File> {
     let file = options.open(path)?;
     restrict_mode(&file)?;
     Ok(file)
+}
+
+/// Schreibt eine Zeile am Stück (Produktivfassung von
+/// `FindingsExporter::write`).
+fn write_line(mut file: &File, line: &[u8]) -> io::Result<()> {
+    file.write_all(line)
+}
+
+/// Kürzt auf `sealed` Bytes; verlängert nie (`set_len` würde sonst mit
+/// Nullbytes auffüllen).
+fn cut_back(file: &File, sealed: u64) -> io::Result<()> {
+    if file.metadata()?.len() > sealed {
+        file.set_len(sealed)?;
+    }
+    Ok(())
+}
+
+/// Wo in `fragment` eine begonnene Zeile dieses Exports anfängt: ein
+/// JSON-Objekt, das mittendrin endet. Größer als `0`, wenn davor vollständige
+/// Zeilen ohne Umbruch stehen; `None`, wenn nichts abzuschneiden ist.
+fn torn_row_start(fragment: &[u8]) -> Option<usize> {
+    if !fragment.starts_with(b"{") {
+        return None;
+    }
+    let mut rows =
+        serde_json::Deserializer::from_slice(fragment).into_iter::<serde::de::IgnoredAny>();
+    if !rows.any(|row| row.is_err()) {
+        return None;
+    }
+    // Nach einem Fehler zeigt `byte_offset` auf den Anfang dieses Werts.
+    let torn = rows.byte_offset();
+    fragment.get(torn..)?.starts_with(b"{").then_some(torn)
+}
+
+/// Bringt das Dateiende auf eine Zeilengrenze.
+///
+/// # Description
+/// Eine begonnene Zeile ([`torn_row_start`]) wird abgeschnitten; klebte sie
+/// an einer vollständigen, bekommt diese ihren Umbruch. In jedem anderen Fall
+/// — das Kürzen scheitert, der letzten Zeile fehlt nur der Umbruch, der Rest
+/// stammt nicht von diesem Export, sein Anfang liegt vor dem Suchfenster —
+/// wird nur ein Zeilenumbruch angehängt.
+///
+/// # Returns
+/// `true`, wenn etwas zu reparieren war.
+///
+/// # Errors
+/// Lesefehler, oder der Zeilenumbruch war nicht schreibbar; dann darf nichts
+/// angehängt werden.
+fn seal_tail(file: &File) -> io::Result<bool> {
+    let start = file.metadata()?.len().saturating_sub(MAX_TORN_TAIL_BYTES);
+    let mut handle = file;
+    handle.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    handle.take(MAX_TORN_TAIL_BYTES).read_to_end(&mut tail)?;
+    if tail.last().is_none_or(|byte| *byte == b'\n') {
+        return Ok(false);
+    }
+    let row_start = match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(newline) => Some(newline.saturating_add(1)),
+        None if start == 0 => Some(0),
+        None => None,
+    };
+    let cut = row_start.and_then(|at| {
+        let kept = torn_row_start(tail.get(at..)?)?;
+        let sealed = start.checked_add(u64::try_from(at.checked_add(kept)?).ok()?)?;
+        Some((kept, sealed))
+    });
+    if let Some((kept, sealed)) = cut
+        && cut_back(file, sealed).is_ok()
+        && kept == 0
+    {
+        return Ok(true);
+    }
+    handle.write_all(b"\n")?;
+    Ok(true)
 }
 
 /// Verengt den Modus einer bereits bestehenden Datei auf höchstens `0640`.
@@ -1048,6 +1446,7 @@ fn is_findings_file(findings_name: &OsStr, name: &OsStr) -> bool {
 /// Format, Rotation und Fehlerverhalten.
 #[derive(Debug)]
 pub struct FindingsExporter {
+    revisions: Revisions,
     path: PathBuf,
     rotated: PathBuf,
     /// Anzahl aufbewahrter rotierter Generationen (`<pfad>.1` … `<pfad>.N`).
@@ -1055,12 +1454,40 @@ pub struct FindingsExporter {
     host: HostId,
     /// UUIDv4 dieses Prozesses (`instance`, Export v3).
     instance: String,
+    boot: Option<String>,
     /// Folgenummer der nächsten Zeile (`seq`, ab 1).
     next_seq: u64,
     max_bytes: u64,
     file: Option<File>,
+    /// Schreibweg einer Zeile; Tests setzen einen, der mittendrin abbricht.
+    write: fn(&File, &[u8]) -> io::Result<()>,
     written: u64,
     failures: u64,
+    /// Begrenzt die Zeilen über gescheiterte Exporte.
+    log: LogGate,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Revisions {
+    config: Option<ContentDigest>,
+    listener_history: Option<ContentDigest>,
+    listener_baseline: Option<harw_types::dod_health::ListenerBaseline>,
+}
+
+/// Die Boot-ID des Kernels (UUIDv4, kanonische Schreibweise), für
+/// `scope_boot` und den `dedup_key` (`crate::run`). Nur vor Landlock lesen.
+///
+/// # Returns
+/// `None`, wenn sie nicht lesbar oder keine UUIDv4 ist.
+pub(crate) fn read_boot_id() -> Option<String> {
+    let mut text = String::new();
+    File::open("/proc/sys/kernel/random/boot_id")
+        .ok()?
+        .take(64)
+        .read_to_string(&mut text)
+        .ok()?;
+    let id = uuid::Uuid::parse_str(text.trim_end_matches('\n')).ok()?;
+    (id.get_version_num() == 4).then(|| id.to_string())
 }
 
 impl FindingsExporter {
@@ -1077,16 +1504,20 @@ impl FindingsExporter {
     pub fn with_max_bytes(path: PathBuf, host: HostId, max_bytes: u64) -> Self {
         let rotated = rotated_path(&path);
         Self {
+            revisions: Revisions::default(),
             path,
             rotated,
             keep: 1,
             host,
             instance: uuid::Uuid::new_v4().to_string(),
+            boot: None,
             next_seq: 1,
             max_bytes,
             file: None,
+            write: write_line,
             written: 0,
             failures: 0,
+            log: LogGate::new(),
         }
     }
 
@@ -1098,6 +1529,28 @@ impl FindingsExporter {
     pub fn with_keep(mut self, keep: u32) -> Self {
         self.keep = keep.max(1);
         self
+    }
+
+    /// Bind the independently resolved observation profile to each exported
+    /// occurrence. Built-in defaults have no operator configuration digest.
+    pub fn bind_config(&mut self, digest: ContentDigest) {
+        self.revisions.config = Some(digest);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_boot(&mut self, boot: &str) {
+        self.boot = Some(boot.to_owned());
+    }
+
+    pub(crate) fn listener_history_revision(&mut self, digest: Option<ContentDigest>) {
+        self.revisions.listener_history = digest;
+    }
+
+    pub(crate) fn listener_baseline(
+        &mut self,
+        baseline: Option<harw_types::dod_health::ListenerBaseline>,
+    ) {
+        self.revisions.listener_baseline = baseline;
     }
 
     /// Zielpfad der Exportdatei.
@@ -1134,11 +1587,22 @@ impl FindingsExporter {
         self.failures
     }
 
+    /// Anzahl verlorener Zeilen seit Prozessstart: Zeilen, die eine
+    /// Folgenummer `seq` bekamen, aber nicht in der Datei stehen. Anders als
+    /// [`Self::failures`] ohne den Öffnungsversuch in [`Self::prepare`].
+    #[must_use]
+    pub const fn lost(&self) -> u64 {
+        self.next_seq.saturating_sub(1).saturating_sub(self.written)
+    }
+
     /// Öffnet die Datei vorab (vor der Landlock-Selbstbeschränkung), damit
     /// ein Konfigurationsfehler schon beim Start im Log steht.
     ///
     /// Ein Fehlschlag wird gezählt und geloggt, nie zurückgegeben.
     pub fn prepare(&mut self, sink: &dyn TelemetrySink) {
+        // The fixed kernel path is available before Landlock. A hidden or
+        // malformed value leaves attribution unknown, including after a restart.
+        self.boot = read_boot_id();
         let opened = self.ensure_open().map(|_| ());
         if let Err(error) = opened {
             self.record_failure(sink, &error, "open");
@@ -1163,11 +1627,28 @@ impl FindingsExporter {
     /// `true`, wenn die Zeile geschrieben wurde; `false` nach einem
     /// gezählten und geloggten Fehler.
     pub fn export(&mut self, sink: &dyn TelemetrySink, fields: &LineFields<'_>) -> bool {
+        self.export_bound(sink, fields, false)
+    }
+
+    pub(crate) fn export_bound(
+        &mut self,
+        sink: &dyn TelemetrySink,
+        fields: &LineFields<'_>,
+        attested: bool,
+    ) -> bool {
         let seq = self.next_seq;
         // 2^64 Zeilen je Prozess sind unerreichbar; die Sättigung verhindert
         // nur einen Überlauf, keine realistische Wiederholung.
         self.next_seq = self.next_seq.saturating_add(1);
-        let line = match encode_line(fields, &self.host, &self.instance, seq) {
+        let encoded = encode_attributed(
+            fields,
+            &self.host,
+            &self.instance,
+            seq,
+            self.boot.as_deref().filter(|_| attested),
+            self.revisions,
+        );
+        let line = match encoded {
             Ok(line) => line,
             Err(error) => {
                 self.record_failure(sink, &error, "encode");
@@ -1177,6 +1658,14 @@ impl FindingsExporter {
         match self.append(line.as_bytes()) {
             Ok(()) => {
                 self.written = self.written.saturating_add(1);
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(
+                        unlogged,
+                        failures = self.failures(),
+                        lost = self.lost(),
+                        "findings export recovered"
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -1189,7 +1678,21 @@ impl FindingsExporter {
     fn ensure_open(&mut self) -> io::Result<&mut File> {
         let file = match self.file.take() {
             Some(file) => file,
-            None => open_export_file(&self.path)?,
+            None => {
+                let file = open_export_file(&self.path)?;
+                // Scheitert die Reparatur, bleibt der Deskriptor ungenutzt:
+                // hinter einem Zeilenrest wird nie angehängt.
+                if seal_tail(&file)? {
+                    // `next_seq` ist nur beim Start (`prepare`) noch 1; danach
+                    // meldet schon `record_failure` die Störung.
+                    if self.next_seq == 1 {
+                        tracing::warn!("findings export ended in an unfinished line; repaired");
+                    } else {
+                        tracing::debug!("findings export ended in an unfinished line; repaired");
+                    }
+                }
+                file
+            }
         };
         Ok(self.file.insert(file))
     }
@@ -1200,8 +1703,17 @@ impl FindingsExporter {
         if size > 0 && size.saturating_add(len) > self.max_bytes {
             self.rotate()?;
         }
-        let result = self.ensure_open()?.write_all(line);
+        let write = self.write;
+        let file: &File = self.ensure_open()?;
+        // Erst hier messen: Rotation und `ensure_open` ändern die Länge.
+        let sealed = file.metadata()?.len();
+        let result = write(file, line);
         if result.is_err() {
+            // Den Zeilenrest sofort entfernen, damit ihn weder ein Leser noch
+            // ein Neustart sieht; sonst repariert `ensure_open`.
+            if let Err(error) = cut_back(file, sealed) {
+                tracing::debug!(error = %error, "unfinished findings export line not cut back");
+            }
             // Beim nächsten Mal frisch öffnen statt auf einem kaputten
             // Deskriptor weiterzuschreiben.
             self.file = None;
@@ -1248,12 +1760,22 @@ impl FindingsExporter {
     ) {
         self.failures = self.failures.saturating_add(1);
         sink.record(&FINDINGS_EXPORT_FAILURE_TOTAL, MetricValue::Count(1), &[]);
-        tracing::warn!(
+        let step = self.log.hit(Instant::now());
+        if step != LogStep::Quiet {
+            tracing::warn!(
+                error = %error,
+                stage,
+                failures = self.failures(),
+                occurrences = step.occurrences(),
+                "findings export failed; the finding is still counted in telemetry"
+            );
+        }
+        tracing::debug!(
             error = %error,
             stage,
             path = %self.path.display(),
             failures = self.failures(),
-            "findings export failed; the finding is still logged and counted"
+            "findings export failure detail"
         );
     }
 }
@@ -1504,6 +2026,7 @@ mod tests {
                 "structure-drift",
                 None,
                 None,
+                None,
                 &CoarseSubject::of_summary("s"),
             ),
             occurrences: 1,
@@ -1533,6 +2056,8 @@ mod tests {
             stamp: stamp_at(observed_at),
             record_digest: None,
             evidence_card: None,
+            dispatch: None,
+            origin: None,
         }
     }
 
@@ -1553,6 +2078,7 @@ mod tests {
             path: Some("/usr/bin/curl".to_owned()),
             process: Some(EvidenceProcess {
                 pid: 4711,
+                start_boottime_ns: None,
                 comm: "curl".to_owned(),
             }),
         }
@@ -1583,8 +2109,39 @@ mod tests {
             },
             record_digest: Some(record_digest),
             evidence_card: Some(card),
+            dispatch: None,
+            origin: None,
         };
         encode_line(&fields, &host()?, INSTANCE, 7).map_err(ctx("encode"))
+    }
+
+    #[test]
+    fn listener_comparison_survives_history_loss_and_never_labels_other_rules() -> TestResult {
+        let baseline = harw_types::dod_health::ListenerBaseline {
+            observed: ContentDigest::of(b"socket set"),
+            approval_requested: true,
+            revision: Some(ContentDigest::of(b"document")),
+            matches: Some(false),
+        };
+        let revisions = Revisions {
+            config: Some(ContentDigest::of(b"config")),
+            listener_history: None,
+            listener_baseline: Some(baseline),
+        };
+        let id = finding_id()?;
+        for rule in ["listener-new", "egress-flow"] {
+            let record = fields(&id, rule, Severity::High, "s", Timestamp::UNIX_EPOCH, None);
+            let text = encode_attributed(&record, &host()?, INSTANCE, 1, None, revisions)
+                .map_err(ctx("encode listener"))?;
+            let row = harw_dod_client::parse_finding_line(&text)
+                .ok_or(TestError::Missing("listener row"))?;
+            assert_eq!(row.listener_history_digest, None);
+            assert_eq!(
+                row.listener_baseline,
+                (rule == "listener-new").then_some(baseline)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1929,6 +2486,293 @@ mod tests {
         Ok(())
     }
 
+    /// Ein TCP-Listener mit Endpunkt und bekanntem Prozess `demo`.
+    fn listener_event(address: &str, port: u16, pid: u32) -> TestResult<SecurityEvent> {
+        Ok(SecurityEvent {
+            sensor: harw_types::SensorId::from_str("listener-0"),
+            observed_at: Timestamp::UNIX_EPOCH,
+            actor: Some(harw_dod_signals::Actor {
+                uid: 1000,
+                auid: None,
+                cgroup: None,
+                process: Some(process_context(pid, Some("demo"))),
+            }),
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: Some(harw_dod_signals::ListenerEndpoint {
+                    protocol: ListenerTransport::Tcp,
+                    address: address.parse().map_err(ctx("test address"))?,
+                    socket_uid: 1000,
+                    owner: ListenerOwner::Resolved,
+                }),
+            },
+        })
+    }
+
+    /// Eine schlichte Zeile von `rule_id` mit `origin`.
+    fn line_with_origin(rule_id: &str, origin: Option<&ExportOrigin>) -> TestResult<String> {
+        let id = finding_id()?;
+        encode(&LineFields {
+            origin,
+            ..fields(
+                &id,
+                rule_id,
+                Severity::High,
+                "s",
+                Timestamp::UNIX_EPOCH,
+                None,
+            )
+        })
+    }
+
+    #[test]
+    fn origin_is_the_last_field_and_every_reader_accepts_it() -> TestResult {
+        let event = listener_event("192.0.2.7", 8080, 4711)?;
+        let origin = ExportOrigin::of_event(&event);
+        let dispatch =
+            DispatchOrigin::from_events(&[&event]).ok_or(TestError::Missing("dispatch"))?;
+        let id = finding_id()?;
+        for (dispatch, version) in [(None, 3), (Some(&dispatch), 4)] {
+            let text = encode(&LineFields {
+                dispatch,
+                origin: Some(&origin),
+                ..fields(
+                    &id,
+                    "listener-new",
+                    Severity::High,
+                    "s",
+                    Timestamp::UNIX_EPOCH,
+                    None,
+                )
+            })?;
+            assert!(
+                text.ends_with(concat!(
+                    r#","origin":{"sensor":"listener-0","listener":{"protocol":"tcp","#,
+                    r#""address":"192.0.2.7","port":8080,"socket_uid":1000,"owner":"resolved"},"#,
+                    r#""process":{"pid":4711,"name":"demo"}}}"#,
+                    "\n"
+                )),
+                "{text}"
+            );
+            // Die Spiegel stehen für die Leser vor `origin`.
+            let hub: HubDodFinding =
+                serde_json::from_str(text.trim_end()).map_err(ctx("hub reader"))?;
+            assert_eq!(hub.schema_version, Some(version));
+            let signals: SecuritySignalsLine =
+                serde_json::from_str(text.trim_end()).map_err(ctx("security_signals reader"))?;
+            assert_client_contract(&signals);
+
+            let row = harw_dod_client::parse_finding_line(&text)
+                .ok_or(TestError::Missing("client row"))?;
+            assert_eq!(row.schema_version, Some(version));
+            assert_eq!(row.dispatch.is_some(), dispatch.is_some());
+            let read = row.origin.ok_or(TestError::Missing("client origin"))?;
+            assert_eq!(read.sensor.as_deref(), Some("listener-0"));
+            assert!(!read.several_sources);
+            assert_eq!(
+                read.listener,
+                Some(harw_dod_client::OriginListener {
+                    protocol: Some(harw_dod_client::ListenerProtocol::Tcp),
+                    address: Some("192.0.2.7".parse().map_err(ctx("address"))?),
+                    port: Some(8080),
+                    socket_uid: Some(1000),
+                    owner: Some(harw_dod_client::ListenerOwner::Resolved),
+                })
+            );
+            assert_eq!(
+                read.process,
+                Some(harw_dod_client::OriginProcess {
+                    pid: 4711,
+                    name: Some("demo".to_owned()),
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn origin_labels_are_the_reader_spellings() {
+        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            let label = transport_label(transport);
+            assert_eq!(
+                harw_dod_client::ListenerProtocol::from_wire(label).map(|value| value.as_str()),
+                Some(label)
+            );
+        }
+        for owner in [
+            ListenerOwner::Resolved,
+            ListenerOwner::NoPermission,
+            ListenerOwner::NotFound,
+        ] {
+            let label = owner_label(owner);
+            assert_eq!(
+                harw_dod_client::ListenerOwner::from_wire(label).map(|value| value.as_str()),
+                Some(label)
+            );
+        }
+    }
+
+    #[test]
+    fn origin_leaves_unknown_facts_out() -> TestResult {
+        let bare = SecurityEvent {
+            sensor: harw_types::SensorId::from_str("bad sensor"),
+            observed_at: Timestamp::UNIX_EPOCH,
+            actor: None,
+            kind: EventKind::ListenerOpened {
+                port: 8080,
+                endpoint: None,
+            },
+        };
+        let origin = serde_json::to_value(ExportOrigin::of_event(&bare)).map_err(ctx("origin"))?;
+        assert_eq!(origin, serde_json::json!({"listener": {"port": 8080}}));
+
+        let mut nobody = listener_event("::1", 8080, 0)?;
+        assert_eq!(ExportOrigin::of_event(&nobody).process, None, "pid 0");
+        nobody.sensor = harw_types::SensorId::from_str(&"s".repeat(65));
+        assert_eq!(ExportOrigin::of_event(&nobody).sensor, None);
+
+        let text = line_with_origin("egress-flow", None)?;
+        assert!(!text.contains("\"origin\""), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn origin_merge_keeps_only_shared_facts() -> TestResult {
+        let merged = |first: &SecurityEvent, second: &SecurityEvent| {
+            let mut origin = ExportOrigin::of_event(first);
+            origin.merge(&ExportOrigin::of_event(second));
+            origin
+        };
+        let address = |origin: &ExportOrigin| {
+            origin
+                .listener
+                .as_ref()
+                .and_then(|listener| listener.address)
+        };
+        let v4 = listener_event("0.0.0.0", 8080, 7)?;
+        let v6 = listener_event("::", 8080, 7)?;
+        assert_eq!(merged(&v4, &v4), ExportOrigin::of_event(&v4));
+        for origin in [merged(&v4, &v6), merged(&v6, &v4)] {
+            assert_eq!(origin, ExportOrigin::of_event(&v6), "every address");
+            assert!(!origin.several_sources);
+        }
+
+        let loopback = merged(
+            &listener_event("127.0.0.1", 8080, 7)?,
+            &listener_event("::1", 8080, 7)?,
+        );
+        assert_eq!(address(&loopback), None);
+        assert!(loopback.several_sources);
+        let listener = loopback.listener.ok_or(TestError::Missing("listener"))?;
+        assert_eq!(listener.port, Some(8080), "the other facts are shared");
+        assert_eq!(listener.owner, Some("resolved"));
+
+        let mut other_sensor = v4.clone();
+        other_sensor.sensor = harw_types::SensorId::from_str("listener-1");
+        let origin = merged(&v4, &other_sensor);
+        assert_eq!(origin.sensor, None);
+        assert!(origin.listener.is_some() && origin.process.is_some());
+        assert!(origin.several_sources);
+
+        let origin = merged(&v4, &listener_event("0.0.0.0", 9090, 7)?);
+        assert_eq!(
+            origin.listener.as_ref().map(|listener| listener.port),
+            Some(None)
+        );
+        assert!(address(&origin).is_some() && origin.several_sources);
+
+        // Ein gelöschtes Merkmal kommt nicht zurück.
+        let mut origin = merged(&v4, &listener_event("0.0.0.0", 8080, 8)?);
+        assert_eq!(origin.process, None);
+        origin.merge(&ExportOrigin::of_event(&v4));
+        assert_eq!(origin.process, None);
+        assert!(origin.several_sources);
+
+        let single = ExportOrigin::of_event(&v4);
+        assert!(!single.clone().with_several_sources(false).several_sources);
+        assert!(single.with_several_sources(true).several_sources);
+        assert!(origin.with_several_sources(false).several_sources, "sticky");
+        Ok(())
+    }
+
+    #[test]
+    fn origin_escapes_and_bounds_a_hostile_program_name() -> TestResult {
+        let mut event = listener_event("::", 8080, 9)?;
+        let hostile = format!("a\n\u{202E}{}", "\u{1}".repeat(40));
+        if let Some(actor) = event.actor.as_mut() {
+            actor.process = Some(process_context(9, Some(hostile.as_str())));
+        }
+        let origin = ExportOrigin::of_event(&event);
+        let name = origin
+            .process
+            .as_ref()
+            .and_then(|process| process.name.as_deref())
+            .ok_or(TestError::Missing("program name"))?;
+        assert!(name.starts_with("a\\u{000a}\\u{202e}"), "{name}");
+        assert!(is_clean(name) && name.chars().count() <= MAX_EVIDENCE_COMM_CHARS);
+
+        for comm in [None, Some("")] {
+            if let Some(actor) = event.actor.as_mut() {
+                actor.process = Some(process_context(9, comm));
+            }
+            assert_eq!(
+                ExportOrigin::of_event(&event).process,
+                Some(OriginProcess { pid: 9, name: None })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_overlong_line_drops_the_origin_first() -> TestResult {
+        let origin = ExportOrigin::of_event(&listener_event("192.0.2.7", 8080, 4711)?);
+        // Eine Regelkennung, mit der die Zeile ohne Umbruch genau passt.
+        let filling = |origin: Option<&ExportOrigin>| -> TestResult<String> {
+            let empty = line_with_origin("", origin)?;
+            (MAX_LINE_BYTES + 1)
+                .checked_sub(empty.len())
+                .map(|room| "r".repeat(room))
+                .ok_or(TestError::Missing("room for the rule id"))
+        };
+
+        let full = filling(None)?;
+        let plain = line_with_origin(&full, None)?;
+        assert_eq!(plain.trim_end().len(), MAX_LINE_BYTES);
+        assert_eq!(line_with_origin(&full, Some(&origin))?, plain);
+
+        let fits = filling(Some(&origin))?;
+        let kept = line_with_origin(&fits, Some(&origin))?;
+        assert_eq!(kept.trim_end().len(), MAX_LINE_BYTES);
+        assert!(kept.contains("\"origin\""));
+        let over = format!("{fits}r");
+        assert_eq!(
+            line_with_origin(&over, Some(&origin))?,
+            line_with_origin(&over, None)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_origin_requires_a_single_sensor_and_complete_loopback_evidence() -> TestResult {
+        let first = egress_event(Some(1000), "127.0.0.1", 443);
+        let second = egress_event(None, "::1", 443);
+        let origin =
+            DispatchOrigin::from_events(&[&first, &second]).ok_or(TestError::Missing("origin"))?;
+        assert!(origin.loopback);
+        assert_eq!(origin.uid, None);
+        let remote = egress_event(Some(1000), "192.0.2.1", 443);
+        assert!(
+            !DispatchOrigin::from_events(&[&first, &remote])
+                .ok_or(TestError::Missing("mixed origin"))?
+                .loopback
+        );
+        let mut other = second.clone();
+        other.sensor = harw_types::SensorId::from_str("another-probe");
+        assert!(DispatchOrigin::from_events(&[&first, &other]).is_none());
+        assert!(DispatchOrigin::from_events(&[]).is_none());
+        Ok(())
+    }
+
     fn egress_event(uid: Option<u32>, destination: &str, port: u16) -> SecurityEvent {
         SecurityEvent {
             sensor: harw_types::SensorId::from_str("probe-bpf-0"),
@@ -1942,6 +2786,7 @@ mod tests {
                     ppid: None,
                     comm: Some("curl\u{202E}".to_owned()),
                     euid: None,
+                    start_boottime_ns: None,
                 }),
             }),
             kind: EventKind::EgressFlow {
@@ -2006,6 +2851,7 @@ mod tests {
             ppid: Some(1),
             comm: comm.map(str::to_owned),
             euid: Some(0),
+            start_boottime_ns: None,
         }
     }
 
@@ -2022,6 +2868,7 @@ mod tests {
             card.process,
             Some(EvidenceProcess {
                 pid: 77,
+                start_boottime_ns: None,
                 comm: String::new(),
             }),
             "a missing comm is exported empty"
@@ -2035,6 +2882,7 @@ mod tests {
             card.process,
             Some(EvidenceProcess {
                 pid: 77,
+                start_boottime_ns: None,
                 comm: "sshd".to_owned(),
             }),
             "an event without process context does not veto"
@@ -2049,6 +2897,19 @@ mod tests {
         let card = EvidenceCard::from_events(&[&named, &other_pid])
             .ok_or(TestError::Missing("card of two pids"))?;
         assert_eq!(card.process, None, "disagreeing pids are not guessed");
+
+        let mut first = process_context(77, Some("sshd"));
+        first.start_boottime_ns = Some(199);
+        let mut second = first.clone();
+        second.start_boottime_ns = Some(200);
+        let first = egress_with_process(Some(first));
+        let second = egress_with_process(Some(second));
+        let mixed = EvidenceCard::from_events(&[&first, &second])
+            .ok_or(TestError::Missing("card for reused pid"))?;
+        assert!(
+            mixed.process.is_none(),
+            "same pid and name cannot merge two process lifetimes"
+        );
 
         let other_comm = egress_with_process(Some(process_context(77, Some("bash"))));
         let card = EvidenceCard::from_events(&[&named, &other_comm])
@@ -2198,6 +3059,69 @@ mod tests {
         Ok(())
     }
 
+    /// Sammelt die formatierte `tracing`-Ausgabe eines Tests.
+    #[derive(Debug, Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| io::Error::other("capture lock poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Ein dauerhaft gestörter Export zählt jeden Fehler, schreibt aber nur
+    /// eine Zeile ohne Pfad.
+    #[test]
+    fn test_a_persistent_export_failure_is_counted_but_logged_once() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("missing-dir").join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path, host()?);
+        let id = finding_id()?;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..1_000 {
+                assert!(!exporter.export(
+                    &NullSink,
+                    &fields(
+                        &id,
+                        "structure-drift",
+                        Severity::Info,
+                        "s",
+                        Timestamp::UNIX_EPOCH,
+                        None,
+                    ),
+                ));
+            }
+        });
+
+        assert_eq!(exporter.failures(), 1_000);
+        let bytes = captured
+            .0
+            .lock()
+            .map_err(|_| TestError::Missing("capture lock"))?
+            .clone();
+        let text = String::from_utf8(bytes).map_err(ctx("utf-8 log output"))?;
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("findings export failed"), "{text}");
+        assert!(!text.contains("missing-dir"), "{text}");
+        Ok(())
+    }
+
     /// Länge einer Zeile mit `seq` aus genau einer Ziffer.
     fn one_digit_line_len() -> TestResult<u64> {
         let id = finding_id()?;
@@ -2317,8 +3241,226 @@ mod tests {
         );
         assert!(!ok);
         assert_eq!(exporter.failures(), 2, "prepare + export both counted");
+        assert_eq!(exporter.lost(), 1, "only the export lost a line");
         assert_eq!(exporter.written(), 0);
         assert_eq!(exporter.next_seq, 2, "the failed line used seq 1");
+        Ok(())
+    }
+
+    /// Schreibt höchstens `N` Bytes der Zeile und scheitert dann wie auf
+    /// einem vollen Datenträger.
+    fn stops_after<const N: usize>(mut file: &File, line: &[u8]) -> io::Result<()> {
+        file.write_all(line.get(..N).unwrap_or(line))?;
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    /// Exportiert eine schlichte Zeile.
+    fn export_row(exporter: &mut FindingsExporter, id: &FindingId) -> bool {
+        exporter.export(
+            &NullSink,
+            &fields(
+                id,
+                "structure-drift",
+                Severity::Info,
+                "s",
+                Timestamp::UNIX_EPOCH,
+                None,
+            ),
+        )
+    }
+
+    /// Die `seq` jeder Zeile; jede Zeile muss vollständig sein.
+    fn read_seqs(path: &Path) -> TestResult<Vec<Option<u64>>> {
+        let mut seqs = Vec::new();
+        for line in read_lines(path)? {
+            let strict: ExportLineV3 = serde_json::from_str(&line).map_err(ctx("line"))?;
+            seqs.push(strict.seq);
+        }
+        Ok(seqs)
+    }
+
+    /// Die ersten 100 Bytes einer v3-Zeile.
+    fn torn_row() -> TestResult<&'static str> {
+        V3_FIXTURE_LINE
+            .get(..100)
+            .ok_or(TestError::Missing("torn row"))
+    }
+
+    /// Legt `before` an, startet einen Exporter darauf und liefert ihn samt
+    /// Dateiinhalt nach [`FindingsExporter::prepare`].
+    fn start_on(path: &Path, before: &[u8]) -> TestResult<(FindingsExporter, Vec<u8>)> {
+        fs::write(path, before).map_err(ctx("seed"))?;
+        let mut exporter = FindingsExporter::new(path.to_path_buf(), host()?);
+        exporter.prepare(&NullSink);
+        assert_eq!(exporter.failures(), 0, "a repaired end is no failure");
+        assert_eq!(exporter.lost(), 0);
+        let after = fs::read(path).map_err(ctx("read export"))?;
+        Ok((exporter, after))
+    }
+
+    #[test]
+    fn test_a_partial_write_is_cut_back_before_the_next_line() -> TestResult {
+        let writers: [fn(&File, &[u8]) -> io::Result<()>; 2] =
+            [stops_after::<40>, stops_after::<0>];
+        let id = finding_id()?;
+        for writer in writers {
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let path = dir.path().join("findings.jsonl");
+            let mut exporter = FindingsExporter::new(path.clone(), host()?);
+            assert!(export_row(&mut exporter, &id));
+            let before = fs::read(&path).map_err(ctx("read export"))?;
+
+            exporter.write = writer;
+            assert!(!export_row(&mut exporter, &id));
+            assert_eq!(fs::read(&path).map_err(ctx("read export"))?, before);
+
+            exporter.write = write_line;
+            assert!(export_row(&mut exporter, &id));
+            assert_eq!(read_seqs(&path)?, vec![Some(1), Some(3)]);
+            assert_eq!(exporter.written(), 2);
+            assert_eq!(exporter.failures(), 1);
+            assert_eq!(exporter.lost(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_several_partial_writes_in_a_row_leave_only_whole_lines() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path.clone(), host()?);
+        let id = finding_id()?;
+        assert!(export_row(&mut exporter, &id));
+        exporter.write = stops_after::<40>;
+        for _ in 0..3 {
+            assert!(!export_row(&mut exporter, &id));
+        }
+        exporter.write = write_line;
+        assert!(export_row(&mut exporter, &id));
+        assert_eq!(read_seqs(&path)?, vec![Some(1), Some(5)]);
+        assert_eq!(exporter.lost(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_torn_first_line_leaves_an_empty_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let mut exporter = FindingsExporter::new(path.clone(), host()?);
+        let id = finding_id()?;
+        exporter.write = stops_after::<40>;
+        assert!(!export_row(&mut exporter, &id));
+        assert_eq!(fs::metadata(&path).map_err(ctx("metadata"))?.len(), 0);
+        exporter.write = write_line;
+        assert!(export_row(&mut exporter, &id));
+        assert_eq!(read_seqs(&path)?, vec![Some(2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_start_cuts_a_torn_last_line() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let torn = format!("{V3_FIXTURE_LINE}\n{}", torn_row()?);
+        let (mut exporter, after) = start_on(&path, torn.as_bytes())?;
+        assert_eq!(after, format!("{V3_FIXTURE_LINE}\n").into_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_start_keeps_a_whole_last_line_without_line_break() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let (mut exporter, after) = start_on(&path, V3_FIXTURE_LINE.as_bytes())?;
+        assert_eq!(after, format!("{V3_FIXTURE_LINE}\n").into_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(1)]);
+        Ok(())
+    }
+
+    /// Eine vollständige Zeile, an der eine begonnene klebt, bleibt erhalten.
+    #[test]
+    fn test_start_cuts_only_the_torn_line_behind_a_whole_one() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let glued = format!("{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}{}", torn_row()?);
+        let (mut exporter, after) = start_on(&path, glued.as_bytes())?;
+        assert_eq!(
+            after,
+            format!("{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}\n").into_bytes()
+        );
+        assert!(export_row(&mut exporter, &finding_id()?));
+        assert_eq!(read_seqs(&path)?, vec![Some(7), Some(7), Some(1)]);
+        Ok(())
+    }
+
+    /// Fremder Text und ein Rest, dessen Anfang nicht im Suchfenster liegt,
+    /// werden nur abgetrennt, nie entfernt.
+    #[test]
+    fn test_start_only_separates_an_end_it_cannot_attribute() -> TestResult {
+        let window = usize::try_from(MAX_TORN_TAIL_BYTES).map_err(ctx("window"))?;
+        let oversized = format!("{{\"summary\":\"{}", "{".repeat(window));
+        for before in ["not json", oversized.as_str()] {
+            let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let path = dir.path().join("findings.jsonl");
+            let (mut exporter, after) = start_on(&path, before.as_bytes())?;
+            assert!(after == format!("{before}\n").into_bytes());
+            assert!(export_row(&mut exporter, &finding_id()?));
+            let lines = read_lines(&path)?;
+            assert_eq!(lines.len(), 2);
+            let last = lines.last().ok_or(TestError::Missing("last line"))?;
+            let last: ExportLineV3 = serde_json::from_str(last).map_err(ctx("last line"))?;
+            assert_eq!(last.seq, Some(1));
+        }
+        Ok(())
+    }
+
+    /// Eine Datei einer älteren Fassung mit zusammengeklebten Zeilen bleibt
+    /// Byte für Byte erhalten; ihre guten Zeilen bleiben lesbar.
+    #[test]
+    fn test_an_old_damaged_file_keeps_every_byte() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        let old = format!(
+            "{V3_FIXTURE_LINE}\n{}{V3_FIXTURE_LINE}\n{V3_FIXTURE_LINE}\n",
+            torn_row()?
+        );
+        let (mut exporter, after) = start_on(&path, old.as_bytes())?;
+        assert_eq!(after, old.as_bytes());
+        assert!(export_row(&mut exporter, &finding_id()?));
+        let text = fs::read_to_string(&path).map_err(ctx("read export"))?;
+        assert!(text.starts_with(&old));
+        assert_eq!(text.lines().count(), 4);
+        let good = text
+            .lines()
+            .filter(|line| serde_json::from_str::<ExportLineV3>(line).is_ok())
+            .count();
+        assert_eq!(good, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_seal_tail_reports_an_end_it_cannot_repair() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        fs::write(&path, torn_row()?).map_err(ctx("seed"))?;
+        let read_only = File::open(&path).map_err(ctx("open"))?;
+        assert!(seal_tail(&read_only).is_err());
+        let after = fs::read(&path).map_err(ctx("read export"))?;
+        assert_eq!(after, torn_row()?.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cut_back_never_extends_the_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("findings.jsonl");
+        fs::write(&path, b"abc").map_err(ctx("seed"))?;
+        let file = open_export_file(&path).map_err(ctx("open"))?;
+        cut_back(&file, 10).map_err(ctx("cut back"))?;
+        assert_eq!(fs::read(&path).map_err(ctx("read export"))?, b"abc");
         Ok(())
     }
 

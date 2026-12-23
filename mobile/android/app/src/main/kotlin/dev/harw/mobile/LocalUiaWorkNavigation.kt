@@ -26,16 +26,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.SavedStateHandle
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
-import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.LocalAssistantSessionAccess
 import uniffi.harw_mobile_ffi.MobileSession
 
 internal const val LocalUiaWorkTitle = "Lokale Arbeitssession"
+
+/** [LocalUiaWorkTitle] is the stored host title, so it is translated only for display. */
+@Composable
+private fun workTitle(title: String): String =
+    if (title == LocalUiaWorkTitle) stringResource(R.string.local_uia_work_title)
+    else title.ifBlank { stringResource(R.string.chat_screen_local_session) }
 
 internal data class LocalUiaWorkLink(
     val sessionId: String,
@@ -82,14 +88,9 @@ internal class LocalAssistantSearchTarget(
             showingWork = true
             return true
         }
-        if (previous != null) {
-            val draft = previous.window.draft(previous.link.sessionId)
-            if (draft.text.isNotEmpty() || draft.images.isNotEmpty() || draft.attempt != null || draft.sending) {
-                return false
-            }
-        }
+        if (previous != null && previous.window.hasUnsentDraft(previous.link.sessionId)) return false
         val id = row.sessionId
-        val title = row.title?.takeUnless(String::isBlank) ?: "Lokale Session"
+        val title = row.title?.takeUnless(String::isBlank) ?: ""
         val link = LocalUiaWorkLink(id, generation, title, System.currentTimeMillis(), SystemClock.elapsedRealtime())
         work = LocalAssistantSearchedWork(link, HarwWindowModel(SavedStateHandle()).also { it.select(id) })
         showingWork = true
@@ -132,9 +133,9 @@ internal fun LocalUiaWorkCard(
             shape = MaterialTheme.shapes.medium,
         ) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(link.title, style = MaterialTheme.typography.titleSmall)
-                Text("Geöffnet: $opened · Seit Anlage: ${elapsed / 60} Min. ${elapsed % 60} Sek.", style = MaterialTheme.typography.bodySmall)
-                Text("Arbeitssession öffnen", style = MaterialTheme.typography.labelMedium)
+                Text(workTitle(link.title), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.chat_screen_work_opened, opened, elapsed / 60, elapsed % 60), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.chat_screen_work_open), style = MaterialTheme.typography.labelMedium)
             }
         }
     } else {
@@ -142,29 +143,29 @@ internal fun LocalUiaWorkCard(
             onClick = { navigation.confirming = true },
             enabled = enabled && !navigation.starting && navigation.issue != LocalUiaWorkCreate.Unconfirmed,
         ) {
-            Text(if (navigation.starting) "Arbeitssession wird angelegt …" else "Leere Arbeitssession anlegen")
+            Text(stringResource(if (navigation.starting) R.string.chat_screen_work_creating else R.string.chat_screen_work_create_empty))
         }
     }
     when (navigation.issue) {
-        LocalUiaWorkCreate.Unavailable -> Text("Der lokale Host kann gerade keine Session anlegen.", style = MaterialTheme.typography.bodySmall)
-        LocalUiaWorkCreate.Unconfirmed -> Text("Die Anlage ist nicht bestätigt. Prüfe erst den lokalen Sessionverlauf; es wird nicht automatisch erneut versucht.", style = MaterialTheme.typography.bodySmall)
+        LocalUiaWorkCreate.Unavailable -> Text(stringResource(R.string.chat_screen_work_unavailable), style = MaterialTheme.typography.bodySmall)
+        LocalUiaWorkCreate.Unconfirmed -> Text(stringResource(R.string.chat_screen_work_unconfirmed), style = MaterialTheme.typography.bodySmall)
         else -> Unit
     }
     if (navigation.confirming) {
         AlertDialog(
             onDismissRequest = { navigation.confirming = false },
-            title = { Text("Lokale Arbeitssession anlegen?") },
+            title = { Text(stringResource(R.string.chat_screen_work_confirm_title)) },
             text = {
-                Text("Das öffnet eine getrennte, leere Harw-Session auf dem lokalen Host. Sie gehört nicht zum privaten Verlauf. Es werden keine Nachrichten oder Entwürfe übernommen und kein Modell wird gestartet.")
+                Text(stringResource(R.string.chat_screen_work_confirm_body))
             },
             confirmButton = {
                 TextButton(
                     enabled = enabled && !navigation.starting,
                     onClick = { navigation.confirming = false; onCreate() },
-                ) { Text("Leer anlegen") }
+                ) { Text(stringResource(R.string.chat_screen_work_create_confirm)) }
             },
             dismissButton = {
-                TextButton(onClick = { navigation.confirming = false }) { Text("Abbrechen") }
+                TextButton(onClick = { navigation.confirming = false }) { Text(stringResource(R.string.chat_screen_cancel)) }
             },
         )
     }
@@ -177,8 +178,8 @@ internal fun LocalUiaWorkConversation(
     connection: HarwConnection,
     allowed: () -> Boolean,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
     onBack: () -> Unit,
+    onRespond: ((String, Long, ChatApprovalResponse) -> Unit)? = null,
     windowOverride: HarwWindowModel? = null,
     expectLocal: Boolean = true,
 ) {
@@ -193,15 +194,18 @@ internal fun LocalUiaWorkConversation(
     val workSession = state.sessions.firstOrNull { it.sessionId == link.sessionId }
     var agentVersion by remember(connection, link) { mutableIntStateOf(0) }
     val archiveMenu = remember(connection, link) { ChatArchiveMenuEntry() }
-    DisposableEffect(connection, link) {
+    val observerEpoch = state.sessionResetEpoch
+    DisposableEffect(connection, link, observerEpoch) {
         val retained = allowed()
-        if (retained) connection.retainSession(link.sessionId)
-        onDispose { if (retained) connection.releaseSession(link.sessionId) }
+        if (retained) connection.retainSession(link.sessionId, observerEpoch)
+        onDispose { if (retained) connection.releaseSession(link.sessionId, observerEpoch) }
     }
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         Column(Modifier.fillMaxSize()) {
-            HarwHeader(link.title, onBack = onBack) {
+            HarwHeader(workTitle(link.title), onBack = onBack) {
                 ChatRouteBadge(state)
+                if (state.local) LocalMemoryProfileBadge(link.sessionId, enabled = true)
+                AgentTreeButton(connection, state, link.sessionId)
                 SessionChatSettings(state, workWindow, link.sessionId, workSession, connection, agentVersion, archiveMenu) { agentVersion++ }
             }
             SessionConversation(
@@ -211,10 +215,9 @@ internal fun LocalUiaWorkConversation(
                 session = workSession,
                 connection = connection,
                 authorizingApproval = authorizingApproval,
-                onDecide = onDecide,
+                onRespond = onRespond,
                 archiveMenu = archiveMenu,
                 agentVersion = agentVersion,
-                showQuickPickers = expectLocal,
                 modifier = Modifier.weight(1f),
             )
         }

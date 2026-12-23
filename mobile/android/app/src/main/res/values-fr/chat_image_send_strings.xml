@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_image_send_to">Les images sont envoyées à %1$s</string>
+    <string name="chat_image_send_to_chat_model">Les images sont envoyées au modèle de cette conversation</string>
+    <string name="chat_image_send_described">%1$s décrit d’abord les images sur l’appareil (mode image de cette conversation)</string>
+    <string name="chat_image_send_unsupported">%1$s ne peut pas voir les images</string>
+    <string name="chat_image_send_warning_title">Images non prises en charge</string>
+    <string name="chat_image_send_warning_body">Rien n’a encore été envoyé. Choisissez un autre modèle ou lancez la description d’images séparée dans les paramètres de la conversation.</string>
+    <string name="chat_image_send_choose_model">Choisir un autre modèle</string>
+    <string name="chat_image_send_open_settings">Ouvrir les paramètres de la conversation</string>
+    <string name="chat_image_send_anyway">Envoyer quand même</string>
+    <string name="chat_image_send_progress">Envoi de l’image %1$d sur %2$d</string>
+    <string name="chat_image_send_memory_limit">%1$d images sur %2$d ajoutées. L’application n’a pas assez de mémoire pour les autres. Les images déjà jointes sont conservées.</string>
+    <string name="chat_image_send_rejected">Ce message a été refusé avec ses images. Les images ne sont pas renvoyées.</string>
+    <string name="chat_image_send_restore">Récupérer le message avec ses images</string>
+    <string name="chat_image_send_show_more">Afficher plus d’images (%1$d)</string>
+    <string name="chat_tool_images_rejected">Le fournisseur a refusé la requête avec les images ouvertes par des outils. Les images ne sont pas renvoyées.</string>
+</resources>

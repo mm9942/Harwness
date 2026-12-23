@@ -100,8 +100,7 @@ pub enum DocToolError {
     MistralApi {
         /// HTTP-Statuscode der Antwort.
         status: u16,
-        /// Fehlermeldung aus `{"object":"error","message":…}`, sonst der
-        /// (auf 500 Zeichen gekürzte) Rohtext der Antwort.
+        /// Lokale Fehlerklasse ohne Inhalte der Remote-Antwort.
         message: String,
     },
 

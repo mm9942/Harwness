@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Inbox: what was found -->
+    <string name="dod_question_found_title">Un programme s’est connecté à cet ordinateur lui-même</string>
+    <string name="dod_question_found_meaning">L’adresse appartient à l’ordinateur surveillé, mais ne figure pas sur la liste des adresses autorisées. Cela peut être sans danger, par exemple avec un service local.</string>
+    <string name="dod_question_section">Questions ouvertes</string>
+    <string name="dod_question_asked">Question posée</string>
+    <string name="dod_question_until">Les réponses comptent jusqu’à</string>
+    <string name="dod_question_valid_until">Valable jusqu’à</string>
+    <string name="dod_question_until_soon">dans moins d’une minute</string>
+    <string name="dod_question_severity">Gravité</string>
+    <string name="dod_question_source">D’où cela vient</string>
+    <string name="dod_question_confirm_hint">Vous confirmez chaque réponse avant son envoi.</string>
+    <!-- Inbox: what an answer does -->
+    <string name="dod_question_effect_allow">Ce cas n’est pas vérifié davantage. La même question peut ne plus apparaître tant que le serveur reconnaît la même activité. Aucun accès n’est accordé et aucune exception permanente n’est créée. Le signalement et sa gravité restent.</string>
+    <string name="dod_question_effect_low">Votre réponse est enregistrée comme mineure. Ce cas n’est pas vérifié davantage. Le signalement et sa gravité restent.</string>
+    <string name="dod_question_effect_normal">Le cas passe à la vérification automatique habituelle. Elle devra peut-être attendre, ou n’aura pas lieu si la vérification est à sa limite ou ne fonctionne pas.</string>
+    <!-- Inbox: why a question cannot be answered now -->
+    <string name="dod_question_block_stopped">Le serveur ne vérifie plus les signalements, il n’est donc pas possible de répondre pour le moment.</string>
+    <string name="dod_question_block_no_inbox">Les questions n’ont pas pu être lues.</string>
+    <string name="dod_question_block_unverified">Les données de sécurité n’ont pas pu être confirmées. Il n’est pas possible de répondre pour le moment.</string>
+    <string name="dod_question_block_no_right">Ce téléphone peut seulement lire ici, ou son droit de répondre n’a pas pu être confirmé.</string>
+    <string name="dod_question_block_stale">Les données des capteurs ne sont plus à jour. Vous pourrez répondre à nouveau dès l’arrivée de nouvelles données.</string>
+    <string name="dod_question_block_delayed">Le serveur a pris du retard dans sa vérification. Vous pourrez répondre à nouveau quand il l’aura rattrapé.</string>
+    <string name="dod_question_block_gap">La liste des questions a changé. Allez à la première page.</string>
+    <string name="dod_question_block_reloading">Actualisation en cours. Vous pourrez répondre dans un instant.</string>
+    <string name="dod_question_block_busy">Une autre réponse est en cours d’envoi ou de vérification.</string>
+    <string name="dod_question_block_expired">Le délai pour répondre est écoulé.</string>
+    <string name="dod_question_block_unconfirmed">Une réponse à cette question a été envoyée, mais elle n’est pas confirmée. Vérifiez-la plus bas.</string>
+    <string name="dod_question_block_answered">Vous avez déjà répondu à cette question.</string>
+    <string name="dod_question_block_not_loaded">Vérification en cours : avez-vous déjà répondu ?</string>
+    <string name="dod_question_block_read_failed">Les réponses enregistrées sur ce téléphone n’ont pas pu être lues.</string>
+    <!-- Inbox: a server that only reports -->
+    <string name="dod_question_notify_only">Ce serveur se contente de signaler. Il ne pose pas de questions. Les signalements sont toujours enregistrés ; vous les trouvez sous Constats.</string>
+    <string name="dod_question_notify_no_model">Aucun modèle n’est configuré pour la vérification automatique, ce serveur ne pose donc pas de questions. Les signalements sont toujours enregistrés ; vous les trouvez sous Constats.</string>
+    <string name="dod_question_notify_no_route">La connexion pour la vérification automatique n’est pas disponible, ce serveur ne pose donc pas de questions. Les signalements sont toujours enregistrés ; vous les trouvez sous Constats.</string>
+    <!-- Inbox: nothing to show -->
+    <string name="dod_question_empty_none">Aucune question ouverte</string>
+    <string name="dod_question_empty_unavailable">Les questions ne sont pas disponibles</string>
+    <string name="dod_question_empty_page">Aucune question sur cette page</string>
+    <string name="dod_question_empty_page_text">Allez à la première page pour voir si d’autres questions sont ouvertes.</string>
+    <string name="dod_question_empty_page_more">Le serveur indique des questions ouvertes, mais aucune n’est affichée ici.</string>
+    <string name="dod_question_empty_delayed">La liste n’est peut-être plus à jour</string>
+    <string name="dod_question_empty_delayed_text">Le serveur a pris du retard dans sa vérification. Des questions récentes peuvent manquer ici.</string>
+    <!-- Inbox: answers on their way -->
+    <string name="dod_question_unconfirmed_text">Votre réponse est peut-être arrivée au serveur, ou peut-être pas. Vérifiez-le avant de faire autre chose.</string>
+    <string name="dod_question_your_answer">Votre réponse : %1$s</string>
+    <!-- Decisions: answers of this phone -->
+    <string name="dod_decision_answers_section">Vos réponses</string>
+    <string name="dod_decision_answers_note">Seules les réponses récentes de ce téléphone sont affichées. Celles d’autres appareils n’apparaissent pas ici.</string>
+    <string name="dod_decision_answers_missing">Vos réponses n’ont pas pu être lues.</string>
+    <string name="dod_decision_answers_none">Il n’y a pas de réponse récente de ce téléphone.</string>
+    <string name="dod_decision_by">Décidé par</string>
+    <string name="dod_decision_by_this_phone">Vous, avec ce téléphone</string>
+    <string name="dod_decision_when">Quand</string>
+    <string name="dod_decision_effect">Effet</string>
+    <string name="dod_decision_disposition_skipped">N’est pas vérifié davantage.</string>
+    <string name="dod_decision_disposition_queued">En attente de la vérification automatique. Elle n’est pas terminée.</string>
+    <string name="dod_decision_disposition_not_queued">La réponse a été enregistrée, mais la vérification automatique n’a pas pris le cas en charge.</string>
+    <!-- Decisions: protection actions -->
+    <string name="dod_decision_actions_section">Mesures de protection</string>
+    <string name="dod_decision_actions_missing">Le serveur n’a fourni aucun relevé des mesures de protection.</string>
+    <string name="dod_decision_actions_invalid">Le relevé des mesures de protection n’a pas pu être vérifié, rien n’est donc affiché.</string>
+    <string name="dod_decision_actions_stale">Ce relevé n’est plus à jour. Les mesures plus récentes ne sont pas affichées ici.</string>
+    <string name="dod_decision_actions_written">Relevé établi</string>
+    <string name="dod_decision_actions_truncated">Le relevé n’est pas complet. Des mesures plus anciennes peuvent manquer.</string>
+    <string name="dod_decision_actions_empty">Le relevé ne contient aucune mesure.</string>
+    <string name="dod_decision_actions_state">Le relevé montre ce qui a été fait auparavant. Il ne prouve pas ce qui est en vigueur maintenant.</string>
+    <string name="dod_decision_actions_nobody">Le relevé n’indique pas qui l’a demandé.</string>
+    <string name="dod_decision_action_freeze">Mettre des programmes en pause</string>
+    <string name="dod_decision_action_thaw">Laisser les programmes en pause continuer</string>
+    <string name="dod_decision_action_isolate">Couper l’accès de programmes au réseau</string>
+    <string name="dod_decision_action_lift">Rétablir l’accès de programmes au réseau</string>
+    <string name="dod_decision_action_end">Arrêter des programmes</string>
+    <string name="dod_decision_result">Résultat</string>
+    <string name="dod_decision_outcome_denied">Refusée. La mesure n’a pas été exécutée.</string>
+    <string name="dod_decision_outcome_frozen">Confirmé : les programmes étaient en pause.</string>
+    <string name="dod_decision_outcome_thawed">Confirmé : les programmes n’étaient plus en pause.</string>
+    <string name="dod_decision_outcome_unobserved">Exécutée, mais le résultat n’a pas été observé.</string>
+    <string name="dod_decision_outcome_failure">La mesure a échoué.</string>
+    <string name="dod_decision_outcome_no_effect">La mesure n’a eu aucun effet.</string>
+    <string name="dod_decision_outcome_unresolved">On ne sait pas si cela a fonctionné.</string>
+    <string name="dod_decision_outcome_retired">On ne sait pas si cela a fonctionné. L’autorisation correspondante n’est plus valable.</string>
+    <string name="dod_decision_outcome_isolated">Confirmé : l’accès au réseau était coupé.</string>
+    <string name="dod_decision_outcome_lifted">Confirmé : le blocage du réseau avait disparu.</string>
+    <string name="dod_decision_outcome_ended">Confirmé : aucun des programmes ne fonctionnait plus.</string>
+    <!-- Decisions: suggestions of the automatic check -->
+    <string name="dod_decision_suggestions_section">Suggestions de la vérification automatique</string>
+    <string name="dod_decision_suggestion_only">Simple suggestion. Elle ne change rien par elle-même.</string>
+    <string name="dod_decision_suggestions_missing">Le serveur n’a fourni aucune liste de suggestions.</string>
+    <string name="dod_decision_suggestions_invalid">Les suggestions n’ont pas pu être lues ou vérifiées, aucune n’est donc affichée.</string>
+    <string name="dod_decision_suggestions_count">Affichées ici : %1$d · Enregistrées sur le serveur : %2$s</string>
+    <string name="dod_decision_suggestions_changed">La liste des suggestions a changé. Revenez aux plus récentes.</string>
+    <string name="dod_decision_suggestions_newest">Suggestions les plus récentes</string>
+    <string name="dod_decision_suggestions_older">Suggestions plus anciennes</string>
+    <string name="dod_decision_suggestions_none">Aucune suggestion n’est enregistrée. La vérification automatique ne fonctionne peut-être pas.</string>
+    <string name="dod_decision_rating_benign">Probablement sans danger</string>
+    <string name="dod_decision_rating_suspicious">Inhabituel, mais pas clair</string>
+    <string name="dod_decision_rating_confirmed">Considéré comme un incident de sécurité</string>
+    <string name="dod_decision_rating_unknown">L’appréciation n’est pas connue</string>
+    <string name="dod_decision_step">Étape suggérée</string>
+    <string name="dod_decision_step_none">Aucune étape suggérée</string>
+    <string name="dod_decision_step_monitor">Continuer à observer</string>
+    <string name="dod_decision_step_escalate">Prendre le cas plus au sérieux et décider quoi faire</string>
+    <string name="dod_decision_step_contain">Le contenir, par exemple en mettant le programme en pause</string>
+    <string name="dod_decision_model">Évalué par le modèle</string>
+    <!-- Decisions: history of reports -->
+    <string name="dod_decision_events_section">Ce que sont devenus les signalements</string>
+    <string name="dod_decision_events_missing">Le serveur n’a fourni aucun historique des signalements, ou il n’a pas pu être lu.</string>
+    <string name="dod_decision_events_none">Aucune entrée sur cette page.</string>
+    <string name="dod_decision_event_started">La vérification automatique a été lancée.</string>
+    <string name="dod_decision_event_interrupted">Le résultat d’une vérification précédente n’est pas connu.</string>
+    <string name="dod_decision_event_normal">Une réponse a demandé la vérification habituelle, alors qu’il y avait déjà une suggestion.</string>
+    <string name="dod_decision_event_recorded">Une entrée a été enregistrée.</string>
+    <string name="dod_decision_closed_section">Signalements que le serveur a fini de traiter</string>
+    <string name="dod_decision_closed_similar">Évalué avec un signalement similaire.</string>
+</resources>

@@ -8,9 +8,9 @@ class ArchiveForkControllerTest {
     private val scope = ArchiveScope(ArchiveBackend.CLOUD, "profile", "server", "source")
     private val revision = ArchiveRevision(9u, 401uL)
     private val issued = ArchiveCheckpoint("source", "historical", revision)
-    private fun row(sequence: Int, id: String = "item-$sequence") = ArchiveRow(
+    private fun row(sequence: Int, id: String = "item-$sequence", imageCount: UInt = 2u) = ArchiveRow(
         ArchiveRowLocator(sequence.toULong(), id), ArchiveRowRole.USER,
-        listOf("message $sequence"), "2026-11-23T18:00:00.123Z", 2u,
+        listOf("message $sequence"), "2026-11-23T18:00:00.123Z", imageCount,
     )
 
     private inner class Fixture : ArchiveForkPort {
@@ -19,6 +19,7 @@ class ArchiveForkControllerTest {
         var action: () -> ArchiveForkReply = { ArchiveForkReply.Created("child") }
         var pageReply: ((ArchivePageRequest) -> ArchivePage)? = null
         var issueCalls = 0
+        var predecessor: ArchivePredecessor? = null
         override suspend fun attachment() = attached
         override suspend fun issue(at: ArchiveAttachment, expected: ArchiveRevision): ArchiveCheckpoint {
             issueCalls++
@@ -26,6 +27,8 @@ class ArchiveForkControllerTest {
             return issued
         }
         override suspend fun describe(at: ArchiveAttachment, checkpointId: String) = issued
+        override suspend fun previous(at: ArchiveAttachment, beforeSequence: ULong?) =
+            predecessor?.takeIf { beforeSequence == null || it.beforeSequence < beforeSequence }
         override suspend fun page(at: ArchiveAttachment, request: ArchivePageRequest): ArchivePage {
             assertEquals(64u.toUShort(), request.limit)
             assertEquals("source", request.sessionId)
@@ -86,6 +89,21 @@ class ArchiveForkControllerTest {
         assertEquals("exact-child", controller.retryUnknown())
         assertEquals(port.requests[0], port.requests[1])
         assertEquals(1, ids)
+    }
+
+    @Test fun retainedTimelineAcceptsAnyNumberOfUserImagesButNoneOnAssistantRows() = runBlocking {
+        val port = Fixture()
+        val attachment = ArchiveAttachment(scope, 1, true, archiveRetainedRewriteV1 = true)
+        port.attached = attachment
+        port.predecessor = ArchivePredecessor(issued, 401uL, "2026-11-23T18:00:00Z", true)
+        val controller = ArchiveForkController(scope, port, { "operation" })
+        val many = row(1, imageCount = 60u)
+        port.pageReply = { ArchivePage("source", "historical", listOf(many), null) }
+        assertEquals(listOf(many), controller.readRetainedTimeline(attachment, { true })?.rows)
+        port.pageReply = {
+            ArchivePage("source", "historical", listOf(many, row(2).copy(role = ArchiveRowRole.ASSISTANT)), null)
+        }
+        assertNull(runCatching { controller.readRetainedTimeline(attachment, { true }) }.getOrNull())
     }
 
     @Test fun sameItemIdAtDifferentSequencesIsNotCollapsed() = runBlocking {

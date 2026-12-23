@@ -23,8 +23,8 @@
 //! [`DriftTracer`] ist ein zustandsloses Markerobjekt (`Send + Sync`).
 //! [`MemoryPitfallAdvisor`] hält nur ein geteiltes `Arc<FactStore>` und einen
 //! `OnceLock`-Cache; beide sind `Send + Sync`. [`spawn_child_reaper`] öffnet
-//! einen `tokio`-Task (braucht eine laufende Tokio-Runtime) und läuft für die
-//! Lebensdauer des Prozesses.
+//! einen `tokio`-Task (braucht eine laufende Tokio-Runtime), der den Spawner
+//! nur schwach hält und mit ihm endet.
 //!
 //! # Fehler
 //! Kein eigener Fehlertyp: jeder Fehlschlag (Fakten-Liste, Reap-Lauf) wird
@@ -470,7 +470,9 @@ pub fn resolve_default_reasoning_effort(
 /// # Beschreibung
 /// Ruft beim Start einmal `spawner.reconcile_expired_leases` (Bestandsaufnahme
 /// bereits vor diesem Prozess abgelaufener Leases), dann alle `interval`
-/// Sekunden `spawner.reap`. **Zustellung:** diese Runtime hat keinen
+/// Sekunden `spawner.reap`; ein Tick ohne admittiertes oder noch
+/// freizugebendes Kind ([`ManagedAgentSpawner::reap_is_due`]) wird
+/// ausgelassen. **Zustellung:** diese Runtime hat keinen
 /// erreichten Aufrufer von `harw_core::resume_after_child_durable` (geprüft:
 /// weder `harw-runtime`, `harw-tui` noch `harw-cli` rufen es derzeit auf) —
 /// abgelaufene Kinder werden deshalb nur über `tracing::warn!` gemeldet, nicht
@@ -487,8 +489,8 @@ pub fn resolve_default_reasoning_effort(
 ///
 /// # Rückgabe
 /// Den `JoinHandle` des Hintergrund-Tasks; der Aufrufer hält ihn typischerweise
-/// nicht (der Task läuft für die Lebensdauer des Prozesses), kann ihn aber
-/// zum Abbruch verwenden.
+/// nicht (der Task endet spätestens einen Tick, nachdem der Spawner fallen
+/// gelassen wurde), kann ihn aber zum Abbruch verwenden.
 ///
 /// # Nebenläufigkeit
 /// Braucht eine laufende Tokio-Runtime (`tokio::runtime::Handle::try_current`
@@ -513,12 +515,22 @@ pub fn spawn_child_reaper(
                 tracing::warn!(error = %error, "runtime.child_reaper.reconcile_failed");
             }
         }
+        // Zwischen den Ticks hält der Task keine starke Referenz: sonst
+        // überlebte jede verworfene Montage samt Spawner in diesem Task.
+        let weak = Arc::downgrade(&spawner);
+        drop(spawner);
         let mut ticker = tokio::time::interval(interval);
         // Der erste `tick()` feuert sofort; das ist hier gewollt (ein Reap
         // direkt nach der Reconciliation ist harmlos, `reap` ist idempotent
         // gegenüber bereits geräumten Kindern).
         loop {
             ticker.tick().await;
+            let Some(spawner) = weak.upgrade() else {
+                return;
+            };
+            if !spawner.reap_is_due() {
+                continue;
+            }
             match spawner.reap(jiff::Timestamp::now()) {
                 Ok(report) => {
                     for expired in &report.expired {
@@ -536,6 +548,40 @@ pub fn spawn_child_reaper(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod child_reaper_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use harw_core::{ChildLimits, ManagedAgentSpawner, SessionManager};
+
+    use super::spawn_child_reaper;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reaper_ends_with_its_spawner() {
+        let interval = Duration::from_secs(30);
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = Arc::new(ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(SessionManager::new(events))),
+            ChildLimits::conservative(),
+        ));
+        assert!(
+            !spawner.reap_is_due(),
+            "nichts admittiert, nichts zu räumen"
+        );
+        let weak = Arc::downgrade(&spawner);
+        let reaper = spawn_child_reaper(Arc::clone(&spawner), interval);
+
+        tokio::time::sleep(interval * 2 + Duration::from_secs(1)).await;
+        assert!(!reaper.is_finished(), "läuft, solange der Spawner lebt");
+
+        drop(spawner);
+        assert!(weak.upgrade().is_none(), "der Task hält ihn nicht am Leben");
+        tokio::time::sleep(interval + Duration::from_secs(1)).await;
+        assert!(reaper.is_finished());
+    }
 }
 
 #[cfg(test)]

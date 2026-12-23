@@ -26,7 +26,8 @@
 //! Die eingebauten Definitionen kommen aus demselben eingebetteten Baum wie
 //! [`crate::embedded_agents`] (`agents/`), gesammelt mit der
 //! „Verzeichniskonvention“: jede `.toml`-Datei außer unter den reservierten
-//! Wurzeln `family/`, `families/`, `organization/` und `context-programs/`.
+//! Wurzeln `family/`, `families/`, `organization/`, `context-programs/` und
+//! `setup/`.
 //! Sie dienen nur als `extends`-/Mixin-Ziele. Welche Rolle tatsächlich
 //! startbar ist und mit welchen Rechten, entscheiden weiterhin
 //! [`crate::embedded_agents::builtin_agent_definitions`] und
@@ -36,15 +37,17 @@
 //! Die eingebaute Schicht wird höchstens einmal pro Prozess geparst
 //! (`OnceLock`); danach reine, threadsichere Sicht.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use harw_agent_dsl::bind::ContextProgramLibrary;
+use harw_agent_dsl::context_program::RawContextProgramDefinition;
 use harw_agent_dsl::diagnostics::{Severity, SourceFile};
 use harw_agent_dsl::layers::DefinitionLayer;
 use harw_agent_dsl::lower_v2::{
-    FsInstructionsLoader, LowerSources, diagnostic_for_error, lower_v2,
+    DEFAULT_INSTRUCTIONS_FILE, FsInstructionsLoader, InstructionsLoader, LowerSources,
+    diagnostic_for_error, lower_v2,
 };
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::raw::RawAgentDefinition;
@@ -52,13 +55,15 @@ use harw_agent_dsl::resolve::resolve_definition;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_agent_dsl::{AgentIr, ExecutableAgentIr};
 use harw_config::{
-    AgentDefinitionSources, AgentSourceForm, AgentSourceLayer, CONTEXT_PROGRAMS_DIR, ConfigError,
-    ConfigResult, ContextProgramSource, HarnessConfig, ResolvedConfig,
+    AgentDefinitionSource, AgentDefinitionSources, AgentSourceForm, AgentSourceLayer,
+    CONTEXT_PROGRAMS_DIR, ConfigError, ConfigResult, ContextProgramSource, HarnessConfig,
+    ResolvedConfig,
 };
 use include_dir::{Dir, DirEntry};
 use time::OffsetDateTime;
 
-use crate::embedded_agents::{AGENTS_DIR, NON_ROLE_ROOT_DIRS};
+use crate::embedded_agents::{AGENTS_DIR, BASE_DEFINITION_NAMES, NON_ROLE_ROOT_DIRS};
+use crate::profile::role_names;
 
 // ─── Eingebaute Schicht ─────────────────────────────────────────────────────
 
@@ -219,22 +224,76 @@ fn builtin_context_program_library() -> Result<ContextProgramLibrary, String> {
 
 // ─── Gesenkte Definitionen der Konfiguration ───────────────────────────────
 
+/// Wem eine Agentendefinition gehört — die Grundlage jeder Vertrauensfrage.
+///
+/// # Description
+/// Unabhängig vom Schicht-Etikett [`AgentDefinitionMeta::layer`]: das Profil
+/// trägt ohne Repo-Layer das Etikett [`DefinitionLayer::Project`], gehört aber
+/// der Nutzerin. Die Reihenfolge der Varianten geht von der vertrautesten zur
+/// am wenigsten vertrauten Herkunft; der Default ist [`Self::Run`], damit eine
+/// fehlende Angabe nie Vertrauen schafft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum AgentOrigin {
+    /// Von der Nutzerin selbst: Home-Ebene oder aktives Profil.
+    Owner,
+    /// Eingebaute Rolle des Binaries.
+    BuiltIn,
+    /// Unveränderte Datei des mitgelieferten Bundles (`harw-home`).
+    Bundled,
+    /// Aus einem Repo-Layer oder den Projekteinstellungen eines Profils, oder
+    /// mit mindestens einem Beitrag von dort.
+    Project,
+    /// Nur für einen Lauf abgelegt, oder Herkunft unbekannt.
+    #[default]
+    Run,
+}
+
+impl AgentOrigin {
+    /// Stabiles Etikett für Anzeige und Protokoll.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::BuiltIn => "built-in",
+            Self::Bundled => "bundled",
+            Self::Project => "project",
+            Self::Run => "run",
+        }
+    }
+}
+
+/// Ergebnis von [`ConfigAgents::definition_id_for`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentNameLookup<'a> {
+    /// Genau eine eigene Definition; ihre kanonische ID.
+    Unique(&'a str),
+    /// Der Name gehört einer eingebauten Rolle oder Basisdefinition.
+    BuiltIn,
+    /// Niemand trägt diesen Namen.
+    Unknown,
+    /// Mehrere eigene Definitionen tragen den Namen; ihre IDs, sortiert.
+    Ambiguous(Vec<&'a str>),
+}
+
 /// Nicht ausführbare Angaben einer aufgelösten DSL-Agentendefinition
 /// (Plan R9, Teil B).
 ///
 /// # Description
 /// Seit #22 Welle 1B eine dünne Sicht auf die typisierte IR
 /// ([`ConfigAgents::agent_irs`]): Name, Beschreibung, Instruktionen und
-/// Delegationsziele werden aus der [`AgentIr`] übernommen; nur die
-/// Herkunftsschicht kommt aus der Discovery selbst.
+/// Delegationsziele werden aus der [`AgentIr`] übernommen; nur Schicht und
+/// Herkunft kommen aus der Discovery selbst.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentDefinitionMeta {
     /// Optionaler Anzeigename (`name = "..."`).
     pub name: Option<String>,
     /// Optionale Beschreibung (`description = "..."`).
     pub description: Option<String>,
-    /// Die höchste Schicht, aus der die Definition stammt.
+    /// Die höchste Schicht, aus der die Definition stammt. Ein Etikett für
+    /// Präzedenz und Anzeige; Vertrauen folgt allein aus [`Self::origin`].
     pub layer: Option<DefinitionLayer>,
+    /// Wem die Definition samt allem, was sie erbt, gehört.
+    pub origin: AgentOrigin,
     /// Instruktionstext der IR (`instructions_file`, relativ zum
     /// Agentenordner der Definition, die das Feld setzt, sonst ein
     /// `system.md` neben der Definition), falls nicht leer.
@@ -248,14 +307,15 @@ pub struct AgentDefinitionMeta {
 impl AgentDefinitionMeta {
     /// Die Sicht auf eine [`AgentIr`] (#22 Welle 1B): Name, Beschreibung,
     /// nicht leerer Instruktionstext und `[delegation].targets` aus der IR,
-    /// dazu die Herkunftsschicht.
+    /// dazu Schicht und Herkunft.
     #[must_use]
-    pub fn from_ir(ir: &AgentIr, layer: Option<DefinitionLayer>) -> Self {
+    pub fn from_ir(ir: &AgentIr, layer: Option<DefinitionLayer>, origin: AgentOrigin) -> Self {
         let text = ir.instructions.text.as_str();
         Self {
             name: ir.name.clone(),
             description: ir.description.clone(),
             layer,
+            origin,
             instructions: (!text.trim().is_empty()).then(|| text.to_owned()),
             delegation_targets: ir.spawn.delegation_targets.clone(),
         }
@@ -336,10 +396,11 @@ impl ConfigAgents {
             return Ok(agents);
         }
         let library = context_program_library(&sources.context_programs)?;
-        let stack = DefinitionStack::new(&definition_layers);
+        let stack = DefinitionStack::new(&definition_layers, &sources.context_programs)?;
+        let loader = FsInstructionsLoader::new();
         for (id, definitions) in &definition_layers {
             let (ir, meta, definition_dir) =
-                resolve_discovered_definition(id, definitions, &stack, &library)?;
+                resolve_discovered_definition(id, definitions, &stack, &library, &loader)?;
             agents
                 .agent_definition_dirs
                 .insert(id.clone(), definition_dir);
@@ -350,6 +411,35 @@ impl ConfigAgents {
             agents.agent_irs.insert(id.clone(), ir);
         }
         Ok(agents)
+    }
+
+    /// Findet zu einem Namen die kanonische ID der eigenen Definition.
+    ///
+    /// # Description
+    /// Eine exakte ID gewinnt immer. Danach haben eingebaute Rollen und
+    /// Basisdefinitionen Vorrang, wie im Roster; erst dann zählt die
+    /// `specialization` der eigenen Definitionen. Mehrdeutige Namen werden
+    /// nie still aufgelöst.
+    #[must_use]
+    pub fn definition_id_for<'a>(&'a self, name: &str) -> AgentNameLookup<'a> {
+        if let Some((id, _)) = self.executable_agents.get_key_value(name) {
+            return AgentNameLookup::Unique(id);
+        }
+        if role_names::ALL.contains(&name) || BASE_DEFINITION_NAMES.contains(&name) {
+            return AgentNameLookup::BuiltIn;
+        }
+        let mut ids: Vec<&'a str> = self
+            .executable_agents
+            .iter()
+            .filter(|(_, agent)| agent.specialization() == name)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        ids.sort_unstable();
+        if ids.len() > 1 {
+            return AgentNameLookup::Ambiguous(ids);
+        }
+        ids.pop()
+            .map_or(AgentNameLookup::Unknown, AgentNameLookup::Unique)
     }
 
     /// Prüft `active_agent_definition` und `active_uia_definition` gegen die
@@ -444,10 +534,74 @@ fn definition_layer(layer: AgentSourceLayer) -> DefinitionLayer {
     }
 }
 
-/// Die geparsten Quellen einer Definitions-ID: Schicht, Rohform, Pfad und
-/// Quelltext (der Quelltext speist Spannen und eigene Tabellen des
-/// IR-v2-Senkens, #22 Welle 1B).
-type DiscoveredDefinitionLayers = Vec<(DefinitionLayer, RawAgentDefinition, PathBuf, String)>;
+/// Eine geparste Quelle einer Definitions-ID.
+struct DiscoveredDefinition {
+    layer: DefinitionLayer,
+    raw: RawAgentDefinition,
+    path: PathBuf,
+    /// Der Quelltext speist Spannen und eigene Tabellen des IR-v2-Senkens
+    /// (#22 Welle 1B).
+    text: String,
+    form: AgentSourceForm,
+    /// Siehe [`harw_config::AgentDefinitionSource::owner_base`].
+    owner_base: bool,
+}
+
+impl DiscoveredDefinition {
+    fn new(source: &AgentDefinitionSource, raw: RawAgentDefinition) -> Self {
+        Self {
+            layer: definition_layer(source.layer),
+            raw,
+            path: source.path.clone(),
+            text: source.text.clone(),
+            form: source.form,
+            owner_base: source.owner_base,
+        }
+    }
+
+    /// `true`, wenn diese Quelle eine unveränderte Bundle-Datei ist: die
+    /// `definition.toml` und das `system.md` daneben gleichen byteweise den
+    /// eingebetteten Dateien desselben Bundle-Ordners. Fehlt etwas oder ist
+    /// es nicht lesbar, gilt die Datei als bearbeitet.
+    fn is_unmodified_bundled(&self) -> bool {
+        if !self.owner_base || self.form != AgentSourceForm::Directory {
+            return false;
+        }
+        let Some(agent_dir) = self.path.parent() else {
+            return false;
+        };
+        let files = harw_home::bundled_files();
+        files
+            .iter()
+            .filter(|file| file.contents == self.text)
+            .filter_map(|file| {
+                file.relative_path
+                    .strip_prefix("agents/")?
+                    .strip_suffix("/definition.toml")
+            })
+            .any(|name| {
+                let instructions = format!("agents/{name}/{DEFAULT_INSTRUCTIONS_FILE}");
+                files
+                    .iter()
+                    .find(|file| file.relative_path == instructions)
+                    .is_some_and(|file| {
+                        file_equals(&agent_dir.join(DEFAULT_INSTRUCTIONS_FILE), file.contents)
+                    })
+            })
+    }
+}
+
+/// `true`, wenn die Datei lesbar ist und genau `expected` enthält. Die Länge
+/// wird zuerst verglichen, damit eine große fremde Datei nicht gelesen wird.
+fn file_equals(path: &Path, expected: &str) -> bool {
+    let same_length = std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && u64::try_from(expected.len()).is_ok_and(|len| len == metadata.len())
+    });
+    same_length && std::fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+}
+
+/// Alle Quellen einer Definitions-ID, niedrigste Schicht zuerst.
+type DiscoveredDefinitionLayers = Vec<DiscoveredDefinition>;
 
 /// Parst die Rohquellen und gruppiert sie nach Definitions-ID.
 ///
@@ -468,7 +622,6 @@ fn parse_definition_sources(
     let mut target = BTreeMap::<String, DiscoveredDefinitionLayers>::new();
     let mut seen_in_layer: HashSet<(PathBuf, String)> = HashSet::new();
     for source in &sources.definitions {
-        let layer = definition_layer(source.layer);
         match source.form {
             AgentSourceForm::Directory => {
                 let definition = parse_toml(&source.text).map_err(|error| {
@@ -479,12 +632,10 @@ fn parse_definition_sources(
                 })?;
                 let id = definition.id.to_string();
                 seen_in_layer.insert((source.base.clone(), id.clone()));
-                target.entry(id).or_default().push((
-                    layer,
-                    definition,
-                    source.path.clone(),
-                    source.text.clone(),
-                ));
+                target
+                    .entry(id)
+                    .or_default()
+                    .push(DiscoveredDefinition::new(source, definition));
             }
             AgentSourceForm::LegacyFlat => {
                 let definition = match parse_toml(&source.text) {
@@ -514,12 +665,10 @@ fn parse_definition_sources(
                     "config.agent_definition.legacy_flat_file: move it to agents/<name>/definition.toml"
                 );
                 seen_in_layer.insert(key);
-                target.entry(id).or_default().push((
-                    layer,
-                    definition,
-                    source.path.clone(),
-                    source.text.clone(),
-                ));
+                target
+                    .entry(id)
+                    .or_default()
+                    .push(DiscoveredDefinition::new(source, definition));
             }
         }
     }
@@ -527,23 +676,117 @@ fn parse_definition_sources(
 }
 
 /// Alle gefundenen Definitionen als Auflösungsstapel (Rohformen) und als
-/// Quelldateien (#22 Welle 1B).
-struct DefinitionStack {
+/// Quelldateien (#22 Welle 1B), dazu die Quellen selbst für die Herkunft.
+struct DefinitionStack<'a> {
     raw: Vec<(DefinitionLayer, RawAgentDefinition)>,
     files: Vec<SourceFile>,
+    definitions: &'a BTreeMap<String, DiscoveredDefinitionLayers>,
+    /// Die eigenen Kontextprogramme, jeweils mit ihrer Programm-ID.
+    programs: Vec<(String, &'a ContextProgramSource)>,
 }
 
-impl DefinitionStack {
-    fn new(definition_layers: &BTreeMap<String, DiscoveredDefinitionLayers>) -> Self {
+impl<'a> DefinitionStack<'a> {
+    /// # Errors
+    /// [`ConfigError::Invalid`], wenn ein eigenes Kontextprogramm nicht parst.
+    fn new(
+        definition_layers: &'a BTreeMap<String, DiscoveredDefinitionLayers>,
+        programs: &'a [ContextProgramSource],
+    ) -> ConfigResult<Self> {
         let mut raw = Vec::new();
         let mut files = Vec::new();
-        for definitions in definition_layers.values() {
-            for (layer, definition, path, text) in definitions {
-                raw.push((*layer, definition.clone()));
-                files.push(SourceFile::new(*layer, path.clone(), text.clone()));
-            }
+        for definition in definition_layers.values().flatten() {
+            raw.push((definition.layer, definition.raw.clone()));
+            files.push(SourceFile::new(
+                definition.layer,
+                definition.path.clone(),
+                definition.text.clone(),
+            ));
         }
-        Self { raw, files }
+        let programs = programs
+            .iter()
+            .map(|program| {
+                toml::from_str::<RawContextProgramDefinition>(&program.text)
+                    .map(|raw| (raw.id.to_string(), program))
+                    .map_err(|error| {
+                        ConfigError::Invalid(format!(
+                            "context program {}: {error}",
+                            program.path.display()
+                        ))
+                    })
+            })
+            .collect::<ConfigResult<Vec<_>>>()?;
+        Ok(Self {
+            raw,
+            files,
+            definitions: definition_layers,
+            programs,
+        })
+    }
+
+    /// Die Herkunft der gesenkten Definition `id`.
+    ///
+    /// # Description
+    /// Beitragende sind alle Quellen der ID selbst und jeder gefundenen
+    /// Definition, die im Auflösungspfad der IR steht (`extends`, Mixins,
+    /// Overlays), dazu jedes eigene Kontextprogramm, dessen ID im
+    /// Auflösungspfad des gebundenen Programms steht. Die ID zählt, nicht der
+    /// Dateiname: ein `patch` auf ein eingebautes Programm darf in einer
+    /// beliebig benannten Datei liegen. Die am wenigsten vertraute Quelle
+    /// entscheidet; eingebaute Basen senken die Herkunft nie.
+    fn origin_of(&self, id: &str, ir: &AgentIr, library: &ContextProgramLibrary) -> AgentOrigin {
+        let ids: BTreeSet<&str> = std::iter::once(id)
+            .chain(ir.trace.steps.iter().map(|step| step.source.as_str()))
+            .collect();
+        let contributors: Vec<&DiscoveredDefinition> = ids
+            .iter()
+            .filter_map(|id| self.definitions.get(*id))
+            .flatten()
+            .collect();
+        if contributors.is_empty() {
+            return AgentOrigin::default();
+        }
+        let program_ids: BTreeSet<String> = match ir.context.program.as_deref() {
+            None => BTreeSet::new(),
+            Some(name) => match library.resolve(name, OffsetDateTime::now_utc()) {
+                Ok(program) => program
+                    .trace
+                    .steps
+                    .into_iter()
+                    .map(|step| step.source)
+                    .collect(),
+                // Das Senken hat dasselbe Programm schon aufgelöst; ohne
+                // Auflösungspfad ist die Herkunft unbekannt.
+                Err(_) => return AgentOrigin::default(),
+            },
+        };
+        let programs: Vec<&ContextProgramSource> = self
+            .programs
+            .iter()
+            .filter(|(program_id, _)| program_ids.contains(program_id))
+            .map(|(_, program)| *program)
+            .collect();
+        if contributors
+            .iter()
+            .any(|source| source.layer == DefinitionLayer::RunLocal)
+            || programs
+                .iter()
+                .any(|program| program.layer == AgentSourceLayer::RunLocal)
+        {
+            return AgentOrigin::Run;
+        }
+        if contributors.iter().any(|source| !source.owner_base)
+            || programs.iter().any(|program| !program.owner_base)
+        {
+            return AgentOrigin::Project;
+        }
+        if programs.is_empty()
+            && contributors
+                .iter()
+                .all(|source| source.is_unmodified_bundled())
+        {
+            return AgentOrigin::Bundled;
+        }
+        AgentOrigin::Owner
     }
 }
 
@@ -590,8 +833,9 @@ fn context_program_library(
 ///    lokale Definitionen einander erweitern können.
 ///
 /// Gesenkt wird mit `lower_v2` über denselben Dateien (Spannen, eigene
-/// Tabellen), dem [`FsInstructionsLoader`] (`instructions_file` bzw.
-/// `system.md` im Agentenordner) und der Kontextprogramm-Bibliothek — eine
+/// Tabellen), dem übergebenen `loader` (`instructions_file` bzw. `system.md`
+/// im Agentenordner; im Regelfall [`FsInstructionsLoader`]) und der
+/// Kontextprogramm-Bibliothek — eine
 /// Nutzerdefinition bekommt ihr `[context] program` damit gebunden wie jede
 /// eingebaute Rolle. Warnungen und Hinweise werden geloggt.
 ///
@@ -605,12 +849,13 @@ fn context_program_library(
 fn resolve_discovered_definition(
     id: &str,
     definitions: &DiscoveredDefinitionLayers,
-    stack: &DefinitionStack,
+    stack: &DefinitionStack<'_>,
     programs: &ContextProgramLibrary,
+    loader: &dyn InstructionsLoader,
 ) -> ConfigResult<(AgentIr, AgentDefinitionMeta, PathBuf)> {
     let paths = definitions
         .iter()
-        .map(|(_, _, path, _)| path.display().to_string())
+        .map(|definition| definition.path.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
     let first = definitions.first().ok_or_else(|| {
@@ -618,7 +863,7 @@ fn resolve_discovered_definition(
             "resolved agent definition '{id}' from {paths} has no source layer"
         ))
     })?;
-    let target_id = &first.1.id;
+    let target_id = &first.raw.id;
     let target_label = target_id.to_string();
     let mut resolver_layers = builtin_definition_layers()
         .iter()
@@ -642,9 +887,8 @@ fn resolve_discovered_definition(
                 ))
             },
         )?;
-    let loader = FsInstructionsLoader::new();
     let sources = LowerSources::new(&files)
-        .with_instructions(&loader)
+        .with_instructions(loader)
         .with_context_programs(programs);
     let ir = lower_v2(&resolved_definition, &sources).map_err(|diagnostics| {
         ConfigError::Invalid(format!(
@@ -671,9 +915,54 @@ fn resolve_discovered_definition(
             "resolved agent definition '{id}' from {paths} has no source layer"
         ))
     })?;
-    let definition_dir = parent_dir(&last_source.2)?;
-    let meta = AgentDefinitionMeta::from_ir(&ir, Some(last_source.0));
+    let definition_dir = parent_dir(&last_source.path)?;
+    let origin = stack.origin_of(id, &ir, programs);
+    let meta = AgentDefinitionMeta::from_ir(&ir, Some(last_source.layer), origin);
     Ok((ir, meta, definition_dir))
+}
+
+/// Löst einen noch nicht gespeicherten Definitionstext so auf und senkt ihn
+/// so, wie es das Laden nach dem Schreiben täte.
+///
+/// # Description
+/// Für die Schreibwerkzeuge ([`crate::agent_definition_tools`]): dieselbe
+/// Strecke wie [`ConfigAgents::lower`], damit eine Definition, die nicht laden
+/// könnte, gar nicht erst entsteht. `path` ist der spätere Ort der
+/// `definition.toml`; `loader` entscheidet, ob daneben wirklich gelesen wird.
+///
+/// # Grenze (fail-closed)
+/// Der Text sieht nur die eingebauten Definitionen und Kontextprogramme.
+/// `extends` auf eine eigene Definition und ein eigenes `[context] program`
+/// werden deshalb hier abgelehnt, obwohl das Laden sie kennen würde. Eine
+/// eingebaute ID wird wie beim Laden eigenständig beurteilt, nie als Overlay.
+///
+/// # Errors
+/// [`ConfigError::Invalid`]: `TOML: …`, wenn der Text nicht parst, sonst die
+/// gerenderten Diagnosen von Auflösung und Senken.
+pub(crate) fn lower_candidate(
+    toml_source: &str,
+    path: &Path,
+    loader: &dyn InstructionsLoader,
+) -> ConfigResult<(RawAgentDefinition, AgentIr)> {
+    let raw =
+        parse_toml(toml_source).map_err(|error| ConfigError::Invalid(format!("TOML: {error}")))?;
+    let id = raw.id.to_string();
+    let candidate = DiscoveredDefinition {
+        layer: DefinitionLayer::Project,
+        raw: raw.clone(),
+        path: path.to_path_buf(),
+        text: toml_source.to_owned(),
+        form: AgentSourceForm::Directory,
+        owner_base: false,
+    };
+    let discovered = BTreeMap::from([(id.clone(), vec![candidate])]);
+    let library = context_program_library(&[])?;
+    let stack = DefinitionStack::new(&discovered, &[])?;
+    let definitions = discovered.get(&id).ok_or_else(|| {
+        ConfigError::Invalid(format!("agent definition '{id}' has no source layer"))
+    })?;
+    let (ir, _, _) = resolve_discovered_definition(&id, definitions, &stack, &library, loader)?;
+    Ok((raw, ir))
 }
 
 /// Der Elternordner einer Definitionsdatei.
@@ -1333,7 +1622,11 @@ targets = ["explorer", "analyst"]
             .agent_definition_meta
             .get(id)
             .ok_or(TestError::Missing("meta"))?;
-        assert_eq!(meta, &AgentDefinitionMeta::from_ir(ir, meta.layer));
+        assert_eq!(
+            meta,
+            &AgentDefinitionMeta::from_ir(ir, meta.layer, meta.origin)
+        );
+        assert_eq!(meta.origin, AgentOrigin::Owner);
         assert_eq!(
             meta.instructions.as_deref(),
             Some("Plane zuerst, delegiere dann.")
@@ -1345,6 +1638,347 @@ targets = ["explorer", "analyst"]
         );
         assert_eq!(meta.layer, Some(DefinitionLayer::UserGlobal));
         std::fs::remove_dir_all(base).map_err(ctx("Testverzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    /// Eine Definition, die eine andere erweitert.
+    fn extending_definition(id: &str, specialization: &str, base: &str) -> String {
+        format!(
+            r#"schema = "harwness.agent/v1"
+id = "{id}"
+version = "1.0.0"
+extends = {{ id = "{base}" }}
+role = "worker"
+specialization = "{specialization}"
+"#
+        )
+    }
+
+    fn origin_of(agents: &ConfigAgents, id: &str) -> TestResult<AgentOrigin> {
+        Ok(meta_of(agents, id)?.origin)
+    }
+
+    fn meta_of<'a>(agents: &'a ConfigAgents, id: &str) -> TestResult<&'a AgentDefinitionMeta> {
+        agents
+            .agent_definition_meta
+            .get(id)
+            .ok_or_else(|| TestError::Unexpected(format!("{id} fehlt")))
+    }
+
+    const BUNDLED_ID: &str = "harwness.agent.rust-implementer@1";
+    const BUNDLED_DIR: &str = "rust-implementer";
+
+    #[test]
+    fn origin_defaults_to_the_least_trusted_value() {
+        assert_eq!(AgentOrigin::default(), AgentOrigin::Run);
+        assert_eq!(AgentDefinitionMeta::default().origin, AgentOrigin::Run);
+        let labels: Vec<&str> = [
+            AgentOrigin::Owner,
+            AgentOrigin::BuiltIn,
+            AgentOrigin::Bundled,
+            AgentOrigin::Project,
+            AgentOrigin::Run,
+        ]
+        .map(AgentOrigin::as_str)
+        .to_vec();
+        assert_eq!(labels, ["owner", "built-in", "bundled", "project", "run"]);
+    }
+
+    /// Ohne Repo-Layer trägt das Profil das Etikett `Project`, mit Repo-Layer
+    /// `UserGlobal`; die Herkunft bleibt in beiden Fällen `Owner`.
+    #[test]
+    fn origin_follows_the_owner_base_and_not_the_layer_label() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+        let profile = home.path().join("profiles").join("default");
+        let own = "user.agent.own@1";
+        let foreign = "user.agent.foreign@1";
+        write_definition(
+            &profile,
+            "own",
+            &worker_definition(own, "own", "admitted = [\"fs.read\"]"),
+        )?;
+        write_definition(
+            repo.path(),
+            "foreign",
+            &worker_definition(foreign, "foreign", "admitted = [\"fs.read\"]"),
+        )?;
+
+        let (_, personal) = discover(
+            &[home.path().to_path_buf(), profile.clone()],
+            "Home und Profil",
+        )?;
+        let meta = meta_of(&personal, own)?;
+        assert_eq!(meta.layer, Some(DefinitionLayer::Project));
+        assert_eq!(meta.origin, AgentOrigin::Owner);
+
+        let (_, with_repo) = discover(
+            &[
+                home.path().to_path_buf(),
+                profile,
+                repo.path().to_path_buf(),
+            ],
+            "Home, Profil und Repo",
+        )?;
+        let meta = meta_of(&with_repo, own)?;
+        assert_eq!(meta.layer, Some(DefinitionLayer::UserGlobal));
+        assert_eq!(meta.origin, AgentOrigin::Owner);
+        assert_eq!(origin_of(&with_repo, foreign)?, AgentOrigin::Project);
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_contribution_lowers_the_origin_of_an_owner_definition() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+        let layered = "user.agent.layered@1";
+        let base = "user.agent.repo-base@1";
+        let child = "user.agent.child@1";
+        let untouched = "user.agent.untouched@1";
+        for (id, name) in [(layered, "layered"), (untouched, "untouched")] {
+            write_definition(
+                home.path(),
+                name,
+                &worker_definition(id, name, "admitted = [\"fs.read\"]"),
+            )?;
+        }
+        write_definition(
+            home.path(),
+            "child",
+            &extending_definition(child, "child", base),
+        )?;
+        write_definition(
+            repo.path(),
+            "layered",
+            &worker_definition(layered, "layered", "admitted = [\"fs.read\"]"),
+        )?;
+        write_definition(
+            repo.path(),
+            "repo-base",
+            &worker_definition(base, "repo-base", "admitted = [\"fs.read\"]"),
+        )?;
+
+        let (_, agents) = discover(
+            &[home.path().to_path_buf(), repo.path().to_path_buf()],
+            "Home und Repo",
+        )?;
+        assert_eq!(origin_of(&agents, layered)?, AgentOrigin::Project);
+        assert_eq!(origin_of(&agents, child)?, AgentOrigin::Project);
+        assert_eq!(origin_of(&agents, untouched)?, AgentOrigin::Owner);
+        Ok(())
+    }
+
+    /// Auch ein gebundenes Kontextprogramm aus dem Repo zählt; ein
+    /// eingebautes senkt die Herkunft nicht.
+    #[test]
+    fn a_project_context_program_lowers_the_origin() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+        let bound = |id: &str, name: &str, program: &str| {
+            format!(
+                "{}\n[context]\nprogram = \"{program}\"\n",
+                worker_definition(id, name, "admitted = [\"fs.read\"]")
+            )
+        };
+        let own = "user.agent.digest@1";
+        let builtin = "user.agent.scout@1";
+        write_definition(home.path(), "digest", &bound(own, "digest", "digest"))?;
+        write_definition(home.path(), "scout", &bound(builtin, "scout", "explore"))?;
+        let programs = repo.path().join("agents").join("context-programs");
+        std::fs::create_dir_all(&programs).map_err(ctx("Programmordner"))?;
+        std::fs::write(
+            programs.join("digest.toml"),
+            r#"schema = "harwness.context/v1"
+id = "user.context.digest@1"
+version = "1.0.0"
+
+[[sections]]
+name = "task.objective"
+strength = "must-include"
+detail = "full"
+trust = "instruction"
+"#,
+        )
+        .map_err(ctx("digest.toml"))?;
+
+        let (_, agents) = discover(
+            &[home.path().to_path_buf(), repo.path().to_path_buf()],
+            "Home und Repo",
+        )?;
+        assert_eq!(origin_of(&agents, own)?, AgentOrigin::Project);
+        assert_eq!(origin_of(&agents, builtin)?, AgentOrigin::Owner);
+        Ok(())
+    }
+
+    /// Kontextprogramme tragen über ihre ID bei, nicht über den Dateinamen:
+    /// ein `patch` auf ein eingebautes Programm und eine geerbte Programmbasis
+    /// zählen auch dann, wenn die Definition ihren Namen nie nennt.
+    #[test]
+    fn a_context_program_contributes_by_id_and_not_by_file_name() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+        let write_program = |base: &Path, name: &str, contents: &str| -> TestResult {
+            let programs = base.join("agents").join("context-programs");
+            std::fs::create_dir_all(&programs).map_err(ctx("Programmordner"))?;
+            std::fs::write(programs.join(format!("{name}.toml")), contents)
+                .map_err(ctx("Programm schreiben"))?;
+            Ok(())
+        };
+        let patched = "user.agent.scout@1";
+        let inheriting = "user.agent.digest@1";
+        let untouched = "user.agent.planner@1";
+        for (id, name, program) in [
+            (patched, "scout", "explore"),
+            (inheriting, "digest", "digest"),
+            (untouched, "own-planner", "plan"),
+        ] {
+            write_definition(
+                home.path(),
+                name,
+                &format!(
+                    "{}\n[context]\nprogram = \"{program}\"\n",
+                    worker_definition(id, name, "admitted = [\"fs.read\"]")
+                ),
+            )?;
+        }
+        write_program(
+            home.path(),
+            "digest",
+            r#"schema = "harwness.context/v1"
+id = "user.context.digest@1"
+version = "1.0.0"
+extends = { id = "user.context.shared@1" }
+"#,
+        )?;
+        write_program(
+            repo.path(),
+            "any-name",
+            r#"schema = "harwness.context/v1"
+id = "harwness.context.explore@1"
+version = "1.0.1"
+
+[patch.sections]
+remove = ["repo.tree"]
+"#,
+        )?;
+        write_program(
+            repo.path(),
+            "shared",
+            r#"schema = "harwness.context/v1"
+id = "user.context.shared@1"
+version = "1.0.0"
+
+[[sections]]
+name = "task.objective"
+strength = "must-include"
+detail = "full"
+trust = "instruction"
+"#,
+        )?;
+
+        let (_, agents) = discover(
+            &[home.path().to_path_buf(), repo.path().to_path_buf()],
+            "Home und Repo",
+        )?;
+        assert_eq!(origin_of(&agents, patched)?, AgentOrigin::Project);
+        assert_eq!(origin_of(&agents, inheriting)?, AgentOrigin::Project);
+        assert_eq!(origin_of(&agents, untouched)?, AgentOrigin::Owner);
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_untouched_bundle_counts_as_bundled() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+        let report = harw_home::ensure_home(home.path()).map_err(ctx("scaffold home"))?;
+        let layers = [home.path().to_path_buf(), report.profile_dir.clone()];
+        let (_, agents) = discover(&layers, "unberührtes Bundle")?;
+        for (id, meta) in &agents.agent_definition_meta {
+            assert_eq!(meta.origin, AgentOrigin::Bundled, "{id}");
+        }
+
+        // Dieselben Bytes in einem Repo sind kein mitgeliefertes Bundle.
+        let source = home.path().join("agents").join(BUNDLED_DIR);
+        let copy = repo.path().join("agents").join(BUNDLED_DIR);
+        std::fs::create_dir_all(&copy).map_err(ctx("Repo-Kopie anlegen"))?;
+        for file in ["definition.toml", "system.md"] {
+            std::fs::copy(source.join(file), copy.join(file)).map_err(ctx("Bundle kopieren"))?;
+        }
+        let empty_home = tempfile::tempdir().map_err(ctx("leeres Home"))?;
+        let (_, copied) = discover(
+            &[empty_home.path().to_path_buf(), repo.path().to_path_buf()],
+            "Bundle im Repo",
+        )?;
+        assert_eq!(origin_of(&copied, BUNDLED_ID)?, AgentOrigin::Project);
+
+        // Eine Änderung an den Instruktionen macht daraus eine eigene Rolle.
+        let instructions = source.join("system.md");
+        let original = std::fs::read_to_string(&instructions).map_err(ctx("system.md lesen"))?;
+        std::fs::write(&instructions, format!("{original}\nEigene Regel.\n"))
+            .map_err(ctx("system.md ändern"))?;
+        let (_, edited) = discover(&layers, "geänderte Instruktionen")?;
+        assert_eq!(origin_of(&edited, BUNDLED_ID)?, AgentOrigin::Owner);
+        std::fs::write(&instructions, original).map_err(ctx("system.md zurücksetzen"))?;
+
+        let definition = source.join("definition.toml");
+        let original = std::fs::read_to_string(&definition).map_err(ctx("definition lesen"))?;
+        std::fs::write(&definition, format!("{original}\n# eigene Anmerkung\n"))
+            .map_err(ctx("definition ändern"))?;
+        let (_, edited) = discover(&layers, "geänderte Definition")?;
+        assert_eq!(origin_of(&edited, BUNDLED_ID)?, AgentOrigin::Owner);
+        Ok(())
+    }
+
+    #[test]
+    fn run_scoped_definitions_have_the_run_origin() -> TestResult {
+        let project = tempfile::tempdir().map_err(ctx("projekt"))?;
+        let run = project.path().join("state").join("runs").join("run-7");
+        let id = "user.agent.scratch@1";
+        write_definition(
+            &run,
+            "scratch",
+            &worker_definition(id, "scratch", "admitted = [\"fs.read\"]"),
+        )?;
+        let found = discover_run_agent_definitions(project.path(), "run-7")
+            .map_err(ctx("run discovery"))?;
+        let (_, meta) = found.get(id).ok_or(TestError::Missing("scratch"))?;
+        assert_eq!(meta.origin, AgentOrigin::Run);
+        Ok(())
+    }
+
+    #[test]
+    fn definition_id_for_never_resolves_an_ambiguous_name() -> TestResult {
+        let base = tempfile::tempdir().map_err(ctx("base"))?;
+        for (id, dir, name) in [
+            ("user.agent.single@1", "single", "single"),
+            ("user.agent.twin-b@1", "twin-b", "twin"),
+            ("user.agent.twin-a@1", "twin-a", "twin"),
+            // Der eingebaute Name gewinnt, wie im Roster.
+            ("user.agent.explorer@1", "explorer", "explorer"),
+        ] {
+            write_definition(
+                base.path(),
+                dir,
+                &worker_definition(id, name, "admitted = [\"fs.read\"]"),
+            )?;
+        }
+        let (_, agents) = discover(&[base.path().to_path_buf()], "discover config")?;
+        let lookup = |name| agents.definition_id_for(name);
+        assert_eq!(
+            lookup("single"),
+            AgentNameLookup::Unique("user.agent.single@1")
+        );
+        assert_eq!(
+            lookup("user.agent.explorer@1"),
+            AgentNameLookup::Unique("user.agent.explorer@1")
+        );
+        assert_eq!(lookup("explorer"), AgentNameLookup::BuiltIn);
+        assert_eq!(lookup("worker-base"), AgentNameLookup::BuiltIn);
+        assert_eq!(lookup("nobody"), AgentNameLookup::Unknown);
+        assert_eq!(
+            lookup("twin"),
+            AgentNameLookup::Ambiguous(vec!["user.agent.twin-a@1", "user.agent.twin-b@1"])
+        );
         Ok(())
     }
 }

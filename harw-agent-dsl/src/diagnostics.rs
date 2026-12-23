@@ -304,6 +304,38 @@ pub mod codes {
         "create `missing.md` next to `definition.toml`, or point `instructions_file` at an existing relative file such as `system.md`"
     );
 
+    code!(
+        SCHEMA_PERSONA,
+        "HARW-SCHEMA-008",
+        Schema,
+        Error,
+        "unsupported persona declaration",
+        "only a user-interface definition can declare typed top-level persona metadata or patch single inherited persona fields",
+        "[patch.persona]\nreplace = {}",
+        "declare `[persona.identity]` directly in the owner UIA definition, or change one inherited field with `[patch.persona.identity.gender] replace = \"neutral\"`"
+    );
+
+    code!(
+        SCHEMA_SELECTION_KIND,
+        "HARW-SCHEMA-009",
+        Schema,
+        Error,
+        "invalid task kind in `[selection]`",
+        "task kinds are non-empty lowercase labels without whitespace",
+        "[selection]\ntask_kinds = [\"Coding\"]",
+        "write the kind in lowercase: `task_kinds = [\"coding\"]`"
+    );
+    code!(
+        SCHEMA_SELECTION_LIMIT,
+        "HARW-SCHEMA-010",
+        Schema,
+        Error,
+        "too many entries in `[selection]`",
+        "a definition declares at most 4 task kinds and 24 keywords",
+        "[selection]\ntask_kinds = [\"a\", \"b\", \"c\", \"d\", \"e\"]",
+        "keep the kinds that describe the agent best: `task_kinds = [\"a\", \"b\"]`"
+    );
+
     // ── RESOLVE ────────────────────────────────────────────────────────
     code!(
         RESOLVE_MISSING_BASE,
@@ -341,7 +373,8 @@ pub mod codes {
         Resolve,
         Warning,
         "a table of this definition is shadowed by its base",
-        "the base already defines this table, so the resolver keeps the base's table; use `[patch.<table>]` to change inherited values",
+        "the base already defines this table, so the resolver keeps the base's table; use `[patch.<table>]` to change inherited values. \
+         Only `delegation.targets` and `spawn.child_orchestrators` are replaced by an own statement, not shadowed",
         "# the base already has [work]\nextends = { id = \"acme.agent.base@1\" }\n\n[work]\nmode = \"own-mode\"",
         "change inherited values with a patch: `[patch.work]` with `mode = { replace = \"own-mode\" }`"
     );
@@ -374,6 +407,16 @@ pub mod codes {
         "check that the file exists and is readable",
         "# agents/t/definition.toml exists but is not readable (chmod 000)",
         "restore read permission on the file, e.g. `chmod 644 agents/t/definition.toml`"
+    );
+    code!(
+        RESOLVE_SELECTION_SOURCE,
+        "HARW-RESOLVE-008",
+        Resolve,
+        Error,
+        "a mixin or patch sets `[selection]` or `delegation.pass_on_tools`",
+        "every definition states what it is for and which tools it passes on itself; mixins and patches cannot contribute either",
+        "[patch.delegation.pass_on_tools]\nappend = [\"shell.exec\"]",
+        "state the whole list in the definition: `[delegation]` with `pass_on_tools = [\"shell.exec\"]`"
     );
 
     // ── PATCH ──────────────────────────────────────────────────────────
@@ -467,9 +510,19 @@ pub mod codes {
         Role,
         Error,
         "the role may not spawn child orchestrators",
-        "only orchestrator roles may list `spawn.child_orchestrators`",
+        "only orchestrator and user-interface roles may list `spawn.child_orchestrators`",
         "role = \"worker\"\n\n[spawn]\nchild_orchestrators = [\"coding-orchestrator\"]",
         "remove `child_orchestrators`, or make the definition `role = \"child-orchestrator\"`"
+    );
+    code!(
+        ROLE_SPAWN_WILDCARD,
+        "HARW-ROLE-003",
+        Role,
+        Error,
+        "the role may not grant every child orchestrator",
+        "`child_orchestrators = [\"*\"]` is reserved for the roles root-orchestrator and user-interface",
+        "role = \"child-orchestrator\"\n\n[spawn]\nchild_orchestrators = [\"*\"]",
+        "name the child orchestrators: `child_orchestrators = [\"research-orchestrator\"]`"
     );
 
     // ── TOOL ───────────────────────────────────────────────────────────
@@ -502,6 +555,16 @@ pub mod codes {
         "tool names are non-empty and contain no whitespace or control characters",
         "[tools]\nadmitted = [\"fs read\"]",
         "use the tool name without whitespace: `admitted = [\"fs.read\"]`"
+    );
+    code!(
+        TOOL_REQUIRED_NOT_ADMITTED,
+        "HARW-TOOL-004",
+        Tool,
+        Error,
+        "a required tool is not admitted",
+        "`selection.requires` is a subset of the resolved `tools.admitted`; a `[tools]` table of the base wins over an own one",
+        "[tools]\nadmitted = [\"fs.read\"]\n\n[selection]\nrequires = [\"shell.exec\"]",
+        "admit the tool (`admitted = [\"fs.read\", \"shell.exec\"]`) or remove it from `requires`"
     );
 
     // ── CTX ────────────────────────────────────────────────────────────
@@ -734,6 +797,9 @@ pub const CATALOG: &[DiagnosticCode] = &[
     codes::SCHEMA_ALIAS_CONFLICT,
     codes::SCHEMA_EMPTY_SPECIALIZATION,
     codes::SCHEMA_INSTRUCTIONS,
+    codes::SCHEMA_PERSONA,
+    codes::SCHEMA_SELECTION_KIND,
+    codes::SCHEMA_SELECTION_LIMIT,
     codes::RESOLVE_MISSING_BASE,
     codes::RESOLVE_MISSING_MIXIN,
     codes::RESOLVE_CYCLE,
@@ -741,6 +807,7 @@ pub const CATALOG: &[DiagnosticCode] = &[
     codes::RESOLVE_INVALID_ID,
     codes::RESOLVE_INVALID_VERSION,
     codes::RESOLVE_IO,
+    codes::RESOLVE_SELECTION_SOURCE,
     codes::PATCH_UNKNOWN_OP,
     codes::PATCH_MISSING_PATH,
     codes::PATCH_TYPE_MISMATCH,
@@ -750,9 +817,11 @@ pub const CATALOG: &[DiagnosticCode] = &[
     codes::AUTH_FORBIDDEN_OP,
     codes::ROLE_MIXIN,
     codes::ROLE_SPAWN_MATRIX,
+    codes::ROLE_SPAWN_WILDCARD,
     codes::TOOL_CONFLICT,
     codes::TOOL_DUPLICATE,
     codes::TOOL_INVALID_NAME,
+    codes::TOOL_REQUIRED_NOT_ADMITTED,
     codes::CTX_UNKNOWN_PROGRAM,
     codes::CTX_PROGRAM_RESOLUTION,
     codes::CTX_DEFERRED_SECTIONS,
@@ -923,6 +992,13 @@ impl Diagnostic {
             DslError::IllegalRoleForMixin { location, .. } => {
                 (&codes::ROLE_MIXIN, location.field_path.clone())
             }
+            DslError::InvalidPersona { location, .. } => {
+                (&codes::SCHEMA_PERSONA, location.field_path.clone())
+            }
+            DslError::InvalidSelectionSource { location, .. } => (
+                &codes::RESOLVE_SELECTION_SOURCE,
+                location.field_path.clone(),
+            ),
             DslError::InvalidSkill { location, .. } => {
                 (&codes::SKILL_INVALID, location.field_path.clone())
             }
@@ -1194,13 +1270,31 @@ fn offset_of_path(root: &toml::de::DeTable<'_>, path: &str) -> Option<usize> {
 pub struct SourceIndex<'a> {
     files: &'a [SourceFile],
     target_id: Option<&'a str>,
+    declared_ids: Option<&'a [Option<String>]>,
 }
 
 impl<'a> SourceIndex<'a> {
     /// Creates an index over `files`, preferring files that declare `target_id`.
     #[must_use]
     pub fn new(files: &'a [SourceFile], target_id: Option<&'a str>) -> Self {
-        Self { files, target_id }
+        Self {
+            files,
+            target_id,
+            declared_ids: None,
+        }
+    }
+
+    /// The parser supplies IDs in the original file order, before normalization.
+    pub(crate) fn with_declared_ids(mut self, ids: Option<&'a [Option<String>]>) -> Self {
+        self.declared_ids = ids;
+        self
+    }
+
+    fn declares(&self, index: usize, file: &SourceFile, target: &str) -> bool {
+        match self.declared_ids.and_then(|ids| ids.get(index)) {
+            Some(id) => id.as_deref() == Some(target),
+            None => file.declared_id().as_deref() == Some(target),
+        }
     }
 
     /// Files in lookup order: target files (highest layer first), then the rest.
@@ -1211,7 +1305,7 @@ impl<'a> SourceIndex<'a> {
             .enumerate()
             .map(|(index, file)| {
                 let is_target = match self.target_id {
-                    Some(target) => file.declared_id().as_deref() == Some(target),
+                    Some(target) => self.declares(index, file, target),
                     None => false,
                 };
                 (is_target, index, file)
@@ -1247,7 +1341,7 @@ impl<'a> SourceIndex<'a> {
             .files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.declared_id().as_deref() == Some(target))
+            .filter(|(index, file)| self.declares(*index, file, target))
             .collect();
         files.sort_by(|left, right| {
             right
@@ -1271,23 +1365,39 @@ impl<'a> SourceIndex<'a> {
 /// # Errors
 /// [`Diagnostics`] with exactly one error.
 pub fn parse_source(file: &SourceFile) -> Result<crate::raw::RawAgentDefinition, Diagnostics> {
+    parse_source_with_id(file).map(|(raw, _)| raw)
+}
+
+pub(crate) fn parse_source_with_id(
+    file: &SourceFile,
+) -> Result<(crate::raw::RawAgentDefinition, Option<String>), Diagnostics> {
     let span_of = |error: &toml::de::Error| {
         error
             .span()
             .map(|range| SourceSpan::from_offset(file.label(), &file.text, range.start))
     };
-    if let Err(error) = toml::de::DeTable::parse(&file.text) {
-        return Err(
-            Diagnostic::new(&codes::PARSE_SYNTAX, error.message().to_owned())
-                .with_span(span_of(&error))
-                .into(),
-        );
-    }
-    toml::from_str::<crate::raw::RawAgentDefinition>(&file.text).map_err(|error| {
+    let parsed = toml::de::DeTable::parse(&file.text).map_err(|error| {
+        Diagnostic::new(&codes::PARSE_SYNTAX, error.message().to_owned()).with_span(span_of(&error))
+    })?;
+    let id = parsed
+        .get_ref()
+        .get("id")
+        .and_then(|value| value.get_ref().as_str())
+        .map(str::to_owned);
+    let raw = toml::from_str::<crate::raw::RawAgentDefinition>(&file.text).map_err(|error| {
         Diagnostic::new(&codes::PARSE_STRUCTURE, error.message().to_owned())
             .with_span(span_of(&error))
-            .into()
-    })
+    })?;
+    raw.validate_persona_source().map_err(|error| {
+        let index = SourceIndex::new(std::slice::from_ref(file), None);
+        let diagnostic = Diagnostic::from_dsl_error(&error);
+        let span = diagnostic
+            .path
+            .as_deref()
+            .and_then(|path| index.span_for(path));
+        Diagnostics::from(diagnostic.with_span(span))
+    })?;
+    Ok((raw, id))
 }
 
 #[cfg(test)]

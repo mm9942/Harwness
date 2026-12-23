@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_assigned">Nur Zuweisungen</string>
+    <string name="dod_multi_limit">Auswahlgrenze erreicht.</string>
+    <string name="dod_multi_pin">Hinterlegter Schlüssel · SHA-256 · %1$s</string>
+    <string name="dod_multi_offline">Offline oder nicht erreichbar</string>
+    <string name="dod_multi_denied">Zugriff verweigert oder entzogen</string>
+    <string name="dod_multi_busy">Ausgelastet. Später erneut versuchen.</string>
+    <string name="dod_multi_expired">Veraltet oder abgelaufen. Zur erneuten Prüfung aktualisieren.</string>
+    <string name="dod_multi_no_assignment">Keine sichtbare Zuweisung</string>
+    <string name="dod_multi_unverified">Quelle oder Zugriff konnte nicht geprüft werden.</string>
+    <string name="dod_multi_epoch">Koordinator-Epoche · %1$s</string>
+    <string name="dod_multi_rule_id">Regel · %1$s</string>
+    <string name="dod_multi_skipped">Einige gespeicherte Quellen ließen sich nicht prüfen und sind nicht verfügbar.</string>
+</resources>

@@ -207,10 +207,11 @@ mod tests {
 
         commit_final_reply(&mut app, &reply);
         assert!(
-            app.export_entries
+            app.session_ui
+                .export_entries
                 .contains(&ExportEntry::Assistant("Die Schlussantwort.".to_owned())),
             "Schlussantwort fehlt im Export: {:?}",
-            app.export_entries
+            app.session_ui.export_entries
         );
         let markdown = build_export(
             &app,

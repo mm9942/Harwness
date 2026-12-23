@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="l10n_connection_chatgpt_not_configured">Ce serveur n’est pas configuré pour lier un forfait ChatGPT : provider_link_device n’est pas configuré.</string>
+    <string name="l10n_connection_chatgpt_not_link_device">Ce téléphone n’est pas l’appareil de liaison ChatGPT de ce serveur (provider_link_device).</string>
+    <string name="l10n_connection_chatgpt_reach_openai">Harw n’a pas pu joindre OpenAI. Vérifiez la connexion de ce téléphone et réessayez.</string>
+    <string name="l10n_connection_chatgpt_unreadable">OpenAI a renvoyé une réponse de connexion illisible pour Harw. Recommencez depuis Harw.</string>
+    <string name="l10n_connection_chatgpt_check_failed">Harw n’a pas pu vérifier le compte ChatGPT sur ce serveur.</string>
+    <string name="l10n_connection_chatgpt_unlink_failed">Harw n’a pas pu confirmer que le compte a été dissocié. Vérifiez l’état du compte sur le serveur.</string>
+    <string name="l10n_connection_chatgpt_link_failed">Harw n’a pas pu terminer la liaison avec ChatGPT. Vérifiez le navigateur et l’état du compte sur le serveur.</string>
+    <string name="l10n_connection_siwc_declined">La connexion à ChatGPT ou l’autorisation du forfait a été refusée.</string>
+    <string name="l10n_connection_siwc_scope_unconfirmed">OpenAI n’a pas confirmé les autorisations accordées.</string>
+    <string name="l10n_connection_siwc_plan_not_granted">L’autorisation du forfait ChatGPT n’a pas été accordée.</string>
+    <string name="l10n_connection_siwc_bad_expiry">OpenAI a renvoyé une date d’expiration des identifiants non valide.</string>
+    <string name="l10n_connection_siwc_bad_credential_type">OpenAI a renvoyé un type d’identifiant non pris en charge.</string>
+    <string name="l10n_connection_siwc_other_account">OpenAI a renvoyé un autre compte ChatGPT que celui enregistré ici.</string>
+    <string name="l10n_connection_siwc_timed_out">La connexion à ChatGPT a expiré. Recommencez depuis Harw.</string>
+    <string name="l10n_connection_siwc_exchange_failed">OpenAI n’a pas pu terminer la connexion. Recommencez depuis Harw.</string>
+    <string name="l10n_connection_siwc_oversized">OpenAI a renvoyé une réponse trop volumineuse.</string>
+    <string name="l10n_connection_siwc_incomplete">OpenAI a renvoyé des identifiants incomplets ou non valides.</string>
+    <string name="l10n_connection_siwc_id_token">Le jeton d’identité d’OpenAI n’a pas pu être vérifié pour cette connexion.</string>
+    <string name="l10n_connection_siwc_client_mismatch">OpenAI a renvoyé un autre enregistrement de client que celui sélectionné ici.</string>
+    <string name="l10n_connection_siwc_registration_mismatch">OpenAI a renvoyé un autre enregistrement de compte ChatGPT que celui sélectionné ici.</string>
+    <string name="l10n_connection_siwc_saved_changed">La connexion ChatGPT enregistrée pour la passerelle a changé. Relancez la connexion.</string>
+    <string name="l10n_connection_siwc_callback_return">Revenez dans Harw pour terminer la liaison de votre compte ChatGPT.</string>
+    <string name="l10n_connection_siwc_callback_canceled">La connexion a été annulée. Vous pouvez revenir dans Harw.</string>
+    <string name="l10n_connection_siwc_callback_rejected">Cette requête n’a pas pu terminer la connexion à Harw.</string>
+    <string name="l10n_connection_onion_invalid_role">Rôle public de rotation Onion non valide.</string>
+    <string name="l10n_connection_onion_role_unverifiable">Le rôle de rotation Onion enregistré ne peut pas être vérifié.</string>
+    <string name="l10n_connection_onion_selection_changed">Le serveur sélectionné ou l’inscription de l’appareil a changé.</string>
+    <string name="l10n_connection_onion_other_role">Un autre rôle de rotation Onion est déjà inscrit pour ce profil.</string>
+    <string name="l10n_connection_onion_needs_recovery">Une inscription antérieure à la rotation Onion doit être récupérée.</string>
+    <string name="l10n_connection_onion_recovery_service_changed">Le service de récupération enregistré a changé.</string>
+    <string name="l10n_connection_onion_reviewed_service_changed">Le service de récupération vérifié a changé.</string>
+    <string name="l10n_connection_onion_role_changed">Le rôle de rotation Onion inscrit a changé.</string>
+    <string name="l10n_connection_onion_checkpoint_unavailable">Le point de contrôle enregistré de la rotation Onion n’est pas disponible.</string>
+    <string name="l10n_connection_onion_role_ambiguous">Le rôle de rotation Onion enregistré est ambigu.</string>
+    <string name="l10n_connection_onion_key_unavailable">La clé de point de contrôle de l’appareil n’est pas disponible.</string>
+    <string name="l10n_connection_vpn_source_policy">Le VPN conserve la règle d’applications et de DNS choisie quand la source des sessions change.</string>
+    <string name="l10n_connection_cloud_session">Session cloud</string>
+</resources>

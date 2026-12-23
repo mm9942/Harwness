@@ -69,6 +69,7 @@ members = [
     # On-device GGUF inference (llama.cpp via llama-cpp-2 behind feature `engine`).
     "harw-llama",
     "harw-node-listener",
+    "harw-terminal",
     "harw-mobile-core",
     "harw-mobile-term",
     "harw-reverse-proxy",
@@ -81,6 +82,7 @@ members = [
     "harw-node-transport",
     # Tor onion transport (embedded arti, exact pin =0.48.0) for the session listener and the phone; arti code only behind its features client/service.
     "harw-onion",
+    "harw-vpn",
     "harw-session-daemon",
     "harw-session-com",
     "harw-security-hub",
@@ -159,10 +161,15 @@ members = [
     # === Remediation (Plan P0–P3) ===
     "harw-egress",
     "harw-fsutil",
+    "harw-cloud-files",
+    # Keys, sealed visits, transfer parts and text changes of Cloud Files v2.
+    "harw-sealed-files",
     "harw-media",
     # Retention core: age/count/bytes sweeps and the declared data-class registry.
     "harw-context-ledger",
     "harw-tool-container-run",
+    # Assistant tools for files and commands on the owner's other hosts.
+    "harw-tool-hosts",
     "harw-retention",
     # Reines Dev-Gerüst (define_test_error!, Temp-Pfade); nur als dev-dependency.
     "harw-test-support",
@@ -192,6 +199,8 @@ members = [
     "harw-dod/crates/harw-dod-cpu",
     "harw-dod/crates/harw-dod-encrypt",
     "harw-dod/crates/harw-dod-escalate",
+    "harw-dod/crates/harw-escalator",
+    "harw-dod/crates/harw-escalator-audit",
     "harw-dod/crates/harw-dod-fixtures",
     "harw-dod/crates/harw-dod-flow",
     "harw-dod/crates/harw-dod-fsmon",
@@ -229,7 +238,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 # Kein Crate wird auf crates.io veröffentlicht; `cargo deny` behandelt sie
 # damit als privat (keine Lizenzpflicht ohne Entscheidung, Pfad-Abhängigkeiten
 # ohne Versionsangabe erlaubt).

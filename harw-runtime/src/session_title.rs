@@ -1,4 +1,5 @@
-//! Session-Titel per Modell (`generate_title`/`ensure_title`/`spawn_title_job`).
+//! Session-Titel per Modell (`generate_title`/`ensure_title`/`spawn_title_job`,
+//! für gehostete Sessions [`HostedTitleJob`]).
 //!
 //! Deckt Session-Titel und Resume-Picker ab. Der Titel-Aufruf selbst
 //! läuft über [`harw_core::one_shot::complete_text`] — ein einzelner
@@ -18,6 +19,15 @@
 //! `tokio::spawn`-Task — der Aufrufer (z. B. der Turn-Loop nach der ersten
 //! Antwort) wartet nie darauf; ein Fehlschlag landet nur im `tracing::warn!`.
 //!
+//! # Gehostete Sessions
+//! [`HostedTitleJob`] ist der einmalige Titel-Versuch einer Session, die ein
+//! Host führt. Anders als [`ensure_title`] schreibt er nie einen
+//! Fallback-Titel: ohne Modell-Ergebnis bleibt der Chat ohne Titel. Er
+//! schreibt nur über [`harw_session_store::meta::set_model_title_if_untitled`],
+//! ein vorhandener Titel gewinnt also immer. Für Chats eines Projekts mit
+//! eigenem Gedächtnis gilt [`hosted_title_model_selection`]: der
+//! OpenRouter-Standard bekommt ihren Text nie.
+//!
 //! # Nebenläufigkeit
 //! [`generate_title`] und [`ensure_title`] sind zustandslose `async fn`s.
 //! [`spawn_title_job`] nimmt einen `Arc<dyn ModelProvider>` entgegen, damit
@@ -26,8 +36,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use harw_config::{InternalModelPoint, ResolvedConfig, resolve_internal_model};
+use harw_config::{
+    InternalModelPoint, InternalModelSource, ResolvedConfig, ResolvedInternalModel,
+    resolve_internal_model,
+};
 use harw_core::PinnedModelProvider;
 use harw_core::model::ModelProvider;
 use harw_core::one_shot::complete_text;
@@ -48,6 +62,9 @@ const MAX_REPLY_CHARS: usize = 500;
 
 /// Obergrenze für den gesäuberten Titel.
 const MAX_TITLE_CHARS: usize = 80;
+
+/// Zeitlimit für den einen Modell-Aufruf eines [`HostedTitleJob`].
+const HOSTED_TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// System-Prompt für die Titelgenerierung (siehe „Schritt 7" der Spec).
 const TITLE_SYSTEM_PROMPT: &str = "Erzeuge einen Titel mit 3-6 Wörtern in der Sprache des Nutzers. Nur der Titel, keine Anführungszeichen, kein Punkt.";
@@ -222,12 +239,61 @@ pub async fn ensure_title(
 /// `MainModel` (Legacy-Pfad, kein Pin).
 pub fn title_model_selection(config: &ResolvedConfig) -> Option<(Option<ProviderId>, ModelId)> {
     let resolved = resolve_internal_model(config, InternalModelPoint::SessionTitle);
+    pin_of(&resolved)
+}
+
+/// Wie [`title_model_selection`], für eine gehostete Session.
+///
+/// # Description
+/// Gehört der Chat zu einem Projekt mit eigenem Gedächtnis (`own_memory`),
+/// zählt nur eine ausdrückliche Wahl ([`InternalModelSource::Explicit`]). Der
+/// stillschweigende OpenRouter-Standard darf den Text eines solchen Chats nie
+/// bekommen; der Titel kommt dann vom eigenen Modell des Chats.
+///
+/// # Arguments
+/// - `config` (`&ResolvedConfig`): die Konfiguration, mit der die Session
+///   läuft.
+/// - `own_memory` (`bool`): `true` auch dann, wenn die Zuordnung der Session
+///   nicht lesbar ist.
+///
+/// # Returns
+/// Wie [`title_model_selection`].
+pub fn hosted_title_model_selection(
+    config: &ResolvedConfig,
+    own_memory: bool,
+) -> Option<(Option<ProviderId>, ModelId)> {
+    let resolved = resolve_internal_model(config, InternalModelPoint::SessionTitle);
+    if own_memory && resolved.source != InternalModelSource::Explicit {
+        return None;
+    }
+    pin_of(&resolved)
+}
+
+/// Pin einer aufgelösten Stelle; `None` für das Hauptmodell.
+fn pin_of(resolved: &ResolvedInternalModel) -> Option<(Option<ProviderId>, ModelId)> {
     if resolved.is_main_model() {
         return None;
     }
     let provider_id = resolved.provider.as_deref().map(ProviderId::from);
     let model_id = resolved.model.as_deref().map(ModelId::from)?;
     Some((provider_id, model_id))
+}
+
+/// Hüllt `provider` in einen [`PinnedModelProvider`] und ersetzt `model`, wenn
+/// ein Pin gesetzt ist; sonst bleibt beides unverändert.
+fn with_title_pin(
+    provider: Arc<dyn ModelProvider>,
+    model: String,
+    pin: Option<(Option<ProviderId>, ModelId)>,
+) -> (Arc<dyn ModelProvider>, String) {
+    match pin {
+        Some((provider_id, model_id)) => {
+            let model = model_id.as_str().to_owned();
+            let pinned = PinnedModelProvider::new(provider, provider_id, Some(model_id));
+            (Arc::new(pinned), model)
+        }
+        None => (provider, model),
+    }
 }
 
 /// Startet [`ensure_title`] als abgekoppelten `tokio::spawn`-Task.
@@ -271,17 +337,7 @@ pub fn spawn_title_job(
     pin: Option<(Option<ProviderId>, ModelId)>,
 ) {
     let _handle = tokio::spawn(async move {
-        let (effective_provider, effective_model): (Arc<dyn ModelProvider>, String) = match pin {
-            Some((provider_id, model_id)) => {
-                let pinned = PinnedModelProvider::new(
-                    Arc::clone(&provider),
-                    provider_id,
-                    Some(model_id.clone()),
-                );
-                (Arc::new(pinned), model_id.as_str().to_owned())
-            }
-            None => (Arc::clone(&provider), model),
-        };
+        let (effective_provider, effective_model) = with_title_pin(provider, model, pin);
         if let Err(error) = ensure_title(
             &store_root,
             &id,
@@ -297,6 +353,99 @@ pub fn spawn_title_job(
             );
         }
     });
+}
+
+/// Der einmalige Titel-Versuch einer gehosteten Session.
+///
+/// Kein `Debug`: der Provider und die Session gehören in keine Ausgabe.
+pub struct HostedTitleJob {
+    /// Gemeinsame Wurzel des Session-Stores; der Store findet den Bereich
+    /// eines Projekts mit eigenem Gedächtnis selbst.
+    pub store_root: PathBuf,
+    /// Die zu betitelnde Session.
+    pub session_id: SessionId,
+    /// Provider der Session.
+    pub provider: Arc<dyn ModelProvider>,
+    /// Ergebnis von [`hosted_title_model_selection`].
+    pub pin: Option<(Option<ProviderId>, ModelId)>,
+    /// Ob der Host den Chat noch als offen und ohne Titel kennt. Ein bei der
+    /// Erstellung vergebener Titel steht nur beim Host, nicht im Sidecar.
+    pub still_open: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl HostedTitleJob {
+    /// Startet den Versuch als abgekoppelten `tokio::spawn`-Task.
+    ///
+    /// # Description
+    /// Kehrt sofort zurück; der Turn wartet nie auf den Titel. Ein
+    /// Speicherfehler wird ohne Session, Titel, Pfad und Fehlertext
+    /// protokolliert.
+    ///
+    /// # Arguments
+    /// - `first_user_message` (`String`): erste Nutzernachricht des Chats.
+    /// - `model` (`Option<String>`): Modell, mit dem der Chat läuft; `None` =
+    ///   das feste Modell des Providers. Ohne beides und ohne Pin gibt es
+    ///   keinen Versuch.
+    ///
+    /// # Concurrency
+    /// Erfordert einen laufenden `tokio`-Executor-Kontext beim Aufruf.
+    pub fn spawn(self, first_user_message: String, model: Option<String>) {
+        let _handle = tokio::spawn(async move {
+            if self.run(first_user_message, model).await.is_err() {
+                tracing::warn!("hosted session title not stored; the session stays untitled");
+            }
+        });
+    }
+
+    /// Führt den Versuch aus; `Ok(true)` nur, wenn der Titel geschrieben wurde.
+    async fn run(
+        self,
+        first_user_message: String,
+        model: Option<String>,
+    ) -> Result<bool, SessionTitleError> {
+        let Self {
+            store_root,
+            session_id,
+            provider,
+            pin,
+            still_open,
+        } = self;
+        if first_user_message.trim().is_empty() || !still_open() {
+            return Ok(false);
+        }
+        let current = meta::load_or_derive(&store_root, &session_id)?;
+        if current.title.is_some() || current.title_source != TitleSource::None {
+            return Ok(false);
+        }
+        let Some(model) = pin
+            .as_ref()
+            .map(|(_, pinned)| pinned.as_str().to_owned())
+            .or(model)
+            .or_else(|| provider.pinned_model_id())
+        else {
+            return Ok(false);
+        };
+        let (provider, model) = with_title_pin(provider, model, pin);
+        let request = TitleRequest {
+            session_id: session_id.clone(),
+            first_user_message,
+            first_assistant_reply: None,
+        };
+        let generated = tokio::time::timeout(
+            HOSTED_TITLE_TIMEOUT,
+            generate_title(provider.as_ref(), &model, &request),
+        )
+        .await;
+        // Zeitlimit, Modell-Fehler und leeres Ergebnis: kein Titel, kein
+        // zweiter Versuch.
+        let Ok(Some(title)) = generated else {
+            return Ok(false);
+        };
+        if !still_open() {
+            return Ok(false);
+        }
+        Ok(meta::set_model_title_if_untitled(&store_root, &session_id, &title)?.is_some())
+    }
 }
 
 /// Säubert eine rohe Modell-Antwort zu einem anzeigbaren Titel.
@@ -332,6 +481,7 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_core::model::{ModelError, ModelFuture, ModelRequest, ModelResponse};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Stub-Provider für die Tests dieses Moduls: liefert `reply`
     /// unverändert zurück, unabhängig vom eingehenden `ModelRequest`.
@@ -353,6 +503,7 @@ mod tests {
 
     fn runtime() -> TestResult<tokio::runtime::Runtime> {
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .map_err(ctx("current-thread runtime"))
     }
@@ -535,6 +686,158 @@ mod tests {
         let title = runtime()?.block_on(generate_title(&provider, "test-model", &request));
 
         assert_eq!(title, None);
+        Ok(())
+    }
+
+    /// Antwortet mit einem Titel, zählt die Aufrufe und führt vorher `during`
+    /// aus.
+    struct HookedProvider {
+        calls: AtomicUsize,
+        during: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl HookedProvider {
+        fn new(during: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                during: Box::new(during),
+            })
+        }
+    }
+
+    impl ModelProvider for HookedProvider {
+        fn respond<'a>(&'a self, _request: ModelRequest) -> ModelFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                (self.during)();
+                Ok(ModelResponse::text("Titel Vom Modell".to_owned()))
+            })
+        }
+    }
+
+    /// Lässt einen Versuch laufen und liefert sein Ergebnis samt Sidecar.
+    fn run_hosted(
+        root: &Path,
+        session: &SessionId,
+        provider: Arc<dyn ModelProvider>,
+        still_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> TestResult<(bool, SessionMeta)> {
+        let job = HostedTitleJob {
+            store_root: root.to_path_buf(),
+            session_id: session.clone(),
+            provider,
+            pin: None,
+            still_open,
+        };
+        let stored = runtime()?
+            .block_on(job.run("Erste Nachricht".to_owned(), Some("test-model".to_owned())))
+            .map_err(ctx("hosted title job runs"))?;
+        let meta = meta::load_or_derive(root, session).map_err(ctx("meta loads"))?;
+        Ok((stored, meta))
+    }
+
+    #[test]
+    fn a_hosted_title_is_stored_as_a_model_title() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let session = SessionId::from_str("session-a");
+        seed_meta(temp.path(), &session, "Erste Nachricht")?;
+        let provider = HookedProvider::new(|| {});
+
+        let (stored, meta) =
+            run_hosted(temp.path(), &session, provider.clone(), Arc::new(|| true))?;
+        assert!(stored);
+        assert_eq!(meta.title_source, TitleSource::Model);
+        assert_eq!(meta.title.as_deref(), Some("Titel Vom Modell"));
+
+        // Ein vorhandener Titel kostet keinen weiteren Aufruf.
+        let (stored, _) = run_hosted(temp.path(), &session, provider.clone(), Arc::new(|| true))?;
+        assert!(!stored);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_hosted_title_leaves_the_session_untitled() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let session = SessionId::from_str("session-a");
+        seed_meta(temp.path(), &session, "Erste Nachricht")?;
+        let provider = Arc::new(StubProvider { reply: Err(()) });
+
+        let (stored, meta) = run_hosted(temp.path(), &session, provider, Arc::new(|| true))?;
+        assert!(!stored);
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.title_source, TitleSource::None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_rename_during_hosted_generation_wins() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let session = SessionId::from_str("session-a");
+        seed_meta(temp.path(), &session, "Erste Nachricht")?;
+        let (root, id) = (temp.path().to_path_buf(), session.clone());
+        let provider = HookedProvider::new(move || {
+            let _ = meta::set_title(&root, &id, "Titel von Hand", TitleSource::Manual);
+        });
+
+        let (stored, meta) = run_hosted(temp.path(), &session, provider, Arc::new(|| true))?;
+        assert!(!stored);
+        assert_eq!(meta.title_source, TitleSource::Manual);
+        assert_eq!(meta.title.as_deref(), Some("Titel von Hand"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_the_host_no_longer_offers_gets_no_title() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let session = SessionId::from_str("session-a");
+        seed_meta(temp.path(), &session, "Erste Nachricht")?;
+        let provider = HookedProvider::new(|| {});
+        let (stored, _) = run_hosted(temp.path(), &session, provider.clone(), Arc::new(|| false))?;
+        assert!(!stored);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+        // Der Host vergibt während des Aufrufs einen Titel oder schließt.
+        let open = Arc::new(AtomicBool::new(true));
+        let closing = Arc::clone(&open);
+        let provider = HookedProvider::new(move || closing.store(false, Ordering::SeqCst));
+        let (stored, meta) = run_hosted(
+            temp.path(),
+            &session,
+            provider.clone(),
+            Arc::new(move || open.load(Ordering::SeqCst)),
+        )?;
+        assert!(!stored);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.title_source, TitleSource::None);
+        Ok(())
+    }
+
+    #[test]
+    fn own_memory_ignores_the_openrouter_default_but_keeps_an_explicit_choice() -> TestResult {
+        let provider: harw_config::ProviderToml = toml::from_str(
+            "name = \"openrouter\"\napi = \"openrouter-chat\"\nbase_url = \"https://openrouter.ai/api/v1\"\nauth = \"env:OPENROUTER_API_KEY\"\n",
+        )
+        .map_err(ctx("provider fixture"))?;
+        let mut config = ResolvedConfig::default();
+        config
+            .providers
+            .insert(harw_config::OPENROUTER_PROVIDER.to_owned(), provider);
+        let (provider_id, _) = hosted_title_model_selection(&config, false)
+            .ok_or(TestError::Missing("the default applies to ordinary chats"))?;
+        assert_eq!(
+            provider_id.as_ref().map(ProviderId::as_str),
+            Some(harw_config::OPENROUTER_PROVIDER)
+        );
+        assert_eq!(hosted_title_model_selection(&config, true), None);
+
+        config.harness.session.title_model = Some("chosen-model".to_owned());
+        for own_memory in [false, true] {
+            let (_, model) = hosted_title_model_selection(&config, own_memory)
+                .ok_or(TestError::Missing("the explicit choice"))?;
+            assert_eq!(model.as_str(), "chosen-model");
+        }
         Ok(())
     }
 }

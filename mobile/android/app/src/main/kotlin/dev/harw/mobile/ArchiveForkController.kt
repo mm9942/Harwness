@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import java.time.OffsetDateTime
 import java.time.format.DateTimeParseException
 import java.util.UUID
@@ -115,7 +116,7 @@ internal data class ArchiveForkState(
     val nextBefore: ULong? = null,
     val busy: Boolean = false,
     val outcomeUnknown: Boolean = false,
-    val notice: String? = null,
+    @StringRes val notice: Int? = null,
     val predecessor: ArchivePredecessor? = null,
     val noOlderPredecessor: Boolean = false,
 ) {
@@ -144,14 +145,14 @@ internal class ArchiveForkController(
         try {
             val checkpoint = port.issue(at, expected)
             if (checkpoint.revision != expected) {
-                notice("Der Server hat einen anderen Stand bestätigt.")
+                notice(R.string.work_panel_archive_other_revision)
                 return@withWork
             }
             showCheckpoint(at, checkpoint)
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            notice("Der Server konnte diesen Stand nicht sichern.")
+            notice(R.string.work_panel_archive_save_failed)
         }
     }
 
@@ -162,14 +163,14 @@ internal class ArchiveForkController(
         try {
             val described = port.describe(at, ref.checkpointId)
             if (described.checkpointId != ref.checkpointId) {
-                notice("Der Server hat eine andere Archivfassung bestätigt.")
+                notice(R.string.work_panel_archive_other_checkpoint)
                 return@withWork
             }
             showCheckpoint(at, described)
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            notice("Diese Server-Archivfassung ist nicht verfügbar.")
+            notice(R.string.work_panel_archive_checkpoint_unavailable)
         }
     }
 
@@ -185,11 +186,11 @@ internal class ArchiveForkController(
             if (port.attachment() != at) return@withWork
             if (found == null) {
                 mutable.update { it.copy(noOlderPredecessor = true) }
-                notice("Keine ältere bestätigte Server-Fassung gefunden.")
+                notice(R.string.work_panel_archive_no_older)
                 return@withWork
             }
             if ((before != null && found.beforeSequence >= before) || !validRecordedAt(found.recordedAt)) {
-                notice("Die frühere Fassung konnte nicht bestätigt werden.")
+                notice(R.string.work_panel_archive_previous_unconfirmed)
                 return@withWork
             }
             showCheckpoint(at, found.checkpoint)
@@ -199,7 +200,7 @@ internal class ArchiveForkController(
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            notice("Ältere bestätigte Fassungen konnten nicht geladen werden.")
+            notice(R.string.work_panel_archive_previous_failed)
         }
     }
 
@@ -247,7 +248,7 @@ internal class ArchiveForkController(
     ): String? = withWork {
         if (!stillOpen() || selected.visibleSuffix.isEmpty()) return@withWork null
         if (displayedPrefix != null && (!selected.archived || retainedDisplayedSelection(displayedPrefix) != selected)) {
-            notice("Die angezeigte ältere Fassung kann nicht exakt geprüft werden.")
+            notice(R.string.work_panel_archive_displayed_unverifiable)
             return@withWork null
         }
         val at = checkedAttachment() ?: return@withWork null
@@ -258,24 +259,24 @@ internal class ArchiveForkController(
             if (displayedPrefix != null && unknown.displayedPrefix == displayedPrefix) {
                 return@withWork tryFork(at, unknown, stillOpen)
             }
-            notice("Ein Fork ist noch unbestätigt. Prüfe zuerst denselben Vorgang.")
+            notice(R.string.work_panel_archive_fork_pending)
             return@withWork null
         }
         val result = try {
             if (selected.archived) {
                 if (!at.archiveRetainedRewriteV1) {
-                    notice("Dieser Host bietet keine bestätigten früheren Fassungen an.")
+                    notice(R.string.work_panel_archive_no_retained_host)
                     return@withWork null
                 }
                 findRetained(at, selected, stillOpen)
             } else {
                 if (currentRevision == null) {
-                    notice("Der aktuelle Stand konnte nicht bestätigt werden.")
+                    notice(R.string.work_panel_archive_head_unconfirmed)
                     return@withWork null
                 }
                 val checkpoint = port.issue(at, currentRevision)
                 if (checkpoint.revision != currentRevision) {
-                    notice("Der aktuelle Stand hat sich geändert.")
+                    notice(R.string.work_panel_archive_head_changed)
                     return@withWork null
                 }
                 checkedCandidate(at, checkpoint, selected, stillOpen)
@@ -283,18 +284,18 @@ internal class ArchiveForkController(
         } catch (e: CancellationException) {
             throw e
         } catch (_: ArchiveSearchLimit) {
-            notice("Die historische Zeile konnte innerhalb des Suchlimits nicht eindeutig bestätigt werden. Es wurde nichts kopiert.")
+            notice(R.string.work_panel_archive_search_limit)
             return@withWork null
         } catch (_: AmbiguousArchiveRow) {
-            notice("Mehrere frühere Stände passen zur Anzeige. Es wurde nichts kopiert.")
+            notice(R.string.work_panel_archive_fork_ambiguous)
             return@withWork null
         } catch (_: Exception) {
-            notice("Der Host konnte die Fassung gerade nicht bestätigen.")
+            notice(R.string.work_panel_archive_host_unconfirmed)
             return@withWork null
         }
         if (!stillOpen() || port.attachment() != at) return@withWork null
         if (result == null) {
-            notice(if (selected.archived) "Diese ältere Nachricht ist im Server-Archiv nicht erhalten." else "Diese Nachricht konnte im bestätigten Verlauf nicht gefunden werden.")
+            notice(if (selected.archived) R.string.work_panel_archive_not_retained else R.string.work_panel_archive_not_found)
             return@withWork null
         }
         val id = operationId()
@@ -316,7 +317,7 @@ internal class ArchiveForkController(
         stillOpen: () -> Boolean,
     ): VerifiedHistoricalMedia? = withWork {
         if (pending != null || !selection.archived || beforeDurable == 0uL ||
-            expectedImageCount !in 1..50 || !stillOpen()
+            expectedImageCount < 1 || !stillOpen()
         ) return@withWork null
         val attachment = checkedAttachment()?.takeIf { it.archiveRetainedRewriteV1 }
             ?: return@withWork null
@@ -339,7 +340,7 @@ internal class ArchiveForkController(
         if (pending != null || !selected.archived || !stillOpen()) return@withWork
         val at = checkedAttachment()
         if (at == null || !at.archiveRetainedRewriteV1) {
-            notice("Dieser Host bietet keine bestätigten früheren Fassungen an.")
+            notice(R.string.work_panel_archive_no_retained_host)
             return@withWork
         }
         val result = try {
@@ -347,18 +348,18 @@ internal class ArchiveForkController(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: ArchiveSearchLimit) {
-            if (stillOpen()) notice("Die Fassung liegt außerhalb des sicheren Suchbereichs. Wähle sie direkt im Server-Archiv.")
+            if (stillOpen()) notice(R.string.work_panel_archive_media_search_limit)
             return@withWork
         } catch (_: AmbiguousArchiveRow) {
-            if (stillOpen()) notice("Mehrere Serverfassungen passen. Wähle die richtige Fassung im Archiv.")
+            if (stillOpen()) notice(R.string.work_panel_archive_media_ambiguous)
             return@withWork
         } catch (_: Exception) {
-            if (stillOpen()) notice("Die Archivfassung konnte nicht geladen werden.")
+            if (stillOpen()) notice(R.string.work_panel_archive_load_failed)
             return@withWork
         }
         if (!stillOpen() || port.attachment() != at) return@withWork
         if (result == null) {
-            notice("Diese Nachricht ist nicht als bestätigte Serverfassung vorhanden.")
+            notice(R.string.work_panel_archive_not_present)
             return@withWork
         }
         mutable.update { it.copy(
@@ -404,9 +405,9 @@ internal class ArchiveForkController(
             check(validPage(page, ref, checkpoint.revision, before))
             if (newestFirst.size + page.rows.size > MaxRetainedTimelineRows) throw ArchiveSearchLimit()
             for (row in page.rows.asReversed()) {
-                // Refuse a partial visual projection that could otherwise Fork
-                // images the viewer would omit.
-                check(seen.add(row.locator.itemId) && row.imageCount <= 50u &&
+                // The viewer pages through any number of images. Refuse images
+                // on assistant rows, which it would omit from a Fork.
+                check(seen.add(row.locator.itemId) &&
                     (row.role != ArchiveRowRole.ASSISTANT || row.imageCount == 0u))
                 newestFirst.add(row)
             }
@@ -465,7 +466,7 @@ internal class ArchiveForkController(
             if (unknown.checkpointId != timeline.checkpoint.checkpointId || unknown.row != row ||
                 unknown.displayedPrefix != null
             ) {
-                notice("Ein anderer Fork ist noch unbestätigt.")
+                notice(R.string.work_panel_archive_other_fork_pending)
                 return@withWork null
             }
             unknown
@@ -564,7 +565,7 @@ internal class ArchiveForkController(
 
     private suspend fun showCheckpoint(at: ArchiveAttachment, value: ArchiveCheckpoint) {
         if (port.attachment() != at || value.sessionId != scope.sessionId || !validId(value.checkpointId)) {
-            notice("Die Sitzung oder Archivfassung hat sich geändert.")
+            notice(R.string.work_panel_archive_changed)
             return
         }
         tryPage(at, ArchiveCheckpointRef(scope, value.checkpointId), value.revision, null)
@@ -578,7 +579,7 @@ internal class ArchiveForkController(
             val page = port.page(at, ArchivePageRequest(scope.sessionId, ref.checkpointId, before, PageRows))
             if (port.attachment() != at) return
             if (!validPage(page, ref, revision, before)) {
-                notice("Die Server-Seite passt nicht zur gewählten Archivfassung.")
+                notice(R.string.work_panel_archive_page_mismatch)
                 return
             }
             mutable.update {
@@ -595,7 +596,7 @@ internal class ArchiveForkController(
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            notice("Diese Server-Seite konnte nicht geladen werden.")
+            notice(R.string.work_panel_archive_page_failed)
         }
     }
 
@@ -624,17 +625,17 @@ internal class ArchiveForkController(
             }
             ArchiveForkReply.Rejected -> {
                 pending = null
-                mutable.update { it.copy(outcomeUnknown = false, notice = "Der Server hat das Abzweigen abgelehnt.") }
+                mutable.update { it.copy(outcomeUnknown = false, notice = R.string.work_panel_archive_fork_rejected) }
                 null
             }
             ArchiveForkReply.OutcomeUnknown -> {
-                notice("Ergebnis unklar. Prüfe genau diesen Vorgang, statt einen neuen zu starten.")
+                notice(R.string.work_panel_archive_fork_unknown)
                 null
             }
         }
     }
 
-    private fun notice(value: String) {
+    private fun notice(@StringRes value: Int) {
         mutable.update { it.copy(notice = value) }
     }
 

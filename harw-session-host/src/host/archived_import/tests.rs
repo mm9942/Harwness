@@ -195,6 +195,8 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
             user_time,
             RecordKind::Item,
             serde_json::to_value(TurnItem::UserMessage(UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
                 id: user_id,
                 content: vec![
                     ContentPart::Text {
@@ -439,6 +441,7 @@ fn archive_import_restart_gate_requires_the_whole_exact_seed() -> TestResult {
         generation: 0,
         owner_agent: None,
         tool_agents: vec![],
+        agent: None,
     };
     assert_eq!(staged.create_if_absent(&record)?, CreateOutcome::Created);
     drop(staged);

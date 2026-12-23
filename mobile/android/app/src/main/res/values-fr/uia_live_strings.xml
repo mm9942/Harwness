@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_live_writing">Rédaction en cours… Ce texte peut encore changer.</string>
+    <string name="uia_live_finished">Terminé. La réponse enregistrée figure dans les messages les plus récents.</string>
+    <string name="uia_live_interrupted">L’affichage en direct est interrompu. La réponse est peut-être toujours en cours. Harw se reconnecte tout seul.</string>
+    <string name="uia_live_gap">Une partie du texte en direct manque. La réponse enregistrée est complète.</string>
+    <string name="uia_live_other_device">Réponse à un message d’un autre appareil</string>
+    <string name="uia_live_failed">L’assistant n’a pas pu rédiger cette réponse.</string>
+    <string name="uia_live_unclear">On ne sait pas comment cette réponse s’est terminée. Lisez les messages les plus récents. Harw ne renvoie rien.</string>
+    <string name="uia_live_stop_scope">Arrête uniquement cette réponse. Les tâches déjà en cours continuent.</string>
+</resources>

@@ -116,15 +116,21 @@
 //! Anzahl gleichzeitig verbundener Sonden ist klein und vorab bekannt
 //! (höchstens eine je privilegiertem Binary dieses Programms).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use harw_dod_signals::SecurityEvent;
+use harw_authority::NetworkScope;
+use harw_dod_rules::rule::RuleContext;
+use harw_dod_rules::rules::all_rules;
+use harw_dod_signals::{EventKind, SecurityEvent, Severity};
 use harw_macros::HarwError;
 use rustix::fd::OwnedFd;
 
+use crate::findings::event_kind_label;
+use crate::log_gate::{LogGate, LogStep};
 use crate::peer_allow::PeerAllowlist;
 
 /// Empfangspuffer-Größe je Nachricht.
@@ -440,22 +446,73 @@ impl IpcConnection {
     }
 }
 
+/// Ein gehaltenes Ereignis mit der Schwere, nach der die Inbox verdrängt.
+#[derive(Debug)]
+struct Held {
+    /// Siehe [`event_severity`]; ordnet nur die Verdrängung und verlässt die
+    /// Inbox nie.
+    severity: Option<Severity>,
+    received: ReceivedEvent,
+}
+
+/// Schwere, die die Regeln diesem einen Ereignis geben; `None`, wenn keine
+/// Regel es meldet (nicht dasselbe wie [`Severity::Info`]).
+///
+/// # Description
+/// Fragt dieselben Regeln wie die spätere Auswertung, statt eine zweite
+/// Schwere-Tabelle zu führen. Die Konfiguration kennt diese Stelle nicht:
+/// eine Verbindung im erlaubten Netzbereich wiegt hier deshalb `High`, und
+/// ein Pfad unter einer konfigurierten Workspace-Wurzel oder einem
+/// zusätzlichen Home-Verzeichnis kann weniger wiegen als später im Befund.
+///
+/// # Concurrency
+/// Läuft auf einem Empfangsthread unter der Inbox-Sperre, darum die Regeln
+/// nacheinander und nicht über `harw_dod_rules::run_rules` (rayon).
+fn event_severity(event: &SecurityEvent) -> Option<Severity> {
+    // Ohne Historie meldet `listener-new` nichts, und vom Draht kommt nie
+    // eine Bindeadresse: wie dort gilt eine unbekannte Adresse als `High`.
+    if matches!(event.kind, EventKind::ListenerOpened { .. }) {
+        return Some(Severity::High);
+    }
+    let network_scope = NetworkScope::empty();
+    let ctx = RuleContext {
+        now: event.observed_at,
+        samples: &[],
+        events: std::slice::from_ref(event),
+        baselines: &[],
+        network_scope: &network_scope,
+        listener_history: None,
+        rule_config: None,
+    };
+    all_rules()
+        .iter()
+        .flat_map(|rule| rule.evaluate(&ctx))
+        .map(|finding| finding.severity())
+        .max()
+}
+
 /// Begrenzter Empfangspuffer für über [`IpcConnection::recv_event`]
 /// eingetroffene Ereignisse.
 ///
 /// # Description
-/// Verdrängt beim Erreichen ihrer Kapazität den jeweils ältesten Eintrag —
-/// dasselbe Prinzip wie `harw_dod_sentinel::EvidenceBuffer` (siehe dortige
-/// Moduldoku für die Begründung: unbegrenztes Wachstum ist ein
-/// Speicherrisiko, ein zu kleiner Puffer ließe einen Angreifer seine Spuren
-/// durch Lärm verdrängen). Siehe Moduldoku (Abschnitt „Wohin empfangene
+/// Verdrängt beim Überschreiten ihrer Kapazität das unwichtigste Ereignis:
+/// unter den Einträgen der geringsten Schwere (nach den Regeln) die Art mit
+/// den meisten Einträgen, und davon den ältesten. Harmloser Lärm verdrängt so
+/// weder einen Alarm noch ein seltenes Ereignis anderer Art. Das kann auch
+/// das eben eingetroffene Ereignis sein. Jede Verdrängung zählt in
+/// [`Self::dropped`].
+///
+/// Verbleibende Grenze: eine Flut gleich schwerer Ereignisse **derselben**
+/// Art verdrängt weiterhin deren ältestes. Mehr Platz ist keine Lösung —
+/// unbegrenztes Wachstum ist ein Speicherrisiko (siehe Moduldoku von
+/// `harw_dod_sentinel::EvidenceBuffer`). Siehe Moduldoku (Abschnitt „Wohin empfangene
 /// Nachrichten laufen") für die Einschränkung, dass diese Ereignisse heute
 /// **nicht** automatisch in `harw_dod_sentinel::Sentinel::buffer()`
 /// überführt werden.
 #[derive(Debug)]
 pub struct IpcInbox {
     capacity: usize,
-    events: VecDeque<ReceivedEvent>,
+    events: VecDeque<Held>,
     /// Wie viele Ereignisse seit dem Start wegen voller Kapazität verdrängt
     /// wurden.
     ///
@@ -484,6 +541,15 @@ pub struct IpcInbox {
     /// Stand von [`Self::decode_errors_total`] beim letzten
     /// [`Self::take_new_decode_errors`].
     decode_errors_reported: u64,
+    /// Begrenzt die Zeile über verdrängte Ereignisse
+    /// (`crate::drain_external_events`).
+    pub(crate) overflow_log: LogGate,
+    /// Begrenzt die Zeile über verworfene Nachrichten
+    /// (`crate::report_ipc_parse_errors`).
+    pub(crate) decode_log: LogGate,
+    /// Begrenzt die Zeile über abgerissene Verbindungen, über alle
+    /// Verbindungen hinweg.
+    pub(crate) connection_log: LogGate,
 }
 
 impl IpcInbox {
@@ -499,7 +565,8 @@ impl IpcInbox {
         let capacity = capacity.max(1);
         Self {
             capacity,
-            events: VecDeque::with_capacity(capacity),
+            // Ein Platz mehr: `push` reiht erst ein und verdrängt danach.
+            events: VecDeque::with_capacity(capacity.saturating_add(1)),
             dropped: 0,
             received: 0,
             connected: 0,
@@ -507,18 +574,50 @@ impl IpcInbox {
             dropped_reported: 0,
             decode_errors: 0,
             decode_errors_reported: 0,
+            overflow_log: LogGate::new(),
+            decode_log: LogGate::new(),
+            connection_log: LogGate::new(),
         }
     }
 
-    /// Nimmt ein empfangenes Ereignis auf; verdrängt bei voller Kapazität
-    /// das älteste.
+    /// Nimmt ein empfangenes Ereignis auf; verdrängt bei überschrittener
+    /// Kapazität das unwichtigste (siehe Typ-Doku), das auch `event` selbst
+    /// sein kann, und zählt es in [`Self::dropped`].
     pub fn push(&mut self, event: ReceivedEvent) {
         self.received = self.received.saturating_add(1);
-        if self.events.len() >= self.capacity {
-            self.events.pop_front();
+        self.events.push_back(Held {
+            severity: event_severity(&event.event),
+            received: event,
+        });
+        if self.events.len() > self.capacity
+            && let Some(index) = self.victim()
+        {
+            self.events.remove(index);
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.events.push_back(event);
+    }
+
+    /// Stelle des Eintrags, der bei Überlauf weicht: unter den Einträgen der
+    /// geringsten Schwere der älteste der häufigsten Ereignisart; bei
+    /// gleich häufigen Arten der älteste von ihnen. `None` nur ohne Einträge.
+    ///
+    /// Ohne den Schritt über die Art verdrängten wiederholte Starts aus
+    /// `/tmp` (jeder für sich `High`) einen einzelnen Schreibzugriff auf
+    /// einen Persistenz-Ort.
+    fn victim(&self) -> Option<usize> {
+        let lowest = self.events.iter().map(|held| held.severity).min()?;
+        let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for held in self.events.iter().filter(|held| held.severity == lowest) {
+            let count = kinds
+                .entry(event_kind_label(&held.received.event.kind))
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        let most = kinds.values().copied().max()?;
+        self.events.iter().position(|held| {
+            held.severity == lowest
+                && kinds.get(event_kind_label(&held.received.event.kind)) == Some(&most)
+        })
     }
 
     /// Anzahl aktuell gehaltener Ereignisse.
@@ -542,7 +641,7 @@ impl IpcInbox {
     /// Leert die Inbox und liefert alle gehaltenen Ereignisse in
     /// Ankunftsreihenfolge.
     pub fn drain(&mut self) -> Vec<ReceivedEvent> {
-        self.events.drain(..).collect()
+        self.events.drain(..).map(|held| held.received).collect()
     }
 
     /// Wie viele Ereignisse seit dem Start wegen voller Kapazität verdrängt
@@ -561,9 +660,8 @@ impl IpcInbox {
     /// merkt sich den aktuellen Stand.
     ///
     /// # Description
-    /// [`Self::dropped`] wächst monoton; der Entleerer meldet eine
-    /// Verdrängung auf `warn` nur einmal statt in jedem folgenden Zyklus
-    /// erneut.
+    /// [`Self::dropped`] wächst monoton; der Entleerer zählt eine
+    /// Verdrängung nur einmal statt in jedem folgenden Zyklus erneut.
     ///
     /// # Returns
     /// `dropped - <Stand beim vorigen Aufruf>`; `0`, wenn seitdem nichts
@@ -646,8 +744,8 @@ impl IpcInbox {
     ///
     /// # Description
     /// Der Sammelthread meldet den Block einmal je Zyklus
-    /// (`harw_observe::SensorMetrics::sensor_parse_errors`, eine
-    /// zusammengefasste Journalzeile) statt je Nachricht — eine flutende
+    /// (`harw_observe::SensorMetrics::sensor_parse_errors`; ins Journal
+    /// höchstens stündlich) statt je Nachricht — eine flutende
     /// Sonde kann so weder das Journal noch die Telemetrie überschwemmen.
     ///
     /// # Returns
@@ -792,6 +890,17 @@ fn note_decode_error(inbox: &Mutex<IpcInbox>) {
     }
 }
 
+/// Fragt [`IpcInbox::connection_log`], ob für eine abgerissene Verbindung
+/// eine Zeile fällig ist; eine vergiftete Sperre wird übernommen (wie in
+/// [`note_decode_error`]).
+fn note_connection_failure(inbox: &Mutex<IpcInbox>) -> LogStep {
+    inbox
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .connection_log
+        .hit(Instant::now())
+}
+
 /// Die eigentliche Empfangsschleife einer Verbindung (siehe
 /// [`receive_until_closed`]).
 fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mutex<IpcInbox>) {
@@ -808,9 +917,12 @@ fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mut
                     ),
                     "ipc event received"
                 );
-                if let Ok(mut inbox) = inbox.lock() {
-                    inbox.push(ReceivedEvent { event, peer });
-                }
+                // Auch eine vergiftete Sperre: sonst ginge das Ereignis
+                // ungezählt verloren.
+                inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(ReceivedEvent { event, peer });
             }
             Ok(None) => {
                 tracing::debug!(?peer, "ipc peer closed the connection");
@@ -821,8 +933,8 @@ fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mut
                 // wiedergeben (unbekannte Feldnamen, Wertausschnitte) — er
                 // steht nur auf `debug`. Gezählt wird die Nachricht in der
                 // Inbox; den Block meldet der Sammelthread einmal je Zyklus
-                // (`sensor_parse_errors_total` und eine `warn`-Zeile nur mit
-                // der Anzahl, `crate::report_ipc_parse_errors`), damit eine
+                // (`sensor_parse_errors_total`; auf `warn` höchstens stündlich
+                // eine Anzahl, `crate::report_ipc_parse_errors`), damit eine
                 // flutende Sonde das Journal nicht je Nachricht füllt.
                 // Auch auf `debug` nie der Fehlertext selbst (er kann
                 // Steuer- oder bidi-Zeichen der Sonde tragen), nur Kategorie,
@@ -849,7 +961,15 @@ fn receive_events(connection: &IpcConnection, peer: PeerCredentials, inbox: &Mut
                 );
             }
             Err(error) => {
-                tracing::warn!(?peer, error = %error, "ipc recv failed; closing this connection");
+                let step = note_connection_failure(inbox);
+                if step != LogStep::Quiet {
+                    tracing::warn!(
+                        error = %error,
+                        occurrences = step.occurrences(),
+                        "ipc recv failed; closing this connection"
+                    );
+                }
+                tracing::debug!(?peer, error = %error, "closed the connection of this ipc peer");
                 break;
             }
         }
@@ -863,12 +983,12 @@ mod tests {
 
     use super::{
         IpcConnection, IpcError, IpcInbox, IpcListener, PeerCredentials, ReceivedEvent,
-        admit_connection, receive_events,
+        admit_connection, event_severity, receive_events,
     };
     use crate::peer_allow::PeerAllowlist;
     use crate::test_support::{TestError, TestResult, ctx};
-    use harw_dod_signals::{EventKind, SecurityEvent};
-    use harw_types::SensorId;
+    use harw_dod_signals::{AuthOutcome, EventKind, SecurityEvent, Severity};
+    use harw_types::{ContentDigest, SensorId};
     use rustix::fd::OwnedFd;
     use rustix::net::{
         AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
@@ -953,6 +1073,29 @@ mod tests {
                 sensor: SensorId::from_str("probe-fs-0"),
             },
         }
+    }
+
+    fn received(kind: EventKind) -> ReceivedEvent {
+        ReceivedEvent {
+            event: SecurityEvent {
+                kind,
+                ..sample_event()
+            },
+            peer: sample_peer(),
+        }
+    }
+
+    fn write_to(path: &str) -> ReceivedEvent {
+        received(EventKind::FileWrite {
+            path: path.to_owned(),
+        })
+    }
+
+    fn start_of(path: &str) -> ReceivedEvent {
+        received(EventKind::ProcessExec {
+            path: path.to_owned(),
+            argv_digest: ContentDigest::of(b"argv"),
+        })
     }
 
     /// Collects the formatted `tracing` output of a test.
@@ -1095,6 +1238,78 @@ mod tests {
         // zwei sind probe-1 und probe-2.
         assert_eq!(sensor.as_str(), "probe-1");
         Ok(())
+    }
+
+    #[test]
+    fn test_ipc_inbox_keeps_an_alarm_during_a_flood_of_harmless_events() {
+        let alarm = write_to("/etc/ld.so.preload");
+        let mut inbox = IpcInbox::new(4);
+        inbox.push(alarm.clone());
+        for _ in 0..10 {
+            inbox.push(write_to("/var/log/syslog"));
+        }
+        assert_eq!(inbox.len(), 4);
+        assert_eq!(inbox.dropped(), 7);
+        assert_eq!(inbox.received_total(), 11);
+        assert_eq!(inbox.drain().first(), Some(&alarm));
+    }
+
+    #[test]
+    fn test_ipc_inbox_drops_and_counts_a_harmless_newcomer_between_alarms() {
+        let alarms = vec![
+            write_to("/etc/ld.so.preload"),
+            write_to("/etc/systemd/system/x.service"),
+        ];
+        let mut inbox = IpcInbox::new(2);
+        for alarm in &alarms {
+            inbox.push(alarm.clone());
+        }
+        inbox.push(write_to("/var/log/syslog"));
+        assert_eq!(inbox.dropped(), 1);
+        assert_eq!(inbox.take_newly_dropped(), 1);
+        assert_eq!(inbox.drain(), alarms);
+    }
+
+    /// Ein Start aus `/tmp` wiegt so schwer wie der Schreibzugriff; die
+    /// häufigere Art weicht.
+    #[test]
+    fn test_ipc_inbox_keeps_a_rare_kind_among_equally_severe_events() {
+        let write = write_to("/etc/ld.so.preload");
+        let start = start_of("/tmp/x");
+        assert_eq!(event_severity(&write.event), event_severity(&start.event));
+
+        let mut inbox = IpcInbox::new(3);
+        inbox.push(write.clone());
+        for _ in 0..5 {
+            inbox.push(start.clone());
+        }
+        assert_eq!(inbox.dropped(), 3);
+        assert_eq!(inbox.drain(), vec![write, start.clone(), start]);
+    }
+
+    #[test]
+    fn test_event_severity_follows_the_rules() {
+        let cases = [
+            (write_to("/etc/ld.so.preload"), Some(Severity::High)),
+            (start_of("/usr/bin/ls"), None),
+            (
+                received(EventKind::AuthEvent {
+                    outcome: AuthOutcome::Failure,
+                }),
+                None,
+            ),
+            (received(sample_event().kind), Some(Severity::Medium)),
+            (
+                received(EventKind::ListenerOpened {
+                    port: 8080,
+                    endpoint: None,
+                }),
+                Some(Severity::High),
+            ),
+        ];
+        for (case, expected) in cases {
+            assert_eq!(event_severity(&case.event), expected, "{:?}", case.event);
+        }
     }
 
     #[test]
@@ -1275,6 +1490,7 @@ mod tests {
                     ppid: Some(1),
                     comm: Some("curl\\u{202e}".to_owned()),
                     euid: Some(0),
+                    start_boottime_ns: None,
                 }),
             }),
             ..sample_event()

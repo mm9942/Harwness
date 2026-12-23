@@ -1,9 +1,33 @@
-# DoD BPF v1 build domain
+# DoD BPF build domain
 
 This directory is intentionally independent of Cargo.  Its four C sources
 produce one program per ELF: `sched_process_exec`, `sched_process_exit`, and
 task-context `tcp_v4_connect`/`tcp_v6_connect` fentry hooks.  All share the
 byte-addressed header in `include/harw_dod_wire_v1.h`.
+
+The exec and exit programs are BTF tracepoints (`tp_btf/...`), the TCP
+programs are fentry. Both kinds attach through `bpf(2)`
+(`BPF_RAW_TRACEPOINT_OPEN`) and need kernel BTF, `CAP_BPF` and
+`CAP_PERFMON`. None of them reads `/sys/kernel/tracing`, which is accessible
+to root only on common hosts: a classic tracepoint attach looks its event id
+up there and can never succeed as the unprivileged probe user.
+
+The current objects produce wire ABI 2. Install readers first, including the
+probe binary, and switch objects and their manifest together. The new reader
+also accepts ABI 1, with process start unknown. ABI 2 preserves the 56-byte
+prefix, reserved bytes and payload formats. The additional eight bytes encode
+the kernel thread-group leader start time in boot-relative nanoseconds.
+Zero means unavailable. Compare a process only within the independently
+observed boot, cgroup, UID and PID. No path, timestamp or PID grants authority.
+
+The exec hook writes the initialized prefix and captured path with
+`bpf_ringbuf_output`. Its two string boundary guards remain local. The TCP
+and exit hooks use constant-sized reservations. The same scope, four maps,
+loss counters and payload limits apply to all versions. The TCP payload
+carries a 16-byte address field; IPv4 uses the first four bytes and the
+remaining twelve are zero, which the host parser requires. Before deployment,
+verify the target BTF, object manifest and the complete verifier result in
+the isolated VM. An unavailable hook or field leaves coverage unknown.
 
 `make` first requires exact `clang`, `bpftool`, and `llvm-objdump` output
 lines in `toolchain.lock.toml`. The checked-in lock records the Ubuntu
@@ -23,7 +47,11 @@ before updating the committed lock. The build:
 - builds `bpfel` objects with deterministic source paths;
 - checks each expected program symbol, ELF section, and map name; and
 - writes a manifest binding object SHA-256 values, target BTF SHA-256, ABI,
-  program/attach names, architecture, and locked tool versions.
+  program/attach names, architecture, and locked tool versions. `attach`
+  keeps `sched:...` as the identity of the kernel tracepoint; it does not
+  name the attach mechanism. That is bound by the ELF section
+  (`scripts/verify-object-contract.sh`) and by the program type check of the
+  loader.
   `write-manifest.sh` refuses (and keeps the previous manifest) when the stamp
   is missing, does not match the BTF it is about to record, or is newer than
   an object, so it never attests objects built for other BTF content.
@@ -49,6 +77,14 @@ the manifest, so a partial build (e.g. only `exec.bpf.o`/`exit.bpf.o`) runs
 its complete sensors but never loads unverified bytes. A tampered object is
 reported before a missing one, also within the same sensor.
 
+Exit status 69 (`EX_UNAVAILABLE`) is the other start failure that must not
+be retried: a verified object could not be loaded or attached for a reason
+that does not change on its own, for example a kernel without the hook. The
+log line names the program (`exec`, `exit`, `tcp v4`, `tcp v6`), the step
+(`load`, `attach`, `event map`) and the system error number, never a path or
+verifier output. Transient errors (interrupted, busy, out of memory or file
+descriptors) keep the generic status 1 and are retried.
+
 `scripts/write-manifest.sh` writes every value on one line and checks that
 shape before it replaces the old manifest.
 `make -C harw-dod/bpf check-manifest-writer` needs no BPF toolchain: it re-runs
@@ -69,6 +105,13 @@ reinstall the BPF artifacts (`make -C harw-dod build-bpf`, then
 `harw-dod/scripts/install.sh`, e.g. via `make -C harw-dod install`) before or
 together with the new `harw-probe-bpf` binary and unit. `make` rebuilds the
 manifest by itself because it depends on `scripts/write-manifest.sh`.
+
+Objects built before exec and exit became BTF tracepoints carry
+`tracepoint/sched/...` sections. The manifest cannot tell them apart by
+`attach`, but the new loader rejects them as an invalid object contract even
+when their digests match, and the affected sensor is then only degraded. An
+old binary rejects the new objects in the same way. Rebuild and install
+objects, manifest, binary and unit together.
 
 The loader must use the manifest-verified bytes exactly once to construct a
 `BpfObjectContract`; it rejects substituted programs/maps and populates the

@@ -9,8 +9,10 @@
 //! - `ToolOutput`-Inhalt wird **niemals** geloggt — nur der `status` (`"ok"` / `"err"`).
 
 use crate::call::ToolCall;
+use crate::discovery::ToolDiscoveryResponse;
 use crate::error::ToolsError;
 use crate::output::ToolOutput;
+use crate::spec::ToolSpec;
 use harw_authority::SandboxSpec;
 use harw_types::cancel::CancelToken;
 use harw_types::{SessionId, TurnId};
@@ -24,6 +26,11 @@ pub type ToolExecutorFuture<'a> =
 
 /// Boxed Future von [`ToolExecutor::execute_placed`].
 pub type PlacedToolExecutorFuture<'a> = Pin<Box<dyn Future<Output = PlacedToolOutput> + Send + 'a>>;
+
+/// Boxed Future von [`ToolExecutor::approval_question`]: `Ok` beschreibt den
+/// Aufruf, `Err` sagt, warum er nicht geht.
+pub type ApprovalQuestionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 
 /// JSON-Feld, mit dem ein sandboxierter Harness-Ausführer (`shell.exec`)
 /// eine genehmigte Host-Ausführung kennzeichnet (`"executed_on": "host"`).
@@ -108,6 +115,32 @@ pub struct PlacedToolOutput {
     pub placement: Option<ExecutionPlacement>,
 }
 
+/// Write-only diagnostics for a real local command start. No return value
+/// can authorize, modify or veto the command.
+pub type WorkObserver =
+    Arc<dyn Fn(&harw_types::WorkId, Option<harw_types::ContentDigest>) + Send + Sync>;
+
+/// A hosted turn's observer is never inherited by a different session.
+/// It travels only in memory and has no wire representation.
+#[derive(Clone)]
+pub struct WorkAudit {
+    session: SessionId,
+    observer: WorkObserver,
+}
+
+impl WorkAudit {
+    #[must_use]
+    pub fn new(session: SessionId, observer: WorkObserver) -> Self {
+        Self { session, observer }
+    }
+}
+
+impl std::fmt::Debug for WorkAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkAudit").finish_non_exhaustive()
+    }
+}
+
 /// Immutable execution authority established by the harness, not by a model
 /// response or inbound channel payload.
 ///
@@ -132,8 +165,12 @@ pub struct ToolExecutionContext {
     session_id: SessionId,
     turn_id: TurnId,
     sandbox: SandboxSpec,
+    work_audit: Option<WorkAudit>,
     cancel: Option<CancelToken>,
     lifetime_guard: Option<crate::ToolLifetimeGuard>,
+    workspace_only_reads: bool,
+    described_tool: Option<ToolSpec>,
+    tool_discovery: Option<ToolDiscoveryResponse>,
 }
 
 impl ToolExecutionContext {
@@ -143,9 +180,41 @@ impl ToolExecutionContext {
             session_id,
             turn_id,
             sandbox,
+            work_audit: None,
             cancel: None,
             lifetime_guard: None,
+            workspace_only_reads: false,
+            described_tool: None,
+            tool_discovery: None,
         }
+    }
+
+    /// Attach only the observer issued for this exact originating session.
+    #[must_use]
+    pub fn with_work_audit(mut self, audit: Option<WorkAudit>) -> Self {
+        self.work_audit = audit.filter(|binding| binding.session == self.session_id);
+        self
+    }
+
+    /// In-process diagnostic receiver for the local command port.
+    #[must_use]
+    pub fn work_observer(&self) -> Option<WorkObserver> {
+        self.work_audit
+            .as_ref()
+            .map(|audit| Arc::clone(&audit.observer))
+    }
+
+    /// Constrain cooperating filesystem reads to the workspace descriptor.
+    /// A process-wide external symlink approval cannot expand this authority.
+    #[must_use]
+    pub fn with_workspace_only_reads(mut self) -> Self {
+        self.workspace_only_reads = true;
+        self
+    }
+
+    #[must_use]
+    pub fn workspace_only_reads(&self) -> bool {
+        self.workspace_only_reads
     }
 
     /// Attaches a [`CancelToken`] to this context, consuming and returning
@@ -162,6 +231,33 @@ impl ToolExecutionContext {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// Attaches the full specification of the single active tool requested by
+    /// the built-in discovery call. The dispatcher supplies metadata only.
+    #[must_use]
+    pub fn with_described_tool(mut self, spec: ToolSpec) -> Self {
+        self.described_tool = Some(spec);
+        self
+    }
+
+    /// The metadata selected by the dispatcher for this discovery call.
+    #[must_use]
+    pub fn described_tool(&self) -> Option<&ToolSpec> {
+        self.described_tool.as_ref()
+    }
+
+    /// Attaches one session-bound catalog page for the built-in discovery call.
+    #[must_use]
+    pub fn with_tool_discovery(mut self, response: ToolDiscoveryResponse) -> Self {
+        self.tool_discovery = Some(response);
+        self
+    }
+
+    /// The catalog page computed for this discovery call.
+    #[must_use]
+    pub fn tool_discovery(&self) -> Option<&ToolDiscoveryResponse> {
+        self.tool_discovery.as_ref()
     }
 
     /// Retains an admitted effect's lease across cloned execution contexts.
@@ -207,7 +303,7 @@ impl ToolExecutionContext {
     }
 }
 
-/// Compares identity/authority fields, excluding cancellation and lifetime guards.
+/// Compares identity/authority fields, excluding cancellation, lifetime guards and discovery metadata.
 ///
 /// `cancel` is a volatile per-call handle (a live [`CancelToken`], which
 /// itself has no `PartialEq` impl — it wraps a
@@ -294,6 +390,12 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// Was dieser Aufruf tun würde, vollständig und für den Menschen, der ihn
+    /// freigibt. Ohne Wirkung. `None`, wenn der Ausführer nichts dazu sagt.
+    fn approval_question<'a>(&'a self, _call: &'a ToolCall) -> Option<ApprovalQuestionFuture<'a>> {
+        None
+    }
+
     /// Führt den Aufruf aus und meldet zusätzlich, wo er lief.
     ///
     /// # Beschreibung
@@ -351,6 +453,10 @@ impl ToolExecutor for PlacedToolExecutor {
 
     fn placement(&self) -> Option<ExecutionPlacement> {
         Some(self.placement.clone())
+    }
+
+    fn approval_question<'a>(&'a self, call: &'a ToolCall) -> Option<ApprovalQuestionFuture<'a>> {
+        self.inner.approval_question(call)
     }
 }
 
@@ -508,6 +614,7 @@ mod tests {
         ToolExecutor, ToolExecutorFuture, TracedToolExecutor,
     };
     use crate::call::ToolCall;
+    use crate::discovery::ToolDiscoveryResponse;
     use crate::error::ToolsError;
     use crate::output::ToolOutput;
     use crate::spec::ToolName;
@@ -567,6 +674,23 @@ mod tests {
     }
 
     #[test]
+    fn hosted_work_audit_only_follows_its_own_session() -> TestResult {
+        let ctx = make_ctx("work-audit")?;
+        let other = make_ctx("other-work-audit")?;
+        let audit = super::WorkAudit::new(ctx.session_id().clone(), Arc::new(|_, _| {}));
+        assert!(!format!("{audit:?}").contains(ctx.session_id().as_str()));
+        assert!(ctx.work_observer().is_none());
+        assert!(
+            other
+                .with_work_audit(Some(audit.clone()))
+                .work_observer()
+                .is_none()
+        );
+        assert!(ctx.with_work_audit(Some(audit)).work_observer().is_some());
+        Ok(())
+    }
+
+    #[test]
     fn test_executor_without_override_reports_no_context_load_executor() {
         let executor = NoopExecutor;
 
@@ -595,6 +719,28 @@ mod tests {
 
         let future = executor.execute(&ctx, &call);
         drop(future);
+        Ok(())
+    }
+
+    #[test]
+    fn test_discovery_result_is_scoped_to_the_selected_execution_context() -> TestResult {
+        let base = make_ctx("discovery_result_scope")?;
+        let selected = base
+            .clone()
+            .with_tool_discovery(ToolDiscoveryResponse::StaleCursor);
+        let next = selected
+            .clone()
+            .with_tool_discovery(ToolDiscoveryResponse::InvalidQuery);
+
+        assert!(base.tool_discovery().is_none());
+        assert!(matches!(
+            selected.tool_discovery(),
+            Some(ToolDiscoveryResponse::StaleCursor)
+        ));
+        assert!(matches!(
+            next.tool_discovery(),
+            Some(ToolDiscoveryResponse::InvalidQuery)
+        ));
         Ok(())
     }
 

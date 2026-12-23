@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_follow_up_stop">Stoppen</string>
+    <string name="assistant_follow_up_stopping">Wird gestoppt…</string>
+    <string name="assistant_follow_up_stop_refused">Das Stoppen hat nicht gewirkt. Die Antwort wird noch zu Ende geschrieben.</string>
+    <string name="assistant_follow_up_stop_unconfirmed">Das Stoppen wurde nicht bestätigt. Harw wartet auf das Ergebnis.</string>
+    <string name="assistant_follow_up_stop_unsupported">Dieser Server kann eine laufende Antwort noch nicht stoppen. Aktualisiere Harwness auf dem Server.</string>
+    <string name="assistant_follow_up_stopped">Antwort gestoppt.</string>
+    <string name="assistant_follow_up_stopped_text">Wenn deine Nachricht nicht im Verlauf steht, kannst du ihren Text erneut verwenden.</string>
+    <string name="assistant_follow_up_use_again">Text erneut verwenden</string>
+    <string name="assistant_follow_up_close">Schließen</string>
+    <string name="assistant_follow_up_title">Nächste Nachrichten</string>
+    <string name="assistant_follow_up_add">Als nächste Nachricht hinzufügen</string>
+    <string name="assistant_follow_up_waiting">Wartet</string>
+    <string name="assistant_follow_up_paused">Pausiert</string>
+    <string name="assistant_follow_up_sending">Wird gesendet…</string>
+    <string name="assistant_follow_up_uncertain">Zustellung unklar</string>
+    <string name="assistant_follow_up_uncertain_note">Es ist unklar, ob diese Nachricht angekommen ist. Harw sendet sie nicht von selbst erneut. Als neue Nachricht könnte sie doppelt ankommen.</string>
+    <string name="assistant_follow_up_edit">Bearbeiten</string>
+    <string name="assistant_follow_up_edit_title">Nächste Nachricht bearbeiten</string>
+    <string name="assistant_follow_up_save">Speichern</string>
+    <string name="assistant_follow_up_remove">Entfernen</string>
+    <string name="assistant_follow_up_resume">Pausierte Nachrichten senden</string>
+    <string name="assistant_follow_up_check">Zustellung prüfen</string>
+    <string name="assistant_follow_up_as_new">Als neue Nachricht verwenden</string>
+    <string name="assistant_follow_up_refused_busy">Der Assistent war dreimal beschäftigt. Diese Nachricht wurde nicht gesendet.</string>
+    <string name="assistant_follow_up_refused">Diese Nachricht wurde nicht gesendet.</string>
+    <string name="assistant_follow_up_not_saved">Diese Nachricht konnte auf diesem Handy nicht gespeichert werden und wurde nicht gesendet.</string>
+    <string name="assistant_follow_up_invalid">Diese Nachricht ist zu lang oder enthält Zeichen, die nicht gesendet werden können.</string>
+    <string name="assistant_follow_up_restored">Von vorher behalten. Sie wird mit dem Modell und der Auswahl gesendet, die jetzt eingestellt sind.</string>
+    <string name="assistant_follow_up_model">Modell: %1$s</string>
+    <string name="assistant_follow_up_recall">Ausgewählte Nachrichten: %1$d</string>
+    <string name="assistant_follow_up_choice_invalid">Das Modell oder die Auswahl dieser Nachricht ist nicht mehr verfügbar. Verwende ihren Text mit einer neuen Auswahl.</string>
+    <string name="assistant_follow_up_private_note">Diese Nachrichten bleiben nur erhalten, bis dieser Chat gesperrt wird.</string>
+    <string name="assistant_follow_up_ram_only">Diese Nachrichten bleiben nur erhalten, solange dieses Gespräch geöffnet ist.</string>
+    <string name="assistant_follow_up_photo_wait">Ein Foto kann erst gesendet werden, wenn die laufende Antwort fertig ist.</string>
+    <string name="assistant_follow_up_full">%1$d Nachrichten warten. Weitere kannst du hinzufügen, wenn eine gesendet oder entfernt wurde.</string>
+</resources>

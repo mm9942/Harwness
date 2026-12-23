@@ -7,8 +7,17 @@
 //! `harw_dod_signals::HostSample`. Genau eine Quelle, genau eine Fähigkeit —
 //! siehe `harw_dod_signals::sensor`-Moduldoku für das, was ein Sensor NICHT
 //! darf. Diese Crate kennt keine andere Sensor-Crate (Contract-Master §G,
-//! Regel C7) und ruft nirgends `std::fs` direkt auf — jeder Zugriff läuft
-//! über `harw-dod-readfs` (siehe `sensor`-Moduldoku für die Details).
+//! Regel C7) und liest jede Datei über `harw-dod-readfs`. Die einzige
+//! direkte `std::fs`-Stelle listet die Namen der Bereichswurzel auf (siehe
+//! `sensor`-Moduldoku für die Begründung).
+//!
+//! # Gerät ohne Temperatursensor
+//! Eine virtuelle Maschine hat meist keine Thermalzone: `/sys/class/thermal`
+//! ist lesbar, enthält aber höchstens Kühlgeräte. Das ist kein Defekt, und
+//! [`ThermalSensor::poll`] meldet es als
+//! `harw_dod_cap::SensorError::NotPresent` — nur mit diesem Beleg. Eine
+//! fehlende oder unlesbare Wurzel bleibt `SourceUnavailable`. Ob das Gerät
+//! eine virtuelle Maschine ist, beantwortet [`machine::is_virtual_machine`].
 //!
 //! # sysfs-Format
 //! Jede Zone ist ein eigenes Verzeichnis unterhalb der Bereichswurzel (real:
@@ -132,7 +141,7 @@
 //! `harw_dod_cap::SensorError` — inhaltsfrei, kein Feldwert, kein Pfad,
 //! keine gelesene Zeile erscheint in einer Fehlermeldung. Siehe
 //! `harw_dod_signals::Sensor::poll` für die vollständige Fehlerbedeutung und
-//! die Doku von [`ThermalSensor::poll`] für die drei hier tatsächlich
+//! die Doku von [`ThermalSensor::poll`] für die vier hier tatsächlich
 //! auftretenden Varianten.
 //!
 //! # Examples
@@ -161,6 +170,7 @@
 //! # Ok::<(), harw_dod_cap::SensorError>(())
 //! ```
 
+pub mod machine;
 mod sensor;
 
 pub use sensor::ThermalSensor;

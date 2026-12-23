@@ -52,26 +52,32 @@ class StepUpDialogTest {
         // Full values, never shortened.
         assertEquals(
             listOf(
-                "Adresse: https://llm.example.test/v1",
-                "Schlüssel: anthropic-key (nur schreiben)",
+                R.string.consent_step_up_address to "https://llm.example.test/v1",
+                R.string.consent_step_up_key to "anthropic-key",
             ),
             stepUpHighlights(stepUp),
         )
 
         // Neither address nor key name: nothing to highlight.
-        assertEquals(emptyList<String>(), stepUpHighlights(stepUpFixture(address = null, keyName = null)))
+        assertEquals(emptyList<Pair<Int, String>>(), stepUpHighlights(stepUpFixture(address = null, keyName = null)))
     }
 
     @Test
     fun authErrorCancelCodes() {
         // BiometricPrompt ERROR_CANCELED (5), ERROR_USER_CANCELED (10), ERROR_NEGATIVE_BUTTON (13).
-        assertEquals(STEPUP_CANCELED_TEXT, stepUpAuthError(5, "irrelevant"))
-        assertEquals(STEPUP_CANCELED_TEXT, stepUpAuthError(10, "irrelevant"))
-        assertEquals(STEPUP_CANCELED_TEXT, stepUpAuthError(13, "irrelevant"))
+        for (code in listOf(5, 10, 13)) {
+            assertEquals(STEPUP_CANCELED_TEXT, stepUpAuthError(code, "irrelevant") { error("cancel must not be described") })
+        }
 
         // Any other code is a real authentication failure and carries the message.
-        val other = stepUpAuthError(7, "Sensor defekt")
-        assertTrue("other codes must not read as cancel, was: $other", other.startsWith("Geräte-Authentifizierung"))
+        assertEquals("described: Sensor defekt", stepUpAuthError(7, "Sensor defekt") { "described: $it" })
+    }
+
+    @Test
+    fun modelPromptIncludesBothTargetsAndScope() {
+        val text = "models.set uia: old/m -> p/new\nFreigegebene UIAs folgen der Wahl ab der nächsten Nachricht. Für andere Sitzungen gilt sie ab dem nächsten Start."
+        val review = stepUpFixture(target = "uia").copy(action = "models.set", text = text)
+        assertEquals(text, stepUpPromptDescription(review))
     }
 
     @Test

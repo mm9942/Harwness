@@ -34,6 +34,11 @@
     private native long parkRoomNative(long, long, long, long, long);
     private native long cancelParkedRoomNative(long, long, long, long, long);
     private native long runRoomNative(android.app.Application, long, long, long, long, long, long, java.nio.ByteBuffer);
+    private native long selectUiaRoomNative(android.app.Application, long, long, long, long, java.lang.String);
+    private native long uiaSegmentNative(long, long, long, long);
+    private native long readUiaSegmentNative(long, long, long, long, int, java.nio.ByteBuffer);
+    private native long continueUiaRoomNative(long, long, long, long, int);
+    private native long uiaBookNative(long, long, long, long, int, long, int, java.nio.ByteBuffer);
 }
 -keep class dev.harw.mobile.AndroidVaultPinKdf {
     private native int deriveInPlace(java.nio.ByteBuffer);

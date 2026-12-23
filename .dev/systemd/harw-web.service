@@ -7,6 +7,8 @@ Type=simple
 ExecStart=%h/.harw/bin/harw --home %h/.harw web --socket %h/.harw/web.sock --tailnet
 Restart=on-failure
 RestartSec=5
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
 
 [Install]
 WantedBy=default.target

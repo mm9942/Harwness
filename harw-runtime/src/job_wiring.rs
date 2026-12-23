@@ -7,7 +7,7 @@
 //! - [`JobEventRouter`]: Zustellung jedes [`JobNotification`] als
 //!   Systemnotiz an die **erste noch lebende** Sitzung entlang
 //!   [`harw_tool_job::JobOwner::delivery_chain`] — ein laufendes Kind über
-//!   sein Postfach ([`ChildComms::deliver_note_to_running_child`], gelesen an
+//!   sein Postfach ([`ChildComms::deliver_result_to_running_child`], gelesen an
 //!   seiner nächsten Runden-Grenze), die Wurzel über die Notizen-Warteschlange,
 //!   die die TUI abholt ([`JobEventRouter::take_root_notes`]). Endet die Kette
 //!   ohne lebenden Empfänger, landet die Notiz bei der Wurzel (UIA). Jedes
@@ -37,14 +37,17 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use harw_core::{AgentEventHub, ChildComms};
 use harw_tool_job::{
     ChannelNotifier, FnLineage, JobEvent, JobLineage, JobManager, JobManagerConfig, JobNotification,
 };
-use harw_types::SessionId;
+use harw_types::{
+    ContentDigest, ItemId, SessionId,
+    background_result::{BackgroundResult, BackgroundSource},
+};
 use tokio::sync::{Notify, mpsc};
 
 /// Höchstzahl gepufferter Notizen an die Wurzel bzw. Oberflächen-Ereignisse
@@ -163,7 +166,6 @@ impl JobEventRouter {
     /// # Returns
     /// Den tatsächlichen Empfänger.
     pub fn route(&self, notification: JobNotification) -> JobDelivery {
-        let note = notification.event.render_note();
         let root = self.root.get();
         let mut delivery = JobDelivery::Root;
         for session in notification.owner.delivery_chain() {
@@ -176,7 +178,9 @@ impl JobEventRouter {
             let Ok(id) = SessionId::try_from_str(session) else {
                 continue;
             };
-            if comms.deliver_note_to_running_child(&id, &note) {
+            if job_background_result(&notification, &id)
+                .is_some_and(|record| comms.deliver_result_to_running_child(record))
+            {
                 delivery = JobDelivery::Child(session.to_owned());
                 break;
             }
@@ -233,6 +237,33 @@ impl JobEventRouter {
     }
 }
 
+/// Snapshot a job notification for an authorized recipient with a stable ID.
+pub fn job_background_result(
+    notification: &JobNotification,
+    recipient: &SessionId,
+) -> Option<BackgroundResult> {
+    if !notification.owner.may_control(recipient.as_str()) {
+        return None;
+    }
+    let delivery = serde_json::to_vec(&(
+        "harw/job-background-delivery/v1",
+        recipient,
+        &notification.owner,
+        &notification.event,
+    ))
+    .ok()?;
+    let id = ItemId::try_from_str(format!("job-result-{}", ContentDigest::of(&delivery))).ok()?;
+    BackgroundResult::capture_with_id(
+        id,
+        recipient.clone(),
+        BackgroundSource::Job {
+            owner: SessionId::try_from_str(&notification.owner.session).ok()?,
+            job_id: notification.event.job_id().as_str().to_owned(),
+        },
+        notification.event.render_note(),
+    )
+}
+
 /// Reiht eine Wurzel-Notiz ein; eine noch nicht abgeholte
 /// Fortschrittsnotiz desselben Jobs wird ersetzt.
 fn push_root_note(queue: &mut VecDeque<JobNotification>, notification: JobNotification) {
@@ -267,15 +298,19 @@ impl SessionJobs {
     ///
     /// `max_running` ist `[jobs] max_running` (siehe
     /// `harw_config::harness_config::JobsToml::effective_max_running`) und
-    /// wird zu `JobManagerConfig::max_running_jobs`.
+    /// wird zu `JobManagerConfig::max_running_jobs`. `home` ist das
+    /// harw-Home; darunter liegen die Belege des Befehls-Ports
+    /// ([`command_jobs_dir`]), nicht unter `state_dir`.
     ///
     /// # Errors
     /// Wenn das Job-Verzeichnis nicht angelegt werden kann.
     pub fn open(
+        home: &Path,
         state_dir: &Path,
         max_running: u32,
     ) -> io::Result<(Self, mpsc::UnboundedReceiver<JobNotification>)> {
         Self::open_with_port(
+            home,
             state_dir,
             max_running,
             &harw_command::HostPortOptions::default(),
@@ -284,11 +319,14 @@ impl SessionJobs {
 
     /// Wie [`SessionJobs::open`], installiert den Befehls-Port aber mit
     /// `port` (PL-97 E3: `[jobs] cgroup_root` und `[jobs] trampoline` aus
-    /// vertrauenswürdigen Schichten, siehe [`host_port_options`]).
+    /// vertrauenswürdigen Schichten, siehe [`host_port_options`]). Der Port
+    /// führt seine Belege unter [`command_jobs_dir`] von `home`; ein schon
+    /// installierter Port bleibt.
     ///
     /// # Errors
     /// Wie [`SessionJobs::open`].
     pub fn open_with_port(
+        home: &Path,
         state_dir: &Path,
         max_running: u32,
         port: &harw_command::HostPortOptions,
@@ -299,7 +337,7 @@ impl SessionJobs {
         config.max_running_jobs = usize::try_from(max_running.clamp(1, 256)).unwrap_or(16);
         let manager = JobManager::new(config, Arc::new(notifier))?;
         // Jobs start only through the job runtime (PL-93).
-        harw_command::install_host(&state_dir.join("runtime-jobs"), port);
+        harw_command::install_host(&command_jobs_dir(home), port);
         Ok((
             Self {
                 manager,
@@ -314,6 +352,14 @@ impl SessionJobs {
     pub fn wiring(&self) -> harw_registry_defaults::JobWiring {
         harw_registry_defaults::JobWiring::new(Arc::clone(&self.manager), self.router.lineage())
     }
+}
+
+/// Der eine Ort der Job-Belege des Befehls-Ports: für jeden Einstieg, der
+/// ihn installiert, und für den Eindämmungsbeleg, der sie liest. Er hängt am
+/// Home und nicht am Projekt, weil der Leser nur das Home kennt.
+#[must_use]
+pub fn command_jobs_dir(home: &Path) -> PathBuf {
+    harw_home::paths::cache_dir(home).join("command-jobs")
 }
 
 /// Die vertrauenswürdigen Eingaben des Befehls-Ports aus `[jobs]` (PL-97
@@ -429,7 +475,10 @@ mod tests {
             router.route(notification.clone()),
             JobDelivery::Child(worker.as_str().to_owned())
         );
-        assert_eq!(comms.take_inbound(&worker), vec![note.clone()]);
+        let records = comms.pending_results(&worker);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].body(), note);
+        assert!(records[0].valid_for(&worker));
 
         // 2. Der Worker ist beendet: der Orchestrator.
         comms.close_journal(&worker);
@@ -437,7 +486,10 @@ mod tests {
             router.route(notification.clone()),
             JobDelivery::Child(orchestrator.as_str().to_owned())
         );
-        assert_eq!(comms.take_inbound(&orchestrator), vec![note.clone()]);
+        let records = comms.pending_results(&orchestrator);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].body(), note);
+        assert!(records[0].valid_for(&orchestrator));
         assert!(router.take_root_notes().is_empty());
 
         // 3. Beide beendet: die Wurzel (UIA/TUI).
@@ -494,13 +546,25 @@ mod tests {
             owner: JobOwner::new(worker.as_str(), vec![root.as_str().to_owned()]),
             event: finished("job-child")?,
         };
+        let expected =
+            job_background_result(&child, &worker).ok_or(TestError::Missing("job result"))?;
+        assert_eq!(
+            job_background_result(&child, &worker),
+            Some(expected.clone())
+        );
+        assert_ne!(
+            job_background_result(&child, &root).map(|result| result.id().clone()),
+            Some(expected.id().clone()),
+        );
+        assert!(job_background_result(&child, &SessionId::new()).is_none());
         assert_eq!(
             router.route(child),
             JobDelivery::Child(worker.as_str().to_owned())
         );
-        let inbound = comms.take_inbound(&worker);
+        let inbound = comms.pending_results(&worker);
         assert_eq!(inbound.len(), 1);
-        assert!(inbound[0].contains("job-child"));
+        assert_eq!(inbound[0], expected);
+        assert!(inbound[0].body().contains("job-child"));
         assert!(router.take_root_notes().is_empty());
         Ok(())
     }
@@ -550,9 +614,18 @@ mod tests {
     #[test]
     fn session_jobs_open_applies_configured_max_running() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let (jobs, _rx) = SessionJobs::open(dir.path(), 3)?;
+        let (jobs, _rx) = SessionJobs::open(dir.path(), dir.path(), 3)?;
         assert_eq!(jobs.manager.config().max_running_jobs, 3);
         Ok(())
+    }
+
+    /// Der Ort bleibt fest: laufende Jobs haben dort schon Belege.
+    #[test]
+    fn command_jobs_live_below_the_home_cache() {
+        assert_eq!(
+            command_jobs_dir(Path::new("/h")),
+            Path::new("/h/cache/command-jobs")
+        );
     }
 
     /// PL-97 E3: `[jobs] cgroup_root` und `[jobs] trampoline` erreichen den
@@ -578,11 +651,11 @@ mod tests {
     #[test]
     fn session_jobs_open_clamps_out_of_range_max_running() -> TestResult {
         let dir_low = tempfile::tempdir()?;
-        let (jobs_low, _rx_low) = SessionJobs::open(dir_low.path(), 0)?;
+        let (jobs_low, _rx_low) = SessionJobs::open(dir_low.path(), dir_low.path(), 0)?;
         assert_eq!(jobs_low.manager.config().max_running_jobs, 1);
 
         let dir_high = tempfile::tempdir()?;
-        let (jobs_high, _rx_high) = SessionJobs::open(dir_high.path(), 1000)?;
+        let (jobs_high, _rx_high) = SessionJobs::open(dir_high.path(), dir_high.path(), 1000)?;
         assert_eq!(jobs_high.manager.config().max_running_jobs, 256);
         Ok(())
     }

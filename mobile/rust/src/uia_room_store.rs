@@ -6,6 +6,8 @@ const MAX_TURNS: usize = 128;
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const MAX_USER_BYTES: usize = 8 * 1024;
 const MAX_ANSWER_BYTES: usize = 16 * 1024;
+const UIA_ROOM_DOMAIN: &str = "harw android private room per UIA v1";
+const MAX_UIA_ID_BYTES: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RoomId(String);
@@ -27,6 +29,27 @@ impl RoomId {
         }
         Ok(Self(value.to_owned()))
     }
+
+    /// Room of one conversation part of a phone UIA. The id is derived from
+    /// the random anchor room, so it is stable inside one vault only. The UIA
+    /// id is hashed exactly as given, never trimmed or normalised.
+    pub(crate) fn for_uia(
+        anchor: &RoomId,
+        uia_id: &str,
+        segment: u32,
+    ) -> Result<RoomId, InvalidRoom> {
+        if uia_id.is_empty() || uia_id.len() > MAX_UIA_ID_BYTES {
+            return Err(InvalidRoom::RoomId);
+        }
+        let mut hash = blake3::Hasher::new_derive_key(UIA_ROOM_DOMAIN);
+        for field in [anchor.as_str(), uia_id] {
+            hash.update(&(field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(&segment.to_be_bytes());
+        let hex = hash.finalize().to_hex();
+        Self::parse(&format!("{ROOM_PREFIX}{}", &hex[..32]))
+    }
 }
 
 /// Authenticated room-only image provenance. The digest is never projected
@@ -39,12 +62,18 @@ pub(crate) struct RoomPhotoIdentity {
 
 impl RoomPhotoIdentity {
     pub(crate) fn new(item: [u8; 16], digest: Option<[u8; 32]>) -> Result<Self, InvalidRoom> {
-        if item == [0; 16] || digest == Some([0; 32]) { return Err(InvalidRoom::Attachment); }
+        if item == [0; 16] || digest == Some([0; 32]) {
+            return Err(InvalidRoom::Attachment);
+        }
         Ok(Self { item, digest })
     }
 
-    pub(crate) fn item(self) -> [u8; 16] { self.item }
-    pub(crate) fn digest(self) -> Option<[u8; 32]> { self.digest }
+    pub(crate) fn item(self) -> [u8; 16] {
+        self.item
+    }
+    pub(crate) fn digest(self) -> Option<[u8; 32]> {
+        self.digest
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -60,7 +89,9 @@ impl CompletedTurn {
     }
 
     pub(crate) fn with_library_image(
-        user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+        user: &str,
+        answer: &str,
+        library_image: Option<RoomPhotoIdentity>,
     ) -> Result<Self, InvalidRoom> {
         let user = validate_user_message(user)?;
         let answer = validate_answer(answer)?;
@@ -155,6 +186,18 @@ impl RoomLog {
         Ok(())
     }
 
+    /// True while any admissible message still fits together with the longest
+    /// answer. Below that the room counts as full and may be continued.
+    pub(crate) fn can_admit_max_message(&self) -> bool {
+        let stored = self
+            .completed_turns
+            .iter()
+            .map(CompletedTurn::bytes)
+            .sum::<usize>();
+        self.completed_turns.len() < MAX_TURNS
+            && stored + MAX_USER_BYTES + MAX_ANSWER_BYTES <= MAX_LOG_BYTES
+    }
+
     pub(crate) fn id(&self) -> &RoomId {
         &self.id
     }
@@ -198,13 +241,18 @@ impl RoomRunId {
     pub(crate) fn from_bytes(wire: [u8; 16]) -> Option<Self> {
         (wire != [0; 16]).then_some(Self(wire))
     }
-    pub(crate) fn bytes(self) -> [u8; 16] { self.0 }
+    pub(crate) fn bytes(self) -> [u8; 16] {
+        self.0
+    }
 }
 
 /// Model path bound to the one admitted room attempt. A signal from one
 /// path cannot make the other path parkable.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoomActorKind { Text, Photo }
+pub(crate) enum RoomActorKind {
+    Text,
+    Photo,
+}
 
 /// Native attempt gate. It binds the model worker and one complete response
 /// to an exact sealed attempt. Only the final atomic rename runs under it.
@@ -216,7 +264,9 @@ pub(crate) trait RoomPublish: Send + Sync {
     fn arm(&self, stamp: RoomResponseStamp) -> bool;
     fn is_live(&self, stamp: RoomResponseStamp) -> bool;
     fn publish(
-        &self, stamp: RoomResponseStamp, rename: &mut dyn FnMut() -> std::io::Result<()>,
+        &self,
+        stamp: RoomResponseStamp,
+        rename: &mut dyn FnMut() -> std::io::Result<()>,
     ) -> std::io::Result<bool>;
 }
 
@@ -229,9 +279,13 @@ pub(crate) struct RoomResponseStamp {
 
 impl RoomResponseStamp {
     fn new(attempt: blake3::Hash, answer: &str) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("harw private Assistant completed response v1");
+        let mut hash =
+            blake3::Hasher::new_derive_key("harw private Assistant completed response v1");
         hash.update(answer.as_bytes());
-        Self { attempt, answer: hash.finalize() }
+        Self {
+            attempt,
+            answer: hash.finalize(),
+        }
     }
 }
 
@@ -247,10 +301,17 @@ pub(crate) struct RoomResponseOwner {
 
 impl RoomResponseOwner {
     pub(crate) fn begin(
-        gate: std::sync::Arc<dyn RoomPublish>, attempt: &RecordedRoomRun, kind: RoomActorKind,
+        gate: std::sync::Arc<dyn RoomPublish>,
+        attempt: &RecordedRoomRun,
+        kind: RoomActorKind,
     ) -> Option<Self> {
         gate.begin_response(attempt.attempt_frame, kind)
-            .then(|| Self { gate, attempt: attempt.attempt_frame, kind, passed: false })
+            .then(|| Self {
+                gate,
+                attempt: attempt.attempt_frame,
+                kind,
+                passed: false,
+            })
     }
 
     /// Payload-free, single-use observer for the dedicated private vision
@@ -260,7 +321,11 @@ impl RoomResponseOwner {
         let gate = self.gate.clone();
         let attempt = self.attempt;
         let is_photo = self.kind == RoomActorKind::Photo;
-        move || { if is_photo { gate.generation_observed(attempt, RoomActorKind::Photo); } }
+        move || {
+            if is_photo {
+                gate.generation_observed(attempt, RoomActorKind::Photo);
+            }
+        }
     }
 
     /// The pinned provider reports actual work via its first local text or
@@ -278,7 +343,9 @@ impl RoomResponseOwner {
         let seen = AtomicBool::new(false);
         let is_text = self.kind == RoomActorKind::Text;
         harw_core::StreamSink::new(move |event| {
-            if let ModelStreamEvent::TextDelta(mut text) | ModelStreamEvent::ReasoningDelta(mut text) = event {
+            if let ModelStreamEvent::TextDelta(mut text)
+            | ModelStreamEvent::ReasoningDelta(mut text) = event
+            {
                 if is_text && !text.is_empty() && !seen.swap(true, Ordering::AcqRel) {
                     gate.generation_observed(attempt, RoomActorKind::Text);
                 }
@@ -290,15 +357,22 @@ impl RoomResponseOwner {
     pub(crate) fn complete(mut self, answer: &str) -> Option<RoomResponseApproval> {
         let answer = validate_answer(answer).ok()?;
         let stamp = RoomResponseStamp::new(self.attempt, answer);
-        if !self.gate.accept_response(stamp) { return None; }
+        if !self.gate.accept_response(stamp) {
+            return None;
+        }
         self.passed = true;
-        Some(RoomResponseApproval { gate: self.gate.clone(), stamp })
+        Some(RoomResponseApproval {
+            gate: self.gate.clone(),
+            stamp,
+        })
     }
 }
 
 impl Drop for RoomResponseOwner {
     fn drop(&mut self) {
-        if !self.passed { self.gate.abandon_response(self.attempt); }
+        if !self.passed {
+            self.gate.abandon_response(self.attempt);
+        }
     }
 }
 
@@ -315,16 +389,25 @@ impl RoomResponseApproval {
         self.stamp == RoomResponseStamp::new(attempt.attempt_frame, answer)
     }
 
-    pub(crate) fn arm(&self) -> bool { self.gate.arm(self.stamp) }
-    pub(crate) fn is_live(&self) -> bool { self.gate.is_live(self.stamp) }
+    pub(crate) fn arm(&self) -> bool {
+        self.gate.arm(self.stamp)
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        self.gate.is_live(self.stamp)
+    }
 
-    pub(crate) fn publish(&self, rename: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<bool> {
+    pub(crate) fn publish(
+        &self,
+        rename: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
         self.gate.publish(self.stamp, rename)
     }
 }
 
 impl Drop for RoomResponseApproval {
-    fn drop(&mut self) { self.gate.abandon_response(self.stamp.attempt); }
+    fn drop(&mut self) {
+        self.gate.abandon_response(self.stamp.attempt);
+    }
 }
 
 /// Native-only witness for one admitted inference. No handle, PIN, signer,
@@ -339,15 +422,21 @@ pub(crate) struct RecordedRoomRun {
 }
 
 pub(crate) fn room_input_fingerprint(user: &str, photo: Option<RoomPhotoIdentity>) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new_derive_key("harw private Assistant admitted turn input v1");
+    let mut hasher =
+        blake3::Hasher::new_derive_key("harw private Assistant admitted turn input v1");
     hasher.update(&(user.len() as u64).to_be_bytes());
     hasher.update(user.as_bytes());
     if let Some(photo) = photo {
         hasher.update(&[1]);
         hasher.update(&photo.item());
         match photo.digest() {
-            Some(digest) => { hasher.update(&[1]); hasher.update(&digest); }
-            None => { hasher.update(&[0]); }
+            Some(digest) => {
+                hasher.update(&[1]);
+                hasher.update(&digest);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
         }
     } else {
         hasher.update(&[0]);
@@ -407,10 +496,17 @@ pub(crate) fn commit_turn<V: RoomVault>(
 }
 
 pub(crate) fn commit_turn_with_library_image<V: RoomVault>(
-    vault: &V, current: &RoomLog, user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+    vault: &V,
+    current: &RoomLog,
+    user: &str,
+    answer: &str,
+    library_image: Option<RoomPhotoIdentity>,
 ) -> Result<RoomLog, RoomFailure<V::Error>> {
     let next = next_turn(current, user, answer, library_image).map_err(RoomFailure::Invalid)?;
-    if vault.compare_and_swap(current.id(), Some(current.revision()), &next).map_err(RoomFailure::Vault)? {
+    if vault
+        .compare_and_swap(current.id(), Some(current.revision()), &next)
+        .map_err(RoomFailure::Vault)?
+    {
         Ok(next)
     } else {
         Err(RoomFailure::Conflict)
@@ -418,7 +514,10 @@ pub(crate) fn commit_turn_with_library_image<V: RoomVault>(
 }
 
 pub(crate) fn next_turn(
-    current: &RoomLog, user: &str, answer: &str, library_image: Option<RoomPhotoIdentity>,
+    current: &RoomLog,
+    user: &str,
+    answer: &str,
+    library_image: Option<RoomPhotoIdentity>,
 ) -> Result<RoomLog, InvalidRoom> {
     let turn = CompletedTurn::with_library_image(user, answer, library_image)?;
     let existing_bytes: usize = current
@@ -491,6 +590,53 @@ mod tests {
         assert!(RoomId::parse("session-123").is_err());
         assert!(RoomId::parse("uia-local-v1:../../x").is_err());
         assert!(RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").is_ok());
+    }
+
+    #[test]
+    fn uia_rooms_are_stable_and_differ_per_anchor_uia_and_segment() {
+        let anchor = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        let other = RoomId::parse("uia-local-v1:1123456789abcdef0123456789abcdef").unwrap();
+        let first = RoomId::for_uia(&anchor, "reader", 0).unwrap();
+        let second = RoomId::for_uia(&anchor, "reader", 1).unwrap();
+        assert_eq!(
+            first.as_str(),
+            "uia-local-v1:2c2b6cc4c4217afc91784b3a7a9ba463"
+        );
+        assert_eq!(
+            second.as_str(),
+            "uia-local-v1:b01c501fe86500ce868321908a18c2f8"
+        );
+        assert!(first != anchor);
+        assert!(RoomId::for_uia(&other, "reader", 0).unwrap() != first);
+        assert!(RoomId::for_uia(&anchor, "writer", 0).unwrap() != first);
+        assert!(RoomId::for_uia(&anchor, " reader", 0).unwrap() != first);
+    }
+
+    #[test]
+    fn uia_id_length_is_bounded() {
+        let anchor = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        for refused in [String::new(), "x".repeat(257)] {
+            assert!(matches!(
+                RoomId::for_uia(&anchor, &refused, 0),
+                Err(InvalidRoom::RoomId)
+            ));
+        }
+        assert!(RoomId::for_uia(&anchor, &"x".repeat(256), 0).is_ok());
+    }
+
+    #[test]
+    fn full_room_is_reported_before_the_largest_message_is_refused() {
+        let id = RoomId::parse("uia-local-v1:0123456789abcdef0123456789abcdef").unwrap();
+        let log = |turn: &CompletedTurn, count: usize| {
+            RoomLog::restore(id.clone(), count as u64, vec![turn.clone(); count]).unwrap()
+        };
+        let small = CompletedTurn::new("user", "answer").unwrap();
+        assert!(log(&small, 0).can_admit_max_message());
+        assert!(log(&small, 127).can_admit_max_message());
+        assert!(!log(&small, 128).can_admit_max_message());
+        let large = CompletedTurn::new(&"u".repeat(8192), &"a".repeat(16_384)).unwrap();
+        assert!(log(&large, 9).can_admit_max_message());
+        assert!(!log(&large, 10).can_admit_max_message());
     }
 
     #[test]

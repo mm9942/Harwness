@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -80,13 +81,16 @@ internal fun hasRoom(freeBytes: Long, sizeBytes: Long, haveBytes: Long): Boolean
     return freeBytes >= needed + StorageMarginBytes
 }
 
+/** A local partial-file failure; [textId] is its user text. */
+internal class PartialModelException(@StringRes val textId: Int) : IOException()
+
 /** Prepare resume before making a network request; a failed cleanup is not a fresh download. */
 internal fun initialPartialOffset(part: File, expectedBytes: Long): Long {
     if (!part.exists()) return 0L
-    if (!part.isFile) throw IOException("partial model is not a file")
+    if (!part.isFile) throw PartialModelException(R.string.l10n_models_partial_not_file)
     val offset = part.length()
     if (offset <= expectedBytes) return offset
-    if (!part.delete()) throw IOException("cannot remove oversized partial model")
+    if (!part.delete()) throw PartialModelException(R.string.l10n_models_partial_remove_failed)
     return 0L
 }
 
@@ -200,7 +204,7 @@ internal class ModelManager(private val store: ModelStore) {
         networkAllowed: () -> Boolean = { true },
     ): DownloadResult {
         if (!model.url.startsWith(AllowedUrlPrefix)) {
-            return DownloadResult.Failed("download address is not allowed")
+            return DownloadResult.Failed(store.displayText(R.string.l10n_models_address_not_allowed))
         }
         val size = model.sizeBytes.toLong()
         return withContext(Dispatchers.IO) {
@@ -218,15 +222,17 @@ internal class ModelManager(private val store: ModelStore) {
                         if (outcome != null) return@withLock outcome
                     }
                     if (part.length() != size) {
-                        return@withLock DownloadResult.Failed("download incomplete")
+                        return@withLock DownloadResult.Failed(store.displayText(R.string.l10n_models_download_incomplete))
                     }
                     verify(dir, model, onVerify)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: PartialModelException) {
+                    DownloadResult.Failed(store.displayText(e.textId))
                 } catch (e: IOException) {
-                    DownloadResult.Failed(e.message ?: "network error")
+                    DownloadResult.Failed(e.message ?: store.displayText(R.string.l10n_models_network_error))
                 } catch (_: SecurityException) {
-                    DownloadResult.Failed("model storage access denied")
+                    DownloadResult.Failed(store.displayText(R.string.l10n_models_storage_denied))
                 }
             }
         }
@@ -243,7 +249,7 @@ internal class ModelManager(private val store: ModelStore) {
         return try {
             DownloadResult.Done(finalizeModel(dir.path, model.id, progress))
         } catch (e: MobileException) {
-            val text = e.message ?: "model verification failed"
+            val text = e.message ?: store.displayText(R.string.l10n_models_verification_failed)
             if (text.contains(CancelledText)) DownloadResult.Cancelled else DownloadResult.Failed(text)
         }
     }
@@ -275,13 +281,13 @@ internal class ModelManager(private val store: ModelStore) {
                     if (linkedEtagMatches(connection.getHeaderField("X-Linked-Etag"), model.sha256) == false ||
                         linkedSizeMatches(connection.getHeaderField("X-Linked-Size"), size) == false
                     ) {
-                        return DownloadResult.Failed("server file does not match the catalog")
+                        return DownloadResult.Failed(store.displayText(R.string.l10n_models_server_file_mismatch))
                     }
                 }
                 if (isRedirect(status)) {
                     val next = resolveRedirect(current, connection.getHeaderField("Location"))
-                        ?: return DownloadResult.Failed("redirect is not allowed")
-                    if (hops >= MaxRedirects) return DownloadResult.Failed("too many redirects")
+                        ?: return DownloadResult.Failed(store.displayText(R.string.l10n_models_redirect_not_allowed))
+                    if (hops >= MaxRedirects) return DownloadResult.Failed(store.displayText(R.string.l10n_models_too_many_redirects))
                     hops += 1
                     current = next
                     continue
@@ -291,12 +297,12 @@ internal class ModelManager(private val store: ModelStore) {
                     ResumeDecision.Append -> true
                     ResumeDecision.Restart -> false
                     ResumeDecision.Complete -> return null
-                    ResumeDecision.Fail -> return DownloadResult.Failed("server answered HTTP $status")
+                    ResumeDecision.Fail -> return DownloadResult.Failed(store.displayText(R.string.l10n_models_server_http, status))
                 }
                 if (status == 200) {
                     val length = connection.getHeaderField("Content-Length")?.trim()?.toLongOrNull()
                     if (length != null && length != size) {
-                        return DownloadResult.Failed("server size does not match the catalog")
+                        return DownloadResult.Failed(store.displayText(R.string.l10n_models_server_size_mismatch))
                     }
                 }
                 return copyBody(connection, part, append, offset, size, onProgress, networkAllowed)

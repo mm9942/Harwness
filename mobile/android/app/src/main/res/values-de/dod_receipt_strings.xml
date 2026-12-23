@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_receipt_unavailable">Es konnte nicht geprüft werden, was mit deiner Antwort passiert ist. Sie ist weiter unbestätigt und wird nicht erneut gesendet.</string>
+</resources>

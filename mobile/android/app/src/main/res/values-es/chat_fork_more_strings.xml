@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_fork_unavailable">El archivo de la conversación no está disponible.</string>
+    <string name="chat_fork_identify">Para editar o regenerar, carga el mensaje exacto en un servidor que permita editar el historial.</string>
+    <string name="chat_fork_images">Las imágenes de versiones anteriores requieren una conexión verificada al archivo.</string>
+    <string name="chat_fork_loading">Espera a que se cargue el chat y vuelve a intentar la bifurcación.</string>
+    <string name="chat_fork_failed">Bifurcación sin confirmar. %1$s</string>
+    <string name="chat_fork_read_error">No se ha podido verificar por completo la versión anterior mostrada.</string>
+    <string name="chat_fork_mismatch">Este servidor no ha podido confirmar la versión anterior mostrada.</string>
+    <string name="chat_fork_disconnected">Al volver a conectar, abre la misma bifurcación para comprobar el resultado.</string>
+    <string name="chat_fork_stream">%1$s · Recibiendo respuesta</string>
+    <string name="live_change_confirm">Confirmar cambio</string>
+    <string name="live_browser_missing">No hay ningún navegador disponible.</string>
+    <string name="live_usage_failed">Android no ha podido abrir los ajustes de uso de ChatGPT.</string>
+</resources>

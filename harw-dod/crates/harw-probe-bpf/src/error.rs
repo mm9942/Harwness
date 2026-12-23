@@ -72,7 +72,9 @@
 //! # Inhaltsfreiheit
 //! [`ProbeError::BpfLoad`] und [`ProbeError::Sensor`] sind inhaltsfrei
 //! (delegieren an `harw_dod_bpf::BpfError` bzw. `harw_dod_cap::SensorError`,
-//! die es selbst sind). Die übrigen Varianten tragen genau so viel Kontext
+//! die es selbst sind). Ein gescheiterter Lade- oder Anheftschritt nennt
+//! dabei Programm (`exec`, `exit`, `tcp v4`, `tcp v6`), Schritt und
+//! Systemfehlernummer, aber weder Pfad noch Verifier-Ausgabe. Die übrigen Varianten tragen genau so viel Kontext
 //! wie `harw-probe-fs::error::ProbeError::SentinelConnectFailed` (den vom
 //! Betreiber selbst konfigurierten Socket-Pfad) — kein Dateiinhalt, kein vom
 //! Host gelesenes Geheimnis, kein Rohereignisbyte.
@@ -195,8 +197,9 @@ pub enum ProbeError {
     ///   inhaltsfreie Ladefehler (z. B. `AttachCapabilitiesUnavailable`/
     ///   `CapabilityUnavailable` auf einem Host ohne die nötigen Fähigkeiten,
     ///   `InvalidProgramContract` für einen nicht vertragsgemäßen Objektsatz,
-    ///   `Io`/`ProgramLoadFailed` für Lese- bzw. Lade-/Anheftfehler). Über
-    ///   `std::error::Error::source()` verlinkt.
+    ///   `Io` für Lesefehler, `ProgramStepFailed` mit Programm, Schritt und
+    ///   Systemfehlernummer für einen gescheiterten Lade-, Anheft- oder
+    ///   Ringpuffer-Schritt). Über `std::error::Error::source()` verlinkt.
     BpfLoad(harw_dod_bpf::BpfError),
 
     /// Der Verbindungsaufbau zum Sentinel-Socket ist gescheitert.
@@ -381,6 +384,23 @@ mod tests {
     #[test]
     fn test_bpf_load_error_source_links_to_underlying_bpf_error() {
         let err = ProbeError::BpfLoad(harw_dod_bpf::BpfError::MalformedEvent);
+        assert!(std::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn test_bpf_load_names_the_failing_program_step_and_error_number() {
+        let err = ProbeError::BpfLoad(harw_dod_bpf::BpfError::ProgramStepFailed(
+            harw_dod_bpf::BpfStepFailure {
+                program: harw_dod_bpf::BpfProgramLabel::Exec,
+                step: harw_dod_bpf::BpfLoadStep::Attach,
+                errno: Some(13),
+            },
+        ));
+        assert_eq!(
+            err.to_string(),
+            "failed to load a bpf program: bpf program exec failed at step attach: system error number 13"
+        );
+        assert!(!err.to_string().contains('/'));
         assert!(std::error::Error::source(&err).is_some());
     }
 

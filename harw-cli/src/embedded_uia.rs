@@ -18,20 +18,56 @@
 //! 5. stores the agent ([`embedded_uia`]) and runs the normal harw
 //!    ([`crate::main_entry`]).
 //!
-//! # Not yet wired (wave 3)
-//! The runtime still selects the root through `active_uia_definition`. Wave
-//! 3 makes the root selection (`harw-runtime`, `resolve_active_uia`) prefer
-//! [`embedded_uia`] when it is set. Until then the embedded agent is
-//! verified and available, and the independent home is fully in effect.
+//! Network deployments have their own entry before any local fallback.
+//! A gateway installs its UIA only once the real publishers are ready.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
-use harw_agent_artifact::Artifact;
+use harw_agent_artifact::{Artifact, TransportProfile};
 use harw_agent_dsl::ir_v2::AgentIr;
 use harw_agent_dsl::roles::AgentRoleId;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "eop-client",
+        feature = "eop-client-gateway",
+        feature = "eop-dual-plane"
+    )
+))]
+pub(crate) mod profiled;
+
+/// Existing unprofiled processes have no additional deployment fence.
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn gateway_mounted() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
+    return profiled::gateway_mounted();
+    #[cfg(not(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    )))]
+    true
+}
+
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn gateway_selected() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
+    return profiled::gateway_profile().is_some();
+    #[cfg(not(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    )))]
+    false
+}
 
 /// Which home a personalized harw uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +85,8 @@ pub struct EmbeddedUia {
     pub artifact: Artifact,
     /// Its IR.
     pub ir: AgentIr,
+    /// Transport requirement carried by the verified bundle.
+    pub transport: Option<harw_agent_artifact::TransportManifest>,
 }
 
 static EMBEDDED: OnceLock<EmbeddedUia> = OnceLock::new();
@@ -68,15 +106,21 @@ pub fn verify_embedded(bytes: &[u8]) -> Result<EmbeddedUia, String> {
         Artifact::from_bytes(bytes).map_err(|error| format!("embedded agent artifact: {error}"))?;
     let bundle = harw_agent_artifact::Bundle::from_artifact(&artifact)
         .map_err(|error| format!("embedded agent artifact layout: {error}"))?;
-    let ir: AgentIr = serde_json::from_value(bundle.header.ir)
-        .map_err(|error| format!("embedded agent header: {error}"))?;
+    let transport = bundle.header.transport;
+    let agent = harw_runtime::EmbeddedAgent::from_bundle(bundle, &artifact)
+        .map_err(|error| format!("embedded agent artifact: {error}"))?;
+    let ir = agent.root_ir().clone();
     if ir.role != AgentRoleId::UserInterface {
         return Err(format!(
             "the embedded agent {} is no user-interface agent",
             ir.id
         ));
     }
-    Ok(EmbeddedUia { artifact, ir })
+    Ok(EmbeddedUia {
+        artifact,
+        ir,
+        transport,
+    })
 }
 
 /// Entry of a personalized harw (see module docs).
@@ -89,7 +133,52 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
             return ExitCode::from(2);
         }
     };
-    if let HomeChoice::Named(name) = home {
+    let selected = match harw_runtime::deployment::selected_deployed_transport(embedded.transport) {
+        Ok(selected) => selected,
+        Err(error) => {
+            eprintln!("harw: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(
+        profile @ (TransportProfile::Client
+        | TransportProfile::ClientGateway
+        | TransportProfile::DualPlane),
+    ) = selected
+    {
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        ))]
+        let result = profiled::run(embedded, home, profile);
+        #[cfg(not(all(
+            target_os = "linux",
+            any(
+                feature = "eop-client",
+                feature = "eop-client-gateway",
+                feature = "eop-dual-plane"
+            )
+        )))]
+        let result: Result<(), String> = Err(format!("native {profile} deployment unavailable"));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if let Err(error) =
+        harw_runtime::deployment::admit_local_embedded_transport(embedded.transport, selected)
+    {
+        eprintln!("harw: {error}");
+        return ExitCode::from(2);
+    }
+    let named_home = if let HomeChoice::Named(name) = home {
         let path = match harw_home::set_named_home(name) {
             Ok(path) => path,
             Err(error) => {
@@ -97,14 +186,20 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
                 return ExitCode::from(2);
             }
         };
-        let interactive = std::io::stdin().is_terminal();
-        first_start(&path, interactive, &mut stdin_answer);
-        if let Ok(cwd) = std::env::current_dir() {
-            first_project_use(&path, &cwd, interactive, &mut stdin_answer);
-        }
-    }
+        Some(path)
+    } else {
+        None
+    };
     let _ = EMBEDDED.set(embedded);
-    crate::main_entry()
+    crate::main_entry_with_first_use(move || {
+        if let Some(path) = named_home {
+            let interactive = std::io::stdin().is_terminal();
+            first_start(&path, interactive, &mut stdin_answer);
+            if let Ok(cwd) = std::env::current_dir() {
+                first_project_use(&path, &cwd, interactive, &mut stdin_answer);
+            }
+        }
+    })
 }
 
 /// Asks a yes/no question on the terminal (default no).

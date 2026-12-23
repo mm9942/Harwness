@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Inbox: what was found -->
+    <string name="dod_question_found_title">A program connected to this computer itself</string>
+    <string name="dod_question_found_meaning">The address belongs to the monitored computer but is not on the allowed list. This can be harmless, for example with a local service.</string>
+    <string name="dod_question_section">Open questions</string>
+    <string name="dod_question_asked">Asked</string>
+    <string name="dod_question_until">Answers count until</string>
+    <string name="dod_question_valid_until">Valid until</string>
+    <string name="dod_question_until_soon">in less than a minute</string>
+    <string name="dod_question_severity">Severity</string>
+    <string name="dod_question_source">Where it comes from</string>
+    <string name="dod_question_confirm_hint">You confirm every answer before it is sent.</string>
+    <!-- Inbox: what an answer does -->
+    <string name="dod_question_effect_allow">This occurrence is not checked further. The same question may stay away while the server recognises the same activity. No access is granted and no permanent exception is made. The report and its severity stay.</string>
+    <string name="dod_question_effect_low">Your answer is recorded as minor. This occurrence is not checked further. The report and its severity stay.</string>
+    <string name="dod_question_effect_normal">The case goes to the normal automatic check. It may have to wait, or may not take place if the check is at its limit or not running.</string>
+    <!-- Inbox: why a question cannot be answered now -->
+    <string name="dod_question_block_stopped">The server has stopped checking reports, so answers are not possible now.</string>
+    <string name="dod_question_block_no_inbox">The questions could not be read.</string>
+    <string name="dod_question_block_unverified">The security data could not be confirmed. Answers are not possible now.</string>
+    <string name="dod_question_block_no_right">This phone may only read here, or its right to answer could not be confirmed.</string>
+    <string name="dod_question_block_stale">The sensor data is out of date. Answers are possible again once new data arrives.</string>
+    <string name="dod_question_block_delayed">The server is behind with its check. Answers are possible again once it has caught up.</string>
+    <string name="dod_question_block_gap">The list of questions has changed. Go to the first page.</string>
+    <string name="dod_question_block_reloading">Being refreshed. You can answer in a moment.</string>
+    <string name="dod_question_block_busy">Another answer is being sent or checked.</string>
+    <string name="dod_question_block_expired">The time to answer has passed.</string>
+    <string name="dod_question_block_unconfirmed">An answer to this question was sent, but it is not confirmed. Check it below.</string>
+    <string name="dod_question_block_answered">You have already answered this question.</string>
+    <string name="dod_question_block_not_loaded">Checking whether you have already answered.</string>
+    <string name="dod_question_block_read_failed">The saved answers on this phone could not be read.</string>
+    <!-- Inbox: a server that only reports -->
+    <string name="dod_question_notify_only">This server only reports. It asks no questions. Reports are still recorded; you find them under Findings.</string>
+    <string name="dod_question_notify_no_model">No model is set up for the automatic check, so this server asks no questions. Reports are still recorded; you find them under Findings.</string>
+    <string name="dod_question_notify_no_route">The connection for the automatic check is not available, so this server asks no questions. Reports are still recorded; you find them under Findings.</string>
+    <!-- Inbox: nothing to show -->
+    <string name="dod_question_empty_none">No open questions</string>
+    <string name="dod_question_empty_unavailable">Questions are not available</string>
+    <string name="dod_question_empty_page">No questions on this page</string>
+    <string name="dod_question_empty_page_text">Go to the first page to see whether other questions are open.</string>
+    <string name="dod_question_empty_page_more">The server reports open questions, but none are listed here.</string>
+    <string name="dod_question_empty_delayed">The list may be out of date</string>
+    <string name="dod_question_empty_delayed_text">The server is behind with its check. New questions may be missing here.</string>
+    <!-- Inbox: answers on their way -->
+    <string name="dod_question_unconfirmed_text">Your answer may or may not have reached the server. Check this before you do anything else.</string>
+    <string name="dod_question_your_answer">Your answer: %1$s</string>
+    <!-- Decisions: answers of this phone -->
+    <string name="dod_decision_answers_section">Your answers</string>
+    <string name="dod_decision_answers_note">Only recent answers from this phone are listed. Answers from other devices are not shown here.</string>
+    <string name="dod_decision_answers_missing">Your answers could not be read.</string>
+    <string name="dod_decision_answers_none">There are no recent answers from this phone.</string>
+    <string name="dod_decision_by">Decided by</string>
+    <string name="dod_decision_by_this_phone">You, with this phone</string>
+    <string name="dod_decision_when">When</string>
+    <string name="dod_decision_effect">Effect</string>
+    <string name="dod_decision_disposition_skipped">Not checked further.</string>
+    <string name="dod_decision_disposition_queued">Waiting for the automatic check. It is not finished.</string>
+    <string name="dod_decision_disposition_not_queued">The answer was saved, but the automatic check did not take the case.</string>
+    <!-- Decisions: protection actions -->
+    <string name="dod_decision_actions_section">Protection actions</string>
+    <string name="dod_decision_actions_missing">The server supplied no record of protection actions.</string>
+    <string name="dod_decision_actions_invalid">The record of protection actions could not be checked, so nothing is shown.</string>
+    <string name="dod_decision_actions_stale">This record is out of date. Later actions are not shown here.</string>
+    <string name="dod_decision_actions_written">Record written</string>
+    <string name="dod_decision_actions_truncated">The record is not complete. Older actions may be missing.</string>
+    <string name="dod_decision_actions_empty">The record contains no actions.</string>
+    <string name="dod_decision_actions_state">The record shows what was done earlier. It does not prove what is in effect now.</string>
+    <string name="dod_decision_actions_nobody">The record does not say who ordered it.</string>
+    <string name="dod_decision_action_freeze">Pause programs</string>
+    <string name="dod_decision_action_thaw">Let paused programs continue</string>
+    <string name="dod_decision_action_isolate">Cut the network access of programs</string>
+    <string name="dod_decision_action_lift">Restore the network access of programs</string>
+    <string name="dod_decision_action_end">End programs</string>
+    <string name="dod_decision_result">Result</string>
+    <string name="dod_decision_outcome_denied">Refused. The action was not carried out.</string>
+    <string name="dod_decision_outcome_frozen">Confirmed: the programs were paused.</string>
+    <string name="dod_decision_outcome_thawed">Confirmed: the programs were no longer paused.</string>
+    <string name="dod_decision_outcome_unobserved">Carried out, but the result was not observed.</string>
+    <string name="dod_decision_outcome_failure">The action failed.</string>
+    <string name="dod_decision_outcome_no_effect">The action had no effect.</string>
+    <string name="dod_decision_outcome_unresolved">It is not known whether this worked.</string>
+    <string name="dod_decision_outcome_retired">It is not known whether this worked. The approval for it is no longer valid.</string>
+    <string name="dod_decision_outcome_isolated">Confirmed: the network access was cut.</string>
+    <string name="dod_decision_outcome_lifted">Confirmed: the network block was gone.</string>
+    <string name="dod_decision_outcome_ended">Confirmed: none of the programs were running any more.</string>
+    <!-- Decisions: suggestions of the automatic check -->
+    <string name="dod_decision_suggestions_section">Suggestions of the automatic check</string>
+    <string name="dod_decision_suggestion_only">Suggestion only. It changes nothing by itself.</string>
+    <string name="dod_decision_suggestions_missing">The server supplied no list of suggestions.</string>
+    <string name="dod_decision_suggestions_invalid">The suggestions could not be read or checked, so none are shown.</string>
+    <string name="dod_decision_suggestions_count">Shown here: %1$d · Stored on the server: %2$s</string>
+    <string name="dod_decision_suggestions_changed">The list of suggestions has changed. Go back to the newest ones.</string>
+    <string name="dod_decision_suggestions_newest">Newest suggestions</string>
+    <string name="dod_decision_suggestions_older">Older suggestions</string>
+    <string name="dod_decision_suggestions_none">There are no stored suggestions. The automatic check may not be running.</string>
+    <string name="dod_decision_rating_benign">Probably harmless</string>
+    <string name="dod_decision_rating_suspicious">Unusual, but not clear</string>
+    <string name="dod_decision_rating_confirmed">Rated as a security incident</string>
+    <string name="dod_decision_rating_unknown">The rating is not known</string>
+    <string name="dod_decision_step">Suggested step</string>
+    <string name="dod_decision_step_none">No step suggested</string>
+    <string name="dod_decision_step_monitor">Keep watching</string>
+    <string name="dod_decision_step_escalate">Take it more seriously and decide what to do</string>
+    <string name="dod_decision_step_contain">Limit it, for example by pausing the program</string>
+    <string name="dod_decision_model">Assessed by the model</string>
+    <!-- Decisions: history of reports -->
+    <string name="dod_decision_events_section">What happened to reports</string>
+    <string name="dod_decision_events_missing">The server supplied no history of reports, or it could not be read.</string>
+    <string name="dod_decision_events_none">No entries on this page.</string>
+    <string name="dod_decision_event_started">The automatic check was started.</string>
+    <string name="dod_decision_event_interrupted">The result of an earlier check is not known.</string>
+    <string name="dod_decision_event_normal">An answer asked for the normal check, although there already was a suggestion.</string>
+    <string name="dod_decision_event_recorded">An entry was recorded.</string>
+    <string name="dod_decision_closed_section">Reports the server has finished with</string>
+    <string name="dod_decision_closed_similar">Assessed together with a similar report.</string>
+</resources>

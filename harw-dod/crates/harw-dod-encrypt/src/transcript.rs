@@ -22,11 +22,16 @@
 //! fields; there is no constructor from raw bytes. That is what keeps a
 //! signing key from becoming a signing oracle: whatever a caller asks to be
 //! signed is framed by the key's own purpose.
+//!
+//! # Fixed inputs of the endpoint protocol
+//! Endpoint credentials, sealed messages and their receipts predate these key
+//! purposes and keep their own signature inputs. [`endpoint_transcript_purpose`]
+//! recognizes exactly those three forms, each with a fixed length.
 
 use crate::error::EncryptError;
 use crate::frame::{SecureFrameHeader, UnixMillis};
 use crate::names::NodeId;
-use crate::purpose::SignPurpose;
+use crate::purpose::{HarwKeyPurpose, SignPurpose};
 
 /// Leading magic of every transcript.
 pub const TRANSCRIPT_MAGIC: [u8; 8] = *b"HARWSIG\0";
@@ -65,6 +70,57 @@ pub const CGK1_VERIFY_OVERHEAD: usize = 4 + 1 + 4 + 4 + MAX_KMS_SIGNATURE_LEN;
 /// [`crate::cg::HarwUsageAuthorizer`]. Secure frames with a large
 /// ciphertext must be signed locally, not through the KMS.
 pub const MAX_SIGNABLE_TRANSCRIPT_LEN: usize = CG_SIGN_BODY_LIMIT - CGK1_VERIFY_OVERHEAD;
+
+/// Signature input of an endpoint credential: domain and body digest.
+const ENDPOINT_ISSUER_DOMAIN: &[u8] = b"harw:endpoint-credential:issuer:blake3-256:v1\0";
+/// Signature input of a sealed message: domain, header, envelope length and
+/// envelope digest.
+const SEALED_CONTROL_DOMAIN: &[u8] = b"harw:sealed-control:signature:blake3-256:v1\0";
+/// Signature input of a terminal receipt: domain and body digest.
+const SEALED_RECEIPT_DOMAIN: &[u8] = b"harw:sealed-child-info:terminal-receipt:blake3-256:v1\0";
+/// Magic `HWE1`, version `0x0001` and profile `0x0201` of a sealed header.
+const SEALED_CONTROL_PREFIX: &[u8] = b"HWE1\x00\x01\x02\x01";
+const SEALED_CONTROL_HEADER_LEN: usize = 149;
+const ENDPOINT_DIGEST_LEN: usize = 32;
+
+/// The key purpose that may sign `message`, if it is one of the fixed
+/// signature inputs of the endpoint protocol; `None` for anything else,
+/// including a truncated or extended input.
+///
+/// The direct endpoint proof (`harw.agent-internal.endpoint-proof/v1`) is not
+/// one of them: it carries a payload of free length.
+#[must_use]
+pub fn endpoint_transcript_purpose(message: &[u8]) -> Option<HarwKeyPurpose> {
+    let is_digest_of = |domain: &[u8]| {
+        message
+            .strip_prefix(domain)
+            .is_some_and(|digest| digest.len() == ENDPOINT_DIGEST_LEN)
+    };
+    if is_digest_of(ENDPOINT_ISSUER_DOMAIN) {
+        Some(HarwKeyPurpose::EndpointCredentialIssuer)
+    } else if is_digest_of(SEALED_RECEIPT_DOMAIN) || is_sealed_control(message) == Some(true) {
+        Some(HarwKeyPurpose::SealedMessageSigning)
+    } else {
+        None
+    }
+}
+
+/// Whether `message` is the complete signature input of a sealed message.
+/// `None` if it is too short or has another domain.
+fn is_sealed_control(message: &[u8]) -> Option<bool> {
+    let mut r = Cursor {
+        rest: message.strip_prefix(SEALED_CONTROL_DOMAIN)?,
+    };
+    let header = r.take(SEALED_CONTROL_HEADER_LEN)?;
+    let envelope_len = r.u32()?;
+    r.take(ENDPOINT_DIGEST_LEN)?;
+    Some(
+        r.rest.is_empty()
+            && envelope_len != 0
+            && header.starts_with(SEALED_CONTROL_PREFIX)
+            && header.ends_with(&envelope_len.to_be_bytes()),
+    )
+}
 
 /// A canonical transcript ready to be signed or verified.
 #[derive(Debug, Clone, PartialEq, Eq)]

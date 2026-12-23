@@ -1,4 +1,5 @@
-//! `/agent` — Child-Agent-Management (list/stop/budget gegen `ManagedAgentSpawner`).
+//! `/agent` — Child-Agent-Management (list/stop/budget/grants/revoke gegen
+//! `ManagedAgentSpawner`).
 //!
 //! # Verantwortungsbereich
 //! Implementiert die `agent`-Operation gemäß Harwness Plan v2.
@@ -8,7 +9,7 @@
 //!
 //! # Schlüsseltypen
 //! - [`AgentArgs`] — deserialisierbare Eingabe-Argumente mit typisierten Feldern
-//!   für Action (`list`, `stop`, `budget`), optionalem Ziel-Agent-ID und
+//!   für Action (`list`, `stop`, `budget`, `grants`, `revoke`), optionalem Ziel-Agent-ID und
 //!   optionalem Wert (z. B. Budget-Grenze).
 //! - `AgentOperation` — vom `#[operation]`-Makro erzeugter Implementations-Struct.
 //!
@@ -30,13 +31,26 @@
 //! Eine Budget-*Anpassung* (`/agent budget <id> <wert>`) bietet der Controller
 //! nicht an; sie bleibt fail-closed [`OpError::NotAvailable`].
 //!
+//! `grants` zeigt die befristeten Weitergaberechte, die diese Sitzung
+//! Orchestratoren unter sich gegeben hat, und deren offene Bitten; `revoke`
+//! nimmt ein solches Recht zurück oder lehnt eine Bitte ab. Beide sehen nur
+//! den eigenen Baum: eine fremde, eine beendete und eine unbekannte Kennung
+//! ergeben dieselbe [`OpError::NotAvailable`]-Meldung. Einen Befehl zum Geben
+//! gibt es nicht: das tut die Assistentin mit `agent.grant`, nach Rückfrage.
+//!
 //! `use` braucht keinen Spawner: `/agent use <name>` prüft den Namen gegen
 //! die eingebauten Rollen (`harw_registry_defaults::role_names::ALL`) und die
-//! konfigurierten Agentendefinitionen und verankert ihn über
+//! konfigurierten Agentendefinitionen (volle ID oder der Kurzname aus
+//! `/agent defs`) und verankert die aufgelöste ID über
 //! [`crate::config_util::SelectionPersistence::persist_active_agent`] als
 //! `active_agent_definition` in der Profil-`config.toml`;
 //! `/agent use --clear` entfernt den Eintrag. Beides gilt ab der nächsten
-//! Sitzung.
+//! Sitzung. Eine eigene Definition, die der Agent-Roster
+//! ([`harw_registry_defaults::AgentRoster`]) nicht aufnimmt, lehnt `use`
+//! sofort mit dem Grund des Rosters ab, weil die nächste Sitzung sie nicht
+//! starten würde; die gespeicherte Auswahl bleibt dann unverändert.
+//! Geklemmte Definitionen sind aufgenommen. Lässt sich der Roster nicht
+//! bauen, sagt die Ausgabe, dass erst der Sitzungsstart die Aufnahme prüft.
 //!
 //! # Beispiel
 //! ```rust,no_run
@@ -66,12 +80,16 @@ use harw_operations::{OpContext, OpError, OpOutput};
 ///
 /// # Felder
 /// - `action` (`Option<String>`): Token 0 — Sub-Kommando. Gültige Werte:
-///   `"list"` (Standard), `"stop"`, `"budget"`, `"use"`. `None` wird intern als `"list"` behandelt.
+///   `"list"` (Standard), `"stop"`, `"budget"`, `"grants"`, `"revoke"`, `"use"`.
+///   `None` wird intern als `"list"` behandelt.
 /// - `target` (`Option<String>`): Token 1 — Ziel-Agent-ID (z. B. `"abc-42"`),
-///   bei `use` der Agentenname oder `--clear`.
-///   Relevant für `stop`, `budget` und `use`; bei `list` ignoriert.
+///   bei `use` der Agentenname oder `--clear`, bei `revoke` die Kennung eines
+///   befristeten Rechts oder einer offenen Bitte.
+///   Relevant für `stop`, `budget`, `revoke` und `use`; bei `list` und `grants` ignoriert.
 /// - `value` (`Option<String>`): Token 2 — dritter Parameter (z. B. Budget-Grenze).
-///   Relevant für `budget`; bei `list` und `stop` ignoriert.
+///   Relevant für `budget`; bei `list`, `stop` und `grants` ignoriert.
+/// - `rest` (`Option<String>`): alle Token ab Token 1; bei `revoke` ist alles nach
+///   der Kennung die Begründung für den Orchestrator.
 ///
 /// # Verfügbarkeit
 /// Die Sub-Kommandos werden gegen den in [`OpContext`] registrierten
@@ -91,7 +109,8 @@ use harw_operations::{OpContext, OpError, OpOutput};
 /// ```
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
 pub struct AgentArgs {
-    /// Sub-Kommando: `"list"` (Standard), `"stop"`, `"budget"`, `"use"`. Token 0.
+    /// Sub-Kommando: `"list"` (Standard), `"stop"`, `"budget"`, `"grants"`,
+    /// `"revoke"`, `"use"`. Token 0.
     #[serde(default)]
     #[raw(first)]
     pub action: Option<String>,
@@ -119,7 +138,9 @@ pub struct AgentArgs {
 /// `stop` akzeptiert einen Knoten aus deren Teilbaum und lässt die rekursive
 /// Abbruchwirkung beim Controller. `budget` zeigt Limits, Budget-Deckel und
 /// Live-Verbrauch für den gesamten Teilbaum oder — mit `target` — für genau
-/// einen besessenen Knoten. Fehlt der Dienst, bleibt die Operation
+/// einen besessenen Knoten. `grants` zeigt befristete Rechte und offene
+/// Bitten dieses Baums, `revoke` beendet eines davon. Fehlt der Dienst, bleibt
+/// die Operation
 /// fail-closed mit [`OpError::NotAvailable`]. `use` wählt ohne Spawner die
 /// Wurzel-Agentendefinition für künftige Sitzungen (siehe [`agent_use`]).
 ///
@@ -138,9 +159,11 @@ pub struct AgentArgs {
 ///
 /// # Fehler
 /// - [`OpError::InvalidArguments`]: `json_args` nicht deserialisierbar (Makro),
-///   unbekannte Action, `stop` ohne Ziel oder ein Ziel ohne aktiven Record.
+///   unbekannte Action, `stop` oder `revoke` ohne Ziel oder ein Ziel ohne
+///   aktiven Record.
 /// - [`OpError::NotAvailable`]: kein Spawner registriert, Ziel außerhalb des
-///   eigenen Teilbaums oder eine angefragte Budget-Anpassung (`value`).
+///   eigenen Teilbaums, eine angefragte Budget-Anpassung (`value`) oder bei
+///   `revoke` eine Kennung, zu der es hier nichts Offenes gibt.
 ///
 /// # Nebenläufigkeit
 /// Die Operation selbst ist zustandslos; der Spawner nimmt nur kurz seine
@@ -152,7 +175,7 @@ pub struct AgentArgs {
 /// ```
 #[operation(
     name = "agent",
-    summary = "Child-Agent-Management: list/stop/budget gegen den registrierten ManagedAgentSpawner; use wählt den Wurzel-Agenten ab der nächsten Sitzung.",
+    summary = "Child-Agent-Management: list/stop/budget gegen den registrierten ManagedAgentSpawner; grants/revoke zeigen und beenden befristete Rechte; use wählt den Wurzel-Agenten ab der nächsten Sitzung.",
     domain = "agents",
     permission = "operator",
     command(path = "/agent", visibility = "channel_parity", busy = "immediate")
@@ -268,10 +291,142 @@ async fn agent(ctx: &OpContext, args: AgentArgs) -> Result<OpOutput, OpError> {
                 jiff::Timestamp::now(),
             )))
         }
+        "grants" => {
+            use harw_extension_api::AgentSpawner as _;
+
+            Ok(OpOutput::from(format_grants(
+                &spawner.grant_view(ctx.session_id()),
+            )))
+        }
+        "revoke" => {
+            let Some(target) = args.target.as_deref().filter(|id| !id.trim().is_empty()) else {
+                return Err(OpError::InvalidArguments(
+                    "action 'revoke' requires the id of a temporary right or of an open request"
+                        .to_owned(),
+                ));
+            };
+            let explanation = args
+                .rest
+                .as_deref()
+                .and_then(|rest| rest.strip_prefix(target))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            // Die Meldung des Controllers nennt die Kennung nicht und ist für
+            // fremde, beendete und unbekannte gleich.
+            let ended = spawner
+                .revoke_grant(ctx.session_id(), target.trim(), explanation)
+                .map_err(|error| OpError::NotAvailable(error.message))?;
+            Ok(OpOutput::from(format!(
+                "Beendet. Abgebrochene Worker: {}.",
+                ended.cancelled.len()
+            )))
+        }
         unknown => Err(OpError::InvalidArguments(format!(
             "unknown /agent action '{unknown}'"
         ))),
     }
+}
+
+/// Höchstlänge eines gezeigten Namens. Ein Zielname in einer Bitte kann von
+/// einem Modell stammen.
+const GRANT_NAME_MAX_CHARS: usize = 128;
+
+/// Die Ausgabe von `/agent grants`: geltende Rechte und offene Bitten.
+///
+/// # Beschreibung
+/// Eine fehlende Grenze heißt „bis der Lauf endet“ und wird nie als 0
+/// gezeigt; Restzeit wird auf volle Minuten aufgerundet. Entschiedene Bitten
+/// fehlen.
+fn format_grants(view: &harw_extension_api::GrantView) -> String {
+    let shown = |name: &str| harw_untrusted_text::escape_line(name, GRANT_NAME_MAX_CHARS);
+    let names = |list: &std::collections::BTreeSet<String>| {
+        list.iter()
+            .map(|name| shown(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let permissions = |list: &std::collections::BTreeSet<harw_authority::Permission>| {
+        list.iter()
+            .map(|permission| format!("{permission:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let requests: Vec<_> = view
+        .requests
+        .iter()
+        .filter(|request| request.state == harw_extension_api::RightRequestState::Open)
+        .collect();
+    if view.rights.is_empty() && requests.is_empty() {
+        return "Keine befristeten Rechte und keine offenen Bitten.".to_owned();
+    }
+    let mut lines = Vec::new();
+    // Leere Listen fallen weg, außer sie bedeuten etwas.
+    let push = |lines: &mut Vec<String>, label: &str, value: String| {
+        if !value.is_empty() {
+            lines.push(format!("  {label}: {value}"));
+        }
+    };
+    if !view.rights.is_empty() {
+        lines.push(format!("{} befristete(s) Recht(e):", view.rights.len()));
+    }
+    for right in &view.rights {
+        lines.push(format!(
+            "- {} für {} ({}){}",
+            right.id,
+            shown(&right.receiver_role),
+            right.receiver,
+            if right.in_transit {
+                ", nur durchgereicht"
+            } else {
+                ""
+            }
+        ));
+        let workers = if right.workers.is_empty() {
+            "jeder, den er starten darf".to_owned()
+        } else {
+            names(&right.workers)
+        };
+        push(&mut lines, "Worker", workers);
+        push(&mut lines, "neu erlaubte Worker", names(&right.targets));
+        push(&mut lines, "Werkzeuge", names(&right.tools));
+        push(&mut lines, "Rechte", permissions(&right.permissions));
+        push(&mut lines, "Hosts", names(&right.hosts));
+        let starts = right.uses_left.map_or_else(
+            || "beliebig viele, bis der Lauf endet".to_owned(),
+            |uses| uses.to_string(),
+        );
+        push(&mut lines, "übrige Starts", starts);
+        let time = right.seconds_left.map_or_else(
+            || "bis der Lauf endet".to_owned(),
+            |seconds| format!("{} min", seconds.div_ceil(60)),
+        );
+        push(&mut lines, "übrige Zeit", time);
+    }
+    if !requests.is_empty() {
+        lines.push(format!("{} offene Bitte(n):", requests.len()));
+    }
+    for request in requests {
+        lines.push(format!(
+            "- {} von {} ({}), {}",
+            request.id,
+            shown(&request.role),
+            request.session,
+            if request.asked {
+                "erbeten"
+            } else {
+                "nur vermerkt"
+            }
+        ));
+        push(&mut lines, "Ziel", shown(&request.missing.target));
+        push(&mut lines, "Werkzeuge", names(&request.missing.tools));
+        push(
+            &mut lines,
+            "Rechte",
+            permissions(&request.missing.permissions),
+        );
+    }
+    lines.push("Beenden oder ablehnen: /agent revoke <id> [Begründung]".to_owned());
+    lines.join("\n")
 }
 
 /// Die Token eines Compiler-Befehls: Action plus alle weiteren Token.
@@ -609,14 +764,21 @@ const AGENT_USE_USAGE: &str = "/agent use <name> | /agent use --clear";
 ///
 /// # Beschreibung
 /// Mit `--clear` wird `active_agent_definition` aus der Profil-`config.toml`
-/// entfernt. Sonst wird `name` gegen die konfigurierten Agentendefinitionen
-/// (`ConfigAgents::executable_agents`, Vorrang) und die eingebauten Rollen
-/// geprüft ([`validate_root_agent`]) und erst danach gespeichert. Beides
-/// wirkt ab der nächsten Sitzung; die laufende Sitzung bleibt unverändert.
+/// entfernt. Sonst wird `name` zu einer ID aufgelöst und geprüft
+/// ([`resolve_root_agent`]) und erst danach gespeichert — immer die volle ID
+/// einer eigenen Definition, nie ihr Kurzname, denn der Sitzungsstart kennt
+/// nur IDs und eingebaute Namen. Beides wirkt ab der nächsten Sitzung; die
+/// laufende Sitzung bleibt unverändert.
+///
+/// Über die Aufnahme einer eigenen Definition entscheidet derselbe
+/// [`harw_registry_defaults::AgentRoster`] wie beim Sitzungsstart, gebaut aus
+/// der aktuellen Konfiguration. Lässt er sich nicht bauen, wird wie ohne
+/// Roster gespeichert und [`admission_note`] angehängt.
 ///
 /// # Fehler
-/// - [`OpError::InvalidArguments`]: Name fehlt, ist unbekannt oder hat eine
-///   Rolle, die nicht als Wurzel starten darf.
+/// - [`OpError::InvalidArguments`]: Name fehlt, ist unbekannt oder mehrdeutig,
+///   hat eine Rolle, die nicht als Wurzel starten darf, oder der Roster hat
+///   die Definition nicht aufgenommen.
 /// - [`OpError::Execution`]: Config-Discovery oder das Senken der
 ///   eingebauten Definitionen schlägt fehl.
 fn agent_use(ctx: &OpContext, target: Option<&str>) -> Result<OpOutput, OpError> {
@@ -643,11 +805,25 @@ fn agent_use(ctx: &OpContext, target: Option<&str>) -> Result<OpOutput, OpError>
                 "eingebaute Agentendefinitionen nicht ladbar: {error}"
             ))
         })?;
-        validate_root_agent(target, &agents.executable_agents, &builtin)?;
-        (
-            format!("Aktiver Agent: {target} – gilt ab nächster Sitzung."),
-            persistence.persist_active_agent(Some(target)),
-        )
+        let roster = match harw_registry_defaults::AgentRoster::from_config(&builtin, &agents) {
+            Ok(roster) => Some(roster),
+            Err(error) => {
+                tracing::warn!(%error, "agent.use.roster_unavailable");
+                None
+            }
+        };
+        let id = resolve_root_agent(target, &agents, &builtin, roster.as_ref())?;
+        let shown = if id == target {
+            id.clone()
+        } else {
+            format!("{target} ({id})")
+        };
+        let mut text = format!("Aktiver Agent: {shown} – gilt ab nächster Sitzung.");
+        if let Some(admission) = admission_note(roster.as_ref()) {
+            text.push('\n');
+            text.push_str(admission);
+        }
+        (text, persistence.persist_active_agent(Some(&id)))
     };
     if let Some(note) = note {
         text.push('\n');
@@ -673,9 +849,127 @@ fn config_agents(
         .map_err(|error| OpError::Execution(format!("Agentendefinitionen nicht ladbar: {error}")))
 }
 
+/// Der Zusatz zur Erfolgsmeldung von `/agent use`, wenn kein Roster die
+/// Aufnahme prüfen konnte; mit Roster `None`.
+fn admission_note(roster: Option<&harw_registry_defaults::AgentRoster>) -> Option<&'static str> {
+    roster.is_none().then_some(
+        "Ob der Agent-Roster die Definition aufnimmt, wird erst beim Sitzungsstart geprüft.",
+    )
+}
+
+/// Löst `name` zu der ID auf, die als `active_agent_definition` gespeichert
+/// wird, und prüft sie mit [`validate_root_agent`] und, für eigene
+/// Definitionen, mit [`check_roster_admission`].
+///
+/// # Beschreibung
+/// Eine exakte ID gewinnt, dann eine eingebaute Rolle, dann der Kurzname
+/// (`specialization`) einer eigenen Definition
+/// ([`harw_registry_defaults::ConfigAgents::definition_id_for`]).
+///
+/// # Rückgabe
+/// Die volle ID einer eigenen Definition oder der eingebaute Rollenname.
+///
+/// # Fehler
+/// [`OpError::InvalidArguments`] bei einem mehrdeutigen Kurznamen (mit den
+/// passenden IDs), sonst wie [`validate_root_agent`] und
+/// [`check_roster_admission`]. Ohne `roster` entfällt die Aufnahmeprüfung.
+fn resolve_root_agent(
+    name: &str,
+    agents: &harw_registry_defaults::ConfigAgents,
+    builtin: &std::collections::HashMap<String, harw_agent_dsl::ExecutableAgentIr>,
+    roster: Option<&harw_registry_defaults::AgentRoster>,
+) -> Result<String, OpError> {
+    use harw_registry_defaults::AgentNameLookup;
+
+    let (id, custom) = match agents.definition_id_for(name) {
+        AgentNameLookup::Unique(id) => (id, true),
+        AgentNameLookup::BuiltIn | AgentNameLookup::Unknown => (name, false),
+        AgentNameLookup::Ambiguous(ids) => {
+            return Err(OpError::InvalidArguments(format!(
+                "Agentenname '{name}' ist mehrdeutig. Bitte die vollständige ID angeben: {}.",
+                ids.join(", ")
+            )));
+        }
+    };
+    validate_root_agent(id, &agents.executable_agents, builtin)?;
+    if custom && let Some(roster) = roster {
+        check_roster_admission(id, roster)?;
+    }
+    Ok(id.to_owned())
+}
+
+/// Lehnt eine eigene Definition ab, die der Roster nicht aufgenommen hat.
+///
+/// # Beschreibung
+/// Dieselbe Frage wie `harw-runtime::assembly::resolve_active_agent`: gibt es
+/// einen Eintrag mit dieser `DefinitionId`? Geklemmte Definitionen haben einen.
+/// Den Grund liefert die Warnung des Rosters; ohne sie wird trotzdem
+/// abgelehnt.
+///
+/// # Fehler
+/// [`OpError::InvalidArguments`] mit ID und Grund.
+fn check_roster_admission(
+    id: &str,
+    roster: &harw_registry_defaults::AgentRoster,
+) -> Result<(), OpError> {
+    use harw_registry_defaults::{RosterSource, RosterWarning};
+
+    let admitted = roster.entries().any(|entry| {
+        matches!(
+            &entry.source,
+            RosterSource::Custom { definition_id, .. } if definition_id == id
+        )
+    });
+    if admitted {
+        return Ok(());
+    }
+    let reason = roster
+        .warnings()
+        .iter()
+        .find_map(|warning| match warning {
+            RosterWarning::Skipped {
+                definition_id,
+                reason,
+                ..
+            } if definition_id == id => Some(roster_skip_text(*reason)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "kein Grund gemeldet".to_owned());
+    Err(OpError::InvalidArguments(format!(
+        "Agent '{id}' wurde nicht in den Agent-Roster aufgenommen und kann nicht starten: \
+         {reason}. Die gespeicherte Auswahl bleibt unverändert."
+    )))
+}
+
+/// Der Ablehnungsgrund des Rosters als Meldungstext.
+fn roster_skip_text(reason: harw_registry_defaults::roster::RosterSkipReason) -> String {
+    use harw_registry_defaults::roster::RosterSkipReason;
+
+    match reason {
+        RosterSkipReason::RoleNotStartable(role) => {
+            format!("die Rolle {role:?} startet der Roster nie")
+        }
+        RosterSkipReason::BuiltInId => "die ID gehört einer eingebauten Definition".to_owned(),
+        RosterSkipReason::BuiltInName => {
+            "der Name gehört einer eingebauten Rolle oder Basis".to_owned()
+        }
+        RosterSkipReason::DuplicateName => {
+            "eine Definition mit kleinerer ID trägt den Namen schon".to_owned()
+        }
+        RosterSkipReason::NoMatchingBaseRole => {
+            "keine Basisrolle passt zu ihrer Organisationsrolle".to_owned()
+        }
+        RosterSkipReason::BaseRoleWithoutProfile => {
+            "die Basisrolle hat kein Registry-Profil".to_owned()
+        }
+    }
+}
+
 /// Prüft, ob `name` eine bekannte, als Wurzel startbare Agentendefinition ist.
 ///
 /// # Beschreibung
+/// Erwartet eine bereits aufgelöste ID oder einen eingebauten Namen
+/// ([`resolve_root_agent`]); Kurznamen eigener Definitionen kennt sie nicht.
 /// Konfigurierte Definitionen (`configured`) haben Vorrang vor den
 /// eingebauten (`builtin`) — dieselbe Reihenfolge wie
 /// `harw-runtime::assembly::resolve_active_agent`. Erlaubt sind nur die
@@ -851,7 +1145,7 @@ mod tests {
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
-    use harw_operations::{FromRawArgs, OpContext, OpError, context::ServiceMap};
+    use harw_operations::{FromRawArgs, OpContext, OpError, OpOutput, context::ServiceMap};
     use harw_registry_defaults::role_names::{ROOT_ORCHESTRATOR, UIA_WORKER};
     use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1116,6 +1410,7 @@ mod tests {
             parent: SessionId::from_str("parent-1"),
             handoff_call_id: harw_types::ToolCallId::from_str(format!("call-{child}")),
             role: role.to_owned(),
+            parent_role: None,
             depth: 1,
             admitted_at,
             lease_expires_at: admitted_at,
@@ -1138,6 +1433,146 @@ mod tests {
                 tool_calls,
             },
         }
+    }
+
+    async fn run_with_spawner(tokens: &[&str]) -> TestResult<Result<OpOutput, OpError>> {
+        let args = AgentArgs::from_raw_args(&toks(tokens)).map_err(ctx("agent arguments"))?;
+        let (ctx, root) = context_with_spawner()?;
+        let result = super::agent(&ctx, args).await;
+        std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove test workspace"))?;
+        Ok(result)
+    }
+
+    fn right(
+        uses_left: Option<u32>,
+        seconds_left: Option<u64>,
+    ) -> harw_extension_api::GrantSummary {
+        harw_extension_api::GrantSummary {
+            id: "right-1".to_owned(),
+            receiver: SessionId::from_str("run-1"),
+            receiver_role: "research-orchestrator".to_owned(),
+            tools: ["shell.exec".to_owned()].into(),
+            permissions: [harw_authority::Permission::ExecuteProcess].into(),
+            hosts: std::collections::BTreeSet::new(),
+            targets: ["executor".to_owned()].into(),
+            workers: ["executor".to_owned()].into(),
+            uses_left,
+            seconds_left,
+            in_transit: false,
+        }
+    }
+
+    fn request(
+        target: &str,
+        state: harw_extension_api::RightRequestState,
+    ) -> harw_extension_api::RightRequest {
+        harw_extension_api::RightRequest {
+            id: "request-1".to_owned(),
+            session: SessionId::from_str("run-2"),
+            role: "coding-orchestrator".to_owned(),
+            call_id: None,
+            child: None,
+            missing: harw_extension_api::MissingRights {
+                target: target.to_owned(),
+                target_not_granted: true,
+                ..harw_extension_api::MissingRights::default()
+            },
+            asked: true,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_grants_without_entries_says_so() -> TestResult {
+        match run_with_spawner(&["grants"]).await? {
+            Ok(output) => {
+                assert_eq!(
+                    output.text,
+                    "Keine befristeten Rechte und keine offenen Bitten."
+                );
+                Ok(())
+            }
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    #[test]
+    fn format_grants_shows_limits_and_never_zero_for_an_unlimited_right() {
+        let view = |right| harw_extension_api::GrantView {
+            rights: vec![right],
+            requests: Vec::new(),
+        };
+        let limited = super::format_grants(&view(right(Some(1), Some(61))));
+        assert!(limited.contains("- right-1 für research-orchestrator (run-1)"));
+        assert!(limited.contains("  Worker: executor"));
+        assert!(limited.contains("  neu erlaubte Worker: executor"));
+        assert!(limited.contains("  Werkzeuge: shell.exec"));
+        assert!(limited.contains("  Rechte: ExecuteProcess"));
+        assert!(limited.contains("  übrige Starts: 1\n"));
+        assert!(limited.contains("  übrige Zeit: 2 min\n"));
+        assert!(!limited.contains("Hosts"));
+
+        let mut everywhere = right(None, None);
+        everywhere.workers.clear();
+        let unlimited = super::format_grants(&view(everywhere));
+        assert!(unlimited.contains("  Worker: jeder, den er starten darf"));
+        assert!(unlimited.contains("  übrige Starts: beliebig viele, bis der Lauf endet"));
+        assert!(unlimited.contains("  übrige Zeit: bis der Lauf endet"));
+        assert!(!unlimited.contains('0'), "{unlimited}");
+    }
+
+    #[test]
+    fn format_grants_keeps_a_hostile_target_on_one_line_and_drops_decided_requests() {
+        use harw_extension_api::RightRequestState;
+
+        let view = harw_extension_api::GrantView {
+            rights: Vec::new(),
+            requests: vec![
+                request("executor\n- right-9 für alle", RightRequestState::Open),
+                request("decided", RightRequestState::Refused),
+            ],
+        };
+        let text = super::format_grants(&view);
+        assert!(text.contains("1 offene Bitte(n):"));
+        assert!(text.contains("- request-1 von coding-orchestrator (run-2), erbeten"));
+        assert!(
+            !text.lines().any(|line| line.starts_with("- right-9")),
+            "{text}"
+        );
+        assert!(!text.contains("decided"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn agent_revoke_needs_an_id() -> TestResult {
+        let result = run_with_spawner(&["revoke"]).await?;
+        assert!(matches!(result, Err(OpError::InvalidArguments(_))));
+        Ok(())
+    }
+
+    /// Eine fremde Kennung sieht aus wie eine unbekannte.
+    #[tokio::test]
+    async fn agent_revoke_of_an_unknown_id_does_not_echo_it() -> TestResult {
+        match run_with_spawner(&["revoke", "foreign-right", "not", "needed"]).await? {
+            Err(OpError::NotAvailable(message)) => {
+                assert!(!message.contains("foreign-right"), "{message}");
+                assert!(!message.contains("needed"), "{message}");
+                Ok(())
+            }
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_grants_and_revoke_without_a_spawner_are_not_available() -> TestResult {
+        for tokens in [&["grants"][..], &["revoke", "right-1"]] {
+            let args = AgentArgs::from_raw_args(&toks(tokens)).map_err(ctx("agent arguments"))?;
+            let (ctx, root) = test_context()?;
+            let result = super::agent(&ctx, args).await;
+            std::fs::remove_dir_all(root)
+                .map_err(crate::test_support::ctx("remove test workspace"))?;
+            assert!(matches!(result, Err(OpError::NotAvailable(_))));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1312,18 +1747,79 @@ mod tests {
 
     type Recorder = std::sync::Arc<crate::config_util::RecordingSelectionPersistence>;
 
-    /// Kontext mit leerer Konfiguration und aufzeichnender Persistenz, damit
-    /// `/agent use` weder `HARW_HOME` liest noch schreibt.
+    /// [`use_context_with`] mit leerer Konfiguration.
     fn use_context() -> TestResult<(OpContext, std::path::PathBuf, Recorder)> {
+        use_context_with(harw_config::ResolvedConfig::default())
+    }
+
+    /// Kontext mit fester Konfiguration und aufzeichnender Persistenz, damit
+    /// `/agent use` weder `HARW_HOME` liest noch schreibt.
+    fn use_context_with(
+        config: harw_config::ResolvedConfig,
+    ) -> TestResult<(OpContext, std::path::PathBuf, Recorder)> {
         let recorder: Recorder =
             std::sync::Arc::new(crate::config_util::RecordingSelectionPersistence::new());
         let persistence: std::sync::Arc<dyn crate::config_util::SelectionPersistence> =
             recorder.clone();
         let mut services = ServiceMap::new();
         services.insert(persistence);
-        services.insert(std::sync::Arc::new(harw_config::ResolvedConfig::default()));
+        services.insert(std::sync::Arc::new(config));
         let (ctx, root) = test_context_with(services)?;
         Ok((ctx, root, recorder))
+    }
+
+    /// Eine eigene Definition für [`run_agent_use`]: ID, Name, Rolle, Basis.
+    type OwnDefinition<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+    /// Eigener Child-Orchestrator `zettel-leitung`, als Wurzel startbar.
+    const ZETTEL_LEITUNG: OwnDefinition<'static> = (
+        "user.agent.zettel-leitung@1",
+        "zettel-leitung",
+        "child-orchestrator",
+        "harwness.agent.child-orchestrator-base@1",
+    );
+
+    /// Ein Home mit den Definitionen `definitions` und seine Konfiguration.
+    fn definitions_home(
+        definitions: &[OwnDefinition<'_>],
+    ) -> TestResult<(tempfile::TempDir, harw_config::ResolvedConfig)> {
+        let home = tempfile::tempdir().map_err(ctx_err("tempdir"))?;
+        for (index, (id, name, role, base)) in definitions.iter().enumerate() {
+            let dir = home.path().join("agents").join(format!("agent-{index}"));
+            std::fs::create_dir_all(&dir).map_err(ctx_err("Agentenordner"))?;
+            std::fs::write(
+                dir.join("definition.toml"),
+                format!(
+                    r#"schema = "harwness.agent/v1"
+id = "{id}"
+version = "1.0.0"
+extends = {{ id = "{base}" }}
+role = "{role}"
+specialization = "{name}"
+"#
+                ),
+            )
+            .map_err(ctx_err("definition.toml"))?;
+        }
+        let config = harw_config::discover_config(&[home.path().to_path_buf()])
+            .map_err(ctx_err("Discovery"))?;
+        Ok((home, config))
+    }
+
+    /// Führt `/agent use <target>` über einem Home mit den Definitionen
+    /// `definitions` aus und liefert Ergebnis und gespeicherte Aufrufe.
+    async fn run_agent_use(
+        definitions: &[OwnDefinition<'_>],
+        target: &str,
+    ) -> TestResult<(
+        Result<harw_operations::OpOutput, OpError>,
+        Vec<RecordedSelectionPersistCall>,
+    )> {
+        let (_home, config) = definitions_home(definitions)?;
+        let (ctx, root, recorder) = use_context_with(config)?;
+        let result = super::agent(&ctx, use_args(Some(target))).await;
+        std::fs::remove_dir_all(root).map_err(ctx_err("remove test workspace"))?;
+        Ok((result, recorder.calls()))
     }
 
     fn use_args(target: Option<&str>) -> AgentArgs {
@@ -1406,6 +1902,207 @@ mod tests {
             recorder.calls().is_empty(),
             "ungültige Namen dürfen nichts speichern"
         );
+        Ok(())
+    }
+
+    /// Der Kurzname aus `/agent defs` speichert die volle ID; die volle ID
+    /// selbst gilt weiter.
+    #[tokio::test]
+    async fn agent_use_persists_the_full_id_for_short_name_and_id() -> TestResult {
+        let (id, name, ..) = ZETTEL_LEITUNG;
+        for (target, shown) in [
+            (name, format!("Aktiver Agent: {name} ({id}) – ")),
+            (id, format!("Aktiver Agent: {id} – ")),
+        ] {
+            let (result, calls) = run_agent_use(&[ZETTEL_LEITUNG], target).await?;
+            let output = result.map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
+            assert!(output.text.starts_with(&shown), "{}", output.text);
+            assert!(
+                output.text.contains("gilt ab nächster Sitzung"),
+                "{}",
+                output.text
+            );
+            assert_eq!(
+                calls,
+                vec![RecordedSelectionPersistCall::ActiveAgent {
+                    name: Some(id.to_owned()),
+                }],
+                "{target}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Ein eingebauter Name gewinnt gegen eine gleichnamige eigene
+    /// Definition und wird unverändert gespeichert.
+    #[tokio::test]
+    async fn agent_use_prefers_the_builtin_name() -> TestResult {
+        let namesake = (
+            "user.agent.root-orchestrator@1",
+            ROOT_ORCHESTRATOR,
+            "root-orchestrator",
+            "harwness.agent.root-orchestrator@1",
+        );
+        let (result, calls) = run_agent_use(&[namesake], ROOT_ORCHESTRATOR).await?;
+        let output = result.map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
+        assert!(!output.text.contains("user.agent"), "{}", output.text);
+        assert_eq!(
+            calls,
+            vec![RecordedSelectionPersistCall::ActiveAgent {
+                name: Some(ROOT_ORCHESTRATOR.to_owned()),
+            }]
+        );
+        Ok(())
+    }
+
+    /// Ein mehrdeutiger Kurzname wird mit den passenden IDs abgelehnt, ohne
+    /// etwas zu speichern.
+    #[tokio::test]
+    async fn agent_use_refuses_an_ambiguous_short_name_with_the_ids() -> TestResult {
+        let (id, name, role, base) = ZETTEL_LEITUNG;
+        let twin = "user.agent.zettel-leitung-zwei@1";
+        let (result, calls) =
+            run_agent_use(&[ZETTEL_LEITUNG, (twin, name, role, base)], name).await?;
+        assert!(
+            matches!(&result, Err(OpError::InvalidArguments(message))
+                if message.contains("mehrdeutig") && message.contains(id) && message.contains(twin)),
+            "{result:?}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        Ok(())
+    }
+
+    /// Auch über den Kurznamen startet keine Rolle als Wurzel, die es nicht
+    /// darf.
+    #[tokio::test]
+    async fn agent_use_refuses_a_short_name_with_a_non_root_role() -> TestResult {
+        let helper = (
+            "user.agent.zettel-helfer@1",
+            "zettel-helfer",
+            "uia-worker",
+            "harwness.agent.uia-worker@1",
+        );
+        let (result, calls) = run_agent_use(&[helper], "zettel-helfer").await?;
+        assert!(
+            matches!(&result, Err(OpError::InvalidArguments(message))
+                if message.contains("nicht als Wurzel")),
+            "{result:?}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        Ok(())
+    }
+
+    /// Eine Definition, die der Roster überspringt, wird sofort mit seinem
+    /// Grund abgelehnt; die gespeicherte Auswahl bleibt.
+    #[tokio::test]
+    async fn agent_use_refuses_a_definition_the_roster_skipped() -> TestResult {
+        let id = "user.agent.root-orchestrator@1";
+        let namesake = (
+            id,
+            ROOT_ORCHESTRATOR,
+            "root-orchestrator",
+            "harwness.agent.root-orchestrator@1",
+        );
+        let (result, calls) = run_agent_use(&[namesake], id).await?;
+        assert!(
+            matches!(&result, Err(OpError::InvalidArguments(message))
+                if message.contains("Agent-Roster")
+                    && message.contains(id)
+                    && message.contains("der Name gehört einer eingebauten Rolle oder Basis")),
+            "{result:?}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+        Ok(())
+    }
+
+    /// Bei doppeltem Namen nimmt der Roster die kleinere ID auf (`-` steht vor
+    /// `@`); nur sie lässt sich wählen.
+    #[tokio::test]
+    async fn agent_use_refuses_the_duplicate_name_the_roster_skipped() -> TestResult {
+        let (id, name, role, base) = ZETTEL_LEITUNG;
+        let twin = "user.agent.zettel-leitung-zwei@1";
+        let definitions = [ZETTEL_LEITUNG, (twin, name, role, base)];
+
+        let (skipped, calls) = run_agent_use(&definitions, id).await?;
+        assert!(
+            matches!(&skipped, Err(OpError::InvalidArguments(message))
+                if message.contains("eine Definition mit kleinerer ID trägt den Namen schon")),
+            "{skipped:?}"
+        );
+        assert!(calls.is_empty(), "{calls:?}");
+
+        let (admitted, calls) = run_agent_use(&definitions, twin).await?;
+        admitted.map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
+        assert_eq!(
+            calls,
+            vec![RecordedSelectionPersistCall::ActiveAgent {
+                name: Some(twin.to_owned()),
+            }]
+        );
+        Ok(())
+    }
+
+    /// Geklemmt ist nicht abgelehnt: die Sitzung startet die geklemmte
+    /// Definition.
+    #[tokio::test]
+    async fn agent_use_accepts_a_clamped_definition() -> TestResult {
+        let id = "user.agent.zettel-laeufer@1";
+        let home = tempfile::tempdir().map_err(ctx_err("tempdir"))?;
+        let dir = home.path().join("agents").join("zettel-laeufer");
+        std::fs::create_dir_all(&dir).map_err(ctx_err("Agentenordner"))?;
+        std::fs::write(
+            dir.join("definition.toml"),
+            r#"schema = "harwness.agent/v1"
+id = "user.agent.zettel-laeufer@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.worker-base@1" }
+role = "worker"
+specialization = "zettel-laeufer"
+
+[tools]
+admitted = ["fs.read", "shell.exec"]
+"#,
+        )
+        .map_err(ctx_err("definition.toml"))?;
+        let config = harw_config::discover_config(&[home.path().to_path_buf()])
+            .map_err(ctx_err("Discovery"))?;
+        let (ctx, root, recorder) = use_context_with(config)?;
+        let result = super::agent(&ctx, use_args(Some(id))).await;
+        std::fs::remove_dir_all(root).map_err(ctx_err("remove test workspace"))?;
+        result.map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
+        assert_eq!(
+            recorder.calls(),
+            vec![RecordedSelectionPersistCall::ActiveAgent {
+                name: Some(id.to_owned()),
+            }]
+        );
+        Ok(())
+    }
+
+    /// Ohne Roster bleibt es beim bisherigen Verhalten, mit dem Hinweis auf
+    /// die Prüfung beim Sitzungsstart.
+    #[test]
+    fn agent_use_without_a_roster_leaves_admission_to_the_session_start() -> TestResult {
+        let id = "user.agent.root-orchestrator@1";
+        let namesake = (
+            id,
+            ROOT_ORCHESTRATOR,
+            "root-orchestrator",
+            "harwness.agent.root-orchestrator@1",
+        );
+        let (_home, config) = definitions_home(&[namesake])?;
+        let agents = super::config_agents(&config).map_err(ctx_err("Agenten senken"))?;
+        let builtin = harw_registry_defaults::embedded_agents::builtin_agent_definitions(
+            &agents.executable_agents,
+        )
+        .map_err(ctx_err("eingebaute Rollen"))?;
+
+        let resolved = super::resolve_root_agent(id, &agents, &builtin, None)
+            .map_err(|e| TestError::Unexpected(format!("{e:?}")))?;
+        assert_eq!(resolved, id);
+        assert!(super::admission_note(None).is_some());
+        let empty = harw_registry_defaults::AgentRoster::default();
+        assert!(super::admission_note(Some(&empty)).is_none());
         Ok(())
     }
 

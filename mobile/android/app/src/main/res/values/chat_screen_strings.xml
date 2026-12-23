@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_screen_settings">Chat settings</string>
+    <string name="chat_screen_overview">Overview</string>
+    <string name="chat_screen_image_description">Image description · %1$s</string>
+    <string name="chat_screen_image_mode_for_chat">Image mode for this chat</string>
+    <string name="chat_screen_edit_image_device_api">Edit image · device API</string>
+    <string name="chat_screen_local_analysis_unavailable_title">Local model analysis not ready</string>
+    <string name="chat_screen_local_analysis_unavailable_body">The local model runtime is not connected. Harw does not start it automatically.</string>
+    <string name="chat_screen_close">Close</string>
+    <string name="chat_screen_image_mode_read_failed">The image mode could not be read</string>
+    <string name="chat_screen_image_mode_save_failed">The image mode could not be saved</string>
+    <string name="chat_screen_gguf_image_input">GGUF image input</string>
+    <string name="chat_screen_direct_multimodal_switch">Direct multimodal · switch</string>
+    <string name="chat_screen_local_description_switch">Local image description · switch</string>
+    <string name="chat_screen_image_mode_reading">Reading image mode …</string>
+    <string name="chat_screen_fork_variant_unconfirmed">Change accepted. This host does not report the new version back unambiguously.</string>
+    <string name="chat_screen_model_assignment_invalid">Invalid model assignment</string>
+    <string name="chat_screen_work_opened">Opened: %1$s · Since creation: %2$d min %3$d sec</string>
+    <string name="chat_screen_work_open">Open work session</string>
+    <string name="chat_screen_work_creating">Creating work session …</string>
+    <string name="chat_screen_work_create_empty">Create empty work session</string>
+    <string name="chat_screen_work_unavailable">The local host cannot create a session right now.</string>
+    <string name="chat_screen_work_unconfirmed">The creation is not confirmed. Check the local session history first; it will not be retried automatically.</string>
+    <string name="chat_screen_work_confirm_title">Create local work session?</string>
+    <string name="chat_screen_work_confirm_body">This opens a separate, empty Harw session on the local host. It is not part of the private history. No messages or drafts are carried over and no model is started.</string>
+    <string name="chat_screen_work_create_confirm">Create empty</string>
+    <string name="chat_screen_cancel">Cancel</string>
+    <string name="chat_screen_local_session">Local session</string>
+    <string name="chat_screen_file_name_unreadable">The file name could not be read.</string>
+    <string name="chat_screen_transfer_running">A download or import is still running.</string>
+    <string name="chat_screen_not_enough_space">Not enough free storage.</string>
+    <string name="chat_screen_import_cancelled">Cancelled.</string>
+    <string name="chat_screen_projector_failed">The projector could not be imported: %1$s</string>
+    <string name="chat_screen_error_generic">Error</string>
+    <string name="chat_screen_admin_response_too_large">The admin service response is too large.</string>
+    <string name="chat_screen_admin_too_many_requests">Too many requests; please try again later.</string>
+    <string name="chat_screen_admin_rejected">The admin service rejected the request (HTTP %1$d).</string>
+</resources>

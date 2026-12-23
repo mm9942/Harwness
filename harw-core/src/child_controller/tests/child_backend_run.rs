@@ -41,6 +41,15 @@ enum Script {
     Converse,
     /// Wartet auf `spec.cancel` und endet `Cancelled`.
     AwaitCancel,
+    /// Wartet auf `spec.cancel` und liefert dann dieses Ergebnis.
+    ReturnAfterCancel(ChildRunOutcome),
+    /// Checks the model route offered by the real controller for this run.
+    InspectModelExport {
+        allowed: bool,
+        found: Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Checks the project view of a real admitted backend child.
+    InspectProjectExport { allowed: bool },
 }
 
 /// Backend-Doppel: zeichnet jede [`ChildRunSpec`] auf und spielt je Lauf
@@ -107,6 +116,46 @@ impl ChildBackend for FakeBackend {
                         None,
                         None,
                     )
+                }
+                Some(Script::ReturnAfterCancel(outcome)) => {
+                    spec.cancel.cancelled().await;
+                    outcome
+                }
+                Some(Script::InspectProjectExport { allowed }) => {
+                    let export = io.project_export();
+                    assert_eq!(export.is_some(), allowed);
+                    if let Some(export) = export {
+                        assert_eq!(export.parent, spec.parent);
+                        assert_eq!(export.child, spec.child);
+                        assert_eq!(export.role, spec.agent_id);
+                        assert!(spec.rights.tools.contains("fs.read"));
+                        assert!(export.is_current());
+                        assert!(
+                            export
+                                .root
+                                .directory
+                                .metadata()
+                                .is_ok_and(|stat| stat.is_dir())
+                        );
+                    }
+                    outcome(ChildRunStatus::Completed, None, None)
+                }
+                Some(Script::InspectModelExport { allowed, found }) => {
+                    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let watched = live.clone();
+                    let export = io.model_export(Arc::new(move || watched.load(Ordering::Acquire)));
+                    assert_eq!(export.is_some(), allowed);
+                    if let Some(export) = export {
+                        assert_eq!(export.root, spec.parent);
+                        assert_eq!(export.parent, spec.parent);
+                        assert_eq!(export.child, spec.child);
+                        assert_eq!(export.role, spec.agent_id);
+                        assert!((export.admission)());
+                        live.store(false, Ordering::Release);
+                        assert!(!(export.admission)());
+                    }
+                    found.store(true, Ordering::Release);
+                    outcome(ChildRunStatus::Completed, None, None)
                 }
                 None => outcome(ChildRunStatus::Completed, None, None),
             }
@@ -290,6 +339,76 @@ fn child_status(fixture: &Fixture) -> TestResult<ChildStatus> {
         .child_record(&fixture.child)
         .map(|record| record.status)
         .ok_or(TestError::Missing("child record"))
+}
+
+#[tokio::test]
+async fn model_exports_bind_the_current_admitted_backend_child() -> TestResult {
+    use crate::child_backend::ChildModelRoute;
+    for allowed in [false, true] {
+        let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fixture = backend_fixture(
+            vec![Script::InspectModelExport {
+                allowed,
+                found: found.clone(),
+            }],
+            None,
+        )?;
+        let spawner = if allowed {
+            fixture
+                .spawner
+                .with_child_model_exports(Arc::new(|record, _| {
+                    assert_eq!(record.status, ChildStatus::Running);
+                    assert_eq!(record.role, "worker");
+                    Some(ChildModelRoute {
+                        provider: Arc::new(EchoModelProvider::new("trusted parent route")),
+                        provider_id: None,
+                        model_id: None,
+                        output_cap: 32,
+                    })
+                }))
+        } else {
+            fixture.spawner
+        };
+        spawner
+            .run_child(
+                &fixture.child,
+                &InMemoryStateStore::new(),
+                TurnInput::default(),
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(found.load(Ordering::Acquire));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_view_requires_the_current_admitted_child_read_scope() -> TestResult {
+    use crate::child_backend::ChildProjectRoot;
+    for allowed in [false, true] {
+        let fixture = backend_fixture(vec![Script::InspectProjectExport { allowed }], None)?;
+        let spawner = if allowed {
+            let (_, scope) = in_process_surface(&fixture)?;
+            let workspace = scope.workspace().clone();
+            let directory = std::fs::File::open(workspace.canonical_root())
+                .map_err(ctx("fixture pinned workspace"))?;
+            fixture.spawner.with_child_project_root(ChildProjectRoot {
+                workspace,
+                directory: Arc::new(directory),
+            })
+        } else {
+            fixture.spawner
+        };
+        spawner
+            .run_child(
+                &fixture.child,
+                &InMemoryStateStore::new(),
+                TurnInput::default(),
+            )
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+    }
+    Ok(())
 }
 
 /// (a) Die Rechte der Spec sind genau die in-process Fläche des Kindes —
@@ -572,5 +691,148 @@ async fn the_continuation_token_is_stored_for_the_next_run() -> TestResult {
     );
     // Verbraucht: ohne neues Token keine weitere Fortsetzung.
     assert_eq!(fixture.spawner.take_backend_resume(&fixture.child), None);
+    Ok(())
+}
+
+/// Vom Backend gemeldeter Verbrauch der Tests unten.
+const MEASURED: ChildUsage = ChildUsage {
+    tokens: 40,
+    tool_calls: 2,
+    wall_time_ms: 7,
+};
+
+fn measured(status: ChildRunStatus, usage: ChildUsage) -> ChildRunOutcome {
+    ChildRunOutcome {
+        usage,
+        ..outcome(status, None, None)
+    }
+}
+
+/// (g) Auch ein gescheiterter Lauf wird genau einmal angerechnet; ein
+/// weiterer Lauf bringt nur seinen eigenen Verbrauch dazu.
+#[tokio::test]
+async fn a_failed_backend_run_keeps_its_measured_usage_once() -> TestResult {
+    let second = ChildUsage {
+        tokens: 5,
+        tool_calls: 1,
+        wall_time_ms: 3,
+    };
+    let fixture = backend_fixture(
+        vec![
+            Script::Return(measured(
+                ChildRunStatus::Failed {
+                    reason: "provider timeout".to_owned(),
+                },
+                MEASURED,
+            )),
+            Script::Return(measured(ChildRunStatus::Completed, second)),
+        ],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let store = InMemoryStateStore::new();
+    let failed = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &store,
+            None,
+            TurnInput::default(),
+            AgentBudget::default(),
+        )
+        .await;
+    assert!(failed.is_err(), "a failed run must not succeed");
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
+
+    let completed = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &store,
+            None,
+            TurnInput::default(),
+            AgentBudget::default(),
+        )
+        .await
+        .map_err(|error| TestError::Unexpected(error.to_string()))?;
+    assert_eq!(completed.usage, second);
+    assert_eq!(
+        consumed_of(spawner, &fixture.child)?,
+        MEASURED.saturating_add(second)
+    );
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 45);
+    Ok(())
+}
+
+/// (g) Ebenso ein abgebrochener Lauf.
+#[tokio::test]
+async fn a_cancelled_backend_run_keeps_its_measured_usage_once() -> TestResult {
+    let fixture = backend_fixture(
+        vec![Script::ReturnAfterCancel(measured(
+            ChildRunStatus::Cancelled {
+                reason: "parent".to_owned(),
+            },
+            MEASURED,
+        ))],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let store = InMemoryStateStore::new();
+    let run = spawner.run_child_with_budget(
+        &fixture.child,
+        &store,
+        None,
+        TurnInput::default(),
+        AgentBudget::default(),
+    );
+    let cancel = async {
+        for _ in 0..500 {
+            if !fixture.backend.specs().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        spawner.request_cancellation(&fixture.child)
+    };
+    let (result, cancelled) = tokio::join!(run, cancel);
+    assert!(cancelled);
+    assert!(result.is_err(), "a cancelled run must not succeed");
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
+    Ok(())
+}
+
+/// (g) Nach Ablauf des Zeitbudgets wird das Ergebnis verworfen, der
+/// gemeldete Verbrauch nicht.
+#[tokio::test]
+async fn a_backend_run_past_its_wall_time_keeps_its_measured_usage_once() -> TestResult {
+    let fixture = backend_fixture(
+        vec![Script::ReturnAfterCancel(measured(
+            ChildRunStatus::Completed,
+            MEASURED,
+        ))],
+        None,
+    )?;
+    let spawner = &fixture.spawner;
+    spawner.begin_root_order(&fixture.parent, RootOrderLimits::default());
+    let result = spawner
+        .run_child_with_budget(
+            &fixture.child,
+            &InMemoryStateStore::new(),
+            None,
+            TurnInput::default(),
+            AgentBudget {
+                max_wall_time_ms: Some(50),
+                ..AgentBudget::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ChildRunError::BudgetExhausted(_))),
+        "{result:?}"
+    );
+    assert_eq!(consumed_of(spawner, &fixture.child)?, MEASURED);
+    assert_eq!(spawner.root_order_tokens_used(&fixture.parent), 40);
     Ok(())
 }

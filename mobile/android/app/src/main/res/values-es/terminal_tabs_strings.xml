@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_tab_new">Nueva sesión</string>
+    <string name="terminal_tab_opening">Abriendo sesión…</string>
+    <string name="terminal_tab_choose_host">Elige un host</string>
+    <string name="terminal_tab_menu">Menú de la sesión</string>
+    <string name="terminal_tab_duplicate">Duplicar</string>
+    <string name="terminal_tab_folder">Carpeta de inicio: %1$s</string>
+    <string name="terminal_tab_folder_unknown">Carpeta de inicio desconocida. Un duplicado se inicia en la carpeta normal del perfil.</string>
+    <string name="terminal_tab_limit_host">El host no acepta más sesiones de terminal ahora. Finaliza una sesión allí e inténtalo de nuevo.</string>
+    <string name="terminal_tab_host_missing">Este host ya no está disponible para terminales.</string>
+    <string name="terminal_tab_no_profile">Este host no ofrece ningún perfil de terminal.</string>
+    <string name="terminal_tab_ending">Finalizando sesión…</string>
+    <string name="terminal_tab_end_unconfirmed">El final no está confirmado. Es posible que la sesión siga activa.</string>
+    <string name="terminal_tab_not_ended">La sesión no se finalizó.</string>
+    <string name="terminal_tab_retry">Volver a intentarlo</string>
+    <string name="terminal_tab_close_view">Cerrar solo la vista</string>
+</resources>

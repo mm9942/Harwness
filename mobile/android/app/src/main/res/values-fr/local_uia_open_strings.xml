@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_uia_open_progress">Ouverture de la conversation privée avec %1$s…</string>
+    <string name="local_uia_open_wait">Le démarrage de l’hôte local peut prendre un moment.</string>
+    <string name="local_uia_open_work">Nouvelle session de travail</string>
+    <string name="local_uia_open_work_label">Nouvelle session de travail avec %1$s</string>
+    <string name="local_uia_open_not_included">Cette version de l’application ne comprend pas l’assistant privé. Vous pouvez tout de même démarrer une session de travail.</string>
+    <string name="local_uia_open_host_failed">L’hôte local n’a pas pu démarrer. La conversation privée n’a pas été ouverte.</string>
+    <string name="local_uia_open_unavailable">L’assistant privé n’est pas disponible sur ce téléphone. Vous pouvez tout de même démarrer une session de travail.</string>
+    <string name="local_uia_open_profile_changed">Le profil local a changé. Rien n’a été ouvert. Réessayez.</string>
+    <string name="local_uia_open_vault_busy">Le coffre local est en cours de réinitialisation. Réessayez une fois l’opération terminée.</string>
+</resources>

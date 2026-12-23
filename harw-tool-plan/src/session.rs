@@ -67,7 +67,22 @@ pub struct PinnedPlanDoc {
 
 /// Geteilte Zelle des angehefteten Plans.
 #[derive(Debug, Clone, Default)]
-pub struct PinnedPlan(Arc<Mutex<Option<PinnedPlanDoc>>>);
+pub struct PinnedPlan(Arc<Mutex<PinState>>);
+
+#[derive(Debug)]
+struct PinState {
+    generation: Option<u64>,
+    doc: Option<PinnedPlanDoc>,
+}
+
+impl Default for PinState {
+    fn default() -> Self {
+        Self {
+            generation: Some(0),
+            doc: None,
+        }
+    }
+}
 
 impl PinnedPlan {
     /// Heftet einen Plan an (ersetzt einen vorherigen). Zu große Pläne werden
@@ -79,12 +94,29 @@ impl PinnedPlan {
             display_path: crate::plan_file::display_path(slug),
             content,
         };
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(doc);
+        self.replace(Some(doc));
     }
 
     /// Löst den angehefteten Plan.
     pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.replace(None);
+    }
+
+    fn replace(&self, doc: Option<PinnedPlanDoc>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state
+            .generation
+            .and_then(|generation| generation.checked_add(1));
+        state.doc = doc;
+    }
+
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.0.lock().ok()?.generation
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<(u64, Option<PinnedPlanDoc>)> {
+        let state = self.0.lock().ok()?;
+        Some((state.generation?, state.doc.clone()))
     }
 
     /// Eine Kopie des angehefteten Plans.
@@ -93,6 +125,7 @@ impl PinnedPlan {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .doc
             .clone()
     }
 }

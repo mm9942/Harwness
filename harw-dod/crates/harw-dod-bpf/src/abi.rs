@@ -6,13 +6,17 @@ use crate::error::BpfError;
 
 /// Magic at the start of every DoD BPF v1 record (`HDOD`).
 pub const WIRE_MAGIC: [u8; 4] = *b"HDOD";
-/// The only wire ABI accepted by this build of the loader.
+/// Legacy ABI without a process start observation.
 pub const WIRE_VERSION_V1: u16 = 1;
+/// Current writer ABI. Consumers still accept the exact previous layout.
+pub const WIRE_VERSION_V2: u16 = 2;
 /// Exact v1 header size.  The payload starts at this byte, independent of
 /// Rust/C layout or target pointer width.  Bytes 54..56 are mandatory zero
 /// reserved bytes; they prevent a later ABI from being accepted as v1 merely
 /// because its prefix happens to match.
 pub const WIRE_HEADER_LEN_V1: usize = 56;
+/// The complete v1 prefix followed by the leader's boot-relative start.
+pub const WIRE_HEADER_LEN_V2: usize = 64;
 
 const MAGIC_OFFSET: usize = 0;
 const VERSION_OFFSET: usize = 4;
@@ -64,6 +68,9 @@ pub struct TaskIdentity {
     pub ppid: u32,
     pub uid: u32,
     pub cgroup_id: u64,
+    /// Kernel leader start from the hook, in boot-relative nanoseconds.
+    /// Unknown for v1 and when the leader could not be verified.
+    pub start_boottime_ns: Option<u64>,
 }
 
 /// Lossless representation of one accepted ring-buffer record. `ktime_ns`
@@ -113,7 +120,7 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, BpfError> {
     Ok(u64::from_le_bytes(value))
 }
 
-/// Parse exactly one v1 record. Unknown ABI versions, unknown kinds, a
+/// Parse exactly one v1 or v2 record. Unknown ABI versions, unknown kinds, a
 /// record length mismatch, and contradictory payload lengths are rejected;
 /// accepting a prefix would make a future ABI silently look valid.
 pub fn parse_wire_event(bytes: &[u8]) -> Result<WireEvent, BpfError> {
@@ -121,16 +128,18 @@ pub fn parse_wire_event(bytes: &[u8]) -> Result<WireEvent, BpfError> {
     {
         return Err(BpfError::MalformedEvent);
     }
-    if read_u16_le(bytes, VERSION_OFFSET)? != WIRE_VERSION_V1 {
-        return Err(BpfError::UnsupportedWireVersion);
-    }
+    let header = match read_u16_le(bytes, VERSION_OFFSET)? {
+        WIRE_VERSION_V1 => WIRE_HEADER_LEN_V1,
+        WIRE_VERSION_V2 => WIRE_HEADER_LEN_V2,
+        _ => return Err(BpfError::UnsupportedWireVersion),
+    };
     let record_len = usize::try_from(read_u32_le(bytes, LENGTH_OFFSET)?)
         .map_err(|_| BpfError::MalformedEvent)?;
-    if record_len != bytes.len() || record_len < WIRE_HEADER_LEN_V1 {
+    if record_len != bytes.len() || record_len < header {
         return Err(BpfError::MalformedEvent);
     }
     let payload_len = usize::from(read_u16_le(bytes, PAYLOAD_LEN_OFFSET)?);
-    if WIRE_HEADER_LEN_V1.checked_add(payload_len) != Some(record_len) {
+    if header.checked_add(payload_len) != Some(record_len) {
         return Err(BpfError::MalformedEvent);
     }
     if bytes.get(RESERVED_OFFSET..WIRE_HEADER_LEN_V1) != Some(&[0, 0]) {
@@ -150,8 +159,14 @@ pub fn parse_wire_event(bytes: &[u8]) -> Result<WireEvent, BpfError> {
             ppid: read_u32_le(bytes, PPID_OFFSET)?,
             uid: read_u32_le(bytes, UID_OFFSET)?,
             cgroup_id: read_u64_le(bytes, CGROUP_ID_OFFSET)?,
+            start_boottime_ns: if header == WIRE_HEADER_LEN_V2 {
+                let observed = read_u64_le(bytes, WIRE_HEADER_LEN_V1)?;
+                (observed != 0).then_some(observed)
+            } else {
+                None
+            },
         },
-        payload: bytes[WIRE_HEADER_LEN_V1..].to_vec(),
+        payload: bytes[header..].to_vec(),
     })
 }
 
@@ -195,7 +210,8 @@ mod tests {
                 pid: 11,
                 ppid: 9,
                 uid: 1000,
-                cgroup_id: 77
+                cgroup_id: 77,
+                start_boottime_ns: None,
             }
         );
         assert_eq!(event.payload, b"tcp");
@@ -221,9 +237,42 @@ mod tests {
     }
 
     #[test]
+    fn v2_uses_the_leader_start_and_never_treats_the_prefix_as_a_full_record() -> TestResult {
+        let mut bytes = record(3, b"tcp");
+        bytes[4..6].copy_from_slice(&super::WIRE_VERSION_V2.to_le_bytes());
+        assert!(matches!(
+            parse_wire_event(&bytes),
+            Err(BpfError::MalformedEvent)
+        ));
+        bytes.splice(
+            WIRE_HEADER_LEN_V1..WIRE_HEADER_LEN_V1,
+            123_u64.to_le_bytes(),
+        );
+        let length = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&length.to_le_bytes());
+        let event = parse_wire_event(&bytes).map_err(ctx("v2 start"))?;
+        assert_eq!(event.task.start_boottime_ns, Some(123));
+        assert_eq!(event.payload, b"tcp");
+        bytes[56..64].fill(0);
+        assert!(
+            parse_wire_event(&bytes)
+                .map_err(ctx("missing task"))?
+                .task
+                .start_boottime_ns
+                .is_none()
+        );
+        bytes[54] = 1;
+        assert!(matches!(
+            parse_wire_event(&bytes),
+            Err(BpfError::MalformedEvent)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_version_and_length_mismatch() {
         let mut version = record(1, &[]);
-        version[4..6].copy_from_slice(&2u16.to_le_bytes());
+        version[4..6].copy_from_slice(&3u16.to_le_bytes());
         assert!(matches!(
             parse_wire_event(&version),
             Err(BpfError::UnsupportedWireVersion)

@@ -166,7 +166,7 @@ pub mod trust;
 pub mod warden;
 
 pub use action_ledger::{ActionLedger, LedgerEntry, LedgerEvent, LedgerOrigin, LedgerRecord};
-pub use audit::{AuditEvent, AuditSink, RecordingAuditSink};
+pub use audit::{AuditEvent, AuditLedgerPhase, AuditSink, RecordingAuditSink};
 pub use config::{EscalatorIdentity, WardenConfig, load_warden_config, parse_warden_config};
 pub use containment::{
     ContainmentEntry, ContainmentMarkers, ContainmentStore, DEFAULT_HOLDS_DIR, IndexScan,

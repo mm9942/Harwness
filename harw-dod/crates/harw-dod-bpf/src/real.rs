@@ -4,12 +4,27 @@
 //! The historical research notes below predate the standalone C object
 //! domain and are not the active contract.  Production uses only
 //! [`BpfObjectContract`]: one exact program, the four named v1 maps, a
-//! populated scope map before attach, and either a sched tracepoint or the
-//! target-BTF `FEntry` TCP-connect hook.  Profileless [`BpfLoader::load`]
+//! populated scope map before attach, and either a sched tracepoint bound
+//! through BTF (`BtfTracePoint`, ELF section `tp_btf/...`) or the target-BTF
+//! `FEntry` TCP-connect hook.  Profileless [`BpfLoader::load`]
 //! intentionally refuses real attachment; [`RealBpfLoader::load_contracts`]
 //! rolls back all links on a partial failure.
 //!
+//! Both hook types attach through `BPF_RAW_TRACEPOINT_OPEN`.  They need the
+//! kernel BTF, `CAP_BPF` and `CAP_PERFMON`, but no trace directory:
+//! `aya`'s `TracePoint::attach` looks the event id up below
+//! `/sys/kernel/tracing`, which only root can read on common hosts, so it
+//! can never succeed for the unprivileged probe user.  There is no fallback
+//! to it; an object with a classic tracepoint section is rejected as an
+//! invalid contract.
+//!
+//! A failing step is reported as [`BpfError::ProgramStepFailed`] with
+//! program, step and system error number.
+//!
 //! # Recherche, mit Quellen (Stand dieses Berichts)
+//! Historisch, siehe oben: die Aussagen zu `TracePoint` und zu den dort
+//! genannten Hooks beschreiben nicht mehr den aktiven Anheftweg.
+//!
 //! Vor dieser Datei stand die Entscheidung von `harw-dod-bpf`s eigener
 //! `crate`-Moduldoku (Abschnitt „Abweichung vom Auftrag: kein Ladeteil in
 //! dieser Lieferung“), **keine** `aya`-Abhängigkeit zu ziehen — mit zwei
@@ -127,8 +142,8 @@
 //! 2. **Eine Ringpuffer-Map namens `"EVENTS"`** — [`RealBpfLoader::load`]
 //!    ruft `Ebpf::take_map("EVENTS")` und deutet das Ergebnis als
 //!    `aya::maps::RingBuf`. Ein Objekt ohne diese Map (oder mit ihr unter
-//!    einem anderen Namen oder Maptyp) lässt [`crate::error::BpfError::ProgramLoadFailed`]
-//!    entstehen.
+//!    einem anderen Namen oder Maptyp) lässt
+//!    [`crate::error::BpfError::InvalidProgramContract`] entstehen.
 //!
 //! # Warum kein `aya`-Typ nach außen dringt
 //! [`RealBpfLoader`] hält `aya::Ebpf` und `aya::maps::RingBuf<aya::maps::MapData>`
@@ -136,9 +151,11 @@
 //! [`crate::loader::BpfLoader::load`] liefert [`crate::handle::BpfHandle`],
 //! [`crate::loader::BpfLoader::read_events`] liefert
 //! [`crate::event::RawBpfEvent`] — beides eigene Typen dieser Crate, wie im
-//! `crate`-Moduldoku begründet. Jeder `aya`-Fehler wird an der Stelle, an der
-//! er entsteht, in [`crate::error::BpfError::ProgramLoadFailed`] übersetzt
-//! (inhaltsfrei, kein `aya`-Typ als Feld) statt durchgereicht.
+//! `crate`-Moduldoku begründet. Jeder `aya`-Fehler eines Lade-, Anheft- oder
+//! Ringpuffer-Schritts wird an der Stelle, an der er entsteht, in
+//! [`crate::error::BpfError::ProgramStepFailed`] übersetzt (Programm, Schritt
+//! und Systemfehlernummer; kein `aya`-Typ als Feld, kein `aya`-Text) statt
+//! durchgereicht.
 //!
 //! # Was der reale Ladeteil nicht tut
 //! [`BpfProgramKind::SocketFilter`] bleibt unterstützt in
@@ -156,16 +173,17 @@
 //! zwingen würde, sich zu ändern, ohne dass ein Konsument das heute braucht.
 //!
 //! # Die Privilegienklasse
-//! [`RealBpfLoader::load`] prüft `CAP_BPF` selbst, **vor** jedem
-//! `aya`-Aufruf: [`has_cap_bpf`] liest `/proc/self/status`, sucht die Zeile
-//! `CapEff:` und prüft Bit 39 (`CAP_BPF`, Linux ≥ 5.8) in der dort
+//! [`RealBpfLoader::load_contract`] prüft `CAP_BPF` und `CAP_PERFMON`
+//! selbst, **vor** jedem `aya`-Aufruf: [`has_attach_capabilities`] liest
+//! `/proc/self/status`, sucht die Zeile `CapEff:` und prüft die Bits 39
+//! (`CAP_BPF`) und 38 (`CAP_PERFMON`, beide Linux ≥ 5.8) in der dort
 //! hexadezimal kodierten Fähigkeitsmaske — reines `std`, kein `unsafe`, keine
-//! neue Abhängigkeit. Fehlt die Fähigkeit, liefert `load` sofort
-//! [`crate::error::BpfError::CapabilityUnavailable`], **bevor** `aya`
-//! überhaupt einen `bpf()`-Syscall versucht — derselbe dokumentierte,
-//! lauffähige Betriebsfall, den [`crate::fixture::FixtureBpfLoader::without_capability`]
-//! bereits simuliert. `CAP_BPF` bleibt damit die **einzige** erhöhte
-//! Fähigkeit, die dieser Ladeteil voraussetzt — [`RealBpfLoader`] öffnet
+//! neue Abhängigkeit. Fehlt eine der beiden, liefert `load_contract` sofort
+//! [`crate::error::BpfError::AttachCapabilitiesUnavailable`], **bevor** `aya`
+//! überhaupt einen `bpf()`-Syscall versucht. `CAP_BPF` und `CAP_PERFMON`
+//! sind die **einzigen** erhöhten Fähigkeiten, die dieser Ladeteil
+//! voraussetzt: BTF-Tracepoints und `FEntry` brauchen weder Leserechte auf
+//! das Trace-Verzeichnis noch `perf_event_open`. [`RealBpfLoader`] öffnet
 //! selbst keinen Socket, kein Netlink, kein `fanotify`.
 //!
 //! # Exportierte Typen
@@ -187,8 +205,12 @@
 //! nachzusehen ist.
 //!
 //! # Fehler
-//! [`crate::error::BpfError::CapabilityUnavailable`],
-//! [`crate::error::BpfError::ProgramLoadFailed`],
+//! [`crate::error::BpfError::AttachCapabilitiesUnavailable`],
+//! [`crate::error::BpfError::InvalidProgramContract`],
+//! [`crate::error::BpfError::ProgramStepFailed`] (Laden, Anheften,
+//! Ringpuffer-Map),
+//! [`crate::error::BpfError::ProgramLoadFailed`] (nur beim Lesen der
+//! Verlustzähler),
 //! [`crate::error::BpfError::UnsupportedProgramKind`],
 //! [`crate::error::BpfError::UnknownHandle`],
 //! [`crate::error::BpfError::MalformedEvent`] (aus [`crate::event::parse_raw_event`]
@@ -214,7 +236,7 @@ use std::time::{Duration, Instant};
 use aya::maps::{
     Array as AyaArray, HashMap as AyaHashMap, Map, MapData, MapError, PerCpuArray, RingBuf,
 };
-use aya::programs::{FEntry, KProbe, TracePoint};
+use aya::programs::{BtfTracePoint, FEntry, KProbe, ProgramError};
 use aya::{Btf, Ebpf};
 
 use crate::abi::{WireEvent, parse_wire_event};
@@ -222,7 +244,7 @@ use crate::contract::{
     BpfObjectContract, EVENTS_MAP_NAME, LOSS_COUNTS_MAP_NAME, REQUIRED_MAP_NAMES, SCOPE_MAP_NAME,
     SEQUENCE_MAP_NAME,
 };
-use crate::error::BpfError;
+use crate::error::{BpfError, BpfLoadStep, BpfProgramLabel, BpfStepFailure};
 use crate::event::{RawBpfEvent, parse_raw_event};
 use crate::handle::BpfHandle;
 use crate::loader::{BpfLoader, BpfScopeWriter};
@@ -329,14 +351,27 @@ impl RealBpfLoader {
     /// intentionally separate from the legacy `BpfLoader::load` method: the
     /// latter has no profile argument and therefore cannot safely attach a
     /// production object.
+    ///
+    /// # Errors
+    /// - [`BpfError::InvalidProgramContract`]: the contract or the object
+    ///   does not match the v1 profile, including a program of another type
+    ///   than the contract's hook needs.
+    /// - [`BpfError::AttachCapabilitiesUnavailable`]: `CAP_BPF` or
+    ///   `CAP_PERFMON` is missing; nothing was loaded.
+    /// - [`BpfError::Io`]: the object could not be read.
+    /// - [`BpfError::ProgramStepFailed`]: loading, attaching or taking the
+    ///   event ring buffer failed.
     pub fn load_contract(&self, contract: &BpfObjectContract) -> Result<BpfHandle, BpfError> {
         contract.validate()?;
+        let label = BpfProgramLabel::from_program_name(&contract.program_name)
+            .ok_or(BpfError::InvalidProgramContract)?;
         if !has_attach_capabilities() {
             return Err(BpfError::AttachCapabilitiesUnavailable);
         }
 
         let bytes = contract.source.resolve()?;
-        let mut ebpf = Ebpf::load(bytes.as_ref()).map_err(|_| BpfError::ProgramLoadFailed)?;
+        let mut ebpf = Ebpf::load(bytes.as_ref())
+            .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
         if !matches_exact_object_contract(&ebpf, contract) {
             return Err(BpfError::InvalidProgramContract);
         }
@@ -351,42 +386,55 @@ impl RealBpfLoader {
             .ok_or(BpfError::InvalidProgramContract)?;
         match contract.kind {
             BpfProgramKind::Tracepoint => {
-                let (category, name) = split_tracepoint_attach_point(&contract.attach_point)?;
-                let tracepoint: &mut TracePoint = program
+                let name = tracepoint_name(&contract.attach_point)?;
+                // Fails for an object with a classic `tracepoint/` section.
+                let tracepoint: &mut BtfTracePoint = program
                     .try_into()
                     .map_err(|_| BpfError::InvalidProgramContract)?;
-                tracepoint.load().map_err(|_| BpfError::ProgramLoadFailed)?;
+                let btf = Btf::from_sys_fs()
+                    .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
                 tracepoint
-                    .attach(category, name)
-                    .map_err(|_| BpfError::ProgramLoadFailed)?;
+                    .load(name, &btf)
+                    .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
+                tracepoint
+                    .attach()
+                    .map_err(|error| step_failed(label, BpfLoadStep::Attach, &error))?;
             }
             BpfProgramKind::KProbe => {
                 let kprobe: &mut KProbe = program
                     .try_into()
                     .map_err(|_| BpfError::InvalidProgramContract)?;
-                kprobe.load().map_err(|_| BpfError::ProgramLoadFailed)?;
+                kprobe
+                    .load()
+                    .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
                 kprobe
                     .attach(&contract.attach_point, 0)
-                    .map_err(|_| BpfError::ProgramLoadFailed)?;
+                    .map_err(|error| step_failed(label, BpfLoadStep::Attach, &error))?;
             }
             BpfProgramKind::FEntry => {
-                let btf = Btf::from_sys_fs().map_err(|_| BpfError::InvalidProgramContract)?;
                 let fentry: &mut FEntry = program
                     .try_into()
                     .map_err(|_| BpfError::InvalidProgramContract)?;
+                let btf = Btf::from_sys_fs()
+                    .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
                 fentry
                     .load(&contract.attach_point, &btf)
-                    .map_err(|_| BpfError::ProgramLoadFailed)?;
-                fentry.attach().map_err(|_| BpfError::ProgramLoadFailed)?;
+                    .map_err(|error| step_failed(label, BpfLoadStep::Load, &error))?;
+                fentry
+                    .attach()
+                    .map_err(|error| step_failed(label, BpfLoadStep::Attach, &error))?;
             }
             BpfProgramKind::SocketFilter => return Err(BpfError::UnsupportedProgramKind),
         }
         let map = ebpf
             .take_map(EVENTS_MAP_NAME)
-            .ok_or(BpfError::InvalidProgramContract)?;
-        let ring_buf = map
-            .try_into()
-            .map_err(|_| BpfError::InvalidProgramContract)?;
+            .ok_or(BpfError::ProgramStepFailed(BpfStepFailure {
+                program: label,
+                step: BpfLoadStep::EventMap,
+                errno: None,
+            }))?;
+        let ring_buf: RingBuf<MapData> = RingBuf::try_from(map)
+            .map_err(|error| step_failed(label, BpfLoadStep::EventMap, &error))?;
         let loss_map = ebpf
             .take_map(LOSS_COUNTS_MAP_NAME)
             .ok_or(BpfError::InvalidProgramContract)?;
@@ -698,52 +746,93 @@ impl BpfScopeWriter for RealBpfLoader {
     }
 }
 
-/// Zerlegt einen Tracepoint-Anknüpfungspunkt in Kategorie und Name.
+/// Liefert den Tracepoint-Namen eines Anknüpfungspunkts.
 ///
 /// # Description
-/// [`crate::spec::BpfProgramSpec::attach_point`] kodiert einen Tracepoint
-/// als `"kategorie:name"` (z. B. `"sched:sched_process_exec"`).  TCP uses
-/// the separate FEntry branch and therefore never reaches this helper.
+/// [`BpfObjectContract::attach_point`] kodiert einen Tracepoint als
+/// `"kategorie:name"` (z. B. `"sched:sched_process_exec"`). Das Anheften
+/// über BTF braucht nur den Namen (BTF-Typ `btf_trace_<name>`); die
+/// Kategorie ist ein Verzeichnis im Trace-Dateisystem.  TCP uses the
+/// separate FEntry branch and therefore never reaches this helper.
 ///
 /// # Arguments
 /// - `attach_point` (`&str`): der volle Anknüpfungspunkt.
 ///
 /// # Returns
-/// `(kategorie, name)`, beide ohne den trennenden Doppelpunkt.
+/// Den Teil hinter dem ersten Doppelpunkt.
 ///
 /// # Errors
-/// - [`BpfError::ProgramLoadFailed`], wenn `attach_point` keinen
-///   Doppelpunkt enthält.
-fn split_tracepoint_attach_point(attach_point: &str) -> Result<(&str, &str), BpfError> {
-    attach_point
-        .split_once(':')
-        .ok_or(BpfError::ProgramLoadFailed)
+/// - [`BpfError::InvalidProgramContract`], wenn `attach_point` keinen
+///   Doppelpunkt enthält oder der Name leer ist.
+fn tracepoint_name(attach_point: &str) -> Result<&str, BpfError> {
+    match attach_point.split_once(':') {
+        Some((_, name)) if !name.is_empty() => Ok(name),
+        _ => Err(BpfError::InvalidProgramContract),
+    }
+}
+
+/// Reduces an `aya` error to program, step and system error number.
+///
+/// The error is never formatted: its text can contain paths and verifier
+/// output.
+fn step_failed(
+    program: BpfProgramLabel,
+    step: BpfLoadStep,
+    error: &(dyn std::error::Error + 'static),
+) -> BpfError {
+    BpfError::ProgramStepFailed(BpfStepFailure {
+        program,
+        step,
+        errno: system_errno(error),
+    })
+}
+
+/// The first system error number in the source chain of `error`, or `None`
+/// when no link carries one.
+fn system_errno(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    let mut current = Some(error);
+    while let Some(link) = current {
+        if let Some(errno) = link_io_error(link).and_then(std::io::Error::raw_os_error) {
+            return Some(errno);
+        }
+        current = link.source();
+    }
+    None
+}
+
+/// The I/O error that one link of a source chain is or directly wraps.
+///
+/// `aya` declares its plain I/O variants as transparent: their `source()`
+/// already skips the wrapped error, so walking the chain alone would lose
+/// the number.
+fn link_io_error<'a>(link: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::io::Error> {
+    if let Some(error) = link.downcast_ref::<std::io::Error>() {
+        return Some(error);
+    }
+    if let Some(ProgramError::IOError(error) | ProgramError::MapError(MapError::IoError(error))) =
+        link.downcast_ref::<ProgramError>()
+    {
+        return Some(error);
+    }
+    if let Some(MapError::IoError(error)) = link.downcast_ref::<MapError>() {
+        return Some(error);
+    }
+    None
 }
 
 impl BpfLoader for RealBpfLoader {
     /// Siehe [`crate::loader::BpfLoader::load`].
     ///
     /// # Description
-    /// Prüft zuerst [`has_cap_bpf`]; ohne die Fähigkeit endet dieser Aufruf
-    /// sofort mit [`BpfError::CapabilityUnavailable`], ohne einen einzigen
-    /// `aya`-Aufruf zu versuchen. Danach: `program.source.resolve()`,
-    /// `Ebpf::load`, das erste (einzige) Programm aus dem Objekt nehmen, es
-    /// je nach `program.kind` als `TracePoint` oder `KProbe` laden und
-    /// anheften ([`BpfProgramKind::SocketFilter`] liefert
-    /// [`BpfError::UnsupportedProgramKind`]), dann die `"EVENTS"`-Ringpuffer-
-    /// Map nehmen und den gesamten Zustand unter dem neuen
-    /// [`crate::handle::BpfHandle`] registrieren.
+    /// Lädt nie etwas. Eine [`BpfProgramSpec`] trägt keinen Profil-Scope,
+    /// der Lader könnte also nicht belegen, dass die Scope-Map vor dem
+    /// Anheften gefüllt ist. Programme lädt nur
+    /// [`RealBpfLoader::load_contract`] bzw.
+    /// [`RealBpfLoader::load_contracts`]; dort hängt
+    /// [`BpfProgramKind::Tracepoint`] als BTF-Tracepoint am Kernel.
     ///
     /// # Errors
-    /// - [`BpfError::CapabilityUnavailable`]: kein `CAP_BPF`.
-    /// - [`BpfError::Io`]: [`crate::spec::BpfProgramSource::Path`] nicht
-    ///   lesbar.
-    /// - [`BpfError::UnsupportedProgramKind`]: `program.kind` ist
-    ///   [`BpfProgramKind::SocketFilter`].
-    /// - [`BpfError::ProgramLoadFailed`]: jeder andere `aya`-seitige
-    ///   Fehlschlag (Objekt lässt sich nicht laden, kein Programm im
-    ///   Objekt, Laden/Anheften scheitert, `"EVENTS"`-Map fehlt oder hat
-    ///   den falschen Maptyp).
+    /// - [`BpfError::InvalidProgramContract`]: immer.
     fn load(&self, program: &BpfProgramSpec) -> Result<BpfHandle, BpfError> {
         let _ = program;
         // A profileless caller cannot prove map setup occurred before attach.
@@ -795,10 +884,18 @@ impl BpfLoader for RealBpfLoader {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use aya::maps::MapError;
+    use aya::programs::{ProgramError, TracePointError};
+    use aya::sys::SyscallError;
+
     use super::{
-        CAP_BPF_BIT, RealBpfLoader, cap_bpf_bit_set, has_cap_bpf, split_tracepoint_attach_point,
+        CAP_BPF_BIT, RealBpfLoader, cap_bpf_bit_set, has_cap_bpf, step_failed, system_errno,
+        tracepoint_name,
     };
-    use crate::error::BpfError;
+    use crate::error::{BpfError, BpfLoadStep, BpfProgramLabel};
     use crate::handle::BpfHandle;
     use crate::loader::{BpfLoader, BpfScopeWriter};
     use crate::profile::ScopeDelta;
@@ -879,21 +976,70 @@ mod tests {
     }
 
     #[test]
-    fn test_split_tracepoint_attach_point_splits_on_first_colon() -> TestResult {
-        let (category, name) = split_tracepoint_attach_point("sched:sched_process_exec")
-            .map_err(ctx("split_tracepoint_attach_point"))?;
-        assert_eq!(category, "sched");
-        assert_eq!(name, "sched_process_exec");
+    fn test_tracepoint_name_is_the_part_after_the_first_colon() -> TestResult {
+        for (attach_point, expected) in [
+            (crate::EXEC_ATTACH_POINT, "sched_process_exec"),
+            (crate::EXIT_ATTACH_POINT, "sched_process_exit"),
+        ] {
+            let name = tracepoint_name(attach_point).map_err(ctx("tracepoint_name"))?;
+            assert_eq!(name, expected);
+        }
         Ok(())
     }
 
     #[test]
-    fn test_split_tracepoint_attach_point_without_colon_returns_program_load_failed() -> TestResult
-    {
-        let Err(err) = split_tracepoint_attach_point("no-colon-here") else {
-            return Err(TestError::Unexpected("must fail without a colon".into()));
-        };
-        assert!(matches!(err, BpfError::ProgramLoadFailed));
+    fn test_tracepoint_name_without_colon_or_name_is_an_invalid_contract() -> TestResult {
+        for attach_point in ["no-colon-here", "sched:", ""] {
+            let Err(err) = tracepoint_name(attach_point) else {
+                return Err(TestError::Unexpected(format!("accepted {attach_point:?}")));
+            };
+            assert!(matches!(err, BpfError::InvalidProgramContract));
+        }
         Ok(())
+    }
+
+    #[test]
+    fn test_system_errno_finds_the_number_behind_every_aya_wrapper() {
+        let denied = || io::Error::from_raw_os_error(13);
+        assert_eq!(system_errno(&denied()), Some(13));
+        assert_eq!(
+            system_errno(&ProgramError::SyscallError(SyscallError {
+                call: "bpf_raw_tracepoint_open",
+                io_error: denied(),
+            })),
+            Some(13)
+        );
+        // Transparente Varianten: `source()` überspringt den `io::Error`.
+        assert_eq!(system_errno(&ProgramError::IOError(denied())), Some(13));
+        assert_eq!(system_errno(&MapError::IoError(denied())), Some(13));
+        assert_eq!(
+            system_errno(&ProgramError::MapError(MapError::IoError(denied()))),
+            Some(13)
+        );
+    }
+
+    #[test]
+    fn test_system_errno_is_none_when_no_system_call_failed() {
+        assert_eq!(system_errno(&ProgramError::NotLoaded), None);
+        assert_eq!(
+            system_errno(&ProgramError::IOError(io::Error::other(
+                "tracefs not found"
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_step_failed_keeps_the_number_and_drops_the_path() {
+        let error = ProgramError::TracePointError(TracePointError::FileError {
+            filename: PathBuf::from("/sys/kernel/tracing/events/sched/sched_process_exec/id"),
+            io_error: io::Error::from_raw_os_error(13),
+        });
+        let text = step_failed(BpfProgramLabel::Exec, BpfLoadStep::Attach, &error).to_string();
+        assert_eq!(
+            text,
+            "bpf program exec failed at step attach: system error number 13"
+        );
+        assert!(!text.contains('/'));
     }
 }

@@ -202,7 +202,9 @@ impl UdsTransport {
             .await
             .map_err(|_| InfraClientError::Unavailable)?;
         if let Some(expected_uid) = self.expected_peer_uid {
-            let peer = stream.peer_cred().map_err(|_| InfraClientError::Unauthenticated)?;
+            let peer = stream
+                .peer_cred()
+                .map_err(|_| InfraClientError::Unauthenticated)?;
             if peer.uid() != expected_uid {
                 return Err(InfraClientError::Unauthenticated);
             }

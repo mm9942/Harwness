@@ -59,7 +59,11 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn enrollment_error(self, error: NativeError, stage: NativeError) -> NativeError {
-        if matches!(self, Self::Provision | Self::Resume) { stage } else { error }
+        if matches!(self, Self::Provision | Self::Resume) {
+            stage
+        } else {
+            error
+        }
     }
 }
 
@@ -166,9 +170,13 @@ fn validate_platform_scope(
     if !match mode {
         Mode::Provision => ledger.is_first_provision(scope),
         // Resume has its own charged state. It is never a second provision.
-        Mode::Resume => scope.epoch == 1 && ledger.phase == 3 && ledger.revision >= 2 && ledger.valid_charge,
+        Mode::Resume => {
+            scope.epoch == 1 && ledger.phase == 3 && ledger.revision >= 2 && ledger.valid_charge
+        }
         Mode::Existing => ledger.phase == 2 && charged,
-        Mode::ExistingBiometric => ledger.phase == 2 && (charged || (ledger.revision >= 2 && ledger.uncharged)),
+        Mode::ExistingBiometric => {
+            ledger.phase == 2 && (charged || (ledger.revision >= 2 && ledger.uncharged))
+        }
     } {
         return Err(NativeError::Denied);
     }
@@ -176,7 +184,10 @@ fn validate_platform_scope(
         // Independent existing-only journal check; no relaxation of the PIN entry.
         // Root authority still comes from the scope-bound cryptographic envelope.
         for marker in [
-            "biometric.pending", "biometric.next", "biometric.revoked", "biometric.cleanup-confirmed",
+            "biometric.pending",
+            "biometric.next",
+            "biometric.revoked",
+            "biometric.cleanup-confirmed",
             "biometric.cancelled",
         ] {
             match open_beneath(parent.as_fd(), Path::new(marker), OpenMode::read_only()) {
@@ -200,7 +211,10 @@ fn validate_platform_scope(
     Ok(())
 }
 
-fn read_platform_ledger(parent: &File, scope: SelectedScope) -> Result<PlatformLedger, NativeError> {
+fn read_platform_ledger(
+    parent: &File,
+    scope: SelectedScope,
+) -> Result<PlatformLedger, NativeError> {
     let file = private_file(parent, "state.bin", 87)?;
     let mut state = [0u8; 87];
     fixed_read(file, &mut state)?;
@@ -217,7 +231,12 @@ fn read_platform_ledger(parent: &File, scope: SelectedScope) -> Result<PlatformL
 
     // Only the supported charged record formats may reach PIN/biometric open.
     let valid_charge = (1..=10).contains(&state[38]) && state[39] < 128 && state[47] < 128;
-    Ok(PlatformLedger { phase: state[37], revision, uncharged, valid_charge })
+    Ok(PlatformLedger {
+        phase: state[37],
+        revision,
+        uncharged,
+        valid_charge,
+    })
 }
 
 struct PlatformLedger {
@@ -262,7 +281,9 @@ fn lock_scope(root: &Path, scope: SelectedScope) -> Result<File, NativeError> {
     // Android's no_backup parent can be 0771 with the app UID as its GID.
     // The PIN namespace itself still has to be owned by this process and private.
     let root_mode = root_metadata.mode();
-    if root_mode & 0o002 != 0 || (root_mode & 0o020 != 0 && root_metadata.gid() != root_metadata.uid()) {
+    if root_mode & 0o002 != 0
+        || (root_mode & 0o020 != 0 && root_metadata.gid() != root_metadata.uid())
+    {
         return Err(NativeError::Denied);
     }
     let ns = checked_private_dir(open_dir_at(root_fd.as_fd(), Path::new(PIN_NAMESPACE))?)?;
@@ -297,7 +318,10 @@ fn room_store(
         scope_fd.sync_all().map_err(|_| NativeError::Uncertain)?;
     }
     let pinned = checked_private_dir(open_dir_at(scope_fd.as_fd(), Path::new(ROOM_DIR))?)?;
-    let path = root.join(PIN_NAMESPACE).join(scope.canonical_uuid()).join(ROOM_DIR);
+    let path = root
+        .join(PIN_NAMESPACE)
+        .join(scope.canonical_uuid())
+        .join(ROOM_DIR);
     let named = File::from(open_dir_nofollow(&path)?);
     let a = pinned.metadata()?;
     let b = named.metadata()?;
@@ -311,7 +335,10 @@ fn room_store(
 /// room directory that was never written beyond creating its enrollment lock.
 /// Staged anchors, vault artifacts, journals, arbitrary directories, and even
 /// a conflicting artifact next to a previously valid fence fail closed.
-fn uncommitted_retirement(scope_fd: &File, scope: SelectedScope) -> Result<Option<File>, NativeError> {
+fn uncommitted_retirement(
+    scope_fd: &File,
+    scope: SelectedScope,
+) -> Result<Option<File>, NativeError> {
     if !read_platform_ledger(scope_fd, scope)?.is_first_provision(scope) {
         return Err(NativeError::Denied);
     }
@@ -320,9 +347,15 @@ fn uncommitted_retirement(scope_fd: &File, scope: SelectedScope) -> Result<Optio
         match name.to_str() {
             // Kotlin holds and verifies state.lock. Never open that inode here.
             Some("state.lock" | "state.bin") => {}
-            Some("pin.pending") => { private_file(scope_fd, "pin.pending", 0)?; }
+            Some("pin.pending") => {
+                private_file(scope_fd, "pin.pending", 0)?;
+            }
             Some("pin.next") => {
-                let file = open_beneath(scope_fd.as_fd(), Path::new("pin.next"), OpenMode::read_only())?;
+                let file = open_beneath(
+                    scope_fd.as_fd(),
+                    Path::new("pin.next"),
+                    OpenMode::read_only(),
+                )?;
                 ensure_private_regular(&file)?;
                 let meta = file.metadata()?;
                 // An interrupted first write can contain only part of this slot.
@@ -338,7 +371,8 @@ fn uncommitted_retirement(scope_fd: &File, scope: SelectedScope) -> Result<Optio
                 }
             }
             Some(ROOM_DIR) => {
-                let room = checked_private_dir(open_dir_at(scope_fd.as_fd(), Path::new(ROOM_DIR))?)?;
+                let room =
+                    checked_private_dir(open_dir_at(scope_fd.as_fd(), Path::new(ROOM_DIR))?)?;
                 for entry in read_dir_names(room.as_fd())? {
                     if entry != ENROLLMENT_LOCK {
                         return Err(NativeError::Recovery);
@@ -360,9 +394,9 @@ fn uncommitted_retirement(scope_fd: &File, scope: SelectedScope) -> Result<Optio
     Ok(retired)
 }
 
-#[cfg(feature = "vault-uia-chat")]
+#[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
 use crate::uia_room_operations::{ParkedExpiry, RoomOperations};
-#[cfg(feature = "vault-uia-chat")]
+#[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
 pub(crate) struct ChatLease {
     pub(crate) owner: Arc<OpenedEnrollment>,
     pub(crate) ops: Arc<RoomOperations>,
@@ -374,14 +408,17 @@ struct Entry {
     // Taken and revoked on park. The registry retains only a key-free
     // cancellation fence and the old exact scope/attempt until run exits.
     owner: Option<Arc<OpenedEnrollment>>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     parked: Option<i64>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     parked_owner_lock: Option<File>,
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     ops: Arc<RoomOperations>,
-    #[cfg(feature = "vault-uia-chat")]
-    library: Option<([u8; 32], Arc<crate::private_library_owner::PrivateLibraryOwner>)>,
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+    library: Option<(
+        [u8; 32],
+        Arc<crate::private_library_owner::PrivateLibraryOwner>,
+    )>,
 }
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -414,8 +451,9 @@ impl Registry {
             other => mode.enrollment_error(other, NativeError::EnrollmentRoomDirectory),
         })?;
         if matches!(mode, Mode::Provision) {
-            store.provision_new(&proof)
-                .map_err(|err| mode.enrollment_error(err.into(), NativeError::EnrollmentRoomWrite))?;
+            store.provision_new(&proof).map_err(|err| {
+                mode.enrollment_error(err.into(), NativeError::EnrollmentRoomWrite)
+            })?;
         }
         // Only the freshly charged resume mode can publish an already-authenticated
         // staged genesis. All other existing opens must use a committed anchor.
@@ -424,8 +462,10 @@ impl Registry {
         } else {
             store.open_existing(proof)
         };
-        let owner = Arc::new(opened
-            .map_err(|err| mode.enrollment_error(err.into(), NativeError::EnrollmentRoomVerify))?);
+        let owner =
+            Arc::new(opened.map_err(|err| {
+                mode.enrollment_error(err.into(), NativeError::EnrollmentRoomVerify)
+            })?);
         self.entries
             .lock()
             .map_err(|_| NativeError::Unavailable)?
@@ -433,13 +473,13 @@ impl Registry {
                 token,
                 scope,
                 owner: Some(owner),
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 parked: None,
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 parked_owner_lock: None,
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
                 ops: Arc::new(RoomOperations::default()),
-                #[cfg(feature = "vault-uia-chat")]
+                #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
                 library: None,
             });
         Ok(token)
@@ -454,8 +494,12 @@ impl Registry {
         retire: bool,
     ) -> Result<(), NativeError> {
         let _open = self.open_gate.try_lock().map_err(|_| NativeError::Busy)?;
-        if self.entries.lock().map_err(|_| NativeError::Unavailable)?
-            .iter().any(|entry| entry.scope == scope)
+        if self
+            .entries
+            .lock()
+            .map_err(|_| NativeError::Unavailable)?
+            .iter()
+            .any(|entry| entry.scope == scope)
         {
             return Err(NativeError::Busy);
         }
@@ -480,7 +524,9 @@ impl Registry {
             return Err(NativeError::Recovery);
         }
         marker.sync_all().map_err(|_| NativeError::Uncertain)?;
-        locked_scope.sync_all().map_err(|_| NativeError::Uncertain)?;
+        locked_scope
+            .sync_all()
+            .map_err(|_| NativeError::Uncertain)?;
         Ok(())
     }
 
@@ -504,54 +550,86 @@ impl Registry {
             .find(|entry| entry.token == token && entry.scope == scope)
             .and_then(|entry| entry.owner.clone())
     }
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn chat(&self, token: i64, scope: SelectedScope) -> Option<ChatLease> {
         let entries = self.entries.lock().ok()?;
         entries
             .iter()
             .find(|e| e.token == token && e.scope == scope)
-            .and_then(|e| Some(ChatLease {
-                owner: e.owner.clone()?,
-                ops: Arc::clone(&e.ops),
-            }))
+            .and_then(|e| {
+                Some(ChatLease {
+                    owner: e.owner.clone()?,
+                    ops: Arc::clone(&e.ops),
+                })
+            })
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) fn register_library(
-        &self, token: i64, scope: SelectedScope, root: &Path, profile: [u8; 32],
+        &self,
+        token: i64,
+        scope: SelectedScope,
+        root: &Path,
+        profile: [u8; 32],
         authority: crate::private_library_owner::LibraryAuthority,
     ) {
         let directory = root.join(PIN_NAMESPACE).join(scope.canonical_uuid());
-        let Ok(library) = crate::private_library_owner::PrivateLibraryOwner::new(directory, authority) else { return; };
-        let Ok(mut entries) = self.entries.lock() else { return; };
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.token == token && entry.scope == scope) {
+        let Ok(library) =
+            crate::private_library_owner::PrivateLibraryOwner::new(directory, authority)
+        else {
+            return;
+        };
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.token == token && entry.scope == scope)
+        {
             if entry.owner.is_some() && entry.library.is_none() {
                 entry.library = Some((profile, Arc::new(library)));
             }
         }
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
     pub(crate) fn library(
-        &self, token: i64, scope: SelectedScope, profile: [u8; 32],
+        &self,
+        token: i64,
+        scope: SelectedScope,
+        profile: [u8; 32],
     ) -> Option<Arc<crate::private_library_owner::PrivateLibraryOwner>> {
         let entries = self.entries.lock().ok()?;
-        let entry = entries.iter().find(|entry| entry.token == token && entry.scope == scope)?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.token == token && entry.scope == scope)?;
         let (bound, owner) = entry.library.as_ref()?;
         (*bound == profile && owner.active()).then(|| Arc::clone(owner))
     }
 
-    #[cfg(feature = "vault-uia-chat")]
-    pub(crate) fn park(&self, token: i64, scope: SelectedScope, attempt: i64) -> Option<ParkedExpiry> {
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
+    pub(crate) fn park(
+        &self,
+        token: i64,
+        scope: SelectedScope,
+        attempt: i64,
+    ) -> Option<ParkedExpiry> {
         let mut entries = self.entries.lock().ok()?;
-        let entry = entries.iter_mut().find(|entry| entry.token == token && entry.scope == scope)?;
-        if entry.parked.is_some() || entry.owner.is_none() { return None; }
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.token == token && entry.scope == scope)?;
+        if entry.parked.is_some() || entry.owner.is_none() {
+            return None;
+        }
         let expiry = entry.ops.park(attempt)?;
         entry.parked = Some(attempt);
+        #[cfg(target_os = "android")]
         if let Some((_, library)) = entry.library.take() {
             library.revoke();
         }
-        entry.parked_owner_lock = entry.owner.take()
+        entry.parked_owner_lock = entry
+            .owner
+            .take()
             .and_then(|owner| owner.revoke_and_take_owner_lock());
         if entry.parked_owner_lock.is_none() {
             entry.ops.cancel_parked(attempt);
@@ -564,25 +642,41 @@ impl Registry {
     /// Cancellation/publication does not clear it: native Finish must first
     /// unwind the worker and remove the entry that retains the OS owner lock.
     /// This issues no handle and neither consults nor returns vault contents.
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn has_pending_parked(&self, scope: SelectedScope) -> Option<bool> {
         let entries = self.entries.lock().ok()?;
-        Some(entries.iter().any(|entry| entry.scope == scope && entry.parked.is_some()))
+        Some(
+            entries
+                .iter()
+                .any(|entry| entry.scope == scope && entry.parked.is_some()),
+        )
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn cancel_parked(&self, token: i64, scope: SelectedScope, attempt: i64) -> bool {
-        let Ok(entries) = self.entries.lock() else { return false; };
-        entries.iter().find(|entry| entry.token == token && entry.scope == scope &&
-            entry.parked == Some(attempt))
+        let Ok(entries) = self.entries.lock() else {
+            return false;
+        };
+        entries
+            .iter()
+            .find(|entry| {
+                entry.token == token && entry.scope == scope && entry.parked == Some(attempt)
+            })
             .is_some_and(|entry| entry.ops.cancel_parked(attempt))
     }
 
-    #[cfg(feature = "vault-uia-chat")]
+    #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
     pub(crate) fn finish_chat(&self, token: i64, scope: SelectedScope, attempt: i64) {
-        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(index) = entries.iter().position(|entry| entry.token == token && entry.scope == scope)
-        else { return; };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = entries
+            .iter()
+            .position(|entry| entry.token == token && entry.scope == scope)
+        else {
+            return;
+        };
         entries[index].ops.finish(attempt);
         if entries[index].parked == Some(attempt) {
             entries.swap_remove(index);
@@ -600,15 +694,15 @@ impl Registry {
         {
             // A hard lock still closes a parked writer. Keep its key-free
             // tombstone until the native worker returns, fencing re-open.
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             if let Some(attempt) = entries[index].parked {
                 entries[index].ops.cancel_parked(attempt);
                 return true;
             }
             // Invalidate all old Arc clones before another admission can proceed.
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             entries[index].ops.revoke();
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
             if let Some((_, library)) = &entries[index].library {
                 library.revoke();
             }
@@ -629,9 +723,9 @@ impl Drop for Registry {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", any(target_os = "android", test)))]
             entry.ops.revoke();
-            #[cfg(feature = "vault-uia-chat")]
+            #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
             if let Some((_, library)) = &entry.library {
                 library.revoke();
             }
@@ -720,14 +814,24 @@ mod tests {
         let metadata = std::fs::metadata(f.dir.path())?;
         if metadata.uid() == metadata.gid() {
             std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o771))?;
-            assert!(registry.restart_uncommitted(f.dir.path(), f.scope, false).is_ok());
+            assert!(
+                registry
+                    .restart_uncommitted(f.dir.path(), f.scope, false)
+                    .is_ok()
+            );
         }
         std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o773))?;
-        assert!(matches!(f.open(&registry, Mode::Provision), Err(NativeError::EnrollmentRoomDirectory)));
+        assert!(matches!(
+            f.open(&registry, Mode::Provision),
+            Err(NativeError::EnrollmentRoomDirectory)
+        ));
 
         std::fs::set_permissions(f.dir.path(), std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(namespace, std::fs::Permissions::from_mode(0o770))?;
-        assert!(matches!(f.open(&registry, Mode::Provision), Err(NativeError::EnrollmentRoomDirectory)));
+        assert!(matches!(
+            f.open(&registry, Mode::Provision),
+            Err(NativeError::EnrollmentRoomDirectory)
+        ));
         Ok(())
     }
 
@@ -750,6 +854,30 @@ mod tests {
         f.platform(2)?;
         let next = f.open(&reg, Mode::Existing).expect("real existing");
         assert_ne!(h, next);
+        Ok(())
+    }
+
+    #[test]
+    fn revoke_locks_the_selected_uia_and_the_next_unlock_selects_it_again() -> TestResult {
+        use crate::uia_room_enrollment::SelectError;
+        let f = Fixture::new()?;
+        let reg = Registry::default();
+        f.platform(1)?;
+        let h = f.open(&reg, Mode::Provision).expect("native new");
+        let owner = reg.get(h, f.scope).expect("exact scope");
+        let selected = owner.select_uia("reader").expect("selected");
+        let (room, lease) = owner.room();
+        assert!(room != *owner.room_id());
+        assert!(lease.load(&room).is_ok());
+        assert!(owner.book().is_ok());
+        assert!(reg.revoke(h, f.scope));
+        assert!(lease.load(&room).is_err());
+        assert!(matches!(owner.book(), Err(SelectError::Locked)));
+        f.platform(2)?;
+        let next = f.open(&reg, Mode::Existing).expect("real existing");
+        let owner = reg.get(next, f.scope).expect("exact scope");
+        assert!(owner.select_uia("reader") == Ok(selected));
+        assert!(owner.room().0 == room);
         Ok(())
     }
 

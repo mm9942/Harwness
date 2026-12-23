@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_delivery_title">Activité récente des notifications</string>
+    <string name="dod_delivery_empty">Aucune alerte en direct enregistrée pour ce profil pendant cette connexion.</string>
+    <string name="dod_delivery_scope">Jusqu’à 32 alertes en direct pour ce profil pendant la connexion en cours. La transmission à Android ne confirme ni l’affichage ni la lecture.</string>
+    <string name="dod_delivery_totals">Transmises à Android · %1$d\nOuvertures depuis les notifications · %2$d</string>
+    <string name="dod_delivery_issues">Bloquées · %1$d   Échecs · %2$d</string>
+    <string name="dod_delivery_grouped">Envois regroupant plusieurs alertes · %1$d</string>
+    <string name="dod_delivery_event">%1$s · %2$s</string>
+    <string name="dod_delivery_submitted">Transmise à Android</string>
+    <string name="dod_delivery_blocked">Android a bloqué les notifications de l’application ou du canal.</string>
+    <string name="dod_delivery_failed">Échec de la transmission à Android.</string>
+    <string name="dod_delivery_opened">Vue ouverte depuis la notification · %1$s</string>
+    <string name="dod_delivery_less">Afficher seulement les plus récentes</string>
+    <string name="dod_delivery_all">Afficher toutes les entrées (%1$d)</string>
+    <plurals name="dod_delivery_batch">
+        <item quantity="one">Transmise à Android avec %1$d constat supplémentaire.</item>
+        <item quantity="other">Transmise à Android avec %1$d constats supplémentaires.</item>
+    </plurals>
+    <plurals name="dod_delivery_burst">
+        <item quantity="one">Mise à jour silencieuse transmise à Android · %1$d répétition dans cette série</item>
+        <item quantity="other">Mise à jour silencieuse transmise à Android · %1$d répétitions dans cette série</item>
+    </plurals>
+    <string name="dod_medium_channel">DoD · Constats de gravité moyenne</string>
+    <string name="dod_medium_title">Constats Harw de gravité moyenne</string>
+    <string name="dod_medium_message">Ouvrez DoD pour les vérifier.</string>
+    <string name="dod_medium_note">Une seule notification silencieuse avec le nombre de constats. Désactivée par défaut.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d nouveau constat de gravité moyenne</item>
+        <item quantity="other">%1$d nouveaux constats de gravité moyenne</item>
+    </plurals>
+</resources>

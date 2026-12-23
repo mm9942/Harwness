@@ -37,6 +37,28 @@ pub const MAX_PAGE: usize = 10_000;
 /// Lifecycle marker the runtime writes after a history replacement.
 const HISTORY_REPLACED_MARKER: &str = "history_replaced";
 
+/// A canonical attachment and a cheap freshness check for subsequent chunks.
+pub struct SessionFileOccurrence {
+    pub(crate) file: harw_protocol::session_wire::SessionFileRef,
+    pub(crate) sequence: u64,
+    pub(crate) origin: harw_types::ContentDigest,
+    source: Option<(
+        std::path::PathBuf,
+        SessionId,
+        harw_session_store::TranscriptReader,
+    )>,
+}
+
+impl SessionFileOccurrence {
+    pub(crate) fn current(&self) -> bool {
+        self.source.as_ref().is_none_or(|(root, id, reader)| {
+            TranscriptStore::new(root)
+                .snapshot_is_current(id, reader)
+                .unwrap_or(false)
+        })
+    }
+}
+
 /// Read access to session transcripts, in transcript order.
 pub trait TranscriptSource: Send + Sync {
     /// Records with sequence >= from_sequence, at most `limit`, ascending.
@@ -46,6 +68,30 @@ pub trait TranscriptSource: Send + Sync {
         from_sequence: u64,
         limit: usize,
     ) -> Result<Vec<TranscriptRecord>, HostError>;
+
+    /// Resolve only an exact user-message occurrence in the canonical transcript.
+    fn session_file(
+        &self,
+        session: &SessionId,
+        item: &harw_types::ItemId,
+        index: u32,
+        head: u64,
+    ) -> Result<crate::replay::SessionFileOccurrence, HostError> {
+        if head > MAX_PAGE as u64 {
+            return Err(HostError::Denied(
+                "file history exceeds the read limit".into(),
+            ));
+        }
+        let records = self.read_from(session, 0, head as usize)?;
+        let (file, sequence, origin) =
+            selected_file(records.into_iter().map(Ok), session, item, index, head)?;
+        Ok(SessionFileOccurrence {
+            file,
+            sequence,
+            origin,
+            source: None,
+        })
+    }
 
     /// An authoritative read of the visible user/assistant prefix, stopping
     /// before an exact canonical user item. Unsupported stores fail closed.
@@ -70,7 +116,9 @@ pub trait TranscriptSource: Send + Sync {
 
     /// The first sequence belonging to the current canonical transcript.
     /// Archives keep the preceding records but chat replay must never mix them in.
-    fn canonical_floor(&self, _session: &SessionId, _head: u64) -> Result<u64, HostError> { Ok(0) }
+    fn canonical_floor(&self, _session: &SessionId, _head: u64) -> Result<u64, HostError> {
+        Ok(0)
+    }
 
     /// Sequence the next appended record will get (0 for no transcript).
     fn head(&self, session: &SessionId) -> Result<u64, HostError>;
@@ -104,6 +152,36 @@ impl StoreTranscripts {
 }
 
 impl TranscriptSource for StoreTranscripts {
+    fn session_file(
+        &self,
+        session: &SessionId,
+        item: &harw_types::ItemId,
+        index: u32,
+        head: u64,
+    ) -> Result<crate::replay::SessionFileOccurrence, HostError> {
+        // Each journal record is size-limited by TranscriptReader. Retain only
+        // the selected occurrence while scanning its pinned byte horizon.
+        let mut reader = self.store.snapshot_reader(session, FORK_SCAN_MAX_BYTES)?;
+        let (file, sequence, origin) = selected_file(
+            reader
+                .by_ref()
+                .map(|record| record.map_err(HostError::from)),
+            session,
+            item,
+            index,
+            head,
+        )?;
+        if !self.store.snapshot_is_current(session, &reader)? {
+            return Err(HostError::Busy("session changed during file lookup".into()));
+        }
+        Ok(SessionFileOccurrence {
+            file,
+            sequence,
+            origin,
+            source: Some((self.store.root().to_path_buf(), session.clone(), reader)),
+        })
+    }
+
     fn fork_prefix(
         &self,
         session: &SessionId,
@@ -136,19 +214,32 @@ impl TranscriptSource for StoreTranscripts {
     }
 
     fn displayed_fork_prefix(
-        &self, session: &SessionId, selection: &harw_protocol::session_wire::DisplayedForkV1,
+        &self,
+        session: &SessionId,
+        selection: &harw_protocol::session_wire::DisplayedForkV1,
         thread: &harw_types::ThreadRef,
     ) -> Result<Vec<TurnItem>, HostError> {
-        let mut reader = self.store.snapshot_reader(session, FORK_SCAN_MAX_BYTES)
-            .map_err(|_| HostError::Denied("Displayed fork source unavailable or above the safe size limit".into()))?;
+        let mut reader = self
+            .store
+            .snapshot_reader(session, FORK_SCAN_MAX_BYTES)
+            .map_err(|_| {
+                HostError::Denied(
+                    "Displayed fork source unavailable or above the safe size limit".into(),
+                )
+            })?;
         let items = canonical_fork_items(
             reader.by_ref().map(|record| {
                 record.map_err(|_| HostError::Denied("Displayed fork source is incomplete".into()))
-            }), session, selection.head.durable, Some(thread),
+            }),
+            session,
+            selection.head.durable,
+            Some(thread),
         )?;
         let result = verified_displayed_fork(items, selection)?;
         if !self.store.snapshot_is_current(session, &reader)? {
-            return Err(HostError::Busy("Displayed chat changed; refresh it and try Fork again".into()));
+            return Err(HostError::Busy(
+                "Displayed chat changed; refresh it and try Fork again".into(),
+            ));
         }
         Ok(result)
     }
@@ -181,7 +272,9 @@ impl TranscriptSource for StoreTranscripts {
     }
 
     fn canonical_floor(&self, session: &SessionId, head: u64) -> Result<u64, HostError> {
-        let Some(reader) = self.reader(session)? else { return Ok(0); };
+        let Some(reader) = self.reader(session)? else {
+            return Ok(0);
+        };
         canonical_floor(reader.map(|record| record.map_err(HostError::from)), head)
     }
 
@@ -216,16 +309,29 @@ fn canonical_floor(
     let mut pending = None::<(u64, u64)>;
     for record in records {
         let record = record?;
-        if record.sequence >= head { break; }
-        if record.kind != RecordKind::Lifecycle { continue; }
-        let marker = record.payload.get("marker").and_then(serde_json::Value::as_str);
-        let count = record.payload.get("item_count").and_then(serde_json::Value::as_u64);
+        if record.sequence >= head {
+            break;
+        }
+        if record.kind != RecordKind::Lifecycle {
+            continue;
+        }
+        let marker = record
+            .payload
+            .get("marker")
+            .and_then(serde_json::Value::as_str);
+        let count = record
+            .payload
+            .get("item_count")
+            .and_then(serde_json::Value::as_u64);
         match (marker, count) {
             (Some(HISTORY_REPLACE_STARTED), Some(count)) if pending.is_none() => {
                 pending = Some((record.sequence, count));
             }
             (Some(HISTORY_REPLACED_MARKER), Some(count)) => {
-                let first = record.sequence.checked_sub(count).ok_or_else(|| HostError::Storage("invalid replacement extent".into()))?;
+                let first = record
+                    .sequence
+                    .checked_sub(count)
+                    .ok_or_else(|| HostError::Storage("invalid replacement extent".into()))?;
                 if let Some((start, claimed_count)) = pending.take()
                     && (claimed_count != count || Some(first) != start.checked_add(1))
                 {
@@ -233,8 +339,9 @@ fn canonical_floor(
                 }
                 floor = first;
             }
-            (Some(HISTORY_REPLACE_STARTED | HISTORY_REPLACED_MARKER), _) =>
-                return Err(HostError::Storage("invalid history replacement".into())),
+            (Some(HISTORY_REPLACE_STARTED | HISTORY_REPLACED_MARKER), _) => {
+                return Err(HostError::Storage("invalid history replacement".into()));
+            }
             _ => {}
         }
     }
@@ -242,6 +349,133 @@ fn canonical_floor(
         return Err(HostError::Storage("uncommitted history replacement".into()));
     }
     Ok(floor)
+}
+
+fn selected_file(
+    records: impl Iterator<Item = Result<TranscriptRecord, HostError>>,
+    session: &SessionId,
+    item_id: &harw_types::ItemId,
+    index: u32,
+    head: u64,
+) -> Result<
+    (
+        harw_protocol::session_wire::SessionFileRef,
+        u64,
+        harw_types::ContentDigest,
+    ),
+    HostError,
+> {
+    let corrupt = || HostError::Storage("invalid session file history".into());
+    let mut next_record = 0_u64;
+    let mut item_count = 0_u64;
+    let mut previous_commit = 0_u64;
+    let mut floor = 0_u64;
+    let mut frame = None;
+    let mut last = None;
+    let mut previous_match = None;
+    let mut selected = None;
+    let mut origin = None;
+    let mut thread = None;
+    for record in records {
+        let record = record?;
+        if &record.session_id != session || record.sequence != next_record {
+            return Err(corrupt());
+        }
+        if next_record >= head {
+            return Err(HostError::Busy("session file history changed".into()));
+        }
+        next_record += 1;
+        let marker = (record.kind == RecordKind::Lifecycle)
+            .then(|| {
+                record
+                    .payload
+                    .get("marker")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten();
+        if record.kind == RecordKind::Item
+            || matches!(
+                marker,
+                Some(HISTORY_REPLACE_STARTED | HISTORY_REPLACED_MARKER)
+            )
+        {
+            if thread.get_or_insert_with(|| record.thread.clone()) != &record.thread {
+                return Err(corrupt());
+            }
+        }
+        match marker {
+            Some(HISTORY_REPLACE_STARTED) => {
+                let count = record
+                    .payload
+                    .get("item_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(corrupt)?;
+                if frame.replace((item_count, count)).is_some() {
+                    return Err(corrupt());
+                }
+            }
+            Some(HISTORY_REPLACED_MARKER) => {
+                let count = record
+                    .payload
+                    .get("item_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(corrupt)?;
+                floor = item_count.checked_sub(count).ok_or_else(corrupt)?;
+                if let Some((start, expected)) = frame.take() {
+                    if expected != count || start != floor {
+                        return Err(corrupt());
+                    }
+                } else if floor < previous_commit {
+                    return Err(corrupt());
+                }
+                previous_commit = item_count;
+            }
+            _ if record.kind == RecordKind::Item => {
+                if record.payload.get("id").and_then(serde_json::Value::as_str)
+                    == Some(item_id.as_str())
+                {
+                    let evidence = serde_json::to_vec(&(
+                        "harw.attachment.origin/v1",
+                        session,
+                        &record.thread,
+                        record.sequence,
+                        &record.payload,
+                        index,
+                    ))
+                    .map_err(|_| corrupt())?;
+                    origin = Some((record.sequence, harw_types::ContentDigest::of(&evidence)));
+                    let decoded: TurnItem =
+                        serde_json::from_value(record.payload).map_err(|_| corrupt())?;
+                    let occurrence = match decoded {
+                        TurnItem::UserMessage(message) => {
+                            message.files.into_iter().nth(index as usize)
+                        }
+                        _ => None,
+                    };
+                    // A retained rewrite may copy the same immutable item. A
+                    // changed slot under that ID is ambiguous for a stale UI.
+                    if last.is_some() && selected != occurrence {
+                        return Err(HostError::NotFound);
+                    }
+                    selected = occurrence;
+                    previous_match = last.replace(item_count);
+                }
+                item_count += 1;
+            }
+            _ if frame.is_some() => return Err(corrupt()),
+            _ => {}
+        }
+    }
+    if frame.is_some() || next_record != head {
+        return Err(HostError::Busy("session file history changed".into()));
+    }
+    if last.is_none_or(|position| position < floor)
+        || previous_match.is_some_and(|position| position >= floor)
+    {
+        return Err(HostError::NotFound);
+    }
+    let (sequence, origin) = origin.ok_or(HostError::NotFound)?;
+    Ok((selected.ok_or(HostError::NotFound)?, sequence, origin))
 }
 
 fn canonical_fork_items(
@@ -269,7 +503,8 @@ fn canonical_fork_items(
             ));
         }
         scanned += 1;
-        if record.session_id != *session || record.sequence != index as u64
+        if record.session_id != *session
+            || record.sequence != index as u64
             || expected_thread.is_some_and(|thread| *thread != record.thread)
         {
             return Err(ambiguous());
@@ -325,7 +560,9 @@ fn canonical_fork_items(
 
 fn canonical_fork_prefix(
     records: impl Iterator<Item = Result<TranscriptRecord, HostError>>,
-    session: &SessionId, before: &str, committed_head: u64,
+    session: &SessionId,
+    before: &str,
+    committed_head: u64,
 ) -> Result<Vec<TurnItem>, HostError> {
     use harw_protocol::items::ContentPart;
     let ambiguous = || HostError::Denied("fork source snapshot is incomplete or ambiguous".into());
@@ -334,14 +571,7 @@ fn canonical_fork_prefix(
     let mut unique = std::collections::HashSet::with_capacity(items.len());
     let mut target = None;
     for (offset, item) in items.iter().enumerate() {
-        let id = match item {
-            TurnItem::UserMessage(m) => m.id.as_str(),
-            TurnItem::AssistantMessage(m) => m.id.as_str(),
-            TurnItem::Reasoning(m) => m.id.as_str(),
-            TurnItem::ToolCall(m) => m.id.as_str(),
-            TurnItem::ToolResult(m) => m.id.as_str(),
-            TurnItem::Error(m) => m.id.as_str(),
-        };
+        let id = item.id().as_str();
         if !unique.insert(id) {
             return Err(ambiguous());
         }
@@ -387,10 +617,19 @@ fn verified_displayed_fork(
     selection: &harw_protocol::session_wire::DisplayedForkV1,
 ) -> Result<Vec<TurnItem>, HostError> {
     use harw_protocol::items::ContentPart;
-    use harw_protocol::session_wire::{DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, displayed_fork_body_v1};
-    let changed = || HostError::Denied("Displayed chat changed; refresh it and try Fork again".into());
-    let large = || HostError::Denied("The displayed prefix exceeds the safe fork limit; nothing was copied".into());
-    if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&selection.rows.len()) { return Err(large()); }
+    use harw_protocol::session_wire::{
+        DISPLAYED_FORK_MAX_ROWS, DisplayedForkRoleV1, displayed_fork_body_with_files_v1,
+    };
+    let changed =
+        || HostError::Denied("Displayed chat changed; refresh it and try Fork again".into());
+    let large = || {
+        HostError::Denied(
+            "The displayed prefix exceeds the safe fork limit; nothing was copied".into(),
+        )
+    };
+    if !(1..=DISPLAYED_FORK_MAX_ROWS).contains(&selection.rows.len()) {
+        return Err(large());
+    }
     let mut actual = std::collections::HashMap::new();
     for (position, row) in items.into_iter().enumerate() {
         let id = match &row {
@@ -398,39 +637,67 @@ fn verified_displayed_fork(
             TurnItem::AssistantMessage(m) => m.id.as_str(),
             _ => continue,
         };
-        if actual.insert(id.to_owned(), (position, row)).is_some() { return Err(changed()); }
+        if actual.insert(id.to_owned(), (position, row)).is_some() {
+            return Err(changed());
+        }
     }
     let mut previous = None;
     let mut prefix = Vec::with_capacity(selection.rows.len());
     let mut total_bytes = 0usize;
     for wanted in &selection.rows {
         let (position, row) = actual.remove(&wanted.item_id).ok_or_else(changed)?;
-        if previous.is_some_and(|p| p >= position) { return Err(changed()); }
+        if previous.is_some_and(|p| p >= position) {
+            return Err(changed());
+        }
         previous = Some(position);
         let (role, content) = match &row {
             TurnItem::UserMessage(m) => (DisplayedForkRoleV1::User, &m.content),
             TurnItem::AssistantMessage(m) => (DisplayedForkRoleV1::Assistant, &m.content),
             _ => return Err(changed()),
         };
-        if role != wanted.role { return Err(changed()); }
+        if role != wanted.role {
+            return Err(changed());
+        }
         let mut media = Vec::new();
         let mut parts = Vec::with_capacity(content.len());
         for part in content {
             match part {
                 ContentPart::Text { text } => parts.push(text.as_str()),
-                ContentPart::Media { media: reference, .. } if role == DisplayedForkRoleV1::User => {
+                ContentPart::Media {
+                    media: reference, ..
+                } if role == DisplayedForkRoleV1::User => {
                     media.push(reference.clone());
                     parts.push("[image]");
                 }
-                _ => return Err(HostError::Denied("An attachment in the displayed chat is not available for a verified fork".into())),
+                _ => {
+                    return Err(HostError::Denied(
+                        "An attachment in the displayed chat is not available for a verified fork"
+                            .into(),
+                    ));
+                }
             }
         }
         // Must be the very row the UI drew, not an older/newer row that reused an ID.
-        let body = displayed_fork_body_v1(&parts.join("
-"), &media).map_err(|_| changed())?;
-        if blake3::hash(&body).as_bytes() != &wanted.body_digest { return Err(changed()); }
+        let files = match &row {
+            TurnItem::UserMessage(m) => m.files.as_slice(),
+            _ => &[],
+        };
+        let body = displayed_fork_body_with_files_v1(
+            &parts.join(
+                "
+",
+            ),
+            &media,
+            files,
+        )
+        .map_err(|_| changed())?;
+        if blake3::hash(&body).as_bytes() != &wanted.body_digest {
+            return Err(changed());
+        }
         total_bytes = total_bytes.saturating_add(body.len());
-        if total_bytes > FORK_PREFIX_MAX_BYTES { return Err(large()); }
+        if total_bytes > FORK_PREFIX_MAX_BYTES {
+            return Err(large());
+        }
         prefix.push(row);
     }
     Ok(prefix)
@@ -505,9 +772,8 @@ impl TranscriptSource for MemoryTranscripts {
 
 /// Deterministic turn id for a replayed item: `replay-<sequence>`.
 ///
-/// The runtime persists bare [`TurnItem`]s without their turn id, so replay
-/// cannot recover the original one. The fallback is stable across attaches
-/// and hosts, so the same record always yields the same frame.
+/// Used when a durable item does not include its original turn ID. The
+/// fallback is stable across attaches and hosts.
 #[must_use]
 pub fn replay_turn_id(sequence: u64) -> Option<TurnId> {
     TurnId::try_from_str(format!("replay-{sequence}")).ok()
@@ -531,7 +797,15 @@ pub fn record_to_frame(record: &TranscriptRecord) -> Option<SessionFrame> {
                     return None;
                 }
             };
-            let turn_id = replay_turn_id(record.sequence)?;
+            let turn_id = match &item {
+                TurnItem::BackgroundResult(background) => {
+                    if !background.result.valid_for(&record.session_id) {
+                        return None;
+                    }
+                    background.turn.clone()
+                }
+                _ => replay_turn_id(record.sequence)?,
+            };
             Some(SessionFrame::Turn(TurnEvent::ItemAdded { turn_id, item }))
         }
         RecordKind::Lifecycle => {
@@ -675,6 +949,73 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    #[test]
+    fn session_file_lookup_handles_long_logs_and_removes_rewritten_rows() -> TestResult {
+        let file = harw_protocol::session_wire::SessionFileRef {
+            file_id: "f".into(),
+            name: "f.zip".into(),
+            mime: "application/zip".into(),
+            size_bytes: 0,
+            sha256: "digest".into(),
+        };
+        let id = ItemId::from_str("target");
+        let item = serde_json::to_value(TurnItem::UserMessage(UserMessageItem {
+            id: id.clone(),
+            files: vec![file.clone()],
+            file_context: String::new(),
+            content: vec![],
+        }))?;
+        let last = 32780;
+        let history = || {
+            (0..=last).map(|n| {
+                Ok(if n == 0 {
+                    record(n, RecordKind::Item, item.clone())
+                } else {
+                    record(n, RecordKind::Lifecycle, serde_json::Value::Null)
+                })
+            })
+        };
+        let (selected, sequence, original) =
+            selected_file(history(), &session(), &id, 0, last + 1)?;
+        assert_eq!(selected, file);
+        assert_eq!(sequence, 0);
+        let replacement = [
+            Ok(record(
+                last + 1,
+                RecordKind::Lifecycle,
+                serde_json::json!({"marker":"history_replace_started","item_count":1}),
+            )),
+            Ok(record(last + 2, RecordKind::Item, item.clone())),
+            Ok(record(
+                last + 3,
+                RecordKind::Lifecycle,
+                serde_json::json!({"marker":"history_replaced","item_count":1}),
+            )),
+        ];
+        let (same, sequence, copied) =
+            selected_file(history().chain(replacement), &session(), &id, 0, last + 4)?;
+        assert_eq!(same, file);
+        assert_eq!(sequence, last + 2);
+        assert_ne!(original, copied);
+        let replace = [
+            Ok(record(
+                last + 1,
+                RecordKind::Lifecycle,
+                serde_json::json!({"marker":"history_replace_started","item_count":0}),
+            )),
+            Ok(record(
+                last + 2,
+                RecordKind::Lifecycle,
+                serde_json::json!({"marker":"history_replaced","item_count":0}),
+            )),
+        ];
+        assert!(matches!(
+            selected_file(history().chain(replace), &session(), &id, 0, last + 3),
+            Err(HostError::NotFound)
+        ));
+        Ok(())
+    }
+
     fn session() -> SessionId {
         SessionId::from_str("session-a")
     }
@@ -693,6 +1034,8 @@ mod tests {
     /// `RecordKind::Item` exactly as `TranscriptStateStore::save_turn` writes it.
     fn item_record(sequence: u64, text: &str) -> Result<TranscriptRecord, serde_json::Error> {
         let item = TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::from_str(format!("item-{sequence}")),
             content: vec![ContentPart::Text {
                 text: text.to_owned(),
@@ -766,6 +1109,82 @@ mod tests {
             message.content.as_slice(),
             [ContentPart::Text { text }] if text == "hello"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn background_result_replays_with_its_original_turn_and_recipient() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let result = BackgroundResult::capture(
+            session(),
+            BackgroundSource::ChildMessage {
+                child: SessionId::from_str("child-a"),
+                question: false,
+            },
+            "work in progress".to_owned(),
+        )
+        .ok_or("valid background result")?;
+        let turn = TurnId::try_from_str("original-turn")?;
+        let item = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: turn.clone(),
+            result: result.clone(),
+        });
+        let mut archived = record(7, RecordKind::Item, serde_json::to_value(item)?);
+        assert!(matches!(
+            record_to_frame(&archived),
+            Some(SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id,
+                item: TurnItem::BackgroundResult(item),
+            })) if turn_id == turn && item.turn == turn && item.result == result
+        ));
+
+        archived.session_id = SessionId::from_str("session-b");
+        assert!(record_to_frame(&archived).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn background_result_replay_keeps_actual_turn_record_and_cursor() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let turn = TurnId::new();
+        let result = BackgroundResult::capture(
+            session(),
+            BackgroundSource::ChildCompletion {
+                child: SessionId::from_str("real-child"),
+                handoff: None,
+            },
+            "background data".into(),
+        )
+        .ok_or("valid typed background result")?;
+        let source = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: turn.clone(),
+            result: result.clone(),
+        });
+        let saved = record(7, RecordKind::Item, serde_json::to_value(source)?);
+        let frame = envelope(&saved, &session(), 3).ok_or("client-visible record")?;
+        assert_eq!(frame.session_id, session());
+        assert_eq!(
+            frame.cursor,
+            Cursor {
+                generation: 3,
+                durable: 8,
+                live: 0
+            }
+        );
+        let SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::BackgroundResult(item),
+        }) = frame.frame
+        else {
+            return Err("expected the original typed result".into());
+        };
+        assert_eq!(turn_id, turn);
+        assert_eq!(item.turn, turn);
+        assert_eq!(item.result, result);
         Ok(())
     }
 
@@ -883,7 +1302,10 @@ mod tests {
         let source = StoreTranscripts::new(store);
         assert_eq!(source.canonical_floor(&session(), 6)?, 2);
         assert!(history_before(&source, &session(), 0, 2, 100)?.is_empty());
-        assert_eq!(durables(&history_before(&source, &session(), 0, 6, 100)?), [3, 4, 5, 6]);
+        assert_eq!(
+            durables(&history_before(&source, &session(), 0, 6, 100)?),
+            [3, 4, 5, 6]
+        );
         Ok(())
     }
 
@@ -944,8 +1366,9 @@ mod tests {
 
         let frames = replay(&source, &session(), 0, 0, 100)?;
         assert_eq!(durables(&frames), vec![1, 3, 4]);
+        // Backward pagination uses the canonical suffix after the rewrite.
         let older = history_before(&source, &session(), 0, 3, 10)?;
-        assert_eq!(durables(&older), vec![1, 3]);
+        assert_eq!(durables(&older), vec![3]);
         Ok(())
     }
 

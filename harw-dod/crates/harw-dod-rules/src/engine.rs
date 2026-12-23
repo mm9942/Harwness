@@ -223,7 +223,10 @@ mod tests {
             kind,
         };
         let events = vec![
-            event(EventKind::ListenerOpened { port: 4444 }),
+            event(EventKind::ListenerOpened {
+                port: 4444,
+                endpoint: None,
+            }),
             event(EventKind::ProcessExec {
                 path: "/dev/shm/x".to_owned(),
                 argv_digest: harw_types::ContentDigest::of(b"argv"),

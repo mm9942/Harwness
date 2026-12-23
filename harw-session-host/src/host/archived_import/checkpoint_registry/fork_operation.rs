@@ -50,16 +50,23 @@ impl HostConnection {
     ) -> Result<SessionSummary, HostError> {
         let fork = params.fork_from.as_ref().ok_or(HostError::NotFound)?;
         let displayed = fork.displayed.as_ref().ok_or(HostError::NotFound)?;
-        if params.title.is_some() || params.workspace.is_some()
-            || !(1..=harw_protocol::session_wire::DISPLAYED_FORK_MAX_ROWS).contains(&displayed.rows.len())
+        if params.title.is_some()
+            || params.workspace.is_some()
+            || !(1..=harw_protocol::session_wire::DISPLAYED_FORK_MAX_ROWS)
+                .contains(&displayed.rows.len())
             || displayed.head.durable == 0
-            || displayed.rows.last().is_none_or(|r| r.item_id != fork.before_item)
+            || displayed
+                .rows
+                .last()
+                .is_none_or(|r| r.item_id != fork.before_item)
             || displayed.rows.iter().any(|r| {
                 !(1..=128).contains(&r.item_id.len())
                     || !r.item_id.bytes().all(|b| b.is_ascii_graphic())
             })
         {
-            return Err(HostError::Denied("invalid exact displayed fork selection".into()));
+            return Err(HostError::Denied(
+                "invalid exact displayed fork selection".into(),
+            ));
         }
         let source = fork.session_id.clone();
         let source_scope = self.fork_source_scope(&source, true)?;
@@ -70,7 +77,9 @@ impl HostConnection {
             if state.record.generation != displayed.head.generation
                 || source_scope.generation != displayed.head.generation
             {
-                return Err(HostError::Denied("displayed fork source generation changed".into()));
+                return Err(HostError::Denied(
+                    "displayed fork source generation changed".into(),
+                ));
             }
         }
         // The live cursor can change during reconnect, and a later row beyond
@@ -81,7 +90,8 @@ impl HostConnection {
             &source,
             displayed.head.generation,
             &displayed.rows,
-        )).map_err(|_| HostError::Protocol("displayed fork proof cannot be encoded".into()))?;
+        ))
+        .map_err(|_| HostError::Protocol("displayed fork proof cannot be encoded".into()))?;
         let digest = blake3::hash(&encoded);
         let issuer = IssuerV1::authenticated(&self.identity);
         let scope = ScopeV1::from(&source_scope);
@@ -90,17 +100,32 @@ impl HostConnection {
         let _lock = lock_operations(&root)?;
         let path = root.join(format!("{key}.json"));
         if let Some(prior) = read_operation::<StoredDisplayedForkV1>(&path)? {
-            if prior.issuer != issuer || prior.scope != scope || prior.source != source
-                || prior.selection_digest != *digest.as_bytes() || prior.target == source
+            if prior.issuer != issuer
+                || prior.scope != scope
+                || prior.source != source
+                || prior.selection_digest != *digest.as_bytes()
+                || prior.target == source
             {
-                return Err(HostError::Denied("displayed fork receipt scope does not match".into()));
+                return Err(HostError::Denied(
+                    "displayed fork receipt scope does not match".into(),
+                ));
             }
             if !prior.complete {
-                return Err(HostError::Busy("The prior fork is unconfirmed; no second chat was created".into()));
+                return Err(HostError::Busy(
+                    "The prior fork is unconfirmed; no second chat was created".into(),
+                ));
             }
-            let child = self.host.records.load(&prior.target)?.ok_or(HostError::NotFound)?;
-            if child.tenant != self.identity.tenant || child.owner_principal != issuer.principal
-                || child.creator_execution.as_ref().and_then(|creator| creator.binding.as_ref())
+            let child = self
+                .host
+                .records
+                .load(&prior.target)?
+                .ok_or(HostError::NotFound)?;
+            if child.tenant != self.identity.tenant
+                || child.owner_principal != issuer.principal
+                || child
+                    .creator_execution
+                    .as_ref()
+                    .and_then(|creator| creator.binding.as_ref())
                     != Some(&issuer.binding)
             {
                 return Err(HostError::NotFound);
@@ -119,8 +144,11 @@ impl HostConnection {
         }
 
         let prepared = self.prepare_displayed_fork(fork).await?;
-        if self.fork_source_scope(&source, true)? != source_scope || prepared.2 != source_scope.root {
-            return Err(HostError::Denied("displayed fork source scope changed".into()));
+        if self.fork_source_scope(&source, true)? != source_scope || prepared.2 != source_scope.root
+        {
+            return Err(HostError::Denied(
+                "displayed fork source scope changed".into(),
+            ));
         }
         let mut receipt = StoredDisplayedForkV1 {
             issuer,
@@ -131,12 +159,18 @@ impl HostConnection {
             complete: false,
         };
         if self.host.records.load(&receipt.target)?.is_some() {
-            return Err(HostError::Storage("reserved fork destination is already in use".into()));
+            return Err(HostError::Storage(
+                "reserved fork destination is already in use".into(),
+            ));
         }
         reserve_operation(&root, &path, &receipt)?;
-        let summary = self.create_prepared(params, receipt.target.clone(), Some(prepared)).await?;
+        let summary = self
+            .create_prepared(params, receipt.target.clone(), Some(prepared))
+            .await?;
         if summary.session_id != receipt.target {
-            return Err(HostError::Storage("fork returned the wrong destination".into()));
+            return Err(HostError::Storage(
+                "fork returned the wrong destination".into(),
+            ));
         }
         receipt.complete = true;
         finish_operation(&path, &receipt)?;
@@ -165,10 +199,15 @@ impl HostConnection {
         let source_root = ticket.scope.root.clone();
         let checkpoint = ticket.revision.clone();
         let displayed = params.displayed_prefix.clone();
-        if displayed.is_some() && (!checkpoint.is_retained_predecessor()
-            || !self.archive_retained_rewrites.load(std::sync::atomic::Ordering::SeqCst))
+        if displayed.is_some()
+            && (!checkpoint.is_retained_predecessor()
+                || !self
+                    .archive_retained_rewrites
+                    .load(std::sync::atomic::Ordering::SeqCst))
         {
-            return Err(HostError::Denied("exact displayed fork requires a retained predecessor".into()));
+            return Err(HostError::Denied(
+                "exact displayed fork requires a retained predecessor".into(),
+            ));
         }
         let row = ArchivedRowV1 {
             sequence: params.row.sequence,
@@ -380,7 +419,11 @@ fn operation_bytes(operation: &impl Serialize) -> Result<Vec<u8>, HostError> {
     Ok(bytes)
 }
 
-fn reserve_operation(root: &Path, path: &Path, operation: &impl Serialize) -> Result<(), HostError> {
+fn reserve_operation(
+    root: &Path,
+    path: &Path,
+    operation: &impl Serialize,
+) -> Result<(), HostError> {
     let mut count = 0_usize;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;

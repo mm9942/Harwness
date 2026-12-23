@@ -23,7 +23,11 @@ internal fun writeProjectSort(context: Context, sort: ProjectSort) {
     prefs(context).edit().putString(SortPref, sort.name).apply()
 }
 
-/** Namen je Backend ("local"/"cloud"), damit gleiche Schlüssel nicht kollidieren. */
+/** Old cloud aliases have no verifiable device or server binding. Only
+ * the existing on-device store is unambiguous and safe to retain. */
+internal fun WorkspaceState.projectPreferenceScope(): String? =
+    if (local) "local" else sessionHomeScope(this)?.let { "cloud.${it.profileId}" }
+
 internal fun readProjectNames(context: Context, backend: String): Map<String, String> = runCatching {
     val root = JSONObject(prefs(context).getString("$NamesPref.$backend", "{}") ?: "{}")
     root.keys().asSequence().associateWith { root.getString(it) }
@@ -78,9 +82,11 @@ internal fun suggestProject(rows: List<MobileSessionRow>, dismissed: Set<String>
     )
 }
 
-internal fun readDismissedSuggestions(context: Context): Set<String> =
-    prefs(context).getStringSet(DismissedPref, emptySet()) ?: emptySet()
+internal fun readDismissedSuggestions(context: Context, owner: String): Set<String> =
+    prefs(context).getStringSet("$DismissedPref.$owner", emptySet()) ?: emptySet()
 
-internal fun dismissSuggestion(context: Context, name: String) {
-    prefs(context).edit().putStringSet(DismissedPref, readDismissedSuggestions(context) + name.lowercase()).apply()
+internal fun dismissSuggestion(context: Context, owner: String, name: String) {
+    prefs(context).edit().putStringSet(
+        "$DismissedPref.$owner", readDismissedSuggestions(context, owner) + name.lowercase(),
+    ).apply()
 }

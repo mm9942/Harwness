@@ -7,7 +7,11 @@
 //! > `load_contracts`: versionierte C-ELFs, die vier festen Maps, ein vor dem
 //! > Attach gefülltes [`BpfScope`] und die v1-Wire-Ereignisse. Insbesondere
 //! > ist `sock:inet_sock_set_state` kein Produktionshook mehr; TCP-Connect
-//! > hängt per FEntry an `tcp_v4_connect` bzw. `tcp_v6_connect`.
+//! > hängt per FEntry an `tcp_v4_connect` bzw. `tcp_v6_connect`,
+//! > Prozessstart und -ende hängen als BTF-Tracepoints (`tp_btf`) an
+//! > `sched_process_exec` bzw. `sched_process_exit`. Das Anheften braucht
+//! > Kernel-BTF, `CAP_BPF` und `CAP_PERFMON`, aber keinen Zugriff auf das
+//! > Trace-Verzeichnis des Kernels.
 //!
 //! # Zweck
 //! Diese Crate ist die Fassade zwischen dem Kernel und den drei
@@ -41,7 +45,8 @@
 //! ausdrücklich stolz darauf, dass fünf von acht Stufen ohne
 //! Kernel-Berechtigung laufen; diese Crate hält sich an dieses Ziel, statt
 //! es zu unterlaufen. [`real::RealBpfLoader`] ist der eine Teil, der
-//! `CAP_BPF` voraussetzt — und keine andere erhöhte Fähigkeit.
+//! `CAP_BPF` und `CAP_PERFMON` voraussetzt — und keine andere erhöhte
+//! Fähigkeit.
 //!
 //! # Warum kein `aya`-Typ nach außen dringt
 //! Ein CI-Gate prüft, dass kein `aya::…`-Typ (oder der Typ einer anderen
@@ -105,7 +110,9 @@
 //! # Exportierte Typen
 //! [`BpfLoader`], [`BpfProgramKind`], [`BpfProgramSource`],
 //! [`BpfProgramSpec`], [`BpfHandle`], [`event::RawBpfEvent`],
-//! [`error::BpfError`], [`error::BpfResult`], [`fixture::FixtureBpfLoader`],
+//! [`error::BpfError`], [`error::BpfResult`], [`error::BpfStepFailure`],
+//! [`error::BpfLoadStep`], [`error::BpfProgramLabel`],
+//! [`fixture::FixtureBpfLoader`],
 //! [`real::RealBpfLoader`], [`REQUIRED_CAPABILITY`].
 //!
 //! Dynamic cgroup scope (PL-97 E3b): [`BpfScopeWriter`],
@@ -159,7 +166,8 @@ pub mod spec;
 pub mod time;
 
 pub use abi::{
-    TaskIdentity, WIRE_HEADER_LEN_V1, WIRE_VERSION_V1, WireEvent, WireEventType, parse_wire_event,
+    TaskIdentity, WIRE_HEADER_LEN_V1, WIRE_HEADER_LEN_V2, WIRE_VERSION_V1, WIRE_VERSION_V2,
+    WireEvent, WireEventType, parse_wire_event,
 };
 pub use contract::{
     BpfObjectContract, EVENTS_MAP_NAME, EXEC_ATTACH_POINT, EXEC_PROGRAM_NAME, EXIT_ATTACH_POINT,
@@ -167,7 +175,7 @@ pub use contract::{
     TCP_V4_CONNECT_ATTACH_POINT, TCP_V4_CONNECT_PROGRAM_NAME, TCP_V6_CONNECT_ATTACH_POINT,
     TCP_V6_CONNECT_PROGRAM_NAME,
 };
-pub use error::BpfError;
+pub use error::{BpfError, BpfLoadStep, BpfProgramLabel, BpfStepFailure};
 pub use event::RawBpfEvent;
 pub use fixture::{FixtureBpfLoader, ScopeMapOp};
 pub use handle::BpfHandle;

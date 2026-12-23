@@ -891,20 +891,16 @@ pub(crate) fn handle_uia_switch_core(
     let mut lifecycle_warning: Option<String> = None;
     let resolved_model = match model {
         Some(requested_model) => {
-            let configured =
-                crate::model::configured_model(&config, &requested_model).ok_or_else(|| {
-                    OpError::InvalidArguments(format!("unknown model: {requested_model}"))
-                })?;
-            let model_provider = configured_provider(&config, &configured.provider)
-                .map(|(canonical, _)| canonical)
-                .unwrap_or(configured.provider.as_str());
-            if model_provider != canonical_target {
-                return Err(OpError::InvalidArguments(format!(
-                    "model '{requested_model}' is not available on UIA provider '{canonical_target}' \
-                     (model belongs to provider '{model_provider}'); \
-                     use `/uia-model switch <id>` for a compatible UIA model"
-                )));
-            }
+            // The caller already resolved aliases. Recheck that exact pair
+            // against this snapshot before changing the controller or profile.
+            let configured = crate::model::configured_uia_model(
+                &config,
+                &requested_model,
+                Some(&canonical_target),
+            )
+            .ok_or_else(|| {
+                OpError::InvalidArguments("UIA-Modell und Provider passen nicht zusammen.".into())
+            })?;
             // Wie beim generischen Wechsel: ein abgeschaltetes Modell wird vor
             // jeder Mutation abgelehnt, ein abgekündigtes nur mit Warnung.
             lifecycle_warning =
@@ -2817,9 +2813,18 @@ fn apply_add(
     if let Some(key_ref) = key {
         let port = secrets
             .ok_or_else(|| OpError::InvalidArguments("Schluessel-Ablage fehlt".to_owned()))?;
-        let reference = port.commit(&key_ref.handle, &plan.name).map_err(|_| {
-            OpError::Execution("Schluessel konnte nicht versiegelt werden".to_owned())
-        })?;
+        // Der Fehlertext des Ports kann lokale Pfade nennen: nur fuer den Server-Nutzer selbst,
+        // nie fuer das Handy und nie ins Log.
+        let reference =
+            port.commit(&key_ref.handle, &plan.name)
+                .map_err(|error| match plan.origin {
+                    PlanOrigin::Local => OpError::Execution(format!(
+                        "Schluessel konnte nicht versiegelt werden: {error}"
+                    )),
+                    PlanOrigin::Remote => {
+                        OpError::Execution("Schluessel konnte nicht versiegelt werden".to_owned())
+                    }
+                })?;
         provider.auth = Some(reference.clone());
         committed = Some(reference);
     }
@@ -3939,6 +3944,7 @@ mod manage_tests {
         infos: Mutex<HashMap<String, StagedKeyInfo>>,
         commits: AtomicUsize,
         rollbacks: AtomicUsize,
+        commit_error: Option<String>,
     }
 
     impl FakeSecrets {
@@ -3986,6 +3992,9 @@ mod manage_tests {
             _for_provider: &str,
         ) -> Result<harw_config::SecretRef, String> {
             self.commits.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.commit_error {
+                return Err(error.clone());
+            }
             Ok(harw_config::SecretRef::Secrets(FAKE_REF.to_owned()))
         }
 
@@ -4876,6 +4885,36 @@ mod manage_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .count();
         assert_eq!(leftovers, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_failure_names_its_cause_only_locally() -> TestResult {
+        const CAUSE: &str = "/synthetic/home/auth.toml nicht lesbar";
+        let tmp = tempdir()?;
+        let mut fake =
+            FakeSecrets::with("h", "k", "anthropic-key", StagedKeyShape::AnthropicApiKey);
+        fake.commit_error = Some(CAUSE.to_owned());
+        let remote = plan_change(
+            &config(),
+            tmp.path(),
+            change("add", &["anthropic", "--key", "h"])?,
+            PlanOrigin::Remote,
+            Some(&fake),
+        )
+        .map_err(ctx("plan"))?;
+        let mut local = remote.clone();
+        local.origin = PlanOrigin::Local;
+        for (plan, names_cause) in [(&local, true), (&remote, false)] {
+            let text = match apply_plan(tmp.path(), plan, Some(&fake), None) {
+                Err(OpError::Execution(text)) => text,
+                other => return Err(TestError::Unexpected(format!("{other:?}"))),
+            };
+            assert_eq!(text.contains(CAUSE), names_cause, "{text}");
+            assert!(!file(tmp.path(), "anthropic-key").exists());
+        }
+        assert_eq!(fake.commits(), 2);
+        assert_eq!(fake.rollbacks(), 0);
         Ok(())
     }
 

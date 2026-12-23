@@ -55,7 +55,7 @@ const fn jsonrpc_version() -> &'static str {
 }
 
 /// Ausgehende Anfrage (Client → Agent).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestEnvelope {
     /// Immer `"2.0"`.
@@ -67,6 +67,24 @@ pub struct RequestEnvelope {
     pub method: String,
     pub params: Value,
     pub protocol: ProtocolVersion,
+}
+
+impl std::fmt::Debug for RequestEnvelope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut request = formatter.debug_struct("RequestEnvelope");
+        if self.method == crate::methods::METHOD_DOD_WAKE {
+            return request
+                .field("method", &self.method)
+                .finish_non_exhaustive();
+        }
+        request
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("params", &self.params)
+            .field("protocol", &self.protocol)
+            .finish()
+    }
 }
 
 /// Direkte Antwort auf eine `RequestEnvelope` (Agent → Client).

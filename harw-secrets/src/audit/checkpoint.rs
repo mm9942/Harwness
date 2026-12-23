@@ -9,16 +9,18 @@
 //!
 //! [`load_and_verify_persisted_checkpoints`] ist das Platten-Gegenstück zu
 //! [`crate::audit::chain::load_and_verify_persisted_chain`]: es dekodiert
-//! exakt das Byte-Layout, das `SecretStore::persist_audit_state` (`store.rs`)
-//! nach `checkpoints.log` schreibt, rekonstruiert die Checkpoints und
-//! durchläuft das vollständige §4.3-Verifikationsverfahren (innere
-//! Verkettung, Monotonie der `event_count`-Werte, keine Reichweite über das
-//! Audit-Log hinaus und — optional — jede ML-DSA-Signatur). Es ist der
-//! Lesepfad, den `harw doctor`s Audit-Integritäts-Check verwendet; es läuft
-//! nie automatisch bei der Konstruktion eines `SecretStore` (aus demselben
-//! Grund wie `load_and_verify_persisted_chain`, siehe dessen Moduldoku): eine
-//! periodische/explizite Manipulationsprüfung, kein Teil des In-Prozess-
-//! create/get/delete-Pfads.
+//! exakt das Byte-Layout, das `persist_checkpoint_log` (`store.rs`) nach
+//! `checkpoints.log` schreibt, rekonstruiert die Checkpoints und durchläuft
+//! die §4.3-Prüfungen der Datei (innere Verkettung, Monotonie der
+//! `event_count`-Werte, keine Reichweite über das Audit-Log hinaus und —
+//! optional — jede ML-DSA-Signatur). Es ist der Lesepfad, den `harw doctor`s
+//! Audit-Integritäts-Check verwendet.
+//!
+//! `SecretStore::open` und jede Mutation laden die Checkpoints über denselben
+//! Leser (`load_persisted_checkpoint_log`) und führen dabei die
+//! Strukturprüfungen aus. Signaturen prüfen sie **nicht**: dort liegt kein
+//! Verifikationsschlüssel vor. Das leisten nur die ausdrücklich aufgerufenen
+//! Wege mit einem Schlüssel.
 
 use std::path::Path;
 
@@ -34,7 +36,7 @@ use crate::audit::chain::GENESIS_HASH;
 use crate::error::{AuditError, AuditResult};
 
 /// Feste 16-Byte-Kennung einer persistierten `checkpoints.log` (§ `store.rs`
-/// `persist_audit_state`). Hier zentral gehalten, damit Schreiber
+/// `persist_checkpoint_log`). Hier zentral gehalten, damit Schreiber
 /// (`store.rs`) und dieser Leser eine einzige Literaldefinition teilen statt
 /// zweier Kopien, die auseinanderdriften könnten — dasselbe Muster wie
 /// [`crate::audit::chain::AUDIT_MAGIC`] für `audit.log`.
@@ -363,9 +365,94 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Lädt `path` (die durable `checkpoints.log`, die
-/// `SecretStore::persist_audit_state` schreibt) und verifiziert sie
-/// vollständig gegen `audit_event_count` (Spezifikation §4.3, Schritte 2-3).
+/// Lädt die persistierte `checkpoints.log` und führt alle Strukturprüfungen
+/// aus (Schritte 1–4 von [`load_and_verify_persisted_checkpoints`]), aber
+/// keine Signaturprüfung. `None` heißt: es gibt keine Datei. Das ist der
+/// einzige Parser dieses Formats.
+pub(crate) fn load_persisted_checkpoint_log(
+    path: &Path,
+    audit_event_count: u64,
+) -> AuditResult<Option<CheckpointLog>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(malformed_persisted_checkpoints(
+                "checkpoint file path exists but is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(AuditError::Io(error)),
+    }
+
+    let bytes = std::fs::read(path)?;
+    let mut cursor = Cursor::new(&bytes);
+
+    let magic = cursor.take(CHECKPOINT_MAGIC.len())?;
+    if magic != CHECKPOINT_MAGIC {
+        return Err(malformed_persisted_checkpoints(
+            "checkpoint file has an unrecognized header",
+        ));
+    }
+    let version = cursor.take_u32_be()?;
+    if version != CHECKPOINT_FORMAT_VERSION {
+        return Err(malformed_persisted_checkpoints(
+            "checkpoint file has an unsupported format version",
+        ));
+    }
+    let checkpoint_count = cursor.take_u64_be()?;
+
+    let mut checkpoints: Vec<Checkpoint> = Vec::new();
+    for _ in 0..checkpoint_count {
+        let chain_head_hash = cursor.take_hash()?;
+        let event_count = cursor.take_u64_be()?;
+        let second = cursor.take_i64_be()?;
+        let nanosecond = cursor.take_i32_be()?;
+        let signed_at = Timestamp::new(second, nanosecond).map_err(|_| {
+            malformed_persisted_checkpoints("checkpoint has an invalid signed_at timestamp")
+        })?;
+        let signature = cursor.take_len_prefixed()?.to_vec();
+        let prev_checkpoint_hash = cursor.take_hash()?;
+
+        checkpoints.push(Checkpoint {
+            chain_head_hash,
+            event_count,
+            signed_at,
+            signature,
+            prev_checkpoint_hash,
+        });
+    }
+
+    if cursor.remaining() != 0 {
+        return Err(malformed_persisted_checkpoints(
+            "checkpoint file has trailing data after its recorded checkpoint count",
+        ));
+    }
+
+    let head = checkpoints
+        .last()
+        .map(checkpoint_hash)
+        .unwrap_or(GENESIS_HASH);
+    // Im selben Modul konstruiert: `CheckpointLog`s Felder sind privat zu
+    // dieser Datei, und diese Checkpoints tragen bereits ihre echten
+    // Signaturen von der Platte — diese Rekonstruktion signiert nicht neu und
+    // validiert auch sonst nichts. Jede Prüfung, die die persistierten
+    // Checkpoints noch bestehen müssen, läuft explizit gleich im Anschluss,
+    // genau wie `CheckpointLog::emit` seine eigene Monotonieprüfung nie
+    // auslässt.
+    let log = CheckpointLog { checkpoints, head };
+
+    log.verify_chain()?;
+    log.check_monotonic()?;
+    log.check_within_log(audit_event_count)?;
+
+    Ok(Some(log))
+}
+
+/// Lädt `path` (die durable `checkpoints.log`, die `persist_checkpoint_log`
+/// in `store.rs` schreibt) und verifiziert sie vollständig gegen
+/// `audit_event_count` (Spezifikation §4.3, Schritte 2-3).
 ///
 /// # Was in welcher Reihenfolge geprüft wird
 /// 1. **Rahmung**: die feste Kennung, eine unterstützte Formatversion, dann
@@ -447,79 +534,9 @@ pub fn load_and_verify_persisted_checkpoints(
     audit_event_count: u64,
     verification_key: Option<&[u8]>,
 ) -> AuditResult<PersistedCheckpointStatus> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(malformed_persisted_checkpoints(
-                "checkpoint file path exists but is not a regular file",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PersistedCheckpointStatus::Absent);
-        }
-        Err(error) => return Err(AuditError::Io(error)),
-    }
-
-    let bytes = std::fs::read(path)?;
-    let mut cursor = Cursor::new(&bytes);
-
-    let magic = cursor.take(CHECKPOINT_MAGIC.len())?;
-    if magic != CHECKPOINT_MAGIC {
-        return Err(malformed_persisted_checkpoints(
-            "checkpoint file has an unrecognized header",
-        ));
-    }
-    let version = cursor.take_u32_be()?;
-    if version != CHECKPOINT_FORMAT_VERSION {
-        return Err(malformed_persisted_checkpoints(
-            "checkpoint file has an unsupported format version",
-        ));
-    }
-    let checkpoint_count = cursor.take_u64_be()?;
-
-    let mut checkpoints: Vec<Checkpoint> = Vec::new();
-    for _ in 0..checkpoint_count {
-        let chain_head_hash = cursor.take_hash()?;
-        let event_count = cursor.take_u64_be()?;
-        let second = cursor.take_i64_be()?;
-        let nanosecond = cursor.take_i32_be()?;
-        let signed_at = Timestamp::new(second, nanosecond).map_err(|_| {
-            malformed_persisted_checkpoints("checkpoint has an invalid signed_at timestamp")
-        })?;
-        let signature = cursor.take_len_prefixed()?.to_vec();
-        let prev_checkpoint_hash = cursor.take_hash()?;
-
-        checkpoints.push(Checkpoint {
-            chain_head_hash,
-            event_count,
-            signed_at,
-            signature,
-            prev_checkpoint_hash,
-        });
-    }
-
-    if cursor.remaining() != 0 {
-        return Err(malformed_persisted_checkpoints(
-            "checkpoint file has trailing data after its recorded checkpoint count",
-        ));
-    }
-
-    let head = checkpoints
-        .last()
-        .map(checkpoint_hash)
-        .unwrap_or(GENESIS_HASH);
-    // Im selben Modul konstruiert: `CheckpointLog`s Felder sind privat zu
-    // dieser Datei, und diese Checkpoints tragen bereits ihre echten
-    // Signaturen von der Platte — diese Rekonstruktion signiert nicht neu und
-    // validiert auch sonst nichts. Jede Prüfung, die die persistierten
-    // Checkpoints noch bestehen müssen, läuft explizit gleich im Anschluss,
-    // genau wie `CheckpointLog::emit` seine eigene Monotonieprüfung nie
-    // auslässt.
-    let log = CheckpointLog { checkpoints, head };
-
-    log.verify_chain()?;
-    log.check_monotonic()?;
-    log.check_within_log(audit_event_count)?;
+    let Some(log) = load_persisted_checkpoint_log(path, audit_event_count)? else {
+        return Ok(PersistedCheckpointStatus::Absent);
+    };
 
     let signatures_checked = match verification_key {
         Some(key) => {
@@ -532,7 +549,7 @@ pub fn load_and_verify_persisted_checkpoints(
     };
 
     Ok(PersistedCheckpointStatus::Intact {
-        checkpoint_count,
+        checkpoint_count: log.len() as u64,
         signatures_checked,
     })
 }
@@ -632,7 +649,7 @@ mod tests {
         ))
     }
 
-    /// Mirrors `SecretStore::persist_audit_state`'s checkpoint-file writer
+    /// Mirrors `persist_checkpoint_log`, the checkpoint-file writer
     /// (`store.rs`) without depending on that module, so this test module can
     /// exercise the loader on synthetic byte buffers directly — same pattern
     /// as `crate::audit::chain`'s `persisted_chain_tests::encode_persisted_log`.
@@ -657,6 +674,35 @@ mod tests {
         log.emit([0x11; 32], 3, signing_seed)?;
         log.emit([0x22; 32], 6, signing_seed)?;
         Ok(log)
+    }
+
+    #[test]
+    fn loader_restores_every_checkpoint_field_and_the_chain_head() -> TestResult {
+        let (signing_seed, _) = signing_keypair()?;
+        let log = two_checkpoint_log(&signing_seed)?;
+        let path = temp_path("loader-round-trip");
+        std::fs::write(&path, encode_persisted_checkpoints(log.checkpoints()))?;
+
+        let loaded =
+            load_persisted_checkpoint_log(&path, 6)?.ok_or(TestError::Missing("checkpoint log"))?;
+
+        assert_eq!(loaded.len(), log.len());
+        assert_eq!(loaded.chain_head(), log.chain_head());
+        for (restored, original) in loaded.checkpoints().iter().zip(log.checkpoints()) {
+            assert_eq!(restored.chain_head_hash, original.chain_head_hash);
+            assert_eq!(restored.event_count, original.event_count);
+            assert_eq!(restored.signed_at, original.signed_at);
+            assert_eq!(restored.signature, original.signature);
+            assert_eq!(restored.prev_checkpoint_hash, original.prev_checkpoint_hash);
+        }
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn loader_reports_a_missing_checkpoint_file_as_none() -> TestResult {
+        assert!(load_persisted_checkpoint_log(&temp_path("loader-missing"), 0)?.is_none());
+        Ok(())
     }
 
     #[test]

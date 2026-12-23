@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_devices_title">Dispositivos con acceso</string>
+    <string name="uia_devices_separate">Los accesos nuevos se aprueban por separado.</string>
+    <string name="uia_devices_read_only">Este dispositivo solo puede ver los accesos.</string>
+    <string name="uia_devices_empty">Ningún dispositivo</string>
+    <string name="uia_devices_current">Este dispositivo</string>
+    <string name="uia_devices_id">Dispositivo %1$s</string>
+    <string name="uia_devices_node">Nodo %1$s</string>
+    <string name="uia_devices_key">Clave %1$s</string>
+    <string name="uia_devices_state_missing">Sin acceso</string>
+    <string name="uia_devices_state_active">Acceso permitido</string>
+    <string name="uia_devices_state_expired">Caducado</string>
+    <string name="uia_devices_state_revoked">Revocado</string>
+    <string name="uia_devices_state_stale">Vinculación del dispositivo modificada</string>
+    <string name="uia_devices_state_dormant">Inactivo, no es un dispositivo del propietario</string>
+    <string name="uia_devices_until">Hasta %1$s</string>
+    <string name="uia_devices_until_revoked">Hasta su revocación</string>
+    <string name="uia_devices_changed">Modificado %1$s</string>
+    <string name="uia_devices_changed_unknown">Fecha del último cambio desconocida</string>
+    <string name="uia_devices_rights">Permisos</string>
+    <string name="uia_devices_right_cancel">Cancelar tareas</string>
+    <string name="uia_devices_right_steer">Dirigir tareas</string>
+    <string name="uia_devices_right_approvals">Responder aprobaciones</string>
+    <string name="uia_devices_right_manage">Gestionar dispositivos</string>
+    <string name="uia_devices_more">Más dispositivos</string>
+    <string name="uia_devices_reload">Recargar la lista</string>
+    <string name="uia_devices_revoke">Revocar acceso</string>
+    <string name="uia_devices_revoke_confirm">¿Revocar el acceso de %1$s en %2$s? Clave %3$s. Después, el dispositivo ya no podrá usar esta UIA.</string>
+    <string name="uia_devices_revoke_now">Revocar ahora</string>
+    <string name="uia_devices_working">Revocando el acceso…</string>
+    <string name="uia_devices_revoked">Acceso revocado: %1$s</string>
+    <string name="uia_devices_conflict">La lista o la entrada ha cambiado. Recarga la lista.</string>
+    <string name="uia_devices_protected">Este acceso no se puede revocar aquí.</string>
+    <string name="uia_devices_uncertain">El resultado es desconocido. Es posible que el acceso ya esté revocado. Recarga la lista antes de cambiar algo.</string>
+    <string name="uia_devices_expired">Esta lista ya no está actualizada. Recárgala.</string>
+    <string name="uia_devices_denied">Este dispositivo no puede ver la lista o la UIA está en pausa.</string>
+    <string name="uia_devices_unsupported">El coordinador no ofrece esta lista a este dispositivo.</string>
+</resources>

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_detail_missing">Sensordetails unbekannt. Dieser Host meldet sie nicht.</string>
+    <string name="dod_detail_family">Familie · %1$s</string>
+    <string name="dod_detail_capability">Fähigkeit · %1$s</string>
+    <string name="dod_detail_configured">Konfiguriert · %1$s</string>
+    <string name="dod_detail_provenance">Datenquelle · %1$s</string>
+    <string name="dod_detail_last_poll">Letzte Abfrage · %1$s</string>
+    <string name="dod_detail_dropped">Verlorene Beobachtungen seit Sentinel-Start · %1$s</string>
+    <string name="dod_detail_history">Letzte Zustandsänderungen, neueste zuerst</string>
+    <string name="dod_detail_history_unknown">Zustandsänderungen unbekannt</string>
+    <string name="dod_detail_history_empty">Keine Zustandsänderungen gemeldet</string>
+    <string name="dod_detail_family_cpu">CPU</string>
+    <string name="dod_detail_family_memory">Arbeitsspeicher</string>
+    <string name="dod_detail_family_thermal">Temperatur</string>
+    <string name="dod_detail_family_gpu">GPU</string>
+    <string name="dod_detail_family_block_io">Block-E/A</string>
+    <string name="dod_detail_family_process_cgroup">Prozesse und cgroups</string>
+    <string name="dod_detail_family_network">Netzwerk</string>
+    <string name="dod_detail_family_integrity">Integrität</string>
+    <string name="dod_detail_family_container">Container</string>
+    <string name="dod_detail_family_advisory">Sicherheitshinweise</string>
+    <string name="dod_detail_family_probe">Sonde</string>
+    <string name="dod_detail_family_sandbox">Sandbox</string>
+    <string name="dod_detail_source_procfs">Prozessdateisystem des Kernels (procfs)</string>
+    <string name="dod_detail_source_sysfs">Gerätedateisystem des Kernels (sysfs)</string>
+    <string name="dod_detail_source_cgroupfs">Cgroup-Dateisystem</string>
+    <string name="dod_detail_source_local_files">Lokale Dateien</string>
+    <string name="dod_detail_source_probe_ipc">IPC der Sonde</string>
+    <string name="dod_attribution_missing">Der Host hat die Zuordnung nicht geprüft. Benutzer, Prozess und Cgroup sind unbekannt.</string>
+    <string name="dod_attribution_uid">UID · %1$s</string>
+    <string name="dod_attribution_pid">Prozess-ID · %1$s</string>
+    <string name="dod_attribution_start">Prozessstart (ns seit Systemstart) · %1$s</string>
+    <string name="dod_attribution_command">Befehlsname · %1$s</string>
+    <string name="dod_attribution_cgroup_digest">Cgroup-Prüfsumme · %1$s</string>
+    <string name="dod_attribution_note">Zum Zeitpunkt des Befunds erfasst. Der Prozess kann beendet und seine ID neu vergeben sein.</string>
+</resources>

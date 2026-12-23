@@ -12,7 +12,8 @@ use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use harw_infra_client::{OwnerActivationObservation, OwnerEpochClient};
 use harw_node_transport::{LocalNode, NodeTransportClient, OwnerProcessChannelBinding, full_body};
 use harw_session_host::owner_creation::{
-    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, OwnerCreationClaims, owner_creation_key_fingerprint,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, OwnerCreationClaims,
+    owner_creation_key_fingerprint,
 };
 use harw_session_host::owner_readiness_contract::{
     MAX_OWNER_READINESS_REQUEST_BYTES, MAX_OWNER_READINESS_RESPONSE_BYTES, OWNER_READINESS_PATH,
@@ -83,12 +84,23 @@ impl OwnerReadinessPin {
         let readiness_key_fingerprint = fingerprint(readiness_key)?;
         let owner_transport_fingerprint = fingerprint(owner_transport_key)?;
         let creation_key_fingerprint = fingerprint(creation_key)?;
-        let key_ids = [readiness_key_fingerprint, owner_transport_fingerprint, creation_key_fingerprint];
-        if scope.node.is_empty() || scope.node.len() > 128 || scope.node.starts_with('.')
-            || !scope.node.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        let key_ids = [
+            readiness_key_fingerprint,
+            owner_transport_fingerprint,
+            creation_key_fingerprint,
+        ];
+        if scope.node.is_empty()
+            || scope.node.len() > 128
+            || scope.node.starts_with('.')
+            || !scope
+                .node
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             || !valid_id(scope.instance)
             || scope.namespace_id == [0; 32]
-            || key_ids[0] == key_ids[1] || key_ids[0] == key_ids[2] || key_ids[1] == key_ids[2]
+            || key_ids[0] == key_ids[1]
+            || key_ids[0] == key_ids[2]
+            || key_ids[1] == key_ids[2]
             || match observe {
                 OwnerCreationObserveKey::Disabled => false,
                 OwnerCreationObserveKey::Pinned(key) => key_ids.contains(&fingerprint(key)?),
@@ -101,7 +113,9 @@ impl OwnerReadinessPin {
             instance: scope.instance.to_owned(),
             epoch: scope.epoch,
             namespace_id: scope.namespace_id,
-            readiness_key: readiness_key.try_into().map_err(|_| OwnerReadinessError::InvalidPin)?,
+            readiness_key: readiness_key
+                .try_into()
+                .map_err(|_| OwnerReadinessError::InvalidPin)?,
             readiness_key_fingerprint,
             owner_transport_fingerprint,
             creation_key_fingerprint,
@@ -121,10 +135,14 @@ impl OwnerReadinessPin {
         candidate: &NodeTransportClient,
         claims: &OwnerCreationClaims,
     ) -> Result<OwnerProcessChannelBinding, OwnerReadinessError> {
-        candidate.owner_process_channel_binding()
-            .filter(|binding| binding.is_dialer()
-                && binding.peer().node_id == claims.node
-                && binding.verified_peer_key_fingerprint() == Some(self.owner_transport_fingerprint))
+        candidate
+            .owner_process_channel_binding()
+            .filter(|binding| {
+                binding.is_dialer()
+                    && binding.peer().node_id == claims.node
+                    && binding.verified_peer_key_fingerprint()
+                        == Some(self.owner_transport_fingerprint)
+            })
             .ok_or(OwnerReadinessError::Scope)
     }
 
@@ -141,7 +159,9 @@ impl OwnerReadinessPin {
         netsec: &'a OwnerEpochClient,
         receipt: &VerifiedOwnerCreation<'_>,
     ) -> Result<VerifiedOwnerReadiness<'a>, OwnerReadinessError> {
-        let _permit = IN_FLIGHT.try_acquire().map_err(|_| OwnerReadinessError::Unavailable)?;
+        let _permit = IN_FLIGHT
+            .try_acquire()
+            .map_err(|_| OwnerReadinessError::Unavailable)?;
         let until = Instant::now() + WINDOW;
         timeout_at(until, async {
             let claims = receipt.claims();
@@ -149,30 +169,44 @@ impl OwnerReadinessPin {
                 .ok_or(OwnerReadinessError::InvalidPin)?;
             if !self.applies(claims)
                 || [
-                    self.readiness_key_fingerprint, self.owner_transport_fingerprint,
+                    self.readiness_key_fingerprint,
+                    self.owner_transport_fingerprint,
                     self.creation_key_fingerprint,
-                ].contains(&hub_fingerprint)
+                ]
+                .contains(&hub_fingerprint)
             {
                 return Err(OwnerReadinessError::Scope);
             }
             let binding = self.exact_binding(client, claims)?;
-            let exporter = binding.export_for_peer(&claims.node).ok_or(OwnerReadinessError::Scope)?;
-            let activation = netsec.active_authority(&self.node).await
+            let exporter = binding
+                .export_for_peer(&claims.node)
+                .ok_or(OwnerReadinessError::Scope)?;
+            let activation = netsec
+                .active_authority(&self.node)
+                .await
                 .map_err(|_| OwnerReadinessError::Unavailable)?
                 .ok_or(OwnerReadinessError::Scope)?;
             let digest = owner_creation_receipt_digest(receipt.receipt())
                 .map_err(|_| OwnerReadinessError::Scope)?;
             let mut nonce = [0; 32];
-            SystemRandom::new().fill(&mut nonce).map_err(|_| OwnerReadinessError::Unavailable)?;
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .map_err(|_| OwnerReadinessError::Unavailable)?;
             let challenge = OwnerReadinessChallenge {
                 nonce,
                 receipt_digest: digest,
                 netsec_epoch: activation.epoch(),
             };
-            let transcript = challenge.signing_bytes(
-                hub.node_id(), hub_fingerprint, exporter, activation.authority_instance(),
-                claims, self.readiness_key_fingerprint,
-            ).map_err(|_| OwnerReadinessError::Scope)?;
+            let transcript = challenge
+                .signing_bytes(
+                    hub.node_id(),
+                    hub_fingerprint,
+                    exporter,
+                    activation.authority_instance(),
+                    claims,
+                    self.readiness_key_fingerprint,
+                )
+                .map_err(|_| OwnerReadinessError::Scope)?;
             let body = serde_json::to_vec(&challenge).map_err(|_| OwnerReadinessError::Scope)?;
             if body.len() > MAX_OWNER_READINESS_REQUEST_BYTES
                 || !binding.same_live_channel(&self.exact_binding(client, claims)?)
@@ -183,18 +217,26 @@ impl OwnerReadinessPin {
                 .header(header::HOST, "localhost")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::CONTENT_LENGTH, body.len().to_string())
-                .body(full_body(body)).map_err(|_| OwnerReadinessError::Unavailable)?;
+                .body(full_body(body))
+                .map_err(|_| OwnerReadinessError::Unavailable)?;
             // A single freshly generated challenge is consumed here, whether
             // it succeeds or fails. No pending challenge can be reused.
-            let mut response = client.send_request(message).await
+            let mut response = client
+                .send_request(message)
+                .await
                 .map_err(|_| OwnerReadinessError::Unavailable)?;
             if response.status() != StatusCode::OK {
                 return Err(OwnerReadinessError::Unavailable);
             }
             let size = json_len(response.headers(), MAX_OWNER_READINESS_RESPONSE_BYTES)
                 .map_err(|_| OwnerReadinessError::InvalidResponse)?;
-            let response = read_json(response.body_mut(), size, MAX_OWNER_READINESS_RESPONSE_BYTES)
-                .await.map_err(|_| OwnerReadinessError::InvalidResponse)?;
+            let response = read_json(
+                response.body_mut(),
+                size,
+                MAX_OWNER_READINESS_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|_| OwnerReadinessError::InvalidResponse)?;
             let response: OwnerReadinessResponse = serde_json::from_slice(&response)
                 .map_err(|_| OwnerReadinessError::InvalidResponse)?;
             if response.signature.len() != ML_DSA_65_SIGNATURE_LEN {
@@ -209,8 +251,17 @@ impl OwnerReadinessPin {
             {
                 return Err(OwnerReadinessError::Scope);
             }
-            Ok(VerifiedOwnerReadiness { pin: self, netsec, binding, activation, digest, until })
-        }).await.map_err(|_| OwnerReadinessError::Unavailable)?
+            Ok(VerifiedOwnerReadiness {
+                pin: self,
+                netsec,
+                binding,
+                activation,
+                digest,
+                until,
+            })
+        })
+        .await
+        .map_err(|_| OwnerReadinessError::Unavailable)?
     }
 }
 
@@ -240,11 +291,17 @@ impl VerifiedOwnerReadiness<'_> {
         {
             return Err(OwnerReadinessError::Scope);
         }
-        let _permit = IN_FLIGHT.try_acquire().map_err(|_| OwnerReadinessError::Unavailable)?;
-        let activation = timeout_at(self.until, self.netsec.active_authority(&self.pin.node)).await
+        let _permit = IN_FLIGHT
+            .try_acquire()
+            .map_err(|_| OwnerReadinessError::Unavailable)?;
+        let activation = timeout_at(self.until, self.netsec.active_authority(&self.pin.node))
+            .await
             .map_err(|_| OwnerReadinessError::Unavailable)?
             .map_err(|_| OwnerReadinessError::Unavailable)?;
-        if activation != Some(self.activation) || !self.binding.is_live() || Instant::now() >= self.until {
+        if activation != Some(self.activation)
+            || !self.binding.is_live()
+            || Instant::now() >= self.until
+        {
             return Err(OwnerReadinessError::Scope);
         }
         Ok(())

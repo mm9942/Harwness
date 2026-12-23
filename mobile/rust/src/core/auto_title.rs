@@ -52,15 +52,25 @@ impl MobileCore {
         session_id: String,
         expected_profile: Option<ServerProfile>,
     ) -> Result<Option<Arc<AutoTitleAccess>>, MobileError> {
-        let expected_profile = expected_profile.map(ValidatedProfile::new).transpose()?.map(|profile| profile.profile);
+        let expected_profile = expected_profile
+            .map(ValidatedProfile::new)
+            .transpose()?
+            .map(|profile| profile.profile);
         let session_id = parse_session_id(session_id)?;
         let state = self.shared.state();
-        let Ok(link) = state.active() else { return Ok(None) };
+        let Ok(link) = state.active() else {
+            return Ok(None);
+        };
         if !profile_matches(&state, &link, expected_profile.as_ref()) || !enabled(&link) {
             return Ok(None);
         }
-        let Some((expected_generation, attachment)) = state.session(&session_id).ok()
-            .and_then(|session| session.auto_title_attachment()) else { return Ok(None) };
+        let Some((expected_generation, attachment)) = state
+            .session(&session_id)
+            .ok()
+            .and_then(|session| session.auto_title_attachment())
+        else {
+            return Ok(None);
+        };
         if expected_generation != 0 {
             return Ok(None);
         }
@@ -69,7 +79,10 @@ impl MobileCore {
             expected_profile,
             seed_digest: Mutex::new(None),
             attachment,
-            scope: AutoTitleSession { session_id, expected_generation },
+            scope: AutoTitleSession {
+                session_id,
+                expected_generation,
+            },
         })))
     }
 
@@ -79,7 +92,9 @@ impl MobileCore {
         &self,
         access: Arc<AutoTitleAccess>,
     ) -> Result<Option<Vec<AutoTitleSeedPair>>, MobileError> {
-        let Some(link) = access.link.upgrade() else { return Ok(None) };
+        let Some(link) = access.link.upgrade() else {
+            return Ok(None);
+        };
         if !current(&self.shared.state(), &link, &access) {
             return Ok(None);
         }
@@ -117,15 +132,25 @@ impl MobileCore {
         access: Arc<AutoTitleAccess>,
         title: String,
     ) -> Result<AutoTitlePublication, MobileError> {
-        let Some(link) = access.link.upgrade() else { return Ok(AutoTitlePublication::Stale) };
+        let Some(link) = access.link.upgrade() else {
+            return Ok(AutoTitlePublication::Stale);
+        };
         if !current(&self.shared.state(), &link, &access) {
             return Ok(AutoTitlePublication::Stale);
         }
         if title.trim().is_empty() || title.len() > 800 || title.chars().any(char::is_control) {
-            return Err(MobileError::Denied { detail: "Invalid generated title".into() });
+            return Err(MobileError::Denied {
+                detail: "Invalid generated title".into(),
+            });
         }
-        let Some(seed_digest) = *digest_slot(&access)? else { return Ok(AutoTitlePublication::Stale) };
-        let params = AutoTitlePublish { scope: access.scope.clone(), title, seed_digest };
+        let Some(seed_digest) = *digest_slot(&access)? else {
+            return Ok(AutoTitlePublication::Stale);
+        };
+        let params = AutoTitlePublish {
+            scope: access.scope.clone(),
+            title,
+            seed_digest,
+        };
         let shared = Arc::clone(&self.shared);
         self.run(async move {
             let publication = tokio::select! {
@@ -141,31 +166,51 @@ impl MobileCore {
     }
 }
 
-fn digest_slot(access: &AutoTitleAccess) -> Result<std::sync::MutexGuard<'_, Option<[u8; 32]>>, MobileError> {
-    access.seed_digest.lock()
-        .map_err(|_| MobileError::Internal { detail: "Automatic title evidence unavailable".into() })
+fn digest_slot(
+    access: &AutoTitleAccess,
+) -> Result<std::sync::MutexGuard<'_, Option<[u8; 32]>>, MobileError> {
+    access
+        .seed_digest
+        .lock()
+        .map_err(|_| MobileError::Internal {
+            detail: "Automatic title evidence unavailable".into(),
+        })
 }
 
 fn enabled(link: &Link) -> bool {
     let caps = link.backend.granted();
     let names = link.backend.features();
-    caps.observe && caps.steer && names.iter().any(|name| name == features::AUTO_TITLE_CAS_V1)
-        && names.iter().any(|name| name == features::AUTO_TITLE_SEED_V1)
+    caps.observe
+        && caps.steer
+        && names.iter().any(|name| name == features::AUTO_TITLE_CAS_V1)
+        && names
+            .iter()
+            .any(|name| name == features::AUTO_TITLE_SEED_V1)
 }
 
-fn profile_matches(state: &CoreState, link: &Link, expected: Option<&ServerProfile>) -> bool {
+pub(super) fn profile_matches(
+    state: &CoreState,
+    link: &Link,
+    expected: Option<&ServerProfile>,
+) -> bool {
     match (link.backend.kind(), expected) {
         (BackendKind::Local, None) => state.profile.is_none(),
-        (BackendKind::Remote, Some(expected)) =>
-            state.profile.as_ref().is_some_and(|active| &active.profile == expected),
+        (BackendKind::Remote, Some(expected)) => state
+            .profile
+            .as_ref()
+            .is_some_and(|active| &active.profile == expected),
         _ => false,
     }
 }
 
 fn current(state: &CoreState, link: &Arc<Link>, access: &AutoTitleAccess) -> bool {
-    !access.attachment.is_cancelled() && state.same_link(link) && enabled(link)
+    !access.attachment.is_cancelled()
+        && state.same_link(link)
+        && enabled(link)
         && profile_matches(state, link, access.expected_profile.as_ref())
-        && state.session(&access.scope.session_id).ok()
+        && state
+            .session(&access.scope.session_id)
+            .ok()
             .and_then(|session| session.auto_title_attachment())
             .is_some_and(|(generation, _)| generation == access.scope.expected_generation)
 }

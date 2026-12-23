@@ -4,7 +4,9 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
+use crate::host_tools::MobileHostToolsMode;
 use crate::types::{AppHomeInfo, MobileError};
 
 pub(crate) const PHONE_UIA_ID: &str = "harwness.agent.phone-uia@1";
@@ -16,16 +18,31 @@ const PHONE_UIA_SYSTEM: &str = include_str!("../assets/agents/phone-uia/system.m
 
 const CONFIG_HEADER: &str = "# Harw phone profile (managed by the Harw app).\n";
 const CONFIG_FILE: &str = "config.toml";
+// Provider and UIA handles share both the table and its atomic replacement.
+// Serialize the full read/modify/write, including first-open scaffolding.
+static CONFIG_WRITES: Mutex<()> = Mutex::new(());
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const KEY_UIA: &str = "active_uia_definition";
 const KEY_PROVIDER: &str = "default_provider";
 const KEY_MODEL: &str = "default_model";
+const KEY_SESSION: &str = "session";
+const KEY_STORE_DIR: &str = "store_dir";
+/// The phone host's chats, seen from the profile folder. Relative, so that it
+/// survives a move of the app data. The host offers projects with their own
+/// memory only if the profile stores its chats in the same place.
+const PHONE_STORE_DIR: &str = "../../state/local-host/sessions";
+/// Switches child agents off; older app versions wrote it into every profile.
+const KEY_SINGLE_AGENT: &str = "single_agent_mode";
+/// File in the state dir: the key above was removed once, a later value is the user's.
+const DELEGATION_MARKER: &str = "delegation-enabled-v1";
 /// Selected provider id of the on-device model (not a route file).
 pub(crate) const LOCAL_ROUTE_ID: &str = "local-gguf";
 /// File in the state dir that holds the models directory of the on-device model.
 const LOCAL_MODELS_DIR_FILE: &str = "local-gguf-dir";
 /// File in the state dir that holds the explicit device-tools switch ("on"/"off").
 const DEVICE_TOOLS_FILE: &str = "device-tools";
+/// File in the state dir that holds what the assistant may do on the owner's hosts.
+const HOST_TOOLS_FILE: &str = "host-tools";
 
 fn internal(detail: impl Into<String>) -> MobileError {
     MobileError::Internal {
@@ -66,7 +83,10 @@ impl AppHome {
             home,
             profile_dir,
         };
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         app.scaffold()?;
+        // Never blocks opening the app: without the marker the next start tries again.
+        let _ = app.enable_delegation_once();
         crate::uia::upgrade_personas(app.profile_dir());
         Ok(app)
     }
@@ -77,9 +97,7 @@ impl AppHome {
 
         let config = self.config_path();
         if !config.exists() {
-            let body = format!(
-                "{CONFIG_HEADER}{KEY_UIA} = \"{PHONE_UIA_ID}\"\nsingle_agent_mode = true\n"
-            );
+            let body = format!("{CONFIG_HEADER}{KEY_UIA} = \"{PHONE_UIA_ID}\"\n");
             write_private_atomic(&config, body.as_bytes())?;
         }
 
@@ -88,6 +106,18 @@ impl AppHome {
         let mut table = self.read_config()?;
         if !table.contains_key(KEY_UIA) {
             table.insert(KEY_UIA.into(), toml::Value::String(PHONE_UIA_ID.into()));
+            self.write_config(&table)?;
+        }
+        // A value that is there, also a foreign one, stays as it is.
+        if let toml::Value::Table(session) = table
+            .entry(KEY_SESSION)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            && !session.contains_key(KEY_STORE_DIR)
+        {
+            session.insert(
+                KEY_STORE_DIR.into(),
+                toml::Value::String(PHONE_STORE_DIR.into()),
+            );
             self.write_config(&table)?;
         }
 
@@ -105,8 +135,26 @@ impl AppHome {
 
         create_private_dir(self.workspace())?;
         create_private_dir(self.state_dir())?;
+        create_private_dir(&self.state_dir().join("sessions"))?;
         create_private_dir(&self.providers_dir())?;
         Ok(())
+    }
+
+    /// Lets the chats of an existing profile start child agents: removes the
+    /// `single_agent_mode = true` of older app versions, once. The caller
+    /// holds [`CONFIG_WRITES`].
+    fn enable_delegation_once(&self) -> Result<(), MobileError> {
+        let marker = self.state_dir().join(DELEGATION_MARKER);
+        // An unreadable marker is an error, or a later user setting could be lost.
+        if marker.try_exists().map_err(|e| io_error(&marker, &e))? {
+            return Ok(());
+        }
+        let mut table = self.read_config()?;
+        if table.get(KEY_SINGLE_AGENT).and_then(toml::Value::as_bool) == Some(true) {
+            table.remove(KEY_SINGLE_AGENT);
+            self.write_config(&table)?;
+        }
+        write_private_atomic(&marker, b"")
     }
 
     pub(crate) fn files_dir(&self) -> &Path {
@@ -133,6 +181,12 @@ impl AppHome {
 
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Sealed memories of this phone. The store creates it with the first record.
+    #[cfg(feature = "local-host")]
+    pub(crate) fn device_memory_dir(&self) -> PathBuf {
+        self.home.join("state").join("device-memory-v1")
     }
 
     pub(crate) fn providers_dir(&self) -> PathBuf {
@@ -220,6 +274,7 @@ impl AppHome {
                 return Err(internal(format!("invalid active route {what}")));
             }
         }
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         table.insert(KEY_PROVIDER.into(), toml::Value::String(provider.into()));
         table.insert(KEY_MODEL.into(), toml::Value::String(model.into()));
@@ -231,6 +286,7 @@ impl AppHome {
         if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(internal("invalid UIA definition id"));
         }
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         table.insert(KEY_UIA.into(), toml::Value::String(id.into()));
         self.write_config(&table)
@@ -292,7 +348,30 @@ impl AppHome {
         }
     }
 
+    /// What the assistant may do on the owner's hosts. A missing, unreadable or unknown
+    /// value is off.
+    pub(crate) fn host_tools_mode(&self) -> MobileHostToolsMode {
+        match fs::read_to_string(self.state_dir().join(HOST_TOOLS_FILE)) {
+            Ok(text) => match text.trim() {
+                "read" => MobileHostToolsMode::Read,
+                "read-and-change" => MobileHostToolsMode::ReadAndChange,
+                _ => MobileHostToolsMode::Off,
+            },
+            Err(_) => MobileHostToolsMode::Off,
+        }
+    }
+
+    pub(crate) fn set_host_tools_mode(&self, mode: MobileHostToolsMode) -> Result<(), MobileError> {
+        let text: &[u8] = match mode {
+            MobileHostToolsMode::Off => b"off",
+            MobileHostToolsMode::Read => b"read",
+            MobileHostToolsMode::ReadAndChange => b"read-and-change",
+        };
+        write_private_atomic(&self.state_dir().join(HOST_TOOLS_FILE), text)
+    }
+
     pub(crate) fn clear_active_route_if(&self, provider: &str) -> Result<(), MobileError> {
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         if table.get(KEY_PROVIDER).and_then(toml::Value::as_str) == Some(provider) {
             table.remove(KEY_PROVIDER);
@@ -394,6 +473,27 @@ mod tests {
     }
 
     #[test]
+    fn work_on_the_hosts_is_off_until_it_is_chosen_and_stays_chosen() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        assert_eq!(home.host_tools_mode(), MobileHostToolsMode::Off);
+        for mode in [
+            MobileHostToolsMode::Read,
+            MobileHostToolsMode::ReadAndChange,
+            MobileHostToolsMode::Off,
+        ] {
+            home.set_host_tools_mode(mode)?;
+            assert_eq!(AppHome::open(dir.path())?.host_tools_mode(), mode);
+        }
+        let file = home.state_dir().join(HOST_TOOLS_FILE);
+        for unknown in [&b"on"[..], b"", b"read and change", b"\xff\xfe"] {
+            fs::write(&file, unknown)?;
+            assert_eq!(home.host_tools_mode(), MobileHostToolsMode::Off);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn profile_config_selects_the_phone_uia() -> TestResult {
         let dir = tempfile::tempdir()?;
         let home = AppHome::open(dir.path())?;
@@ -402,11 +502,36 @@ mod tests {
             table.get(KEY_UIA).and_then(toml::Value::as_str),
             Some(PHONE_UIA_ID)
         );
+        assert!(!table.contains_key(KEY_SINGLE_AGENT));
+        Ok(())
+    }
+
+    #[test]
+    fn the_profile_stores_its_chats_where_the_phone_host_does() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let table = profile_table(&home)?;
+        let store = table
+            .get(KEY_SESSION)
+            .and_then(|session| session.get(KEY_STORE_DIR))
+            .and_then(toml::Value::as_str)
+            .ok_or("no session store")?;
         assert_eq!(
-            table
-                .get("single_agent_mode")
-                .and_then(toml::Value::as_bool),
-            Some(true)
+            fs::canonicalize(home.profile_dir().join(store))?,
+            fs::canonicalize(home.state_dir().join("sessions"))?
+        );
+
+        let chosen = "[session]\nstore_dir = \"mine\"\njournal_format = \"keep\"\n";
+        fs::write(home.profile_dir().join(CONFIG_FILE), chosen)?;
+        let table = profile_table(&AppHome::open(dir.path())?)?;
+        let session = table.get(KEY_SESSION).ok_or("no session table")?;
+        assert_eq!(
+            session.get(KEY_STORE_DIR).and_then(toml::Value::as_str),
+            Some("mine")
+        );
+        assert_eq!(
+            session.get("journal_format").and_then(toml::Value::as_str),
+            Some("keep")
         );
         Ok(())
     }
@@ -443,6 +568,82 @@ mod tests {
         assert_eq!(
             table.get(KEY_UIA).and_then(toml::Value::as_str),
             Some(PHONE_UIA_ID)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_is_enabled_once_and_a_later_choice_survives() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home_dir = dir.path().join("harw-home");
+        let profile =
+            harw_home::profile_dir(&home_dir, &harw_home::active_profile_name(&home_dir))?;
+        fs::create_dir_all(&profile)?;
+        fs::write(
+            profile.join(CONFIG_FILE),
+            "single_agent_mode = true\ncustom_key = \"keep\"\n",
+        )?;
+        let home = AppHome::open(dir.path())?;
+        let mut table = profile_table(&home)?;
+        assert!(!table.contains_key(KEY_SINGLE_AGENT));
+        assert_eq!(
+            table.get("custom_key").and_then(toml::Value::as_str),
+            Some("keep")
+        );
+        assert!(home.state_dir().join(DELEGATION_MARKER).is_file());
+
+        table.insert(KEY_SINGLE_AGENT.into(), toml::Value::Boolean(true));
+        home.write_config(&table)?;
+        let home = AppHome::open(dir.path())?;
+        assert_eq!(
+            profile_table(&home)?
+                .get(KEY_SINGLE_AGENT)
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_delegation_marker_never_blocks_opening() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("harw-home/state/local-host");
+        // A directory in place of the temporary file makes the write fail.
+        let blocker = state.join(format!("{DELEGATION_MARKER}.tmp"));
+        fs::create_dir_all(&blocker)?;
+        AppHome::open(dir.path())?;
+        assert!(!state.join(DELEGATION_MARKER).exists());
+
+        fs::remove_dir(&blocker)?;
+        AppHome::open(dir.path())?;
+        assert!(state.join(DELEGATION_MARKER).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_handles_keep_both_route_and_uia_updates() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let a = AppHome::open(dir.path())?;
+        let b = AppHome::open(dir.path())?;
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> TestResult {
+            let update = scope.spawn(|| {
+                start.wait();
+                a.set_active_route("xai", "grok-4.6")
+            });
+            start.wait();
+            b.set_active_uia("harwness.agent.uia-test@1")?;
+            update
+                .join()
+                .map_err(|_| std::io::Error::other("route update panicked"))??;
+            Ok(())
+        })?;
+        let info = AppHome::open(dir.path())?.info()?;
+        assert_eq!(info.active_provider.as_deref(), Some("xai"));
+        assert_eq!(info.active_model.as_deref(), Some("grok-4.6"));
+        assert_eq!(
+            info.active_uia.as_deref(),
+            Some("harwness.agent.uia-test@1")
         );
         Ok(())
     }
@@ -510,7 +711,11 @@ mod tests {
         let core = factory.build(
             &harw_types::SessionId::new(),
             None,
-            SessionWiring { event_tx, turn_tx },
+            SessionWiring {
+                event_tx,
+                turn_tx,
+                agent: None,
+            },
         )?;
         let actor = core
             .session

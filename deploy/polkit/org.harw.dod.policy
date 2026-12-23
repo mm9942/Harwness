@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Harw</vendor>
+  <action id="org.harw.dod.freeze">
+    <description>Approve a bounded Harw DoD freeze</description>
+    <message>Allow a $(hold_secs)-second freeze of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest), expires at Unix time $(expires_at)?</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="org.harw.dod.early-thaw">
+    <description>Approve early release of a timed Harw DoD freeze</description>
+    <message>Thaw $(cgroup) (kernel ID $(kernel_id)) early, finding $(finding), original Freeze approval $(original_approval), scheduled thaw $(original_thaw_at), new proposal $(proposal_digest), expires at Unix time $(expires_at)?</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="org.harw.dod.isolate-network">
+    <description>Approve a Harw DoD network isolation</description>
+    <message>Cut all inbound and outbound network traffic of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest), expires at Unix time $(expires_at)? Open connections are lost. The isolation has no timer and stays until it is lifted.</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="org.harw.dod.lift-isolation">
+    <description>Approve lifting a Harw DoD network isolation</description>
+    <message>Lift the network isolation of $(cgroup) (kernel ID $(kernel_id)), finding $(finding), rule $(rule), severity $(severity), original isolation approval $(original_isolation_approval) issued $(isolation_issued_at), new proposal $(proposal_digest), expires at Unix time $(expires_at)? Network traffic becomes possible again.</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="org.harw.dod.kill-process-tree">
+    <description>Approve ending all processes of a Harw DoD target</description>
+    <message>Permanently end every process in $(cgroup) (kernel ID $(kernel_id)) and below it, finding $(finding), rule $(rule), severity $(severity), proposal $(proposal_digest), expires at Unix time $(expires_at)? This cannot be undone.</message>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:harw-escalator</annotate>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

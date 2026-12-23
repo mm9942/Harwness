@@ -7,6 +7,8 @@
 
 use harw_types::NodeId;
 
+use crate::transport_class::TransportClass;
+
 /// A node signer (normally the AuthHub-backed adapter) could not sign.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("node signer failed: {reason}")]
@@ -102,8 +104,9 @@ pub enum HandshakeError {
     /// A handshake frame exceeded the size bound.
     #[error("handshake frame of {0} bytes exceeds the limit")]
     FrameTooLarge(usize),
-    /// The peer closed the channel instead of accepting.
-    #[error("peer rejected the handshake")]
+    /// The peer closed the channel before the next handshake frame.
+    /// The wire carries no reason for this close.
+    #[error("peer closed the connection during the handshake")]
     RejectedByPeer,
 }
 
@@ -126,6 +129,15 @@ pub enum TransportError {
     /// The TLS + node handshake did not finish in time.
     #[error("node handshake timed out")]
     HandshakeTimeout,
+    /// The authenticated connection is below the class required by
+    /// [`crate::LocalNode::with_required_transport`].
+    #[error("observed transport class {observed} is below the required class {required}")]
+    InsufficientTransport {
+        /// Minimum class of this node.
+        required: TransportClass,
+        /// Class of the connection.
+        observed: TransportClass,
+    },
     /// The local node signer failed.
     #[error(transparent)]
     Signer(#[from] SignerError),

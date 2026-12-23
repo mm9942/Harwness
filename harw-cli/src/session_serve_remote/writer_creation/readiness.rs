@@ -15,8 +15,12 @@ use harw_infra_client::{OwnerActivationObservation, OwnerEpochClient};
 use harw_node_transport::{LocalNode, OwnerProcessChannelBinding, node_key_fingerprint};
 use harw_session_host::{
     HostError, SessionHost,
-    owner_creation::{ML_DSA_65_SIGNATURE_LEN, OwnerCreationReceipt, owner_creation_key_fingerprint},
-    owner_readiness_contract::{OwnerReadinessChallenge, OwnerReadinessResponse, owner_creation_receipt_digest},
+    owner_creation::{
+        ML_DSA_65_SIGNATURE_LEN, OwnerCreationReceipt, owner_creation_key_fingerprint,
+    },
+    owner_readiness_contract::{
+        OwnerReadinessChallenge, OwnerReadinessResponse, owner_creation_receipt_digest,
+    },
 };
 use harw_types::NodeId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -25,8 +29,8 @@ use tokio::time::{Instant, timeout_at};
 use super::super::writer_namespace;
 
 mod provision;
-use provision::{ArmedReceiptScope, ReadinessConfigurationPin};
 pub(in crate::session_serve_remote) use provision::open_configured;
+use provision::{ArmedReceiptScope, ReadinessConfigurationPin};
 
 const PROOF_BUDGET: Duration = Duration::from_secs(2);
 
@@ -70,7 +74,9 @@ impl ProducerScope {
         }
         // SessionHost checks its installed producer authority, exact record,
         // receipt signature, actual host epoch and live namespace guard.
-        let receipt = self.host.owner_creation_receipt(&armed.tenant, &armed.session)?;
+        let receipt = self
+            .host
+            .owner_creation_receipt(&armed.tenant, &armed.session)?;
         let claims = receipt.claims();
         if claims.node != self.owner
             || claims.instance != self.instance
@@ -125,10 +131,16 @@ impl GuardedWriterReadiness {
         }
         let owner_key = node_key_fingerprint(&local.identity.public_key).ok_or_else(unavailable)?;
         let hub_key = node_key_fingerprint(&pin.hub_public_key).ok_or_else(unavailable)?;
-        let receipt_key = owner_creation_key_fingerprint(&pin.receipt_public_key).ok_or_else(unavailable)?;
-        let readiness_key = owner_creation_key_fingerprint(&pin.readiness_public_key).ok_or_else(unavailable)?;
+        let receipt_key =
+            owner_creation_key_fingerprint(&pin.receipt_public_key).ok_or_else(unavailable)?;
+        let readiness_key =
+            owner_creation_key_fingerprint(&pin.readiness_public_key).ok_or_else(unavailable)?;
         let keys = [owner_key, hub_key, receipt_key, readiness_key];
-        if keys.iter().enumerate().any(|(index, key)| keys[..index].contains(key)) {
+        if keys
+            .iter()
+            .enumerate()
+            .any(|(index, key)| keys[..index].contains(key))
+        {
             return Err(unavailable());
         }
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).map_err(|_| unavailable())?;
@@ -158,9 +170,7 @@ impl GuardedWriterReadiness {
     }
 
     fn exporter(&self, channel: &OwnerProcessChannelBinding) -> Result<[u8; 32], HostError> {
-        if channel.is_dialer()
-            || channel.verified_peer_key_fingerprint() != Some(self.hub_key)
-        {
+        if channel.is_dialer() || channel.verified_peer_key_fingerprint() != Some(self.hub_key) {
             return Err(unavailable());
         }
         channel.export_for_peer(&self.hub).ok_or_else(unavailable)
@@ -172,22 +182,33 @@ impl GuardedWriterReadiness {
         permit: OwnedSemaphorePermit,
         armed: Option<ArmedReceiptScope>,
         expected_digest: [u8; 32],
-    ) -> Result<(OwnerCreationReceipt, OwnedSemaphorePermit, ArmedReceiptScope), HostError> {
+    ) -> Result<
+        (
+            OwnerCreationReceipt,
+            OwnedSemaphorePermit,
+            ArmedReceiptScope,
+        ),
+        HostError,
+    > {
         let scope = Arc::clone(&self.scope);
         // A timed-out or cancelled filesystem read can finish detached, but
         // owns the only permit and never holds a channel or signs anything.
-        timeout_at(deadline, tokio::task::spawn_blocking(move || {
-            let armed = match armed {
-                Some(armed) => armed,
-                None => ArmedReceiptScope::read(&scope.remote).map_err(|_| unavailable())?,
-            };
-            let receipt = scope.load_current(&armed)?;
-            if owner_creation_receipt_digest(&receipt)? != expected_digest {
-                return Err(unavailable());
-            }
-            Ok((receipt, permit, armed))
-        }))
-        .await.map_err(|_| unavailable())?
+        timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let armed = match armed {
+                    Some(armed) => armed,
+                    None => ArmedReceiptScope::read(&scope.remote).map_err(|_| unavailable())?,
+                };
+                let receipt = scope.load_current(&armed)?;
+                if owner_creation_receipt_digest(&receipt)? != expected_digest {
+                    return Err(unavailable());
+                }
+                Ok((receipt, permit, armed))
+            }),
+        )
+        .await
+        .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
     }
 
@@ -196,11 +217,15 @@ impl GuardedWriterReadiness {
         deadline: Instant,
         epoch: NonZeroU64,
     ) -> Result<OwnerActivationObservation, HostError> {
-        timeout_at(deadline, self.netsec.active_authority(self.scope.owner.as_str()))
-            .await.map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?
-            .filter(|current| current.epoch() == epoch)
-            .ok_or_else(unavailable)
+        timeout_at(
+            deadline,
+            self.netsec.active_authority(self.scope.owner.as_str()),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?
+        .filter(|current| current.epoch() == epoch)
+        .ok_or_else(unavailable)
     }
 
     /// Signs only this exact current receipt on a live accepted, independently
@@ -218,35 +243,52 @@ impl GuardedWriterReadiness {
         if challenge.nonce == [0; 32] || challenge.receipt_digest == [0; 32] {
             return Err(unavailable());
         }
-        let permit = Arc::clone(&self.one_in_flight).try_acquire_owned().map_err(|_| unavailable())?;
-        let activation = self.require_active(deadline, challenge.netsec_epoch).await?;
-        let (receipt, permit, armed) = self.current_receipt(
-            deadline, permit, None, challenge.receipt_digest,
-        ).await?;
+        let permit = Arc::clone(&self.one_in_flight)
+            .try_acquire_owned()
+            .map_err(|_| unavailable())?;
+        let activation = self
+            .require_active(deadline, challenge.netsec_epoch)
+            .await?;
+        let (receipt, permit, armed) = self
+            .current_receipt(deadline, permit, None, challenge.receipt_digest)
+            .await?;
         let payload = challenge.signing_bytes(
-            &self.hub, self.hub_key, exporter, activation.authority_instance(),
-            receipt.claims(), self.readiness_key,
+            &self.hub,
+            self.hub_key,
+            exporter,
+            activation.authority_instance(),
+            receipt.claims(),
+            self.readiness_key,
         )?;
-        if self.exporter(channel)? != exporter || self.scope.host.is_draining()
+        if self.exporter(channel)? != exporter
+            || self.scope.host.is_draining()
             || Instant::now() >= deadline
         {
             return Err(unavailable());
         }
         let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
-        let written = self.key.sign(&payload, &mut signature).map_err(|_| unavailable())?;
+        let written = self
+            .key
+            .sign(&payload, &mut signature)
+            .map_err(|_| unavailable())?;
         if written != signature.len() {
             return Err(unavailable());
         }
         // Do not return even a valid signature if the producer changed
         // during signing or the operation exceeded its end-to-end budget.
-        if self.require_active(deadline, challenge.netsec_epoch).await? != activation {
+        if self
+            .require_active(deadline, challenge.netsec_epoch)
+            .await?
+            != activation
+        {
             return Err(unavailable());
         }
-        let (_current, _permit, _armed) = self.current_receipt(
-            deadline, permit, Some(armed), challenge.receipt_digest,
-        ).await?;
+        let (_current, _permit, _armed) = self
+            .current_receipt(deadline, permit, Some(armed), challenge.receipt_digest)
+            .await?;
         if self.scope.host.is_draining()
-            || self.exporter(channel)? != exporter || Instant::now() >= deadline
+            || self.exporter(channel)? != exporter
+            || Instant::now() >= deadline
         {
             return Err(unavailable());
         }

@@ -1,11 +1,37 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
 
 class ConnectivityTest {
+    @Test
+    fun onlyAChangeOfDefaultNetworkRetiresOptionalRoutes() {
+        data class NetworkIdentity(val handle: Long)
+        val tracker = DefaultNetworkTracker<NetworkIdentity>()
+
+        assertFalse(tracker.changed(NetworkIdentity(1)))
+        assertFalse(tracker.changed(NetworkIdentity(1)))
+        assertTrue(tracker.changed(NetworkIdentity(2)))
+        assertFalse(tracker.changed(NetworkIdentity(2)))
+        assertTrue(tracker.changed(NetworkIdentity(1)))
+    }
+
+    @Test
+    fun lossRetiresTheCurrentRouteOnceAndIgnoresDelayedCallbacksFromOlderNetworks() {
+        val tracker = DefaultNetworkTracker<Long>()
+        assertFalse(tracker.changed(1L))
+        assertTrue(tracker.changed(2L))
+        assertFalse(tracker.lost(1L))
+        assertTrue(tracker.lost(2L))
+        assertFalse(tracker.lost(2L))
+        assertFalse(tracker.changed(2L))
+        assertTrue(tracker.lost(2L))
+    }
+
     private fun signal(
         phase: ConnectionPhase,
         stopping: Boolean = false,

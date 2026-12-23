@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! schema_version = 1
-//! wire_abi_version = 1
+//! wire_abi_version = 2
 //! bpf_target = "bpfel"
 //! host_arch = "x86_64"
 //! clang_version = "..."
@@ -306,7 +306,7 @@ pub struct BpfManifest {
 struct RawManifest {
     // Schemaversion; nur 1 wird unterstützt.
     schema_version: u32,
-    // Wire-ABI der Objekte; muss `harw_dod_bpf::WIRE_VERSION_V1` sein.
+    // Wire-ABI der Objekte. V1 enthält keine Prozessstartzeit.
     wire_abi_version: u32,
     // BPF-Ziel des Compilers; nur `bpfel`.
     bpf_target: String,
@@ -385,7 +385,9 @@ impl BpfManifest {
         if raw.schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(unsupported("schema_version"));
         }
-        if raw.wire_abi_version != u32::from(harw_dod_bpf::WIRE_VERSION_V1) {
+        if raw.wire_abi_version != u32::from(harw_dod_bpf::WIRE_VERSION_V1)
+            && raw.wire_abi_version != u32::from(harw_dod_bpf::WIRE_VERSION_V2)
+        {
             return Err(unsupported("wire_abi_version"));
         }
         if raw.bpf_target != MANIFEST_BPF_TARGET {
@@ -1396,7 +1398,7 @@ mod tests {
         );
         for head in [
             header(2, 1, "bpfel"),
-            header(1, 2, "bpfel"),
+            header(1, 3, "bpfel"),
             header(1, 1, "bpfeb"),
         ] {
             expect_parse_failure(

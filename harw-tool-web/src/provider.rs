@@ -134,6 +134,27 @@ mod tests {
     use harw_extension_api::contributors::ToolProvider;
     use harw_tools::{ToolName, ToolSpec};
 
+    #[test]
+    fn every_tool_has_concise_model_help_with_the_same_contract() {
+        let provider = WebToolProvider::new();
+        for full in provider.tools() {
+            let name = ToolName::new(full.name());
+            let concise = provider.model_tool_spec(&name);
+            assert!(
+                concise.is_some_and(|concise| {
+                    let ToolSpec::Function(projected) = &concise;
+                    projected.description.contains("Read-only")
+                        && (full.name() != "web.fetch"
+                            || projected.description.contains("user approval"))
+                        && harw_tools::model_schema::authored_model_spec(&full, concise.clone())
+                            .is_ok()
+                }),
+                "{}",
+                full.name()
+            );
+        }
+    }
+
     /// Der Provider bewirbt genau die vier Tools in Deklarationsreihenfolge.
     #[test]
     fn test_web_tool_provider_lists_four_tools() {

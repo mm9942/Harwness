@@ -1,0 +1,34 @@
+[package]
+publish.workspace = true
+name = "harw-tool-hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Agent tools hosts.*: find, read, change and copy files and run commands on the owner's hosts, over one trait that phone core and SDK implement."
+
+[dependencies]
+harw-extension-api = { path = "../harw-extension-api" }
+harw-home = { path = "../harw-home" }
+harw-protocol = { path = "../harw-protocol" }
+harw-sealed-files = { path = "../harw-sealed-files" }
+harw-tool-fs = { path = "../harw-tool-fs" }
+harw-tools = { path = "../harw-tools" }
+harw-types = { path = "../harw-types" }
+harw-untrusted-text = { path = "../harw-untrusted-text" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+harw-authority = { path = "../harw-authority" }
+# Only for tests: the approval class of each tool. It must never depend on this
+# crate.
+harw-registry-defaults = { path = "../harw-registry-defaults" }
+harw-test-support = { path = "../harw-test-support" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use harw_agent_dsl::Diagnostics;
 use harw_agent_dsl::classify::reclassify_permissions;
 use harw_agent_dsl::diagnostics::DiagnosticCode;
+use harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR;
 use harw_agent_dsl::lower_v2::WORK_DRIVER_TOOLS;
 
 use super::Pass;
@@ -79,6 +80,9 @@ impl Pass for RightsCheck<'_> {
                 let limit_rights =
                     limit_with_work_driver(&base.rights, unit.ir.work_driver.is_some());
                 flow.over_base = delta(&known, &limit_rights, &handoffs);
+                // Holding the WorkDriver tools, or the write tools of a generic
+                // writing worker, does not allow passing them on.
+                flow.over_base.added_pass_on_tools = base.added_pass_on_tools(&known);
                 flow.narrowed_tools = base
                     .rights
                     .tools
@@ -137,7 +141,9 @@ impl Pass for RightsCheck<'_> {
 /// although the table is the way to ask for these tools. Only these three
 /// names are exempt, only with the section; classes, depth, budget and
 /// effort of the base stay as they are, so a class entering through another
-/// tool is still reported.
+/// tool is still reported. The exemption covers holding the tools only: a
+/// definition that lists one in `pass_on_tools` is compared with the base
+/// role's own rights.
 fn limit_with_work_driver(base: &RightsSet, has_work_driver: bool) -> RightsSet {
     let mut limit = base.clone();
     if has_work_driver {
@@ -165,6 +171,39 @@ fn report(
             )
             .with_path("tools.admitted")
             .with_span(span),
+        );
+    }
+    for tool in &delta.added_pass_on_tools {
+        let path = "delegation.pass_on_tools";
+        diagnostics.push(
+            harw_agent_dsl::Diagnostic::new(
+                code,
+                format!(
+                    "`{}` may pass on `{tool}`, which {limit} does not allow",
+                    unit.name
+                ),
+            )
+            .with_path(path)
+            .with_span(unit.span_of_item(path, tool)),
+        );
+    }
+    for entry in &delta.added_child_orchestrators {
+        let path = "spawn.child_orchestrators";
+        let started = if entry == ANY_CHILD_ORCHESTRATOR {
+            format!("every child orchestrator (`{entry}`)")
+        } else {
+            format!("child orchestrator `{entry}`")
+        };
+        diagnostics.push(
+            harw_agent_dsl::Diagnostic::new(
+                code,
+                format!(
+                    "`{}` may start {started}, which {limit} does not allow",
+                    unit.name
+                ),
+            )
+            .with_path(path)
+            .with_span(unit.span_of_item(path, entry)),
         );
     }
     if let Some((claimed, bound)) = delta.depth {
@@ -198,5 +237,220 @@ fn report(
                 bound.as_str()
             ),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use harw_agent_dsl::diagnostics::SourceFile;
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::ir_v2::AgentIr;
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const WIDENS: &str = "HARW-BUILD-004";
+    const EXCEEDS: &str = "HARW-BUILD-005";
+    const EXTENDS_BASE: &str = "extends = { id = \"acme.agent.base@1\" }\n";
+
+    /// What the base states: `fs.read` of its own, `web.fetch` to pass on and
+    /// one child orchestrator.
+    const BASE: &str = "[tools]\nadmitted = [\"fs.read\"]\n\n[delegation]\npass_on_tools = [\"web.fetch\"]\n\n[spawn]\nchild_orchestrators = [\"coding\"]\n";
+
+    fn file(layer: DefinitionLayer, name: &str, role: &str, body: &str) -> SourceFile {
+        SourceFile::new(
+            layer,
+            format!("agents/{name}/definition.toml"),
+            format!(
+                "schema = \"harwness.agent/v1\"\nid = \"acme.agent.{name}@1\"\nversion = \"1.0.0\"\nrole = \"{role}\"\nspecialization = \"{name}\"\n{body}\n"
+            ),
+        )
+    }
+
+    fn lower(files: &[SourceFile], name: &str) -> TestResult<AgentIr> {
+        compile_agent(
+            &DefinitionId::parse(&format!("acme.agent.{name}@1"))?,
+            &LowerSources::new(files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string().into())
+    }
+
+    /// Runs the pass over a definition that extends [`BASE`] and states `body`.
+    fn check(
+        role: &str,
+        body: &str,
+        author: Option<&RightsSet>,
+    ) -> TestResult<(Diagnostics, CompileUnit)> {
+        let files = vec![
+            file(DefinitionLayer::BuiltIn, "base", role, BASE),
+            file(
+                DefinitionLayer::UserGlobal,
+                "t",
+                role,
+                &format!("{EXTENDS_BASE}\n{body}"),
+            ),
+        ];
+        let roles = BTreeMap::from([("base".to_owned(), lower(&files, "base")?)]);
+        let ceilings = BuiltinCeilings::from_parts(roles, Vec::new());
+        let ir = lower(&files, "t")?;
+        let mut unit = CompileUnit::new("t".to_owned(), ir, None, Arc::new(files));
+        let diagnostics = RightsCheck {
+            ceilings: &ceilings,
+            author,
+        }
+        .run(&mut unit);
+        Ok((diagnostics, unit))
+    }
+
+    /// `(path, message)` of every diagnostic with `code`.
+    fn reported<'a>(diagnostics: &'a Diagnostics, code: &str) -> Vec<(&'a str, &'a str)> {
+        diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == code)
+            .map(|diagnostic| {
+                (
+                    diagnostic.path.as_deref().unwrap_or_default(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_additional_grants_over_the_base_role_are_named() -> TestResult {
+        let (diagnostics, unit) = check(
+            "child-orchestrator",
+            "[delegation]\npass_on_tools = [\"fs.read\", \"web.fetch\", \"shell.exec\"]\n\n[spawn]\nchild_orchestrators = [\"coding\", \"research\"]\n",
+            None,
+        )?;
+        assert_eq!(
+            reported(&diagnostics, WIDENS),
+            [
+                (
+                    "delegation.pass_on_tools",
+                    "`t` may pass on `shell.exec`, which its base role `base` (extends) does not allow"
+                ),
+                (
+                    "spawn.child_orchestrators",
+                    "`t` may start child orchestrator `research`, which its base role `base` (extends) does not allow"
+                ),
+            ]
+        );
+        // The span is the entry itself, in the target's own file.
+        for (path, item) in [
+            ("delegation.pass_on_tools", "delegation.pass_on_tools[2]"),
+            ("spawn.child_orchestrators", "spawn.child_orchestrators[1]"),
+        ] {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.path.as_deref() == Some(path))
+                .ok_or(path)?;
+            assert!(diagnostic.span.is_some(), "{path}");
+            assert_eq!(diagnostic.span, unit.sources[1].span_of(item));
+        }
+        let flow = unit.rights.ok_or("rights flow")?;
+        assert_eq!(flow.over_base.added_pass_on_tools, ["shell.exec"]);
+        assert_eq!(flow.over_base.added_child_orchestrators, ["research"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_wildcard_exceeds_a_base_role_with_a_list() -> TestResult {
+        let (diagnostics, _) = check(
+            "root-orchestrator",
+            "[spawn]\nchild_orchestrators = [\"*\"]\n",
+            None,
+        )?;
+        assert_eq!(
+            reported(&diagnostics, WIDENS),
+            [(
+                "spawn.child_orchestrators",
+                "`t` may start every child orchestrator (`*`), which its base role `base` (extends) does not allow"
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_statements_of_the_base_role_are_no_widening() -> TestResult {
+        for body in [BASE, ""] {
+            let (diagnostics, unit) = check("child-orchestrator", body, None)?;
+            assert!(!diagnostics.has_errors(), "{diagnostics}");
+            assert!(unit.rights.ok_or("rights flow")?.over_base.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_author_ceiling_without_the_grants_is_exceeded() -> TestResult {
+        let mut author = RightsSet::ceiling(["fs.read".to_owned()], None, None, None);
+        let (diagnostics, _) = check("child-orchestrator", BASE, Some(&author))?;
+        assert_eq!(
+            reported(&diagnostics, EXCEEDS),
+            [
+                (
+                    "delegation.pass_on_tools",
+                    "`t` may pass on `web.fetch`, which the author ceiling does not allow"
+                ),
+                (
+                    "spawn.child_orchestrators",
+                    "`t` may start child orchestrator `coding`, which the author ceiling does not allow"
+                ),
+            ]
+        );
+        assert!(reported(&diagnostics, WIDENS).is_empty());
+
+        author.pass_on_tools.insert("web.fetch".to_owned());
+        author
+            .child_orchestrators
+            .insert(ANY_CHILD_ORCHESTRATOR.to_owned());
+        let (diagnostics, _) = check("child-orchestrator", BASE, Some(&author))?;
+        assert!(!diagnostics.has_errors(), "{diagnostics}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_user_interface_agent_may_state_every_child_orchestrator() -> TestResult {
+        let files = vec![file(
+            DefinitionLayer::UserGlobal,
+            "uia",
+            "user-interface",
+            "\n[spawn]\nchild_orchestrators = [\"*\"]\n",
+        )];
+        let ceilings = BuiltinCeilings::from_parts(BTreeMap::new(), Vec::new());
+        let ir = lower(&files, "uia")?;
+        let mut unit = CompileUnit::new("uia".to_owned(), ir, None, Arc::new(files));
+        let diagnostics = RightsCheck {
+            ceilings: &ceilings,
+            author: None,
+        }
+        .run(&mut unit);
+        assert!(!diagnostics.has_errors(), "{diagnostics}");
+        assert!(unit.rights.ok_or("rights flow")?.base.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_work_driver_exemption_does_not_cover_passing_on() -> TestResult {
+        let (diagnostics, _) = check(
+            "child-orchestrator",
+            "[delegation]\ntargets = [\"executor\"]\npass_on_tools = [\"work_driver.enqueue\"]\n\n[work_driver]\nworker_role = \"executor\"\n",
+            None,
+        )?;
+        assert_eq!(
+            reported(&diagnostics, WIDENS),
+            [(
+                "delegation.pass_on_tools",
+                "`t` may pass on `work_driver.enqueue`, which its base role `base` (extends) does not allow"
+            )]
+        );
+        Ok(())
     }
 }

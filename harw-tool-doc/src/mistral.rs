@@ -91,9 +91,7 @@ pub const INLINE_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
 // Obergrenze je HTTP-Anfrage an die Mistral-API (Design-Vorgabe: 120 s).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-// Länge, auf die eine unstrukturierte Fehlerantwort gekürzt wird (Zeichen,
-// nicht Bytes).
-const ERROR_BODY_MAX_CHARS: usize = 500;
+const MAX_OCR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Konfiguration für [`MistralOcrClient::new`].
 #[derive(Clone)]
@@ -266,12 +264,8 @@ impl MistralOcrClient {
             self.run_ocr(&document_url, range).await
         }
         .await;
-        if let Err(error) = self.delete_file(&file_id).await {
-            tracing::warn!(
-                file_id = %file_id,
-                error = %error,
-                "doc.read_pdf: Mistral-Datei-Löschung fehlgeschlagen"
-            );
+        if self.delete_file(&file_id).await.is_err() {
+            tracing::warn!("doc.read_pdf: Mistral-Datei-Löschung fehlgeschlagen");
         }
         outcome
     }
@@ -289,12 +283,13 @@ impl MistralOcrClient {
             .authorized_request(Method::POST, "ocr")?
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(api_error(status, response).await);
+            return Err(api_error(status));
         }
-        let text = response.text().await?;
+        let text = bounded_response(response).await?;
         parse_ocr_response(&text, range, pages.is_some())
     }
 
@@ -311,24 +306,29 @@ impl MistralOcrClient {
             .authorized_request(Method::POST, "files")?
             .multipart(form)
             .send()
-            .await?;
+            .await
+            .map_err(transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(api_error(status, response).await);
+            return Err(api_error(status));
         }
-        let text = response.text().await?;
+        let text = bounded_response(response).await?;
         parse_file_id(&text)
     }
 
     // Holt die kurzlebige signierte URL einer hochgeladenen Datei.
     async fn signed_file_url(&self, file_id: &str) -> DocToolResult<String> {
         let path = format!("files/{file_id}/url?expiry=1");
-        let response = self.authorized_request(Method::GET, &path)?.send().await?;
+        let response = self
+            .authorized_request(Method::GET, &path)?
+            .send()
+            .await
+            .map_err(transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(api_error(status, response).await);
+            return Err(api_error(status));
         }
-        let text = response.text().await?;
+        let text = bounded_response(response).await?;
         parse_signed_url(&text)
     }
 
@@ -338,10 +338,11 @@ impl MistralOcrClient {
         let response = self
             .authorized_request(Method::DELETE, &path)?
             .send()
-            .await?;
+            .await
+            .map_err(transport_error)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(api_error(status, response).await);
+            return Err(api_error(status));
         }
         Ok(())
     }
@@ -545,17 +546,26 @@ pub fn arguments_request_remote_ocr(arguments: &Value) -> bool {
 
 // Extrahiert den Host aus einer Basis-URL für die Egress-Allowlist.
 fn base_url_host(base_url: &str) -> DocToolResult<String> {
-    let parsed = reqwest::Url::parse(base_url).map_err(|error| DocToolError::InvalidBaseUrl {
-        base_url: base_url.to_owned(),
-        reason: error.to_string(),
-    })?;
-    parsed
-        .host_str()
-        .map(str::to_owned)
-        .ok_or_else(|| DocToolError::InvalidBaseUrl {
-            base_url: base_url.to_owned(),
-            reason: "kein Host in der Basis-URL".to_owned(),
-        })
+    let invalid = || DocToolError::InvalidBaseUrl {
+        base_url: "<redacted>".to_owned(),
+        reason: "öffentlicher HTTPS-Endpunkt ohne eingebettete Zugangsdaten erforderlich".into(),
+    };
+    let parsed = harw_egress::EgressUrl::parse(base_url).map_err(|_| invalid())?;
+    if !parsed.is_https()
+        || parsed.host().is_private_or_special()
+        || parsed.port() == 0
+        || base_url.contains(['?', '#', '@', '\\'])
+        || base_url
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(invalid());
+    }
+    let host = parsed.host_str();
+    EgressPolicy::new(vec![host.clone()], false)?
+        .check_url(base_url)
+        .map_err(|_| invalid())?;
+    Ok(host)
 }
 
 // Entfernt einen abschließenden `/` von der Basis-URL.
@@ -659,6 +669,13 @@ fn parse_file_id(body: &str) -> DocToolResult<String> {
     value
         .get("id")
         .and_then(Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 256
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
         .map(str::to_owned)
         .ok_or_else(|| DocToolError::MistralResponse {
             reason: "Upload-Antwort enthält keine 'id'".to_owned(),
@@ -671,6 +688,11 @@ fn parse_signed_url(body: &str) -> DocToolResult<String> {
     value
         .get("url")
         .and_then(Value::as_str)
+        .filter(|url| {
+            url.len() <= 8192
+                && harw_egress::EgressUrl::parse(url)
+                    .is_ok_and(|parsed| parsed.is_https() && !parsed.host().is_private_or_special())
+        })
         .map(str::to_owned)
         .ok_or_else(|| DocToolError::MistralResponse {
             reason: "Antwort auf signierte URL enthält keine 'url'".to_owned(),
@@ -678,43 +700,36 @@ fn parse_signed_url(body: &str) -> DocToolResult<String> {
 }
 
 // Baut einen `DocToolError::MistralResponse` aus einem `serde_json`-Parsefehler.
-fn response_parse_error(error: serde_json::Error) -> DocToolError {
+fn response_parse_error(_: serde_json::Error) -> DocToolError {
     DocToolError::MistralResponse {
-        reason: format!("Antwort ist kein gültiges JSON: {error}"),
+        reason: "Antwort ist kein gültiges JSON".into(),
     }
 }
 
-// Liest Status und Fehlermeldung einer Nicht-2xx-Antwort. Der Körper wird
-// gelesen, aber nie über die extrahierte Meldung hinaus weitergereicht.
-async fn api_error(status: StatusCode, response: Response) -> DocToolError {
-    let status_code = status.as_u16();
-    let body = response.text().await.unwrap_or_else(|_| String::new());
+fn transport_error(error: reqwest::Error) -> DocToolError {
+    DocToolError::Http(error.without_url())
+}
+
+async fn bounded_response(mut response: Response) -> DocToolResult<String> {
+    let invalid = || DocToolError::MistralResponse {
+        reason: "Antwort überschreitet das Limit oder ist kein UTF-8".into(),
+    };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_OCR_RESPONSE_BYTES {
+            return Err(invalid());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
+// Failed responses can include signed URLs, echoed credentials or PDF content.
+// Never read them into the native fallback note.
+fn api_error(status: StatusCode) -> DocToolError {
     DocToolError::MistralApi {
-        status: status_code,
-        message: parse_api_error_message(&body),
-    }
-}
-
-// Liest `{"message": ...}` aus einem Fehlerkörper, sonst den Rohtext, auf
-// `ERROR_BODY_MAX_CHARS` Zeichen gekürzt.
-fn parse_api_error_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| truncate_chars(body, ERROR_BODY_MAX_CHARS))
-}
-
-// Kürzt `input` char-sicher auf höchstens `max_chars` Zeichen.
-fn truncate_chars(input: &str, max_chars: usize) -> String {
-    if input.chars().count() <= max_chars {
-        input.to_owned()
-    } else {
-        input.chars().take(max_chars).collect()
+        status: status.as_u16(),
+        message: "Remote-OCR abgelehnt".into(),
     }
 }
 
@@ -921,29 +936,26 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_api_error_message_prefers_json_message() {
-        let message = parse_api_error_message(r#"{"object":"error","message":"invalid model"}"#);
-        assert_eq!(message, "invalid model");
-    }
-
-    #[test]
-    fn test_parse_api_error_message_falls_back_to_truncated_raw_text() {
-        let raw = "x".repeat(600);
-        let message = parse_api_error_message(&raw);
-        assert_eq!(message.chars().count(), ERROR_BODY_MAX_CHARS);
-    }
-
-    #[test]
-    fn test_parse_api_error_message_keeps_short_raw_text_untruncated() {
-        let message = parse_api_error_message("plain text error");
-        assert_eq!(message, "plain text error");
-    }
-
-    #[test]
-    fn test_truncate_chars_is_char_safe() {
-        // Mehrbyte-Zeichen ('ä' ist 2 Bytes in UTF-8): Kürzen auf 1 Zeichen
-        // darf nicht mitten im UTF-8-Encoding schneiden.
-        let truncated = truncate_chars("ä a", 1);
-        assert_eq!(truncated, "ä");
+    fn rejects_plaintext_and_untrusted_mistral_metadata() {
+        for endpoint in [
+            "http://api.mistral.ai/v1",
+            "https://127.0.0.1/v1",
+            "https://api.mistral.ai/v1?token=fixture",
+            "https://fixture@api.mistral.ai",
+        ] {
+            let error = base_url_host(endpoint).err();
+            assert!(error.is_some());
+            assert!(!format!("{error:?}").contains("fixture"));
+        }
+        for id in ["../other", "x/y", "x?secret", "x#part", "%2e%2e"] {
+            assert!(parse_file_id(&serde_json::json!({"id": id}).to_string()).is_err());
+        }
+        assert!(parse_signed_url(r#"{"url":"http://example.test/x"}"#).is_err());
+        assert!(parse_signed_url(r#"{"url":"https://127.0.0.1/x"}"#).is_err());
+        assert!(
+            api_error(StatusCode::UNAUTHORIZED)
+                .to_string()
+                .contains("401")
+        );
     }
 }

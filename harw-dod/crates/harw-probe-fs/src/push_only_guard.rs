@@ -37,8 +37,8 @@
 
 #[cfg(test)]
 mod tests {
-    /// Jede Implementierungsdatei dieser Crate außer dieser Testdatei
-    /// selbst (siehe Moduldoku für die Begründung der Auslassung).
+    /// Alle Produktivmodule und die bisherigen Adapter. Der reine
+    /// VM-Testlistener in metadata/vm.rs ist die Gegenstelle der Sonde.
     const SOURCE_FILES: &[(&str, &str)] = &[
         ("main.rs", include_str!("main.rs")),
         ("cli.rs", include_str!("cli.rs")),
@@ -48,6 +48,11 @@ mod tests {
         ("sink.rs", include_str!("sink.rs")),
         ("collect.rs", include_str!("collect.rs")),
         ("watch.rs", include_str!("watch.rs")),
+        ("metadata.rs", include_str!("metadata.rs")),
+        ("metadata/roots.rs", include_str!("metadata/roots.rs")),
+        ("metadata/reader.rs", include_str!("metadata/reader.rs")),
+        ("metadata/sandbox.rs", include_str!("metadata/sandbox.rs")),
+        ("test_support.rs", include_str!("test_support.rs")),
     ];
 
     /// Die beiden Bezeichner, die zusammen einen Empfangspfad ausmachen

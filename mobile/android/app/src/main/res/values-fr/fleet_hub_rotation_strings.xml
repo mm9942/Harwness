@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fleet_rotation_title">Adresse du hub</string>
+    <string name="fleet_rotation_explain_key">Pour que ce hub puisse changer d’adresse sans associer à nouveau ses Workers, la clé d’adresse doit être saisie une fois dans chaque Worker et dans le hub précédent. Elle est copiée avec les données d’inscription.</string>
+    <string name="fleet_rotation_set_up_key">Configurer la clé d’adresse</string>
+    <string name="fleet_rotation_key_ready">La clé d’adresse est configurée sur cet appareil</string>
+    <string name="fleet_rotation_error_key">La clé d’adresse n’a pas pu être configurée</string>
+    <string name="fleet_rotation_generation">Génération d’adresse %1$s</string>
+    <string name="fleet_rotation_phase_current">Aucun changement d’adresse en cours</string>
+    <string name="fleet_rotation_phase_preparing">Les Workers vérifient la nouvelle adresse</string>
+    <string name="fleet_rotation_phase_ready">La nouvelle adresse est prête à être utilisée</string>
+    <string name="fleet_rotation_phase_committed">Le changement est enregistré. La nouvelle adresse prend le relais</string>
+    <string name="fleet_rotation_phase_draining">La nouvelle adresse est utilisée. L’ancienne est en cours de fermeture</string>
+    <string name="fleet_rotation_peers">%1$s pairs prêts sur %2$s</string>
+    <string name="fleet_rotation_peers_unknown">Pairs prêts : pas encore connu</string>
+    <string name="fleet_rotation_expires">Changement possible jusqu’au %1$s</string>
+    <string name="fleet_rotation_drain">L’ancienne adresse sera fermée au plus tard : %1$s</string>
+    <string name="fleet_rotation_candidate">Nouvelle génération d’adresse %1$s</string>
+    <string name="fleet_rotation_change_id">Identifiant du changement : %1$s</string>
+    <string name="fleet_rotation_prepare">Préparer une nouvelle adresse</string>
+    <string name="fleet_rotation_commit">Basculer</string>
+    <string name="fleet_rotation_abort">Abandonner</string>
+    <string name="fleet_rotation_prepare_details">Ce hub crée une seconde adresse et la propose à chaque Worker, au hub précédent et aux autres hubs. L’adresse actuelle reste utilisée.</string>
+    <string name="fleet_rotation_commit_details">Ce hub passe à la nouvelle adresse. L’ancienne se ferme après environ 10 minutes et ne peut plus être réutilisée.</string>
+    <string name="fleet_rotation_abort_details">La nouvelle adresse est fermée et n’est plus jamais utilisée. L’adresse actuelle reste utilisée.</string>
+</resources>

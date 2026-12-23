@@ -36,6 +36,15 @@
 //! for requests arriving over the HTTP adapter as well as for requests
 //! built with [`sign_operation`] / [`verify_operation`], which apply the
 //! same checks early so a caller gets a precise [`EncryptError`].
+//!
+//! # Reviewed purposes
+//! The endpoint purposes ([`HarwKeyPurpose::requires_review`]) are refused for
+//! every operation, including generate and describe, unless they were passed
+//! to [`HarwUsageAuthorizer::with_reviewed_purposes`]. Their keys sign and
+//! verify only the fixed protocol inputs that [`endpoint_transcript_purpose`]
+//! assigns to them. The `HARWSIG` form that [`sign_operation`] builds is not
+//! accepted for them. Issuer keys exist only in a scoped namespace
+//! ([`HarwKeyPurpose::for_key_namespace`]).
 
 use crypt_guard_service::pq_hpke::{Aead, Kdf, Kem, Suite};
 use crypt_guard_service::{
@@ -50,7 +59,7 @@ use crate::names::{HarwKeyRef, HarwKeyVersion, NodeId};
 use crate::policy::{GrantRole, HarwGrant, HarwKeyOp, KeyUsagePolicy};
 use crate::profile::HarwCryptoProfile;
 use crate::purpose::HarwKeyPurpose;
-use crate::transcript::SignTranscript;
+use crate::transcript::{SignTranscript, endpoint_transcript_purpose};
 
 /// Prefix of every Harw namespace in the crypto service.
 pub const HARW_NAMESPACE_PREFIX: &str = "harw.";
@@ -294,18 +303,33 @@ pub fn generate_operation(
 /// - a `Sign` or `Verify` whose message is not a well-formed transcript
 ///   within [`MAX_SIGNABLE_TRANSCRIPT_LEN`](crate::MAX_SIGNABLE_TRANSCRIPT_LEN)
 ///   ([`SignTranscript::validate_for_kms`]) of exactly the key purpose's
-///   own sign purpose (transcript binding, §5; see the module docs).
+///   own sign purpose (transcript binding, §5; see the module docs);
+/// - every operation on a purpose that requires a review which was not
+///   recorded, see [`Self::with_reviewed_purposes`].
 ///
 /// Operations on namespaces outside `harw.*` are judged by `inner` alone.
 #[derive(Debug)]
 pub struct HarwUsageAuthorizer<A> {
     inner: A,
+    /// Purposes with a recorded review. Empty by default.
+    reviewed: Vec<HarwKeyPurpose>,
 }
 
 impl<A> HarwUsageAuthorizer<A> {
-    /// Guard `inner`.
+    /// Guard `inner`. Purposes that require a review stay disabled.
     pub const fn new(inner: A) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            reviewed: Vec::new(),
+        }
+    }
+
+    /// Enable `purposes` whose policy and TCB review the operator recorded.
+    /// `inner` still decides who may use them.
+    #[must_use]
+    pub fn with_reviewed_purposes(mut self, purposes: Vec<HarwKeyPurpose>) -> Self {
+        self.reviewed = purposes;
+        self
     }
 
     /// Borrow the inner authorizer.
@@ -326,9 +350,12 @@ impl<A: Authorizer> Authorizer for HarwUsageAuthorizer<A> {
             if !name.starts_with(HARW_NAMESPACE_PREFIX) {
                 continue;
             }
-            let Some(purpose) = HarwKeyPurpose::from_namespace(name) else {
+            let Some(purpose) = HarwKeyPurpose::for_key_namespace(name) else {
                 return Err(CryptoServiceError::Forbidden);
             };
+            if purpose.requires_review() && !self.reviewed.contains(&purpose) {
+                return Err(CryptoServiceError::Forbidden);
+            }
             if !allows(purpose, kind) {
                 return Err(CryptoServiceError::Forbidden);
             }
@@ -347,10 +374,229 @@ impl<A: Authorizer> Authorizer for HarwUsageAuthorizer<A> {
 }
 
 /// Whether `message` is a KMS-sized, well-formed transcript of exactly
-/// `purpose`'s own sign purpose. `false` for purposes that do not sign.
+/// `purpose`'s own sign purpose. `false` for purposes that do not sign. The
+/// endpoint purposes accept their fixed protocol inputs instead.
 fn is_own_transcript(purpose: HarwKeyPurpose, message: &[u8]) -> bool {
+    if purpose.requires_review() {
+        return endpoint_transcript_purpose(message) == Some(purpose);
+    }
     let Some(own) = purpose.sign_purpose() else {
         return false;
     };
     SignTranscript::validate_for_kms(message).is_ok_and(|found| found == own)
+}
+
+#[cfg(test)]
+mod tests {
+    use crypt_guard_service::{AllowAll, DescribeKey, RequestId};
+
+    use super::*;
+    use crate::purpose::SignPurpose;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const ISSUER: HarwKeyPurpose = HarwKeyPurpose::EndpointCredentialIssuer;
+    const MESSAGE: HarwKeyPurpose = HarwKeyPurpose::SealedMessageSigning;
+    const RECIPIENT: HarwKeyPurpose = HarwKeyPurpose::SealedMessageRecipient;
+
+    fn issuer_namespace() -> String {
+        format!("{}.{}", ISSUER.namespace(), "0a".repeat(32))
+    }
+
+    fn key(namespace: &str) -> TestResult<KeyRef> {
+        Ok(KeyRef::latest(
+            KeyNamespace::new(namespace)?,
+            KeyId::new("k")?,
+        ))
+    }
+
+    fn reviewed() -> HarwUsageAuthorizer<AllowAll> {
+        HarwUsageAuthorizer::new(AllowAll).with_reviewed_purposes(vec![ISSUER, MESSAGE, RECIPIENT])
+    }
+
+    fn allows_op(auth: &HarwUsageAuthorizer<AllowAll>, op: &CryptoOperation) -> bool {
+        auth.authorize(&RequestContext::anonymous(RequestId(1)), op)
+            .is_ok()
+    }
+
+    fn describes(auth: &HarwUsageAuthorizer<AllowAll>, namespace: &str) -> TestResult<bool> {
+        let key = key(namespace)?;
+        Ok(allows_op(
+            auth,
+            &CryptoOperation::Describe(DescribeKey { key }),
+        ))
+    }
+
+    fn generates(auth: &HarwUsageAuthorizer<AllowAll>, namespace: &str) -> TestResult<bool> {
+        let operation = CryptoOperation::Generate(GenerateKey {
+            namespace: KeyNamespace::new(namespace)?,
+            id: KeyId::new("k")?,
+            algorithm: key_algorithm(HarwCryptoProfile::MlDsa65),
+        });
+        Ok(allows_op(auth, &operation))
+    }
+
+    /// Whether both `Sign` and `Verify` accept `message`. They always agree.
+    fn signs(
+        auth: &HarwUsageAuthorizer<AllowAll>,
+        namespace: &str,
+        message: &[u8],
+    ) -> TestResult<bool> {
+        let sign = CryptoOperation::Sign(Sign {
+            key: key(namespace)?,
+            message: SecretBytes::copy_from_slice(message),
+        });
+        let verify = CryptoOperation::Verify(Verify {
+            key: key(namespace)?,
+            message: MessageBlob::new(message.to_vec()),
+            signature: SignatureBlob::new(vec![0; 16]),
+        });
+        let allowed = allows_op(auth, &sign);
+        assert_eq!(allowed, allows_op(auth, &verify));
+        Ok(allowed)
+    }
+
+    fn issuer_input() -> Vec<u8> {
+        let mut message = b"harw:endpoint-credential:issuer:blake3-256:v1\0".to_vec();
+        message.extend_from_slice(&[7; 32]);
+        message
+    }
+
+    fn receipt_input() -> Vec<u8> {
+        let mut message = b"harw:sealed-child-info:terminal-receipt:blake3-256:v1\0".to_vec();
+        message.extend_from_slice(&[7; 32]);
+        message
+    }
+
+    /// Header with `inner` as its last field, then `outer` and the digest.
+    fn sealed_input(prefix: &[u8; 8], inner: u32, outer: u32) -> Vec<u8> {
+        let mut message = b"harw:sealed-control:signature:blake3-256:v1\0".to_vec();
+        message.extend_from_slice(prefix);
+        message.extend_from_slice(&[7; 137]);
+        message.extend_from_slice(&inner.to_be_bytes());
+        message.extend_from_slice(&outer.to_be_bytes());
+        message.extend_from_slice(&[7; 32]);
+        message
+    }
+
+    #[test]
+    fn endpoint_purposes_are_refused_without_a_recorded_review() -> TestResult {
+        let default = HarwUsageAuthorizer::new(AllowAll);
+        let issuer = issuer_namespace();
+        for namespace in [issuer.as_str(), MESSAGE.namespace(), RECIPIENT.namespace()] {
+            assert!(!describes(&default, namespace)?, "{namespace}");
+            assert!(!generates(&default, namespace)?, "{namespace}");
+            assert!(describes(&reviewed(), namespace)?, "{namespace}");
+        }
+        assert!(!signs(&default, &issuer, &issuer_input())?);
+        assert!(!signs(&default, MESSAGE.namespace(), &receipt_input())?);
+
+        // A review enables exactly the listed purpose.
+        let message_only = HarwUsageAuthorizer::new(AllowAll).with_reviewed_purposes(vec![MESSAGE]);
+        assert!(describes(&message_only, MESSAGE.namespace())?);
+        assert!(!describes(&message_only, &issuer)?);
+        assert!(!describes(&message_only, RECIPIENT.namespace())?);
+        Ok(())
+    }
+
+    #[test]
+    fn endpoint_keys_sign_only_their_own_fixed_inputs() -> TestResult {
+        let auth = reviewed();
+        let issuer = issuer_namespace();
+        let sealed = sealed_input(b"HWE1\x00\x01\x02\x01", 1024, 1024);
+        assert!(signs(&auth, &issuer, &issuer_input())?);
+        for message in [&sealed, &receipt_input()] {
+            assert!(signs(&auth, MESSAGE.namespace(), message)?);
+            assert!(!signs(&auth, &issuer, message)?);
+        }
+        assert!(!signs(&auth, MESSAGE.namespace(), &issuer_input())?);
+
+        let handshake = SignTranscript::builder(SignPurpose::NodeHandshake)
+            .field("x", b"y")
+            .build()?;
+        let node = HarwKeyPurpose::NodeIdentity.namespace();
+        assert!(signs(&auth, node, handshake.as_bytes())?);
+        for message in [&sealed, &receipt_input(), &issuer_input()] {
+            assert!(!signs(&auth, node, message)?);
+        }
+        for (namespace, purpose) in [
+            (issuer.as_str(), SignPurpose::EndpointCredential),
+            (MESSAGE.namespace(), SignPurpose::SealedMessage),
+        ] {
+            assert!(!signs(&auth, namespace, handshake.as_bytes())?);
+            // The HARWSIG form of the own purpose is not a protocol input.
+            let framed = SignTranscript::builder(purpose).field("x", b"y").build()?;
+            assert!(!signs(&auth, namespace, framed.as_bytes())?);
+        }
+        for message in [&sealed, &receipt_input(), &issuer_input()] {
+            assert!(!signs(&auth, RECIPIENT.namespace(), message)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn altered_endpoint_inputs_are_not_recognized() {
+        const PREFIX: &[u8; 8] = b"HWE1\x00\x01\x02\x01";
+        for message in [
+            issuer_input(),
+            receipt_input(),
+            sealed_input(PREFIX, 1024, 1024),
+        ] {
+            assert!(endpoint_transcript_purpose(&message).is_some());
+            assert_eq!(
+                endpoint_transcript_purpose(&message[..message.len() - 1]),
+                None
+            );
+            assert_eq!(endpoint_transcript_purpose(&message[1..]), None);
+            let mut extended = message;
+            extended.push(0);
+            assert_eq!(endpoint_transcript_purpose(&extended), None);
+        }
+        for altered in [
+            sealed_input(PREFIX, 1024, 1025),
+            sealed_input(PREFIX, 0, 0),
+            sealed_input(b"HWE2\x00\x01\x02\x01", 1024, 1024),
+            sealed_input(b"HWE1\x00\x02\x02\x01", 1024, 1024),
+            sealed_input(b"HWE1\x00\x01\x02\x02", 1024, 1024),
+            b"harw.agent-internal.endpoint-proof/v1\0".to_vec(),
+            Vec::new(),
+        ] {
+            assert_eq!(endpoint_transcript_purpose(&altered), None);
+        }
+        assert_eq!(
+            issuer_input()[..issuer_input().len() - 33],
+            *SignPurpose::EndpointCredential.domain().as_bytes()
+        );
+    }
+
+    #[test]
+    fn issuer_keys_need_an_exact_scope() -> TestResult {
+        let auth = reviewed();
+        let scope = "0a".repeat(32);
+        for namespace in [
+            ISSUER.namespace().to_owned(),
+            format!("{}.{}", ISSUER.namespace(), &scope[1..]),
+            format!("{}.{scope}0", ISSUER.namespace()),
+            format!("{}.{}", ISSUER.namespace(), scope.to_uppercase()),
+            format!("{}.{scope}", MESSAGE.namespace()),
+        ] {
+            assert!(!describes(&auth, &namespace)?, "{namespace}");
+        }
+        assert!(describes(&auth, &issuer_namespace())?);
+        assert_eq!(HarwKeyPurpose::from_namespace(&issuer_namespace()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn recipient_keys_never_sign_or_wrap() {
+        for kind in [
+            OpKind::Sign,
+            OpKind::Verify,
+            OpKind::WrapKey,
+            OpKind::UnwrapKey,
+        ] {
+            assert!(!allows(RECIPIENT, kind), "{kind:?}");
+        }
+        assert!(allows(RECIPIENT, OpKind::Decrypt));
+    }
 }

@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Synchronous, thread-local cut points for the CLI's subprocess tests.
+admission-test-barrier = []
+
 [dependencies]
 harw-types = { path = "../harw-types" }
 harw-macros = { path = "../harw-macros" }

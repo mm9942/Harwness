@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_assigned">Solo asignaciones</string>
+    <string name="dod_multi_limit">Límite de selección alcanzado.</string>
+    <string name="dod_multi_pin">Clave fijada · SHA-256 · %1$s</string>
+    <string name="dod_multi_offline">Sin conexión o inaccesible</string>
+    <string name="dod_multi_denied">Acceso denegado o revocado</string>
+    <string name="dod_multi_busy">Ocupado. Inténtalo más tarde.</string>
+    <string name="dod_multi_expired">Datos obsoletos o vencidos. Actualiza para comprobarlos.</string>
+    <string name="dod_multi_no_assignment">No hay asignación visible</string>
+    <string name="dod_multi_unverified">No se pudo verificar el origen o el acceso.</string>
+    <string name="dod_multi_epoch">Época del coordinador · %1$s</string>
+    <string name="dod_multi_rule_id">Regla · %1$s</string>
+    <string name="dod_multi_skipped">No se pudieron verificar algunos orígenes guardados y no están disponibles.</string>
+</resources>

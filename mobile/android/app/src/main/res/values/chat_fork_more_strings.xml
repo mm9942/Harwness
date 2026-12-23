@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_fork_unavailable">The conversation archive is unavailable.</string>
+    <string name="chat_fork_identify">To edit or regenerate, load the exact message on a host that supports history editing.</string>
+    <string name="chat_fork_images">Images from earlier versions require a verified connection to the archive.</string>
+    <string name="chat_fork_loading">Wait for this chat to finish loading, then try the fork again.</string>
+    <string name="chat_fork_failed">Fork unconfirmed. %1$s</string>
+    <string name="chat_fork_read_error">The displayed historical version could not be verified in full.</string>
+    <string name="chat_fork_mismatch">This host could not confirm the displayed historical version.</string>
+    <string name="chat_fork_disconnected">After reconnecting, open the same fork to check its outcome.</string>
+    <string name="chat_fork_stream">%1$s · Receiving reply</string>
+    <string name="live_change_confirm">Confirm change</string>
+    <string name="live_browser_missing">No browser is available.</string>
+    <string name="live_usage_failed">Android could not open the ChatGPT usage settings.</string>
+</resources>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_mode_persistent">Permanent</string>
+    <string name="uia_mode_persistent_detail">Assistant permanent sur le serveur</string>
+    <string name="uia_mode_private_local">Privé local</string>
+    <string name="uia_mode_private_local_detail">Assistant privé sur ce téléphone. Le modèle choisi peut s’exécuter chez un fournisseur.</string>
+    <string name="uia_mode_private_cloud">Privé cloud</string>
+    <string name="uia_mode_private_cloud_detail">Assistant privé sur le serveur, séparé de la salle partagée. Le serveur traite le contenu.</string>
+    <string name="uia_mode_shared">Partagé</string>
+    <string name="uia_mode_shared_detail">Assistant partagé sur le serveur pour les appareils approuvés</string>
+    <string name="uia_landing_connecting">Connexion à votre assistant sur le serveur…</string>
+    <string name="uia_landing_offline">Le serveur est hors ligne. Votre assistant reste sélectionné.</string>
+    <string name="uia_landing_withdrawn">Ce téléphone n’a plus accès au serveur. Connectez un serveur ou choisissez un autre assistant.</string>
+    <string name="uia_landing_choose">Aucun assistant utilisable n’est choisi pour le démarrage. Où doit-il s’exécuter ?</string>
+    <string name="uia_landing_choose_server">Choisir sur le serveur</string>
+    <string name="uia_landing_choose_phone">Choisir sur ce téléphone</string>
+    <string name="uia_landing_sessions">Afficher les sessions</string>
+    <string name="uia_landing_private">Conversations privées sur ce téléphone</string>
+    <string name="uia_landing_connection">Paramètres de connexion</string>
+    <string name="uia_landing_start_home">Toujours démarrer avec la vue d’ensemble</string>
+    <string name="uia_landing_setting_title">Au démarrage de l’app</string>
+    <string name="uia_landing_setting_detail">Ouvre la conversation de l’assistant choisi ici. Les liens et les notifications sont prioritaires. Aucun autre assistant ne le remplace.</string>
+    <string name="uia_landing_setting_server">Sur le serveur</string>
+    <string name="uia_landing_setting_phone">Sur ce téléphone</string>
+    <string name="uia_landing_setting_home">Vue d’ensemble</string>
+    <string name="uia_landing_first_run_title">Assistant personnel</string>
+    <string name="uia_landing_first_run_detail">Connectez un serveur, consultez ses assistants et choisissez-en un. L’app s’ouvre ensuite dans sa conversation.</string>
+    <string name="uia_landing_first_run_action">Configurer l’assistant</string>
+</resources>

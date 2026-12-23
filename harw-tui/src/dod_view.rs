@@ -42,6 +42,7 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::chat_scroll::ChatScroll;
+use crate::i18n::{tr, tr_args};
 use crate::overlay_view::{
     OverlayOutcome, OverlayView, content_height, is_down, is_up, json_str, plain, render_panel,
 };
@@ -186,13 +187,24 @@ fn attention_scopes(data: &Value) -> Vec<ScopeCount> {
         .map(|scopes| {
             scopes
                 .iter()
+                .take(harw_ops::dod::MAX_ATTENTION_SCOPES)
                 .filter_map(|entry| {
+                    let scope = entry.get("scope")?.as_str()?;
+                    if !scope.starts_with('/')
+                        || scope.chars().nth(harw_ops::dod::MAX_FIELD_CHARS).is_some()
+                    {
+                        return None;
+                    }
                     Some(ScopeCount {
-                        scope: entry.get("scope")?.as_str()?.to_owned(),
+                        observation: match entry.get("observation") {
+                            None => None,
+                            Some(Value::String(hex)) if hex.len() == 64 => Some(hex.parse().ok()?),
+                            Some(_) => return None,
+                        },
+                        scope: scope.to_owned(),
                         count: u32::try_from(entry.get("count")?.as_u64()?).ok()?,
                     })
                 })
-                .take(harw_ops::dod::MAX_ATTENTION_SCOPES)
                 .collect()
         })
         .unwrap_or_default()
@@ -456,7 +468,7 @@ impl DodView {
             return;
         }
         let stale = if sensors.get("stale").and_then(Value::as_bool) == Some(true) {
-            " — stale, the sentinel stopped writing it"
+            " — stale, outside the observation window"
         } else {
             ""
         };
@@ -464,6 +476,12 @@ impl DodView {
             "  {prefix}health written {}{stale}",
             field(sensors, "written_at")
         )));
+        if sensors.get("sensors_truncated").and_then(Value::as_bool) == Some(true) {
+            lines.push(Line::styled(
+                format!("  {prefix}Sensor list incomplete; some rows were omitted."),
+                style::warning_style(theme),
+            ));
+        }
         if let Some(warnings) = sensors.get("warnings").and_then(Value::as_array) {
             for warning in warnings.iter().take(2).filter_map(Value::as_str) {
                 lines.push(Line::styled(
@@ -485,6 +503,18 @@ impl DodView {
         }
         for sensor in list {
             let health = json_str(sensor, "health").unwrap_or_else(|| "unknown".to_owned());
+            if health == "not_present" {
+                let text = not_present_line(
+                    json_str(sensor, "family").as_deref(),
+                    &json_str(sensor, "id").unwrap_or_default(),
+                    json_str(sensor, "degrade_reason").as_deref() == Some("virtual_machine"),
+                );
+                lines.push(Line::styled(
+                    format!("  {prefix}{text}"),
+                    style::dim_style(theme),
+                ));
+                continue;
+            }
             let health_style = match health.as_str() {
                 "bound" => style::success_style(theme),
                 "retrying" => style::warning_style(theme),
@@ -513,6 +543,15 @@ impl DodView {
                     number(ipc, "events_total"),
                     number(ipc, "dropped_total"),
                 ),
+                style::dim_style(theme),
+            ));
+        }
+        if let Some(export) = sensors
+            .get("findings_export")
+            .filter(|export| export.is_object())
+        {
+            lines.push(Line::styled(
+                format!("  {prefix}{}", findings_export_line(export)),
                 style::dim_style(theme),
             ));
         }
@@ -858,6 +897,48 @@ fn unit_line(unit: &Value, theme: Theme) -> Line<'static> {
     }
 }
 
+/// The neutral line of a sensor whose hardware does not exist on the host,
+/// without readings or errors. `family` is the stable wire key; a row
+/// without a known hardware family is named by its `id`.
+pub(crate) fn not_present_line(family: Option<&str>, id: &str, virtual_machine: bool) -> String {
+    let sensor = match family {
+        Some("thermal") => tr("activity_chrome.dod_family_thermal", "Temperature").to_owned(),
+        Some("gpu") => tr("activity_chrome.dod_family_gpu", "GPU").to_owned(),
+        _ => clean(id),
+    };
+    let args = [("sensor", sensor.as_str())];
+    if virtual_machine {
+        tr_args(
+            "activity_chrome.dod_sensor_not_present_virtual",
+            "{sensor}: not present on this machine (virtual machine)",
+            &args,
+        )
+    } else {
+        tr_args(
+            "activity_chrome.dod_sensor_not_present",
+            "{sensor}: not present on this machine",
+            &args,
+        )
+    }
+}
+
+/// The quiet line about the sentinel's findings file; `?` stands for a count
+/// the sentinel did not report.
+fn findings_export_line(export: &Value) -> String {
+    let written = number(export, "written_total");
+    let lost = number(export, "lost_total");
+    let failed = number(export, "failures_total");
+    tr_args(
+        "activity_chrome.dod_findings_export",
+        "findings file: {written} rows written, {lost} lost, {failed} failed attempts",
+        &[
+            ("written", written.as_str()),
+            ("lost", lost.as_str()),
+            ("failed", failed.as_str()),
+        ],
+    )
+}
+
 fn severity_style(severity: &str, theme: Theme) -> Style {
     match severity {
         "critical" => style::error_style(theme).add_modifier(Modifier::BOLD),
@@ -898,14 +979,26 @@ fn finding_line(finding: &Value, verified: bool, theme: Theme) -> Line<'static> 
 #[cfg(test)]
 pub(crate) mod tests {
     use crossterm::event::KeyModifiers;
+    use harw_config::UiLanguage;
     use serde_json::json;
 
     use super::*;
+    use crate::i18n::with_language;
     use crate::overlay_view::buffer_text;
     use crate::test_support::{TestError, TestResult};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn malformed_scopes_consume_the_input_budget_and_never_lose_their_identity() {
+        let mut rows = vec![Value::Null; harw_ops::dod::MAX_ATTENTION_SCOPES - 2];
+        let long = format!("/{}", "x".repeat(harw_ops::dod::MAX_FIELD_CHARS));
+        rows.push(json!({"scope": long, "count": 1}));
+        rows.push(json!({"scope": "/job", "observation": {}, "count": 1}));
+        rows.push(json!({"scope": "/job", "count": 1}));
+        assert!(attention_scopes(&json!({"attention": {"scopes": rows}})).is_empty());
     }
 
     /// `/dod status` data as `harw_ops::dod::status_view` shapes it.
@@ -1023,6 +1116,100 @@ pub(crate) mod tests {
         }
         assert!(!text.contains("UNVERIFIED"), "{text}");
         assert!(!text.contains('\u{1b}'), "escape sequences are stripped");
+    }
+
+    /// Missing hardware is a dim line of its own, never a fault or a count.
+    #[test]
+    fn dod_missing_hardware_is_a_neutral_line() {
+        let mut sensors = sensors_fixture(false);
+        sensors["warnings"] = json!([]);
+        sensors["sensors"] = json!([
+            {"id": "thermal-0", "family": "thermal", "health": "not_present",
+             "degrade_reason": "virtual_machine", "readings_total": 0, "errors_total": 0},
+            {"id": "gpu-0", "family": "gpu", "health": "not_present",
+             "readings_total": 0, "errors_total": 0},
+        ]);
+        let mut view = DodView::new();
+        view.apply_data(&sensors);
+        let mut lines = Vec::new();
+        view.sensor_lines(Theme::Dark, &mut lines);
+        for expected in [
+            "Temperature: not present on this machine (virtual machine)",
+            "GPU: not present on this machine",
+        ] {
+            let line = lines
+                .iter()
+                .find(|line| line.to_string().ends_with(expected));
+            assert!(
+                line.is_some_and(|line| line.style == style::dim_style(Theme::Dark)
+                    && line.to_string().contains("UNVERIFIED")),
+                "missing {expected:?}"
+            );
+        }
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.to_string().contains("readings"))
+        );
+    }
+
+    /// Needs the `activity_chrome.dod_sensor_not_present*` catalog entries.
+    #[test]
+    fn dod_missing_hardware_is_named_in_german() {
+        with_language(UiLanguage::German, || {
+            assert_eq!(
+                not_present_line(Some("thermal"), "thermal-0", true),
+                "Temperatur: auf diesem Gerät nicht vorhanden (virtuelle Maschine)"
+            );
+            assert_eq!(
+                not_present_line(Some("gpu"), "gpu-0", false),
+                "GPU: auf diesem Gerät nicht vorhanden"
+            );
+        });
+    }
+
+    /// Lost finding rows are one dim line; without an export there is none.
+    #[test]
+    fn dod_findings_file_counters_are_one_quiet_line() {
+        let render = |export: Option<Value>| {
+            let mut sensors = sensors_fixture(false);
+            if let Some(export) = export {
+                sensors["findings_export"] = export;
+            }
+            let mut view = DodView::new();
+            view.apply_data(&sensors);
+            let mut lines = Vec::new();
+            view.sensor_lines(Theme::Dark, &mut lines);
+            lines
+                .into_iter()
+                .filter(|line| line.to_string().contains("findings file"))
+                .collect::<Vec<_>>()
+        };
+        let lines = render(Some(json!({"written_total": 12, "lost_total": 2})));
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["  UNVERIFIED findings file: 12 rows written, 2 lost, ? failed attempts"]
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.style == style::dim_style(Theme::Dark))
+        );
+        assert!(render(None).is_empty());
+        assert!(render(Some(Value::Null)).is_empty());
+    }
+
+    /// Needs the `activity_chrome.dod_findings_export` catalog entry.
+    #[test]
+    fn dod_findings_file_counters_are_named_in_german() {
+        with_language(UiLanguage::German, || {
+            assert_eq!(
+                findings_export_line(
+                    &json!({"written_total": 12, "lost_total": 0, "failures_total": 1})
+                ),
+                "Befunddatei: 12 Zeilen geschrieben, 0 verloren, 1 Fehlversuche"
+            );
+        });
     }
 
     #[test]
@@ -1199,6 +1386,24 @@ pub(crate) mod tests {
         });
         assert!(styled, "warning colour survives the wrap");
         assert_eq!(wrap_to_width(vec![Line::raw("abc")], 0).len(), 1);
+    }
+
+    #[test]
+    fn dod_view_labels_verified_but_truncated_sensor_rows() {
+        let mut view = DodView::new();
+        let mut sensors = sensors_fixture(true);
+        sensors["sensors_truncated"] = json!(true);
+        sensors["stale"] = json!(true);
+        view.apply_data(&sensors);
+        let text = screen(&view, 100, 25);
+        assert!(
+            text.contains("Sensor list incomplete; some rows were omitted."),
+            "{text}"
+        );
+        assert!(
+            text.contains("stale, outside the observation window"),
+            "{text}"
+        );
     }
 
     #[test]

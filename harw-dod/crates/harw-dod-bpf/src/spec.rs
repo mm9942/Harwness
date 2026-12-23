@@ -74,7 +74,10 @@ use crate::error::BpfError;
 /// Entscheidung, kein freier String.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BpfProgramKind {
-    /// Ein statischer Kernel-Tracepoint (z. B. `syscalls:sys_enter_execve`).
+    /// Ein statischer Kernel-Tracepoint (z. B. `sched:sched_process_exec`).
+    ///
+    /// Attached by [`crate::real::RealBpfLoader`] as a BTF tracepoint
+    /// (`tp_btf`), never through tracefs.
     Tracepoint,
     /// Eine dynamische Sonde auf eine Kernel-Funktion.
     KProbe,

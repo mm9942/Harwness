@@ -59,8 +59,15 @@
 //! `AgentEventKind::Knowledge { area: "palace", id: "palace/<slug>" }` über
 //! den Hub.
 //!
+//! # Projektgedächtnis
+//! Ein isoliertes Projekt liest und schreibt nur den Graphen seines Anteils;
+//! Fehler nennen dessen Pfad nicht. `promote` übernimmt die Herkunft des
+//! Themas, denn der Knoten ist dessen wörtliche Kopie.
+//!
 //! # Fehler
-//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext.
+//! - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext, oder das
+//!   Projektgedächtnis ist nicht verfügbar, geändert oder darf aus dieser
+//!   Unterhaltung nicht lernen (schreibende Subcommands).
 //! - [`OpError::InvalidArguments`] — Grammatik, unbekannte/unsichtbare Id,
 //!   bereits existierender Knoten.
 //! - [`OpError::Execution`] — Index-/Ein-/Ausgabefehler.
@@ -87,12 +94,16 @@ use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
     AREA_PALACE, KnowledgeCaller, knowledge_store, map_knowledge_error, publish_knowledge,
 };
+use crate::project_memory;
 
 /// Flags von `search`.
 const SEARCH_FLAGS: &[FlagSpec] = &[FlagSpec::value("max-hops"), FlagSpec::value("max")];
 
 /// Flags der Schreib-Subcommands `supersede`/`edit`/`link`.
 const WRITE_FLAGS: &[FlagSpec] = &[FlagSpec::switch("confirm")];
+
+/// Subcommands, die schreiben (Leserprüfung und Knowledge-Event).
+const WRITE_SUBCOMMANDS: &[&str] = &["promote", "supersede", "edit", "link"];
 
 /// Vorgabe für `--max` bei `search`.
 const DEFAULT_SEARCH_MAX: usize = 10;
@@ -137,6 +148,19 @@ impl harw_operations::FromRawArgs for PalaceArgs {
     )
 )]
 async fn palace(ctx: &OpContext, args: PalaceArgs) -> Result<OpOutput, OpError> {
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Wählt den Speicher der Sitzung und führt den Subcommand aus.
+fn dispatch(ctx: &OpContext, args: &PalaceArgs) -> Result<OpOutput, OpError> {
+    // Geparst wie in `run_palace_as`: `written_node_id` erkennt nicht jeden
+    // Schreibvorgang (`promote x --confirm=yes`).
+    let writes = KnowledgeArgs::parse(&args.tokens, &[])?
+        .subcommand()
+        .is_some_and(|sub| WRITE_SUBCOMMANDS.contains(&sub));
+    if writes {
+        project_memory::resolve_learnable(ctx)?;
+    }
     let store = knowledge_store(ctx)?;
     let caller = KnowledgeCaller::from_context(ctx);
     let output = run_palace_as(&store, &caller, &args.tokens, jiff::Timestamp::now())?;
@@ -151,7 +175,7 @@ async fn palace(ctx: &OpContext, args: PalaceArgs) -> Result<OpOutput, OpError> 
 fn written_node_id(tokens: &[String]) -> Option<Option<String>> {
     let parsed = KnowledgeArgs::parse(tokens, WRITE_FLAGS).ok()?;
     let sub = parsed.subcommand()?;
-    if !matches!(sub, "promote" | "supersede" | "edit" | "link") {
+    if !WRITE_SUBCOMMANDS.contains(&sub) {
         return None;
     }
     Some(
@@ -543,7 +567,11 @@ fn promote(
         frontmatter,
         topic_artifact.body.clone(),
     );
+    // Wörtliche Kopie des Themas: es gilt dessen Herkunft, nicht die, an die
+    // der Speicher der Sitzung gebunden ist.
     store
+        .clone()
+        .with_write_origin(topic_artifact.frontmatter.origin())
         .write_artifact(&node_path, &artifact)
         .map_err(map_knowledge_error)?;
     Ok(OpOutput::from(format!(
@@ -852,19 +880,21 @@ fn link(
 
 #[cfg(test)]
 mod tests {
-    use super::{run_palace, run_palace_as, written_node_id};
-    use crate::knowledge_common::KnowledgeCaller;
+    use super::{PalaceArgs, run_palace, run_palace_as, written_node_id};
+    use crate::diary::isolated_support::{context, read_foreign_part};
+    use crate::knowledge_common::{KnowledgeCaller, knowledge_store};
     use crate::knowledge_test_support::temporary_store;
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_knowledge::memory::palace::{PalaceStatus, artifact_status, set_status};
     use harw_knowledge::memory::topic;
     use harw_knowledge::{
-        AgentId, ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, KnowledgeStore,
-        VisibilityScope,
+        AgentId, ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, KnowledgeOrigin,
+        KnowledgeStore, OriginProjectId, VisibilityScope,
     };
     use harw_operations::operation::Surface;
-    use harw_operations::{OpError, Operation};
+    use harw_operations::{OpContext, OpError, OpOutput, Operation};
 
     fn write_topic(
         store: &KnowledgeStore,
@@ -1233,5 +1263,107 @@ mod tests {
         );
         assert_eq!(written_node_id(&toks(&["show", "x"])), None);
         assert_eq!(written_node_id(&toks(&[])), None);
+    }
+
+    fn project_origin(digit: &str) -> TestResult<KnowledgeOrigin> {
+        OriginProjectId::parse(&digit.repeat(32))
+            .map(KnowledgeOrigin::Project)
+            .ok_or(TestError::Missing("project id"))
+    }
+
+    #[test]
+    fn promote_keeps_the_origin_of_the_topic() -> TestResult {
+        let store = temporary_store("origin")?;
+        let other = store.clone().with_write_origin(project_origin("c")?);
+        for (name, origin) in [
+            ("general", KnowledgeOrigin::General),
+            ("project", project_origin("a")?),
+            ("unknown", KnowledgeOrigin::Unknown),
+        ] {
+            let source = store.clone().with_write_origin(origin.clone());
+            for (session, target) in [("unbound", &store), ("bound", &other)] {
+                let slug = format!("{name}-{session}");
+                write_topic(&source, &slug, "body", VisibilityScope::OperatorOnly)?;
+                run(target, &["promote", &slug]).map_err(ctx("promote"))?;
+                let node = read_node(&store, &slug)?;
+                assert_eq!(node.frontmatter.origin(), origin, "{slug}");
+                let labelled = node.frontmatter.extra.contains_key("harw_origin");
+                assert_eq!(labelled, !origin.is_unknown(), "{slug}");
+            }
+        }
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    async fn run_op(op: &OpContext, tokens: &[&str]) -> Result<OpOutput, OpError> {
+        let args = PalaceArgs {
+            tokens: toks(tokens),
+        };
+        super::palace(op, args).await
+    }
+
+    #[tokio::test]
+    async fn isolated_nodes_stay_in_the_part_and_readers_may_only_read() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        let own = knowledge_store(&op).map_err(ctx("part store"))?;
+        for slug in ["beete", "tomaten", "gurken"] {
+            write_topic(&own, slug, "Beet", VisibilityScope::OperatorOnly)?;
+        }
+        for slug in ["beete", "tomaten"] {
+            run_op(&op, &["promote", slug])
+                .await
+                .map_err(ctx("promote"))?;
+        }
+        assert!(
+            project
+                .layout()?
+                .knowledge
+                .join("palace/beete.md")
+                .is_file()
+        );
+        assert!(!harw_home::knowledge_dir(&project.profile_dir()).exists());
+
+        read_foreign_part(&project, &op)?;
+        for tokens in [
+            vec!["promote", "gurken"],
+            // `run_palace_as` übergeht das unbekannte Token und promotet.
+            vec!["promote", "gurken", "--confirm=yes"],
+            vec!["supersede", "beete", "tomaten", "--confirm"],
+            vec!["edit", "beete", "fremd", "--confirm"],
+            vec!["link", "beete", "tomaten", "--confirm"],
+        ] {
+            let result = run_op(&op, &tokens).await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        assert!(!own.palace_path(&ArtifactId::new("gurken")).exists());
+        assert_eq!(read_node(&own, "beete")?.body.trim(), "Beet");
+        for tokens in [vec![], vec!["show", "beete"], vec!["search", "Beet"]] {
+            let output = run_op(&op, &tokens).await.map_err(ctx("read"))?;
+            assert!(output.text.contains("palace/beete"), "{}", output.text);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_isolated_storage_error_hides_the_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        let own = knowledge_store(&op).map_err(ctx("part store"))?;
+        write_node(&own, "a", PalaceStatus::Provisional, "A\n")?;
+        let node = own.palace_path(&ArtifactId::new("a"));
+        let lock = harw_knowledge::lock::lock_path_for(&node);
+        std::os::unix::fs::symlink(&project.folder, lock).map_err(ctx("link lock"))?;
+        let result = run_op(&op, &["edit", "a", "neu"]).await;
+        let Err(OpError::InvalidArguments(message)) = &result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        assert!(message.contains("knowledge lock is a symlink"), "{message}");
+        assert!(!message.contains(project.part()?.as_str()), "{message}");
+        Ok(())
     }
 }

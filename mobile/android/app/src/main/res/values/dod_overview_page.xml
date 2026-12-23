@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_overview_act_now">Something needs your action now.</string>
+    <string name="dod_overview_worth_a_look">Something is worth a look.</string>
+    <string name="dod_overview_working">Everything is working.</string>
+    <string name="dod_overview_not_known">It is not known whether everything is fine.</string>
+
+    <string name="dod_overview_reason_working">The sensors are working and new reports are being evaluated. Nothing important was reported in the past 24 hours.</string>
+    <string name="dod_overview_reason_report_urgent">An urgent report arrived in the past 24 hours.</string>
+    <string name="dod_overview_reason_report_notable">A report from the past 24 hours is worth a look.</string>
+    <string name="dod_overview_reason_question_urgent">An urgent question is waiting for an answer.</string>
+    <string name="dod_overview_reason_question">A question is waiting for an answer.</string>
+    <string name="dod_overview_reason_sensor_failed">A sensor that should work here is missing or not working properly.</string>
+    <string name="dod_overview_reason_sensor_look">A sensor needs attention.</string>
+    <string name="dod_overview_reason_refreshing">The current state is being read again.</string>
+    <string name="dod_overview_reason_source_unknown">The server does not say whether new reports are being evaluated.</string>
+    <string name="dod_overview_reason_sensors_unknown">There is no current data from the sensors.</string>
+    <string name="dod_overview_reason_sensors_unproven">It is not certain that all sensors are there and working.</string>
+    <string name="dod_overview_reason_questions_unknown">It is not known whether a question is open.</string>
+    <string name="dod_overview_reason_reports_unknown">It is not known whether important reports came in recently.</string>
+
+    <string name="dod_overview_row_open">Open %1$s</string>
+    <string name="dod_overview_row_sensors">Sensors: %1$s</string>
+    <string name="dod_overview_row_sensors_unknown">Sensors: state not known</string>
+    <plurals name="dod_overview_sensors_working">
+        <item quantity="one">%1$d working</item>
+        <item quantity="other">%1$d working</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_attention">
+        <item quantity="one">%1$d needs attention</item>
+        <item quantity="other">%1$d need attention</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_not_configured">
+        <item quantity="one">%1$d not configured</item>
+        <item quantity="other">%1$d not configured</item>
+    </plurals>
+    <plurals name="dod_overview_sensors_not_available">
+        <item quantity="one">%1$d not available</item>
+        <item quantity="other">%1$d not available</item>
+    </plurals>
+    <string name="dod_overview_row_questions">Open questions: %1$s</string>
+    <string name="dod_overview_row_questions_none">No open questions</string>
+    <string name="dod_overview_row_questions_unknown">Open questions: number not known</string>
+    <string name="dod_overview_row_reports">Stored reports: %1$s</string>
+    <string name="dod_overview_row_reports_none">No stored reports</string>
+    <string name="dod_overview_row_reports_unknown">Stored reports: number not known</string>
+    <string name="dod_overview_row_incidents">Open incidents: %1$s</string>
+    <string name="dod_overview_newest">Newest reports</string>
+    <string name="dod_overview_newest_open">Show this report</string>
+    <string name="dod_overview_incidents_unknown">The number of open incidents is not known. It is only available while the check on the server is current and complete.</string>
+
+    <string name="dod_overview_servers_open">Compare servers</string>
+    <string name="dod_overview_servers_required">Connect through a saved Onion address first. Every server must allow this phone separately.</string>
+    <string name="dod_overview_servers_rule">You can only read here. Every server checks for itself what you may see, and all must belong to the same owner and account. To answer a question, open that server on its own.</string>
+    <string name="dod_overview_servers_choose">Choose up to %1$d servers.</string>
+    <string name="dod_overview_servers_assigned_hint">Only incidents assigned to an assistant are read, not the full state.</string>
+    <string name="dod_overview_servers_summary">Sensors, the number of reports, open questions and assigned incidents are read.</string>
+    <string name="dod_overview_servers_alias">A server with the same name, key or address is already selected.</string>
+    <string name="dod_overview_servers_read">Check selected servers</string>
+    <string name="dod_overview_servers_count">Current answers: %1$d of %2$d servers</string>
+    <string name="dod_overview_servers_not_enrolled">This phone is not registered on this server.</string>
+
+    <string name="dod_overview_alerts_open">Notifications from this server</string>
+    <string name="dod_overview_alerts_note">They only arrive while the app is connected. Switching one off deletes nothing.</string>
+    <string name="dod_overview_alerts_high">Urgent reports</string>
+    <string name="dod_overview_alerts_medium">Reports of medium severity</string>
+    <string name="dod_overview_alerts_sensors">Problems with sensors</string>
+    <string name="dod_overview_alerts_questions">Questions for you</string>
+    <string name="dod_overview_alerts_evaluation">Problems with checking reports</string>
+    <string name="dod_overview_alerts_protection">Protective actions</string>
+    <string name="dod_overview_alerts_muted">Switched off in the Android settings. There it is called “%1$s”.</string>
+
+    <string name="dod_overview_wake_label">Reminders in the background (through Google)</string>
+    <string name="dod_overview_wake_rotating">Google gave this phone a new identifier. Waiting for the same permitted connection.</string>
+    <string name="dod_overview_wake_offline">There is no permitted connection to the security area. Connect yourself to check the inbox.</string>
+    <string name="dod_overview_wake_unavailable">Not available right now. This needs a connection through a saved Onion address and permission for the security area.</string>
+</resources>

@@ -21,9 +21,10 @@
 # Kernfragen an die UIA.
 #
 # ── Tiefe / Budget ──────────────────────────────────────────────────────────
-# `max_depth = 1`: unter ihm entstehen nur Worker — die Sitz-Agenten (der
-# Runner startet sie mit einer Lesesicht ohne Netz) und, seit Plan R9, drei
-# Recherche-Worker für die Faktenlage (`[delegation].targets`):
+# `max_depth = 1`: unter ihm entstehen nur Worker — die Sitz-Agenten (nur der
+# Runner startet sie, mit einer Lesesicht ohne Netz; in `[delegation].targets`
+# stehen sie allein für dessen Admission) und, seit Plan R9, drei
+# Recherche-Worker für die Faktenlage, die das Modell selbst beauftragt:
 # `intel-web-researcher` (offenes Web mit Quellen; erbt `researcher-web`,
 # kein Workspace-Zugriff), `evidence-collector` und `evidence-critic`
 # (Repo-/Git-Belege, read-only). Ihre Befunde trägt er mit `matrix.add_fact`
@@ -40,7 +41,7 @@ role = "root-orchestrator"
 specialization = "matrix-game-master"
 
 name = "Matrix Game Master"
-description = "Spielleitung eines Matrix-Games: entwirft aus einem Freitext-Auftrag ein geprüftes Szenario, lässt es freigeben, spielt es mit Sitz-Agenten durch (Würfel nur aus der Engine) und liefert AAR und report.md."
+description = "Leitet ein Matrix-Game: Szenario entwerfen, freigeben lassen, durchspielen, auswerten. Entwirft es aus einem Freitext-Auftrag, spielt es mit Sitz-Agenten (Würfel nur aus der Engine) und liefert AAR und report.md."
 
 [work]
 mode = "orchestration"
@@ -113,6 +114,14 @@ forbidden = [
   "transfer_to_matrix-redcell",
 ]
 
+[selection]
+task_kinds = ["matrix-game"]
+keywords = [
+  "matrix", "matrix-game", "matrixspiel", "planspiel", "wargame", "spielleitung",
+  "szenario", "scenario", "spielrunde", "rounds", "spieler", "players", "sitze",
+  "seats", "schiedsrichter", "umpire", "würfel", "dice",
+]
+
 [spawn]
 max_depth = 1
 child_orchestrators = []
@@ -132,8 +141,24 @@ max_wall_secs = 14400
 [return]
 contract = "harwness.matrix.game-report@1"
 
-# Plan R9: die einzigen Delegationsziele des Game Masters — Recherche für
-# belegte Fakten (vor dem Szenario-Entwurf und als „Recherche-Inject“
-# zwischen Runden). Die Sitz-Rollen startet ausschließlich der Runner.
+# Plan R9: Recherche für belegte Fakten (vor dem Szenario-Entwurf und als
+# „Recherche-Inject“ zwischen Runden). Die vier Sitz-Rollen stehen hier, damit der
+# Runner mit dem Game Master als Elternteil durch die Admission kommt; starten
+# darf sie ausschließlich der Runner. `forbidden` (`transfer_to_matrix-*`) hält
+# sie vor dem Modell verborgen.
 [delegation]
-targets = ["intel-web-researcher", "evidence-collector", "evidence-critic"]
+targets = [
+  "intel-web-researcher",
+  "evidence-collector",
+  "evidence-critic",
+  "matrix-player",
+  "matrix-umpire",
+  "matrix-market",
+  "matrix-redcell",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+# Gebraucht werden sie allein von `intel-web-researcher`.
+pass_on_tools = [
+  "web.search", "web.fetch", "web.docs_rs", "web.crates_io",
+]

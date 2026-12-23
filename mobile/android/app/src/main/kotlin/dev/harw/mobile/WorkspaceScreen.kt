@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,18 +56,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import uniffi.harw_mobile_ffi.ApprovalDecision
+import kotlinx.coroutines.CancellationException
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileHolderKind
 import uniffi.harw_mobile_ffi.MobileLastOrigin
 import uniffi.harw_mobile_ffi.MobileProject
+import uniffi.harw_mobile_ffi.MobileProjectMemoryBadge
 import uniffi.harw_mobile_ffi.MobileReadOnlyReason
 import uniffi.harw_mobile_ffi.MobileSession
 import uniffi.harw_mobile_ffi.MobileSessionRow
 import uniffi.harw_mobile_ffi.MobileShareInfo
 import uniffi.harw_mobile_ffi.MobileShareMode
 import uniffi.harw_mobile_ffi.MobileTier
-import uniffi.harw_mobile_ffi.MobileSessionState
+
+// The chat of the header is searched in at most this many pages of the session list.
+private const val ChatRowPages = 4
 
 @Composable
 internal fun WorkspaceScreen(
@@ -74,7 +78,7 @@ internal fun WorkspaceScreen(
     window: HarwWindowModel,
     connection: HarwConnection,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
+    onRespond: (String, Long, ChatApprovalResponse) -> Unit,
     onOpenSettings: () -> Unit,
     onNewWindow: (String) -> Unit,
     projectView: ProjectSessionsState? = null,
@@ -105,17 +109,20 @@ internal fun WorkspaceScreen(
         val roomy = maxWidth >= 985.dp
         Column(Modifier.fillMaxSize()) {
             HarwHeader(
-                title = session?.displayName() ?: sessionId?.let { "Session ${it.take(8)}" } ?: stringResource(R.string.workspace_title),
+                title = session?.displayName() ?: sessionId?.let { stringResource(R.string.small_screen_session_fallback, it.take(8)) } ?: stringResource(R.string.workspace_title),
                 onBack = if (sessionId != null && !split) ({ window.select(null) }) else null,
             ) {
                 if (sessionId == null) {
                     ConnectionBadge(state)
                 } else {
                     ChatRouteBadge(state)
+                    if (state.local) LocalMemoryProfileBadge(sessionId, enabled = true)
+                    AgentTreeButton(connection, state, sessionId)
                     SessionChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu) { agentVersion++ }
-                    IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, "Einstellungen") }
+                    IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
                 }
             }
+            if (sessionId != null) ChatProjectLine(state, connection, sessionId, projectView)
             Row(Modifier.fillMaxSize()) {
                 if ((split || sessionId == null) && projectView != null && projectActions != null) {
                     ProjectSessionList(
@@ -149,8 +156,9 @@ internal fun WorkspaceScreen(
                 if (split) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (sessionId != null) {
                     val alertScope = window.alertTarget?.scope
-                    val conversationKey = if (alertScope == null) sessionId
-                    else "alert:${alertScope.backend.name}:${alertScope.profileId}:$sessionId"
+                    val conversationKey = if (alertScope == null) {
+                        "chat:${state.windowOwnerKey()}:${state.sessionResetEpoch}:$sessionId"
+                    } else "alert:${alertScope.backend.name}:${alertScope.profileId}:$sessionId"
                     conversationState.SaveableStateProvider(conversationKey) {
                         SessionConversation(
                             state = state,
@@ -159,7 +167,7 @@ internal fun WorkspaceScreen(
                             session = session,
                             connection = connection,
                             authorizingApproval = authorizingApproval,
-                            onDecide = onDecide,
+                            onRespond = onRespond,
                             archiveMenu = archiveMenu,
                             agentVersion = agentVersion,
                             modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -168,18 +176,108 @@ internal fun WorkspaceScreen(
                     if (separateActivity) {
                         VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SessionActivityPanel(
-                            state, session, state.windows[sessionId],
+                            state, sessionId, session,
                             Modifier.width(if (roomy) 210.dp else 170.dp).fillMaxHeight(),
                         )
                     }
                 } else if (split) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        DirectoryEmpty("Wähle eine Session, um den Chat zu öffnen.")
+                        DirectoryEmpty(stringResource(R.string.small_screen_select_session))
                     }
                 }
             }
         }
     }
+}
+
+/** The project of the open chat. [label] is null when the list does not name it, [memory] without a statement. */
+internal data class ChatProject(val key: String, val label: String?, val memory: MobileProjectMemoryBadge?)
+
+/**
+ * A known [row] decides, also when it names no project; otherwise [windowProject] does. The host states a locked
+ * folder only on the project, so its badge is used where the row has none.
+ */
+internal fun chatProject(row: MobileSessionRow?, windowProject: String?, projects: List<MobileProject>): ChatProject? {
+    val key = (if (row != null) row.projectKey else windowProject)?.takeIf(String::isNotBlank) ?: NoProjectKey
+    if (key == NoProjectKey) return row?.memory?.let { ChatProject(key, null, it) }
+    val project = projects.firstOrNull { it.projectKey == key }
+    return ChatProject(key, project?.displayLabel(), row?.memory ?: project?.memory)
+}
+
+/** The row of [sessionId]: from the open project, else read again on a new connection, memory state or chat state. */
+@Composable
+private fun rememberChatRow(
+    state: WorkspaceState,
+    connection: HarwConnection,
+    sessionId: String,
+    view: ProjectSessionsState?,
+): MobileSessionRow? {
+    val shown = view?.rows?.firstOrNull { it.sessionId == sessionId }
+    val scope = remember(state.local, state.profile, state.profileCatalog, state.deviceNodeId) { sessionHomeScope(state) }
+    val generation = state.generation
+    val badges = remember(state.projects) { state.projects.associate { it.projectKey to it.memory } }
+    // A new chat gets its row only after the host lists it. A turn can change what its row says about memory.
+    val listed = state.sessions.firstOrNull { it.sessionId == sessionId }?.state
+    var row by remember(connection, scope, generation, sessionId) { mutableStateOf<MobileSessionRow?>(null) }
+    LaunchedEffect(connection, scope, generation, sessionId, badges, state.online, listed, shown == null) {
+        if (shown != null || scope == null || generation == null || !state.online) return@LaunchedEffect
+        row = try {
+            connection.findChatRow(scope, generation, sessionId)
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            row // A failed read does not clear what is already known about this chat.
+        }
+    }
+    return shown ?: row
+}
+
+/** Null when the chat was not found or the host names no projects on its rows. */
+private suspend fun HarwConnection.findChatRow(
+    scope: SessionHomeScope,
+    generation: Long,
+    sessionId: String,
+): MobileSessionRow? {
+    var cursor: String? = null
+    repeat(ChatRowPages) {
+        val page = sessionHomePage(scope, generation, cursor) ?: return null
+        if (page.legacy) return null
+        page.sessions.firstOrNull { it.sessionId == sessionId }?.let { return it }
+        val next = page.nextCursor
+        if (next == null || next == cursor) return null
+        cursor = next
+    }
+    return null
+}
+
+/** Project and memory state of the open chat, as far as the host states them. */
+@Composable
+private fun ChatProjectLine(
+    state: WorkspaceState,
+    connection: HarwConnection,
+    sessionId: String,
+    view: ProjectSessionsState?,
+) {
+    val row = rememberChatRow(state, connection, sessionId, view)
+    val project = chatProject(row, view?.projectKey, state.projects) ?: return
+    val context = LocalContext.current
+    val owner = state.projectPreferenceScope()
+    val names = remember(context, owner, state.projects) { owner?.let { readProjectNames(context, it) }.orEmpty() }
+    val name = names[project.key]?.takeUnless(String::isBlank) ?: project.label
+        ?: stringResource(R.string.unified_home_unnamed)
+    val learnedIn = projectMemoryLearnedIn(project.memory)
+    val parts = listOf(
+        stringResource(R.string.project_memory_value, stringResource(R.string.directory_project), name),
+    ) + projectMemoryHeaderParts(project.memory).map { stringResource(it) } +
+        listOfNotNull(learnedIn?.let { stringResource(R.string.project_memory_learned_in, it) })
+    Text(
+        parts.joinToString(" · "),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = if (learnedIn == null) 2 else 3,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -363,21 +461,19 @@ private fun offlineMessage(state: WorkspaceState, hasSessions: Boolean): String 
     }
     val detail = state.detail?.takeUnless { it.isBlank() }
     val tail = if (hasSessions) R.string.workspace_sessions_cached else R.string.workspace_connect_to_load
+    val context = LocalContext.current
+    val ended = remember(state.phase, state.stopping, state.deviceNodeId) {
+        if (state.stopping) null else knownAccessEnd(context, state)
+    }
+    if (ended != null) {
+        return listOf(stringResource(R.string.device_access_ended, accessTime(ended)), stringResource(tail)).joinToString(" ")
+    }
     return listOfNotNull(stringResource(base), detail, stringResource(tail)).joinToString(" ")
 }
 
-internal fun MobileSession.displayName(): String = title?.takeUnless { it.isBlank() } ?: "Session ${sessionId.take(8)}"
-
-internal fun MobileSessionState.displayName(): String = when (this) {
-    MobileSessionState.IDLE -> "Bereit"
-    MobileSessionState.RUNNING -> "Läuft"
-    MobileSessionState.WAITING_FOR_APPROVAL -> "Wartet auf Freigabe"
-    MobileSessionState.WAITING_FOR_CHILD -> "Wartet auf Unter-Session"
-    MobileSessionState.QUEUED -> "In der Warteschlange"
-    MobileSessionState.INTERRUPTED -> "Unterbrochen"
-    MobileSessionState.FAILED -> "Fehlgeschlagen"
-    MobileSessionState.CLOSED -> "Geschlossen"
-}
+@Composable
+internal fun MobileSession.displayName(): String =
+    title?.takeUnless { it.isBlank() } ?: stringResource(R.string.small_screen_session_fallback, sessionId.take(8))
 
 // ---- Projektansicht (Paket A4) ----
 
@@ -437,31 +533,6 @@ internal fun MobileSessionRow.ownerMark(): OwnerMark? {
     }
 }
 
-internal fun OwnerMark.label(): String = when (this) {
-    OwnerMark.RUNNING_ON_GATEWAY -> "Läuft auf Gateway"
-    OwnerMark.HELD_BY_TERMINAL -> "Belegt im Terminal"
-    OwnerMark.HELD_BY_JOB -> "Belegt durch Job"
-    OwnerMark.HELD -> "Belegt"
-    OwnerMark.LAST_PHONE -> "Zuletzt: Handy"
-    OwnerMark.LAST_TERMINAL -> "Zuletzt: Terminal"
-}
-
-internal fun MobileTier.label(): String = when (this) {
-    MobileTier.OBSERVER -> "Nur beobachten"
-    MobileTier.OPERATOR -> "Bedienen"
-    MobileTier.MAINTAINER -> "Verwalten"
-    MobileTier.OWNER -> "Besitzer"
-}
-
-internal fun MobileReadOnlyReason.label(): String = when (this) {
-    MobileReadOnlyReason.SHARE_READ_ONLY -> "Dieses Gateway teilt nur lesend"
-    MobileReadOnlyReason.FOREIGN_ORIGIN -> "Stammt aus einem anderen Kanal"
-    MobileReadOnlyReason.NO_WORKDIR -> "Arbeitsordner fehlt"
-    MobileReadOnlyReason.NO_STEER -> "Keine Berechtigung zum Schreiben"
-    MobileReadOnlyReason.CLOSED -> "Beendet"
-    MobileReadOnlyReason.UNKNOWN -> "Nur lesen"
-}
-
 private fun OwnerMark.workspaceLabel(): Int = when (this) {
     OwnerMark.RUNNING_ON_GATEWAY -> R.string.workspace_gateway_running
     OwnerMark.HELD_BY_TERMINAL -> R.string.workspace_terminal_held
@@ -471,7 +542,7 @@ private fun OwnerMark.workspaceLabel(): Int = when (this) {
     OwnerMark.LAST_TERMINAL -> R.string.workspace_last_terminal
 }
 
-private fun MobileTier.workspaceLabel(): Int = when (this) {
+internal fun MobileTier.workspaceLabel(): Int = when (this) {
     MobileTier.OBSERVER -> R.string.workspace_observer
     MobileTier.OPERATOR -> R.string.workspace_operator
     MobileTier.MAINTAINER -> R.string.workspace_maintainer
@@ -487,32 +558,21 @@ private fun MobileReadOnlyReason.workspaceLabel(): Int = when (this) {
     MobileReadOnlyReason.UNKNOWN -> R.string.workspace_read_only
 }
 
-internal fun MobileSessionRow.displayTitle(): String =
-    title?.takeUnless { it.isBlank() } ?: "Session ${sessionId.take(8)}"
+internal fun MobileSessionRow.displayTitle(fallback: String = "Session ${sessionId.take(8)}"): String =
+    title?.takeUnless { it.isBlank() } ?: fallback
+
+/** Text-Ressource samt optionalem Platzhalterwert. */
+internal data class ProjectEmptyText(val text: Int, val substitute: String? = null)
 
 /** Leer-Text der Projektansicht; null, wenn Zeilen vorhanden sind. */
-internal fun projectEmptyText(
-    view: ProjectSessionsState,
-    canCreate: Boolean,
-    localized: (resource: Int, substitute: String?, fallback: String) -> String = { _, _, fallback -> fallback },
-): String? {
+internal fun projectEmptyText(view: ProjectSessionsState, canCreate: Boolean): ProjectEmptyText? {
     if (view.rows.isNotEmpty()) return null
     return when {
-        view.query.isNotBlank() -> localized(
-            R.string.workspace_project_search_empty, view.query.trim(), "Keine Treffer für „${view.query.trim()}“.",
-        )
-        view.share?.mode == MobileShareMode.OFF && !view.legacy -> localized(
-            R.string.workspace_project_share_off, null, "Dieses Gateway teilt keine TUI-Sessions.",
-        )
-        view.legacy -> localized(
-            R.string.workspace_project_legacy, null, "Dieser Server kennt keine Projekte. Es werden nur Handy-Sessions angezeigt.",
-        )
-        canCreate -> localized(
-            R.string.workspace_project_sessions_empty, null, "In diesem Projekt gibt es noch keine Sessions. Mit + startest du eine.",
-        )
-        else -> localized(
-            R.string.workspace_project_none_visible, null, "In diesem Projekt sind für dieses Gerät keine Sessions sichtbar.",
-        )
+        view.query.isNotBlank() -> ProjectEmptyText(R.string.workspace_project_search_empty, view.query.trim())
+        view.share?.mode == MobileShareMode.OFF && !view.legacy -> ProjectEmptyText(R.string.workspace_project_share_off)
+        view.legacy -> ProjectEmptyText(R.string.workspace_project_legacy)
+        canCreate -> ProjectEmptyText(R.string.workspace_project_sessions_empty)
+        else -> ProjectEmptyText(R.string.workspace_project_none_visible)
     }
 }
 
@@ -527,9 +587,9 @@ private fun ProjectSessionList(
     modifier: Modifier = Modifier,
 ) {
     val canWrite = online && view.share?.tier?.let { it != MobileTier.OBSERVER } != false
-    var menuFor by remember { mutableStateOf<String?>(null) }
-    var renaming by remember { mutableStateOf<MobileSessionRow?>(null) }
-    var assigning by remember { mutableStateOf<MobileSessionRow?>(null) }
+    var menuFor by remember(actions) { mutableStateOf<String?>(null) }
+    var renaming by remember(actions) { mutableStateOf<MobileSessionRow?>(null) }
+    var assigning by remember(actions) { mutableStateOf<MobileSessionRow?>(null) }
     renaming?.let { row ->
         RenameDialog(
             initial = row.title.orEmpty(),
@@ -564,8 +624,8 @@ private fun ProjectSessionList(
             if (showNew) FilledIconButton(onClick = actions.onNew, enabled = canWrite) { Icon(Icons.Outlined.Add, stringResource(R.string.directory_new_session), Modifier.size(18.dp)) }
         }
         val context = LocalContext.current
-        val empty = projectEmptyText(view, canWrite) { resource, substitute, _ ->
-            if (substitute == null) context.getString(resource) else context.getString(resource, substitute)
+        val empty = projectEmptyText(view, canWrite)?.let {
+            if (it.substitute == null) stringResource(it.text) else stringResource(it.text, it.substitute)
         }
         when {
             view.loading && view.rows.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -640,7 +700,7 @@ private fun ProjectSessionRow(row: MobileSessionRow, selected: Boolean, onClick:
             Modifier.fillMaxWidth().combinedClickable(onClick = onClick, onLongClick = onLongClick).padding(13.dp, 10.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            Text(row.displayTitle(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(row.displayTitle(stringResource(R.string.small_screen_session_fallback, row.sessionId.take(8))), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val detail = listOfNotNull(
                 stringResource(homeStateLabel(row.state)),
                 row.model?.takeUnless { it.isBlank() },

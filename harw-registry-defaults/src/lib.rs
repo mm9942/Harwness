@@ -80,6 +80,8 @@ pub mod palace_tools;
 pub mod profile;
 pub mod research_web;
 pub mod roster;
+// Einrichtungshilfe des CLI-Bootstraps: bewusst keine startbare Rolle.
+pub mod setup_help;
 pub mod skill_proposal_tools;
 pub mod skill_tools;
 pub mod tool_index;
@@ -116,7 +118,9 @@ pub use agent_definition_tools::{
 pub use authority::{
     AuthorityReducer, authority_reducer_for_role, delegation_targets_for_role, tool_permission,
 };
-pub use config_agents::{AgentDefinitionMeta, ConfigAgents, discover_run_agent_definitions};
+pub use config_agents::{
+    AgentDefinitionMeta, AgentNameLookup, AgentOrigin, ConfigAgents, discover_run_agent_definitions,
+};
 pub use diary_tools::DiaryToolProvider;
 pub use error::{RegistryDefaultsError, RegistryDefaultsResult};
 pub use kanban_tools::KanbanReadToolProvider;
@@ -133,7 +137,7 @@ pub use research_web::{
     OpenWebApprovalPolicy, install_web_tools, open_web_approval_notice,
     researcher_web_network_scope, researcher_web_policy, role_may_use_open_web,
 };
-pub use roster::{AgentRoster, CustomAgentWiring, RosterEntry, RosterSource};
+pub use roster::{AgentRoster, CustomAgentWiring, RosterEntry, RosterSource, RosterWarning};
 pub use skill_proposal_tools::{SkillAuthorCeiling, SkillProposalStore, SkillProposalToolProvider};
 pub use skill_tools::{SkillCatalogToolProvider, skill_catalog_hint};
 pub use workbench_tools::{
@@ -184,6 +188,17 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     "device_list",
     "device_read",
     "device_search",
+    // Lesende Werkzeuge auf den Hosts der Nutzerin (`harw-tool-hosts`): was
+    // dieses Gerät dort sieht, entscheidet der Host mit seinen eigenen
+    // Freigaben, nicht diese Liste. Ändern, Kopieren und Befehle fragen.
+    "hosts.list",
+    "hosts.find",
+    "hosts.read",
+    "hosts.status",
+    // Nur vorhanden, solange der Mensch einen freigegebenen Remote-Ordner
+    // gewählt hat. Das Gateway prüft jeden Aufruf erneut; `ask` fragt weiter.
+    "remote_workspace.read",
+    "remote_workspace.list",
     // Lesende Dateisystem-Werkzeuge (`harw-tool-fs`).
     //
     // `fs.search` bleibt vorerst auto-freigegeben: der Symlink-Escape-Befund
@@ -317,14 +332,19 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     // Bindung prüft der Spawner. Nur Wurzel, nur TUI (Composition-Root).
     // `agent.cancel` steht bewusst NICHT hier, sondern in `ALWAYS_ASK_TOOLS`.
     "agent.status",
+    // `agent.revoke_grant` nimmt nur befristete Rechte zurück oder lehnt eine
+    // Bitte darum ab, gewährt also nie etwas; nur die Wurzel hat es
+    // (`profile::AGENT_GRANT_TOOLS`). `agent.grant` steht dagegen in
+    // `ALWAYS_ASK_TOOLS`.
+    "agent.revoke_grant",
     // Runde 5, Teil M: `agent.message`/`parent.message`
     // (`harw-core-bridge::agent_messaging`, `model_tool(readonly,
     // approval = "none")`) transportieren nur Text zwischen direkt
     // verbundenen Sitzungen (eigenes, laufendes Kind bzw. direkter
-    // Elternteil; Bindung prüft der Spawner, 4-KiB-Deckel, begrenzte
-    // Postfächer, Rate-Limit). Keine Schreibwirkung auf Workspace, Host oder
-    // Netz, keine Rechte-Erweiterung — Nutzerentscheidung: keine
-    // Freigabepflicht, nie in `ALWAYS_ASK_TOOLS`.
+    // Elternteil, eine Rechte-Bitte an die Wurzel; Bindung prüft der Spawner,
+    // 4-KiB-Deckel, begrenzte Postfächer, Rate-Limit). Keine Schreibwirkung
+    // auf Workspace, Host oder Netz, keine Rechte-Erweiterung —
+    // Nutzerentscheidung: keine Freigabepflicht, nie in `ALWAYS_ASK_TOOLS`.
     "agent.message",
     "parent.message",
     // Plan R9, Teil A: `skills.search`/`skills.load`
@@ -435,6 +455,8 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
     // Werkzeug-Spezifikationen, gebündelte Skill-Manifeste); kein Workspace,
     // kein Netz, kein Sitzungszustand, kein Sandbox-Recht.
     "tool.index",
+    harw_tools::spec::TOOL_DESCRIBE_NAME,
+    harw_tools::discovery::TOOL_DISCOVER_NAME,
     // Bewusst entfernt (W1-05, Register F-014, G-003, G-004, F-043, G-068):
     // - `plan`, `goal`: deklarieren `model_tool(approval = "always")` und
     //   mutieren PlanStore bzw. Ziel; die Auto-Freigabe überstimmte die
@@ -514,6 +536,20 @@ pub const AUTO_APPROVED_TOOLS: &[&str] = &[
 /// Allow-Regel darf sie nie überspringen. Anders als `job.stop` (Modus-Logik,
 /// eine Allow-Regel greift) stehen deshalb beide hier. Unter `FullAccess`
 /// fragt — wie bei jedem Werkzeug dieser Liste — nichts.
+///
+/// # `agent.grant`
+/// Gibt einem laufenden Orchestrator befristet ein Recht zum Weitergeben. Unter
+/// `ask`/`auto` stimmt die Nutzerin jeder Gewährung einzeln zu, auch bei einer
+/// Allow- oder Deny-Regel. Unter `FullAccess` fragt nichts; die Prüfung der
+/// Laufzeit (`AgentSpawner::review_grant`) läuft trotzdem vorher, und eine
+/// Deny-Regel lehnt weiterhin ab.
+///
+/// # `hosts.run` / `hosts.purge`
+/// Startet einen Befehl auf einem anderen Host bzw. löscht dort endgültig
+/// (`harw-tool-hosts`). Unter `ask`/`auto` fragt jeder Aufruf, eine Allow-Regel
+/// überspringt das nie. Unter `FullAccess` fragt diese Liste nicht; eine freie
+/// Shell-Zeile braucht aber in jedem Modus zusätzlich die Bestätigung eines
+/// Menschen über `HostFiles::confirm_expression`.
 pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     "agents.write_uia",
     "agents.commit_proposal",
@@ -525,6 +561,8 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     // Runde 5, Teil K: Abbruch eines eigenen Hintergrund-Agenten — nie
     // automatisch im Auto-Modus (im Voll-Modus fragt nichts).
     "agent.cancel",
+    // Befristetes Recht für einen Orchestrator — nur die Nutzerin stimmt zu.
+    "agent.grant",
     // Starts a container (isolation is read back from the engine, but the
     // image, command and workspace access are still the model's choice): an
     // allow rule never skips the question.
@@ -549,6 +587,49 @@ pub const ALWAYS_ASK_TOOLS: &[&str] = &[
     // Android app: one Termux command on the phone (`mobile/rust/src/device_tools.rs`).
     // The owner confirms every call; an allow rule never skips the question.
     "termux_run",
+    // A command on another host, and permanent deletion there
+    // (`harw-tool-hosts`): an allow rule never skips the question.
+    "hosts.run",
+    "hosts.purge",
+];
+
+/// Ändernde Werkzeuge auf anderen Hosts (`harw-tool-hosts`): sie wirken immer
+/// außerhalb des Workspace. Unter `auto` fragen sie deshalb die Nutzerin und
+/// erreichen das Auto-Modus-Gate nie — ein Modell gibt sie nicht frei. Eine
+/// Allow-Regel greift, darum stehen sie nicht in [`ALWAYS_ASK_TOOLS`].
+const OUTSIDE_WORKSPACE_TOOLS: &[&str] =
+    &["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"];
+
+/// Werkzeuge, die nie Teil eines befristeten Rechts sein dürfen, auch nicht
+/// unter `FullAccess` und auch nicht, wenn die Wurzel sie selbst hat.
+///
+/// # Beschreibung
+/// Die Composition-Root übergibt die Liste an
+/// `ManagedAgentSpawner::with_grant_policy`. Sie nennt die Gewährungswerkzeuge
+/// selbst, losgelöste Arbeit (überlebt den Worker), das Schreiben und
+/// Entscheiden von Definitionen und Skills, Gateway-Änderungen und
+/// Root-Befehle. Ein Werkzeug ohne bekannte Rechteklasse
+/// ([`tool_permission`] ist `None`) ist ohnehin nicht gewährbar; einige stehen
+/// trotzdem hier, damit eine spätere Rechteklasse sie nicht öffnet.
+pub const NEVER_GRANTABLE_TOOLS: &[&str] = &[
+    "agent.grant",
+    "agent.revoke_grant",
+    "job.start",
+    "job.resume",
+    "work_driver.enqueue",
+    "agents.write_definition",
+    "agents.write_uia",
+    "agents.commit_proposal",
+    "agents.reject_proposal",
+    "skills.propose",
+    "skills.commit_proposal",
+    "skills.reject_proposal",
+    "gateway.connections.revoke",
+    "gateway.drain",
+    "gateway.listeners.set",
+    "gateway.tools.grant",
+    "gateway.tools.narrow",
+    "host.sudo_exec",
 ];
 
 /// Werkzeug, dessen Remote-OCR-Versand eine eigene Freigabe braucht.
@@ -898,7 +979,8 @@ impl DefaultApprovalPolicy {
     /// [`ApprovalDecision::AskUser`] liefern würde (nicht in
     /// [`AUTO_APPROVED_TOOLS`], nicht in [`ALWAYS_ASK_TOOLS`], keine
     /// passende Regel). Es kann also nie mehr erlauben als „diese eine
-    /// Rückfrage entfällt"; `ALWAYS_ASK_TOOLS` erreichen es nie.
+    /// Rückfrage entfällt"; `ALWAYS_ASK_TOOLS` erreichen es nie, ebenso die
+    /// ändernden Host-Werkzeuge (`OUTSIDE_WORKSPACE_TOOLS`).
     ///
     /// # Arguments
     /// - `gate` (`Arc<dyn AutoApprovalGate>`): das Gate der Sitzung.
@@ -965,6 +1047,7 @@ impl ApprovalHandler for DefaultApprovalPolicy {
     ///      niemand gefragt werden kann (Kind ohne Freigabe-Kanal); sonst
     ///      wandelt es selbst in `ask` um — der Grund steht dann im
     ///      Entscheidungsprotokoll unter der Id des Aufrufs.
+    ///      `OUTSIDE_WORKSPACE_TOOLS` fragen auch mit Gate die Nutzerin.
     ///    - [`ApprovalMode::FullAccess`]: siehe Schritt -1.
     ///
     /// Regeln und Modus werden bei **jedem** Aufruf frisch gelesen, damit eine
@@ -1018,9 +1101,14 @@ impl ApprovalHandler for DefaultApprovalPolicy {
         let requires_approval =
             requires_approval && !harw_tool_plan::USER_DIALOG_TOOLS.contains(&call.name.as_str());
         // Runde 5, Teil E: nur `auto`, nur ohne Regeltreffer, nur dort, wo
-        // sonst gefragt würde — Deny vor Allow vor Klassifizierer.
+        // sonst gefragt würde — Deny vor Allow vor Klassifizierer. Änderungen
+        // auf anderen Hosts entscheidet nie der Klassifizierer.
         let gate = match (mode, &rule_decision) {
-            (ApprovalMode::Delegated, None) if requires_approval => self.auto_gate.clone(),
+            (ApprovalMode::Delegated, None)
+                if requires_approval && !OUTSIDE_WORKSPACE_TOOLS.contains(&call.name.as_str()) =>
+            {
+                self.auto_gate.clone()
+            }
             _ => None,
         };
         Box::pin(async move {
@@ -1263,6 +1351,10 @@ mod tests {
     /// (Begründung bei [`AUTO_APPROVED_TOOLS`]).
     const NON_PAUSING_ORCHESTRATION_OPERATIONS: &[&str] = crate::profile::ORCHESTRATION_TOOLS;
 
+    /// Die lesenden Werkzeuge aus `harw-tool-hosts`. Als Literale: dieses
+    /// Crate hängt nicht von den Host-Werkzeugen ab.
+    const HOST_READ_TOOLS: [&str; 4] = ["hosts.list", "hosts.find", "hosts.read", "hosts.status"];
+
     #[test]
     fn auto_approved_tools_are_a_subset_of_the_read_only_surface() {
         // Umkehrung der früheren Deckungsprüfung: nicht „jedes Profil-Werkzeug
@@ -1270,6 +1362,16 @@ mod tests {
         // nachweislich read-only sein“.
         let mut read_only_surface: Vec<&str> = READ_ONLY_ROOT_OPERATIONS.to_vec();
         read_only_surface.push("agents.catalog");
+        // Lesende Geräte-Werkzeuge der Handy-App und lesende Host-Werkzeuge
+        // (`harw-tool-hosts`), jeweils nur in freigegebenen Ordnern.
+        read_only_surface.extend_from_slice(&[
+            "device_roots",
+            "device_list",
+            "device_read",
+            "device_search",
+        ]);
+        read_only_surface.extend_from_slice(&HOST_READ_TOOLS);
+        read_only_surface.extend_from_slice(&["remote_workspace.read", "remote_workspace.list"]);
         read_only_surface.extend_from_slice(NON_PAUSING_ORCHESTRATION_OPERATIONS);
         // Lesende Wissenswerkzeuge (Plan Teil D): von der Composition-Root
         // registriert, nicht über ein Profil — die Rechteklasse jedes Namens
@@ -1292,6 +1394,9 @@ mod tests {
         read_only_surface.push(harw_tool_plan::PLAN_WRITE_TOOL);
         // Runde 5, Teil K: `agent.status` liest nur eigene Hintergrund-Läufe.
         read_only_surface.push("agent.status");
+        // `agent.revoke_grant` ist nicht lesend, nimmt aber nur befristete
+        // Rechte zurück — bewusste, dokumentierte Ausnahme.
+        read_only_surface.push("agent.revoke_grant");
         // Runde 5, Teil M: Nachrichten zwischen Elternteil und eigenem Kind
         // (reiner Text, ohne Schreibwirkung).
         read_only_surface.extend_from_slice(crate::profile::CHILD_MESSAGE_TOOLS);
@@ -1340,6 +1445,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Freigabeklasse der zehn Host-Werkzeuge: Lesen läuft unter `auto` ohne
+    /// Rückfrage, Änderungen und Kopien gehen den normalen Weg, `hosts.run` und
+    /// `hosts.purge` fragen unter `ask`/`auto` auch gegen eine Allow-Regel.
+    /// Unter `FullAccess` fragt nichts, eine Deny-Regel lehnt ab.
+    #[test]
+    fn host_tools_have_their_approval_class() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleDecision, RuleScope};
+
+        let review = |tool: &str, mode: ApprovalMode, rule: Option<RuleDecision>| {
+            let rules = AllowRuleSet::new();
+            if let Some(decision) = rule {
+                rules.add(ApprovalRule {
+                    tool: tool.to_owned(),
+                    pattern: None,
+                    decision,
+                    scope: RuleScope::Global,
+                });
+            }
+            let policy = DefaultApprovalPolicy::with_rules(ApprovalModeCell::new(mode), rules);
+            block_on(policy.review(&call(tool)))
+        };
+        let changing = ["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"];
+        let always = ["hosts.run", "hosts.purge"];
+
+        for tool in HOST_READ_TOOLS {
+            assert!(
+                matches!(
+                    review(tool, ApprovalMode::Delegated, None)?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool}"
+            );
+        }
+        for tool in changing {
+            assert!(!AUTO_APPROVED_TOOLS.contains(&tool), "{tool}");
+            assert!(!ALWAYS_ASK_TOOLS.contains(&tool), "{tool}");
+            for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+                assert!(
+                    matches!(review(tool, mode, None)?, ApprovalDecision::AskUser(_)),
+                    "{tool} muss unter {mode:?} fragen"
+                );
+            }
+        }
+        for tool in always {
+            assert!(!AUTO_APPROVED_TOOLS.contains(&tool), "{tool}");
+            for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+                assert!(
+                    matches!(
+                        review(tool, mode, Some(RuleDecision::Allow))?,
+                        ApprovalDecision::AskUser(_)
+                    ),
+                    "{tool} muss unter {mode:?} trotz Allow-Regel fragen"
+                );
+            }
+        }
+        for tool in HOST_READ_TOOLS.into_iter().chain(changing).chain(always) {
+            assert!(
+                matches!(
+                    review(tool, ApprovalMode::FullAccess, None)?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} fragt unter FullAccess nicht"
+            );
+            assert!(
+                !matches!(
+                    review(tool, ApprovalMode::FullAccess, Some(RuleDecision::Deny))?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} beachtet unter FullAccess die Deny-Regel"
+            );
+        }
+        Ok(())
     }
 
     /// Plan R9, Teil F: die lesenden Job-Werkzeuge laufen ohne Rückfrage,
@@ -1642,6 +1821,93 @@ mod tests {
         )));
     }
 
+    /// Zurücknehmen verengt nur und fragt nie; Gewähren fragt immer.
+    #[test]
+    fn agent_revoke_grant_runs_without_a_question() -> TestResult {
+        assert!(AUTO_APPROVED_TOOLS.contains(&"agent.revoke_grant"));
+        assert!(!ALWAYS_ASK_TOOLS.contains(&"agent.revoke_grant"));
+        assert!(!AUTO_APPROVED_TOOLS.contains(&"agent.grant"));
+        let policy = DefaultApprovalPolicy::new(ApprovalModeCell::new(ApprovalMode::Delegated));
+        assert!(matches!(
+            block_on(policy.review(&call("agent.revoke_grant")))?,
+            ApprovalDecision::Allow
+        ));
+        Ok(())
+    }
+
+    /// Eine Deny-Regel für `agent.grant` fragt unter `ask`/`auto` und lehnt
+    /// unter `FullAccess` hart ab; ohne sie fragt `FullAccess` nichts.
+    #[test]
+    fn a_deny_rule_for_agent_grant_asks_or_blocks() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleDecision, RuleScope};
+
+        let grant = call("agent.grant");
+        let denied = |mode| {
+            let rules = AllowRuleSet::new();
+            rules.add(ApprovalRule {
+                tool: "agent.grant".to_owned(),
+                pattern: None,
+                decision: RuleDecision::Deny,
+                scope: RuleScope::Global,
+            });
+            DefaultApprovalPolicy::with_rules(ApprovalModeCell::new(mode), rules)
+        };
+        for mode in [ApprovalMode::AlwaysAsk, ApprovalMode::Delegated] {
+            assert!(
+                matches!(
+                    block_on(denied(mode).review(&grant))?,
+                    ApprovalDecision::AskUser(_)
+                ),
+                "{mode:?}"
+            );
+        }
+        match block_on(denied(ApprovalMode::FullAccess).review(&grant))? {
+            ApprovalDecision::Deny(reason) => {
+                assert_eq!(reason, full_access_deny_reason(&grant));
+            }
+            other => {
+                return Err(TestError::Unexpected(format!(
+                    "Deny-Regel unter FullAccess muss hart ablehnen, war {other:?}"
+                )));
+            }
+        }
+        let full = DefaultApprovalPolicy::new(ApprovalModeCell::new(ApprovalMode::FullAccess));
+        assert!(matches!(
+            block_on(full.review(&grant))?,
+            ApprovalDecision::Allow
+        ));
+        Ok(())
+    }
+
+    /// Die Liste enthält jede der ausgeschlossenen Werkzeugfamilien ganz, und
+    /// nur Namen, die der Katalog kennt.
+    #[test]
+    fn never_grantable_tools_cover_their_families_and_exist() {
+        let listed: std::collections::BTreeSet<&str> =
+            NEVER_GRANTABLE_TOOLS.iter().copied().collect();
+        assert_eq!(listed.len(), NEVER_GRANTABLE_TOOLS.len(), "doppelter Name");
+        for family in [
+            crate::profile::AGENT_GRANT_TOOLS,
+            crate::profile::AGENT_DEFINITION_WRITE_TOOLS,
+            crate::skill_proposal_tools::SKILL_PROPOSAL_PROPOSE_TOOLS,
+            crate::skill_proposal_tools::SKILL_PROPOSAL_DECIDE_TOOLS,
+            crate::profile::GATEWAY_MUTATION_TOOLS,
+            crate::profile::SUDO_TOOLS,
+            &[
+                harw_tool_job::JOB_START_TOOL,
+                harw_tool_job::JOB_RESUME_TOOL,
+                crate::capability_catalog::WORK_DRIVER_ENQUEUE_TOOL,
+            ],
+        ] {
+            for tool in family {
+                assert!(listed.contains(tool), "{tool}");
+            }
+        }
+        for tool in NEVER_GRANTABLE_TOOLS {
+            assert!(crate::capability_catalog::lookup(tool).is_some(), "{tool}");
+        }
+    }
+
     /// R18 (D-B, D-E): lesende `gateway.*`-Werkzeuge und `work_driver.report`
     /// laufen ohne Rückfrage; die mutierenden `gateway.*`-Werkzeuge fragen
     /// immer (unter `ask`/`auto` auch gegen eine Allow-Regel).
@@ -1724,23 +1990,26 @@ mod tests {
             // Dieselbe berechnete Bedingung wie
             // `crate::authority::tests::test_authority_reducer_for_role_covers_every_role_and_bounds_its_profile`
             // (dort `exempt_from_subset_bound`), statt einer zweiten,
-            // handgepflegten Rollenliste: `executor`, `memory-steward`,
+            // handgepflegten Rollenliste: `memory-steward`,
             // `uia-worker`, `uia-writer`, `uia-shell-worker` und
             // `agent-steward` bekommen ihr freigabepflichtiges
             // Werkzeug (`shell.exec`/`fs.write`/die schreibenden
             // Agentendefinitions-Werkzeuge) über ihre feste Profilzuweisung bei
             // der Registry-Montage, nicht über den `AuthorityReducer` — siehe
-            // `authority_reducer_for_role`. Für genau diese dokumentierten
-            // Ausnahmen existiert der Kind-Freigabepfad: jedes Kind erbt einen
+            // `authority_reducer_for_role`. `executor` wird ausdrücklich
+            // genannt: er trägt das Recht über seinen Reducer
+            // (`ExecuteWorkspace`), `shell.exec` fragt trotzdem nach. Für
+            // genau diese dokumentierten Ausnahmen existiert der Kind-Freigabepfad: jedes Kind erbt einen
             // `ApprovalActor` aus `Principal::approval_actor`
             // (`harw-runtime/src/spec.rs`), der eine Rückfrage tatsächlich
             // beantworten kann, statt dass sie unbeantwortet hängen bleibt.
             let reducer = crate::authority::authority_reducer_for_role(role).ok_or_else(|| {
                 TestError::Unexpected(format!("eingebaute Rolle {role} ohne Reducer"))
             })?;
-            let is_documented_gated_exception = !profile
-                .required_permissions()
-                .is_subset_of(&reducer.ceiling());
+            let is_documented_gated_exception = *role == role_names::EXECUTOR
+                || !profile
+                    .required_permissions()
+                    .is_subset_of(&reducer.ceiling());
             for tool in profile.tool_names() {
                 let needs_approval = DefaultApprovalPolicy::requires_explicit_approval(&call(tool));
                 if needs_approval && is_documented_gated_exception {
@@ -2503,6 +2772,45 @@ mod tests {
                     ApprovalDecision::AskUser(_)
                 ),
                 "{tool} muss trotz Auto-Gate fragen"
+            );
+        }
+        assert_eq!(gate.calls(), 0);
+        Ok(())
+    }
+
+    /// Ändernde Host-Werkzeuge wirken außerhalb des Workspace: unter `auto`
+    /// fragt die Nutzerin, auch wenn das Gate `allow` sagen würde. Eine
+    /// Allow-Regel greift weiterhin.
+    #[test]
+    fn auto_gate_never_sees_changes_on_other_hosts() -> TestResult {
+        use harw_extension_api::allow_rules::{ApprovalRule, RuleScope};
+        use harw_extension_api::auto_mode::AutoDecision;
+
+        let gate = FixedGate::new(AutoDecision::Allow);
+        for tool in ["hosts.edit", "hosts.write", "hosts.manage", "hosts.copy"] {
+            let policy = gated_policy(ApprovalMode::Delegated, AllowRuleSet::new(), &gate);
+            assert!(
+                matches!(
+                    block_on(policy.review(&call(tool)))?,
+                    ApprovalDecision::AskUser(_)
+                ),
+                "{tool} muss trotz Auto-Gate fragen"
+            );
+
+            let rules = AllowRuleSet::new();
+            rules.add(ApprovalRule {
+                tool: tool.to_owned(),
+                pattern: None,
+                decision: RuleDecision::Allow,
+                scope: RuleScope::Session,
+            });
+            let allowed = gated_policy(ApprovalMode::Delegated, rules, &gate);
+            assert!(
+                matches!(
+                    block_on(allowed.review(&call(tool)))?,
+                    ApprovalDecision::Allow
+                ),
+                "{tool} folgt einer Allow-Regel"
             );
         }
         assert_eq!(gate.calls(), 0);

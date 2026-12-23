@@ -127,6 +127,12 @@ fn ensure_home_with_profile(home: &Path, profile: &str) -> HomeResult<Scaffolded
 
     write_bundle(home, &mut report)?;
 
+    // Isolierte Projekte auch in einem später angelegten Profil schützen. Ohne
+    // isoliertes Projekt oder mit beschädigter Registry passiert hier nichts.
+    let protected = crate::project_memory::protect_profile(home, profile)
+        .map_err(|error| error.into_home_error(home))?;
+    report.written_files.extend(protected);
+
     Ok(report)
 }
 
@@ -203,8 +209,21 @@ fn harden_dir(_path: &Path) -> HomeResult<()> {
 }
 
 /// Legt ein Verzeichnis (rekursiv) an; No-op, wenn es bereits existiert.
-fn create_dir(path: &Path) -> HomeResult<()> {
-    std::fs::create_dir_all(path).map_err(|error| HomeError::io(path, error))
+///
+/// Neue Verzeichnisse bekommen höchstens `0750`: das Home ist privat, und
+/// `write_atomic` lehnt ein für alle beschreibbares Verzeichnis ab, wie es mit
+/// `umask 0` sonst entstünde. Vorhandene Verzeichnisse bleiben unverändert.
+pub(crate) fn create_dir(path: &Path) -> HomeResult<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o750);
+    }
+    builder
+        .create(path)
+        .map_err(|error| HomeError::io(path, error))
 }
 
 /// Schreibt `contents` nach `path`, sofern die Datei noch nicht existiert.
@@ -212,10 +231,7 @@ fn write_if_absent(path: &Path, contents: &str, report: &mut Scaffolded) -> Home
     if path.exists() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        create_dir(parent)?;
-    }
-    std::fs::write(path, contents).map_err(|error| HomeError::io(path, error))?;
+    crate::bundle_manifest::write_file(path, contents)?;
     report.written_files.push(path.to_path_buf());
     Ok(())
 }
@@ -358,6 +374,25 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_scaffold_writes_private_root_files() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home =
+            std::env::temp_dir().join(format!("harw-home-scaffold-{}", uuid::Uuid::now_v7()));
+        ensure_home_with_profile(&home, "foo").map_err(ctx("scaffold home"))?;
+        for name in ["config.toml", "auth.toml"] {
+            let mode = std::fs::metadata(home.join(name))
+                .map_err(ctx("metadata"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        std::fs::remove_dir_all(&home).map_err(ctx("remove temporary scaffold"))?;
+        Ok(())
+    }
+
     #[test]
     fn first_scaffold_creates_profile_knowledge_dir_but_no_root_jobs_dir() -> TestResult {
         let home =
@@ -398,6 +433,28 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&home).map_err(ctx("remove temporary scaffold"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_profile_is_protected_and_a_damaged_registry_does_not_block() -> TestResult {
+        let world = crate::project_registry::tests::World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder)?;
+
+        let first = ensure_home_with_profile(&world.home, "later")?;
+        let settings = world
+            .home
+            .join("profiles/later/projects")
+            .join(crate::project::project_key(&folder))
+            .join("settings.toml");
+        assert!(first.written_files.contains(&settings));
+        assert!(settings.is_file());
+        let second = ensure_home_with_profile(&world.home, "later")?;
+        assert!(second.written_files.is_empty());
+
+        std::fs::write(paths::project_registry_path(&world.home), "damaged")?;
+        ensure_home_with_profile(&world.home, "another")?;
         Ok(())
     }
 

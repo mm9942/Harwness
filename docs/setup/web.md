@@ -99,3 +99,24 @@ GET /v1/capabilities  200 {"service": "harw-control", "protocol": 1, "operations
 ```sh
 curl --unix-socket /run/harw/infra/control.sock http://localhost/v1/health
 ```
+
+## Offline copy of an assistant conversation
+
+The assistant page can keep the newest messages for times without a connection
+to the assistant's server. This is off at first.
+
+- **Turn it on** for each assistant in the "Offline-Kopie" tab of the assistant
+  page. The device needs the right to read the conversation. Then load the
+  conversation again, because only newly loaded messages are stored.
+- **What is stored.** `harw web` keeps the newest 8 messages of up to 8
+  conversations, encrypted, on the machine it runs on. The browser stores
+  nothing. A copy is shown for at most 7 days after the last confirmed load.
+- **When you see it.** If `harw web` cannot reach the assistant's server, the
+  page shows the copy, read-only and marked as a copy. It is not the current
+  state. You must already be signed in and have selected this assistant. If
+  `harw web` itself does not run, the page shows nothing.
+- **When it is deleted.** Signing out, turning the copy off or losing the right
+  to read deletes it. Selecting another assistant deletes the stored messages.
+
+The [chat guide](personal-uia-chat.md#offline-kopie-des-gesprächs) (in German)
+describes the copies of the terminal and the app.

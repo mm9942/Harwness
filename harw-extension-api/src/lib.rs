@@ -34,7 +34,9 @@ pub use approval_mode::ApprovalMode;
 pub use capabilities::{
     AgentJobFuture, AgentJobHandle, AgentJobSubmitter, AgentSpawnError, AgentSpawner,
     ChildBudgetExhausted, DelegationTargetInfo, DelegationTargets, DelegationUnavailable,
-    FAIL_FAST_CONSEQUENCE, PendingBackgroundNotice, SpawnFuture, SpawnInput, SpawnRejectionKind,
+    FAIL_FAST_CONSEQUENCE, GrantAnswer, GrantSummary, GrantView, MissingRights,
+    PendingBackgroundNotice, RightRequest, RightRequestState, SpawnFuture, SpawnInput,
+    SpawnRejectionKind,
 };
 pub use contributors::{
     ApprovalDecision, ApprovalHandler, ContextProvider, ExtFuture, InstructionsProvider,
@@ -43,6 +45,10 @@ pub use contributors::{
 pub use error::{ExtensionError, ExtensionResult};
 pub use harw_context::TrustClass;
 pub use registry::{ExtensionRegistry, ExtensionRegistryBuilder, empty_extension_registry};
+pub use target_offer::{
+    MIXED_TASK_KIND, SelectionReason, SelectionRecord, SelectionRefusal, SelectionRequest,
+    TargetGroup, TargetOrigin, UnsuitableTarget, select_target, specialist_instead_of_generic,
+};
 pub use types::{
     ContextFragment, LoadedInstructions, TurnInputContext, TurnStartInput, TurnStopInput,
 };

@@ -50,6 +50,8 @@ compiles to an empty library.
   It is never called in tests.
 - **Honest reporting.**
   - Filesystem: `Enforced` requires Landlock ABI V5.
+    `ReadOnlyAnalysis` gets no write right on `/tmp` when the workspace lies
+    at or below it (symlinks resolved), so the workspace really is read-only.
   - Network: a network deny is at most `Partial`, because Landlock covers
     only TCP bind and connect.
   - `resource_limits`: this module leaves it at `NotEnforced`; the caller

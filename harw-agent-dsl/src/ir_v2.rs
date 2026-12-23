@@ -22,15 +22,20 @@
 //! admitted and forbidden tools; the permission manifest is sorted by
 //! construction), order-carrying lists in declaration order (validators,
 //! context sections and selectors, skills, interfaces), and `trace` plus
-//! `snapshot` left out. There are no maps in the IR, so no map ordering can
-//! leak into the hash. Unlike v6 the hash covers the definition version, the
-//! instruction text hash, the skill content hashes, the binary settings and
-//! the permission manifest. The execution requirements (PL-90,
-//! [`ExecutionRequirements`]) are hashed as well; their lists (targets,
-//! network hosts) are sorted by construction. The optional WorkDriver
-//! settings ([`WorkDriverSpec`], `[work_driver]`) are hashed when present and
-//! left out of the JSON entirely when absent, so an IR without them keeps
-//! the canonical form and the hash it had before the section existed.
+//! `snapshot` left out. The only maps are the sorted ones of the persona, so
+//! no authored ordering can leak into the hash through a map. Unlike v6 the
+//! hash covers the definition version, the instruction text hash, the skill
+//! content hashes, the binary settings and the permission manifest. The
+//! execution requirements (PL-90, [`ExecutionRequirements`]) are hashed as
+//! well; their lists (targets, network hosts) are sorted by construction. The
+//! optional WorkDriver settings ([`WorkDriverSpec`], `[work_driver]`) are
+//! hashed when present and left out of the JSON entirely when absent, so an IR
+//! without them keeps the canonical form and the hash it had before the
+//! section existed. The same holds for [`AgentIr::selection`],
+//! [`SpawnContract::pass_on_tools`] and
+//! [`SpawnContract::child_orchestrators_stated`]: unset they are absent from
+//! the JSON, so the domain tag stays v7 and older hashes stay valid. Their
+//! lists are sets and are sorted for the hash.
 //!
 //! # Concurrency
 //! All types are `Send + Sync` and immutable after construction.
@@ -41,10 +46,27 @@ use time::OffsetDateTime;
 use crate::context_program::SectionStrength;
 use crate::diagnostics::Diagnostic;
 use crate::ids::{DefinitionId, Version};
+use crate::persona::PersonaDefinition;
 use crate::roles::AgentRoleId;
 
 /// Schema label of [`AgentIr`].
 pub const AGENT_IR_SCHEMA: &str = "harwness.agent-ir/v2";
+
+/// Runner capability for artifacts that contain typed persona metadata.
+/// Legacy definitions do not require this extension.
+pub const PERSONA_IR_CAPABILITY: &str = "agent-ir-persona-v1";
+
+/// Runner capability for artifacts whose persona carries `by_language` or
+/// `reflection`. Definitions without them do not require this extension. A
+/// runner that announces only [`PERSONA_IR_CAPABILITY`] rejects these keys, so
+/// a build must refuse it.
+pub const PERSONA_FIELDS_IR_CAPABILITY: &str = "agent-ir-persona-fields-v1";
+
+/// Runner capability for artifacts whose IR carries [`AgentIr::selection`],
+/// [`SpawnContract::pass_on_tools`] or
+/// [`SpawnContract::child_orchestrators_stated`]. Definitions without these
+/// fields do not require this extension.
+pub const SELECTION_IR_CAPABILITY: &str = "agent-ir-selection-v1";
 
 /// Domain tag of the v7 snapshot hash.
 pub const AGENT_IR_SNAPSHOT_DOMAIN: &str = "harwness.agent-ir.snapshot/v7";
@@ -445,13 +467,22 @@ pub struct Budget {
     pub effort_cap: Option<Effort>,
 }
 
+/// `child_orchestrators = ["*"]`: every child orchestrator the roster admits.
+///
+/// # Description
+/// The runtime expands it to exact names; it is never a name itself. Only
+/// root orchestrators and user-interface agents may use it
+/// (`HARW-ROLE-003`).
+pub const ANY_CHILD_ORCHESTRATOR: &str = "*";
+
 /// Spawn parameters (`[spawn]`, `[delegation]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnContract {
     /// Maximum spawn depth below this agent (`None`: runtime limit).
     pub max_depth: Option<u32>,
-    /// Exact child-orchestrator role names this agent may create.
+    /// Exact child-orchestrator role names this agent may create, or
+    /// [`ANY_CHILD_ORCHESTRATOR`].
     pub child_orchestrators: Vec<String>,
     /// `[delegation] targets`: named delegation targets (a filter over the
     /// visible targets, never an extension); `None` without the table.
@@ -461,6 +492,47 @@ pub struct SpawnContract {
     /// `None` if `[spawn.budget]` is absent; `Some` (possibly all-`None`)
     /// if it is present — two different statements.
     pub budget: Option<Budget>,
+    /// `[delegation] pass_on_tools`: tools this agent may pass on to its
+    /// children without holding them itself. It never admits a tool for the
+    /// agent's own calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_on_tools: Vec<String>,
+    /// Whether `child_orchestrators` was stated at all. Recorded for the role
+    /// `user-interface` only: there a missing key means the runtime default,
+    /// while `[]` means none. Always `false` for every other role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child_orchestrators_stated: bool,
+}
+
+/// What an agent is for (`[selection]`): the data a runtime chooses a
+/// definition by.
+///
+/// # Description
+/// Never inherited through `extends` and never contributed by a mixin or a
+/// patch (`HARW-RESOLVE-008`). It grants nothing: `requires` only names tools
+/// the definition admits anyway and cannot work without.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    /// Lowercase task kinds, at most [`Self::MAX_TASK_KINDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_kinds: Vec<String>,
+    /// Words that suggest this agent, at most [`Self::MAX_KEYWORDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// Whether this is the generic definition of its role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic: bool,
+    /// Admitted tools without which the agent must not start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+}
+
+impl Selection {
+    /// Most task kinds one definition may declare.
+    pub const MAX_TASK_KINDS: usize = 4;
+    /// Most keywords one definition may declare.
+    pub const MAX_KEYWORDS: usize = 24;
 }
 
 /// Shape of the work unit (`[job]`).
@@ -1068,8 +1140,11 @@ pub struct ExecutionRequirements {
     pub process_exec: bool,
     /// A tool that acts on the host outside the sandbox is admitted.
     pub host_access: bool,
-    /// Network access.
+    /// Model/tool network egress.
     pub network: NetworkRequirement,
+    /// A separately provisioned job-scoped encrypted IPC broker is required.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_broker: bool,
     /// A tool that writes (workspace or elsewhere) is admitted.
     pub filesystem_write: bool,
     /// Sandbox guarantee levels.
@@ -1126,6 +1201,7 @@ impl ExecutionRequirements {
             process_exec: self.process_exec || child.process_exec,
             host_access: self.host_access || child.host_access,
             network: self.network.widest(&child.network),
+            local_broker: self.local_broker,
             filesystem_write: self.filesystem_write || child.filesystem_write,
             sandbox: self.sandbox.strongest(child.sandbox),
             resources: self.resources,
@@ -1163,6 +1239,9 @@ pub struct AgentIr {
     pub name: Option<String>,
     /// Description.
     pub description: Option<String>,
+    /// Typed persona metadata. Absent metadata contributes no canonical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
     /// Authoritative role.
     pub role: AgentRoleId,
     /// Non-empty specialization.
@@ -1201,6 +1280,10 @@ pub struct AgentIr {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_driver: Option<WorkDriverSpec>,
+    /// `[selection]`; `Some` means the table is present, even if it is empty.
+    /// Absent from the JSON when `None`, like [`Self::work_driver`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
     /// Skills.
     pub skills: Skills,
     /// Binary settings.
@@ -1230,6 +1313,12 @@ impl AgentIr {
         canonical.authority.capabilities.sort();
         canonical.tools.admitted.sort();
         canonical.tools.forbidden.sort();
+        canonical.spawn.pass_on_tools.sort();
+        if let Some(selection) = &mut canonical.selection {
+            selection.task_kinds.sort();
+            selection.keywords.sort();
+            selection.requires.sort();
+        }
         canonical
     }
 
@@ -1237,9 +1326,10 @@ impl AgentIr {
     ///
     /// # Description
     /// Compact JSON of [`Self::canonical_form`]. Serialization cannot fail
-    /// for this type (no maps, no fallible custom serializers among the
-    /// hashed fields); should it ever fail, the result is empty and
-    /// [`Self::verify_snapshot`] reports a mismatch rather than panicking.
+    /// for this type (only maps with string or unit-variant keys, no fallible
+    /// custom serializers among the hashed fields); should it ever fail, the
+    /// result is empty and [`Self::verify_snapshot`] reports a mismatch rather
+    /// than panicking.
     #[must_use]
     pub fn canonical_json(&self) -> Vec<u8> {
         serde_json::to_vec(&self.canonical_form()).unwrap_or_default()
@@ -1267,13 +1357,22 @@ impl AgentIr {
         self
     }
 
-    /// `true` if [`Self::snapshot`] is present and equals a fresh
-    /// computation (same domain, same digest).
+    /// `true` if this IR uses the supported schema and its snapshot equals a
+    /// fresh computation (same domain, same digest).
     #[must_use]
     pub fn verify_snapshot(&self) -> bool {
-        self.snapshot
-            .as_ref()
-            .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+        self.schema == AGENT_IR_SCHEMA
+            && self.has_valid_persona_role()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+    }
+
+    /// The role and persona must also agree at trust boundaries that decode an IR.
+    #[must_use]
+    pub fn has_valid_persona_role(&self) -> bool {
+        self.persona.is_none() || self.role == AgentRoleId::UserInterface
     }
 
     /// The skill names, resolution order.
@@ -1293,13 +1392,22 @@ impl AgentIr {
     /// - `spawn.max_depth`, every budget field: the minimum; the effort cap
     ///   the lower level ([`Effort::ALL`] order);
     /// - `spawn.child_orchestrators`: the intersection;
+    ///   [`ANY_CHILD_ORCHESTRATOR`] in the ceiling admits every listed name,
+    ///   in `self` it survives only if the ceiling has it too;
+    /// - `spawn.child_orchestrators_stated`: also set for a user-interface
+    ///   agent without a statement if the ceiling stated a list without
+    ///   [`ANY_CHILD_ORCHESTRATOR`], so the runtime default cannot exceed it;
+    /// - `spawn.pass_on_tools`: only tools the ceiling admits or may pass on
+    ///   itself;
     /// - `authority`: the intersection if the ceiling names any capability
     ///   (an empty ceiling makes no statement);
     /// - `lifecycle`: pause and rerun only if both sides allow them,
     ///   `max_attempts` the minimum.
     ///
-    /// Identity, instructions, skills, context, return pipeline, models and
-    /// the other descriptive sections stay those of `self`. The permission
+    /// Identity, instructions, skills, context, return pipeline, models,
+    /// `spawn.delegation_targets`, `selection` and the other descriptive
+    /// sections stay those of `self`. A tool in `selection.requires` that the
+    /// clamp removed therefore stays visible as missing. The permission
     /// manifest is derived again from the clamped sections and the v7
     /// snapshot recomputed.
     #[must_use]
@@ -1309,9 +1417,23 @@ impl AgentIr {
 
     /// Like [`Self::clamped_to`], but treats `extra_allowed` as if the
     /// ceiling admitted (and did not forbid) these tools. Never widens
-    /// `self`: a tool `self` does not admit or forbids stays out.
+    /// `self`: a tool `self` does not admit or forbids stays out. It does not
+    /// admit pass-on tools; see [`Self::clamped_to_with_pass_on`].
     #[must_use]
     pub fn clamped_to_with(&self, ceiling: &AgentIr, extra_allowed: &[&str]) -> AgentIr {
+        self.clamped_to_with_pass_on(ceiling, extra_allowed, &[])
+    }
+
+    /// Like [`Self::clamped_to_with`], but treats `extra_pass_on` as if the
+    /// ceiling could pass these tools on. Never widens `self`: only tools
+    /// `self` states in `pass_on_tools` stay.
+    #[must_use]
+    pub fn clamped_to_with_pass_on(
+        &self,
+        ceiling: &AgentIr,
+        extra_allowed: &[&str],
+        extra_pass_on: &[&str],
+    ) -> AgentIr {
         let is_extra = |tool: &String| extra_allowed.contains(&tool.as_str());
         let mut forbidden = self.tools.forbidden.clone();
         for tool in &ceiling.tools.forbidden {
@@ -1336,13 +1458,20 @@ impl AgentIr {
                 effort_cap: lower_effort(own.effort_cap, limit.effort_cap),
             }),
         };
-        let child_orchestrators: Vec<String> = self
-            .spawn
-            .child_orchestrators
-            .iter()
-            .filter(|name| ceiling.spawn.child_orchestrators.contains(name))
-            .cloned()
-            .collect();
+        let child_orchestrators = clamp_child_orchestrators(
+            &self.spawn.child_orchestrators,
+            &ceiling.spawn.child_orchestrators,
+        );
+        let child_orchestrators_stated = self.spawn.child_orchestrators_stated
+            || (self.role == AgentRoleId::UserInterface
+                && ceiling.spawn.child_orchestrators_stated
+                && !admits_any_child_orchestrator(&ceiling.spawn.child_orchestrators));
+        let pass_on_tools = clamp_pass_on_tools(
+            &self.spawn.pass_on_tools,
+            &ceiling.tools.admitted,
+            &ceiling.spawn.pass_on_tools,
+            extra_pass_on,
+        );
         let capabilities = if ceiling.authority.capabilities.is_empty() {
             self.authority.capabilities.clone()
         } else {
@@ -1365,6 +1494,8 @@ impl AgentIr {
         clamped.spawn.max_depth = min_option(self.spawn.max_depth, ceiling.spawn.max_depth);
         clamped.spawn.budget = budget;
         clamped.spawn.child_orchestrators = child_orchestrators;
+        clamped.spawn.child_orchestrators_stated = child_orchestrators_stated;
+        clamped.spawn.pass_on_tools = pass_on_tools;
         clamped.authority = Authority { capabilities };
         clamped.lifecycle = Lifecycle {
             allow_pause: self.lifecycle.allow_pause && ceiling.lifecycle.allow_pause,
@@ -1419,6 +1550,43 @@ impl AgentIr {
         );
         self.with_snapshot()
     }
+}
+
+/// `true` if a `child_orchestrators` list holds [`ANY_CHILD_ORCHESTRATOR`].
+pub(crate) fn admits_any_child_orchestrator(names: &[String]) -> bool {
+    names.iter().any(|name| name == ANY_CHILD_ORCHESTRATOR)
+}
+
+/// The names of `own` that `limit` admits, by name or by
+/// [`ANY_CHILD_ORCHESTRATOR`]. The wildcard in `own` survives only if `limit`
+/// has it. Shared by the typed and the legacy clamp.
+pub(crate) fn clamp_child_orchestrators(own: &[String], limit: &[String]) -> Vec<String> {
+    let any = admits_any_child_orchestrator(limit);
+    own.iter()
+        .filter(|name| any || limit.contains(name))
+        .cloned()
+        .collect()
+}
+
+/// The pass-on tools of `own` that the limit admits itself, may pass on or
+/// that are in `extra_pass_on`; without duplicates, in the order of `own`.
+/// Shared by the typed and the legacy clamp.
+pub(crate) fn clamp_pass_on_tools(
+    own: &[String],
+    limit_admitted: &[String],
+    limit_pass_on: &[String],
+    extra_pass_on: &[&str],
+) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for tool in own {
+        let allowed = limit_admitted.contains(tool)
+            || limit_pass_on.contains(tool)
+            || extra_pass_on.contains(&tool.as_str());
+        if allowed && !kept.contains(tool) {
+            kept.push(tool.clone());
+        }
+    }
+    kept
 }
 
 /// Minimum of two optional upper bounds; a missing side is no bound.
@@ -1548,6 +1716,7 @@ mod tests {
             process_exec: true,
             filesystem_write: true,
             network: NetworkRequirement::ProxyOnly,
+            local_broker: true,
             sandbox: SandboxRequirementLevels {
                 filesystem: RequirementLevel::Required,
                 network: RequirementLevel::BestEffort,
@@ -1569,6 +1738,7 @@ mod tests {
         assert!(union.process_exec && union.filesystem_write && !union.host_access);
         assert_eq!(union.targets, child.targets);
         assert_eq!(union.network, NetworkRequirement::ProxyOnly);
+        assert!(!union.local_broker);
         assert_eq!(union.sandbox.filesystem, RequirementLevel::Required);
         assert_eq!(union.sandbox.network, RequirementLevel::BestEffort);
         assert_eq!(union.sandbox.no_new_privs, RequirementLevel::NotNeeded);

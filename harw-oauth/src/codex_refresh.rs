@@ -61,6 +61,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::endpoint::credential_client;
 use crate::error::{OAuthError, OAuthResult};
 
 /// Offizielle Codex-CLI-Client-ID für den OAuth-Refresh (überschreibbar per
@@ -414,7 +415,8 @@ async fn send_refresh_request(
 /// `refresh_token`-Grant und schreibt das Ergebnis atomar zurück.
 ///
 /// # Arguments
-/// - `client` (`&reqwest::Client`): geteilter HTTP-Client.
+/// - `_client` (`&reqwest::Client`): unbenutzt. Seine Redirect-Policy ist nicht
+///   prüfbar, daher sendet ein eigener Client ohne Redirects und ohne Proxy.
 /// - `auth_json_path` (`&Path`): Pfad zu `~/.codex/auth.json`.
 ///
 /// # Returns
@@ -424,6 +426,8 @@ async fn send_refresh_request(
 /// geschriebene Token-Set.
 ///
 /// # Errors
+/// - [`OAuthError::InsecureEndpoint`][]: `HARW_CODEX_OAUTH_REFRESH_URL` ist
+///   weder `https` noch `http` zu einem Loopback-Host; es wird nichts gesendet.
 /// - [`OAuthError::CodexCredentialFile`][]: Datei ist kein gültiges JSON oder
 ///   hat kein `tokens`-Objekt.
 /// - [`OAuthError::MissingField`][]: kein `refresh_token` in der Datei, oder
@@ -447,10 +451,10 @@ async fn send_refresh_request(
 /// serverseitig verworfenes, aber noch nicht abgelaufenes Token wird nie
 /// übersprungen: ein unverändertes Token geht immer an den Endpoint.
 pub async fn refresh_codex_tokens(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     auth_json_path: &Path,
 ) -> OAuthResult<RefreshedCodexTokens> {
-    refresh_codex_tokens_at(client, auth_json_path, &refresh_url()).await
+    refresh_codex_tokens_at(auth_json_path, &refresh_url()).await
 }
 
 /// Kern von [`refresh_codex_tokens`] gegen einen expliziten Refresh-Endpoint
@@ -459,10 +463,12 @@ pub async fn refresh_codex_tokens(
 /// Umgebungsvariablen in Tests zu mutieren (`set_var` ist in Edition 2024
 /// `unsafe`).
 async fn refresh_codex_tokens_at(
-    client: &reqwest::Client,
     auth_json_path: &Path,
     url: &str,
 ) -> OAuthResult<RefreshedCodexTokens> {
+    // Vor Lock und Credential-Zugriff: ein unsicherer Endpunkt bekommt nichts.
+    let client = credential_client(url)?.no_proxy().build()?;
+
     // Momentaufnahme VOR dem Warten: nur eine Abweichung davon nach Erwerb
     // des Locks belegt eine Rotation durch einen anderen Halter.
     let access_token_before_lock = access_token_snapshot(auth_json_path);
@@ -496,7 +502,7 @@ async fn refresh_codex_tokens_at(
         refresh_token,
     };
 
-    let (status, body) = send_refresh_request(client, url, &payload).await?;
+    let (status, body) = send_refresh_request(&client, url, &payload).await?;
     if !status.is_success() {
         return Err(OAuthError::TokenExchange {
             status: status.as_u16(),
@@ -547,7 +553,7 @@ async fn refresh_codex_tokens_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestError, TestResult, ctx};
+    use crate::test_support::{TestError, TestResult, ctx, spawn_plaintext_redirect_stub};
 
     fn temp_home(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -905,10 +911,9 @@ mod tests {
         let access_token = make_jwt_with_exp(unix_seconds_now() + 3_600);
         write_auth_json(&path, &access_token, "still-valid-refresh")?;
 
-        let client = test_client()?;
         let (url, stub) =
             spawn_refresh_stub(r#"{"access_token":"new-access","refresh_token":"new-refresh"}"#)?;
-        let outcome = refresh_codex_tokens_at(&client, &path, &url).await;
+        let outcome = refresh_codex_tokens_at(&path, &url).await;
         let on_disk = read_credential_document(&path);
         let _ = std::fs::remove_dir_all(&home);
 
@@ -958,7 +963,6 @@ mod tests {
         let rotated_access_token = make_jwt_with_exp(now + 7_200);
         write_auth_json(&path, &original_access_token, "original-refresh")?;
 
-        let client = test_client()?;
         let guard = acquire_refresh_lock(&path)
             .await
             .map_err(ctx("Lock als anderer Halter erwerben"))?;
@@ -970,7 +974,7 @@ mod tests {
             written
         };
         let (outcome, rotated) = tokio::join!(
-            refresh_codex_tokens_at(&client, &path, "http://127.0.0.1:0/oauth/token"),
+            refresh_codex_tokens_at(&path, "http://127.0.0.1:0/oauth/token"),
             rotate
         );
         let _ = std::fs::remove_dir_all(&home);
@@ -984,6 +988,50 @@ mod tests {
             rotated_access_token.as_str()
         );
         assert_eq!(tokens.refresh_token.expose_secret(), "rotated-refresh");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_refresh_codex_tokens_rejects_remote_plaintext_endpoint() -> TestResult {
+        let home = temp_home("plaintext-endpoint");
+        let _ = std::fs::remove_dir_all(&home);
+        let path = home.join("auth.json");
+        write_auth_json(&path, "old-access", "old-refresh")?;
+
+        let outcome = refresh_codex_tokens_at(&path, "http://192.0.2.1/oauth/token").await;
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert!(matches!(outcome, Err(OAuthError::InsecureEndpoint)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_refresh_codex_tokens_does_not_follow_redirect_to_plaintext() -> TestResult {
+        let home = temp_home("plaintext-redirect");
+        let _ = std::fs::remove_dir_all(&home);
+        let path = home.join("auth.json");
+        write_auth_json(&path, "old-access", "old-refresh")?;
+
+        let (url, stub) = spawn_plaintext_redirect_stub()?;
+        let outcome = refresh_codex_tokens_at(&path, &url).await;
+        let on_disk = read_credential_document(&path);
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert!(matches!(
+            outcome,
+            Err(OAuthError::TokenExchange { status: 307, .. })
+        ));
+        let request_body = stub
+            .join()
+            .map_err(|_| TestError::Unexpected("redirect stub panicked".to_owned()))??;
+        assert!(request_body.contains("old-refresh"));
+        let document = on_disk.map_err(ctx("auth.json nach dem Redirect lesen"))?;
+        assert_eq!(
+            document
+                .pointer("/tokens/refresh_token")
+                .and_then(Value::as_str),
+            Some("old-refresh")
+        );
         Ok(())
     }
 

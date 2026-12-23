@@ -2671,6 +2671,7 @@ mod tests {
         ("attach", "immediate", ""),
         // Runde 5, Teil L: `/btw` läuft neben dem Turn (lokaler Befehl).
         ("btw", "immediate", ""),
+        ("budget", "immediate", ""),
         ("bug-report", "deferred", ""),
         ("cancel", "immediate", ""),
         ("clear", "deferred", ""),
@@ -2727,11 +2728,13 @@ mod tests {
         // Runde 5, Teil F: lokale Ersatz-Spezifikation (Plan-Modus an,
         // `/plan show|list|open`; `/plan edit` wartet als lokaler Abfang).
         ("plan", "immediate", ""),
+        ("assistant", "immediate", ""),
         (
             "plugins",
             "immediate",
             "install=deferred,activate=deferred,uninstall=deferred",
         ),
+        ("proactive", "immediate", ""),
         ("provider", "immediate", "test=deferred"),
         ("provider-concurrency", "immediate", ""),
         ("ps", "immediate", ""),

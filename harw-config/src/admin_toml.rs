@@ -41,8 +41,8 @@ pub struct AdminSection {
     /// Mandant neu enrollter Geräte. Standard `mobile`.
     #[serde(default = "default_tenant")]
     pub tenant: String,
-    /// Startet das Gateway nach einer Freigabe neu (`systemctl --user restart`),
-    /// damit der neue Schlüssel-Pin wirkt. Standard `false`.
+    /// Ohne Wirkung, bleibt nur für bestehende Konfigurationen gültig. Das Gateway
+    /// wird nach einer Freigabe nicht mehr automatisch neu gestartet.
     #[serde(default)]
     pub restart_gateway: bool,
     /// Name der systemd-User-Unit des Gateways. Standard `harw-gateway.service`.

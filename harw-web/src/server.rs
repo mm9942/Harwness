@@ -710,6 +710,20 @@ async fn handle(
             }),
         )),
         RouteDecision::Execute { route, caller_tier } => {
+            let is_assistant = route.operation_name() == crate::assistant::OPERATION;
+            let is_projects = route.operation_name() == crate::projects::OPERATION;
+            let browser_headers = if is_assistant || is_projects {
+                if request.uri().query().is_some() {
+                    return Ok(forbidden_response(if is_projects {
+                        "projects_origin"
+                    } else {
+                        "assistant_origin"
+                    }));
+                }
+                Some(request.headers().clone())
+            } else {
+                None
+            };
             let args = match read_json_body(request, MAX_BODY_BYTES, BODY_READ_TIMEOUT).await {
                 Ok(value) => value,
                 Err(response) => return Ok(response),
@@ -724,6 +738,44 @@ async fn handle(
                 Ok(ctx) => ctx,
                 Err(response) => return Ok(response),
             };
+            if is_projects && let Some(headers) = &browser_headers {
+                let Some(http) = ctx.service::<crate::projects::ProjectsHttp>() else {
+                    return Ok(json_response(
+                        StatusCode::NOT_IMPLEMENTED,
+                        &serde_json::json!({"error":"projects_unsupported"}),
+                    ));
+                };
+                if !http.bind(headers) {
+                    return Ok(forbidden_response("projects_origin"));
+                }
+                // Project names never reach the event stream or a cache.
+                let mut response = op_result_response(route.invoke(&ctx, args).await);
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+                return Ok(response);
+            }
+            if let Some(headers) = browser_headers {
+                let (Some(http), Some(identity)) =
+                    (ctx.service::<crate::assistant::AssistantHttp>(), resolved)
+                else {
+                    return Ok(json_response(
+                        StatusCode::NOT_IMPLEMENTED,
+                        &serde_json::json!({"error":"assistant_unsupported"}),
+                    ));
+                };
+                if !http.bind(&headers, peer, identity.principal_id(), ctx.tenant()) {
+                    return Ok(forbidden_response("assistant_origin"));
+                }
+                // Private Assistant access must never produce a global SSE
+                // activity signal or a cacheable response.
+                let mut response = op_result_response(route.invoke(&ctx, args).await);
+                http.finish(response.headers_mut());
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+                return Ok(response);
+            }
             let operation_name = route.operation_name().to_owned();
             let result = route.invoke(&ctx, args).await;
             let ok = result.is_ok();

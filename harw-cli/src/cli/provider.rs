@@ -137,7 +137,13 @@ mod tests {
     #[test]
     fn add_known_parses_default_api_key() -> TestResult {
         let a = action(&["harw", "provider", "add-known", "anthropic"])?;
-        let ProviderAction::AddKnown { catalog_id, auth_kind, name, key_stdin } = a else {
+        let ProviderAction::AddKnown {
+            catalog_id,
+            auth_kind,
+            name,
+            key_stdin,
+        } = a
+        else {
             return Err(TestError::Unexpected(String::from("erwartete add-known")));
         };
         assert_eq!(catalog_id, "anthropic");
@@ -150,10 +156,23 @@ mod tests {
     #[test]
     fn add_known_parses_oauth_and_name() -> TestResult {
         let a = action(&[
-            "harw", "provider", "add-known", "anthropic", "--auth-kind", "oauth", "--name",
-            "claude-sub", "--key-stdin",
+            "harw",
+            "provider",
+            "add-known",
+            "anthropic",
+            "--auth-kind",
+            "oauth",
+            "--name",
+            "claude-sub",
+            "--key-stdin",
         ])?;
-        let ProviderAction::AddKnown { auth_kind, name, key_stdin, .. } = a else {
+        let ProviderAction::AddKnown {
+            auth_kind,
+            name,
+            key_stdin,
+            ..
+        } = a
+        else {
             return Err(TestError::Unexpected(String::from("erwartete add-known")));
         };
         assert_eq!(auth_kind, ProviderAuthKindArg::Oauth);
@@ -165,7 +184,12 @@ mod tests {
     #[test]
     fn add_known_rejects_base_url_flag() -> TestResult {
         let r = Cli::try_parse_from([
-            "harw", "provider", "add-known", "anthropic", "--base-url", "https://x.example.test",
+            "harw",
+            "provider",
+            "add-known",
+            "anthropic",
+            "--base-url",
+            "https://x.example.test",
         ]);
         assert!(r.is_err());
         Ok(())
@@ -174,8 +198,15 @@ mod tests {
     #[test]
     fn add_known_rejects_api_and_auth_flags() -> TestResult {
         assert!(
-            Cli::try_parse_from(["harw", "provider", "add-known", "openai", "--api", "openai-chat"])
-                .is_err()
+            Cli::try_parse_from([
+                "harw",
+                "provider",
+                "add-known",
+                "openai",
+                "--api",
+                "openai-chat"
+            ])
+            .is_err()
         );
         assert!(
             Cli::try_parse_from(["harw", "provider", "add-known", "openai", "--auth", "env:X"])
@@ -186,7 +217,14 @@ mod tests {
 
     #[test]
     fn add_known_has_no_key_argument() -> TestResult {
-        let r = Cli::try_parse_from(["harw", "provider", "add-known", "anthropic", "--key", "sk-test-FAKE"]);
+        let r = Cli::try_parse_from([
+            "harw",
+            "provider",
+            "add-known",
+            "anthropic",
+            "--key",
+            "sk-test-FAKE",
+        ]);
         assert!(r.is_err());
         Ok(())
     }

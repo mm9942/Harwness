@@ -479,6 +479,7 @@ pub fn run(root: &Path, args: &LsArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "fsread.ls",
     description = "Lists a directory or entry inside the workspace like ls: -a/-A, -l (type, permissions, owner, size, mtime), -h, -R with max_depth, -S/-t/--sort, -r, --group-directories-first, -L. Use when you need names, sizes or timestamps of directory contents instead of running ls. Returns JSON {entries:[{path,name,type,...}], count, truncated}; output is bounded (default 200 entries, hard 5000) and sorted by name unless told otherwise. Never leaves the workspace and never follows symlinks out of it.",
+    model_description = "Lists workspace entries with optional metadata, sorting, recursion and symlink following. Default name order, 200 entries (max 5000). Symlinks may never leave the workspace.",
     permission = "read_workspace",
     parallel_safe,
     skill = "fsread-tools"

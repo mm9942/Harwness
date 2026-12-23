@@ -21,11 +21,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -35,6 +37,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,7 +50,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileSession
 
-private enum class ChatSettingsPage { Overview, Agents, Models }
+/** [Agents] is the UIA page, [ChatAgent] the agent that does the work. */
+private enum class ChatSettingsPage { Overview, Agents, ChatAgent, Models }
 
 internal data class ChatQuickChoice(
     val name: String? = null,
@@ -61,6 +65,8 @@ internal class ChatQuickPickers {
         private set
     var model by mutableStateOf(ChatQuickChoice())
         private set
+    /** How full the context is; null while unknown. */
+    var contextPercent by mutableStateOf<Int?>(null)
     private var showAgent: () -> Unit = {}
     private var showModel: () -> Unit = {}
 
@@ -71,20 +77,62 @@ internal class ChatQuickPickers {
         this.model = model
     }
 
+    var openSettings: (() -> Unit)? by mutableStateOf(null)
+
+    /** The agent of the chat, not its UIA. Null while unknown or not supported; the button is then hidden. */
+    var chatAgent by mutableStateOf<ChatQuickChoice?>(null)
+    var openChatAgent: (() -> Unit)? by mutableStateOf(null)
+
     fun openAgent() { if (agent.enabled) showAgent() }
     fun openModel() { if (model.enabled) showModel() }
 }
 
 @Composable
-internal fun ChatQuickPickerRow(pickers: ChatQuickPickers) {
-    Box(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth(0.5f).padding(end = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            ChatQuickPickerButton("UIA", pickers.agent, pickers::openAgent, Modifier.weight(1f))
-            ChatQuickPickerButton(stringResource(R.string.chat_quick_picker_model),
-                pickers.model, pickers::openModel, Modifier.weight(1f))
+internal fun ChatQuickPickerRow(pickers: ChatQuickPickers, local: Boolean) {
+    val chatAgent = pickers.chatAgent
+    val uiaButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton("UIA", pickers.agent, pickers::openAgent, modifier)
+    }
+    val agentButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton(
+            stringResource(R.string.agent_start_button), chatAgent ?: ChatQuickChoice(),
+            { pickers.openChatAgent?.invoke() }, modifier,
+        )
+    }
+    val modelButton: @Composable (Modifier) -> Unit = { modifier ->
+        ChatQuickPickerButton(stringResource(R.string.chat_quick_picker_model),
+            pickers.model, pickers::openModel, modifier)
+    }
+    val settingsButton: @Composable (Modifier) -> Unit = { modifier ->
+        val open = pickers.openSettings
+        ChatQuickPickerButton(
+            stringResource(R.string.chat_quick_picker_settings),
+            ChatQuickChoice(
+                pickers.contextPercent?.let { stringResource(R.string.chat_budget_percent_short, it.toString()) },
+                enabled = open != null,
+            ),
+            { open?.invoke() }, modifier,
+        )
+    }
+    val spacing = Arrangement.spacedBy(6.dp)
+    if (local && chatAgent != null) {
+        // Four buttons in one row would cut off every name.
+        Column(Modifier.fillMaxWidth(), verticalArrangement = spacing) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+                uiaButton(Modifier.weight(1f))
+                agentButton(Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+                modelButton(Modifier.weight(1f))
+                settingsButton(Modifier.weight(1f))
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+            if (local) uiaButton(Modifier.weight(1f))
+            if (chatAgent != null) agentButton(Modifier.weight(1f))
+            modelButton(Modifier.weight(1f))
+            settingsButton(Modifier.weight(1f))
         }
     }
 }
@@ -146,8 +194,26 @@ internal fun SessionChatSettings(
     archiveMenu: ChatArchiveMenuEntry,
     onAgentChanged: () -> Unit,
 ) {
+    // Outside the key: an uncertain result must stay visible after a reconnect.
+    val budget = rememberChatBudgetState(connection, sessionId)
+    LaunchedEffect(budget, state.online, state.generation) {
+        budget.connectionChanged(state.online, state.generation)
+    }
+    val server = (LocalContext.current.applicationContext as? HarwApplication)?.existingConnection
+    val handOff = if (state.local) remember(sessionId) { HandOffDesk.of(sessionId) } else null
+    var handOffOpen by remember(sessionId) { mutableStateOf(false) }
+    if (handOff != null) {
+        DisposableEffect(sessionId) { onDispose { HandOffDesk.release(sessionId) } }
+        // No navigation leads from here to a server chat, so the result only names it.
+        if (handOffOpen && server != null) {
+            HandOffDialog(server, handOff, onOpenChat = null, onDismiss = { handOffOpen = false })
+        }
+    }
     key(connection, sessionId, sessionHomeScope(state), state.generation) {
-        ScopedChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu, onAgentChanged)
+        ScopedChatSettings(
+            state, window, sessionId, session, connection, budget, agentVersion, archiveMenu,
+            server, handOff, onHandOff = { handOffOpen = true }, onAgentChanged = onAgentChanged,
+        )
     }
 }
 
@@ -159,17 +225,18 @@ private fun ScopedChatSettings(
     sessionId: String,
     session: MobileSession?,
     connection: HarwConnection,
+    budget: ChatBudgetState,
     agentVersion: Int,
     archiveMenu: ChatArchiveMenuEntry,
+    server: HarwConnection?,
+    handOff: HandOffState?,
+    onHandOff: () -> Unit,
     onAgentChanged: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val chatWindow = state.windows[sessionId]
     val generation = chatWindow?.generation?.takeIf { state.online && it == state.generation }
     val active = generation != null && chatWindow?.snapshot?.online == true
-    val ownerStatusTarget = remember(
-        connection, sessionId, state.profile, state.deviceNodeId, state.activeRoute, state.sessionResetEpoch, generation, active,
-    ) { if (active) connection.ownerStatusTarget(sessionId) else null }
     val chatVisionScope = sessionHomeScope(state)
     val chatVisionOverrides = remember(ctx) { ChatVisionOverrides(ctx) }
     val chatVisionKey = chatVisionOverrides.key(chatVisionScope, sessionId)
@@ -208,7 +275,18 @@ private fun ScopedChatSettings(
     val deviceVisionState = deviceVision?.state?.collectAsState()?.value
     val localVisionReady = deviceVisionState?.online == true
     var page by remember { mutableStateOf<ChatSettingsPage?>(null) }
+    val ownerStatusTarget = remember(
+        connection, sessionId, state.profile, state.deviceNodeId, state.activeRoute,
+        state.sessionResetEpoch, generation, active, chatWindow?.snapshot?.sessionId,
+        chatWindow?.snapshot?.approvalVisit, page,
+    ) {
+        if (active && page == ChatSettingsPage.Overview) connection.ownerStatusTarget(sessionId)
+        else null
+    }
+    val openOverview = remember { { page = ChatSettingsPage.Overview } }
     var localModelRefresh by remember { mutableIntStateOf(0) }
+    // Both only increase, so the sum changes with either a new model or a new UIA of this chat.
+    val localModelKey = localModelRefresh + agentVersion
     val pickerProject = window.projectKey
     val currentPickerTarget = {
         val latest = connection.state.value
@@ -220,10 +298,11 @@ private fun ScopedChatSettings(
     val localAgent = if (state.local) {
         rememberChatAgentControl(sessionId, window.projectKey, agentVersion, currentPickerTarget, onAgentChanged)
     } else null
-    val localModelLabel = if (state.local) rememberLocalModelLabel(localModelRefresh).value else null
+    val localModelLabel = if (state.local) rememberLocalModelLabel(localModelKey, sessionId = sessionId).value else null
     val sessionCatalog = state.manage.catalog?.takeIf { state.manage.catalogSessionId == sessionId }
+    val placeholder = stringResource(R.string.live_chat_model)
     val cloudModelLabel = modelChipLabel(session?.model, sessionCatalog?.liveModel, sessionCatalog?.liveProvider)
-    val modelBlock = if (state.local) null else modelChipBlock(state.manage.support, active)
+    val modelBlock = if (state.local) null else modelChipBlock(state.manage.support, active)?.let { stringResource(it) }
     val openAgents = {
         if (currentPickerTarget() && localAgent?.canChoose == true) page = ChatSettingsPage.Agents
     }
@@ -239,24 +318,61 @@ private fun ScopedChatSettings(
         if (state.local) R.string.chat_quick_picker_uia_unavailable else R.string.chat_quick_picker_uia_local_only,
     )
     val blockedModel = stringResource(R.string.chat_quick_picker_model_unavailable)
+    val visit = state.overviewVisit()
+    val scope = rememberCoroutineScope()
+    val agentChoice = rememberAgentChoice(connection, visit, page != null)
+    val agentStatus = remember(agentChoice.offer, agentChoice.loadError, sessionId) {
+        agentChoiceStatus(agentChoice.offer, agentChoice.loadError, sessionId)
+    }
+    val chosenAgent = selectedAgent(agentChoice.offer, sessionId)
+    val standardAgent = stringResource(R.string.agent_start_standard)
+    // Null also hides the button on hosts without a choice.
+    val quickAgent = when (agentStatus) {
+        is AgentChoiceStatus.Ready -> ChatQuickChoice(agentStatus.selected ?: standardAgent, enabled = true)
+        is AgentChoiceStatus.Failed -> ChatQuickChoice(enabled = true)
+        else -> null
+    }
+    val openChatAgent = remember { { page = ChatSettingsPage.ChatAgent } }
+    val onDevice = rememberRunsOnDevice(state.local, sessionId, localModelKey)
+    val serverState = server?.state?.collectAsState()?.value
+    val handOffEntry: @Composable () -> Unit = {
+        if (handOff != null) {
+            if (onDevice == true) AgentStartNote(stringResource(R.string.agent_start_on_device))
+            HandOffButton(serverState, handOff) {
+                page = null
+                onHandOff()
+            }
+        }
+    }
     SideEffect {
+        archiveMenu.quickPickers.openSettings = openOverview
+        archiveMenu.quickPickers.chatAgent = quickAgent
+        archiveMenu.quickPickers.openChatAgent = openChatAgent.takeIf { quickAgent != null }
+        archiveMenu.quickPickers.contextPercent =
+            contextFillPercent(currentTurnContext(state, sessionId), budget.data?.windowTokens)
         archiveMenu.quickPickers.publish(
             ChatQuickChoice(localAgent?.selectedName, localAgent?.canChoose == true, blockedAgent),
-            ChatQuickChoice((localModelLabel ?: cloudModelLabel).takeUnless { it == "Modell" },
+            ChatQuickChoice((localModelLabel ?: cloudModelLabel).takeUnless { it == placeholder },
                 modelBlock == null, modelBlock ?: blockedModel),
             openAgents, openModels,
         )
     }
     DisposableEffect(archiveMenu.quickPickers) {
-        onDispose { archiveMenu.quickPickers.publish(ChatQuickChoice(), ChatQuickChoice(), {}, {}) }
+        onDispose {
+            archiveMenu.quickPickers.openSettings = null
+            archiveMenu.quickPickers.chatAgent = null
+            archiveMenu.quickPickers.openChatAgent = null
+            archiveMenu.quickPickers.contextPercent = null
+            archiveMenu.quickPickers.publish(ChatQuickChoice(), ChatQuickChoice(), {}, {})
+        }
     }
     // Keep launcher and download completion alive when the settings sheet is hidden.
     val localVisionHint = if (state.local) {
-        rememberLocalVisionHint(window.draft(sessionId).images.isNotEmpty(), localModelRefresh) { localModelRefresh++ }
+        rememberLocalVisionHint(window.draft(ChatFileSlot(ChatFileOwner.of(state), sessionId)).images.isNotEmpty(), localModelKey, sessionId = sessionId) { localModelRefresh++ }
     } else null
 
     IconButton(onClick = { page = ChatSettingsPage.Overview }) {
-        Icon(Icons.Outlined.Tune, contentDescription = "Chat-Einstellungen")
+        Icon(Icons.Outlined.Tune, contentDescription = stringResource(R.string.chat_screen_settings))
     }
     if (page != null) {
         ModalBottomSheet(
@@ -269,29 +385,64 @@ private fun ScopedChatSettings(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Chat-Einstellungen", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text("Übersicht") }
+                    Text(stringResource(R.string.chat_screen_settings), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
                 }
-                if (state.local) LocalModelSheet(onChanged = { localModelRefresh++ }, canChange = canChangeModel)
+                if (state.local) LocalModelSheet(onChanged = { localModelRefresh++ }, canChange = canChangeModel, sessionId = sessionId)
                 else ModelSwitchSheet(state, connection, sessionId, active, canChange = canChangeModel)
             } else if (page == ChatSettingsPage.Agents) {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("UIA", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text("Übersicht") }
+                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
                     }
                     if (localAgent?.canChoose == true) localAgent.choices { page = null }
+                }
+            } else if (page == ChatSettingsPage.ChatAgent) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.agent_start_of_chat), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
+                    }
+                    AgentStartNote(stringResource(R.string.agent_start_of_chat_note))
+                    if (onDevice == true) handOffEntry()
+                    if (visit == null) {
+                        StatusMessage(stringResource(
+                            if (state.local) R.string.overview_offline_local else R.string.overview_offline_gateway,
+                        ))
+                    } else {
+                        if (agentChoice.selecting) StatusMessage(stringResource(R.string.agent_start_changing))
+                        agentChoice.notice?.let { AgentChoiceNoticeMessage(it) }
+                        // The list stays visible, but it may be older than the last choice.
+                        if (agentStatus !is AgentChoiceStatus.Failed) agentChoice.loadError?.let {
+                            StatusMessage(it, error = true)
+                            TextButton(onClick = agentChoice::reload) { Text(stringResource(R.string.agent_start_retry)) }
+                        }
+                        val canSelect = !agentChoice.selecting && agentStatus != AgentChoiceStatus.Unsupported
+                        AgentChoiceList(
+                            status = agentStatus,
+                            selected = chosenAgent,
+                            enabled = canSelect && onDevice != true,
+                            // Also with a model of this phone, so that an earlier choice can be taken back.
+                            standardEnabled = canSelect,
+                            onRetry = agentChoice::reload,
+                            onSelect = { if (currentPickerTarget()) agentChoice.select(scope, connection, sessionId, it) },
+                        )
+                    }
                 }
             } else {
                 Column(
                     Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text("Chat-Einstellungen", style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.chat_screen_settings), style = MaterialTheme.typography.titleLarge)
                     if (state.local) {
                         AssistChip(
                             onClick = openModels,
-                            label = { Text(localModelLabel ?: "Modell", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            label = { Text(localModelLabel ?: placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         )
                         if (localAgent?.canChoose == true) {
                             AssistChip(
@@ -301,13 +452,14 @@ private fun ScopedChatSettings(
                             )
                         }
                         localVisionHint?.invoke()
+                        LocalChatVisionPolicy(sessionId, canChangeModel)
                     } else if (state.manage.support != null) {
                         AssistChip(
                             onClick = openModels,
                             enabled = modelBlock == null,
                             label = {
                                 Text(
-                                    cloudModelLabel,
+                                    cloudModelLabel ?: placeholder,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
                             },
@@ -317,18 +469,51 @@ private fun ScopedChatSettings(
                         }
                     }
                     HorizontalDivider()
+                    Text(stringResource(R.string.agent_start_of_chat), style = MaterialTheme.typography.titleSmall)
+                    OutlinedButton(
+                        onClick = openChatAgent,
+                        enabled = visit != null && agentStatus != AgentChoiceStatus.Unsupported,
+                    ) {
+                        Text(
+                            when {
+                                visit == null -> stringResource(R.string.agent_start_button)
+                                agentStatus == AgentChoiceStatus.Loading -> stringResource(R.string.agent_start_loading)
+                                agentStatus is AgentChoiceStatus.Ready || agentStatus == AgentChoiceStatus.Empty ->
+                                    chosenAgent ?: standardAgent
+                                else -> stringResource(R.string.agent_start_button)
+                            },
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    when {
+                        visit == null -> AgentStartNote(stringResource(
+                            if (state.local) R.string.overview_offline_local else R.string.overview_offline_gateway,
+                        ))
+                        agentStatus == AgentChoiceStatus.Unsupported ->
+                            AgentStartNote(stringResource(R.string.agent_start_unsupported))
+                        agentStatus is AgentChoiceStatus.Failed -> AgentStartNote(agentStatus.text)
+                    }
+                    AgentStartNote(stringResource(R.string.agent_start_of_chat_note))
+                    handOffEntry()
+                    HorizontalDivider()
+                    ChatContextBudgetPanel(connection, state, sessionId, budget, active) {
+                        page == ChatSettingsPage.Overview && currentPickerTarget()
+                    }
+                    HorizontalDivider()
                     TextButton(onClick = {
                         if (currentPickerTarget()) {
                             page = null
                             requestedVisionFallback = null
                             visionDialog = visionMode
                         }
-                    }) { Text("Bildbeschreibung · ${visionMode.visionDisplayName()}") }
+                    }) { Text(stringResource(R.string.chat_screen_image_description, visionMode.visionDisplayName())) }
+                    Text(stringResource(R.string.image_tool_separate_note),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (chatVisionKey != null) {
                         TextButton(onClick = {
                             page = null
                             visionPolicyOpen = true
-                        }) { Text("Bildmodus für diesen Chat") }
+                        }) { Text(stringResource(R.string.chat_screen_image_mode_for_chat)) }
                     }
                     TextButton(
                         enabled = active && chatVisionScope != null,
@@ -336,11 +521,16 @@ private fun ScopedChatSettings(
                             page = null
                             if (isCurrentImageEditChat()) apiImageEditOpen = true
                         },
-                    ) { Text("Bild bearbeiten · Geräte-API") }
+                    ) { Text(stringResource(R.string.chat_screen_edit_image_device_api)) }
+                    SessionBoardAction(connection, state, sessionId, pickerProject) {
+                        page == ChatSettingsPage.Overview && currentPickerTarget()
+                    }
                     if (ownerStatusTarget != null) {
                         HorizontalDivider()
                         key(ownerStatusTarget) {
-                            OwnerStatusAction(ownerStatusTarget, connection) { window.sessionId == sessionId }
+                            OwnerStatusAction(ownerStatusTarget, connection) {
+                                window.sessionId == sessionId && page == ChatSettingsPage.Overview
+                            }
                         }
                     }
                     if (archiveMenu.available) {
@@ -371,15 +561,20 @@ private fun ScopedChatSettings(
         )
     }
     when (visionDialog) {
-        VisionDescriptionMode.Api -> ApiVisionDialog(
-            isCurrent = { visionDialog == VisionDescriptionMode.Api && currentPickerTarget() },
-            onClose = { visionDialog = null },
-            onUseLocal = {
-                requestedVisionFallback = null
-                visionDialog = VisionDescriptionMode.Local
-            },
-            fallbackInvite = requestedVisionFallback,
-        )
+        VisionDescriptionMode.Api -> {
+            // Server chats pass null: that model runs on the server and this phone has no route to it.
+            val chatModel = rememberChatVisionModel(sessionId, state.local)
+            if (chatModel != null) ApiVisionDialog(
+                isCurrent = { visionDialog == VisionDescriptionMode.Api && currentPickerTarget() },
+                onClose = { visionDialog = null },
+                onUseLocal = {
+                    requestedVisionFallback = null
+                    visionDialog = VisionDescriptionMode.Local
+                },
+                fallbackInvite = requestedVisionFallback,
+                preferred = chatModel.selection,
+            )
+        }
         VisionDescriptionMode.Local -> {
             if (deviceVision != null && localVisionReady) {
                 key(deviceVisionState?.generation) {
@@ -393,14 +588,14 @@ private fun ScopedChatSettings(
             } else {
                 AlertDialog(
                     onDismissRequest = { visionDialog = null },
-                    title = { Text("Lokale Modellanalyse nicht bereit") },
+                    title = { Text(stringResource(R.string.chat_screen_local_analysis_unavailable_title)) },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Der lokale Modellbetrieb ist nicht verbunden. Harw startet ihn nicht automatisch.")
+                            Text(stringResource(R.string.chat_screen_local_analysis_unavailable_body))
                             LocalVisionApiAlternative(openConfiguredVisionApi, openManualVisionApi)
                         }
                     },
-                    confirmButton = { TextButton(onClick = { visionDialog = null }) { Text("Schließen") } },
+                    confirmButton = { TextButton(onClick = { visionDialog = null }) { Text(stringResource(R.string.chat_screen_close)) } },
                 )
             }
         }
@@ -409,4 +604,84 @@ private fun ScopedChatSettings(
     if (active && apiImageEditOpen && chatVisionScope != null) {
         ApiImageEditDialog(isCurrentChat = isCurrentImageEditChat, onClose = { apiImageEditOpen = false })
     }
+}
+
+/** The actual GGUF chat input mode, not the separate manual description tool. */
+@Composable
+private fun LocalChatVisionPolicy(sessionId: String, canChange: () -> Boolean) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var reload by remember(sessionId) { mutableIntStateOf(0) }
+    var busy by remember(sessionId) { mutableStateOf(false) }
+    var error by remember(sessionId) { mutableStateOf<String?>(null) }
+    val direct by androidx.compose.runtime.produceState<Boolean?>(null, sessionId, reload) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                uniffi.harw_mobile_ffi.ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context))
+                    .chatDirectVision(sessionId)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = e.message ?: context.getString(R.string.chat_screen_image_mode_read_failed)
+                null
+            }
+        }
+    }
+    Text(stringResource(R.string.chat_screen_gguf_image_input), style = MaterialTheme.typography.titleSmall)
+    TextButton(enabled = !busy && direct != null && canChange(), onClick = {
+        val next = !(direct ?: return@TextButton)
+        if (!canChange()) return@TextButton
+        scope.launch {
+            busy = true
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    uniffi.harw_mobile_ffi.ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context))
+                        .setChatDirectVision(sessionId, next)
+                }
+                error = null
+                reload++
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                error = e.message ?: context.getString(R.string.chat_screen_image_mode_save_failed)
+            } finally {
+                busy = false
+            }
+        }
+    }) {
+        Text(when (direct) {
+            true -> stringResource(R.string.chat_screen_direct_multimodal_switch)
+            false -> stringResource(R.string.chat_screen_local_description_switch)
+            null -> stringResource(R.string.chat_screen_image_mode_reading)
+        })
+    }
+    Text(stringResource(R.string.image_tool_gguf_mode_note),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+}
+
+/** The phone chat's own API model for the description tool. No selection for a server chat or a GGUF model. */
+private class ChatVisionModel(val selection: Pair<String, String>?)
+
+/** Null while reading, so the dialog never opens with a preselection that changes afterwards. */
+@Composable
+private fun rememberChatVisionModel(sessionId: String, local: Boolean): ChatVisionModel? {
+    val context = LocalContext.current
+    val model by androidx.compose.runtime.produceState<ChatVisionModel?>(
+        if (local) null else ChatVisionModel(null), sessionId, local,
+    ) {
+        if (local) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val (provider, id) = uniffi.harw_mobile_ffi.ProviderStore(
+                        context.filesDir.path, AndroidPlatformKeystore(context),
+                    ).use { effectiveLocalModel(it, sessionId) }
+                    ChatVisionModel(if (provider != null && id != null && provider != "local-gguf") provider to id else null)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    // Without a readable chat model the saved default applies.
+                    ChatVisionModel(null)
+                }
+            }
+        }
+    }
+    return model
 }

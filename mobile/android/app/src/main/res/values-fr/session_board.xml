@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_board_action">Consulter les états partagés de l’objectif, du plan et du Kanban</string>
+    <string name="session_board_title">État de la session</string>
+    <string name="session_board_reading">Vérification des droits…</string>
+    <string name="session_board_unavailable">État indisponible pour cette session.</string>
+    <string name="session_board_scope">Seuls les éléments explicitement partagés sont affichés. Cette vue se ferme au bout d’une minute au plus.</string>
+    <string name="session_board_goal">Objectif %1$s · Révision %2$s</string>
+    <string name="session_board_plan">Plan %1$s · Révision %2$s</string>
+    <string name="session_board_kanban">Kanban %1$s · Révision %2$s</string>
+    <string name="session_board_counts">%1$s au total · %2$s terminés · %3$s bloqués</string>
+    <string name="session_board_total_only">%1$s au total · États individuels indisponibles</string>
+    <string name="session_board_draft">Brouillon</string>
+    <string name="session_board_active">Actif</string>
+    <string name="session_board_blocked">Bloqué</string>
+    <string name="session_board_achieved">Atteint</string>
+    <string name="session_board_abandoned">Abandonné</string>
+    <string name="session_board_superseded">Remplacé</string>
+</resources>

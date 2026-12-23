@@ -22,6 +22,7 @@
 //! focus_jobs = "alt+j"
 //! focus_finished = "alt+f"
 //! toggle_live_detail = "alt+l"
+//! toggle_assistant = "alt+a"
 //! end_host_mode = []
 //! ```
 //!
@@ -37,6 +38,13 @@
 //! diesen Chord — die Datei bleibt gültig. Mit leerem Composer gilt `Alt+F`
 //! als `focus_finished`; enthält der fokussierte Composer Text, bleibt
 //! `Alt+F` dort „Wort vorwärts“.
+//!
+//! Assistent: `toggle_assistant` (Standard `Alt+A`) öffnet die Fläche des
+//! persönlichen Assistenten neben dem Chat und wechselt danach zwischen ihr
+//! und dem Chat; sie bleibt dabei offen. Die Voreinstellung weicht wie die
+//! drei Mission-Aktionen einer älteren Datei, die `alt+a` anders belegt.
+//! Fest (nicht umbelegbar) in der fokussierten Fläche: `Ctrl+Q` schließt
+//! sie, alle übrigen Tasten außer `Ctrl+C` gehören ihr.
 //!
 //! `scroll_panel_up`/`scroll_panel_down` (Standard `Ctrl+↑`/`Ctrl+↓`)
 //! scrollen ohne Fokuswechsel: bei offenem Dialog (Freigabe, sudo,
@@ -149,11 +157,14 @@ pub(crate) enum KeyAction {
     /// Open or close the detail view of the agent the LIVE window shows
     /// (default `Alt+L`; PL-97 C2).
     ToggleLiveDetail,
+    /// Open the personal Assistant pane, or switch between it and the
+    /// session chat (default `Alt+A`).
+    ToggleAssistant,
 }
 
 impl KeyAction {
     /// Alle Aktionen in fester Reihenfolge (auch Vorrang bei Gleichstand).
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::ToggleExplorer,
         Self::ToggleAgents,
         Self::CycleFocus,
@@ -176,6 +187,7 @@ impl KeyAction {
         Self::FocusJobs,
         Self::FocusFinished,
         Self::ToggleLiveDetail,
+        Self::ToggleAssistant,
     ];
 
     /// Name der Aktion in der Keybindings-Datei.
@@ -203,6 +215,7 @@ impl KeyAction {
             Self::FocusJobs => "focus_jobs",
             Self::FocusFinished => "focus_finished",
             Self::ToggleLiveDetail => "toggle_live_detail",
+            Self::ToggleAssistant => "toggle_assistant",
         }
     }
 
@@ -266,6 +279,10 @@ impl KeyAction {
                 "help.action.toggle_live_detail",
                 "LIVE agent: open/close details",
             ),
+            Self::ToggleAssistant => crate::i18n::tr(
+                "help.action.toggle_assistant",
+                "Open Assistant / switch to session chat",
+            ),
         }
     }
 
@@ -299,6 +316,7 @@ impl KeyAction {
             Self::FocusJobs => (KeyCode::Char('j'), KeyModifiers::ALT),
             Self::FocusFinished => (KeyCode::Char('f'), KeyModifiers::ALT),
             Self::ToggleLiveDetail => (KeyCode::Char('l'), KeyModifiers::ALT),
+            Self::ToggleAssistant => (KeyCode::Char('a'), KeyModifiers::ALT),
         };
         vec![KeyChord { code, modifiers }]
     }
@@ -308,13 +326,13 @@ impl KeyAction {
     /// `true` for actions whose default chords were added after keybinding
     /// files were already in use (PL-97 C2): a chord a file binds to another
     /// action wins over such a default, so an older file that uses
-    /// `alt+j`/`alt+f`/`alt+l` elsewhere stays valid. Chords set explicitly
+    /// `alt+j`/`alt+f`/`alt+l`/`alt+a` elsewhere stays valid. Chords set explicitly
     /// on both sides still conflict.
     #[must_use]
     pub(crate) fn default_yields(self) -> bool {
         matches!(
             self,
-            Self::FocusJobs | Self::FocusFinished | Self::ToggleLiveDetail
+            Self::FocusJobs | Self::FocusFinished | Self::ToggleLiveDetail | Self::ToggleAssistant
         )
     }
 }
@@ -708,7 +726,6 @@ impl Default for KeyBindings {
 
 impl KeyBindings {
     /// Chords einer Aktion (leer, wenn aufgehoben) — etwa für Hilfetexte.
-    #[cfg(test)]
     pub(crate) fn chords(&self, action: KeyAction) -> &[KeyChord] {
         self.bindings
             .get(&action)
@@ -1081,6 +1098,10 @@ mod tests {
                 event(KeyCode::Char('l'), KeyModifiers::ALT),
                 KeyAction::ToggleLiveDetail,
             ),
+            (
+                event(KeyCode::Char('a'), KeyModifiers::ALT),
+                KeyAction::ToggleAssistant,
+            ),
         ];
         for (key, expected) in cases {
             assert_eq!(bindings.action_for(&key), Some(expected), "{key:?}");
@@ -1236,6 +1257,32 @@ mod tests {
             Path::new("kb.toml"),
         ));
         assert_eq!(problems.len(), 1, "{problems:?}");
+        Ok(())
+    }
+
+    /// Dasselbe gilt für `alt+a` der Assistenten-Fläche.
+    #[test]
+    fn the_assistant_key_yields_to_old_files_and_is_rebindable() -> TestResult {
+        let old = KeyBindings::from_toml_str("show_help = \"alt+a\"\n", Path::new("kb.toml"))?;
+        assert_eq!(
+            old.action_for(&event(KeyCode::Char('a'), KeyModifiers::ALT)),
+            Some(KeyAction::ShowHelp)
+        );
+        assert!(old.chords(KeyAction::ToggleAssistant).is_empty());
+        let rebound = KeyBindings::from_toml_str(
+            "toggle_assistant = [\"F13\", \"alt+x\"]\n",
+            Path::new("kb.toml"),
+        )?;
+        for key in [
+            event(KeyCode::F(13), KeyModifiers::NONE),
+            event(KeyCode::Char('x'), KeyModifiers::ALT),
+        ] {
+            assert_eq!(rebound.action_for(&key), Some(KeyAction::ToggleAssistant));
+        }
+        assert_eq!(
+            rebound.action_for(&event(KeyCode::Char('a'), KeyModifiers::ALT)),
+            None
+        );
         Ok(())
     }
 

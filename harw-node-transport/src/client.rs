@@ -18,13 +18,14 @@ use tokio_rustls::TlsConnector;
 
 use crate::error::TransportError;
 use crate::handshake::{
-    AuthenticatedPeer, CHANNEL_BINDING_LEN, ClientFinish, ClientHandshake, HandshakePolicy,
-    Role, ServerHello, decode_server_accept, now_unix_ms,
+    AuthenticatedPeer, CHANNEL_BINDING_LEN, ClientFinish, ClientHandshake, HandshakePolicy, Role,
+    ServerHello, decode_server_accept, now_unix_ms,
 };
 use crate::identity::{LocalNode, NodeVerifier};
 use crate::owner_process_channel::{LiveOwnerProcessChannel, OwnerProcessChannelBinding};
 use crate::server::random_nonce;
 use crate::tls;
+use crate::transport_class::ObservedTransport;
 use crate::wire::{read_frame, write_frame};
 
 /// Boxed error of request bodies.
@@ -82,7 +83,8 @@ impl NodeTransportClient {
     /// `verifier` pins for it.
     ///
     /// # Errors
-    /// Connect, TLS, handshake or timeout failures.
+    /// Connect, TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect(
         addr: SocketAddr,
         local: &LocalNode,
@@ -102,7 +104,8 @@ impl NodeTransportClient {
     /// [`Self::connect`] with explicit options.
     ///
     /// # Errors
-    /// Connect, TLS, handshake or timeout failures.
+    /// Connect, TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect_with(
         addr: SocketAddr,
         local: &LocalNode,
@@ -113,7 +116,15 @@ impl NodeTransportClient {
         let work = async {
             let tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
-            Self::secure(tcp, local, expected_peer, verifier, &options.policy).await
+            Self::secure(
+                tcp,
+                local,
+                expected_peer,
+                verifier,
+                &options.policy,
+                ObservedTransport::REMOTE_TLS,
+            )
+            .await
         };
         let connected = tokio::time::timeout(options.handshake_timeout, work)
             .await
@@ -131,7 +142,8 @@ impl NodeTransportClient {
     /// handshake phase is bounded by `options.handshake_timeout`.
     ///
     /// # Errors
-    /// TLS, handshake or timeout failures.
+    /// TLS, handshake or timeout failures, or a connection below the
+    /// transport class `local` requires.
     pub async fn connect_over<I>(
         io: I,
         local: &LocalNode,
@@ -144,11 +156,48 @@ impl NodeTransportClient {
     {
         let connected = tokio::time::timeout(
             options.handshake_timeout,
-            Self::secure(io, local, expected_peer, verifier, &options.policy),
+            Self::secure(
+                io,
+                local,
+                expected_peer,
+                verifier,
+                &options.policy,
+                ObservedTransport::REMOTE_TLS,
+            ),
         )
         .await
         .map_err(|_| TransportError::HandshakeTimeout)??;
         Self::finish(connected).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "workload-ipc"))]
+    pub(crate) async fn secure_workload(
+        io: tokio::net::UnixStream,
+        local: &LocalNode,
+        expected_peer: &harw_types::NodeId,
+        verifier: &crate::TranscriptWrappedVerifier<crate::PinnedPeers>,
+        timeout: Duration,
+    ) -> Result<
+        (
+            AuthenticatedPeer,
+            tokio_rustls::client::TlsStream<tokio::net::UnixStream>,
+        ),
+        TransportError,
+    > {
+        let connected = tokio::time::timeout(
+            timeout,
+            Self::secure(
+                io,
+                local,
+                expected_peer,
+                verifier,
+                &HandshakePolicy::DEFAULT,
+                ObservedTransport::ENCRYPTED_IPC,
+            ),
+        )
+        .await
+        .map_err(|_| TransportError::HandshakeTimeout)??;
+        Ok((connected.peer, connected.stream))
     }
 
     async fn secure<I>(
@@ -157,6 +206,7 @@ impl NodeTransportClient {
         expected_peer: &harw_types::NodeId,
         verifier: &dyn NodeVerifier,
         policy: &HandshakePolicy,
+        observed: ObservedTransport,
     ) -> Result<ConnectedNode<I>, TransportError>
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -166,7 +216,13 @@ impl NodeTransportClient {
         let binding = tls::client_channel_binding(stream.get_ref().1)?;
         let (peer, peer_key_fingerprint) =
             client_handshake(&mut stream, binding, local, expected_peer, verifier, policy).await?;
-        Ok(ConnectedNode { peer, peer_key_fingerprint, stream })
+        // Every dial passes here before its first application byte.
+        local.admit_transport(observed)?;
+        Ok(ConnectedNode {
+            peer,
+            peer_key_fingerprint,
+            stream,
+        })
     }
 
     async fn finish<I>(connected: ConnectedNode<I>) -> Result<Self, TransportError>
@@ -174,12 +230,20 @@ impl NodeTransportClient {
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // Only the successful node handshake can reach this method.
-        let ConnectedNode { peer, peer_key_fingerprint, stream } = connected;
+        let ConnectedNode {
+            peer,
+            peer_key_fingerprint,
+            stream,
+        } = connected;
         let exporter = tls::client_owner_process_exporter(stream.get_ref().1)?;
         let (sender, connection) =
             hyper::client::conn::http1::handshake::<_, NodeBody>(TokioIo::new(stream)).await?;
-        let (live_channel, owner_process_channel) =
-            LiveOwnerProcessChannel::new(peer.clone(), exporter, Role::Client, peer_key_fingerprint);
+        let (live_channel, owner_process_channel) = LiveOwnerProcessChannel::new(
+            peer.clone(),
+            exporter,
+            Role::Client,
+            peer_key_fingerprint,
+        );
         let connection = tokio::spawn(async move {
             let _live_channel = live_channel;
             // `with_upgrades` is inert unless a request asks for an upgrade
@@ -202,13 +266,23 @@ impl NodeTransportClient {
         &self.peer
     }
 
+    /// The transport class of this connection. Only [`Self::connect_with`]
+    /// and [`Self::connect_over`] build a client, both over TLS plus the node
+    /// handshake.
+    #[must_use]
+    pub fn observed_transport(&self) -> ObservedTransport {
+        ObservedTransport::REMOTE_TLS
+    }
+
     /// A process-proof witness scoped to this exact authenticated HTTP
     /// connection, only with a sealed verifying-key witness. It expires on
     /// close and does not follow upgraded raw I/O.
     #[must_use]
     pub fn owner_process_channel_binding(&self) -> Option<OwnerProcessChannelBinding> {
         let binding = &self.owner_process_channel;
-        binding.verified_peer_key_fingerprint().map(|_| binding.clone())
+        binding
+            .verified_peer_key_fingerprint()
+            .map(|_| binding.clone())
     }
 
     /// Sends `request` and hands back the response plus the authenticated
@@ -264,7 +338,11 @@ where
     write_frame(stream, &hello.encode()).await?;
     let server_hello = ServerHello::decode(&read_frame(stream).await?)?;
     let (pending, peer_key_fingerprint) = handshake.on_server_hello_with_key_fingerprint(
-        &server_hello, binding, verifier, policy, now_unix_ms(),
+        &server_hello,
+        binding,
+        verifier,
+        policy,
+        now_unix_ms(),
     )?;
     let signature = local.signer.sign(&pending.signing_payload()).await?;
     write_frame(stream, &ClientFinish { signature }.encode()).await?;

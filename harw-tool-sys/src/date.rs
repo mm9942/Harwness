@@ -226,6 +226,7 @@ pub fn run(now: (i64, u32), args: &DateArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "sys.date",
     description = "Reports the current date and time (or a given Unix timestamp) like date: UTC or a fixed offset_minutes, a strftime-style format (%Y-%m-%d %H:%M:%S %z %Z %s %j %a %b and more; unknown specifiers are rejected) and epoch seconds. Use when you need the current time, a Unix timestamp or a formatted date instead of running date. Returns JSON {formatted, iso, epoch, weekday}. No time zone database: only UTC and fixed offsets. Read-only.",
+    model_description = "Reports current or given Unix time in UTC or a fixed offset with a strftime-style format (unknown specifiers rejected). No time zone database. Read-only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"

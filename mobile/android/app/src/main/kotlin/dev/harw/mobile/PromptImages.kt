@@ -54,10 +54,7 @@ import java.io.ByteArrayOutputStream
 import uniffi.harw_mobile_ffi.PromptImage
 import uniffi.harw_mobile_ffi.TranscriptEntry
 
-/** Wie viele Bilder die App an eine Nachricht haengt (Draht erlaubt 4; die Grenze haelt Platz im 1-MiB-Limit). */
-internal const val MaxPromptImages = Int.MAX_VALUE
-
-/** Hoechstgroesse eines Bildes nach dem Verkleinern; drei Bilder passen so unter die Draht-Grenze von 800 KiB Base64. */
+/** Hoechstgroesse eines einzelnen Bildes nach dem Verkleinern. Eine Hoechstzahl von Bildern gibt es in der App nicht. */
 private const val MaxImageBytes = 180_000
 private const val MaxSourceBytes = 40L * 1024 * 1024
 private val EdgeSteps = intArrayOf(1280, 1024, 800, 640, 512)
@@ -70,6 +67,17 @@ internal data class DraftImage(
     val bytes: Int,
     val freshlyPicked: Boolean = false,
 )
+
+/** What became of one picture the user picked for a draft. */
+internal enum class DraftImageAdd { Added, NoMemory, Refused }
+
+/** Encoded images of one draft may take at most a quarter of the heap. */
+internal fun promptImageBudget(maxMemory: Long = Runtime.getRuntime().maxMemory()): Long = maxMemory / 4
+
+/** Measures the Base64 text that is really held; [DraftImage.bytes] has different meanings by source. */
+internal fun fitsPromptImages(
+    images: List<DraftImage>, next: DraftImage, budget: Long = promptImageBudget(),
+): Boolean = images.sumOf { it.image.dataB64.length.toLong() } + next.image.dataB64.length <= budget
 
 /**
  * Liest ein Bild aus dem Foto-Picker, verkleinert es und kodiert es als JPEG-Base64.
@@ -197,7 +205,7 @@ internal fun DraftThumbnail(image: DraftImage, enabled: Boolean, onRemove: () ->
             modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(22.dp),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.Close, contentDescription = "${image.label} entfernen", Modifier.size(14.dp))
+                Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.vision_dialog_remove_attachment, image.label), Modifier.size(14.dp))
             }
         }
     }

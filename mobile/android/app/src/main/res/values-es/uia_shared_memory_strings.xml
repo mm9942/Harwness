@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_memory_title">Memoria compartida para asistentes elegidos</string>
+    <string name="shared_memory_intro">Solo los asistentes a los que des acceso aquí pueden usar una memoria compartida. Las memorias privadas, las conversaciones y las personalidades nunca se comparten así.</string>
+    <string name="shared_memory_empty">Aún no hay ninguna memoria compartida.</string>
+    <string name="shared_memory_new">Nueva memoria compartida</string>
+    <string name="shared_memory_id">Nombre de la memoria compartida</string>
+    <string name="shared_memory_exists">Este nombre ya existe.</string>
+    <string name="shared_memory_create_confirm">¿Crear la memoria compartida %1$s? Ningún asistente obtiene acceso con esto.</string>
+    <string name="shared_memory_counts">Entradas · %1$s\nPermisos de lectura activos · %2$s\nPermisos de escritura activos · %3$s</string>
+    <string name="shared_memory_open">Abrir entradas y accesos</string>
+    <string name="shared_memory_overview">Volver al resumen</string>
+    <string name="shared_memory_no_grants">Ningún asistente tiene acceso.</string>
+    <string name="shared_memory_recipient">Asistente · %1$s</string>
+    <string name="shared_memory_recipient_inactive">%1$s · no está activo ahora</string>
+    <string name="shared_memory_read">Lectura</string>
+    <string name="shared_memory_write">Escritura</string>
+    <string name="shared_memory_read_only_hint">La lectura no incluye la escritura. También abarca las entradas posteriores.</string>
+    <string name="shared_memory_write_only_hint">La escritura no incluye la lectura. Las entradas nuevas llevan el ID del asistente.</string>
+    <string name="shared_memory_purpose">Finalidad · %1$s</string>
+    <string name="shared_memory_purpose_conversation">Conversaciones</string>
+    <string name="shared_memory_purpose_lessons">Lecciones aprendidas</string>
+    <string name="shared_memory_route">Procesado por · %1$s / %2$s</string>
+    <string name="shared_memory_route_unknown">Modelo de procesamiento desconocido. Ahora no se puede dar permiso de lectura.</string>
+    <string name="shared_memory_days">Días de validez · %1$s</string>
+    <string name="shared_memory_no_end">Válido hasta que lo retires</string>
+    <string name="shared_memory_expires">Caduca el %1$s</string>
+    <string name="shared_memory_grant">Dar acceso a %1$s</string>
+    <string name="shared_memory_no_recipients">No se puede elegir ningún asistente.</string>
+    <string name="shared_memory_state">%1$s · revisión del permiso %2$s</string>
+    <string name="shared_memory_active">Activo</string>
+    <string name="shared_memory_expired">Caducado</string>
+    <string name="shared_memory_paused">Asistente en pausa</string>
+    <string name="shared_memory_unavailable">Asistente no disponible</string>
+    <string name="shared_memory_model_changed">El asistente usa ahora otro modelo</string>
+    <string name="shared_memory_preview">Comprueba exactamente qué se comparte</string>
+    <string name="shared_memory_replaces">Sustituye el acceso actual, revisión %1$s.</string>
+    <string name="shared_memory_entries">Entradas</string>
+    <string name="shared_memory_records_read">Entradas que este asistente puede leer</string>
+    <string name="shared_memory_records_write">Entradas existentes que este permiso no deja leer al asistente</string>
+    <string name="shared_memory_records_none">La memoria compartida aún no tiene entradas.</string>
+    <string name="shared_memory_record">%1$s · revisión %2$s</string>
+    <string name="shared_memory_author">Escrito por %1$s · %2$s · %3$s</string>
+    <string name="shared_memory_withdraw">Retirar el acceso</string>
+    <string name="shared_memory_withdraw_confirm">¿Retirar este acceso? La próxima consulta y la próxima escritura quedan bloqueadas.</string>
+</resources>

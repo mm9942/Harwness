@@ -1,9 +1,7 @@
-//! Netzisolation für [`harw_dod_warden::NetworkIsolator`]: Zielauflösung
-//! ([`NftNetworkIsolator`]), ein austauschbarer Transport für nftables
-//! ([`NetfilterBackend`], PL-100 Entscheidung O10) mit dem `nft`-Kindprozess
-//! als heutigem Backend ([`NftCommandBackend`]) und der abgeschaltete
-//! Isolator ([`DisabledNetworkIsolator`]), solange die Policy keine
-//! Netzaktion erlaubt.
+//! [`NativeNetworkIsolator`] setzt signierte Kernelziele direkt über
+//! `harw_dod_nft` durch. Solange die Policy keine Netzaktion erlaubt,
+//! verwendet der Warden [`DisabledNetworkIsolator`].
+//! Das frühere Kommando-Backend bleibt für Tests und Rustdoc verfügbar.
 //!
 //! # Entscheidung O10: Bewertung der Rust-nftables-Crates (2026-11-08)
 //! O10 verlangt nftables „über eine Rust-Crate statt des `nft`-Subprozesses“,
@@ -26,19 +24,11 @@
 //! | `nftables-nl` | 0.2.0 (2026-11-05) | MIT | reines Rust, schreibt nur Tabellen/Ketten, keine Regeln; drei Tage alt |
 //! | `crabtables` | 0.1.0 (2026-10-24) | MIT OR Apache-2.0 | reines Rust, kennt `socket cgroupv2`; aber 35 Downloads, rund 32 000 Zeilen für den TCB-Review, eigenes `unsafe` samt libc-FFI, zieht `netlink-sys` 0.9 (`*-sys`-Name, neu in der Hülle) und verlangt `libc` ≥ 0.2.191 (Workspace-Lock: 0.2.190) |
 //!
-//! **Ergebnis:** Keine Crate besteht heute das Review. Die einzige
-//! funktional passende (`crabtables`) ist zwei Wochen alt und für einen
-//! privilegierten Prozess nicht prüfbar groß. Deshalb bleibt der
-//! `nft`-Kindprozess das produktive Backend, jetzt hinter
-//! [`NetfilterBackend`], und es kommt **keine** nftables-Abhängigkeit hinzu.
-//! Ein späteres Netlink-Backend (eine gereifte Crate oder eine eigene,
-//! kleine Kodierung über `rustix` und `NETLINK_NETFILTER`) ersetzt nur
-//! [`NftCommandBackend`]: Eingabeprüfung, Zielauflösung und Fehlerbilder
-//! bleiben in [`NftNetworkIsolator`], der Sandbox-Bedarf wandert über
-//! [`SandboxNeeds`] mit. Der seccomp-Filter (Teil 2 von O10) ist davon
-//! unabhängig umgesetzt (`crate::seccomp`).
+//! Keine der geprüften Crates bestand das damalige Review.
+//! Die native Implementierung und das Kommando-Backend der Tests
+//! teilen sich die Zielprüfung in [`NftCgroupTarget::resolve`].
 //!
-//! # Der heutige Weg: `nft` als Kindprozess
+//! # Testbackend mit `nft` als Kindprozess
 //! [`NftCommandBackend`] ruft das System-Werkzeug `nft` per
 //! [`std::process::Command`] auf. `nft` kann eine cgroup-v2 direkt matchen
 //! (`socket cgroupv2 level N "<pfad>"`, Kernel ≥ 5.13, `nft` ≥ 0.9.4) — genau
@@ -128,20 +118,29 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(any(test, doc))]
 use std::time::Duration;
 
 use harw_dod_warden::{ActionAllowlist, NetworkIsolator, WardenError, WardenResult};
+#[cfg(any(test, doc))]
+use harw_dod_warden_proto::CgroupKernelId;
+use harw_dod_warden_proto::CgroupTarget;
 use harw_types::CgroupId;
 
 use crate::seccomp::AllowedSyscall;
 
+mod readback;
+
 /// Adressfamilie der eigenen nftables-Tabelle (IPv4 und IPv6 gemeinsam).
+#[cfg(any(test, doc))]
 pub const NFT_TABLE_FAMILY: &str = "inet";
 
 /// Name der eigenen nftables-Tabelle; keine andere Tabelle wird berührt.
+#[cfg(any(test, doc))]
 pub const NFT_TABLE_NAME: &str = "harw_warden";
 
 /// Vorgabepfad des `nft`-Binarys.
+#[cfg(any(test, doc))]
 pub const DEFAULT_NFT_BINARY: &str = "/usr/sbin/nft";
 
 /// Einhängepunkt der cgroup-v2-Hierarchie; `nft` erwartet cgroup-Pfade
@@ -159,24 +158,26 @@ pub const NETWORK_ACTION_KINDS: [&str; 2] = ["isolate-network", "lift-isolation"
 
 /// `std::process::Stdio::null()` öffnet diese Datei für Standard-Ein- und
 /// -Ausgabe des Kindprozesses.
+#[cfg(any(test, doc))]
 const DEV_NULL: &str = "/dev/null";
 
 /// Obergrenze für die geloggte `nft`-Fehlerausgabe in Zeichen.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const MAX_LOGGED_STDERR: usize = 2048;
 
 /// Obergrenze für die gelesene `nft`-Fehlerausgabe in Bytes.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const MAX_READ_STDERR: u64 = 16_384;
 
 /// Längste Laufzeit eines `nft`-Aufrufs. Der Warden hält während des
 /// Aufrufs seine Eingriffssperre; ein hängendes `nft` (Netlink-Stau, eine
 /// Sandbox-Ablehnung, die es warten lässt) darf weder spätere Anfragen noch
 /// den Hold-Timer für immer blockieren.
+#[cfg(any(test, doc))]
 pub const NFT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Abstand, in dem auf das Ende des `nft`-Kindprozesses geprüft wird.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 const NFT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Ob die Allowlist eine Netzaktion erlaubt (dann braucht der Warden ein
@@ -218,10 +219,16 @@ pub struct SandboxNeeds {
 }
 
 /// Eine nftables-Änderung der eigenen Tabelle, unabhängig vom Transport.
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NftOperation<'a> {
     /// Isoliert die cgroup (idempotent, eine Transaktion).
-    Isolate(&'a NftCgroupTarget),
+    Isolate {
+        /// Geprüfter Pfad, Kettenname und Ebene.
+        target: &'a NftCgroupTarget,
+        /// Verifizierte Kernel-ID aus der unabhängigen Autorisierung.
+        kernel_id: CgroupKernelId,
+    },
     /// Hebt die Isolation der cgroup auf (idempotent, eine Transaktion).
     Release(&'a NftCgroupTarget),
 }
@@ -231,12 +238,13 @@ pub enum NftOperation<'a> {
 /// # Description
 /// Bekommt nur bereits geprüfte Ziele ([`NftCgroupTarget`]); jede
 /// Operation muss als **eine** nftables-Transaktion wirken (ganz oder gar
-/// nicht). Implementierungen: [`NftCommandBackend`] (produktiv) und das
+/// nicht). Implementierungen: [`NftCommandBackend`] und das
 /// aufzeichnende Backend der Tests.
 ///
 /// # Concurrency
 /// Implementierungen müssen `Send + Sync` sein, damit der Isolator in
 /// `harw_dod_warden::WardenParts` passt.
+#[cfg(any(test, doc))]
 pub trait NetfilterBackend {
     /// Stabiler Kurzname für Logs.
     ///
@@ -310,6 +318,7 @@ impl NftCgroupTarget {
     ///
     /// # Returns
     /// Den Pfad, z. B. `harw.slice/job-1`.
+    #[cfg(any(test, doc))]
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
@@ -325,11 +334,13 @@ impl NftCgroupTarget {
     }
 
     // Name der Basiskette am `output`-Hook.
+    #[cfg(any(test, doc))]
     fn output_chain(&self) -> String {
         format!("o_{}", self.chain_stem)
     }
 
     // Name der Basiskette am `input`-Hook.
+    #[cfg(any(test, doc))]
     fn input_chain(&self) -> String {
         format!("i_{}", self.chain_stem)
     }
@@ -382,11 +393,13 @@ fn parent_segments(cgroup_root: &Path) -> Option<Vec<String>> {
 }
 
 /// Hängt Tokens an einen Argumentvektor an.
+#[cfg(any(test, doc))]
 fn push_all(args: &mut Vec<String>, tokens: &[&str]) {
     args.extend(tokens.iter().map(|t| (*t).to_owned()));
 }
 
 /// `add table inet harw_warden ;`
+#[cfg(any(test, doc))]
 fn push_add_table(args: &mut Vec<String>) {
     push_all(
         args,
@@ -395,6 +408,7 @@ fn push_add_table(args: &mut Vec<String>) {
 }
 
 /// `add chain inet harw_warden <chain> { type filter hook <hook> priority 0 ; policy accept ; } ;`
+#[cfg(any(test, doc))]
 fn push_add_base_chain(args: &mut Vec<String>, chain: &str, hook: &str) {
     push_all(
         args,
@@ -410,6 +424,7 @@ fn push_add_base_chain(args: &mut Vec<String>, chain: &str, hook: &str) {
 }
 
 /// `<verb> chain inet harw_warden <chain> ;`
+#[cfg(any(test, doc))]
 fn push_chain_cmd(args: &mut Vec<String>, verb: &str, chain: &str) {
     push_all(
         args,
@@ -429,6 +444,7 @@ fn push_chain_cmd(args: &mut Vec<String>, verb: &str, chain: &str) {
 ///
 /// # Returns
 /// Die Argumente in Aufrufreihenfolge.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn isolate_command_args(target: &NftCgroupTarget) -> Vec<String> {
     let mut args = Vec::new();
@@ -479,6 +495,7 @@ pub fn isolate_command_args(target: &NftCgroupTarget) -> Vec<String> {
 ///
 /// # Returns
 /// Die Argumente in Aufrufreihenfolge.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn release_command_args(target: &NftCgroupTarget) -> Vec<String> {
     let mut args = Vec::new();
@@ -505,7 +522,7 @@ pub fn release_command_args(target: &NftCgroupTarget) -> Vec<String> {
 ///
 /// # Returns
 /// `add table inet harw_warden ; delete table inet harw_warden`.
-#[cfg(test)]
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn release_all_command_args() -> Vec<String> {
     let mut args = Vec::new();
@@ -526,6 +543,7 @@ pub fn release_all_command_args() -> Vec<String> {
 ///
 /// # Returns
 /// Den passenden Fehler.
+#[cfg(any(test, doc))]
 #[must_use]
 pub fn classify_nft_failure(status: Option<i32>, stderr: &str) -> io::Error {
     if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
@@ -544,24 +562,27 @@ pub fn classify_nft_failure(status: Option<i32>, stderr: &str) -> io::Error {
     io::Error::other(format!("nft failed with {status}"))
 }
 
-/// Produktives Netfilter-Backend: das `nft`-Programm als Kindprozess.
+/// Netfilter-Testbackend mit dem `nft`-Programm als Kindprozess.
 ///
 /// # Description
-/// Siehe Moduldoku, Abschnitt „Der heutige Weg“. Hält nur den Pfad zum
+/// Siehe Moduldoku, Abschnitt „Testbackend“. Hält nur den Pfad zum
 /// `nft`-Binary. Der Kindprozess erbt Landlock und seccomp; sein Bedarf
 /// steht in [`NetfilterBackend::sandbox_needs`].
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NftCommandBackend {
     nft_binary: PathBuf,
     timeout: Duration,
 }
 
+#[cfg(any(test, doc))]
 impl Default for NftCommandBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, doc))]
 impl NftCommandBackend {
     /// Baut das Backend für [`DEFAULT_NFT_BINARY`].
     ///
@@ -729,7 +750,7 @@ impl NftCommandBackend {
 /// # Errors
 /// `ErrorKind::TimedOut` nach Ablauf der Frist; jeder Fehler von
 /// `try_wait` (das Kind wird dann ebenfalls beendet und eingesammelt).
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn wait_or_kill(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -752,7 +773,7 @@ fn wait_or_kill(
 }
 
 // Wartet höchstens `timeout`; `Ok(None)`, wenn das Kind dann noch läuft.
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn wait_with_deadline(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -771,7 +792,7 @@ fn wait_with_deadline(
 
 // Beendet ein hängendes Kind und sammelt es ein; Fehler nur auf `debug`
 // (das Kind kann inzwischen von selbst geendet haben).
-#[cfg(target_os = "linux")]
+#[cfg(all(any(test, doc), target_os = "linux"))]
 fn kill_and_reap(child: &mut std::process::Child) {
     if let Err(error) = child.kill() {
         tracing::debug!(error = %error, "could not kill the nft child");
@@ -781,6 +802,7 @@ fn kill_and_reap(child: &mut std::process::Child) {
     }
 }
 
+#[cfg(any(test, doc))]
 impl NetfilterBackend for NftCommandBackend {
     fn name(&self) -> &'static str {
         "nft-subprocess"
@@ -788,7 +810,12 @@ impl NetfilterBackend for NftCommandBackend {
 
     fn apply(&self, operation: NftOperation<'_>) -> WardenResult<()> {
         match operation {
-            NftOperation::Isolate(target) => self.run(&isolate_command_args(target)),
+            // Das nft-Kommando akzeptiert nur den cgroup-Pfad. Der Warden
+            // beobachtet den signierten Kernel-Wert nach dem Aufruf erneut.
+            NftOperation::Isolate {
+                target,
+                kernel_id: _signed_kernel_id,
+            } => self.run(&isolate_command_args(target)),
             NftOperation::Release(target) => self.run(&release_command_args(target)),
         }
     }
@@ -821,6 +848,7 @@ impl NetfilterBackend for NftCommandBackend {
 /// erst dann eine [`NftOperation`] an das Backend. Hält nur das Backend und
 /// die Elternsegmente zwischen cgroup-v2-Einhängepunkt und den verwalteten
 /// cgroups.
+#[cfg(any(test, doc))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NftNetworkIsolator<B = NftCommandBackend> {
     backend: B,
@@ -830,12 +858,14 @@ pub struct NftNetworkIsolator<B = NftCommandBackend> {
     cgroup_parent: Option<Vec<String>>,
 }
 
+#[cfg(any(test, doc))]
 impl Default for NftNetworkIsolator {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, doc))]
 impl NftNetworkIsolator {
     /// Baut einen Isolator für cgroup-Pfade relativ zu [`CGROUP2_MOUNT`]
     /// mit [`NftCommandBackend::new`].
@@ -905,6 +935,7 @@ impl NftNetworkIsolator {
     }
 }
 
+#[cfg(any(test, doc))]
 impl<B: NetfilterBackend> NftNetworkIsolator<B> {
     /// Baut einen Isolator mit einem beliebigen Backend.
     ///
@@ -990,12 +1021,13 @@ impl<B: NetfilterBackend> NftNetworkIsolator<B> {
     }
 }
 
+#[cfg(any(test, doc))]
 impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     /// Trennt die cgroup vom Netz (ein- und ausgehend).
     ///
     /// # Arguments
-    /// - `cgroup` (`&CgroupId`): die zu isolierende cgroup; sie muss
-    ///   existieren, weil `nft` den Pfad beim Einfügen auflöst.
+    /// - `signed_target` (`&CgroupTarget`): das signierte Ziel-Tripel; die
+    ///   cgroup muss für das pfadbasierte `nft`-Backend existieren.
     ///
     /// # Returns
     /// `Ok(())`, sobald die Regeln aktiv sind.
@@ -1006,16 +1038,114 @@ impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     /// - [`WardenError::Io`]: Wurzel nicht unter [`CGROUP2_MOUNT`]
     ///   (`InvalidInput`, kein Backend-Aufruf) oder ein Fehler des Backends
     ///   (siehe Moduldoku, „Fehlerbilder“).
-    fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()> {
+    fn isolate(&self, signed_target: &CgroupTarget) -> WardenResult<()> {
+        let cgroup = &signed_target.path;
         let target = self.target(cgroup)?;
         self.backend
-            .apply(NftOperation::Isolate(&target))
+            .apply(NftOperation::Isolate {
+                target: &target,
+                kernel_id: signed_target.kernel_id,
+            })
             .inspect_err(|error| self.log_failure("isolate", cgroup, error))
     }
 
     /// Entfernt die Isolations-Chains dieser cgroup (idempotent).
     fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()> {
         self.release(cgroup)
+    }
+}
+
+/// Production native nft path. It accepts only the identity carried by the
+/// Warden's verified proof and confirms both rules over the same bounded socket.
+pub struct NativeNetworkIsolator {
+    netlink: harw_dod_nft::NftNetlink,
+    cgroup_parent: Vec<String>,
+    readback: Option<readback::Publisher>,
+}
+
+impl NativeNetworkIsolator {
+    pub fn open(cgroup_root: &Path, holds_dir: &Path) -> WardenResult<Self> {
+        let cgroup_parent = parent_segments(cgroup_root).ok_or_else(|| {
+            WardenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid native cgroup root",
+            ))
+        })?;
+        let netlink = harw_dod_nft::NftNetlink::open().map_err(io::Error::from)?;
+        Ok(Self {
+            netlink,
+            cgroup_parent,
+            readback: readback::Publisher::open(holds_dir, cgroup_root),
+        })
+    }
+
+    fn rule(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+    ) -> WardenResult<harw_dod_nft::CgroupRule> {
+        let path = NftCgroupTarget::resolve(&self.cgroup_parent, &target.path)?;
+        harw_dod_nft::CgroupRule::new(
+            target.kernel_id.get(),
+            u32::try_from(path.level()).map_err(io::Error::other)?,
+            &path.chain_stem,
+        )
+        .map_err(|error| WardenError::Io(error.into()))
+    }
+
+    fn unbound() -> WardenError {
+        WardenError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network action requires a signed kernel target",
+        ))
+    }
+}
+
+impl NetworkIsolator for NativeNetworkIsolator {
+    fn isolate(&self, _: &CgroupTarget) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn release_isolation(&self, _: &CgroupId) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn isolate_checked_target(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        let rule = self.rule(target)?;
+        let publication = self
+            .readback
+            .as_ref()
+            .and_then(|publisher| publisher.begin(target));
+        let generation = self
+            .netlink
+            .isolate_with_generation(&rule, verify_target)
+            .map_err(|error| match error {
+                harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
+                other => WardenError::Io(other.into()),
+            })?;
+        if let Some(publication) = publication {
+            publication.publish(generation, true);
+        }
+        Ok(())
+    }
+
+    fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
+        let rule = self.rule(target)?;
+        let publication = self
+            .readback
+            .as_ref()
+            .and_then(|publisher| publisher.begin(target));
+        let generation = self
+            .netlink
+            .release_with_generation(&rule)
+            .map_err(|error| WardenError::Io(error.into()))?;
+        if let Some(publication) = publication {
+            publication.publish(generation, false);
+        }
+        Ok(())
     }
 }
 
@@ -1040,7 +1170,7 @@ impl DisabledNetworkIsolator {
 }
 
 impl NetworkIsolator for DisabledNetworkIsolator {
-    fn isolate(&self, _cgroup: &CgroupId) -> WardenResult<()> {
+    fn isolate(&self, _target: &CgroupTarget) -> WardenResult<()> {
         Err(Self::refused())
     }
 
@@ -1075,6 +1205,14 @@ mod tests {
 
     fn cgroup(id: &str) -> TestResult<CgroupId> {
         CgroupId::try_from_str(id).map_err(ctx("non-empty id"))
+    }
+
+    fn signed_target(id: &str) -> TestResult<CgroupTarget> {
+        Ok(CgroupTarget::new(
+            cgroup(id)?,
+            CgroupKernelId::new(KERNEL_ID).map_err(ctx("kernel id"))?,
+            at(-60)?,
+        ))
     }
 
     fn words(line: &str) -> Vec<String> {
@@ -1120,8 +1258,13 @@ mod tests {
 
         fn apply(&self, operation: NftOperation<'_>) -> WardenResult<()> {
             let entry = match operation {
-                NftOperation::Isolate(target) => {
-                    format!("isolate {} level {}", target.path(), target.level())
+                NftOperation::Isolate { target, kernel_id } => {
+                    format!(
+                        "isolate {} level {} kernel {}",
+                        target.path(),
+                        target.level(),
+                        kernel_id.get(),
+                    )
                 }
                 NftOperation::Release(target) => {
                     format!("release {} level {}", target.path(), target.level())
@@ -1268,7 +1411,7 @@ mod tests {
             too_long.as_str(),
             too_long_multi.as_str(),
         ] {
-            let result = isolator.isolate(&cgroup(id)?);
+            let result = isolator.isolate(&signed_target(id)?);
             assert!(
                 matches!(result, Err(WardenError::InvalidCgroupId)),
                 "id {id:?} must be rejected"
@@ -1282,7 +1425,7 @@ mod tests {
         let isolator = NftNetworkIsolator::from_cgroup_root(Path::new("/tmp/fixture"))
             .with_nft_binary("/nonexistent/harw-test-nft");
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::InvalidInput
         );
         assert_eq!(
@@ -1306,7 +1449,7 @@ mod tests {
     #[test]
     fn test_missing_nft_binary_reports_not_found() -> TestResult {
         let isolator = NftNetworkIsolator::new().with_nft_binary("/nonexistent/harw-test-nft");
-        let Err(WardenError::Io(err)) = isolator.isolate(&cgroup("job-1")?) else {
+        let Err(WardenError::Io(err)) = isolator.isolate(&signed_target("job-1")?) else {
             return Err(TestError::Unexpected(
                 "missing nft must fail with Io".to_owned(),
             ));
@@ -1323,7 +1466,7 @@ mod tests {
     fn test_non_linux_reports_unsupported() -> TestResult {
         let isolator = NftNetworkIsolator::new();
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::Unsupported
         );
         Ok(())
@@ -1407,7 +1550,7 @@ mod tests {
             Path::new("/sys/fs/cgroup/harw.slice"),
         );
         isolator
-            .isolate(&cgroup("job-1")?)
+            .isolate(&signed_target("job-1")?)
             .map_err(ctx("isolate"))?;
         isolator
             .release_isolation(&cgroup("job-1")?)
@@ -1415,7 +1558,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );
@@ -1429,7 +1572,7 @@ mod tests {
             NftNetworkIsolator::with_backend(backend.clone(), Path::new("/sys/fs/cgroup"));
         for id in ["a;b", "../x", "a b", "a//b"] {
             assert!(matches!(
-                isolator.isolate(&cgroup(id)?),
+                isolator.isolate(&signed_target(id)?),
                 Err(WardenError::InvalidCgroupId)
             ));
             assert!(matches!(
@@ -1439,7 +1582,7 @@ mod tests {
         }
         let foreign = NftNetworkIsolator::with_backend(backend.clone(), Path::new("/srv/cgroups"));
         assert_eq!(
-            io_kind(foreign.isolate(&cgroup("job-1")?))?,
+            io_kind(foreign.isolate(&signed_target("job-1")?))?,
             ErrorKind::InvalidInput
         );
         assert!(backend.applied()?.is_empty());
@@ -1452,11 +1595,14 @@ mod tests {
         let isolator =
             NftNetworkIsolator::with_backend(backend.clone(), Path::new("/sys/fs/cgroup"));
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::PermissionDenied
         );
         // Der Versuch ist trotzdem genau einmal beim Backend angekommen.
-        assert_eq!(backend.applied()?, vec!["isolate job-1 level 1".to_owned()]);
+        assert_eq!(
+            backend.applied()?,
+            vec![format!("isolate job-1 level 1 kernel {KERNEL_ID}")]
+        );
         Ok(())
     }
 
@@ -1496,7 +1642,7 @@ mod tests {
     fn test_disabled_isolator_refuses_everything_without_sandbox_needs() -> TestResult {
         let disabled = DisabledNetworkIsolator;
         assert_eq!(
-            io_kind(disabled.isolate(&cgroup("job-1")?))?,
+            io_kind(disabled.isolate(&signed_target("job-1")?))?,
             ErrorKind::Unsupported
         );
         assert_eq!(
@@ -1661,7 +1807,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );
@@ -1738,7 +1884,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );

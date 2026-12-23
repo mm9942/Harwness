@@ -65,12 +65,13 @@
 //! [`run_systemd`] wire the shutdown future to `SIGTERM`/`SIGINT`; only
 //! [`run`] removes the socket file (it bound it).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -97,6 +98,15 @@ use crate::policy::{ContextRequest, PeerIdentity, PolicyDenied, PolicyEngine};
 use crate::systemd;
 use crate::table::{ContextTable, Lookup, RevokeOutcome, TableFull};
 
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-dod/crates/harw-sentinel/src/log_gate.rs"]
+mod log_gate;
+
+use log_gate::{LogGate, LogStep};
+
 /// Service name reported by `/v1/version` and `/v1/capabilities`.
 pub const SERVICE_NAME: &str = "harw-security-hub";
 /// Wire protocol version.
@@ -117,6 +127,11 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const PURGE_INTERVAL: Duration = Duration::from_secs(30);
 const CONTEXTS_PATH: &str = "/v1/contexts";
 
+// Log conditions of `HubState::log_step`; denials use `PolicyDenied::code`.
+const LOG_TABLE_FULL: &str = "table_full";
+const LOG_FINDINGS_UNAVAILABLE: &str = "findings_unavailable";
+const LOG_FINDINGS_READER_FAILED: &str = "findings_reader_failed";
+
 /// The read-only DoD wiring of a hub.
 struct FindingsWiring {
     source: Arc<dyn DodFindingSource>,
@@ -131,6 +146,9 @@ pub struct HubState {
     clock: Arc<dyn Clock>,
     host: Option<HostId>,
     findings: Option<FindingsWiring>,
+    // One gate per repeating condition. The keys are fixed strings, never
+    // anything a peer sent, so the map stays small.
+    log_gates: Mutex<BTreeMap<&'static str, LogGate>>,
 }
 
 impl std::fmt::Debug for HubState {
@@ -153,6 +171,7 @@ impl HubState {
             clock,
             host: None,
             findings: None,
+            log_gates: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -217,6 +236,25 @@ impl HubState {
         // inconsistent (every mutation is a single map operation), so a
         // poisoned lock is recovered rather than propagated.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one occurrence of `condition` and tells what to log for it.
+    fn log_step(&self, condition: &'static str) -> LogStep {
+        self.log_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(condition)
+            .or_default()
+            .hit(Instant::now())
+    }
+
+    /// Notes that `condition` ended; see [`LogGate::recovered`].
+    fn log_recovered(&self, condition: &'static str) -> Option<u64> {
+        self.log_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(condition)
+            .and_then(LogGate::recovered)
     }
 
     fn purge_expired(&self) -> usize {
@@ -295,6 +333,8 @@ where
     let mut connections = JoinSet::new();
     let mut purge = tokio::time::interval(PURGE_INTERVAL);
     purge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut accept_log = LogGate::new();
+    let mut credentials_log = LogGate::new();
     tokio::pin!(shutdown);
 
     loop {
@@ -311,11 +351,23 @@ where
                 let stream = match accepted {
                     Ok((stream, _addr)) => stream,
                     Err(error) => {
-                        tracing::warn!(%error, "accept() failed; backing off");
+                        let step = accept_log.hit(Instant::now());
+                        if step == LogStep::Quiet {
+                            tracing::debug!(%error, "accept() still fails; backing off");
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                occurrences = step.occurrences(),
+                                "accept() failed; backing off"
+                            );
+                        }
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
                     }
                 };
+                if let Some(unlogged) = accept_log.recovered() {
+                    tracing::info!(unlogged, "accept() works again");
+                }
                 let peer = match stream.peer_cred() {
                     Ok(cred) => PeerIdentity::new(
                         cred.uid(),
@@ -323,7 +375,16 @@ where
                         cred.pid().and_then(|pid| u32::try_from(pid).ok()),
                     ),
                     Err(error) => {
-                        tracing::warn!(%error, "SO_PEERCRED unavailable; dropping connection");
+                        let step = credentials_log.hit(Instant::now());
+                        if step == LogStep::Quiet {
+                            tracing::debug!(%error, "SO_PEERCRED still unavailable; dropping connection");
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                occurrences = step.occurrences(),
+                                "SO_PEERCRED unavailable; dropping connection"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -537,7 +598,15 @@ async fn issue_context(
     let context = match state.engine.evaluate_at(peer, context_request, now) {
         Ok(context) => context,
         Err(denied) => {
-            tracing::warn!(uid = peer.uid, reason = %denied, "security context denied");
+            let step = state.log_step(denied.code());
+            if step != LogStep::Quiet {
+                tracing::warn!(
+                    reason = denied.code(),
+                    occurrences = step.occurrences(),
+                    "security context denied"
+                );
+            }
+            tracing::debug!(uid = peer.uid, reason = %denied, "security context request denied");
             let status = match denied {
                 PolicyDenied::InvalidTtl => StatusCode::BAD_REQUEST,
                 PolicyDenied::Issue(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -549,8 +618,19 @@ async fn issue_context(
     let summary = context.summary();
     let id = context.id().clone();
     if state.table().insert(context, peer.uid, now) == Err(TableFull) {
-        tracing::warn!("context table full; refusing to issue");
+        let step = state.log_step(LOG_TABLE_FULL);
+        if step == LogStep::Quiet {
+            tracing::debug!("context table still full; refusing to issue");
+        } else {
+            tracing::warn!(
+                occurrences = step.occurrences(),
+                "context table full; refusing to issue"
+            );
+        }
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "table_full");
+    }
+    if let Some(unlogged) = state.log_recovered(LOG_TABLE_FULL) {
+        tracing::info!(unlogged, "context table has room again");
     }
     tracing::info!(
         uid = peer.uid,
@@ -619,21 +699,47 @@ async fn posture(peer: PeerIdentity, state: &HubState) -> HubResponse {
             };
             let source = Arc::clone(&wiring.source);
             match tokio::task::spawn_blocking(move || source.recent(&filter)).await {
-                Ok(Ok(batch)) => json!({
-                    "status": "ok",
-                    "min_severity": wiring.min_severity,
-                    "since": since,
-                    "findings": batch.findings,
-                    "skipped_malformed": batch.skipped_malformed,
-                    "skipped_oversize": batch.skipped_oversize,
-                    "truncated": batch.truncated,
-                }),
+                Ok(Ok(batch)) => {
+                    if let Some(unlogged) = state.log_recovered(LOG_FINDINGS_UNAVAILABLE) {
+                        tracing::info!(unlogged, "DoD finding source available again");
+                    }
+                    if let Some(unlogged) = state.log_recovered(LOG_FINDINGS_READER_FAILED) {
+                        tracing::info!(unlogged, "DoD finding reader task works again");
+                    }
+                    json!({
+                        "status": "ok",
+                        "min_severity": wiring.min_severity,
+                        "since": since,
+                        "findings": batch.findings,
+                        "skipped_malformed": batch.skipped_malformed,
+                        "skipped_oversize": batch.skipped_oversize,
+                        "truncated": batch.truncated,
+                    })
+                }
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "DoD finding source unavailable");
+                    let step = state.log_step(LOG_FINDINGS_UNAVAILABLE);
+                    if step == LogStep::Quiet {
+                        tracing::debug!(%error, "DoD finding source still unavailable");
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            occurrences = step.occurrences(),
+                            "DoD finding source unavailable"
+                        );
+                    }
                     json!({"status": "unavailable", "findings": []})
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "DoD finding reader task failed");
+                    let step = state.log_step(LOG_FINDINGS_READER_FAILED);
+                    if step == LogStep::Quiet {
+                        tracing::debug!(%error, "DoD finding reader task still fails");
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            occurrences = step.occurrences(),
+                            "DoD finding reader task failed"
+                        );
+                    }
                     json!({"status": "unavailable", "findings": []})
                 }
             }
@@ -713,7 +819,7 @@ mod tests {
 
     use harw_types::{Clock, HostId, ImpactSeverity, NodeId, SecurityContextIssuer};
 
-    use super::{HubState, SOCKET_MODE, bind_listener, parse_context_id, serve};
+    use super::{HubState, LogStep, SOCKET_MODE, bind_listener, parse_context_id, serve};
     use crate::findings::{FindingLimits, JsonlFindingSource};
     use crate::policy::{PolicyEngine, SecurityPolicy};
     use crate::table::ContextTable;
@@ -812,6 +918,17 @@ mod tests {
     fn start_clock() -> TestResult<Arc<ManualClock>> {
         let now = Timestamp::from_second(1_790_000_000).map_err(ctx("timestamp"))?;
         Ok(Arc::new(ManualClock(Mutex::new(now))))
+    }
+
+    #[test]
+    fn test_repeated_denial_is_logged_once_and_hides_no_other() -> TestResult {
+        let state = state_for(&peer_policy(1000), start_clock()?)?;
+        assert_eq!(state.log_recovered("unknown_peer"), None);
+        assert_eq!(state.log_step("unknown_peer"), LogStep::First);
+        assert_eq!(state.log_step("unknown_peer"), LogStep::Quiet);
+        assert_eq!(state.log_step("invalid_ttl"), LogStep::First);
+        assert_eq!(state.log_recovered("unknown_peer"), Some(1));
+        Ok(())
     }
 
     #[tokio::test]

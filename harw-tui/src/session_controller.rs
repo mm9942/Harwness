@@ -160,6 +160,7 @@ pub struct TuiSessionController {
     /// Bewusst getrennt von `inner`: reine Lese-Anzeige für `/status` und
     /// `/usage`, erhöht keinen Generationszähler und löst keinen Apply aus.
     context_usage: SharedContextUsage,
+    request_diagnostics: Mutex<Option<harw_types::RequestDiagnostics>>,
 }
 
 /// Geteilter Halter der Kontextfenster-Momentaufnahme der Root-Session.
@@ -186,6 +187,7 @@ impl TuiSessionController {
         Self {
             inner: Mutex::new(Inner::default()),
             context_usage: Arc::new(Mutex::new(None)),
+            request_diagnostics: Mutex::new(None),
         }
     }
 
@@ -241,6 +243,7 @@ impl TuiSessionController {
         Self {
             inner: Mutex::new(inner),
             context_usage: Arc::new(Mutex::new(None)),
+            request_diagnostics: Mutex::new(None),
         }
     }
 
@@ -457,6 +460,14 @@ impl TuiSessionController {
         }
     }
 
+    /// Store the latest completed root request; an older sender without
+    /// diagnostics clears the projection rather than showing stale metrics.
+    pub fn record_request_diagnostics(&self, diagnostics: Option<harw_types::RequestDiagnostics>) {
+        if let Ok(mut snapshot) = self.request_diagnostics.lock() {
+            *snapshot = diagnostics;
+        }
+    }
+
     /// Merkt eine angewandte Kompaktierung der Root-Session
     /// (`TurnEvent::CompactionApplied`) als `last_compaction`.
     ///
@@ -665,6 +676,13 @@ impl SessionController for TuiSessionController {
     /// vergiftet ist.
     fn context_usage(&self) -> Option<ContextUsageSnapshot> {
         self.context_usage
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn request_diagnostics(&self) -> Option<harw_types::RequestDiagnostics> {
+        self.request_diagnostics
             .lock()
             .ok()
             .and_then(|guard| guard.clone())

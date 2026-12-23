@@ -12,9 +12,9 @@
 //!   Host (echtes `HOME`, cwd = Projektwurzel, Zeitlimit aus
 //!   `[shell] max_timeout_secs`, sonst 600 s). Die TUI blockiert nie.
 //! - Erst **nach dem Ende** kommt das Ergebnis zurück ([`poll_idle`],
-//!   [`poll_busy`]): Ausgabe und Abschlusszeile („auf dem Host ausgeführt,
+//!   [`poll_busy`]): Ausgabe und Abschlusszeile („ran on the host,
 //!   cwd …“) im Verlauf, ein eigener Exporteintrag, und die Nachricht an den
-//!   Agenten — im Leerlauf als Folge-Turn (`queue_shell_follow_up_turn`),
+//!   Agenten — im Leerlauf als Folge-Turn (`queue_shell_result`),
 //!   während eines Turns als Kontext des nächsten Turns
 //!   ([`super::background_agents::enqueue_background_notice`] ohne
 //!   Auto-Turn). Ein halbes Ergebnis gibt es nie.
@@ -28,11 +28,14 @@ use std::time::Duration;
 
 use harw_operations::PermissionTier;
 use harw_tool_shell::{OPERATOR_DEFAULT_TIMEOUT_SECS, OperatorOutcome};
-use harw_types::cancel::{CancelReason, CancelToken};
+use harw_types::{
+    ItemId, SessionId,
+    cancel::{CancelReason, CancelToken},
+};
 use ratatui::text::Line;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::{ChatApp, build_shell_turn_message, queue_shell_follow_up_turn};
+use super::{ChatApp, queue_shell_result};
 use crate::command_exec::{self, ShellAdmission};
 use crate::frame_requester::FrameRequester;
 
@@ -41,6 +44,8 @@ struct OperatorDone {
     language: harw_config::UiLanguage,
     /// Laufende Nummer (Zuordnung zu [`OperatorShellJobs::running`]).
     id: u64,
+    session: SessionId,
+    request: ItemId,
     /// Das vollständige Ergebnis.
     outcome: OperatorOutcome,
 }
@@ -143,7 +148,7 @@ pub(super) fn intercept(app: &mut ChatApp, raw: &str) -> bool {
         app.adapters(),
         tier,
         raw,
-        app.last_shell_command.as_deref(),
+        app.interaction.last_shell_command.as_deref(),
     );
     match admission {
         ShellAdmission::NotShell => false,
@@ -190,16 +195,25 @@ fn operator_timeout(app: &ChatApp) -> Duration {
 /// # Nebenläufigkeit
 /// Muss in einer Tokio-Runtime laufen (`tokio::spawn`).
 pub(super) fn start(app: &mut ChatApp, command: String) {
+    let Ok(sandbox) = app.sandbox() else {
+        app.push_line(
+            super::Role::System,
+            "Local shell is unavailable on a hosted attachment.",
+        );
+        return;
+    };
     let language = app.language;
     let cancel = CancelToken::new();
-    let request = command_exec::operator_command(app.sandbox(), &command, operator_timeout(app))
+    let request = command_exec::operator_command(sandbox, &command, operator_timeout(app))
         .with_cancel(cancel.clone());
     let cwd = request.cwd().display().to_string();
-    app.last_shell_command = Some(command.clone());
+    app.interaction.last_shell_command = Some(command.clone());
     app.push_lines(vec![Line::from(format!(
         "! {command} läuft … (auf dem Host, cwd {cwd})"
     ))]);
 
+    let session = app.session_id().clone();
+    let request_id = ItemId::new();
     let jobs = &mut app.operator_shell;
     let id = jobs.next_id;
     jobs.next_id = jobs.next_id.wrapping_add(1);
@@ -211,6 +225,8 @@ pub(super) fn start(app: &mut ChatApp, command: String) {
         let outcome = request.run().await;
         let _ = tx.send(OperatorDone {
             id,
+            session,
+            request: request_id,
             outcome,
             language,
         });
@@ -249,7 +265,7 @@ pub(super) fn cancel_on_ctrl_c(app: &mut ChatApp) -> bool {
 /// # Rückgabe
 /// Je gestartetem Befehl das strukturierte Ergebnis für die Nachricht an
 /// den Agenten (abgelehnte Befehle liefern keins).
-fn take_finished(app: &mut ChatApp) -> (bool, Vec<command_exec::ShellRunOutcome>) {
+fn take_finished(app: &mut ChatApp) -> (bool, Vec<(ItemId, command_exec::ShellRunOutcome)>) {
     let mut changed = false;
     let mut results = Vec::new();
     while let Ok(done) = app.operator_shell.rx.try_recv() {
@@ -257,6 +273,9 @@ fn take_finished(app: &mut ChatApp) -> (bool, Vec<command_exec::ShellRunOutcome>
         app.operator_shell
             .running
             .retain(|(running, _, _)| *running != done.id);
+        if &done.session != app.session_id() {
+            continue;
+        }
         let outcome = done.outcome;
         let text = command_exec::operator_display_text_for(done.language, &outcome);
         let mut lines = vec![Line::from(format!("! {}", outcome.command))];
@@ -272,7 +291,7 @@ fn take_finished(app: &mut ChatApp) -> (bool, Vec<command_exec::ShellRunOutcome>
                     Some(shell.exit_code),
                     &shell.combined_output,
                 );
-                results.push(shell);
+                results.push((done.request, shell));
             }
             None => app.push_lines_exported(lines),
         }
@@ -284,10 +303,10 @@ fn take_finished(app: &mut ChatApp) -> (bool, Vec<command_exec::ShellRunOutcome>
 ///
 /// # Rückgabe
 /// `true`, wenn sich Sichtbares geändert hat.
-pub(super) fn poll_idle(app: &mut ChatApp, submitted: &mut Option<String>) -> bool {
+pub(super) fn poll_idle(app: &mut ChatApp) -> bool {
     let (changed, results) = take_finished(app);
-    for shell in results {
-        queue_shell_follow_up_turn(app, submitted, shell);
+    for (request, shell) in results {
+        queue_shell_result(app, shell, request, true);
     }
     changed
 }
@@ -300,9 +319,8 @@ pub(super) fn poll_idle(app: &mut ChatApp, submitted: &mut Option<String>) -> bo
 /// `true`, wenn sich Sichtbares geändert hat.
 pub(super) fn poll_busy(app: &mut ChatApp) -> bool {
     let (changed, results) = take_finished(app);
-    for shell in results {
-        let message = build_shell_turn_message(&shell);
-        super::background_agents::enqueue_background_notice(app, message, false);
+    for (request, shell) in results {
+        queue_shell_result(app, shell, request, false);
     }
     changed
 }
@@ -316,7 +334,7 @@ mod tests {
     use super::super::tests::test_chat_app;
     use super::super::{BusyKeyOutcome, route_busy_command};
     use super::*;
-    use crate::test_support::{TestError, TestResult};
+    use crate::test_support::{TestError, TestResult, ctx};
 
     /// Wartet (höchstens 20 s), bis `poll` ein Ergebnis meldet.
     async fn wait_until(
@@ -342,17 +360,24 @@ mod tests {
 
         assert!(intercept(&mut app, "! echo hallo-host"));
         assert_eq!(app.operator_shell.running(), 1);
-        assert_eq!(app.last_shell_command.as_deref(), Some("echo hallo-host"));
+        assert_eq!(
+            app.interaction.last_shell_command.as_deref(),
+            Some("echo hallo-host")
+        );
 
-        let mut submitted: Option<String> = None;
-        wait_until(&mut app, |app| poll_idle(app, &mut submitted)).await?;
-
-        let message = submitted.ok_or(TestError::Missing("Folge-Turn"))?;
-        assert!(message.contains("auf dem Host ausgeführt"), "{message}");
+        wait_until(&mut app, poll_idle).await?;
+        assert!(super::super::background_agents::take_auto_turn(&mut app));
+        let notices = super::super::background_agents::pending_notices(&app);
+        let message = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
+        assert!(message.contains("ran on the host"), "{message}");
         assert!(message.contains("Exit 0"), "{message}");
         assert!(message.contains("hallo-host"), "{message}");
         let cwd = app
             .sandbox()
+            .map_err(ctx("fixture workspace authority"))?
             .workspace()
             .canonical_root()
             .display()
@@ -369,33 +394,34 @@ mod tests {
     async fn busy_bang_runs_immediately_and_is_queued_only_after_end() -> TestResult {
         let mut app = test_chat_app()?;
         app.operator_shell.allow_without_runtime();
-        app.active_cancel = Some(CancelToken::new());
+        app.turn_ui.active_cancel = Some(CancelToken::new());
 
         let outcome = route_busy_command(&mut app, "!sleep 0.3; echo busy-fertig".to_owned());
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
         assert!(
-            app.deferred_input.is_empty(),
+            app.turn_ui.deferred_input.is_empty(),
             "! darf nicht zurückgestellt werden"
         );
-        assert!(app.busy_jobs.queued().is_empty());
+        assert!(app.turn_ui.busy_jobs.queued().is_empty());
         assert_eq!(app.operator_shell.running(), 1);
 
         // Noch läuft der Befehl: nichts eingereiht.
         assert!(!poll_busy(&mut app));
-        let unchanged =
-            super::super::background_agents::attach_queued_notices(&mut app, "x".to_owned());
-        assert_eq!(unchanged, "x", "vor dem Ende darf nichts eingereiht sein");
+        assert!(super::super::background_agents::pending_notices(&app).is_empty());
 
         wait_until(&mut app, poll_busy).await?;
         assert!(
-            app.pending_turns.is_empty(),
+            app.turn_ui.pending_turns.is_empty(),
             "kein Auto-Turn während des Turns"
         );
-        let next =
-            super::super::background_agents::attach_queued_notices(&mut app, "weiter".to_owned());
-        assert!(next.contains("auf dem Host ausgeführt"), "{next}");
+        let notices = super::super::background_agents::pending_notices(&app);
+        let next = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
+        assert!(next.contains("ran on the host"), "{next}");
         assert!(next.contains("busy-fertig"), "{next}");
-        assert!(next.contains("weiter"), "{next}");
+        assert!(!next.contains("weiter"), "no user text in the result");
         Ok(())
     }
 
@@ -406,7 +432,7 @@ mod tests {
         let mut app = test_chat_app()?;
         app.operator_shell.allow_without_runtime();
         let turn = CancelToken::new();
-        app.active_cancel = Some(turn.clone());
+        app.turn_ui.active_cancel = Some(turn.clone());
 
         let outcome = route_busy_command(&mut app, "! echo vorher; sleep 30".to_owned());
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
@@ -423,8 +449,11 @@ mod tests {
         wait_until(&mut app, poll_busy).await?;
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(app.operator_shell.running(), 0);
-        let next =
-            super::super::background_agents::attach_queued_notices(&mut app, "weiter".to_owned());
+        let notices = super::super::background_agents::pending_notices(&app);
+        let next = notices
+            .first()
+            .ok_or(TestError::Missing("shell result"))?
+            .body();
         assert!(next.contains("abgebrochen"), "{next}");
         Ok(())
     }
@@ -444,10 +473,9 @@ mod tests {
         app.operator_shell.allow_without_runtime();
 
         assert!(intercept(&mut app, "!sudo ls"));
-        let mut submitted: Option<String> = None;
-        wait_until(&mut app, |app| poll_idle(app, &mut submitted)).await?;
-        assert!(submitted.is_none());
-        assert!(app.pending_turns.is_empty());
+        wait_until(&mut app, poll_idle).await?;
+        assert!(!super::super::background_agents::take_auto_turn(&mut app));
+        assert!(app.turn_ui.pending_turns.is_empty());
         Ok(())
     }
 

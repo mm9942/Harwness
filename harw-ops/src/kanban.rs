@@ -81,8 +81,14 @@
 //! Subcommand geht `AgentEventKind::Knowledge { area: "kanban",
 //! id: "<board>[/<card>]" }` über den Hub, falls der Kontext einen trägt.
 //!
+//! # Projektgedächtnis
+//! Ein isoliertes Projekt liest und schreibt nur die Boards seines Anteils;
+//! Fehler nennen dessen Pfad nicht.
+//!
 //! # Fehler
-//! - [`OpError::NotAvailable`] — kein Knowledge-Store bzw. kein Job-Ledger.
+//! - [`OpError::NotAvailable`] — kein Knowledge-Store bzw. kein Job-Ledger,
+//!   oder das Projektgedächtnis ist nicht verfügbar, geändert oder darf aus
+//!   dieser Unterhaltung nicht lernen (schreibende Subcommands).
 //! - [`OpError::InvalidArguments`] — Grammatik, unbekannte Karte/Lane,
 //!   unzulässiger Übergang, Gates.
 //! - [`OpError::Execution`] — Ein-/Ausgabe- oder Ledger-Fehler.
@@ -103,6 +109,7 @@ use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
     AREA_KANBAN, caller_agent, knowledge_store, map_knowledge_error, publish_knowledge,
 };
+use crate::project_memory;
 
 /// Board-Flag, gilt für jeden Subcommand.
 const BOARD_FLAGS: &[FlagSpec] = &[FlagSpec::value("board")];
@@ -200,7 +207,8 @@ pub fn risk_label(risk: RiskLevel) -> &'static str {
     }
 }
 
-/// Subcommands, die nur lesen (kein Knowledge-Event).
+/// Subcommands, die nur lesen: kein Knowledge-Event und keine Prüfung, ob aus
+/// dieser Unterhaltung gelernt werden darf.
 const READ_SUBCOMMANDS: &[&str] = &["list", "show", "boards"];
 
 /// Board, das ohne `--board` gilt.
@@ -247,6 +255,17 @@ impl harw_operations::FromRawArgs for KanbanArgs {
     )
 )]
 async fn kanban(ctx: &OpContext, args: KanbanArgs) -> Result<OpOutput, OpError> {
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Wählt den Speicher der Sitzung und führt den Subcommand aus.
+fn dispatch(ctx: &OpContext, args: &KanbanArgs) -> Result<OpOutput, OpError> {
+    let parsed = KnowledgeArgs::parse(&args.tokens, BOARD_FLAGS)?;
+    let sub = parsed.subcommand().unwrap_or("list");
+    let writes = !READ_SUBCOMMANDS.contains(&sub);
+    if writes {
+        project_memory::resolve_learnable(ctx)?;
+    }
     let store = knowledge_store(ctx)?;
     let jobs = ctx.service::<Arc<dyn JobTransitions>>().cloned();
     let output = run_kanban(
@@ -256,9 +275,7 @@ async fn kanban(ctx: &OpContext, args: KanbanArgs) -> Result<OpOutput, OpError> 
         &args.tokens,
         jiff::Timestamp::now(),
     )?;
-    let parsed = KnowledgeArgs::parse(&args.tokens, BOARD_FLAGS)?;
-    let sub = parsed.subcommand().unwrap_or("list");
-    if !READ_SUBCOMMANDS.contains(&sub) {
+    if writes {
         let board = parsed.value("board").unwrap_or(DEFAULT_BOARD);
         let id = match (sub, parsed.rest().first()) {
             ("create" | "add", _) | (_, None) => board.to_owned(),
@@ -1194,14 +1211,16 @@ fn reason_names() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::run_kanban;
+    use super::{KanbanArgs, run_kanban};
+    use crate::diary::isolated_support::{context, read_foreign_part};
     use crate::knowledge_test_support::temporary_store;
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_knowledge::kanban::lifecycle::{InMemoryJobTransitions, JobTransitions};
     use harw_knowledge::{AgentId, KnowledgeStore};
     use harw_operations::operation::Surface;
-    use harw_operations::{OpError, Operation};
+    use harw_operations::{OpContext, OpError, OpOutput, Operation};
 
     fn run(
         store: &KnowledgeStore,
@@ -1591,6 +1610,63 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    async fn run_op(op: &OpContext, tokens: &[&str]) -> Result<OpOutput, OpError> {
+        let args = KanbanArgs {
+            tokens: toks(tokens),
+        };
+        super::kanban(op, args).await
+    }
+
+    #[tokio::test]
+    async fn isolated_cards_stay_in_the_part_and_readers_may_only_read() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        run_op(&op, &["create", "Tomaten", "gießen"])
+            .await
+            .map_err(ctx("create"))?;
+        let boards = project.layout()?.knowledge.join("kanban/boards/default");
+        assert!(boards.join("cards/card-1.md").is_file());
+        assert!(!harw_home::knowledge_dir(&project.profile_dir()).exists());
+
+        read_foreign_part(&project, &op)?;
+        for tokens in [
+            vec!["create", "fremd"],
+            vec!["--board=default", "add", "fremd"],
+            vec!["edit", "card-1", "fremd"],
+            vec!["comment", "card-1", "fremd"],
+        ] {
+            let result = run_op(&op, &tokens).await;
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        for tokens in [vec![], vec!["show", "card-1"], vec!["boards"]] {
+            let output = run_op(&op, &tokens).await.map_err(ctx("read"))?;
+            assert!(!output.text.contains("fremd"), "{}", output.text);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_isolated_storage_error_hides_the_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = context(&project)?;
+        let own = crate::knowledge_common::knowledge_store(&op).map_err(ctx("part store"))?;
+        let dir = own.kanban_board_dir("default");
+        std::fs::create_dir_all(&dir).map_err(ctx("create board"))?;
+        std::os::unix::fs::symlink(&project.folder, dir.join(".board.lock"))
+            .map_err(ctx("link lock"))?;
+        let result = run_op(&op, &["create", "x"]).await;
+        let Err(OpError::InvalidArguments(message)) = &result else {
+            return Err(TestError::Unexpected(format!("{result:?}")));
+        };
+        assert!(message.contains("knowledge lock is a symlink"), "{message}");
+        assert!(!message.contains(project.part()?.as_str()), "{message}");
         Ok(())
     }
 }

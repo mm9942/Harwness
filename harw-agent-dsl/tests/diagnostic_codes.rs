@@ -32,6 +32,9 @@ const TESTED_CODES: &[&str] = &[
     "HARW-SCHEMA-005",
     "HARW-SCHEMA-006",
     "HARW-SCHEMA-007",
+    "HARW-SCHEMA-008",
+    "HARW-SCHEMA-009",
+    "HARW-SCHEMA-010",
     "HARW-RESOLVE-001",
     "HARW-RESOLVE-002",
     "HARW-RESOLVE-003",
@@ -39,6 +42,7 @@ const TESTED_CODES: &[&str] = &[
     "HARW-RESOLVE-005",
     "HARW-RESOLVE-006",
     "HARW-RESOLVE-007",
+    "HARW-RESOLVE-008",
     "HARW-PATCH-001",
     "HARW-PATCH-002",
     "HARW-PATCH-003",
@@ -48,9 +52,11 @@ const TESTED_CODES: &[&str] = &[
     "HARW-AUTH-002",
     "HARW-ROLE-001",
     "HARW-ROLE-002",
+    "HARW-ROLE-003",
     "HARW-TOOL-001",
     "HARW-TOOL-002",
     "HARW-TOOL-003",
+    "HARW-TOOL-004",
     "HARW-CTX-001",
     "HARW-CTX-002",
     "HARW-CTX-003",
@@ -279,6 +285,56 @@ fn test_schema_007_instructions_file_missing() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_schema_008_persona_patch_names_the_unsupported_section() -> TestResult {
+    let text = agent(
+        "",
+        "[patch.persona.reflection.interests.mode]\nreplace = \"off\"",
+    )
+    .replace("role = \"worker\"", "role = \"user-interface\"");
+    let diagnostic = expect_one(&[target_file(&text)], "HARW-SCHEMA-008")?;
+    assert_eq!(diagnostic.path.as_deref(), Some("patch.persona.reflection"));
+    Ok(())
+}
+
+#[test]
+fn test_schema_009_task_kind_is_empty_or_not_lowercase() -> TestResult {
+    for kinds in ["[\"coding\", \"Research\"]", "[\"coding\", \"\"]"] {
+        let diagnostic = expect_one(
+            &[target_file(&agent(
+                "",
+                &format!("[selection]\ntask_kinds = {kinds}"),
+            ))],
+            "HARW-SCHEMA-009",
+        )?;
+        assert_eq!(diagnostic.path.as_deref(), Some("selection.task_kinds[1]"));
+        assert!(diagnostic.span.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_schema_010_too_many_kinds_or_keywords() -> TestResult {
+    let entries = |count: usize| {
+        let quoted: Vec<String> = (0..count).map(|index| format!("\"w{index}\"")).collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    for (key, limit) in [("task_kinds", 4), ("keywords", 24)] {
+        let table = |count| format!("[selection]\n{key} = {}", entries(count));
+        let allowed = run(&[target_file(&agent("", &table(limit)))])?;
+        assert!(!allowed.has_errors(), "{allowed}");
+        let diagnostic = expect_one(
+            &[target_file(&agent("", &table(limit + 1)))],
+            "HARW-SCHEMA-010",
+        )?;
+        assert_eq!(
+            diagnostic.path.as_deref(),
+            Some(format!("selection.{key}").as_str())
+        );
+    }
+    Ok(())
+}
+
 // ── RESOLVE ──────────────────────────────────────────────────────────────
 
 #[test]
@@ -355,6 +411,65 @@ fn test_resolve_007_io() {
         source: std::io::Error::new(std::io::ErrorKind::NotFound, "gone"),
     };
     assert_eq!(Diagnostic::from_dsl_error(&error).code, "HARW-RESOLVE-007");
+}
+
+#[test]
+fn test_resolve_008_mixin_sets_selection_or_pass_on_tools() -> TestResult {
+    for (table, path) in [
+        ("[selection]\ngeneric = true", "selection"),
+        (
+            "[delegation]\npass_on_tools = [\"shell.exec\"]",
+            "delegation.pass_on_tools",
+        ),
+    ] {
+        let mixin = format!(
+            "schema = \"harwness.mixin/v1\"\nid = \"acme.mixin.m@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"m\"\n\n{table}\n"
+        );
+        let diagnostic = expect_one(
+            &[
+                SourceFile::new(DefinitionLayer::BuiltIn, "builtin/m.toml", mixin.as_str()),
+                target_file(&agent("mixins = [{ id = \"acme.mixin.m@1\" }]", "")),
+            ],
+            "HARW-RESOLVE-008",
+        )?;
+        assert_eq!(diagnostic.path.as_deref(), Some(path));
+        assert_eq!(
+            diagnostic.span.map(|span| span.file),
+            Some("builtin/m.toml".to_owned())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_resolve_008_patch_sets_selection_or_pass_on_tools() -> TestResult {
+    for (patch, path) in [
+        (
+            "[patch.selection]\nreplace = { generic = true }",
+            "patch.selection",
+        ),
+        (
+            "[patch.delegation.pass_on_tools]\nappend = [\"shell.exec\"]",
+            "patch.delegation.pass_on_tools",
+        ),
+        (
+            "[patch.delegation]\nreplace = { pass_on_tools = [\"shell.exec\"] }",
+            "patch.delegation.replace.pass_on_tools",
+        ),
+    ] {
+        // In the definition itself and in its base.
+        let own = expect_one(&[target_file(&agent("", patch))], "HARW-RESOLVE-008")?;
+        assert_eq!(own.path.as_deref(), Some(path));
+        let inherited = expect_one(
+            &[
+                base_file(&base(patch)),
+                target_file(&agent("extends = { id = \"acme.agent.base@1\" }", "")),
+            ],
+            "HARW-RESOLVE-008",
+        )?;
+        assert_eq!(inherited.path.as_deref(), Some(path));
+    }
+    Ok(())
 }
 
 // ── PATCH ────────────────────────────────────────────────────────────────
@@ -473,6 +588,26 @@ fn test_role_002_worker_lists_child_orchestrators() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_role_003_wildcard_only_for_root_orchestrator_and_user_interface() -> TestResult {
+    let text = agent("", "[spawn]\nchild_orchestrators = [\"*\"]");
+    let with_role = |role: &str| text.replace("role = \"worker\"", &format!("role = \"{role}\""));
+    let diagnostic = expect_one(
+        &[target_file(&with_role("child-orchestrator"))],
+        "HARW-ROLE-003",
+    )?;
+    assert_eq!(
+        diagnostic.path.as_deref(),
+        Some("spawn.child_orchestrators")
+    );
+    assert!(diagnostic.span.is_some());
+    for role in ["root-orchestrator", "user-interface"] {
+        let diagnostics = run(&[target_file(&with_role(role))])?;
+        assert!(!diagnostics.has_errors(), "{role}: {diagnostics}");
+    }
+    Ok(())
+}
+
 // ── TOOL ─────────────────────────────────────────────────────────────────
 
 #[test]
@@ -505,6 +640,37 @@ fn test_tool_003_invalid_name() -> TestResult {
         &[target_file(&agent("", "[tools]\nadmitted = [\"fs read\"]"))],
         "HARW-TOOL-003",
     )?;
+    Ok(())
+}
+
+#[test]
+fn test_tool_002_and_003_cover_pass_on_tools() -> TestResult {
+    let files = [target_file(&agent(
+        "",
+        "[delegation]\npass_on_tools = [\"fs.write\", \"fs.write\", \"fs read\"]",
+    ))];
+    assert_eq!(
+        expect_one(&files, "HARW-TOOL-002")?.path.as_deref(),
+        Some("delegation.pass_on_tools[1]")
+    );
+    assert_eq!(
+        expect_one(&files, "HARW-TOOL-003")?.path.as_deref(),
+        Some("delegation.pass_on_tools[2]")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_tool_004_required_tool_is_not_admitted() -> TestResult {
+    let diagnostic = expect_one(
+        &[target_file(&agent(
+            "",
+            "[tools]\nadmitted = [\"fs.read\"]\n\n[selection]\nrequires = [\"fs.read\", \"shell.exec\"]",
+        ))],
+        "HARW-TOOL-004",
+    )?;
+    assert_eq!(diagnostic.path.as_deref(), Some("selection.requires[1]"));
+    assert!(diagnostic.span.is_some());
     Ok(())
 }
 

@@ -17,15 +17,17 @@
 //! # Never silent
 //! The map capacity is fixed (`MAX_SCOPE_CGROUP_IDS`). A cgroup that does
 //! not fit is not inserted; the round counts it in
-//! [`ScopeRescanStats::overflow_total`], logs a warning and the caller
+//! [`ScopeRescanStats::overflow_total`] and the caller
 //! (`crate::collect::rescan_scope_once`) reports `SensorDegraded` for every
 //! wire sensor. The same holds for directories beyond the depth bound, a
 //! missing or re-created root, an incomplete walk and a rejected map update.
 //! `SensorDegraded` is sent once, on the transition from a fully observed to
-//! a degraded scope (it is meant to be a rare signal); the warning is logged
-//! again whenever the shape of the degradation changes, and the counters
-//! grow every round. A persisting condition therefore never repeats every
-//! interval, and is never silent either.
+//! a degraded scope (it is meant to be a rare signal). The log names the
+//! first degraded round (or the degraded start), then at most once an hour
+//! the number of degraded rounds, then the recovery
+//! ([`crate::log_gate::LogGate`]); the counters grow every round. A
+//! persisting or flapping condition therefore never repeats every interval,
+//! and is never silent either.
 //!
 //! # Partial updates across handles (PR #154 review, P1)
 //! One round applies its delta to several handles (every object of every
@@ -80,6 +82,8 @@ use std::time::{Duration, Instant};
 
 use harw_dod_bpf::cgroup_walk::{self, HostCgroupFs, WalkLimits, WalkReport};
 use harw_dod_bpf::{BpfHandle, BpfScopeWriter, DescendantScope, ScopeDelta};
+
+use crate::log_gate::{LogGate, LogStep};
 
 /// Default interval between two rescans.
 pub const SCOPE_RESCAN_INTERVAL: Duration = Duration::from_secs(2);
@@ -161,6 +165,8 @@ pub struct ScopeRescan {
     next_due: Instant,
     stats: ScopeRescanStats,
     last_health: ScopeHealth,
+    /// Limits the degradation lines over all rounds.
+    degraded_log: LogGate,
     /// Configured roots that did not resolve at start; counted as
     /// unavailable in every round.
     unresolved_roots: usize,
@@ -195,6 +201,7 @@ impl ScopeRescan {
             limits,
             stats,
             last_health: ScopeHealth::default(),
+            degraded_log: LogGate::new(),
             unresolved_roots: 0,
             divergent: BTreeMap::new(),
         }
@@ -208,11 +215,16 @@ impl ScopeRescan {
     ///   profile is missing (see the module docs, "Roots missing at start").
     /// - `startup`: the health of the attach-time expansion. It is the
     ///   baseline of the first round, so a degradation the caller already
-    ///   reported at start is not reported again as `newly_degraded`.
+    ///   reported at start is not reported again as `newly_degraded`. A
+    ///   degraded start also counts as the first logged line
+    ///   (`crate::profile` wrote it), so a later recovery is logged.
     #[must_use]
     pub fn with_startup(mut self, unresolved_roots: usize, startup: ScopeHealth) -> Self {
         self.unresolved_roots = unresolved_roots;
         self.last_health = startup;
+        if startup.is_degraded() {
+            self.degraded_log.hit(self.next_due);
+        }
         self
     }
 
@@ -286,7 +298,7 @@ impl ScopeRescan {
             apply_failed,
         };
         self.record(&delta, health);
-        self.log_round(&delta, health, &report);
+        self.log_round(&delta, health, &report, now);
 
         let newly_degraded = health.is_degraded() && !self.last_health.is_degraded();
         self.last_health = health;
@@ -389,13 +401,19 @@ impl ScopeRescan {
         stats.installed = self.scope.installed_ids().len();
     }
 
-    /// Logs an applied change, and a degradation whenever its shape changes
-    /// (plus the recovery), so a persisting condition does not repeat every
-    /// interval.
-    fn log_round(&self, delta: &ScopeDelta, health: ScopeHealth, report: &WalkReport) {
+    /// Logs an applied change on `debug`, and a degradation as its first
+    /// line, then at most hourly with the number of degraded rounds, then the
+    /// recovery. Between two lines only a changed shape appears, on `debug`.
+    fn log_round(
+        &mut self,
+        delta: &ScopeDelta,
+        health: ScopeHealth,
+        report: &WalkReport,
+        now: Instant,
+    ) {
         let stats = self.stats;
         if !delta.is_empty() && !health.apply_failed {
-            tracing::info!(
+            tracing::debug!(
                 inserted = delta.insert.len(),
                 retired = delta.remove.len(),
                 inserted_total = stats.inserted_total,
@@ -405,10 +423,19 @@ impl ScopeRescan {
                 "bpf cgroup scope updated by rescan"
             );
         }
-        if health == self.last_health {
-            return;
-        }
         if health.is_degraded() {
+            let step = self.degraded_log.hit(now);
+            if step == LogStep::Quiet {
+                if health != self.last_health {
+                    tracing::debug!(
+                        ?health,
+                        overflow_total = stats.overflow_total,
+                        divergent_handles = stats.divergent_handles,
+                        "bpf cgroup scope is degraded in another way"
+                    );
+                }
+                return;
+            }
             tracing::warn!(
                 overflowed = stats.overflowed_last_round,
                 overflow_total = stats.overflow_total,
@@ -423,10 +450,12 @@ impl ScopeRescan {
                 divergent_handles = stats.divergent_handles,
                 installed = stats.installed,
                 capacity = stats.capacity,
+                occurrences = step.occurrences(),
                 "bpf cgroup scope degraded: part of the profile scope is not observed"
             );
-        } else {
+        } else if let Some(unlogged) = self.degraded_log.recovered() {
             tracing::info!(
+                unlogged,
                 rounds = stats.rounds,
                 installed = stats.installed,
                 capacity = stats.capacity,
@@ -499,6 +528,7 @@ mod tests {
     use harw_types::SensorId;
 
     use super::{SCOPE_RESCAN_INTERVAL, ScopeHealth, ScopeRescan};
+    use crate::log_gate::LogStep;
     use crate::test_support::{TestError, TestResult, ctx};
 
     /// Schreiber, der bei den Aufrufen in `fail_calls` (1-basiert) nur einen
@@ -740,6 +770,33 @@ mod tests {
         assert_eq!(probe.rescan.stats.overflow_total, 4);
         assert_eq!(probe.rescan.stats.overflowed_last_round, 2);
         assert_eq!(probe.map()?.len(), 3);
+
+        // Weitere Runden: der Zähler wächst, die Zeile bleibt still.
+        for _ in 0..8 {
+            probe.rescan();
+        }
+        assert_eq!(probe.rescan.stats.overflow_total, 20);
+        let now = probe.start + SCOPE_RESCAN_INTERVAL * 10;
+        assert_eq!(probe.rescan.degraded_log.clone().hit(now), LogStep::Quiet);
+        Ok(())
+    }
+
+    /// Die Zeile zum degradierten Start schrieb `crate::profile`; ohne sie
+    /// mitzuzählen ginge die Zeile zur Erholung verloren.
+    #[test]
+    fn degraded_start_counts_as_the_first_logged_line() -> TestResult {
+        let tree = FakeTree::new()?;
+        let probe = Probe::attach(&tree, MAX_SCOPE_CGROUP_IDS)?;
+        let start = probe.start;
+        let mut healthy = probe.rescan.with_startup(0, ScopeHealth::default());
+        assert_eq!(healthy.degraded_log.recovered(), None);
+        let degraded = ScopeHealth {
+            overflowed: 1,
+            ..ScopeHealth::default()
+        };
+        let mut rescan = healthy.with_startup(0, degraded);
+        assert_eq!(rescan.degraded_log.clone().hit(start), LogStep::Quiet);
+        assert_eq!(rescan.degraded_log.recovered(), Some(0));
         Ok(())
     }
 

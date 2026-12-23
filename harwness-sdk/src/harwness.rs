@@ -75,6 +75,8 @@ impl ModelChoice {
 /// Die Angaben, aus denen die Eingangsbeschreibung der Runtime entsteht.
 #[derive(Debug, Clone)]
 pub(crate) struct SpecInputs {
+    pub(crate) deployment_profile: crate::DeploymentProfile,
+    pub(crate) embedded_transport: Option<crate::TransportProfile>,
     pub(crate) home: PathBuf,
     pub(crate) cwd: PathBuf,
     pub(crate) principal_id: String,
@@ -146,6 +148,8 @@ pub(crate) struct Inner {
     pub(crate) approval_policy: Option<ApprovalPolicy>,
     pub(crate) approvals: Arc<dyn ApprovalHandler>,
     pub(crate) tools: Option<Arc<SdkToolProvider>>,
+    #[cfg(feature = "agent-tools")]
+    pub(crate) remote_tools: Vec<(String, crate::AgentToolSession)>,
     pub(crate) tool_names: Vec<String>,
     pub(crate) contexts: Vec<Arc<dyn harw_extension_api::ContextProvider>>,
     pub(crate) state_store: Arc<dyn StateStore>,
@@ -256,6 +260,13 @@ impl Harwness {
             contexts: inner.contexts.clone(),
         };
         let mut builder = RuntimeAssembly::builder(inner.spec.spec())
+            .deployment_profile(inner.spec.deployment_profile.to_runtime())
+            .embedded_transport(
+                inner
+                    .spec
+                    .embedded_transport
+                    .map(crate::TransportProfile::to_runtime),
+            )
             .model(inner.model.source())
             .stores(RuntimeStores {
                 state_store: Arc::clone(&inner.state_store),
@@ -269,6 +280,15 @@ impl Harwness {
         #[cfg(feature = "unstable-internals")]
         if let Some(resolver) = inner.secret_resolver.as_ref() {
             builder = builder.secret_resolver(Arc::clone(resolver));
+        }
+        #[cfg(feature = "agent-tools")]
+        for (alias, source) in &inner.remote_tools {
+            let provider = harw_tool_remote::RemoteToolProvider::from_scoped_client(
+                source.client.clone(),
+                alias,
+            )
+            .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
+            builder = builder.mixed_remote_tools(provider);
         }
         if let Some(id) = id {
             builder = builder.root_session_id(id);

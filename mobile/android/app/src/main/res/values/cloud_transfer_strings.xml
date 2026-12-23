@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_transfer_channel">File transfers</string>
+    <string name="cloud_transfer_files">%1$d of %2$d files</string>
+    <string name="cloud_transfer_speed">%1$s/s</string>
+    <string name="cloud_transfer_remaining">%1$s left</string>
+    <string name="cloud_transfer_checking">Checking the file</string>
+    <string name="cloud_transfer_saving">Saving</string>
+    <string name="cloud_transfer_pause">Pause</string>
+    <string name="cloud_transfer_continue">Continue</string>
+    <string name="cloud_transfer_cancel">Cancel</string>
+    <string name="cloud_transfer_paused">Paused</string>
+    <string name="cloud_transfer_wait_network">Waiting for a network</string>
+    <string name="cloud_transfer_wait_wifi">Waiting for Wi-Fi</string>
+    <string name="cloud_transfer_wait_unlock">Unlock to continue</string>
+    <string name="cloud_transfer_wait_background">Open the app to continue</string>
+    <string name="cloud_transfer_hosts">The saved devices cannot be read, so no transfer runs. Nothing was deleted.</string>
+    <string name="cloud_transfer_storage">The transfers cannot be read or saved right now.</string>
+    <string name="cloud_transfer_place_gone">The chosen file or folder is no longer available. Choose a new one.</string>
+    <string name="cloud_transfer_failed">Not finished. Open the app for details.</string>
+    <string name="cloud_transfer_wifi_only">Only over Wi-Fi</string>
+    <string name="cloud_transfer_wifi_only_summary">Pause transfers on mobile data and other metered networks</string>
+    <plurals name="cloud_transfer_active">
+        <item quantity="one">Transferring %1$d item</item>
+        <item quantity="other">Transferring %1$d items</item>
+    </plurals>
+    <plurals name="cloud_transfer_public_title">
+        <item quantity="one">%1$d file transfer</item>
+        <item quantity="other">%1$d file transfers</item>
+    </plurals>
+    <plurals name="cloud_transfer_done">
+        <item quantity="one">%1$d transfer finished</item>
+        <item quantity="other">%1$d transfers finished</item>
+    </plurals>
+    <plurals name="cloud_transfer_key_lost">
+        <item quantity="one">%1$d unfinished transfer was removed because its key no longer exists</item>
+        <item quantity="other">%1$d unfinished transfers were removed because their key no longer exists</item>
+    </plurals>
+    <plurals name="cloud_transfer_may_exist">
+        <item quantity="one">%1$d file may already be at the destination. Check there.</item>
+        <item quantity="other">%1$d files may already be at the destination. Check there.</item>
+    </plurals>
+</resources>

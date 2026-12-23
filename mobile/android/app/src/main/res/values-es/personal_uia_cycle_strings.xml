@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_cycle_saved">Hay una referencia de ciclo guardada. Puedes consultar su estado más abajo.</string>
+    <string name="personal_uia_cycle_preview">Vista previa del ciclo de solo lectura</string>
+    <string name="personal_uia_cycle_loading">Buscando un ciclo preparado…</string>
+    <string name="personal_uia_cycle_unavailable">No hay ningún ciclo verificado para este mensaje. No se ha iniciado nada.</string>
+    <string name="personal_uia_cycle_title">Revisar el ciclo de solo lectura</string>
+    <string name="personal_uia_cycle_request">Tu mensaje original</string>
+    <string name="personal_uia_cycle_scope">El servidor preparó estas comprobaciones para tu mensaje. El ciclo solo puede leer los destinos autorizados.</string>
+    <string name="personal_uia_cycle_limits">Destinos de lectura · %1$s\nComprobaciones · %2$s\nLímite de tokens · %3$s</string>
+    <string name="personal_uia_cycle_dates">Fecha prevista · %1$s\nLa autorización caduca · %2$s</string>
+    <string name="personal_uia_cycle_deadline">Confirma antes del %1$s</string>
+    <string name="personal_uia_cycle_start">Iniciar ciclo de solo lectura</string>
+    <string name="personal_uia_cycle_cancel">Cancelar</string>
+    <string name="personal_uia_cycle_expired">La vista previa ya no es válida. No se ha iniciado nada.</string>
+    <string name="personal_uia_cycle_saving">Guardando la referencia del trabajo en este dispositivo…</string>
+    <string name="personal_uia_cycle_save_failed">No se pudo guardar la referencia del trabajo. No se ha iniciado nada.</string>
+    <string name="personal_uia_cycle_starting">Solicitando el inicio del ciclo…</string>
+    <string name="personal_uia_cycle_admitted">El servidor aceptó el ciclo. Pulsa «Comprobar el estado del trabajo» para seguir su progreso.</string>
+    <string name="personal_uia_cycle_already">El servidor ya había aceptado este ciclo. Pulsa «Comprobar el estado del trabajo» para seguir su progreso.</string>
+    <string name="personal_uia_cycle_unknown">Es posible que el servidor haya aceptado el ciclo. Pulsa «Comprobar el estado del trabajo» para averiguarlo.</string>
+</resources>

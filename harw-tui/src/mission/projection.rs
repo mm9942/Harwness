@@ -89,22 +89,41 @@ fn agent_category(role: &str) -> String {
     }
 }
 
-/// Rows of the Active Jobs window: running jobs first (oldest first, as in
-/// the snapshot), then finished ones (newest first) so their detail view stays
-/// reachable. A job-backed child agent that its agent run represents has no
-/// row of its own ([`JobRow::is_listed`]).
+/// Keep a short hand-off from the active list to the grouped history.
+const RECENT_FINISHED_JOB_ROWS: usize = 3;
+
+/// Rows of the Active Jobs window: all active jobs (in snapshot order)
+/// followed by the last few completions. The grouped Finished / Failed
+/// projection still sees the complete snapshot. The fallback order for jobs
+/// without an end timestamp is newest in the manager snapshot first.
 #[must_use]
 pub(crate) fn job_window_rows(jobs: &[JobRow]) -> Vec<&JobRow> {
-    let mut rows: Vec<&JobRow> = jobs
+    let mut rows = Vec::new();
+    let mut recent: Vec<&JobRow> = Vec::with_capacity(RECENT_FINISHED_JOB_ROWS);
+    for row in jobs
         .iter()
-        .filter(|row| row.active && row.is_listed())
-        .collect();
-    rows.extend(
-        jobs.iter()
-            .rev()
-            .filter(|row| !row.active && row.is_listed()),
-    );
+        .rev()
+        .filter(|row| !row.active && row.is_listed())
+    {
+        let index = recent.partition_point(|previous| previous.ended_at >= row.ended_at);
+        if index < RECENT_FINISHED_JOB_ROWS {
+            if recent.len() == RECENT_FINISHED_JOB_ROWS {
+                recent.pop();
+            }
+            recent.insert(index, row);
+        }
+    }
+    rows.extend(jobs.iter().filter(|row| row.active && row.is_listed()));
+    rows.extend(recent);
     rows
+}
+
+/// Number of individually listed completions now shown only in history.
+pub(crate) fn older_job_count(jobs: &[JobRow]) -> usize {
+    jobs.iter()
+        .filter(|row| !row.active && row.is_listed())
+        .count()
+        .saturating_sub(RECENT_FINISHED_JOB_ROWS)
 }
 
 /// Running jobs with a row of their own -- the count every jobs counter shows
@@ -572,6 +591,8 @@ pub(crate) fn acknowledge(monitor: &mut AgentMonitor, category: &TerminalCategor
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod panels;
+
     use super::*;
     use crate::jobs_panel::ChildRunLink;
     use crate::mission::tests::{thinking, turn_event};
@@ -595,6 +616,7 @@ pub(crate) mod tests {
             reason_source: None,
             origin: None,
             cgroup: None,
+            cgroup_observation: None,
             ended_at: None,
             child_link: ChildRunLink::NotAChild,
         }
@@ -692,6 +714,29 @@ pub(crate) mod tests {
             .map(|row| row.id.as_str())
             .collect();
         assert_eq!(ids, vec!["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn job_window_bounds_completed_rows_without_losing_terminal_history() {
+        let jobs = vec![
+            job_in("old", JobState::Succeeded),
+            job_in("earlier", JobState::Failed),
+            job_in("active", JobState::Running),
+            job_in("third", JobState::Stopped),
+            job_in("second", JobState::Failed),
+            job_in("newest", JobState::Succeeded),
+        ];
+        let ids: Vec<_> = job_window_rows(&jobs)
+            .into_iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["active", "newest", "second", "third"]);
+        assert_eq!(older_job_count(&jobs), 2);
+
+        let mut monitor = AgentMonitor::default();
+        monitor.set_jobs(jobs);
+        let rows = terminal_aggregate(&monitor, monitor.jobs());
+        assert_eq!(rows.iter().map(|row| row.total).sum::<usize>(), 5);
     }
 
     /// PL-100 WP 3.5: a suspended job is frozen, not finished -- it stays

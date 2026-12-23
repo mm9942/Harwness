@@ -8,17 +8,23 @@
 mod isolation;
 mod retry;
 pub(crate) mod runtime;
+#[cfg(all(feature = "vpn-client", unix))]
+pub(super) mod vpn;
 
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arti_client::HasKind;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{BootstrapProgress, OnionError, OnionLocator, OnionStream};
+use super::{BootstrapProgress, IsolationScope, OnionError, OnionLocator, OnionStage, OnionStream};
 use retry::{circuit_retry_delay, dial_before_deadline, retry_circuit};
 use runtime::{ArtiClient, create_client, map_arti_error, spawn_progress};
 
@@ -75,7 +81,7 @@ impl OnionClient {
         let bootstrap_client = Arc::clone(&client);
         let bootstrap_task = tokio::spawn(async move {
             if let Err(error) = bootstrap_client.bootstrap().await {
-                let error = map_arti_error(&error, OnionError::Bootstrap);
+                let error = map_arti_error(error, OnionStage::Bootstrap);
                 tracing::debug!(%error, "initial tor bootstrap failed; dial will retry");
             }
         });
@@ -106,7 +112,8 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, timeout, false, None).await
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, false, None)
+            .await
     }
 
     /// Opens a Tor stream with one fresh-circuit retry for a transient error
@@ -116,7 +123,8 @@ impl OnionClient {
         locator: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, timeout, true, None).await
+        self.dial_inner(locator, IsolationScope::SESSION, timeout, true, None)
+            .await
     }
 
     /// Bounds cold bootstrap and circuit establishment independently.
@@ -126,46 +134,314 @@ impl OnionClient {
         bootstrap_timeout: Duration,
         dial_timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        self.dial_inner(locator, bootstrap_timeout, true, Some(dial_timeout))
+        self.dial_inner(
+            locator,
+            IsolationScope::SESSION,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+    }
+
+    /// Dials the selected v3 service and preserves its route provenance.
+    pub async fn dial_files(
+        &self,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_files_lane(locator, 0, bootstrap_timeout, dial_timeout)
             .await
+    }
+
+    /// Dials the selected v3 service on the circuit group of one Files lane.
+    /// An unknown lane fails before bootstrap.
+    pub async fn dial_files_lane(
+        &self,
+        locator: &OnionLocator,
+        lane: u8,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        let scope = IsolationScope::files_lane(lane)?;
+        self.dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout))
+            .await
+            .map(|io| crate::DialedOnionStream {
+                io,
+                locator: locator.clone(),
+            })
+    }
+
+    /// Dials a Session-purpose stream which retains this client until the
+    /// resulting I/O is dropped, including after an HTTP upgrade.
+    pub async fn dial_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_with_bootstrap_budget(locator, bootstrap_timeout, dial_timeout)
+            .await
+            .map(|io| self.retain_stream(io))
+    }
+
+    /// Dials a sealed Files-purpose stream which retains this client until
+    /// the resulting I/O is dropped. Only a genuine Files dial creates it.
+    pub async fn dial_files_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_files_lane_retaining_client(locator, 0, bootstrap_timeout, dial_timeout)
+            .await
+    }
+
+    /// Dials one Files lane and retains this client like
+    /// [`Self::dial_files_retaining_client`].
+    pub async fn dial_files_lane_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        lane: u8,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOnionStream, OnionError> {
+        self.dial_files_lane(locator, lane, bootstrap_timeout, dial_timeout)
+            .await
+            .map(|stream| crate::DialedOnionStream {
+                io: self.retain_stream(stream.into_io()),
+                locator: locator.clone(),
+            })
+    }
+
+    /// Return the actual local isolation group and pinned locator alongside
+    /// the upgraded I/O lifetime, without accepting caller-provided I/O.
+    pub async fn dial_sealed_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedIsolatedOnionStream, OnionError> {
+        let io = self
+            .dial_inner(locator, scope, bootstrap_timeout, true, Some(dial_timeout))
+            .await?;
+        Ok(crate::DialedIsolatedOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+            scope,
+        })
+    }
+
+    /// Dial the selected DoD route and keep this client alive across upgrades.
+    pub async fn dial_dod_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedDodOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::DOD,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedDodOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
+    }
+
+    /// Dial the selected Assistant route and keep this client alive across upgrades.
+    pub async fn dial_assistant_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedAssistantOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::ASSISTANT,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedAssistantOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
+    }
+
+    /// Dial the pinned service on its separate Terminal circuit group.
+    pub async fn dial_terminal(
+        &self,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::TERMINAL,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedTerminalOnionStream {
+            io,
+            locator: locator.clone(),
+        })
+    }
+
+    /// Keep the Arti runtime alive across the terminal HTTP upgrade.
+    pub async fn dial_terminal_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedTerminalOnionStream, OnionError> {
+        self.dial_terminal(locator, bootstrap_timeout, dial_timeout)
+            .await
+            .map(|mut stream| {
+                stream.io = self.retain_stream(stream.io);
+                stream
+            })
+    }
+
+    /// Opens one stream in the Owner Status circuit group. The caller must
+    /// authenticate the selected peer, and bootstrap and dial share `timeout`.
+    pub async fn dial_owner_status(
+        &self,
+        locator: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let scope = isolation::owner_status_scope()?;
+        self.dial_inner(locator, scope, timeout, false, None).await
+    }
+
+    /// Open neutral byte I/O in a caller-selected local isolation group.
+    /// Bootstrap and rendezvous share one timeout. Application authentication is separate.
+    pub async fn dial_isolated(
+        &self,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(locator, scope, timeout, true, None).await
+    }
+
+    /// Open an isolated stream that keeps this client alive across upgrades.
+    pub async fn dial_isolated_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_isolated(locator, scope, timeout)
+            .await
+            .map(|io| self.retain_stream(io))
+    }
+
+    /// Keep the isolated stream and this Arti owner together. Bootstrap
+    /// and circuit establishment each run within the caller's deadline.
+    pub async fn dial_isolated_retaining_client_before(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+        deadline: Instant,
+    ) -> Result<OnionStream, OnionError> {
+        let io = retry::dial_with_budgets(
+            deadline,
+            bootstrap_timeout,
+            dial_timeout,
+            self.bootstrap(),
+            |until| self.connect_before(locator, scope, true, until),
+        )
+        .await?;
+        Ok(self.retain_stream(io))
+    }
+
+    /// Dial the pinned client-plane service on its separate operator command circuit group.
+    pub async fn dial_operator_command_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedOperatorCommandOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::OPERATOR_COMMAND,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedOperatorCommandOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
+    }
+
+    fn retain_stream(self: &Arc<Self>, io: OnionStream) -> OnionStream {
+        Box::pin(RetainedOnionStream {
+            io,
+            _client: Arc::clone(self),
+        })
+    }
+
+    async fn bootstrap(&self) -> Result<(), OnionError> {
+        self.client
+            .bootstrap()
+            .await
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+    }
+
+    async fn connect_before(
+        &self,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        retry: bool,
+        deadline: Instant,
+    ) -> Result<OnionStream, OnionError> {
+        let connect = |fresh| async move {
+            let prefs = isolation::preferences(locator, scope, fresh);
+            if fresh {
+                tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
+            }
+            self.client
+                .connect_with_prefs((locator.host(), locator.port()), &prefs)
+                .await
+        };
+        let stream = if retry {
+            let initial_budget = retry::initial_circuit_budget(Instant::now(), deadline);
+            retry_circuit(initial_budget, connect, |error| {
+                circuit_retry_delay(error.kind())
+            })
+            .await
+        } else {
+            connect(false).await
+        }
+        .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
+        Ok(Box::pin(stream))
     }
 
     async fn dial_inner(
         &self,
         locator: &OnionLocator,
+        scope: IsolationScope,
         timeout: Duration,
         retry: bool,
         dial_timeout: Option<Duration>,
     ) -> Result<OnionStream, OnionError> {
         let deadline = Instant::now() + timeout;
-        let attempt = |deadline: Instant| async move {
-            let connect = |fresh| async move {
-                let prefs = isolation::preferences(locator, fresh);
-                if fresh {
-                    tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
-                }
-                self.client
-                    .connect_with_prefs((locator.host(), locator.port()), &prefs)
-                    .await
-            };
-            let stream = if retry {
-                let initial_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-                retry_circuit(initial_budget, connect, |error| {
-                    circuit_retry_delay(error.kind())
-                })
-                .await
-            } else {
-                connect(false).await
-            }
-            .map_err(|error| map_arti_error(&error, OnionError::Connect))?;
-            Ok::<OnionStream, OnionError>(Box::pin(stream))
-        };
-        let bootstrap = async {
-            self.client
-                .bootstrap()
-                .await
-                .map_err(|e| map_arti_error(&e, OnionError::Bootstrap))
-        };
+        let attempt = |deadline| self.connect_before(locator, scope, retry, deadline);
+        let bootstrap = self.bootstrap();
         let result = match dial_timeout {
             Some(dial_timeout) => {
                 tokio::time::timeout_at(deadline, bootstrap)
@@ -193,6 +469,41 @@ impl Drop for OnionClient {
     }
 }
 
+// Keep Arti ownership in the I/O so Hyper, WebSocket and their split
+// halves inherit it automatically when they take ownership of the stream.
+struct RetainedOnionStream<C> {
+    io: OnionStream,
+    _client: Arc<C>,
+}
+
+impl<C> AsyncRead for RetainedOnionStream<C> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.get_mut().io.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl<C> AsyncWrite for RetainedOnionStream<C> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().io.as_mut().poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().io.as_mut().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().io.as_mut().poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::runtime::{client_config, install_crypto_provider, progress_of};
@@ -201,6 +512,35 @@ mod tests {
     use arti_client::status::BootstrapStatus;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_io_holds_client_until_last_stream_drops() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir()?;
+        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            dir.path().join("state"),
+            dir.path().join("cache"),
+        ))?);
+        let runtime = Arc::downgrade(&client);
+        let (one, mut one_peer) = tokio::io::duplex(16);
+        let (two, mut two_peer) = tokio::io::duplex(16);
+        let mut one = client.retain_stream(Box::pin(one));
+        let mut two = client.retain_stream(Box::pin(two));
+        drop(client);
+
+        one_peer.write_u8(1).await?;
+        assert_eq!(one.read_u8().await?, 1);
+        assert!(runtime.upgrade().is_some());
+        drop(one);
+
+        two.write_u8(2).await?;
+        assert_eq!(two_peer.read_u8().await?, 2);
+        assert!(runtime.upgrade().is_some());
+        drop(two);
+        assert!(runtime.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn client_config_builds_for_private_dirs() -> TestResult {
@@ -313,10 +653,38 @@ mod tests {
     }
 
     #[test]
+    fn temporary_circuit_refusal_waits_before_retrying() {
+        let delay = circuit_retry_delay(ErrorKind::CircuitRefused);
+        assert!(delay.is_some_and(|delay| !delay.is_zero()));
+        assert!(circuit_retry_delay(ErrorKind::OnionServiceWrongClientAuth).is_none());
+        assert!(circuit_retry_delay(ErrorKind::OnionServiceProtocolViolation).is_none());
+    }
+
+    #[test]
     fn incomplete_onion_directory_has_a_retry_delay() {
         assert_eq!(
             circuit_retry_delay(ErrorKind::BootstrapRequired),
             Some(Duration::from_secs(2))
         );
+    }
+}
+
+impl OnionClient {
+    /// Dial the explicitly selected R18 publication on its own circuit group.
+    pub async fn dial_agent_tools_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::from_label(b"harw.agent-tools.r18")?,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| self.retain_stream(io))
     }
 }

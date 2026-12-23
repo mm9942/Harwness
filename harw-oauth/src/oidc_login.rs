@@ -20,6 +20,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::endpoint::credential_client;
 use crate::error::{OAuthError, OAuthResult};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,13 +142,19 @@ struct DeviceResponse {
 
 /// Startet den Device-Flow.
 ///
+/// `_client` bleibt unbenutzt: seine Redirect-Policy ist nicht pruefbar, daher
+/// sendet ein eigener Client ohne Redirects.
+///
 /// # Errors
+/// [`OAuthError::InsecureEndpoint`] bei Klartext-HTTP ausserhalb von Loopback;
 /// [`OAuthError::TokenExchange`] bei Fehlerstatus, sonst Transport-/Formatfehler.
 pub async fn start_device_flow(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     provider: &OidcProvider,
 ) -> OAuthResult<DeviceAuthorization> {
-    let response = client
+    let response = credential_client(&provider.device_authorization_endpoint)?
+        .timeout(HTTP_TIMEOUT)
+        .build()?
         .post(&provider.device_authorization_endpoint)
         .form(&[
             ("client_id", provider.client_id.as_str()),
@@ -180,7 +187,10 @@ pub async fn start_device_flow(
         verification_uri: body.verification_uri,
         verification_uri_complete: body.verification_uri_complete,
         expires_in: body.expires_in.min(MAX_FLOW_SECS),
-        interval: body.interval.unwrap_or(MIN_INTERVAL_SECS).max(MIN_INTERVAL_SECS),
+        interval: body
+            .interval
+            .unwrap_or(MIN_INTERVAL_SECS)
+            .max(MIN_INTERVAL_SECS),
     })
 }
 
@@ -218,7 +228,11 @@ struct TokenBody {
 
 /// Fragt den Token-Endpoint einmal ab und prueft ein ggf. erhaltenes ID-Token.
 ///
+/// `client` laedt nur das JWKS; der Device-Code geht ueber einen eigenen
+/// Client ohne Redirects.
+///
 /// # Errors
+/// [`OAuthError::InsecureEndpoint`] bei Klartext-HTTP ausserhalb von Loopback,
 /// Transport- und Formatfehler sowie ein ungueltiges ID-Token
 /// ([`OAuthError::MalformedInput`]); Fehlerdetails enthalten nie Token.
 pub async fn poll_device_flow(
@@ -226,7 +240,9 @@ pub async fn poll_device_flow(
     provider: &OidcProvider,
     flow: &DeviceAuthorization,
 ) -> OAuthResult<DevicePoll> {
-    let response = client
+    let response = credential_client(&provider.token_endpoint)?
+        .timeout(HTTP_TIMEOUT)
+        .build()?
         .post(&provider.token_endpoint)
         .form(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -432,4 +448,75 @@ async fn read_json_any<T: serde::de::DeserializeOwned>(
     }
     serde_json::from_slice(&data)
         .map_err(|_| OAuthError::MalformedInput("invalid response document".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx, spawn_plaintext_redirect_stub};
+
+    fn provider(endpoint: &str) -> OidcProvider {
+        OidcProvider {
+            issuer: "https://issuer.example.test".to_owned(),
+            client_id: "client".to_owned(),
+            scopes: "openid".to_owned(),
+            device_authorization_endpoint: endpoint.to_owned(),
+            token_endpoint: endpoint.to_owned(),
+            jwks_uri: "https://issuer.example.test/jwks".to_owned(),
+        }
+    }
+
+    fn device_flow() -> DeviceAuthorization {
+        DeviceAuthorization {
+            device_code: SecretString::from("device-1".to_owned()),
+            user_code: "USER".to_owned(),
+            verification_uri: "https://issuer.example.test/device".to_owned(),
+            verification_uri_complete: None,
+            expires_in: MAX_FLOW_SECS,
+            interval: MIN_INTERVAL_SECS,
+        }
+    }
+
+    #[tokio::test]
+    async fn device_requests_reject_remote_plaintext_endpoint() -> TestResult {
+        let client = login_client().map_err(ctx("Client bauen"))?;
+        let provider = provider("http://192.0.2.1/device");
+        assert!(matches!(
+            start_device_flow(&client, &provider).await,
+            Err(OAuthError::InsecureEndpoint)
+        ));
+        assert!(matches!(
+            poll_device_flow(&client, &provider, &device_flow()).await,
+            Err(OAuthError::InsecureEndpoint)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_requests_do_not_follow_redirect_to_plaintext() -> TestResult {
+        // Absichtlich ein Client, der Redirects folgen wuerde.
+        let client = reqwest::Client::new();
+        let (endpoint, stub) = spawn_plaintext_redirect_stub()?;
+        assert!(matches!(
+            start_device_flow(&client, &provider(&endpoint)).await,
+            Err(OAuthError::TokenExchange { status: 307, .. })
+        ));
+        let form = stub
+            .join()
+            .map_err(|_| TestError::Unexpected("redirect stub panicked".to_owned()))??;
+        assert!(form.contains("client_id=client"));
+
+        // Die leere Redirect-Antwort ist kein JSON-Dokument; ein Folgen des
+        // Redirects endete stattdessen in einem Transportfehler.
+        let (endpoint, stub) = spawn_plaintext_redirect_stub()?;
+        assert!(matches!(
+            poll_device_flow(&client, &provider(&endpoint), &device_flow()).await,
+            Err(OAuthError::MalformedInput(_))
+        ));
+        let form = stub
+            .join()
+            .map_err(|_| TestError::Unexpected("redirect stub panicked".to_owned()))??;
+        assert!(form.contains("device_code=device-1"));
+        Ok(())
+    }
 }

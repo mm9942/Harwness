@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use harw_agent_compiler::discovery::Target;
 use harw_agent_compiler::passes::{Pass, RightsCheck};
-use harw_agent_compiler::{AgentInput, Compiled, Compiler, CompilerEnv, CompilerOptions};
+use harw_agent_compiler::{
+    AgentInput, CompileError, Compiled, Compiler, CompilerEnv, CompilerOptions,
+};
 use harw_agent_dsl::lower_v2::WORK_DRIVER_TOOLS;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -105,6 +107,19 @@ fn test_driven_orchestrator_example_lowers_its_work_driver() -> TestResult {
             "`{tool}` is missing from the compiled tool list"
         );
     }
+
+    // `executor` requires `shell.exec`: passed on, never callable here.
+    let ir = &compiled.unit.ir;
+    for tool in ["shell.exec", "job.start"] {
+        assert!(
+            ir.spawn.pass_on_tools.iter().any(|t| t == tool),
+            "`{tool}` is not passed on"
+        );
+        assert!(
+            !ir.tools.admitted.iter().any(|t| t == tool),
+            "`{tool}` must not be callable by the orchestrator"
+        );
+    }
     Ok(())
 }
 
@@ -146,6 +161,45 @@ fn test_driven_orchestrator_without_work_driver_table_has_no_driver() -> TestRes
         "a definition without [work_driver] must lower to work_driver == None"
     );
     Ok(())
+}
+
+/// Without the pass-on list the `executor` could not start its commands: the
+/// compiler refuses the family instead of building it half equipped.
+#[test]
+fn test_driven_orchestrator_needs_its_pass_on_list_for_the_executor() -> TestResult {
+    let source = example_dir()?;
+    let scratch = tempfile::tempdir()?;
+    let copy = scratch.path().join("driven-orchestrator");
+    std::fs::create_dir_all(&copy)?;
+    std::fs::copy(source.join("system.md"), copy.join("system.md"))?;
+    let original = std::fs::read_to_string(source.join(DEFINITION))?;
+    let stripped: String = original
+        .lines()
+        .filter(|line| !line.starts_with("pass_on_tools"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let parsed: toml::Table = toml::from_str(&stripped)?;
+    let delegation = parsed.get("delegation").ok_or("[delegation] is missing")?;
+    assert!(delegation.get("pass_on_tools").is_none());
+    assert!(delegation.get("targets").is_some());
+    std::fs::write(copy.join(DEFINITION), stripped)?;
+
+    let mut compiler = compiler_in(scratch.path())?;
+    match compiler.compile_input(&AgentInput::Path(copy)) {
+        Err(CompileError::Diagnostics(diagnostics)) => {
+            assert!(
+                diagnostics.iter().any(|diagnostic| {
+                    diagnostic.code == "HARW-BUILD-013"
+                        && diagnostic.message.contains("`executor`")
+                        && diagnostic.message.contains("shell.exec")
+                }),
+                "{diagnostics}"
+            );
+            Ok(())
+        }
+        Err(other) => Err(other.into()),
+        Ok(_) => Err("the example must not build without its pass-on list".into()),
+    }
 }
 
 #[test]

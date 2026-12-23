@@ -176,10 +176,17 @@ impl ChatGptPlanStore {
             digest.update(field);
         }
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        digest.finalize().iter().flat_map(|byte| {
-            let byte = *byte;
-            [HEX[(byte >> 4) as usize] as char, HEX[(byte & 15) as usize] as char]
-        }).collect()
+        digest
+            .finalize()
+            .iter()
+            .flat_map(|byte| {
+                let byte = *byte;
+                [
+                    HEX[(byte >> 4) as usize] as char,
+                    HEX[(byte & 15) as usize] as char,
+                ]
+            })
+            .collect()
     }
 
     fn check_registration(
@@ -845,7 +852,10 @@ mod tests {
             String::from_utf8(body).map_err(io::Error::other)
         });
 
-        let (first, second) = tokio::join!(store.refresh(&endpoint, None), store.refresh(&endpoint, None));
+        let (first, second) = tokio::join!(
+            store.refresh(&endpoint, None),
+            store.refresh(&endpoint, None)
+        );
         assert!(first?.expose_secret() == "replacement-access");
         assert!(second?.expose_secret() == "replacement-access");
         let persisted = active_credentials(store.read()?)?;

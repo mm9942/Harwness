@@ -723,6 +723,7 @@ mod integration_tests {
             control,
             deadline,
             role_instructions: None,
+            personal_worker: None,
             tool_meter: super::super::super::ledger_tool_meter(&ledger),
             ledger: Arc::clone(&ledger),
             collection_ceiling: Some(sandbox),

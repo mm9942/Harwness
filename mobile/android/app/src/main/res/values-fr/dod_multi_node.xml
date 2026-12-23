@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_multi_assigned">Affectations uniquement</string>
+    <string name="dod_multi_limit">Limite de sélection atteinte.</string>
+    <string name="dod_multi_pin">Clé épinglée · SHA-256 · %1$s</string>
+    <string name="dod_multi_offline">Hors ligne ou inaccessible</string>
+    <string name="dod_multi_denied">Accès refusé ou révoqué</string>
+    <string name="dod_multi_busy">Occupé. Réessayez plus tard.</string>
+    <string name="dod_multi_expired">Données périmées ou expirées. Actualisez pour vérifier.</string>
+    <string name="dod_multi_no_assignment">Aucune affectation visible</string>
+    <string name="dod_multi_unverified">Impossible de vérifier la source ou l’accès.</string>
+    <string name="dod_multi_epoch">Époque du coordinateur · %1$s</string>
+    <string name="dod_multi_rule_id">Règle · %1$s</string>
+    <string name="dod_multi_skipped">Certaines sources enregistrées n’ont pas pu être vérifiées et sont indisponibles.</string>
+</resources>

@@ -1,16 +1,20 @@
 //! Exact source attachment reads; no raw MediaRef or alternate backend lookup.
-use std::{sync::{Arc, Weak}, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use harw_protocol::session_wire::{
-    ArchiveRowLocatorV1, MEDIA_PREVIEW_MAX_BYTES, MEDIA_PREVIEW_PART_BYTES,
-    SessionMediaModeV1, SessionMediaPreviewReplyV1 as Reply, SessionMediaPreviewV1,
-    SessionMediaSourceV1,
+    ArchiveRowLocatorV1, MEDIA_PREVIEW_MAX_BYTES, MEDIA_PREVIEW_PART_BYTES, SessionMediaModeV1,
+    SessionMediaPreviewReplyV1 as Reply, SessionMediaPreviewV1, SessionMediaSourceV1,
 };
 use harw_types::{ItemId, SessionId};
 
 use super::archive::{MobileArchiveRowLocator, MobileArchiveScope};
-use super::{BackendKind, Link, MobileCore, MobileError, ServerProfile, features, parse_session_id};
+use super::{
+    BackendKind, Link, MobileCore, MobileError, ServerProfile, features, parse_session_id,
+};
 
 static PREVIEW_ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const READ_DEADLINE: Duration = Duration::from_secs(85);
@@ -71,20 +75,25 @@ impl MobileCore {
         let link = state.active()?;
         let same_authority = match (link.backend.kind(), expected) {
             (BackendKind::Local, None) => true,
-            (BackendKind::Remote, Some(expected)) => state.profile.as_ref()
-                .is_some_and(|actual| actual.same_authority(&expected)
-                    && actual.profile.server_node_id == expected.profile.server_node_id),
+            (BackendKind::Remote, Some(expected)) => state.profile.as_ref().is_some_and(|actual| {
+                actual.same_authority(&expected)
+                    && actual.profile.server_node_id == expected.profile.server_node_id
+            }),
             _ => false,
         };
         if !same_authority {
             return Err(MobileError::Disconnected);
         }
         if !link.backend.granted().observe {
-            return Err(MobileError::Denied { detail: "Session media requires Observe".into() });
+            return Err(MobileError::Denied {
+                detail: "Session media requires Observe".into(),
+            });
         }
         state.session(&session)?.require_live()?;
         Ok(Arc::new(MobileMediaScope {
-            session, profile_epoch: state.profile_epoch, link: Arc::downgrade(&link),
+            session,
+            profile_epoch: state.profile_epoch,
+            link: Arc::downgrade(&link),
         }))
     }
 
@@ -108,19 +117,24 @@ impl MobileCore {
             };
             if state.profile_epoch != scope.profile_epoch
                 || !Weak::ptr_eq(&scope.link, &Arc::downgrade(&current))
-                || !state.session(&scope.session).is_ok_and(|it| it.require_live().is_ok())
+                || !state
+                    .session(&scope.session)
+                    .is_ok_and(|it| it.require_live().is_ok())
             {
                 return MobileMediaPreview::Offline;
             }
             current
         };
-        self.read_media_preview(link, SessionMediaPreviewV1 {
-            session_id: scope.session.clone(),
-            source: SessionMediaSourceV1::Canonical { item_id },
-            attachment_index,
-            mode: mode.into(),
-            continuation: None,
-        })
+        self.read_media_preview(
+            link,
+            SessionMediaPreviewV1 {
+                session_id: scope.session.clone(),
+                source: SessionMediaSourceV1::Canonical { item_id },
+                attachment_index,
+                mode: mode.into(),
+                continuation: None,
+            },
+        )
     }
 
     /// Archive rows use a current, reauthorized server-issued checkpoint;
@@ -144,16 +158,22 @@ impl MobileCore {
             Ok(link) => link,
             Err(error) => return preview_error(error),
         };
-        self.read_media_preview(link, SessionMediaPreviewV1 {
-            session_id,
-            source: SessionMediaSourceV1::Archive {
-                checkpoint_id,
-                row: ArchiveRowLocatorV1 { sequence: row.sequence, item_id },
+        self.read_media_preview(
+            link,
+            SessionMediaPreviewV1 {
+                session_id,
+                source: SessionMediaSourceV1::Archive {
+                    checkpoint_id,
+                    row: ArchiveRowLocatorV1 {
+                        sequence: row.sequence,
+                        item_id,
+                    },
+                },
+                attachment_index,
+                mode: mode.into(),
+                continuation: None,
             },
-            attachment_index,
-            mode: mode.into(),
-            continuation: None,
-        })
+        )
     }
 }
 
@@ -163,7 +183,12 @@ impl MobileCore {
         link: Arc<Link>,
         mut params: SessionMediaPreviewV1,
     ) -> MobileMediaPreview {
-        if !link.backend.features().iter().any(|it| it == features::SESSION_MEDIA_PREVIEW_V1) {
+        if !link
+            .backend
+            .features()
+            .iter()
+            .any(|it| it == features::SESSION_MEDIA_PREVIEW_V1)
+        {
             return MobileMediaPreview::Unsupported;
         }
         let shared = Arc::clone(&self.shared);
@@ -178,17 +203,24 @@ impl MobileCore {
                     if !shared.state().same_link(&link) {
                         return Ok(MobileMediaPreview::Offline);
                     }
-                    let reply = link.request(
-                        link.backend.port().session_media_preview(params.clone()),
-                    ).await?;
+                    let reply = link
+                        .domain_request(link.backend.port().session_media_preview(params.clone()))
+                        .await?;
                     if !shared.state().same_link(&link) {
                         return Ok(MobileMediaPreview::Offline);
                     }
                     let Reply::Part {
-                        mime, total_bytes, offset, data_b64, continuation,
-                    } = reply else {
+                        mime,
+                        total_bytes,
+                        offset,
+                        data_b64,
+                        continuation,
+                    } = reply
+                    else {
                         return Ok(match reply {
-                            Reply::OpenRequired if current.is_none() => MobileMediaPreview::OpenRequired,
+                            Reply::OpenRequired if current.is_none() => {
+                                MobileMediaPreview::OpenRequired
+                            }
                             Reply::Missing => MobileMediaPreview::Missing,
                             Reply::Unsupported => MobileMediaPreview::Unsupported,
                             Reply::Busy => MobileMediaPreview::Busy,
@@ -196,18 +228,28 @@ impl MobileCore {
                         });
                     };
                     let total = total_bytes as usize;
-                    if total == 0 || total > MEDIA_PREVIEW_MAX_BYTES
+                    if total == 0
+                        || total > MEDIA_PREVIEW_MAX_BYTES
                         || offset as usize != payload.len()
                         || data_b64.len() > MEDIA_PREVIEW_PART_BYTES.div_ceil(3) * 4
-                        || !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                        || !matches!(
+                            mime.as_str(),
+                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                        )
                         || (params.mode == SessionMediaModeV1::Thumbnail
                             && (total > MEDIA_PREVIEW_PART_BYTES || continuation.is_some()))
-                        || current.as_ref().is_some_and(|(kind, size)| kind != &mime || *size != total)
+                        || current
+                            .as_ref()
+                            .is_some_and(|(kind, size)| kind != &mime || *size != total)
                     {
                         return Ok(MobileMediaPreview::Unreadable);
                     }
                     let bytes = match STANDARD.decode(data_b64) {
-                        Ok(bytes) if !bytes.is_empty() && bytes.len() <= MEDIA_PREVIEW_PART_BYTES => bytes,
+                        Ok(bytes)
+                            if !bytes.is_empty() && bytes.len() <= MEDIA_PREVIEW_PART_BYTES =>
+                        {
+                            bytes
+                        }
                         _ => return Ok(MobileMediaPreview::Unreadable),
                     };
                     if payload.len().saturating_add(bytes.len()) > total {
@@ -219,10 +261,14 @@ impl MobileCore {
                     }
                     payload.extend_from_slice(&bytes);
                     match continuation {
-                        Some(ticket) if bytes.len() == MEDIA_PREVIEW_PART_BYTES
-                            && payload.len() < total
-                            && valid_ticket(&ticket)
-                            && params.continuation.as_ref().is_none_or(|old| old == &ticket) =>
+                        Some(ticket)
+                            if bytes.len() == MEDIA_PREVIEW_PART_BYTES
+                                && payload.len() < total
+                                && valid_ticket(&ticket)
+                                && params
+                                    .continuation
+                                    .as_ref()
+                                    .is_none_or(|old| old == &ticket) =>
                         {
                             params.continuation = Some(ticket);
                         }
@@ -238,26 +284,31 @@ impl MobileCore {
                         _ => return Ok(MobileMediaPreview::Unreadable),
                     }
                 }
-            }).await;
+            })
+            .await;
             match result {
                 Ok(value) => value,
                 Err(_) => Ok(MobileMediaPreview::Busy),
             }
-        }).unwrap_or_else(preview_error)
+        })
+        .unwrap_or_else(preview_error)
     }
 }
 
 fn valid_ticket(ticket: &str) -> bool {
     (32..=64).contains(&ticket.len())
-        && ticket.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        && ticket
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 fn preview_error(error: MobileError) -> MobileMediaPreview {
     match error {
         MobileError::Busy { .. } => MobileMediaPreview::Busy,
         MobileError::Denied { .. } | MobileError::Revoked => MobileMediaPreview::Denied,
-        MobileError::Disconnected | MobileError::Connect { .. } | MobileError::Transport { .. } =>
-            MobileMediaPreview::Offline,
+        MobileError::Disconnected | MobileError::Connect { .. } | MobileError::Transport { .. } => {
+            MobileMediaPreview::Offline
+        }
         _ => MobileMediaPreview::Unreadable,
     }
 }

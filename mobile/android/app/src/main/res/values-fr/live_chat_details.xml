@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_tool">Outil</string>
+    <string name="live_chat_tool_done">Terminé</string>
+    <string name="live_chat_sync_time">Dernière vérification à %1$s</string>
+    <string name="live_chat_images_ready">Préparation des images · %1$d/%2$d</string>
+    <string name="live_chat_model">Modèle</string>
+    <string name="live_chat_device">Sur cet appareil</string>
+    <string name="live_chat_device_model">Appareil/%1$s</string>
+    <string name="live_chat_vision_tag">%1$s · Images</string>
+    <string name="live_chat_next_model">%1$s · À partir du prochain message</string>
+    <string name="live_chat_active_model">Actif · %1$s</string>
+    <string name="live_chat_models_count">Modèles · %1$d</string>
+    <string name="live_chat_missing_local">Téléchargez ou importez un modèle dans %1$s → %2$s.</string>
+    <string name="live_chat_missing_api">Aucun modèle enregistré. Ouvrez %1$s → %2$s et choisissez la liste des modèles du fournisseur.</string>
+    <string name="live_chat_provider_failed">Impossible de charger les fournisseurs.</string>
+    <string name="live_chat_models_failed">Impossible de charger les modèles.</string>
+    <string name="live_chat_default_failed">Impossible de sélectionner le modèle par défaut.</string>
+    <string name="live_chat_model_failed">Impossible de sélectionner le modèle.</string>
+    <string name="live_chat_changed">La conversation ou le brouillon a changé. Aucun envoi.</string>
+    <string name="live_chat_image_changed">L’image distante est indisponible. Aucun envoi. Sélectionnez-la à nouveau.</string>
+    <string name="live_chat_image">Image %1$d</string>
+</resources>

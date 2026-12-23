@@ -209,8 +209,8 @@ case ${1:-} in
         ;;
     -h)
         printf '%s\n' 'Sections:' \
-            ' 1 tracepoint/sched/sched_process_exec' \
-            ' 2 tracepoint/sched/sched_process_exit' \
+            ' 1 tp_btf/sched_process_exec' \
+            ' 2 tp_btf/sched_process_exit' \
             ' 3 fentry/tcp_v4_connect' \
             ' 4 fentry/tcp_v6_connect'
         ;;

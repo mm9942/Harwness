@@ -3,21 +3,20 @@
 //!
 //! # Responsibility
 //! [`JobLanes`] owns one [`ResizablePermits`] per lane (`work_driver` for
-//! long agent runs, `memory` for memory maintenance). The worker runs inside
-//! `harw serve`; an operator changes limits from another process (`/jobs
-//! permits`), so the control channel is a pair of small files in the job
-//! store root:
+//! long agent runs, `memory` for memory maintenance). These pools bound
+//! local task creation only. Shared admission and live operator status use
+//! [`profile`] across `serve`, local and Personal UIA workers:
 //!
 //! - `lane-limits.json` — operator overrides (`{"work_driver": 4}`), written
-//!   by [`write_limit`], applied by the worker on its next poll
-//!   ([`JobLanes::apply_overrides`]);
-//! - `lane-status.json` — the worker's last published usage
-//!   ([`JobLanes::publish_status`]), read by [`read_status`].
+//!   by [`write_limit`], read again under the profile lock before claim.
+//! - `lane-profile-v2.json` — exact active reservations, reconciled against
+//!   durable job leases under that same lock.
+//! - `lane-status.json` — advisory fallback for profiles on older versions.
 //!
-//! Both files are advisory and best-effort: a missing or corrupt file means
-//! "no override" / "no worker status"; writes are atomic (temp + rename).
-//! The `[jobs] max_running` config value is the default of the
-//! `work_driver` lane, applied at worker start.
+//! Invalid controls fail closed at admission. Use [`profile::read_status_checked`]
+//! for operator output so errors are distinguished from an idle profile.
+
+pub mod profile;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -36,9 +35,6 @@ pub const LANE_NAMES: [&str; 2] = [LANE_WORK_DRIVER, LANE_MEMORY];
 /// Default limit of the memory lane: maintenance runs serialise on the
 /// consolidation lock anyway.
 pub const DEFAULT_MEMORY_LANE_LIMIT: usize = 1;
-
-const LIMITS_FILE: &str = "lane-limits.json";
-const STATUS_FILE: &str = "lane-status.json";
 
 /// One lane's usage, as published by the worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,17 +133,14 @@ impl JobLanes {
     /// # Errors
     /// The I/O error of the atomic write.
     pub fn publish_status(&self, root: &Path) -> io::Result<()> {
-        write_json_atomic(&root.join(STATUS_FILE), &self.status())
+        profile::write_legacy_status(root, &self.status())
     }
 }
 
 /// The operator overrides stored in `root` (empty when absent or corrupt).
 #[must_use]
 pub fn read_limits(root: &Path) -> BTreeMap<String, usize> {
-    std::fs::read(root.join(LIMITS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    profile::read_limits_checked(root).unwrap_or_default()
 }
 
 /// Records an operator override for `lane` (clamped to the valid range) and
@@ -163,31 +156,14 @@ pub fn write_limit(root: &Path, lane: &str, limit: usize) -> io::Result<usize> {
         ));
     }
     let limit = limit.clamp(MIN_PERMITS, MAX_PERMITS);
-    let mut limits = read_limits(root);
-    limits.insert(lane.to_owned(), limit);
-    write_json_atomic(&root.join(LIMITS_FILE), &limits)?;
+    profile::write_limit(root, lane, limit)?;
     Ok(limit)
 }
 
-/// The status last published by a worker on `root` (empty when none).
+/// Latest profile-wide usage. Legacy advisory API, returning empty on error.
 #[must_use]
 pub fn read_status(root: &Path) -> Vec<LaneStatus> {
-    std::fs::read(root.join(STATUS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    profile::read_status_checked(root).unwrap_or_default()
 }
 
 #[cfg(test)]

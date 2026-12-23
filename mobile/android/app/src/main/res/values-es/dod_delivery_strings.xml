@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_delivery_title">Actividad reciente de notificaciones</string>
+    <string name="dod_delivery_empty">No se han registrado avisos en directo para este perfil durante esta conexión.</string>
+    <string name="dod_delivery_scope">Hasta 32 avisos en directo de este perfil durante la conexión actual. El envío a Android no confirma que se hayan mostrado ni leído.</string>
+    <string name="dod_delivery_totals">Enviadas a Android · %1$d\nAbiertas desde notificaciones · %2$d</string>
+    <string name="dod_delivery_issues">Bloqueadas · %1$d   Fallidas · %2$d</string>
+    <string name="dod_delivery_grouped">Envíos con varios avisos agrupados · %1$d</string>
+    <string name="dod_delivery_event">%1$s · %2$s</string>
+    <string name="dod_delivery_submitted">Enviada a Android</string>
+    <string name="dod_delivery_blocked">Android bloqueó las notificaciones de la aplicación o del canal.</string>
+    <string name="dod_delivery_failed">Error al enviar la notificación a Android.</string>
+    <string name="dod_delivery_opened">Vista abierta desde la notificación · %1$s</string>
+    <string name="dod_delivery_less">Mostrar solo las más recientes</string>
+    <string name="dod_delivery_all">Mostrar todas las entradas (%1$d)</string>
+    <plurals name="dod_delivery_batch">
+        <item quantity="one">Enviada a Android con %1$d hallazgo adicional.</item>
+        <item quantity="other">Enviada a Android con %1$d hallazgos adicionales.</item>
+    </plurals>
+    <plurals name="dod_delivery_burst">
+        <item quantity="one">Actualización silenciosa enviada a Android · %1$d repetición en esta serie</item>
+        <item quantity="other">Actualización silenciosa enviada a Android · %1$d repeticiones en esta serie</item>
+    </plurals>
+    <string name="dod_medium_channel">DoD · Hallazgos de gravedad media</string>
+    <string name="dod_medium_title">Hallazgos de gravedad media de Harw</string>
+    <string name="dod_medium_message">Abre DoD para revisarlos.</string>
+    <string name="dod_medium_note">Una sola notificación silenciosa con el número de hallazgos. Desactivada de forma predeterminada.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d hallazgo nuevo de gravedad media</item>
+        <item quantity="other">%1$d hallazgos nuevos de gravedad media</item>
+    </plurals>
+</resources>

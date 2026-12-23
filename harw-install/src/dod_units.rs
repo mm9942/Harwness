@@ -15,7 +15,7 @@
 //! | Binary | Klasse | Fähigkeiten dieser Unit |
 //! |---|---|---|
 //! | `harw-sentinel` | unprivilegiert | keine (`CapabilityBoundingSet=` leer) |
-//! | `harw-probe-fs` | fanotify | genau `CAP_SYS_ADMIN` |
+//! | `harw-probe-fs` | unverfügbar (PL-100 F1) | keine |
 //! | `harw-probe-bpf` | eBPF | genau `CAP_BPF CAP_PERFMON` |
 //! | `harw-probe-netlink` | Audit-Netlink (lesend) | genau `CAP_AUDIT_READ` |
 //! | `harw-warden` | systemd-Socket, kein IP | genau `CAP_DAC_OVERRIDE` (`CAP_NET_ADMIN` nur per Isolations-Drop-in) |
@@ -24,8 +24,8 @@
 //! früheren Quellen, am Code begründet):
 //! - `harw-probe-bpf`: `CAP_PERFMON` ist nötig, nicht optional —
 //!   `harw-dod-bpf/src/real.rs::has_attach_capabilities` verweigert das
-//!   Anheften ohne `CAP_BPF` **und** `CAP_PERFMON` (Tracepoint-/FEntry-
-//!   Anheftung über `perf_event_open`).
+//!   Anheften ohne `CAP_BPF` **und** `CAP_PERFMON` (BTF-Tracepoint-/
+//!   FEntry-Anheftung über `bpf(2)`).
 //! - `harw-warden`: eigener Systemnutzer statt `root`. Er schreibt
 //!   `cgroup.freeze`/`cgroup.kill` (root-eigen, 0644; cgroup v2 prüft dort
 //!   die Dateirechte → `CAP_DAC_OVERRIDE`, nicht `CAP_SYS_ADMIN`) und ruft
@@ -121,7 +121,7 @@ pub const UNIT_CLASSES: &[UnitClass] = &[
     UnitClass {
         binary: "harw-probe-fs",
         service_file: "harw-probe-fs.service",
-        expected_capabilities: &["CAP_SYS_ADMIN"],
+        expected_capabilities: &[],
     },
     UnitClass {
         binary: "harw-probe-bpf",
@@ -138,6 +138,11 @@ pub const UNIT_CLASSES: &[UnitClass] = &[
         service_file: "harw-warden.service",
         // `CAP_NET_ADMIN` nur über das Isolations-Drop-in (PL-100 WP3.1).
         expected_capabilities: &["CAP_DAC_OVERRIDE"],
+    },
+    UnitClass {
+        binary: "harw-escalator",
+        service_file: "harw-escalator.service",
+        expected_capabilities: &[],
     },
 ];
 
@@ -457,6 +462,23 @@ mod tests {
                 "{service_file} darf harw-sentinel.service nicht über Requires= mitreissen \
                  (ein Sentinel-Neustart soll die Sonde nicht mit stoppen — siehe Moduldoku)"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_review_d1_filesystem_probe_follows_target_stop_without_a_start_edge() -> TestResult {
+        let probe = parse_unit(service_text("harw-probe-fs.service")?);
+        assert_eq!(probe.last_value("Unit", "PartOf"), Some("harw-dod.target"));
+        assert_eq!(probe.last_value("Unit", "ConditionPathExists"), Some("!/"));
+        assert!(probe.values("Install", "WantedBy").is_empty());
+        let target = parse_unit(service_text("harw-dod.target")?);
+        for directive in ["Wants", "Requires"] {
+            assert!(!target.values("Unit", directive).iter().any(|value| {
+                value
+                    .split_ascii_whitespace()
+                    .any(|unit| unit == "harw-probe-fs.service")
+            }));
         }
         Ok(())
     }

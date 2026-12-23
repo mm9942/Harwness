@@ -100,7 +100,9 @@ fn read_note(input: impl Read) -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Tagebuchnotiz konnte nicht von stdin gelesen werden: {error}"))?;
     if bytes.len() > MAX_DIARY_NOTE_BYTES {
-        return Err(format!("Tagebuchnotiz ist länger als {MAX_DIARY_NOTE_BYTES} Bytes"));
+        return Err(format!(
+            "Tagebuchnotiz ist länger als {MAX_DIARY_NOTE_BYTES} Bytes"
+        ));
     }
     let text = String::from_utf8(bytes).map_err(|_| "Tagebuchnotiz muss UTF-8 sein".to_owned())?;
     if text.trim().is_empty()

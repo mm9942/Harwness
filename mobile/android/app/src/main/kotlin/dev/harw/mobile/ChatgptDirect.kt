@@ -28,6 +28,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -44,7 +46,6 @@ import uniffi.harw_mobile_ffi.ProviderStore
 /** Id der Provider-Route, die `ChatgptLocal.link` im App-Home anlegt. */
 private const val CHATGPT_ROUTE = "chatgpt"
 private const val CHATGPT_MODEL_LIMIT = 40
-private const val CHATGPT_FAILED = "Die ChatGPT-Anmeldung wurde nicht abgeschlossen. Versuche es erneut oder wähle ein anderes Konto."
 
 private fun chatgptHostId(context: Context): String {
     val prefs = context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
@@ -54,11 +55,11 @@ private fun chatgptHostId(context: Context): String {
     return created
 }
 
-private fun chatgptError(error: Exception): String = when (error) {
-    is SiwcFailure -> CHATGPT_FAILED
-    is MobileException.Denied -> "OpenAI hat unzureichende oder ungültige Zugangsdaten geliefert. Melde dich erneut an."
-    is MobileException -> error.message ?: CHATGPT_FAILED
-    else -> CHATGPT_FAILED
+private fun chatgptError(context: Context, error: Exception): String = when (error) {
+    is SiwcFailure -> context.getString(R.string.provider_screen_chatgpt_failed)
+    is MobileException.Denied -> context.getString(R.string.provider_screen_chatgpt_denied)
+    is MobileException -> error.message ?: context.getString(R.string.provider_screen_chatgpt_failed)
+    else -> context.getString(R.string.provider_screen_chatgpt_failed)
 }
 
 /**
@@ -89,7 +90,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
         try {
             reload()
         } catch (e: Exception) {
-            message = chatgptError(e)
+            message = chatgptError(context, e)
         }
     }
 
@@ -113,14 +114,15 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                                     .addCategory(Intent.CATEGORY_BROWSABLE)
                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                             )
-                            phase = "Browser geöffnet. Die Anmeldung läuft nach fünf Minuten ab."
+                            phase = context.getString(R.string.provider_screen_browser_opened)
                         } catch (_: ActivityNotFoundException) {
                             throw SiwcFailure("No web browser is available to sign in to ChatGPT.")
                         }
                     },
-                    onVerifying = { phase = "Anmeldung wird geprüft …" },
+                    onVerifying = { phase = context.getString(R.string.provider_screen_chatgpt_verifying) },
+                    failureText = { id, _ -> context.getString(id) },
                 )
-                phase = "Konto wird verbunden …"
+                phase = context.getString(R.string.provider_screen_connecting_account)
                 status = withContext(Dispatchers.IO) {
                     local.link(
                         ChatgptProviderCredential(
@@ -130,15 +132,15 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                         ),
                     )
                 }
-                notice = "ChatGPT ist verbunden. Wähle jetzt ein Modell."
+                notice = context.getString(R.string.provider_screen_chatgpt_connected_pick)
             } catch (e: CancellationException) {
-                notice = "Anmeldung abgebrochen."
+                notice = context.getString(R.string.provider_screen_sign_in_cancelled)
                 throw e
             } catch (e: Exception) {
                 message = if (e is SiwcFailure && e.message?.contains("No web browser") == true) {
-                    "Kein Browser gefunden, der die ChatGPT-Anmeldung öffnen könnte."
+                    context.getString(R.string.provider_screen_chatgpt_no_browser)
                 } else {
-                    chatgptError(e)
+                    chatgptError(context, e)
                 }
             } finally {
                 phase = null
@@ -158,7 +160,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                 block()
                 reload()
             } catch (e: Exception) {
-                message = chatgptError(e)
+                message = chatgptError(context, e)
             }
             busy = false
         }
@@ -167,10 +169,9 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
     val linked = status?.linked == true
     Surface(tonalElevation = 2.dp, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("ChatGPT direkt", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.provider_screen_chatgpt_direct), style = MaterialTheme.typography.titleMedium)
             Text(
-                "Verbinde dein ChatGPT-Konto direkt mit harw. Verfügbare Modelle und Nutzung richten sich nach " +
-                    "deinem verbundenen Konto und Abo. Die Zugangsdaten bleiben verschlüsselt auf diesem Telefon.",
+                stringResource(R.string.provider_screen_chatgpt_intro),
                 style = MaterialTheme.typography.bodyMedium,
             )
             message?.let { StatusMessage(it, error = true) }
@@ -179,29 +180,40 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
 
             val current = status
             if (current != null && linked) {
-                val account = current.email ?: "ChatGPT-Konto"
+                val account = current.email ?: stringResource(R.string.provider_screen_chatgpt_account)
                 Text(
-                    if (current.needsReauth) "$account · Neuanmeldung nötig" else "Verbunden: $account",
+                    stringResource(
+                        if (current.needsReauth) {
+                            R.string.provider_screen_chatgpt_needs_reauth
+                        } else {
+                            R.string.provider_screen_connected_account
+                        },
+                        account,
+                    ),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (current.active && current.model.isNotEmpty()) {
-                    Text("Aktives Modell: ${current.model}", color = MaterialTheme.colorScheme.primary)
+                    Text(stringResource(R.string.provider_screen_active_model, current.model), color = MaterialTheme.colorScheme.primary)
                 } else {
-                    Text("Noch kein Modell aktiv.", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.provider_screen_no_model_active), style = MaterialTheme.typography.labelMedium)
                 }
             } else if (current != null) {
-                Text("Nicht angemeldet.", style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.provider_screen_not_signed_in), style = MaterialTheme.typography.bodyMedium)
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (signInJob != null) {
-                    OutlinedButton(onClick = { signInJob?.cancel() }) { Text("Abbrechen") }
+                    OutlinedButton(onClick = { signInJob?.cancel() }) { Text(stringResource(R.string.common_cancel)) }
                 } else {
                     Button(enabled = !busy && status != null, onClick = { signIn(newAccount = false) }) {
-                        Text(if (!linked) "Mit ChatGPT anmelden" else if (status?.needsReauth == true) "Erneut anmelden" else "Neu anmelden")
+                        Text(stringResource(when {
+                            !linked -> R.string.provider_screen_chatgpt_sign_in
+                            status?.needsReauth == true -> R.string.provider_screen_chatgpt_retry
+                            else -> R.string.provider_screen_sign_in_again
+                        }))
                     }
                     if (linked) {
-                        OutlinedButton(enabled = !busy, onClick = { signIn(newAccount = true) }) { Text("Anderes Konto") }
+                        OutlinedButton(enabled = !busy, onClick = { signIn(newAccount = true) }) { Text(stringResource(R.string.provider_screen_chatgpt_other_account)) }
                         OutlinedButton(
                             enabled = !busy && status?.needsReauth != true,
                             onClick = {
@@ -209,13 +221,12 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                                     models = withContext(Dispatchers.IO) { local.listModels() }
                                     modelQuery = ""
                                     if (models.isEmpty()) {
-                                        notice = "Für dieses ChatGPT-Konto sind aktuell keine Modelle verfügbar. " +
-                                            "Du kannst eine Modell-ID von Hand eintragen."
+                                        notice = context.getString(R.string.provider_screen_chatgpt_no_models)
                                     }
                                 }
                             },
-                        ) { Text("Modelle laden") }
-                        TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text("Abmelden") }
+                        ) { Text(stringResource(R.string.provider_screen_load_models)) }
+                        TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text(stringResource(R.string.provider_screen_sign_out)) }
                     }
                 }
             }
@@ -224,13 +235,27 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                 OutlinedTextField(
                     value = modelQuery,
                     onValueChange = { modelQuery = it.trim().take(256) },
-                    label = { Text(if (models.isEmpty()) "Modell-ID" else "Modelle suchen oder Modell-ID eintragen") },
+                    label = {
+                        Text(stringResource(if (models.isEmpty()) {
+                            R.string.provider_screen_model_id
+                        } else {
+                            R.string.provider_screen_model_search_or_id
+                        }))
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val shown = models.filter { it.contains(modelQuery, ignoreCase = true) }
                 if (models.isNotEmpty()) {
-                    Text("${shown.size} von ${models.size} Modellen", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        pluralStringResource(
+                            R.plurals.provider_screen_models_shown,
+                            models.size,
+                            shown.size,
+                            models.size,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     shown.take(CHATGPT_MODEL_LIMIT).forEach { id ->
@@ -240,7 +265,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                             onClick = {
                                 launchOp {
                                     withContext(Dispatchers.IO) { providers.activateRoute(CHATGPT_ROUTE, id) }
-                                    notice = "Modell $id ist aktiv."
+                                    notice = context.getString(R.string.provider_screen_model_is_active, id)
                                 }
                             },
                             label = { Text(id) },
@@ -254,10 +279,10 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                             val id = modelQuery
                             launchOp {
                                 withContext(Dispatchers.IO) { providers.activateRoute(CHATGPT_ROUTE, id) }
-                                notice = "Modell $id ist aktiv."
+                                notice = context.getString(R.string.provider_screen_model_is_active, id)
                             }
                         },
-                    ) { Text("Modell „$modelQuery“ verwenden") }
+                    ) { Text(stringResource(R.string.provider_screen_use_model, modelQuery)) }
                 }
             }
         }
@@ -266,12 +291,9 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Von ChatGPT abmelden?") },
+            title = { Text(stringResource(R.string.provider_screen_chatgpt_sign_out_title)) },
             text = {
-                Text(
-                    "Die Zugangsdaten werden von diesem Telefon gelöscht. Eine Abmeldung bei OpenAI wird nicht " +
-                        "bestätigt; trenne harw bei Bedarf in den ChatGPT-Einstellungen.",
-                )
+                Text(stringResource(R.string.provider_screen_chatgpt_sign_out_body))
             },
             confirmButton = {
                 TextButton(
@@ -280,12 +302,12 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                         launchOp {
                             withContext(Dispatchers.IO) { local.unlink() }
                             models = emptyList()
-                            notice = "Auf diesem Telefon abgemeldet."
+                            notice = context.getString(R.string.provider_screen_signed_out_here)
                         }
                     },
-                ) { Text("Abmelden") }
+                ) { Text(stringResource(R.string.provider_screen_sign_out)) }
             },
-            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

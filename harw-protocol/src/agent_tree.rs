@@ -3,9 +3,12 @@
 //!
 //! The snapshot is a flat, bounded, user-safe list of nodes in pre-order
 //! (parents always before their children). It carries topology and short
-//! status text only, never a child's private history. Producers (a later wave:
-//! the spawner projection) fill it from a non-blocking read of live state;
-//! consumers (tools, TUI, channel adapters) render it.
+//! status text only, never a child's private history. Producers fill it from a
+//! non-blocking read of live state; consumers (tools, TUI, channel adapters)
+//! render it.
+//!
+//! [`AgentGraph`] wraps the snapshot of one session for `agents.graph`: with a
+//! revision, the agents whose parent is unknown and the jobs of the session.
 //!
 //! This module has no I/O, no clocks and no runtime dependencies.
 //!
@@ -20,7 +23,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use harw_types::SessionId;
 use serde::{Deserialize, Serialize};
+
+use crate::session_wire::{JobRow, MAX_OVERVIEW_ROWS};
 
 /// Current schema version of [`AgentTreeSnapshot`].
 pub const AGENT_TREE_SCHEMA: u32 = 1;
@@ -61,6 +67,9 @@ pub enum AgentRunKind {
     Background,
     /// Backed by a durable job that survives the parent session.
     Durable,
+    /// The host cannot tell how the agent was started. Its parent may be
+    /// blocked on it.
+    Unknown,
 }
 
 impl AgentRunKind {
@@ -69,7 +78,13 @@ impl AgentRunKind {
             Self::Foreground => "foreground",
             Self::Background => "background",
             Self::Durable => "durable",
+            Self::Unknown => "unknown",
         }
+    }
+
+    /// False only for an agent that is known to run detached.
+    fn may_block_parent(self) -> bool {
+        matches!(self, Self::Foreground | Self::Unknown)
     }
 }
 
@@ -343,7 +358,7 @@ impl AgentTreeSnapshot {
             }
             let entry = dropped.entry(parent.to_owned()).or_default();
             entry.0 = entry.0.saturating_add(1);
-            let blocking = node.kind == AgentRunKind::Foreground
+            let blocking = node.kind.may_block_parent()
                 && !node.activity.is_terminal()
                 && !matches!(node.activity, AgentActivity::WaitingOnChildren { .. });
             entry.1 |= blocking;
@@ -500,7 +515,7 @@ impl AgentTreeSnapshot {
                         child: live.id.clone(),
                     });
                 }
-                if live.kind == AgentRunKind::Foreground
+                if live.kind.may_block_parent()
                     && !matches!(live.activity, AgentActivity::WaitingOnChildren { .. })
                 {
                     return Err(AgentTreeError::ForegroundChildNotWaiting {
@@ -644,6 +659,367 @@ fn resolve(
     visiting[i] = false;
     memo[i] = Some(result.clone());
     result
+}
+
+/// `agents.graph` (feature `agent_graph_v1`): the agents and jobs of one
+/// session as one graph. A read with the visibility of the session.
+pub const METHOD_AGENT_GRAPH: &str = "agents.graph";
+
+/// Most agents in the tree of one [`AgentGraph`], the root included.
+pub const MAX_GRAPH_NODES: usize = 200;
+
+/// Most agents without a known parent in one [`AgentGraph`].
+pub const MAX_GRAPH_ORPHANS: usize = 50;
+
+/// Longest revision (bytes) of an [`AgentGraph`].
+pub const MAX_GRAPH_REVISION_BYTES: usize = 128;
+
+/// Longest agent id (bytes) a graph takes.
+const MAX_GRAPH_ID_BYTES: usize = 256;
+
+/// Domain of the revision hash.
+const GRAPH_REVISION_DOMAIN: &str = "agent-graph.v1";
+
+/// `agents.graph` parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentGraphParams {
+    /// The session whose agents and jobs are read.
+    pub session_id: SessionId,
+    /// Revision the client already shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// `agents.graph` result. Grants nothing: an agent is stopped with
+/// `agents.stop` and its own admission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGraph {
+    /// Changes with the content, never with the time of the read.
+    pub revision: String,
+    /// Host time of this read.
+    pub checked_at: jiff::Timestamp,
+    /// The content still is that of [`AgentGraphParams::after`] and is left out.
+    #[serde(default)]
+    pub unchanged: bool,
+    /// The session's agent and everything below it; `None` only when `unchanged`.
+    #[serde(default)]
+    pub tree: Option<AgentTreeSnapshot>,
+    /// Agents with an unknown parent (`depth` 0, a known id of the missing
+    /// parent is kept), each followed by its descendants.
+    #[serde(default)]
+    pub orphans: Vec<AgentTreeNode>,
+    /// Orphans left out because of [`MAX_GRAPH_ORPHANS`].
+    #[serde(default)]
+    pub orphans_omitted: u32,
+    /// Jobs of the session, active ones first. `None`: the host cannot tell;
+    /// never read it as "no jobs".
+    #[serde(default)]
+    pub jobs: Option<Vec<JobRow>>,
+    /// The session may have more jobs than listed.
+    #[serde(default)]
+    pub jobs_truncated: bool,
+}
+
+/// One agent as the host knows it, input of [`AgentGraph::build`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphAgent {
+    /// Session id of the agent.
+    pub id: String,
+    /// Direct parent, when known. Ignored for the root.
+    pub parent: Option<String>,
+    /// Role name.
+    pub role: String,
+    /// How the agent was started.
+    pub kind: AgentRunKind,
+    /// True while the agent's own turn is running.
+    pub own_turn_active: bool,
+    /// `Some` once the agent has finished.
+    pub terminal: Option<AgentTerminal>,
+    /// Short task description.
+    pub task: Option<String>,
+    /// Start time, if known.
+    pub started_at: Option<jiff::Timestamp>,
+    /// Id of the backing job.
+    pub job_work_id: Option<String>,
+    /// Latest milestone text.
+    pub last_milestone: Option<String>,
+    /// Tokens used so far, if known.
+    pub tokens: Option<u64>,
+    /// Tool calls completed so far, if known.
+    pub tool_calls: Option<u32>,
+    /// Model the agent talks to.
+    pub model: Option<String>,
+}
+
+impl GraphAgent {
+    fn facts(&self) -> NodeFacts {
+        NodeFacts {
+            id: self.id.clone(),
+            parent: self.parent.clone(),
+            own_turn_active: self.own_turn_active,
+            terminal: self.terminal.clone(),
+            detached: !self.kind.may_block_parent(),
+        }
+    }
+
+    fn into_node(self, activity: AgentActivity) -> AgentTreeNode {
+        let mut node = AgentTreeNode {
+            id: self.id,
+            parent: self.parent,
+            depth: 0,
+            role: bound_text(&self.role, MAX_TEXT_CHARS),
+            kind: self.kind,
+            activity,
+            task: self.task,
+            started_at: self.started_at,
+            job_work_id: self.job_work_id,
+            last_milestone: self.last_milestone,
+            tokens: self.tokens,
+            tool_calls: self.tool_calls,
+            model: self.model.map(|model| bound_text(&model, MAX_TEXT_CHARS)),
+            omitted_children: 0,
+        };
+        node.bound_texts();
+        node
+    }
+}
+
+/// Why an `agents.graph` result cannot be shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentGraphError {
+    /// The tree itself is invalid.
+    Tree(AgentTreeError),
+    /// The named part contradicts the request or the bounds.
+    Invalid(&'static str),
+}
+
+impl fmt::Display for AgentGraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tree(error) => error.fmt(f),
+            Self::Invalid(what) => write!(f, "invalid agent graph: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentGraphError {}
+
+impl AgentGraph {
+    /// Builds the graph below `root`. `jobs` are the job rows and whether
+    /// more exist; `None` when the host cannot tell.
+    ///
+    /// The result does not depend on the order of `agents`, except that the
+    /// first of two agents with one id wins. Agents without a usable id are
+    /// left out. An agent whose parent is unknown is never attached to another
+    /// one: it goes to [`Self::orphans`]. Finished agents are dropped first.
+    ///
+    /// # Errors
+    /// The content could not be hashed.
+    pub fn build(
+        checked_at: jiff::Timestamp,
+        mut root: GraphAgent,
+        agents: Vec<GraphAgent>,
+        jobs: Option<(Vec<JobRow>, bool)>,
+    ) -> Result<Self, serde_json::Error> {
+        root.parent = None;
+        let root_id = root.id.clone();
+        let mut known = HashSet::from([root_id.clone()]);
+        let mut all: Vec<GraphAgent> = agents
+            .into_iter()
+            .filter(|agent| {
+                (1..=MAX_GRAPH_ID_BYTES).contains(&agent.id.len()) && known.insert(agent.id.clone())
+            })
+            .collect();
+        all.sort_by(|a, b| {
+            (a.terminal.is_some(), a.started_at, &a.id).cmp(&(
+                b.terminal.is_some(),
+                b.started_at,
+                &b.id,
+            ))
+        });
+        all.insert(0, root);
+        let facts: Vec<NodeFacts> = all.iter().map(GraphAgent::facts).collect();
+        let nodes = all
+            .into_iter()
+            .zip(derive_activity(&facts))
+            .map(|(agent, (_, activity))| agent.into_node(activity))
+            .collect();
+        // Before `bounded`, which counts what it cannot reach as omitted.
+        let (nodes, mut orphans) = split_orphans(nodes);
+        let tree = AgentTreeSnapshot::bounded(checked_at, root_id, nodes, MAX_GRAPH_NODES);
+        let orphans_omitted =
+            u32::try_from(orphans.len().saturating_sub(MAX_GRAPH_ORPHANS)).unwrap_or(u32::MAX);
+        orphans.truncate(MAX_GRAPH_ORPHANS);
+        let (jobs, jobs_truncated) = match jobs {
+            Some((mut rows, more)) => {
+                let limit = MAX_OVERVIEW_ROWS as usize;
+                let truncated = more || rows.len() > limit;
+                rows.truncate(limit);
+                (Some(rows), truncated)
+            }
+            None => (None, false),
+        };
+        // The time a job runs so far differs with every read.
+        let mut settled = jobs.clone();
+        for row in settled.iter_mut().flatten() {
+            if row.finished_ms.is_none() {
+                row.duration_ms = None;
+            }
+        }
+        let revision = crate::agent_tools::digest(&(
+            GRAPH_REVISION_DOMAIN,
+            &tree.root,
+            &tree.nodes,
+            tree.truncated,
+            tree.omitted,
+            &orphans,
+            orphans_omitted,
+            &settled,
+            jobs_truncated,
+        ))?
+        .to_string();
+        Ok(Self {
+            revision,
+            checked_at,
+            unchanged: false,
+            tree: Some(tree),
+            orphans,
+            orphans_omitted,
+            jobs,
+            jobs_truncated,
+        })
+    }
+
+    /// Leaves the content out when the client already shows it.
+    #[must_use]
+    pub fn since(self, after: Option<&str>) -> Self {
+        if after != Some(self.revision.as_str()) {
+            return self;
+        }
+        Self {
+            revision: self.revision,
+            checked_at: self.checked_at,
+            unchanged: true,
+            tree: None,
+            orphans: Vec::new(),
+            orphans_omitted: 0,
+            jobs: None,
+            jobs_truncated: false,
+        }
+    }
+
+    /// Checks the answer to `params` before anything of it is shown.
+    ///
+    /// # Errors
+    /// The first contradiction found.
+    pub fn validate(&self, params: &AgentGraphParams) -> Result<(), AgentGraphError> {
+        let require = |holds: bool, what: &'static str| {
+            if holds {
+                Ok(())
+            } else {
+                Err(AgentGraphError::Invalid(what))
+            }
+        };
+        require(
+            (1..=MAX_GRAPH_REVISION_BYTES).contains(&self.revision.len()),
+            "revision",
+        )?;
+        if self.unchanged {
+            return require(
+                params.after.as_ref() == Some(&self.revision)
+                    && self.tree.is_none()
+                    && self.orphans.is_empty()
+                    && self.jobs.is_none(),
+                "unchanged",
+            );
+        }
+        let tree = self
+            .tree
+            .as_ref()
+            .ok_or(AgentGraphError::Invalid("missing tree"))?;
+        tree.validate().map_err(AgentGraphError::Tree)?;
+        require(tree.root == params.session_id.as_str(), "root")?;
+        require(tree.nodes.len() <= MAX_GRAPH_NODES, "too many agents")?;
+        require(self.orphans.len() <= MAX_GRAPH_ORPHANS, "too many orphans")?;
+        let placed: HashSet<&str> = tree.nodes.iter().map(|node| node.id.as_str()).collect();
+        let mut seen = placed.clone();
+        for orphan in &self.orphans {
+            require(seen.insert(&orphan.id), "duplicate orphan")?;
+            require(
+                orphan
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| !placed.contains(parent)),
+                "orphan with a known parent",
+            )?;
+        }
+        require(
+            self.jobs
+                .as_ref()
+                .is_none_or(|jobs| jobs.len() <= MAX_OVERVIEW_ROWS as usize),
+            "too many jobs",
+        )
+    }
+}
+
+/// Splits `nodes` (the root first, ids unique) into the tree below the root
+/// and the rest, both in pre-order, and sets every depth. An agent of a parent
+/// cycle counts as one without a known parent.
+fn split_orphans(nodes: Vec<AgentTreeNode>) -> (Vec<AgentTreeNode>, Vec<AgentTreeNode>) {
+    let count = nodes.len();
+    let parents: Vec<Option<usize>> = {
+        let index: HashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(at, node)| (node.id.as_str(), at))
+            .collect();
+        nodes
+            .iter()
+            .map(|node| {
+                node.parent
+                    .as_deref()
+                    .and_then(|parent| index.get(parent).copied())
+            })
+            .collect()
+    };
+    let in_cycle = |start: usize| {
+        let mut current = parents[start];
+        for _ in 0..count {
+            match current {
+                Some(at) if at == start => return true,
+                Some(at) => current = parents[at],
+                None => return false,
+            }
+        }
+        false
+    };
+    // Without the links into a cycle this is a forest, so every walk ends.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut tops = Vec::new();
+    for (at, parent) in parents.iter().enumerate().skip(1) {
+        match parent {
+            Some(parent) if !in_cycle(at) => children[*parent].push(at),
+            _ => tops.push(at),
+        }
+    }
+    let mut slots: Vec<Option<AgentTreeNode>> = nodes.into_iter().map(Some).collect();
+    let mut walk = |starts: &[usize]| {
+        let mut out = Vec::new();
+        let mut stack: Vec<(usize, u32)> = starts.iter().rev().map(|&at| (at, 0)).collect();
+        while let Some((at, depth)) = stack.pop() {
+            if let Some(mut node) = slots.get_mut(at).and_then(Option::take) {
+                node.depth = depth;
+                out.push(node);
+            }
+            let below = depth.saturating_add(1);
+            stack.extend(children[at].iter().rev().map(|&child| (child, below)));
+        }
+        out
+    };
+    let tree = walk(&[0]);
+    let orphans = walk(&tops);
+    (tree, orphans)
 }
 
 /// Glyph set and connectors for the renderers.
@@ -1366,6 +1742,240 @@ mod tests {
         assert!(serde_json::from_value::<AgentTreeSnapshot>(value).is_err());
         let activity = serde_json::json!({"state": "failed", "reason": "x", "extra": 1});
         assert!(serde_json::from_value::<AgentActivity>(activity).is_err());
+        Ok(())
+    }
+
+    fn agent(id: &str, parent: Option<&str>) -> GraphAgent {
+        GraphAgent {
+            id: id.to_owned(),
+            parent: parent.map(str::to_owned),
+            role: format!("role-{id}"),
+            kind: AgentRunKind::Foreground,
+            own_turn_active: false,
+            terminal: None,
+            task: None,
+            started_at: None,
+            job_work_id: None,
+            last_milestone: None,
+            tokens: None,
+            tool_calls: Some(0),
+            model: None,
+        }
+    }
+
+    fn job(id: &str) -> JobRow {
+        JobRow {
+            work_id: id.to_owned(),
+            kind: "agent".to_owned(),
+            state: "running".to_owned(),
+            title: "Write tests".to_owned(),
+            summary: None,
+            session_id: Some("root".to_owned()),
+            submitted_ms: 1,
+            started_ms: Some(2),
+            finished_ms: None,
+            duration_ms: Some(3),
+            attempts: 1,
+            can_cancel: true,
+            can_retry: false,
+        }
+    }
+
+    fn graph(
+        agents: Vec<GraphAgent>,
+        jobs: Option<(Vec<JobRow>, bool)>,
+    ) -> Result<AgentGraph, TestError> {
+        AgentGraph::build(ts(), agent("root", None), agents, jobs).map_err(ctx("graph"))
+    }
+
+    fn asked(after: Option<&str>) -> AgentGraphParams {
+        AgentGraphParams {
+            session_id: SessionId::from_str("root"),
+            after: after.map(str::to_owned),
+        }
+    }
+
+    fn tree_of(graph: &AgentGraph) -> Result<&AgentTreeSnapshot, TestError> {
+        graph.tree.as_ref().ok_or(TestError::Missing("tree"))
+    }
+
+    fn places(nodes: &[AgentTreeNode]) -> Vec<(&str, u32)> {
+        nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.depth))
+            .collect()
+    }
+
+    #[test]
+    fn graph_places_children_and_keeps_orphans_apart() -> TestResult {
+        let built = graph(
+            vec![
+                agent("leaf", Some("child")),
+                agent("child", Some("root")),
+                agent("lost", Some("ghost")),
+                agent("lost-child", Some("lost")),
+                agent("nobody", None),
+                agent("ring-a", Some("ring-b")),
+                agent("ring-b", Some("ring-a")),
+                agent("ring-child", Some("ring-b")),
+                agent("self", Some("self")),
+                agent("root", Some("ghost")),
+                agent("child", Some("ghost")),
+                agent("", Some("root")),
+            ],
+            None,
+        )?;
+        let tree = tree_of(&built)?;
+        assert_eq!(
+            places(&tree.nodes),
+            [("root", 0), ("child", 1), ("leaf", 2)]
+        );
+        assert!(!tree.truncated);
+        assert_eq!(
+            places(&built.orphans),
+            [
+                ("lost", 0),
+                ("lost-child", 1),
+                ("nobody", 0),
+                ("ring-a", 0),
+                ("ring-b", 0),
+                ("ring-child", 1),
+                ("self", 0),
+            ]
+        );
+        assert_eq!(built.orphans[0].parent.as_deref(), Some("ghost"));
+        assert_eq!(built.orphans_omitted, 0);
+        built.validate(&asked(None)).map_err(ctx("graph"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn graph_bounds_agents_orphans_and_jobs_and_says_so() -> TestResult {
+        let mut agents: Vec<GraphAgent> = (0..MAX_GRAPH_NODES + 10)
+            .map(|at| agent(&format!("a{at:03}"), Some("root")))
+            .collect();
+        agents[0].terminal = Some(AgentTerminal::Completed);
+        agents.extend(
+            (0..MAX_GRAPH_ORPHANS + 2).map(|at| agent(&format!("o{at:03}"), Some("ghost"))),
+        );
+        let rows = (0..=MAX_OVERVIEW_ROWS)
+            .map(|at| job(&format!("job-{at}")))
+            .collect();
+        let built = graph(agents, Some((rows, false)))?;
+        let tree = tree_of(&built)?;
+        assert_eq!(tree.nodes.len(), MAX_GRAPH_NODES);
+        assert_eq!((tree.truncated, tree.omitted), (true, 11));
+        assert!(tree.nodes.iter().all(|node| node.id != "a000"));
+        assert_eq!(built.orphans.len(), MAX_GRAPH_ORPHANS);
+        assert_eq!(built.orphans_omitted, 2);
+        assert_eq!(
+            built.jobs.as_ref().map(Vec::len),
+            Some(MAX_OVERVIEW_ROWS as usize)
+        );
+        assert!(built.jobs_truncated);
+        built.validate(&asked(None)).map_err(ctx("graph"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_agent_of_unknown_kind_may_block_its_parent() -> TestResult {
+        let mut child = agent("child", Some("root"));
+        child.own_turn_active = true;
+        for (kind, activity) in [
+            (AgentRunKind::Unknown, AgentActivity::Working),
+            (AgentRunKind::Durable, waiting(&["child"])),
+        ] {
+            child.kind = kind;
+            let built = graph(vec![child.clone()], None)?;
+            assert_eq!(tree_of(&built)?.nodes[0].activity, activity);
+            built.validate(&asked(None)).map_err(ctx("graph"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_revision_follows_the_content_only() -> TestResult {
+        let agents = vec![agent("b", Some("root")), agent("a", Some("root"))];
+        let first = graph(agents.clone(), Some((vec![job("job")], false)))?;
+        let mut later = job("job");
+        later.duration_ms = Some(9_000);
+        let again = AgentGraph::build(
+            jiff::Timestamp::constant(1_700_000_009, 0),
+            agent("root", None),
+            agents.iter().rev().cloned().collect(),
+            Some((vec![later.clone()], false)),
+        )
+        .map_err(ctx("graph"))?;
+        assert_ne!(again.checked_at, first.checked_at);
+        assert_eq!(again.revision, first.revision);
+
+        later.state = "succeeded".to_owned();
+        let changed = graph(agents.clone(), Some((vec![later], false)))?;
+        assert_ne!(changed.revision, first.revision);
+        // No jobs and unknown jobs are two different answers.
+        let none = graph(agents.clone(), Some((Vec::new(), false)))?;
+        let unknown = graph(agents, None)?;
+        assert_ne!(none.revision, unknown.revision);
+        Ok(())
+    }
+
+    #[test]
+    fn a_known_revision_is_answered_without_content() -> TestResult {
+        let built = graph(vec![agent("child", Some("root"))], Some((vec![], false)))?;
+        let revision = built.revision.clone();
+        assert_eq!(built.clone().since(None), built);
+        assert_eq!(built.clone().since(Some("other")), built);
+        let same = built.since(Some(&revision));
+        assert!(same.unchanged && same.tree.is_none() && same.jobs.is_none());
+        assert_eq!(same.revision, revision);
+        same.validate(&asked(Some(&revision)))
+            .map_err(ctx("unchanged"))?;
+        assert!(same.validate(&asked(None)).is_err());
+        assert!(same.validate(&asked(Some("other"))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_of_another_session_or_with_a_placed_orphan_is_refused() -> TestResult {
+        let good = graph(
+            vec![agent("child", Some("root")), agent("lost", Some("ghost"))],
+            None,
+        )?;
+        good.validate(&asked(None)).map_err(ctx("graph"))?;
+        let foreign = AgentGraphParams {
+            session_id: SessionId::from_str("other"),
+            after: None,
+        };
+        assert_eq!(
+            good.validate(&foreign),
+            Err(AgentGraphError::Invalid("root"))
+        );
+        let mut placed = good.clone();
+        placed.orphans[0].parent = Some("child".to_owned());
+        assert!(placed.validate(&asked(None)).is_err());
+        let mut twice = good.clone();
+        twice.orphans[0].id = "child".to_owned();
+        assert!(twice.validate(&asked(None)).is_err());
+        let mut empty = good;
+        empty.tree = None;
+        assert!(empty.validate(&asked(None)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_without_optional_fields_keeps_its_jobs_unknown() -> TestResult {
+        let built = graph(Vec::new(), None)?;
+        let wire = serde_json::json!({
+            "revision": built.revision,
+            "checked_at": built.checked_at,
+            "tree": built.tree,
+            "from_a_newer_host": true,
+        });
+        let read: AgentGraph = serde_json::from_value(wire).map_err(ctx("deserialize"))?;
+        assert_eq!(read, built);
+        assert_eq!(read.jobs, None);
+        let params = serde_json::json!({"session_id": "root", "other": 1});
+        assert!(serde_json::from_value::<AgentGraphParams>(params).is_err());
         Ok(())
     }
 }

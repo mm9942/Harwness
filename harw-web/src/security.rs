@@ -71,13 +71,38 @@
 //! Transkript/der Werkzeugaufruf-Historie nachgeschlagen werden — dieses
 //! Modul erfindet dafür keine eigene Ablage, sondern nimmt den bereits
 //! aufgelösten Anzeigeinhalt als Parameter entgegen (siehe
-//! [`PendingApprovalView`]). Welche Operation `call_id` in einen
-//! Anzeigeinhalt auflöst, ist noch offen.
+//! [`PendingApprovalView`]). Den vollen Fragetext liefert
+//! `approval.pending` als `summary` aus der gespeicherten Nutzlast
+//! (`harw-ops/src/approval.rs`); Aktion und Umkehrbarkeit bleiben dort
+//! unbekannt.
+//!
+//! # DoD-Verlauf: nur lesend
+//! [`SecurityHistory`] reicht den Seiten der Sicherheitszentrale zwei schon
+//! geprüfte Verläufe durch: die Modell-Urteile aus dem [`VerdictStore`] und
+//! den redigierten Schutzverlauf ([`DefenseAudit`]). Dieser Teil liest nur
+//! und gewährt nichts; wer lesen darf, entscheidet allein die
+//! `Surface::Web`-Deklaration der Operation (`harw-ops/src/security.rs`). Die
+//! Leser der installierten Dienste liegen in `harw-runtime`, von dem diese
+//! Crate nicht abhängen darf, und werden deshalb bei der Komposition des
+//! Servers injiziert. Fehlt der Dienst im Kontext, heißt das „nicht
+//! verfügbar“ und nie „leer“.
+//!
+//! # Laufende Chats: nur weiterreichen
+//! Anfragen und Agenten eines laufenden Chats hält der Sitzungs-Host, nicht
+//! der [`ApprovalStore`] dieses Servers. [`SessionHostLink`] reicht Lese- und
+//! Antwortwünsche an ihn weiter. Der Host autorisiert: er bindet die Antwort
+//! an den Actor seiner eigenen Verbindung, prüft Frist und Frage und setzt
+//! den Chat fort. Diese Datei trägt nur die Anfrage; sie setzt keine zwei
+//! Actor-Namen gleich und schreibt für einen gehaltenen Chat nichts in den
+//! Speicher. Die Verbindung selbst baut die Komposition des Servers
+//! (`harw-cli/src/web/host_link.rs`). Fehlt der Dienst im Kontext, heißt das
+//! „nicht verfügbar“ und nie „leer“.
 //!
 //! # Nebenläufigkeit
 //! Alle Funktionen sind zustandslos; [`ApprovalActorResolver`] ist
 //! `Send + Sync` und wird hinter `Arc` geteilt. Sperren hält ausschließlich
-//! [`ApprovalStore::resolve`] (Datei-Lock je Sitzung).
+//! [`ApprovalStore::resolve`] (Datei-Lock je Sitzung). [`SecurityHistory`]
+//! liest blockierend und ohne Sperre.
 //!
 //! # Fehlertypen
 //! [`SecurityError`] — lokale Ablehnungen (kein Actor, kein authentifizierter
@@ -117,12 +142,20 @@
 //! # Ok::<(), harw_web::security::SecurityError>(())
 //! ```
 
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use harw_session_store::approval::{ApprovalRecord, ApprovalResolutionRecord, ApprovalStore};
+use harw_session_store::dod_verdict::{VerdictRecord, VerdictStore};
 use harw_session_store::error::SessionStoreError;
+use harw_types::dod_audit::DefenseAudit;
 use harw_types::{
     ApprovalActor, Clock, IngressSurface, ItemId, Principal, PrincipalKind, ReviewDecision,
-    SessionId,
+    SessionId, TenantId,
 };
+use jiff::Timestamp;
 
 use crate::peer::PeerCredentials;
 
@@ -578,21 +611,340 @@ pub fn resolve_approval(
     }
 }
 
+/// Ergebnis eines Lesevorgangs in [`SecurityHistory`].
+///
+/// # Description
+/// Fehlend, unlesbar und leer bleiben unterscheidbar: ein leerer, aber
+/// vorhandener Verlauf ist [`HistoryRead::Readable`] ohne Einträge. Der
+/// Fehlertext des Lesers wird verworfen, weil er Pfade enthalten kann.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryRead<T> {
+    /// Gelesen und geprüft.
+    Readable(T),
+    /// Es gibt keine Aufzeichnung.
+    Missing,
+    /// Vorhanden, aber nicht lesbar oder ungültig.
+    Unreadable,
+}
+
+/// Injizierter Leser des Schutzverlaufs; Argument ist die Jetzt-Zeit in
+/// Unix-Sekunden.
+type DefenseAuditReader = Arc<dyn Fn(i64) -> io::Result<DefenseAudit> + Send + Sync>;
+
+/// Lesender Zugriff auf den aufgezeichneten DoD-Verlauf (siehe Moduldoku,
+/// Abschnitt „DoD-Verlauf: nur lesend“).
+///
+/// # Concurrency
+/// `Clone + Send + Sync`; beide Methoden lesen blockierend von der Platte und
+/// gehören in `spawn_blocking`.
+///
+/// # Examples
+/// ```rust
+/// use harw_session_store::dod_verdict::VerdictStore;
+/// use harw_web::security::{HistoryRead, SecurityHistory};
+///
+/// let history = SecurityHistory::new(
+///     VerdictStore::new(std::path::Path::new("/nonexistent/harw-state")),
+///     |_now| Err(std::io::ErrorKind::NotFound.into()),
+/// );
+/// assert_eq!(history.verdicts(10), HistoryRead::Missing);
+/// assert_eq!(history.defense_audit(0), HistoryRead::Missing);
+/// ```
+#[derive(Clone)]
+pub struct SecurityHistory {
+    verdicts: VerdictStore,
+    defense_audit: DefenseAuditReader,
+}
+
+impl std::fmt::Debug for SecurityHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Felder: der Store trüge seinen Pfad in die Ausgabe.
+        f.debug_struct("SecurityHistory").finish_non_exhaustive()
+    }
+}
+
+impl SecurityHistory {
+    /// Baut den Dienst aus dem Urteilsspeicher und dem Leser des
+    /// Schutzverlaufs.
+    ///
+    /// # Arguments
+    /// - `verdicts` (`VerdictStore`): Speicher des installierten DoD-Dienstes.
+    /// - `defense_audit`: liest den Schutzverlauf zur übergebenen Jetzt-Zeit
+    ///   (Unix-Sekunden) und prüft dessen Herkunft.
+    ///
+    /// # Returns
+    /// Einen neuen, zustandslosen Dienst; es wird noch nichts gelesen.
+    #[must_use]
+    pub fn new(
+        verdicts: VerdictStore,
+        defense_audit: impl Fn(i64) -> io::Result<DefenseAudit> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            verdicts,
+            defense_audit: Arc::new(defense_audit),
+        }
+    }
+
+    /// Liest die neuesten Modell-Urteile aus der vollständig geprüften Kette.
+    ///
+    /// # Arguments
+    /// - `limit` (`usize`): Höchstzahl der Urteile; der Speicher liefert nie
+    ///   mehr als 64.
+    ///
+    /// # Returns
+    /// Anzahl aller aufbewahrten Urteile und die neuesten davon, ältestes
+    /// zuerst.
+    #[must_use]
+    pub fn verdicts(&self, limit: usize) -> HistoryRead<(u64, Vec<VerdictRecord>)> {
+        let Ok((summary, rows)) = self.verdicts.recent_records(limit) else {
+            return HistoryRead::Unreadable;
+        };
+        if summary.records == 0 {
+            // Der Speicher meldet ein fehlendes Verzeichnis als leere Kette;
+            // „keine Aufzeichnung“ darf aber nicht wie „keine Urteile“ aussehen.
+            match std::fs::symlink_metadata(self.verdicts.root()) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return HistoryRead::Missing;
+                }
+                Err(_) => return HistoryRead::Unreadable,
+            }
+        }
+        HistoryRead::Readable((summary.records, rows))
+    }
+
+    /// Liest den redigierten Schutzverlauf (Einfrieren und Freigabe).
+    ///
+    /// # Arguments
+    /// - `now_unix` (`i64`): frische Jetzt-Zeit des Servers in Unix-Sekunden.
+    ///   Ein Bericht aus der Zukunft gilt als ungültig.
+    ///
+    /// # Returns
+    /// Den geprüften Bericht, neuester Eintrag zuerst.
+    #[must_use]
+    pub fn defense_audit(&self, now_unix: i64) -> HistoryRead<DefenseAudit> {
+        match (self.defense_audit)(now_unix) {
+            Ok(report) if report.validate_at(now_unix) => HistoryRead::Readable(report),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => HistoryRead::Missing,
+            Ok(_) | Err(_) => HistoryRead::Unreadable,
+        }
+    }
+}
+
+/// Ergebnis eines Aufrufs an den Sitzungs-Host.
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HostLinkError>> + Send + 'a>>;
+
+/// Warum ein Aufruf an den Sitzungs-Host kein Ergebnis hat.
+///
+/// # Description
+/// Die Varianten sagen, ob etwas geschehen sein kann: nur bei
+/// [`Self::Uncertain`] ist das offen. Keine trägt Angaben des Hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostLinkError {
+    /// Es läuft kein Sitzungs-Host.
+    NoHost,
+    /// Der Host ist nicht lesbar oder antwortet nicht. Es wurde nichts
+    /// gesendet, das eine Wirkung hat.
+    Unavailable,
+    /// Der Chat ist unbekannt oder für diesen Mandanten nicht sichtbar.
+    NotFound,
+    /// Sicher abgelehnt, vor jeder Wirkung.
+    Refused,
+    /// Die Anfrage ist beantwortet, abgelaufen oder dem Host unbekannt.
+    Closed,
+    /// Gesendet, aber ohne lesbare Antwort. Nie erneut senden.
+    Uncertain,
+}
+
+impl std::fmt::Display for HostLinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoHost => "Es läuft kein Sitzungs-Host.",
+            Self::Unavailable => "Der Sitzungs-Host antwortet nicht.",
+            Self::NotFound => "Der Sitzungs-Host kennt diesen Chat nicht.",
+            Self::Refused => "Der Sitzungs-Host hat das abgelehnt.",
+            Self::Closed => "Die Anfrage ist nicht mehr offen.",
+            Self::Uncertain => "Es ist unklar, ob der Sitzungs-Host die Antwort gespeichert hat.",
+        })
+    }
+}
+
+impl std::error::Error for HostLinkError {}
+
+/// Eine offene Anfrage eines laufenden Chats.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostPendingRequest {
+    /// Kennung der Anfrage beim Host.
+    pub request: ItemId,
+    /// Der Chat, der wartet.
+    pub session: SessionId,
+    /// Kennung der Arbeit, die die Anfrage gestellt hat.
+    pub call_id: String,
+    /// Als wer dieser Server beim Host antwortet.
+    pub actor: ApprovalActor,
+    /// Zeitpunkt der Anfrage.
+    pub issued_at: Timestamp,
+    /// Danach nimmt der Host keine Antwort mehr an.
+    pub expires_at: Timestamp,
+    /// Voller Fragetext, angreiferkontrolliert.
+    pub summary: String,
+    /// Die Entscheidungen, die hier möglich sind.
+    pub decisions: Vec<ReviewDecision>,
+    /// Die Anfrage ist eine Frage, die eine Antwort im Chat braucht.
+    pub question: bool,
+}
+
+impl std::fmt::Debug for HostPendingRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Fragetext.
+        f.debug_struct("HostPendingRequest")
+            .field("request", &self.request)
+            .field("session", &self.session)
+            .field("decisions", &self.decisions)
+            .field("question", &self.question)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Die offenen Anfragen aller sichtbaren laufenden Chats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostPending {
+    /// Gefundene Anfragen.
+    pub requests: Vec<HostPendingRequest>,
+    /// Mindestens ein Chat ließ sich nicht vollständig lesen.
+    pub incomplete: bool,
+    /// Chats, die gar nicht durchsucht wurden.
+    pub unsearched_chats: u64,
+}
+
+/// Eine menschliche Antwort auf genau eine Anfrage eines Chats.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostAnswer {
+    /// Der Chat, den der Mensch gesehen hat.
+    pub session: SessionId,
+    /// Die beantwortete Anfrage.
+    pub request: ItemId,
+    /// Die Entscheidung.
+    pub decision: ReviewDecision,
+    /// Optionaler Kommentar.
+    pub comment: Option<String>,
+}
+
+impl std::fmt::Debug for HostAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Ohne Kommentar.
+        f.debug_struct("HostAnswer")
+            .field("session", &self.session)
+            .field("request", &self.request)
+            .field("decision", &self.decision)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wie der Host eine Antwort aufgenommen hat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostAnswerOutcome {
+    /// Gespeichert; `actor` ist die Identität, unter der der Host sie führt.
+    Resolved {
+        /// Wer für den Host entschieden hat.
+        actor: ApprovalActor,
+    },
+    /// Der Host hält diese Anfrage nicht; es wurde nichts gesendet.
+    NotHeld,
+}
+
+/// Ein Chat des Sitzungs-Hosts. Ohne `Debug`, weil der Titel Inhalt ist.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostChat {
+    /// Kennung des Chats.
+    pub id: SessionId,
+    /// Titel, falls vergeben.
+    pub title: Option<String>,
+    /// Zustandswort des Hosts, z. B. `running`.
+    pub state: String,
+    /// Letzte Änderung.
+    pub updated_at: Timestamp,
+}
+
+/// Agenten und Jobs eines Chats.
+#[derive(Clone, PartialEq)]
+pub enum HostGraph {
+    /// Dieser Host bietet sie nicht an.
+    Unsupported,
+    /// Das unveränderte JSON des Hosts.
+    Graph(serde_json::Value),
+}
+
+/// Die Chats des Hosts und, falls verlangt, der Graph eines davon.
+#[derive(Clone, PartialEq)]
+pub struct HostAgents {
+    /// Aktive Chats zuerst.
+    pub chats: Vec<HostChat>,
+    /// Es gibt weitere Chats.
+    pub chats_truncated: bool,
+    /// `None`: es wurde kein Chat genannt.
+    pub graph: Option<HostGraph>,
+}
+
+/// Verbindung dieses Servers zum laufenden Sitzungs-Host (siehe Moduldoku,
+/// Abschnitt „Laufende Chats: nur weiterreichen“).
+///
+/// # Description
+/// Wird bei der Komposition des Servers als `Arc<dyn SessionHostLink>` in die
+/// `ServiceMap` gelegt. Wer lesen oder antworten darf, prüft zuerst die
+/// Operation und danach der Host. `tenant` ist der Mandant des Aufrufers:
+/// Chats anderer Mandanten sind für ihn wie unbekannte.
+///
+/// # Concurrency
+/// `Send + Sync`; jede Methode darf nebenläufig aufgerufen werden.
+pub trait SessionHostLink: Send + Sync {
+    /// Ob Aufrufer dieser UID bedient werden: nur die UID des Servers selbst,
+    /// weil der Host ihn für jeden Aufrufer als diese Identität führt.
+    fn serves(&self, uid: u32) -> bool;
+
+    /// Liest die offenen Anfragen der sichtbaren Chats.
+    fn pending_approvals(&self, tenant: Option<TenantId>) -> HostFuture<'_, HostPending>;
+
+    /// Sendet eine Antwort höchstens einmal. Der Host setzt den Chat fort.
+    fn answer_approval(
+        &self,
+        tenant: Option<TenantId>,
+        answer: HostAnswer,
+    ) -> HostFuture<'_, HostAnswerOutcome>;
+
+    /// Liest die Chats und, mit `session`, Agenten und Jobs dieses Chats.
+    /// `after` ist die Revision, die der Aufrufer schon zeigt.
+    fn agents(
+        &self,
+        tenant: Option<TenantId>,
+        session: Option<SessionId>,
+        after: Option<String>,
+    ) -> HostFuture<'_, HostAgents>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalActorResolver, ApprovalCaller, PendingApprovalView, SecurityError,
-        StaticUidApprovalActorMap, list_pending_approvals, pending_approval, resolve_approval,
+        ApprovalActorResolver, ApprovalCaller, HistoryRead, HostAnswer, HostPendingRequest,
+        PendingApprovalView, SecurityError, SecurityHistory, StaticUidApprovalActorMap,
+        list_pending_approvals, pending_approval, resolve_approval,
     };
     use crate::peer::PeerCredentials;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_session_store::approval::{ApprovalRecord, ApprovalStore};
+    use harw_session_store::dod_verdict::{
+        NewVerdict, StoredClassification, StoredSeverity, VerdictStore,
+    };
     use harw_session_store::error::SessionStoreError;
+    use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
     use harw_types::{
-        ApprovalActor, Clock, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind,
-        ReviewDecision, SessionId, ToolCallId,
+        ApprovalActor, Clock, ContentDigest, FindingId, IngressSurface, ItemId, PermissionTier,
+        Principal, PrincipalKind, ReviewDecision, SessionId, ToolCallId,
     };
     use jiff::{SignedDuration, Timestamp};
+    use std::io;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::path::Path;
 
     // Feste Serveruhr für deterministische Zeit- und TTL-Tests.
     struct FixedClock(Timestamp);
@@ -639,6 +991,31 @@ mod tests {
         ApprovalActor::Operator {
             id: "owner".to_owned(),
         }
+    }
+
+    /// Fragetext und Kommentar erscheinen in keiner Debug-Ausgabe.
+    #[test]
+    fn test_host_types_never_print_question_or_comment() {
+        let pending = HostPendingRequest {
+            request: ItemId::from_str("approval-1"),
+            session: SessionId::from_str("session-1"),
+            call_id: "work-1".to_owned(),
+            actor: owner(),
+            issued_at: issued_at(),
+            expires_at: issued_at(),
+            summary: "geheime Frage".to_owned(),
+            decisions: vec![ReviewDecision::Rejected],
+            question: true,
+        };
+        let answer = HostAnswer {
+            session: SessionId::from_str("session-1"),
+            request: ItemId::from_str("approval-1"),
+            decision: ReviewDecision::Rejected,
+            comment: Some("geheimer Kommentar".to_owned()),
+        };
+        let shown = format!("{pending:?} {answer:?}");
+        assert!(shown.contains("approval-1"));
+        assert!(!shown.contains("geheim"));
     }
 
     fn issue_pending(
@@ -997,5 +1374,105 @@ mod tests {
         assert!(std::error::Error::source(&error).is_none());
         let mismatch = SecurityError::ApproverIdentityMismatch { uid: 7 };
         assert!(mismatch.to_string().contains("uid 7"));
+    }
+
+    fn no_audit(_now: i64) -> io::Result<DefenseAudit> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn one_freeze(now: i64) -> io::Result<DefenseAudit> {
+        Ok(DefenseAudit::capture(
+            now,
+            false,
+            vec![DefenseAuditRow {
+                record_digest: ContentDigest::of(b"record"),
+                issued_unix: 90,
+                action: DefenseAction::Freeze,
+                outcome: DefenseOutcome::ObservedFrozen,
+            }],
+        ))
+    }
+
+    fn history_at(state: &Path) -> SecurityHistory {
+        SecurityHistory::new(VerdictStore::new(state), no_audit)
+    }
+
+    #[test]
+    fn test_security_history_missing_store_is_not_an_empty_history() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        assert_eq!(history_at(temp.path()).verdicts(10), HistoryRead::Missing);
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_existing_empty_store_is_readable_zero() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = VerdictStore::new(temp.path());
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(store.root())
+            .map_err(ctx("create empty verdict store"))?;
+        assert_eq!(
+            history_at(temp.path()).verdicts(10),
+            HistoryRead::Readable((0, Vec::new()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_reports_all_records_but_only_the_newest_rows() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = VerdictStore::new(temp.path());
+        for id in ["finding-1", "finding-2"] {
+            store
+                .append(&NewVerdict {
+                    finding_id: FindingId::from_str(id),
+                    record_digest: ContentDigest::of(id.as_bytes()),
+                    classification: StoredClassification::Benign,
+                    severity: StoredSeverity::Low,
+                    suggested_response: None,
+                    confidence: None,
+                    rationale: "bekannter Dienst".to_owned(),
+                    model: None,
+                    created_at: issued_at(),
+                })
+                .map_err(ctx("append verdict"))?;
+        }
+        let HistoryRead::Readable((total, rows)) = history_at(temp.path()).verdicts(1) else {
+            return Err(TestError::Unexpected("the chain is readable".into()));
+        };
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].finding_id().as_str(), "finding-2");
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_defense_audit_keeps_every_read_state_apart() -> TestResult {
+        let read = |reader: fn(i64) -> io::Result<DefenseAudit>| {
+            SecurityHistory::new(VerdictStore::new(Path::new("/state")), reader).defense_audit(100)
+        };
+        assert_eq!(read(no_audit), HistoryRead::Missing);
+        assert_eq!(
+            read(|_| Err(io::ErrorKind::PermissionDenied.into())),
+            HistoryRead::Unreadable
+        );
+        let HistoryRead::Readable(report) = read(one_freeze) else {
+            return Err(TestError::Unexpected("a valid report is readable".into()));
+        };
+        assert_eq!(report.rows.len(), 1);
+        // Ein Bericht aus der Zukunft beweist nichts.
+        assert_eq!(
+            read(|now| Ok(DefenseAudit::capture(now + 1, false, Vec::new()))),
+            HistoryRead::Unreadable
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_security_history_debug_prints_no_path() {
+        let text = format!("{:?}", history_at(Path::new("/var/lib/secret-state")));
+        assert!(!text.contains("/var/lib"), "{text}");
     }
 }

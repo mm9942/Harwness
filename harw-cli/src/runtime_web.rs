@@ -173,9 +173,10 @@ pub(crate) fn web_spec(home: &Path, cwd: &Path, uid: u32) -> RuntimeSpec {
 /// Die fertig montierte [`RuntimeAssembly`] des Laufs.
 ///
 /// # Errors
-/// `String`, wenn der Sitzungs-Wurzelpfad nicht auflösbar ist
-/// ([`crate::runtime_entry::profile_sessions_root`]) oder die Montage
-/// scheitert (Display von [`harw_runtime::RuntimeError`]).
+/// `String`, wenn das Projekt ein eigenes Gedächtnis hat oder nicht benutzbar
+/// ist ([`crate::runtime_entry::refuse_isolated`]), der Sitzungs-Wurzelpfad
+/// nicht auflösbar ist ([`crate::runtime_entry::profile_sessions_root`]) oder
+/// die Montage scheitert (Display von [`harw_runtime::RuntimeError`]).
 pub(crate) fn web_assembly(
     home: &Path,
     cwd: &Path,
@@ -183,6 +184,7 @@ pub(crate) fn web_assembly(
     approval_store: Option<Arc<ApprovalStore>>,
     plan: Option<PlanServices>,
 ) -> Result<RuntimeAssembly, String> {
+    crate::runtime_entry::refuse_isolated(home, cwd, "harw web")?;
     let spec = web_spec(home, cwd, uid);
     let sessions_root = crate::runtime_entry::profile_sessions_root(home)?;
     let state_store =
@@ -329,6 +331,21 @@ mod tests {
         let session = SessionId::try_from_str("abc-123").map_err(ctx("valid session id"))?;
         let thread = web_thread_for_session(&session);
         assert_eq!(thread.as_str(), "web:abc-123");
+        Ok(())
+    }
+
+    #[test]
+    fn web_refuses_an_isolated_project_and_creates_nothing() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, tree};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let before = (tree(&world.home)?, tree(&garden)?);
+        let error = web_assembly(&world.home, &garden, 1000, None, None)
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+        assert!(error.starts_with("harw web ist"), "{error}");
+        assert_eq!((tree(&world.home)?, tree(&garden)?), before);
         Ok(())
     }
 }

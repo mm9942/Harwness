@@ -7,9 +7,9 @@
     <string name="knowledge_no_manage">Dieses Gateway bietet keine mobile Verwaltung an.</string>
     <string name="knowledge_no_observe">Dieses Gerät hat keine Leserechte für die mobile Verwaltung.</string>
     <string name="knowledge_no_store">Verbunden. Das Gateway stellt hier aber keine Wissensdaten für einen bestimmten Chat oder ein Projekt bereit.</string>
-    <string name="knowledge_no_scope">Diese Einstellungen sind nicht an einen Chat oder ein Projekt gebunden. Öffne die entsprechende Sitzung oder das Projekt in der Harw-Terminaloberfläche, um vorhandene Daten anzusehen. Hier werden keine Daten geladen.</string>
+    <string name="knowledge_no_scope">Diese Einstellungen sind nicht an einen Chat oder ein Projekt gebunden. Öffne die entsprechende Sitzung oder das Projekt in der Harw-Terminaloberfläche, um vorhandene Daten anzusehen. Hier werden keine Cloud-Daten geladen.</string>
     <string name="knowledge_memory">Gedächtnis</string>
-    <string name="knowledge_memory_scope">Es gibt keine mobile Leseansicht für das Gedächtnis eines bestimmten Bereichs.</string>
+    <string name="knowledge_memory_scope">Cloud-Gedächtnis: Es gibt keine mobile Leseansicht für einen bestimmten Bereich.</string>
     <string name="knowledge_diary">Tagebuch</string>
     <string name="knowledge_diary_scope">Diese Ansicht kann keine Tagebucheinträge laden.</string>
     <string name="knowledge_session_workbench">Workbench der Sitzung</string>

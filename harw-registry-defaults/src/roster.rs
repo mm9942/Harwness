@@ -10,8 +10,9 @@
 //! ein Spawn-Ziel.
 //!
 //! # Regeln für benutzerdefinierte Agenten
-//! Jede gesenkte Definition mit Rolle `worker`, `uia-worker` oder
-//! `child-orchestrator` wird ein Spawn-Ziel unter ihrer `specialization`:
+//! Jede gesenkte Definition mit Rolle `worker`, `uia-worker`,
+//! `child-orchestrator` oder `root-orchestrator` wird ein Spawn-Ziel unter
+//! ihrer `specialization`; `user-interface` und `agent-steward` nie:
 //!
 //! - **Namenskollision:** trägt sie den Namen einer eingebauten Rolle oder
 //!   Basis, gewinnt die eingebaute; die Definition wird mit Warnung
@@ -24,8 +25,11 @@
 //!   (Spawn-Tiefe höchstens 1), für Child-Orchestratoren die Basis
 //!   `child-orchestrator-base` mit der Planungsoberfläche von
 //!   [`GENERIC_CHILD_ORCHESTRATOR_BASE`], für UIA-Worker
-//!   [`GENERIC_UIA_WORKER_BASE`]. Die Organisationsrolle der Basis muss der
-//!   eigenen gleichen, sonst wird die Definition übersprungen.
+//!   [`GENERIC_UIA_WORKER_BASE`], für Root-Orchestratoren
+//!   [`GENERIC_ROOT_ORCHESTRATOR_BASE`] (auch über einer
+//!   Child-Orchestrator-Rolle). Sonst muss die Organisationsrolle der Basis
+//!   der eigenen gleichen; tut sie es nicht, wird die Definition
+//!   übersprungen.
 //! - **Generischer Schreib-Worker:** admittiert ein Worker, der nur
 //!   `worker-base` erweitert, `fs.write`/`fs.edit`, gilt statt der
 //!   Analyst-Decke die eines schreibenden Workers
@@ -51,6 +55,17 @@
 //!   ([`RosterEntry::ir`]); das Registry-Profil eines eigenen Agenten folgt
 //!   aus Manifest plus Basisrolle ([`custom_registry_profile`]).
 //!
+//! - **Weitergabe:** `[delegation].pass_on_tools` wird wie die Werkzeuge
+//!   unter die Basis geklemmt. Nur über `child-orchestrator-base` gilt dazu
+//!   [`GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS`] als Grenze dessen, was eine
+//!   Definition nennen darf.
+//! - **Auswahl:** Herkunft, Auftragsarten, Stichwörter und benötigte
+//!   Werkzeuge stehen am [`RosterEntry`]. Den generischen Agenten einer
+//!   Rollengruppe darf nur die Nutzerin selbst ersetzen
+//!   ([`RosterEntry::generic`]).
+//! - **Warnungen:** alles, was übersprungen oder weggeklemmt wurde, steht in
+//!   [`AgentRoster::warnings`] und wird genau einmal geloggt.
+//!
 //! # Konsumenten
 //! `harw-runtime` registriert [`AgentRoster::names`] im Spawner und reicht
 //! [`AgentRoster::definitions`] an die Kind-Fabriken. Welle 2 (Katalog,
@@ -66,10 +81,10 @@ use harw_agent_dsl::ir_v2::{NetworkMode, Permissions};
 use harw_agent_dsl::layers::DefinitionLayer;
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_agent_dsl::{AgentIr, ExecutableAgentIr};
-use harw_authority::Permission;
+use harw_authority::{Permission, PermissionSet};
 use time::OffsetDateTime;
 
-use crate::config_agents::{AgentDefinitionMeta, ConfigAgents};
+use crate::config_agents::{AgentDefinitionMeta, AgentOrigin, ConfigAgents};
 use crate::embedded_agents::{
     BASE_DEFINITION_NAMES, CHILD_ORCHESTRATOR_BASE_NAME, WORKER_BASE_NAME, builtin_agent_irs,
     builtin_base_irs,
@@ -91,6 +106,10 @@ pub const GENERIC_WORKER_MAX_DEPTH: u32 = 1;
 /// `Planning` ohne Netz-Durchreichung.
 pub const GENERIC_CHILD_ORCHESTRATOR_BASE: &str = role_names::ANALYSIS_ORCHESTRATOR;
 
+/// Basisrolle eines benutzerdefinierten Root-Orchestrators ohne eingebaute
+/// Root-Rolle in seiner Kette.
+pub const GENERIC_ROOT_ORCHESTRATOR_BASE: &str = role_names::ROOT_ORCHESTRATOR;
+
 /// Basisrolle eines benutzerdefinierten UIA-Workers ohne eingebaute
 /// UIA-Worker-Rolle in seiner Kette: die read-only Erkundung der UIA.
 pub const GENERIC_UIA_WORKER_BASE: &str = role_names::UIA_EXPLORER;
@@ -101,6 +120,60 @@ pub const GENERIC_UIA_WORKER_BASE: &str = role_names::UIA_EXPLORER;
 /// benutzerdefinierter Schreib-Worker wie `synthesis-writer` schreibt in
 /// seinen Auftrag). Keine Shell, kein Netz.
 pub const GENERIC_WORKER_WRITE_TOOLS: &[&str] = &["fs.write", "fs.edit"];
+
+/// Die Werkzeuge, die eine Definition über `child-orchestrator-base` in
+/// `[delegation].pass_on_tools` nennen darf.
+///
+/// # Description
+/// Eine Grenze, keine Gewährung: nichts davon wird dem Orchestrator selbst
+/// zugänglich, und nichts gelangt in seine Weitergabe, das seine Definition
+/// nicht ausdrücklich nennt. Über einer eingebauten Rolle gilt stattdessen
+/// allein deren eigene Liste. Ein Test vergleicht die Namen mit den
+/// Werkzeugfamilien in [`crate::profile`].
+///
+/// `shell.exec` und die Job-Werkzeuge stehen seit der Entscheidung vom
+/// 22.12.2026 darin: ein Orchestrator lässt Befehle durch seine Worker
+/// ausführen und führt sie nie selbst aus. Die Freigaberegeln der Werkzeuge
+/// gelten beim Worker unverändert.
+pub const GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS: &[&str] = &[
+    "fs.write",
+    "fs.edit",
+    "web.fetch",
+    "web.search",
+    "web.docs_rs",
+    "web.crates_io",
+    "fsread.ls",
+    "fsread.stat",
+    "fsread.find",
+    "fsread.du",
+    "fsread.df",
+    "fsread.wc",
+    "fsread.head",
+    "fsread.tail",
+    "fsread.cat",
+    "fsread.file",
+    "fsread.tree",
+    "fsread.readlink",
+    "fsread.realpath",
+    "fsread.hash",
+    "fsread.diff",
+    "fsread.json",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "git.show",
+    "git.branch",
+    "git.blame",
+    "cargo.test_one",
+    "shell.exec",
+    "job.start",
+    "job.status",
+    "job.logs",
+    "job.stop",
+    "job.list",
+    "job.suspend",
+    "job.resume",
+];
 
 /// Definitions-Id des mitgelieferten `test-engineer` (`harw-home`-Bundle).
 pub const TEST_ENGINEER_DEFINITION_ID: &str = "harwness.agent.test-engineer@1";
@@ -142,9 +215,11 @@ pub struct CustomAgentWiring {
     /// Instruktionstext der IR (`instructions_file` bzw. `system.md`), falls
     /// nicht leer.
     pub instructions: Option<String>,
-    /// Eigene `[delegation].targets` der IR, falls vorhanden; sonst gelten
-    /// die der Basisrolle
-    /// ([`crate::authority::delegation_targets_for_role`]).
+    /// `[delegation].targets` der IR: die eigenen oder die beim Klemmen von
+    /// der Basisrolle übernommenen
+    /// ([`crate::authority::delegation_targets_for_role`]). `None` nur, wenn
+    /// auch die Basisrolle keine Liste trägt; eine leere Liste heißt: keine
+    /// Ziele.
     pub delegation_targets: Option<Vec<String>>,
     /// Die geklemmte, typisierte IR des Agenten (#22 Welle 1B).
     pub ir: Arc<AgentIr>,
@@ -190,8 +265,26 @@ pub struct RosterEntry {
     pub max_depth: Option<u32>,
     /// Token-Budget (geklemmt), falls die Definition eines trägt.
     pub budget_tokens: Option<u64>,
-    /// Herkunft.
+    /// Eingebaut oder benutzerdefiniert, samt `DefinitionId`.
     pub source: RosterSource,
+    /// Wem die Definition gehört; Grundlage der Vertrauensregeln.
+    pub origin: AgentOrigin,
+    /// Auftragsarten aus `[selection].task_kinds`.
+    pub task_kinds: Vec<String>,
+    /// Stichwörter aus `[selection].keywords`.
+    pub keywords: Vec<String>,
+    /// `true` für den Agenten, der Aufträge seiner Rollengruppe ohne
+    /// passende Spezialisierung annimmt. Nur dieses Feld ist maßgeblich:
+    /// `ir.selection.generic` bleibt auch dort stehen, wo der Roster den
+    /// Anspruch abgelehnt hat.
+    pub generic: bool,
+    /// Werkzeuge, ohne die ein Start sinnlos ist: die eigenen
+    /// `[selection].requires`, sonst die der Basisrolle, soweit die geklemmte
+    /// IR sie admittiert. Ein weggeklemmtes eigenes Pflichtwerkzeug bleibt
+    /// hier als fehlend sichtbar.
+    pub required_tools: Vec<String>,
+    /// Die Rechte, die [`Self::required_tools`] verlangen.
+    pub required_permissions: PermissionSet,
     /// Die (für benutzerdefinierte Agenten geklemmte) typisierte IR — Quelle
     /// von Instruktionen, Delegationszielen und Rechte-Manifest (#22 Welle 1B).
     pub ir: Arc<AgentIr>,
@@ -234,6 +327,102 @@ impl RosterEntry {
     }
 }
 
+/// Warum eine eigene Definition kein Spawn-Ziel wurde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterSkipReason {
+    /// Diese Organisationsrolle startet der Roster nie.
+    RoleNotStartable(AgentRoleId),
+    /// Die `DefinitionId` gehört einer eingebauten Definition.
+    BuiltInId,
+    /// Der Name gehört einer eingebauten Rolle oder Basis.
+    BuiltInName,
+    /// Eine Definition mit kleinerer `DefinitionId` trägt den Namen schon.
+    DuplicateName,
+    /// Keine Basis passt zur Organisationsrolle.
+    NoMatchingBaseRole,
+    /// Die Basisrolle hat kein Registry-Profil.
+    BaseRoleWithoutProfile,
+}
+
+/// Was der Roster an eigenen Definitionen übersprungen, weggeklemmt oder
+/// abgelehnt hat ([`AgentRoster::warnings`]). Trägt nur Namen, nie
+/// Instruktionstext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RosterWarning {
+    /// Die Definition ist nicht startbar.
+    Skipped {
+        /// Ihre `DefinitionId`.
+        definition_id: String,
+        /// Ihr Name (`specialization`).
+        agent: String,
+        /// Der Grund.
+        reason: RosterSkipReason,
+    },
+    /// Admittierte Werkzeuge liegen über der Decke und entfallen.
+    ToolsRemoved {
+        /// Der Agent.
+        agent: String,
+        /// Die entfernten Werkzeuge.
+        tools: Vec<String>,
+    },
+    /// Weitergabe-Werkzeuge liegen über der Decke und entfallen.
+    PassOnToolsRemoved {
+        /// Der Agent.
+        agent: String,
+        /// Die entfernten Werkzeuge.
+        tools: Vec<String>,
+    },
+    /// Freigegebene Child-Orchestratoren liegen über der Decke und entfallen.
+    ChildOrchestratorsRemoved {
+        /// Der Agent.
+        agent: String,
+        /// Die entfernten Namen.
+        names: Vec<String>,
+    },
+    /// Die Definition hat keinen `[selection]`-Abschnitt und wird deshalb nur
+    /// über ihren Namen gefunden.
+    NoSelection {
+        /// Der Agent.
+        agent: String,
+    },
+    /// Ein Delegationsziel braucht Werkzeuge, die der Agent weder selbst hat
+    /// noch weitergeben darf.
+    TargetToolsMissing {
+        /// Der delegierende Agent.
+        agent: String,
+        /// Das Ziel.
+        target: String,
+        /// Die fehlenden Pflichtwerkzeuge.
+        tools: Vec<String>,
+    },
+    /// `generic = true` gilt nur für Definitionen der Nutzerin selbst.
+    GenericRefused {
+        /// Der Agent.
+        agent: String,
+        /// Seine Herkunft.
+        origin: AgentOrigin,
+    },
+    /// Mehrere eigene Definitionen einer Rollengruppe wollen generisch sein;
+    /// keine wird es.
+    SeveralGeneric {
+        /// Die Agenten, sortiert.
+        agents: Vec<String>,
+    },
+}
+
+impl RosterWarning {
+    /// Meldet die Warnung im Protokoll: `warn`, für unveränderte
+    /// Bundle-Definitionen nur `debug`, weil die Nutzerin sie nicht beheben
+    /// kann.
+    fn log(&self, origin: AgentOrigin) {
+        if origin == AgentOrigin::Bundled {
+            tracing::debug!(warning = ?self, "registry.roster.warning");
+        } else {
+            tracing::warn!(warning = ?self, "registry.roster.warning");
+        }
+    }
+}
+
 /// Der Roster aller startbaren Agenten eines Laufs.
 #[derive(Debug, Clone, Default)]
 pub struct AgentRoster {
@@ -245,6 +434,8 @@ pub struct AgentRoster {
     /// Instruktionstexte benutzerdefinierter Agenten nach Spawn-Name (aus
     /// der IR, für [`Self::all_instructions`]).
     instructions: HashMap<String, String>,
+    /// Übersprungenes und Weggeklemmtes, in Prüfreihenfolge.
+    warnings: Vec<RosterWarning>,
 }
 
 /// Welche Basis ein benutzerdefinierter Agent in seiner Kette trägt.
@@ -295,13 +486,24 @@ impl AgentRoster {
 
     /// Baut den Roster.
     ///
+    /// # Description
+    /// Eingebaute Rollen kommen unverändert hinein. Eigene Definitionen
+    /// werden nach `DefinitionId` sortiert geprüft: startbare
+    /// Organisationsrolle, freie ID und freier Name, passende Decke. Vor dem
+    /// Klemmen übernimmt die IR die Delegationsziele ihrer Basisrolle, falls
+    /// sie keine nennt; eine genannte leere Liste bleibt leer. Danach prüft
+    /// der Roster über alle Einträge hinweg, wer generisch ist und welchen
+    /// Zielen Pflichtwerkzeuge fehlen. Alles Übersprungene und Weggeklemmte
+    /// steht in [`Self::warnings`].
+    ///
     /// # Arguments
     /// - `builtin`: die typisierten eingebauten Rollen
     ///   ([`crate::embedded_agents::builtin_agent_irs`]), nach Rollenname.
     /// - `local`: die typisierten Definitionen der vertrauten Layer
     ///   ([`ConfigAgents::agent_irs`]), nach `DefinitionId`.
-    /// - `meta`: Herkunftsschicht dazu ([`ConfigAgents::agent_definition_meta`]),
-    ///   nach `DefinitionId`. Beschreibung, Instruktionen und
+    /// - `meta`: Schicht und Herkunft dazu
+    ///   ([`ConfigAgents::agent_definition_meta`]), nach `DefinitionId`. Ohne
+    ///   Eintrag gilt [`AgentOrigin::Run`]. Beschreibung, Instruktionen und
     ///   Delegationsziele liest der Roster aus der IR.
     ///
     /// # Errors
@@ -327,6 +529,8 @@ impl AgentRoster {
                     name,
                     profile,
                     RosterSource::BuiltIn,
+                    AgentOrigin::BuiltIn,
+                    own_required_tools(ir).to_vec(),
                 ),
                 false,
             );
@@ -345,37 +549,42 @@ impl AgentRoster {
             .map(|(name, ir)| (ir.id.to_string(), name.as_str()))
             .collect();
 
+        let mut warnings: Vec<(RosterWarning, AgentOrigin)> = Vec::new();
         let mut sorted: Vec<(&String, &AgentIr)> = local.iter().collect();
         sorted.sort_by_key(|(id, _)| *id);
         for (id, ir) in sorted {
+            let name = ir.specialization.clone();
+            let origin = meta.get(id).map(|meta| meta.origin).unwrap_or_default();
+            let skipped = |reason: RosterSkipReason| {
+                (
+                    RosterWarning::Skipped {
+                        definition_id: id.clone(),
+                        agent: name.clone(),
+                        reason,
+                    },
+                    origin,
+                )
+            };
             if !matches!(
                 ir.role,
-                AgentRoleId::Worker | AgentRoleId::UiaWorker | AgentRoleId::ChildOrchestrator
+                AgentRoleId::Worker
+                    | AgentRoleId::UiaWorker
+                    | AgentRoleId::ChildOrchestrator
+                    | AgentRoleId::RootOrchestrator
             ) {
+                warnings.push(skipped(RosterSkipReason::RoleNotStartable(ir.role)));
                 continue;
             }
-            let name = ir.specialization.clone();
             if builtin_by_id.contains_key(id) || base_by_id.contains_key(id) {
-                tracing::warn!(
-                    definition = %id,
-                    "registry.roster.local_definition_reuses_builtin_id: skipped, the built-in wins"
-                );
+                warnings.push(skipped(RosterSkipReason::BuiltInId));
                 continue;
             }
             if builtin.contains_key(&name) || BASE_DEFINITION_NAMES.contains(&name.as_str()) {
-                tracing::warn!(
-                    agent = %name,
-                    definition = %id,
-                    "registry.roster.name_collides_with_builtin: skipped, the built-in wins"
-                );
+                warnings.push(skipped(RosterSkipReason::BuiltInName));
                 continue;
             }
             if roster.entries.contains_key(&name) {
-                tracing::warn!(
-                    agent = %name,
-                    definition = %id,
-                    "registry.roster.duplicate_custom_name: skipped, the first definition wins"
-                );
+                warnings.push(skipped(RosterSkipReason::DuplicateName));
                 continue;
             }
             let Some(Ceiling {
@@ -383,14 +592,10 @@ impl AgentRoster {
                 ir: ceiling,
                 depth_cap,
                 writes,
+                pass_on,
             }) = ceiling_for(ir, &builtin_by_id, &base_by_id, builtin, &bases)
             else {
-                tracing::warn!(
-                    agent = %name,
-                    definition = %id,
-                    role = ?ir.role,
-                    "registry.roster.no_matching_base_role: skipped"
-                );
+                warnings.push(skipped(RosterSkipReason::NoMatchingBaseRole));
                 continue;
             };
             let mut extra_allowed: Vec<&str> = if writes {
@@ -410,7 +615,15 @@ impl AgentRoster {
             if ir.work_driver.is_some() {
                 extra_allowed.extend_from_slice(crate::capability_catalog::WORK_DRIVER_TOOLS);
             }
-            let mut clamped = ir.clamped_to_with(ceiling, &extra_allowed);
+            // Geerbte Ziele gehören vor die Klemme in die IR: nur so stehen
+            // sie in Manifest und Snapshot, und jede Sicht zeigt dieselben.
+            // `Some([])` ist eine Aussage (keine Ziele) und bleibt.
+            let mut unclamped = ir.clone();
+            if unclamped.spawn.delegation_targets.is_none() {
+                unclamped.spawn.delegation_targets =
+                    crate::authority::delegation_targets_for_role(base_role);
+            }
+            let mut clamped = unclamped.clamped_to_with_pass_on(ceiling, &extra_allowed, pass_on);
             if let Some(cap) = depth_cap {
                 clamped = clamped.with_max_depth_at_most(cap);
             }
@@ -441,13 +654,15 @@ impl AgentRoster {
             // geklemmten IR plus der Basisrolle, nie weiter als die Basis.
             let Some(profile) = custom_registry_profile(base_role, &clamped.permissions, writes)
             else {
-                tracing::warn!(
-                    agent = %name,
-                    base = %base_role,
-                    "registry.roster.base_role_without_profile: skipped"
-                );
+                warnings.push(skipped(RosterSkipReason::BaseRoleWithoutProfile));
                 continue;
             };
+            warnings.extend(
+                clamp_warnings(&name, ir, &clamped)
+                    .into_iter()
+                    .map(|warning| (warning, origin)),
+            );
+            let required_tools = required_tools_for(&clamped, builtin.get(base_role));
             let entry = entry_for(
                 &name,
                 Arc::new(clamped),
@@ -457,6 +672,8 @@ impl AgentRoster {
                     definition_id: id.clone(),
                     layer: meta.get(id).and_then(|meta| meta.layer),
                 },
+                origin,
+                required_tools,
             );
             tracing::debug!(
                 agent = %name,
@@ -467,7 +684,107 @@ impl AgentRoster {
             );
             roster.insert(entry, true);
         }
+        warnings.extend(roster.resolve_generic());
+        warnings.extend(roster.target_warnings());
+        for (warning, origin) in &warnings {
+            warning.log(*origin);
+        }
+        roster.warnings = warnings.into_iter().map(|(warning, _)| warning).collect();
         Ok(roster)
+    }
+
+    /// Entscheidet je Rollengruppe, wer generisch ist
+    /// ([`RosterEntry::generic`]).
+    ///
+    /// # Description
+    /// Genau eine Definition der Nutzerin ersetzt die eingebaute Rolle ihrer
+    /// Gruppe. Bei mehreren gewinnt keine; Definitionen anderer Herkunft
+    /// werden nie generisch, denn sie könnten sonst allgemeine Aufträge an
+    /// sich ziehen.
+    fn resolve_generic(&mut self) -> Vec<(RosterWarning, AgentOrigin)> {
+        let mut warnings = Vec::new();
+        for group in [
+            GenericGroup::Orchestrators,
+            GenericGroup::UiaWorkers,
+            GenericGroup::Workers,
+        ] {
+            let mut owned: Vec<String> = Vec::new();
+            for entry in self.entries.values_mut().filter(|entry| {
+                entry.is_custom() && entry.generic && GenericGroup::of(entry.role) == Some(group)
+            }) {
+                entry.generic = false;
+                if entry.origin == AgentOrigin::Owner {
+                    owned.push(entry.name.clone());
+                } else {
+                    warnings.push((
+                        RosterWarning::GenericRefused {
+                            agent: entry.name.clone(),
+                            origin: entry.origin,
+                        },
+                        entry.origin,
+                    ));
+                }
+            }
+            if owned.len() > 1 {
+                warnings.push((
+                    RosterWarning::SeveralGeneric { agents: owned },
+                    AgentOrigin::Owner,
+                ));
+                continue;
+            }
+            let Some(chosen) = owned.pop() else {
+                continue;
+            };
+            for entry in self
+                .entries
+                .values_mut()
+                .filter(|entry| GenericGroup::of(entry.role) == Some(group))
+            {
+                entry.generic = entry.name == chosen;
+            }
+        }
+        warnings
+    }
+
+    /// Prüft die Delegationsziele der eigenen Agenten: jedes Pflichtwerkzeug
+    /// eines Ziels muss der Agent selbst haben oder weitergeben dürfen. Namen
+    /// außerhalb des Rosters bleiben unbeachtet.
+    fn target_warnings(&self) -> Vec<(RosterWarning, AgentOrigin)> {
+        let mut warnings = Vec::new();
+        for entry in self.entries.values().filter(|entry| entry.is_custom()) {
+            for name in entry.ir.spawn.delegation_targets.iter().flatten() {
+                let Some(target) = self.entries.get(name) else {
+                    continue;
+                };
+                let tools: Vec<String> = target
+                    .required_tools
+                    .iter()
+                    .filter(|tool| {
+                        !entry.tools.contains(tool) && !entry.ir.spawn.pass_on_tools.contains(tool)
+                    })
+                    .cloned()
+                    .collect();
+                if !tools.is_empty() {
+                    warnings.push((
+                        RosterWarning::TargetToolsMissing {
+                            agent: entry.name.clone(),
+                            target: name.clone(),
+                            tools,
+                        },
+                        entry.origin,
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
+    /// Alles, was der Roster an eigenen Definitionen übersprungen,
+    /// weggeklemmt oder abgelehnt hat. Eingebaute Rollen erzeugen keine
+    /// Warnung.
+    #[must_use]
+    pub fn warnings(&self) -> &[RosterWarning] {
+        &self.warnings
     }
 
     /// Nimmt einen Eintrag samt Laufzeitsicht (und bei eigenen Agenten
@@ -661,6 +978,102 @@ struct Ceiling<'a> {
     /// Generischer schreibender Worker ([`GENERIC_WORKER_WRITE_TOOLS`],
     /// [`GENERIC_WRITING_WORKER_PROFILE`]).
     writes: bool,
+    /// Werkzeuge, die die Definition über die Decke hinaus zur Weitergabe
+    /// nennen darf: [`GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS`] über
+    /// `child-orchestrator-base`, sonst leer.
+    pass_on: &'static [&'static str],
+}
+
+/// Die Gruppen, in denen es höchstens einen generischen Agenten gibt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenericGroup {
+    Orchestrators,
+    UiaWorkers,
+    Workers,
+}
+
+impl GenericGroup {
+    fn of(role: AgentRoleId) -> Option<Self> {
+        match role {
+            AgentRoleId::RootOrchestrator | AgentRoleId::ChildOrchestrator => {
+                Some(Self::Orchestrators)
+            }
+            AgentRoleId::UiaWorker => Some(Self::UiaWorkers),
+            AgentRoleId::Worker => Some(Self::Workers),
+            AgentRoleId::UserInterface | AgentRoleId::AgentSteward => None,
+        }
+    }
+}
+
+/// Die `[selection].requires` einer IR; leer ohne Abschnitt.
+fn own_required_tools(ir: &AgentIr) -> &[String] {
+    ir.selection
+        .as_ref()
+        .map(|selection| selection.requires.as_slice())
+        .unwrap_or_default()
+}
+
+/// Die Pflichtwerkzeuge eines eigenen Agenten
+/// ([`RosterEntry::required_tools`]). Eigene bleiben auch dann stehen, wenn
+/// die Klemme sie entfernt hat; geerbte zählen nur, wenn der Agent sie hat.
+fn required_tools_for(clamped: &AgentIr, base: Option<&AgentIr>) -> Vec<String> {
+    let own = own_required_tools(clamped);
+    if !own.is_empty() {
+        return own.to_vec();
+    }
+    base.map(own_required_tools)
+        .unwrap_or_default()
+        .iter()
+        .filter(|tool| clamped.tools.admitted.contains(tool))
+        .cloned()
+        .collect()
+}
+
+/// Vergleicht eine Definition mit ihrer fertig geklemmten IR (samt
+/// [`ALWAYS_AVAILABLE_TOOLS`] und Job-Werkzeugen). Werkzeuge, die die
+/// Definition selbst verbietet, zählen nicht als entfernt.
+fn clamp_warnings(name: &str, own: &AgentIr, clamped: &AgentIr) -> Vec<RosterWarning> {
+    let removed = |before: &[String], after: &[String]| {
+        let mut names: Vec<String> = Vec::new();
+        for item in before {
+            if !after.contains(item) && !names.contains(item) {
+                names.push(item.clone());
+            }
+        }
+        names
+    };
+    let mut warnings = Vec::new();
+    let mut tools = removed(&own.tools.admitted, &clamped.tools.admitted);
+    tools.retain(|tool| !own.tools.forbidden.contains(tool));
+    if !tools.is_empty() {
+        warnings.push(RosterWarning::ToolsRemoved {
+            agent: name.to_owned(),
+            tools,
+        });
+    }
+    let tools = removed(&own.spawn.pass_on_tools, &clamped.spawn.pass_on_tools);
+    if !tools.is_empty() {
+        warnings.push(RosterWarning::PassOnToolsRemoved {
+            agent: name.to_owned(),
+            tools,
+        });
+    }
+    let names = removed(
+        &own.spawn.child_orchestrators,
+        &clamped.spawn.child_orchestrators,
+    );
+    if !names.is_empty() {
+        warnings.push(RosterWarning::ChildOrchestratorsRemoved {
+            agent: name.to_owned(),
+            names,
+        });
+    }
+    if own.selection.is_none() {
+        warnings.push(RosterWarning::NoSelection {
+            agent: name.to_owned(),
+        });
+    }
+    warnings
 }
 
 /// Plan R9, Teil F: die `job.*`-Werkzeuge, die ein eigener Agent über seiner
@@ -690,6 +1103,11 @@ fn job_companion_tools<'a>(clamped: &AgentIr, ceiling: &'a AgentIr) -> Vec<&'a s
 
 /// Bestimmt Basisrolle, Rechtedecke und optionale Tiefenobergrenze eines
 /// benutzerdefinierten Agenten. `None`, wenn keine passende Basis existiert.
+///
+/// Ein eigener Root-Orchestrator läuft unter der eingebauten Root-Rolle seiner
+/// Kette. Trägt sie keine oder nur eine Child-Orchestrator-Rolle, gilt
+/// [`GENERIC_ROOT_ORCHESTRATOR_BASE`]; über einer Worker-Rolle gibt es keine
+/// Decke.
 fn ceiling_for<'a>(
     ir: &AgentIr,
     builtin_by_id: &HashMap<String, &'a str>,
@@ -717,11 +1135,17 @@ fn ceiling_for<'a>(
     match ancestor {
         Some(Ancestor::Role(name)) => {
             let ceiling = builtin.get(name)?;
+            if role == AgentRoleId::RootOrchestrator
+                && ceiling.role == AgentRoleId::ChildOrchestrator
+            {
+                return generic_ceiling(ir, builtin, bases);
+            }
             (ceiling.role == role).then_some(Ceiling {
                 base_role: name,
                 ir: ceiling,
                 depth_cap: None,
                 writes: false,
+                pass_on: &[],
             })
         }
         Some(Ancestor::Base(base)) => match (base, role) {
@@ -730,8 +1154,11 @@ fn ceiling_for<'a>(
                 ir: bases.get(CHILD_ORCHESTRATOR_BASE_NAME)?,
                 depth_cap: None,
                 writes: false,
+                pass_on: GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS,
             }),
-            (WORKER_BASE_NAME, _) => generic_ceiling(ir, builtin, bases),
+            (_, AgentRoleId::RootOrchestrator) | (WORKER_BASE_NAME, _) => {
+                generic_ceiling(ir, builtin, bases)
+            }
             _ => None,
         },
         None => generic_ceiling(ir, builtin, bases),
@@ -756,18 +1183,28 @@ fn generic_ceiling<'a>(
             ir: builtin.get(GENERIC_WORKER_BASE)?,
             depth_cap: Some(GENERIC_WORKER_MAX_DEPTH),
             writes: ir.permissions.filesystem.write,
+            pass_on: &[],
         }),
         AgentRoleId::UiaWorker => Some(Ceiling {
             base_role: GENERIC_UIA_WORKER_BASE,
             ir: builtin.get(GENERIC_UIA_WORKER_BASE)?,
             depth_cap: None,
             writes: false,
+            pass_on: &[],
         }),
         AgentRoleId::ChildOrchestrator => Some(Ceiling {
             base_role: GENERIC_CHILD_ORCHESTRATOR_BASE,
             ir: bases.get(CHILD_ORCHESTRATOR_BASE_NAME)?,
             depth_cap: None,
             writes: false,
+            pass_on: GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS,
+        }),
+        AgentRoleId::RootOrchestrator => Some(Ceiling {
+            base_role: GENERIC_ROOT_ORCHESTRATOR_BASE,
+            ir: builtin.get(GENERIC_ROOT_ORCHESTRATOR_BASE)?,
+            depth_cap: None,
+            writes: false,
+            pass_on: &[],
         }),
         _ => None,
     }
@@ -780,6 +1217,8 @@ fn entry_for(
     base_role: &str,
     profile: RegistryProfile,
     source: RosterSource,
+    origin: AgentOrigin,
+    required_tools: Vec<String>,
 ) -> RosterEntry {
     let tools = ir.tools.admitted.clone();
     // Registry-genau über `tool_permission`, zusätzlich jedes schreibende
@@ -795,6 +1234,9 @@ fn entry_for(
         || permissions.shell
         || permissions.host
         || !permissions.filesystem.other_write_tools.is_empty();
+    let required: Vec<&str> = required_tools.iter().map(String::as_str).collect();
+    let required_permissions = crate::authority::permissions_of(&required);
+    let selection = ir.selection.clone().unwrap_or_default();
     RosterEntry {
         name: name.to_owned(),
         role: ir.role,
@@ -811,6 +1253,12 @@ fn entry_for(
             .as_ref()
             .and_then(|budget| budget.max_tokens),
         source,
+        origin,
+        task_kinds: selection.task_kinds,
+        keywords: selection.keywords,
+        generic: selection.generic,
+        required_tools,
+        required_permissions,
         ir,
     }
 }
@@ -1305,8 +1753,32 @@ targets = ["explorer", "analyst"]
         Ok(())
     }
 
+    /// Ein Orchestrator über `extends`, mit frei gewählten weiteren Tabellen.
+    fn extending(id: &str, name: &str, role: &str, base: &str, tables: &str) -> String {
+        format!(
+            r#"schema = "harwness.agent/v1"
+id = "{id}"
+version = "1.0.0"
+extends = {{ id = "{base}" }}
+role = "{role}"
+specialization = "{name}"
+
+{tables}
+"#
+        )
+    }
+
+    const CHILD_BASE: &str = "harwness.agent.child-orchestrator-base@1";
+    const WORKER_BASE: &str = "harwness.agent.worker-base@1";
+
+    fn entry_of<'a>(roster: &'a AgentRoster, name: &str) -> TestResult<&'a RosterEntry> {
+        roster
+            .entry(name)
+            .ok_or_else(|| TestError::Unexpected(format!("{name} fehlt im Roster")))
+    }
+
     #[test]
-    fn root_orchestrator_and_role_mismatch_definitions_are_not_spawnable() -> TestResult {
+    fn own_root_orchestrator_is_admitted_and_clamped() -> TestResult {
         let builtin = builtin()?;
         let (_home, config) = discover(&[
             (
@@ -1316,6 +1788,23 @@ id = "user.agent.own-root@1"
 version = "1.0.0"
 role = "root-orchestrator"
 specialization = "own-root"
+
+[tools]
+admitted = ["fs.read", "delegate_wave", "fs.write", "shell.exec"]
+
+[selection]
+task_kinds = ["release"]
+keywords = ["release", "freigabe"]
+
+[delegation]
+pass_on_tools = ["fs.write", "agents.commit_proposal"]
+
+[spawn]
+max_depth = 9
+child_orchestrators = ["*"]
+
+[spawn.budget]
+max_tokens = 99999999
 "#,
             ),
             (
@@ -1331,9 +1820,585 @@ specialization = "fake-lead"
             ),
         ])?;
         let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
-        assert!(roster.entry("own-root").is_none());
+        let ceiling = &builtin[role_names::ROOT_ORCHESTRATOR];
+        let entry = entry_of(&roster, "own-root")?;
+        assert_eq!(entry.role, AgentRoleId::RootOrchestrator);
+        assert_eq!(entry.base_role, role_names::ROOT_ORCHESTRATOR);
+        assert_eq!(
+            Some(entry.profile),
+            profile_for_role(role_names::ROOT_ORCHESTRATOR)
+        );
+        assert_eq!(entry.origin, AgentOrigin::Owner);
+        assert_eq!(entry.task_kinds, ["release"]);
+        assert_eq!(entry.keywords, ["release", "freigabe"]);
+        assert!(!entry.generic);
+        assert!(entry.read_only);
+        assert!(entry.tools.iter().any(|tool| tool == "delegate_wave"));
+        for tool in &entry.tools {
+            assert!(ceiling.tools.admitted.contains(tool), "{tool}");
+        }
+        assert_eq!(entry.ir.spawn.pass_on_tools, ["fs.write"]);
+        assert_eq!(
+            entry.ir.spawn.child_orchestrators,
+            [harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR]
+        );
+        assert_eq!(entry.max_depth, ceiling.spawn.max_depth);
+        assert_eq!(
+            entry.budget_tokens,
+            ceiling
+                .spawn
+                .budget
+                .as_ref()
+                .and_then(|budget| budget.max_tokens)
+        );
+        let granted = crate::authority::granted_for_ir(
+            &entry.profile.required_permissions(),
+            &entry.ir,
+            true,
+        );
+        assert!(granted.contains(Permission::ReadWorkspace));
+        assert!(!granted.contains(Permission::WriteWorkspace));
+        assert!(!granted.contains(Permission::ExecuteProcess));
+        assert_eq!(
+            roster.delegation_targets("own-root"),
+            crate::authority::delegation_targets_for_role(role_names::ROOT_ORCHESTRATOR)
+        );
+        assert!(entry.ir.verify_snapshot());
+        // Der eigene Root ersetzt den eingebauten generischen nicht ungefragt.
+        assert!(entry_of(&roster, role_names::ROOT_ORCHESTRATOR)?.generic);
+
         assert!(roster.entry("fake-lead").is_none());
+        assert_eq!(
+            roster.warnings(),
+            [
+                RosterWarning::Skipped {
+                    definition_id: "user.agent.fake-lead@1".to_owned(),
+                    agent: "fake-lead".to_owned(),
+                    reason: RosterSkipReason::NoMatchingBaseRole,
+                },
+                RosterWarning::ToolsRemoved {
+                    agent: "own-root".to_owned(),
+                    tools: vec!["fs.write".to_owned(), "shell.exec".to_owned()],
+                },
+                RosterWarning::PassOnToolsRemoved {
+                    agent: "own-root".to_owned(),
+                    tools: vec!["agents.commit_proposal".to_owned()],
+                },
+                RosterWarning::TargetToolsMissing {
+                    agent: "own-root".to_owned(),
+                    target: role_names::RESEARCHER_WEB.to_owned(),
+                    tools: vec!["web.fetch".to_owned()],
+                },
+                RosterWarning::TargetToolsMissing {
+                    agent: "own-root".to_owned(),
+                    target: role_names::EXECUTOR.to_owned(),
+                    tools: vec!["shell.exec".to_owned()],
+                },
+            ]
+            .as_slice()
+        );
         Ok(())
+    }
+
+    /// Über einer eingebauten Root-Rolle ist diese Rolle Basis und Decke, über
+    /// einer Child-Orchestrator-Rolle oder Basis der allgemeine Root.
+    #[test]
+    fn own_root_orchestrator_picks_its_builtin_root_role() -> TestResult {
+        let builtin = builtin()?;
+        let (_home, config) = discover(&[
+            (
+                "own-game",
+                &extending(
+                    "user.agent.own-game@1",
+                    "own-game",
+                    "root-orchestrator",
+                    "harwness.agent.matrix-game-master@1",
+                    "[spawn]\nchild_orchestrators = [\"coding-orchestrator\"]",
+                ),
+            ),
+            (
+                "own-lead",
+                &extending(
+                    "user.agent.own-lead@1",
+                    "own-lead",
+                    "root-orchestrator",
+                    "harwness.agent.coding-orchestrator@1",
+                    "",
+                ),
+            ),
+            (
+                "own-based",
+                &extending(
+                    "user.agent.own-based@1",
+                    "own-based",
+                    "root-orchestrator",
+                    CHILD_BASE,
+                    "",
+                ),
+            ),
+            (
+                "own-odd",
+                &extending(
+                    "user.agent.own-odd@1",
+                    "own-odd",
+                    "root-orchestrator",
+                    "harwness.agent.explorer@1",
+                    "",
+                ),
+            ),
+        ])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let game = entry_of(&roster, "own-game")?;
+        let master = entry_of(&roster, role_names::MATRIX_GAME_MASTER)?;
+        assert_eq!(game.base_role, role_names::MATRIX_GAME_MASTER);
+        assert_eq!(game.profile, master.profile);
+        assert_eq!(game.tools, master.tools);
+        assert_eq!(game.max_depth, master.max_depth);
+        assert!(game.ir.spawn.child_orchestrators.is_empty());
+        assert_eq!(
+            roster.delegation_targets("own-game"),
+            roster.delegation_targets(role_names::MATRIX_GAME_MASTER)
+        );
+        assert!(
+            roster
+                .warnings()
+                .contains(&RosterWarning::ChildOrchestratorsRemoved {
+                    agent: "own-game".to_owned(),
+                    names: vec![role_names::CODING_ORCHESTRATOR.to_owned()],
+                })
+        );
+        for name in ["own-lead", "own-based"] {
+            assert_eq!(
+                entry_of(&roster, name)?.base_role,
+                role_names::ROOT_ORCHESTRATOR,
+                "{name}"
+            );
+        }
+        assert!(roster.entry("own-odd").is_none());
+        assert!(roster.warnings().contains(&RosterWarning::Skipped {
+            definition_id: "user.agent.own-odd@1".to_owned(),
+            agent: "own-odd".to_owned(),
+            reason: RosterSkipReason::NoMatchingBaseRole,
+        }));
+        Ok(())
+    }
+
+    /// Jede übersprungene Definition steht mit ihrem Grund in den Warnungen;
+    /// ohne eigene Definitionen gibt es keine.
+    #[test]
+    fn every_skipped_definition_is_reported_with_its_reason() -> TestResult {
+        let builtin = builtin()?;
+        let bare = |id: &str, role: &str, name: &str| {
+            format!(
+                "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\n\
+                 role = \"{role}\"\nspecialization = \"{name}\"\n"
+            )
+        };
+        let (_home, config) = discover(&[
+            ("a", &bare("user.agent.a-ui@1", "user-interface", "a-ui")),
+            (
+                "b",
+                &bare("user.agent.b-steward@1", "agent-steward", "b-steward"),
+            ),
+            ("c", &bare("harwness.agent.explorer@1", "worker", "c-id")),
+            ("d", &bare("user.agent.d@1", "worker", role_names::EXPLORER)),
+            ("e", &bare("user.agent.e1@1", "worker", "twin")),
+            ("f", &bare("user.agent.e2@1", "worker", "twin")),
+        ])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let skipped: Vec<(&str, RosterSkipReason)> = roster
+            .warnings()
+            .iter()
+            .filter_map(|warning| match warning {
+                RosterWarning::Skipped {
+                    definition_id,
+                    reason,
+                    ..
+                } => Some((definition_id.as_str(), *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("harwness.agent.explorer@1", RosterSkipReason::BuiltInId),
+                (
+                    "user.agent.a-ui@1",
+                    RosterSkipReason::RoleNotStartable(AgentRoleId::UserInterface)
+                ),
+                (
+                    "user.agent.b-steward@1",
+                    RosterSkipReason::RoleNotStartable(AgentRoleId::AgentSteward)
+                ),
+                ("user.agent.d@1", RosterSkipReason::BuiltInName),
+                ("user.agent.e2@1", RosterSkipReason::DuplicateName),
+            ]
+        );
+        assert!(roster.entry("twin").is_some());
+        assert_eq!(roster.len(), role_names::ALL.len() + 1);
+
+        let plain = AgentRoster::build(&builtin, &HashMap::new(), &HashMap::new())
+            .map_err(ctx("Roster ohne eigene Agenten"))?;
+        assert!(plain.warnings().is_empty());
+        Ok(())
+    }
+
+    fn generic_orchestrator(id: &str, name: &str) -> String {
+        extending(
+            id,
+            name,
+            "child-orchestrator",
+            CHILD_BASE,
+            "[selection]\ngeneric = true\n\n[delegation]\ntargets = []",
+        )
+    }
+
+    fn generic_names(roster: &AgentRoster) -> Vec<&str> {
+        roster
+            .entries()
+            .filter(|entry| entry.generic)
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn only_a_single_owner_definition_replaces_the_generic_builtin() -> TestResult {
+        let builtin = builtin()?;
+        let first = generic_orchestrator("user.agent.allrounder@1", "allrounder");
+        let second = generic_orchestrator("user.agent.backup@1", "backup");
+
+        let (_home, config) = discover(&[("allrounder", &first)])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        // Die Gruppe der UIA-Worker bleibt unberührt.
+        assert_eq!(
+            generic_names(&roster),
+            ["allrounder", role_names::UIA_WORKER]
+        );
+        assert!(roster.warnings().is_empty(), "{:?}", roster.warnings());
+
+        let (_home, config) = discover(&[("allrounder", &first), ("backup", &second)])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let builtins = [role_names::ROOT_ORCHESTRATOR, role_names::UIA_WORKER];
+        assert_eq!(generic_names(&roster), builtins);
+        assert_eq!(
+            roster.warnings(),
+            [RosterWarning::SeveralGeneric {
+                agents: vec!["allrounder".to_owned(), "backup".to_owned()],
+            }]
+            .as_slice()
+        );
+
+        // Fremde Herkunft: abgelehnt, auch neben einer eigenen Definition.
+        for origin in [AgentOrigin::Bundled, AgentOrigin::Project, AgentOrigin::Run] {
+            let (_home, mut config) = discover(&[("allrounder", &first), ("backup", &second)])?;
+            config
+                .agent_definition_meta
+                .get_mut("user.agent.backup@1")
+                .ok_or(TestError::Missing("meta"))?
+                .origin = origin;
+            let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+            assert_eq!(
+                generic_names(&roster),
+                ["allrounder", role_names::UIA_WORKER],
+                "{origin:?}"
+            );
+            assert_eq!(
+                roster.warnings(),
+                [RosterWarning::GenericRefused {
+                    agent: "backup".to_owned(),
+                    origin,
+                }]
+                .as_slice()
+            );
+            // Nur der Eintrag ist maßgeblich, die IR behält ihre Aussage.
+            let backup = entry_of(&roster, "backup")?;
+            assert_eq!(backup.origin, origin);
+            assert!(backup.ir.selection.as_ref().is_some_and(|own| own.generic));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_definition_without_meta_has_the_least_trusted_origin() -> TestResult {
+        let builtin = builtin()?;
+        let (_home, config) = discover(&[(
+            "allrounder",
+            &generic_orchestrator("user.agent.allrounder@1", "allrounder"),
+        )])?;
+        let roster = AgentRoster::build(&builtin, &config.agent_irs, &HashMap::new())
+            .map_err(ctx("Roster"))?;
+        let entry = entry_of(&roster, "allrounder")?;
+        assert_eq!(entry.origin, AgentOrigin::Run);
+        assert!(!entry.generic);
+        assert_eq!(
+            entry_of(&roster, role_names::EXPLORER)?.origin,
+            AgentOrigin::BuiltIn
+        );
+        Ok(())
+    }
+
+    /// Geerbte Delegationsziele stehen in jeder Sicht gleich, und der Snapshot
+    /// passt dazu; eine leere eigene Liste bleibt leer.
+    #[test]
+    fn inherited_targets_are_the_same_in_every_view() -> TestResult {
+        let builtin = builtin()?;
+        let lead = |name: &str, tables: &str| {
+            extending(
+                &format!("user.agent.{name}@1"),
+                name,
+                "child-orchestrator",
+                CHILD_BASE,
+                tables,
+            )
+        };
+        let (_home, config) = discover(&[
+            ("heir", &lead("heir", "")),
+            ("loner", &lead("loner", "[delegation]\ntargets = []")),
+            (
+                "note-taker",
+                &worker(
+                    "user.agent.note-taker@1",
+                    "note-taker",
+                    WORKER_BASE,
+                    r#""fs.read""#,
+                ),
+            ),
+        ])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let wiring = roster.custom_wiring();
+        let inherited =
+            crate::authority::delegation_targets_for_role(GENERIC_CHILD_ORCHESTRATOR_BASE);
+        assert!(inherited.is_some());
+        for (name, expected) in [
+            ("heir", inherited),
+            ("loner", Some(Vec::new())),
+            ("note-taker", None),
+        ] {
+            let entry = entry_of(&roster, name)?;
+            assert_eq!(entry.ir.spawn.delegation_targets, expected, "{name}: IR");
+            assert_eq!(roster.delegation_targets(name), expected, "{name}: Roster");
+            let view = roster
+                .definitions()
+                .get(name)
+                .ok_or(TestError::Missing("Laufzeitsicht"))?;
+            assert_eq!(
+                view.spawn_contract().delegation_targets(),
+                expected.as_deref(),
+                "{name}: Laufzeitsicht"
+            );
+            let wired = wiring.get(name).ok_or(TestError::Missing("wiring"))?;
+            assert_eq!(wired.delegation_targets, expected, "{name}: Verdrahtung");
+            assert!(entry.ir.verify_snapshot(), "{name}: Snapshot");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn required_tools_come_from_the_definition_or_its_base_role() -> TestResult {
+        let builtin = builtin()?;
+        let with_requires = |id: &str, name: &str, tools: &str, requires: &str| {
+            format!(
+                "{}\n[selection]\nrequires = [{requires}]\n",
+                worker(id, name, WORKER_BASE, tools)
+            )
+        };
+        let (_home, config) = discover(&[
+            (
+                "reader",
+                &with_requires(
+                    "user.agent.reader@1",
+                    "reader",
+                    r#""fs.read", "fs.grep""#,
+                    r#""fs.read""#,
+                ),
+            ),
+            // Die Klemme nimmt `shell.exec`; der Bedarf bleibt sichtbar.
+            (
+                "runner",
+                &with_requires(
+                    "user.agent.runner@1",
+                    "runner",
+                    r#""fs.read", "shell.exec""#,
+                    r#""shell.exec""#,
+                ),
+            ),
+            (
+                "heir",
+                &extending(
+                    "user.agent.heir@1",
+                    "heir",
+                    "worker",
+                    "harwness.agent.executor@1",
+                    "",
+                ),
+            ),
+        ])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let reader = entry_of(&roster, "reader")?;
+        assert_eq!(reader.required_tools, ["fs.read"]);
+        assert_eq!(
+            reader.required_permissions,
+            crate::authority::permissions_of(&["fs.read"])
+        );
+        let runner = entry_of(&roster, "runner")?;
+        assert_eq!(runner.required_tools, ["shell.exec"]);
+        assert!(!runner.tools.iter().any(|tool| tool == "shell.exec"));
+        assert!(
+            runner
+                .required_permissions
+                .contains(Permission::ExecuteProcess)
+        );
+        let heir = entry_of(&roster, "heir")?;
+        let executor = entry_of(&roster, role_names::EXECUTOR)?;
+        assert_eq!(executor.required_tools, ["shell.exec"]);
+        assert_eq!(heir.required_tools, executor.required_tools);
+        // Ohne eigenen Abschnitt nur über den Namen auffindbar.
+        assert!(roster.warnings().contains(&RosterWarning::NoSelection {
+            agent: "heir".to_owned(),
+        }));
+
+        // Ein geerbtes Pflichtwerkzeug, das die Klemme entfernt, zählt nicht.
+        let mut narrowed = heir.ir.as_ref().clone();
+        narrowed.tools.admitted.retain(|tool| tool != "shell.exec");
+        assert!(required_tools_for(&narrowed, builtin.get(role_names::EXECUTOR)).is_empty());
+        Ok(())
+    }
+
+    /// Über `child-orchestrator-base` darf eine Definition schreibende und
+    /// ausführende Werkzeuge zur Weitergabe nennen; selbst bekommt sie keines
+    /// davon. Entscheidungen über Vorschläge bleiben draußen.
+    #[test]
+    fn child_orchestrator_base_limits_what_may_be_passed_on() -> TestResult {
+        let builtin = builtin()?;
+        let (_home, config) = discover(&[
+            (
+                "own-lead",
+                &extending(
+                    "user.agent.own-lead@1",
+                    "own-lead",
+                    "child-orchestrator",
+                    CHILD_BASE,
+                    "[selection]\ntask_kinds = [\"build\"]\n\n[delegation]\n\
+                     targets = [\"executor\", \"memory-steward\", \"unknown-agent\"]\n\
+                     pass_on_tools = [\"shell.exec\", \"fs.write\", \"job.start\", \
+                     \"agents.commit_proposal\"]",
+                ),
+            ),
+            // Über einer eingebauten Rolle gilt nur deren eigene Liste.
+            (
+                "own-research",
+                &extending(
+                    "user.agent.own-research@1",
+                    "own-research",
+                    "child-orchestrator",
+                    "harwness.agent.research-orchestrator@1",
+                    "[selection]\ntask_kinds = [\"research\"]\n\n[delegation]\n\
+                     targets = [\"explorer\"]\n\
+                     pass_on_tools = [\"fs.write\", \"web.fetch\", \"shell.exec\"]",
+                ),
+            ),
+        ])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        let lead = entry_of(&roster, "own-lead")?;
+        assert_eq!(
+            lead.ir.spawn.pass_on_tools,
+            ["shell.exec", "fs.write", "job.start"]
+        );
+        for tool in &lead.ir.spawn.pass_on_tools {
+            assert!(!lead.tools.contains(tool), "{tool}");
+        }
+        assert!(!lead.ir.permissions.filesystem.write);
+        assert!(!lead.ir.permissions.shell);
+        assert!(lead.read_only);
+        assert_eq!(
+            entry_of(&roster, "own-research")?.ir.spawn.pass_on_tools,
+            ["web.fetch"]
+        );
+        assert_eq!(
+            roster.warnings(),
+            [
+                RosterWarning::PassOnToolsRemoved {
+                    agent: "own-lead".to_owned(),
+                    tools: vec!["agents.commit_proposal".to_owned()],
+                },
+                RosterWarning::PassOnToolsRemoved {
+                    agent: "own-research".to_owned(),
+                    tools: vec!["fs.write".to_owned(), "shell.exec".to_owned()],
+                },
+            ]
+            .as_slice()
+        );
+        Ok(())
+    }
+
+    /// Werkzeuge, die die Definition selbst verbietet oder die der Roster
+    /// wieder ergänzt, sind keine Meldung wert.
+    #[test]
+    fn removed_tools_are_computed_after_the_cross_cutting_tools() -> TestResult {
+        let builtin = builtin()?;
+        let (_home, config) = discover(&[(
+            "runner",
+            &format!(
+                "{}\n[selection]\ntask_kinds = [\"notes\"]\n",
+                worker(
+                    "user.agent.runner@1",
+                    "runner",
+                    WORKER_BASE,
+                    r#""fs.read", "skills.search", "skills.load", "web.fetch""#,
+                )
+            ),
+        )])?;
+        let roster = AgentRoster::from_irs(&builtin, &config).map_err(ctx("Roster"))?;
+        assert_eq!(
+            roster.warnings(),
+            [RosterWarning::ToolsRemoved {
+                agent: "runner".to_owned(),
+                tools: vec!["web.fetch".to_owned()],
+            }]
+            .as_slice()
+        );
+        let own = config
+            .agent_irs
+            .get("user.agent.runner@1")
+            .ok_or(TestError::Missing("IR"))?;
+        let clamped = entry_of(&roster, "runner")?.ir.as_ref();
+        let mut forbidding = own.clone();
+        forbidding.tools.forbidden.push("web.fetch".to_owned());
+        assert!(clamp_warnings("runner", &forbidding, clamped).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pass_on_limit_matches_the_tool_families() {
+        use crate::profile::{
+            CARGO_TEST_ONE_TOOLS, FSREAD_TOOLS, GIT_READ_TOOLS, JOB_TOOLS, SHELL_TOOLS, SUDO_TOOLS,
+            WEB_TOOLS,
+        };
+        let sorted = |mut names: Vec<&'static str>| {
+            names.sort_unstable();
+            names
+        };
+        let expected: Vec<&'static str> = GENERIC_WORKER_WRITE_TOOLS
+            .iter()
+            .chain(WEB_TOOLS)
+            .chain(FSREAD_TOOLS)
+            .chain(GIT_READ_TOOLS)
+            .chain(CARGO_TEST_ONE_TOOLS)
+            .chain(SHELL_TOOLS)
+            .chain(JOB_TOOLS)
+            .copied()
+            .collect();
+        assert_eq!(
+            sorted(GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS.to_vec()),
+            sorted(expected)
+        );
+        for tool in GENERIC_CHILD_ORCHESTRATOR_PASS_ON_TOOLS {
+            assert!(
+                !tool.ends_with(".commit_proposal") && !tool.ends_with(".reject_proposal"),
+                "{tool}"
+            );
+            assert!(!SUDO_TOOLS.contains(tool), "{tool}");
+        }
     }
 
     /// #22 Welle 1B: Instruktionen, Beschreibung und Rechte-Manifest eines

@@ -12,7 +12,7 @@ use harw_placement_model::{
     NodeOffer, RequiredDimensions, RuntimeBackend, RuntimeOffer, RuntimeRejection,
     RuntimeRequirements, UnixMillis, filter_runtime,
 };
-use harw_types::NodeId;
+use harw_types::{ContentDigest, NodeId};
 use serde::Deserialize;
 
 use super::{DeploymentProfile, Service};
@@ -60,7 +60,9 @@ impl CloudWorkload {
     const fn matches_backend(self, backend: RuntimeBackend) -> bool {
         use RuntimeBackend::{Bwrap, Darwin, Landlock, OciDocker, OciPodmanRootless};
         match self {
-            Self::Compile | Self::AgentOrchestration => matches!(backend, Landlock | Bwrap | Darwin),
+            Self::Compile | Self::AgentOrchestration => {
+                matches!(backend, Landlock | Bwrap | Darwin)
+            }
             Self::PodmanBuild => matches!(backend, OciPodmanRootless),
             Self::DockerBuild => matches!(backend, OciDocker),
         }
@@ -151,6 +153,7 @@ impl ConfiguredWorkloads {
 pub struct CloudWorkloadPolicy {
     authority: Arc<()>,
     revision: NonZeroU64,
+    digest: ContentDigest,
     nodes: BTreeMap<String, ConfiguredWorkloads>,
 }
 
@@ -175,32 +178,61 @@ impl CloudWorkloadPolicy {
         }
         let mut nodes = BTreeMap::new();
         for row in raw.nodes {
-            if !valid_id(&row.node) || row.profiles.len() > DeploymentProfile::ALL.len()
+            if !valid_id(&row.node)
+                || row.profiles.len() > DeploymentProfile::ALL.len()
                 || row.workloads.len() > 4
             {
                 return Err(CloudPlacementError::InvalidPolicy);
             }
             let node = NodeId::parse(&row.node).map_err(|_| CloudPlacementError::InvalidPolicy)?;
-            let profiles: BTreeSet<_> = row.profiles.iter()
-                .map(|profile| DeploymentProfile::parse(profile).ok_or(CloudPlacementError::InvalidPolicy))
+            let profiles: BTreeSet<_> = row
+                .profiles
+                .iter()
+                .map(|profile| {
+                    DeploymentProfile::parse(profile).ok_or(CloudPlacementError::InvalidPolicy)
+                })
                 .collect::<Result<_, _>>()?;
             let workload_count = row.workloads.len();
             let workloads: BTreeSet<_> = row.workloads.into_iter().collect();
-            if profiles.len() != row.profiles.len() || workloads.len() != workload_count
-                || workloads.iter().any(|work| !work.profiles().iter().all(|p| profiles.contains(p)))
+            if profiles.len() != row.profiles.len()
+                || workloads.len() != workload_count
+                || workloads
+                    .iter()
+                    .any(|work| !work.profiles().iter().all(|p| profiles.contains(p)))
             {
                 return Err(CloudPlacementError::InvalidPolicy);
             }
-            if nodes.insert(row.node, ConfiguredWorkloads { node, profiles, workloads }).is_some() {
+            if nodes
+                .insert(
+                    row.node,
+                    ConfiguredWorkloads {
+                        node,
+                        profiles,
+                        workloads,
+                    },
+                )
+                .is_some()
+            {
                 return Err(CloudPlacementError::InvalidPolicy);
             }
         }
-        Ok(Self { authority: Arc::new(()), revision: raw.revision, nodes })
+        Ok(Self {
+            authority: Arc::new(()),
+            revision: raw.revision,
+            digest: ContentDigest::of(text.as_bytes()),
+            nodes,
+        })
     }
 
     #[must_use]
     pub const fn revision(&self) -> NonZeroU64 {
         self.revision
+    }
+
+    /// Digest of the exact reviewed configuration, including its revision.
+    #[must_use]
+    pub const fn digest(&self) -> ContentDigest {
+        self.digest
     }
 
     /// Inspection returns configuration, never a claim about live nodes.
@@ -222,7 +254,9 @@ impl CloudWorkloadPolicy {
         requirements: RuntimeRequirements,
         now: UnixMillis,
     ) -> Result<WorkloadCandidate, CloudPlacementError> {
-        let policy = self.nodes.get(worker.offer.node.as_str())
+        let policy = self
+            .nodes
+            .get(worker.offer.node.as_str())
             .ok_or(CloudPlacementError::NodeNotConfigured)?;
         if !worker.profiles.is_subset(&policy.profiles) {
             return Err(CloudPlacementError::ProfileNotConfigured);
@@ -230,7 +264,11 @@ impl CloudWorkloadPolicy {
         if !policy.workloads.contains(&workload) {
             return Err(CloudPlacementError::WorkloadNotConfigured);
         }
-        if !workload.profiles().iter().all(|profile| worker.profiles.contains(profile)) {
+        if !workload
+            .profiles()
+            .iter()
+            .all(|profile| worker.profiles.contains(profile))
+        {
             return Err(CloudPlacementError::ProfileNotMounted);
         }
         if !workload.matches_backend(requirements.backend) {
@@ -251,12 +289,25 @@ impl CloudWorkloadPolicy {
             allow_rootful: workload == CloudWorkload::DockerBuild && requirements.allow_rootful,
             max_silence_ms: requirements.max_silence_ms.min(MAX_OBSERVATION_AGE_MS),
         };
-        let runtime = filter_runtime(&worker.offer, &strict, now).map_err(CloudPlacementError::Runtime)?;
-        if !now.0.checked_sub(runtime.observed.0).is_some_and(|age| age <= MAX_OBSERVATION_AGE_MS) {
-            return Err(CloudPlacementError::Runtime(vec![RuntimeRejection::RuntimeStale]));
+        let runtime =
+            filter_runtime(&worker.offer, &strict, now).map_err(CloudPlacementError::Runtime)?;
+        if !now
+            .0
+            .checked_sub(runtime.observed.0)
+            .is_some_and(|age| age <= MAX_OBSERVATION_AGE_MS)
+        {
+            return Err(CloudPlacementError::Runtime(vec![
+                RuntimeRejection::RuntimeStale,
+            ]));
         }
-        let node_until = worker.offer.last_seen.0.saturating_add(strict.max_silence_ms);
-        let runtime_until = runtime.observed.0
+        let node_until = worker
+            .offer
+            .last_seen
+            .0
+            .saturating_add(strict.max_silence_ms);
+        let runtime_until = runtime
+            .observed
+            .0
             .saturating_add(runtime.ttl_ms.min(MAX_OBSERVATION_AGE_MS));
         let observed_until = UnixMillis(node_until.min(runtime_until));
         if now >= observed_until {
@@ -311,7 +362,10 @@ impl CloudWorkloadPolicy {
             }
         }
         eligible.sort_by(|a, b| {
-            a.node.as_str().cmp(b.node.as_str()).then_with(|| a.instance.cmp(&b.instance))
+            a.node
+                .as_str()
+                .cmp(b.node.as_str())
+                .then_with(|| a.instance.cmp(&b.instance))
         });
         Ok(eligible)
     }
@@ -335,14 +389,19 @@ impl CloudWorkloadPolicy {
         let candidate = match selection {
             CandidateSelection::RequireUnique => match eligible.len() {
                 0 => return Err(CloudPlacementError::NoEligibleCandidate),
-                1 => eligible.pop().ok_or(CloudPlacementError::NoEligibleCandidate)?,
+                1 => eligible
+                    .pop()
+                    .ok_or(CloudPlacementError::NoEligibleCandidate)?,
                 _ => return Err(CloudPlacementError::AmbiguousCandidate),
             },
-            CandidateSelection::Exact { node, instance } => eligible.into_iter()
+            CandidateSelection::Exact { node, instance } => eligible
+                .into_iter()
                 .find(|candidate| &candidate.node == node && candidate.instance == instance)
                 .ok_or(CloudPlacementError::NoEligibleCandidate)?,
         };
-        let expires_at = candidate.observed_until.min(UnixMillis(now.0.saturating_add(MAX_DECISION_AGE_MS)));
+        let expires_at = candidate
+            .observed_until
+            .min(UnixMillis(now.0.saturating_add(MAX_DECISION_AGE_MS)));
         Ok(WorkloadDecision {
             candidate,
             authority: Arc::clone(&self.authority),
@@ -384,8 +443,12 @@ impl CloudWorkloadPolicy {
 }
 
 fn valid_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && !value.starts_with('.')
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// One process's verified mount/offer observation. Non-serializable; never
@@ -417,24 +480,40 @@ impl ObservedDeployment {
         services: &[Service],
         offer: NodeOffer,
     ) -> Result<Self, CloudPlacementError> {
-        if offer.node != authenticated_node.as_str() || !valid_id(authenticated_node.as_str())
-            || !valid_id(instance) || profiles.is_empty() || profiles.len() > DeploymentProfile::ALL.len()
-            || services.is_empty() || services.len() > MAX_SERVICES
+        if offer.node != authenticated_node.as_str()
+            || !valid_id(authenticated_node.as_str())
+            || !valid_id(instance)
+            || profiles.is_empty()
+            || profiles.len() > DeploymentProfile::ALL.len()
+            || services.is_empty()
+            || services.len() > MAX_SERVICES
             || offer.runtimes.len() > MAX_RUNTIME_OFFERS
         {
             return Err(CloudPlacementError::InvalidAdvertisement);
         }
         let declared: BTreeSet<_> = profiles.iter().copied().collect();
         let mounted: BTreeSet<_> = services.iter().copied().collect();
-        let expected: BTreeSet<_> = profiles.iter().flat_map(|p| p.mounts().iter().copied()).collect();
-        if declared.len() != profiles.len() || mounted.len() != services.len() || mounted != expected
+        let expected: BTreeSet<_> = profiles
+            .iter()
+            .flat_map(|p| p.mounts().iter().copied())
+            .collect();
+        if declared.len() != profiles.len()
+            || mounted.len() != services.len()
+            || mounted != expected
             || profiles.iter().enumerate().any(|(idx, left)| {
-                profiles[idx + 1..].iter().any(|right| !left.compatible_with(*right))
+                profiles[idx + 1..]
+                    .iter()
+                    .any(|right| !left.compatible_with(*right))
             })
         {
             return Err(CloudPlacementError::InvalidAdvertisement);
         }
-        Ok(Self { instance: instance.to_owned(), activation_epoch, profiles: declared, offer })
+        Ok(Self {
+            instance: instance.to_owned(),
+            activation_epoch,
+            profiles: declared,
+            offer,
+        })
     }
 }
 
@@ -453,23 +532,35 @@ pub struct WorkloadCandidate {
 
 impl WorkloadCandidate {
     #[must_use]
-    pub const fn node(&self) -> &NodeId { &self.node }
+    pub const fn node(&self) -> &NodeId {
+        &self.node
+    }
 
     #[must_use]
-    pub fn instance(&self) -> &str { &self.instance }
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
 
     /// Activation that was independently observed, not a portable grant.
     #[must_use]
-    pub const fn activation_epoch(&self) -> NonZeroU64 { self.activation_epoch }
+    pub const fn activation_epoch(&self) -> NonZeroU64 {
+        self.activation_epoch
+    }
 
     #[must_use]
-    pub const fn workload(&self) -> CloudWorkload { self.workload }
+    pub const fn workload(&self) -> CloudWorkload {
+        self.workload
+    }
 
     #[must_use]
-    pub const fn runtime(&self) -> RuntimeOffer { self.runtime }
+    pub const fn runtime(&self) -> RuntimeOffer {
+        self.runtime
+    }
 
     #[must_use]
-    pub const fn policy_revision(&self) -> NonZeroU64 { self.policy_revision }
+    pub const fn policy_revision(&self) -> NonZeroU64 {
+        self.policy_revision
+    }
 }
 
 /// The caller chooses an exact worker or explicitly permits the only

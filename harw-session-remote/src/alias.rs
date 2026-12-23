@@ -144,7 +144,8 @@ pub fn validate_record(record: &HostAlias) -> Result<(), RemoteError> {
                 "expected_node applies to node endpoints only",
             ));
         }
-    } else if let Some(authority) = endpoint.strip_prefix("node:")
+    } else if let Some(authority) = endpoint
+        .strip_prefix("node:")
         .or_else(|| endpoint.strip_prefix("node-direct:"))
     {
         validate_node_authority(authority)?;
@@ -246,6 +247,35 @@ impl AliasStore {
             .map_err(|e| state_err("write alias record", e))
     }
 
+    /// Create or replace one alias only while the store still holds `previous`,
+    /// the record that the person was asked about. A record that is already
+    /// equal is not written again.
+    ///
+    /// This detects a change since the question. It is not a lock: a write
+    /// between the comparison and the replacement is not seen.
+    ///
+    /// # Errors
+    /// [`RemoteError::State`] for an invalid record, a record that changed or
+    /// vanished in the meantime, or an I/O failure.
+    pub fn put_if_unchanged(
+        &self,
+        previous: Option<&HostAlias>,
+        record: &HostAlias,
+    ) -> Result<(), RemoteError> {
+        validate_record(record)?;
+        let present = self.get(&record.alias)?;
+        if present.as_ref() == Some(record) {
+            return Ok(());
+        }
+        if present.as_ref() != previous {
+            return Err(state_err(
+                "alias changed",
+                "the stored record is not the one that was shown",
+            ));
+        }
+        self.put(record)
+    }
+
     /// All stored aliases, sorted by alias. Temp files (dot-prefixed) from an
     /// interrupted write are ignored; any other entry that is not a valid
     /// record is an error rather than silently skipped.
@@ -304,5 +334,55 @@ mod tests {
             assert!(validate_alias(bad).is_err(), "{bad}");
         }
         assert!(validate_alias("prod-1_a").is_ok());
+    }
+
+    fn record(endpoint: &str) -> HostAlias {
+        HostAlias {
+            alias: "server".to_owned(),
+            endpoint: endpoint.to_owned(),
+            expected_node: Some("gateway".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_reviewed_write_refuses_a_record_that_changed() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = AliasStore::new(dir.path());
+        let first = record("node-direct:192.0.2.1:4433");
+        let second = record("node-direct:192.0.2.2:4433");
+
+        store.put_if_unchanged(None, &first)?;
+        assert_eq!(store.get("server")?.as_ref(), Some(&first));
+
+        // Another record appeared since the question.
+        assert!(store.put_if_unchanged(None, &second).is_err());
+        assert!(store.put_if_unchanged(Some(&second), &second).is_err());
+        assert_eq!(store.get("server")?.as_ref(), Some(&first));
+
+        store.put_if_unchanged(Some(&first), &second)?;
+        assert_eq!(store.get("server")?.as_ref(), Some(&second));
+
+        // The record vanished since the question.
+        assert!(store.remove("server")?);
+        assert!(store.put_if_unchanged(Some(&second), &first).is_err());
+        assert_eq!(store.get("server")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_equal_record_is_not_written_again() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let store = AliasStore::new(dir.path());
+        let present = record("node-direct:192.0.2.1:4433");
+        store.put(&present)?;
+        let path = dir.path().join("hosts/server.json");
+        let before = std::fs::metadata(&path)?.ino();
+        store.put_if_unchanged(None, &present)?;
+        store.put_if_unchanged(Some(&present), &present)?;
+        // An atomic write would have put a new file in its place.
+        assert_eq!(std::fs::metadata(&path)?.ino(), before);
+        Ok(())
     }
 }

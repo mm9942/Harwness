@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use harw_agent_artifact::Artifact;
+use harw_agent_artifact::{Artifact, TransportManifest, TransportProfile};
 use harw_agent_dsl::diagnostics::SourceFile;
 use harw_agent_dsl::ids::DefinitionId;
-use harw_agent_dsl::ir_v2::Interface;
+use harw_agent_dsl::ir_v2::{Interface, NetworkRequirement};
 use harw_agent_dsl::lower_v2::{LowerSources, compile_agent};
 use harw_agent_dsl::{Diagnostic, Diagnostics};
 use harw_catalog::SkillIndex;
@@ -41,6 +41,8 @@ pub struct CompilerOptions {
     /// Build target triple (`--target`) the execution requirements name
     /// (PL-90); `None` is the host target of the [`CompilerEnv`].
     pub target: Option<String>,
+    /// Explicit transport selection from the trusted build/deployment input.
+    pub transport_profile: Option<TransportProfile>,
 }
 
 impl Default for CompilerOptions {
@@ -52,6 +54,7 @@ impl Default for CompilerOptions {
             default_interface: None,
             binary_name: None,
             target: None,
+            transport_profile: None,
         }
     }
 }
@@ -292,6 +295,18 @@ impl Compiler {
         if diagnostics.has_errors() {
             return Err(CompileError::Diagnostics(diagnostics));
         }
+        if let Some(manifest) = unit.transport {
+            if manifest.profile == TransportProfile::LocalBroker
+                && unit.ir.requirements.network != NetworkRequirement::None
+            {
+                return Err(CompileError::Other(
+                    "local-broker profile cannot require tool network egress".to_owned(),
+                ));
+            }
+            if let Some(feature) = manifest.profile.cargo_feature() {
+                unit.features.insert(feature.to_owned());
+            }
+        }
         unit.ir = unit.ir.with_snapshot();
         Ok((unit, diagnostics))
     }
@@ -327,6 +342,7 @@ impl Compiler {
 /// Applies the root-only options (interfaces, default interface, binary
 /// name) to a freshly lowered unit.
 pub fn apply_root_options(unit: &mut CompileUnit, options: &CompilerOptions) {
+    unit.transport = options.transport_profile.map(TransportManifest::new);
     if let Some(interfaces) = &options.interfaces {
         apply_interfaces(unit, interfaces);
     }

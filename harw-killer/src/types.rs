@@ -55,8 +55,43 @@ pub(crate) enum Completion {
     AlreadyExited,
     /// Exit was not observed within the requested wait bounds.
     Survived,
+    /// Cancelled before any signal was sent to this target.
+    NotSignalled,
     /// An operation failed for this target.
     Error,
+}
+/// Why a requested selector or process did not become a target.
+// Expands to Serde snake_case enum serialization and value traits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// No process with this PID or name was found.
+    NotFound,
+    /// PID 1, this application or one of its ancestors.
+    Protected,
+    /// The effective UID does not pass the requested UID filter.
+    UidMismatch,
+    /// The process exited between discovery and signalling.
+    AlreadyExited,
+    /// The PID changed its start time or effective UID during selection.
+    IdentityChanged,
+    /// The name is not valid UTF-8 and could be the requested one.
+    UnreadableName,
+    /// The process is not one of the instances the caller had already seen.
+    NotExpected,
+}
+/// Requested selector or process that did not become a target.
+// Expands to Serde object serialization, value traits and Debug formatting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Skipped {
+    /// Requested PID, or the PID of the process that matched a requested name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pid: Option<u32>,
+    /// Requested name; never the name of the process itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    /// Typed reason for the missing target.
+    pub(crate) reason: SkipReason,
 }
 /// Final result for one target; error details are rendered at the report boundary.
 // Expands to Serde object serialization/deserialization and Debug formatting.
@@ -89,8 +124,8 @@ impl Outcome {
         }
     }
     /// True only when process exit was observed or the kernel reported exit.
-    /// Borrows `self`; returns false for `Survived` and `Error`. Infallible,
-    /// allocation-free and safe to call concurrently on shared report references.
+    /// Borrows `self`; returns false for `Survived`, `NotSignalled` and `Error`.
+    /// Infallible, allocation-free and safe to call concurrently on shared report references.
     /// # Examples
     /// ```ignore
     /// let report = crate::types::Outcome {
@@ -101,7 +136,7 @@ impl Outcome {
     pub(crate) fn success(&self) -> bool {
         match self.outcome {
             Completion::KilledAfterRetry | Completion::Killed | Completion::AlreadyExited => true,
-            Completion::Survived | Completion::Error => false,
+            Completion::Survived | Completion::NotSignalled | Completion::Error => false,
         }
     }
 }
@@ -117,6 +152,7 @@ mod tests {
             (Completion::Killed, true),
             (Completion::AlreadyExited, true),
             (Completion::Survived, false),
+            (Completion::NotSignalled, false),
             (Completion::Error, false),
         ] {
             assert_eq!(
@@ -134,6 +170,30 @@ mod tests {
         assert!(!result.success());
         assert_eq!(result.detail, Some(error.to_string()));
         assert_eq!(serde_json::to_value(result)?["outcome"], "error");
+        Ok(())
+    }
+    // Absent selectors are omitted, so a missing PID never reads as PID zero.
+    #[test]
+    fn test_skipped_serialization_omits_absent_selectors()
+    -> std::result::Result<(), serde_json::Error> {
+        let by_pid = Skipped {
+            pid: Some(1),
+            name: None,
+            reason: SkipReason::Protected,
+        };
+        assert_eq!(
+            serde_json::to_value(by_pid)?,
+            serde_json::json!({"pid": 1, "reason": "protected"})
+        );
+        let by_name = Skipped {
+            pid: None,
+            name: Some("cargo".to_owned()),
+            reason: SkipReason::NotFound,
+        };
+        assert_eq!(
+            serde_json::to_value(by_name)?,
+            serde_json::json!({"name": "cargo", "reason": "not_found"})
+        );
         Ok(())
     }
 }

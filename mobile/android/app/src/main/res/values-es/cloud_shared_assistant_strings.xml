@@ -6,7 +6,7 @@
     <string name="cloud_shared_assistant_status_tab">Estado de la sala</string>
     <string name="cloud_shared_assistant_conversation_tab">Conversación</string>
     <string name="cloud_shared_assistant_host">Servidor: %1$s</string>
-    <string name="cloud_shared_assistant_disclosure">Esta sala opcional está en el servidor elegido y solo admite dispositivos aprobados de tu cuenta verificada. No se copia nada de los asistentes locales o exclusivos del dispositivo.</string>
+    <string name="cloud_shared_assistant_disclosure">Esta sala opcional está en el servidor elegido y solo admite dispositivos aprobados de tu cuenta verificada. No se copia nada de los asistentes locales o exclusivos del dispositivo. El servidor descifra, procesa y almacena los mensajes y las respuestas, y el proveedor del modelo seleccionado recibe lo que se envía al modelo. Onion/TLS solo protege el transporte.</string>
     <string name="cloud_shared_assistant_unprovisioned">No se ha creado ninguna sala compartida para esta cuenta en este servidor.</string>
     <string name="cloud_shared_assistant_not_granted">Este dispositivo no tiene acceso. Pide que aprueben la solicitud desde el dispositivo propietario.</string>
     <string name="cloud_shared_assistant_fingerprint_missing">No se pudo verificar la clave de este dispositivo. Vuelve a conectarte antes de solicitar acceso.</string>
@@ -21,7 +21,7 @@
     <string name="cloud_shared_assistant_message">Mensaje</string>
     <string name="cloud_shared_assistant_answer">Asistente compartido</string>
     <string name="cloud_shared_assistant_prompt">Mensaje para el asistente compartido</string>
-    <string name="cloud_shared_assistant_recipient_disclosure">Los dispositivos aprobados pueden leer los mensajes y las respuestas de esta sala.</string>
+    <string name="cloud_shared_assistant_recipient_disclosure">Los dispositivos aprobados y el servidor pueden leer los mensajes y las respuestas de esta sala. El proveedor del modelo seleccionado recibe lo que se envía al modelo.</string>
     <string name="cloud_shared_assistant_send">Enviar a la sala compartida</string>
     <string name="cloud_shared_assistant_retry">Volver a enviar el mismo mensaje</string>
     <string name="cloud_shared_assistant_retry_checked">El identificador del mensaje no aparece en el historial devuelto. Puedes volver a enviar el mismo mensaje con el mismo identificador.</string>

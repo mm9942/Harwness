@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_transfer_channel">Dateiübertragungen</string>
+    <string name="cloud_transfer_files">%1$d von %2$d Dateien</string>
+    <string name="cloud_transfer_speed">%1$s/s</string>
+    <string name="cloud_transfer_remaining">Noch %1$s</string>
+    <string name="cloud_transfer_checking">Datei wird geprüft</string>
+    <string name="cloud_transfer_saving">Wird gespeichert</string>
+    <string name="cloud_transfer_pause">Pausieren</string>
+    <string name="cloud_transfer_continue">Fortsetzen</string>
+    <string name="cloud_transfer_cancel">Abbrechen</string>
+    <string name="cloud_transfer_paused">Pausiert</string>
+    <string name="cloud_transfer_wait_network">Wartet auf ein Netzwerk</string>
+    <string name="cloud_transfer_wait_wifi">Wartet auf WLAN</string>
+    <string name="cloud_transfer_wait_unlock">Zum Fortsetzen entsperren</string>
+    <string name="cloud_transfer_wait_background">Zum Fortsetzen die App öffnen</string>
+    <string name="cloud_transfer_hosts">Die gespeicherten Geräte lassen sich nicht lesen, deshalb läuft keine Übertragung. Es wurde nichts gelöscht.</string>
+    <string name="cloud_transfer_storage">Die Übertragungen lassen sich gerade nicht lesen oder speichern.</string>
+    <string name="cloud_transfer_place_gone">Die gewählte Datei oder der gewählte Ordner ist nicht mehr verfügbar. Wähle neu aus.</string>
+    <string name="cloud_transfer_failed">Nicht abgeschlossen. Öffne die App für Einzelheiten.</string>
+    <string name="cloud_transfer_wifi_only">Nur über WLAN</string>
+    <string name="cloud_transfer_wifi_only_summary">Übertragungen in mobilen und anderen getakteten Netzen anhalten</string>
+    <plurals name="cloud_transfer_active">
+        <item quantity="one">%1$d Element wird übertragen</item>
+        <item quantity="other">%1$d Elemente werden übertragen</item>
+    </plurals>
+    <plurals name="cloud_transfer_public_title">
+        <item quantity="one">%1$d Dateiübertragung</item>
+        <item quantity="other">%1$d Dateiübertragungen</item>
+    </plurals>
+    <plurals name="cloud_transfer_done">
+        <item quantity="one">%1$d Übertragung abgeschlossen</item>
+        <item quantity="other">%1$d Übertragungen abgeschlossen</item>
+    </plurals>
+    <plurals name="cloud_transfer_key_lost">
+        <item quantity="one">%1$d unfertige Übertragung wurde entfernt, weil ihr Schlüssel nicht mehr existiert</item>
+        <item quantity="other">%1$d unfertige Übertragungen wurden entfernt, weil ihr Schlüssel nicht mehr existiert</item>
+    </plurals>
+    <plurals name="cloud_transfer_may_exist">
+        <item quantity="one">%1$d Datei liegt möglicherweise schon am Ziel. Sieh dort nach.</item>
+        <item quantity="other">%1$d Dateien liegen möglicherweise schon am Ziel. Sieh dort nach.</item>
+    </plurals>
+</resources>

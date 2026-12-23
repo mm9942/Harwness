@@ -1,0 +1,53 @@
+[Unit]
+Description=Harw DoD single device wake
+ConditionPathExists=/etc/harw-dod-relay/enabled
+CollectMode=inactive-or-failed
+
+[Service]
+Type=exec
+User=harw-dod-relay
+Group=harw-dod-relay
+EnvironmentFile=/etc/harw-dod-relay/relay.env
+LoadCredentialEncrypted=dod-fcm:/etc/harw-dod-relay/dod-fcm.cred
+UnsetEnvironment=SSLKEYLOGFILE SSL_CERT_FILE SSL_CERT_DIR GOOGLE_APPLICATION_CREDENTIALS HARW_FCM_KEY
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/harw-dod-relay/dod_relay.py
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+TimeoutStartSec=2s
+RuntimeMaxSec=9s
+TimeoutStopSec=500ms
+Restart=no
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
+
+UMask=0077
+LimitCORE=0
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=4
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/etc/harw-dod -/etc/harw-dod-relay -/var/lib/harw-dod -/var/lib/harw-dod-watch -/run/harw -/run/harw-escalator

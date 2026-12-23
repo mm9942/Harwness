@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_work_agents_title">Agents</string>
+    <string name="session_work_jobs_title">Jobs</string>
+    <string name="session_work_disconnected">Not connected to this session.</string>
+    <string name="session_work_agents_empty">No agents in this session.</string>
+    <string name="session_work_jobs_empty">No jobs in this session.</string>
+    <string name="session_work_default_model">default</string>
+    <string name="session_work_agent_thinking">thinking</string>
+    <string name="session_work_agent_waiting">waiting</string>
+    <string name="session_work_agent_done">done</string>
+    <string name="session_work_agent_failed">failed</string>
+    <string name="session_work_agent_stop">Stop agent</string>
+    <string name="session_work_agent_stopping">Stopping…</string>
+    <string name="session_work_agent_stop_title">Stop agent?</string>
+    <string name="session_work_agent_stop_text">The agent \"%1$s\" and its sub-agents will be ended. Work already done is kept.</string>
+    <string name="session_work_agent_stop_confirm">Stop</string>
+    <string name="session_work_agent_stop_failed">Stop agent: %1$s</string>
+    <string name="session_work_job_queued">queued</string>
+    <string name="session_work_job_running">running</string>
+    <string name="session_work_job_suspended">suspended</string>
+    <string name="session_work_job_blocked">waiting for approval</string>
+    <string name="session_work_job_done">done</string>
+    <string name="session_work_job_failed">failed</string>
+    <string name="session_work_job_timed_out">timed out</string>
+    <string name="session_work_job_cancelled">cancelled</string>
+    <string name="session_work_updated_ago">%1$s ago</string>
+    <string name="session_work_job_cancel">Cancel job</string>
+    <string name="session_work_job_cancelling">Cancelling…</string>
+    <string name="session_work_job_cancel_title">Cancel job?</string>
+    <string name="session_work_job_cancel_text">The job \"%1$s\" will be ended.</string>
+    <string name="session_work_job_cancel_dismiss">Back</string>
+    <string name="session_work_job_cancel_failed">Cancel job: %1$s</string>
+    <string name="session_work_idle">idle</string>
+    <string name="session_work_expand">Expand</string>
+    <string name="session_work_collapse">Collapse</string>
+    <string name="session_work_agents_card">Agents · %1$d active</string>
+    <string name="session_work_jobs_card">Jobs · %1$d active</string>
+    <string name="session_work_agents_card_empty">No agents yet</string>
+    <string name="session_work_jobs_card_empty">No jobs yet</string>
+    <string name="session_work_reasoning">Reasoning · %1$d active</string>
+    <string name="session_work_reasoning_empty">No activity yet</string>
+    <string name="session_work_reasoning_done">done</string>
+    <string name="session_work_reasoning_failed">failed</string>
+    <string name="session_work_finished">FINISHED / FAILED</string>
+    <plurals name="session_work_agents">
+        <item quantity="one">%1$d agent</item>
+        <item quantity="other">%1$d agents</item>
+    </plurals>
+    <plurals name="session_work_jobs">
+        <item quantity="one">%1$d job</item>
+        <item quantity="other">%1$d jobs</item>
+    </plurals>
+    <plurals name="session_work_tool_calls">
+        <item quantity="one">%1$d tool call</item>
+        <item quantity="other">%1$d tool calls</item>
+    </plurals>
+</resources>

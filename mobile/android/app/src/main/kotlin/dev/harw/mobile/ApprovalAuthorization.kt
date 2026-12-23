@@ -16,7 +16,11 @@ import androidx.compose.runtime.setValue
 
 /** One platform authentication for one explicitly selected approval decision. */
 internal class ApprovalAuthorization(private val activity: ComponentActivity) {
-    private class Request(val result: (String?) -> Unit, val cancellation: CancellationSignal = CancellationSignal())
+    private class Request(
+        val result: (String?) -> Unit,
+        val onAbandoned: (() -> Unit)?,
+        val cancellation: CancellationSignal = CancellationSignal(),
+    )
 
     private var pending by mutableStateOf<Request?>(null)
     var awaitingCredential by mutableStateOf(false)
@@ -29,26 +33,34 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         if (!awaitingCredential) return@registerForActivityResult
         awaitingCredential = false
         val request = pending ?: return@registerForActivityResult
-        finish(request, if (result.resultCode == Activity.RESULT_OK) null else "Device authentication was canceled.")
+        finish(request, if (result.resultCode == Activity.RESULT_OK) null else activity.getString(R.string.review_auth_cancelled))
     }
 
     fun restoreCredentialState(awaiting: Boolean) {
         awaitingCredential = awaiting
     }
 
-    fun confirm(decisionLabel: String, result: (String?) -> Unit) {
-        if (busy) return
-        val request = Request(result)
+    fun confirm(
+        decisionLabel: String,
+        title: String = activity.getString(R.string.review_auth_title),
+        onAbandoned: (() -> Unit)? = null,
+        result: (String?) -> Unit,
+    ) {
+        if (busy) {
+            onAbandoned?.invoke()
+            return
+        }
+        val request = Request(result, onAbandoned)
         pending = request
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                useBiometricPrompt(request, decisionLabel)
+                useBiometricPrompt(request, title, decisionLabel)
             } else {
-                useDeviceCredential(request, decisionLabel)
+                useDeviceCredential(request, title, decisionLabel)
             }
         } catch (_: Exception) {
             awaitingCredential = false
-            finish(request, "Android could not start device authentication.")
+            finish(request, activity.getString(R.string.review_auth_start))
         }
     }
 
@@ -56,19 +68,20 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
         val request = pending ?: return
         pending = null
         request.cancellation.cancel()
+        request.onAbandoned?.invoke()
     }
 
     @RequiresApi(30)
-    private fun useBiometricPrompt(request: Request, decisionLabel: String) {
+    private fun useBiometricPrompt(request: Request, title: String, decisionLabel: String) {
         val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val biometrics = activity.getSystemService(BiometricManager::class.java)
         if (biometrics?.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
-            finish(request, "Set up biometrics or a secure screen lock to decide approvals.")
+            finish(request, activity.getString(R.string.review_auth_setup))
             return
         }
         val prompt = BiometricPrompt.Builder(activity)
-            .setTitle("Confirm Harw approval decision")
+            .setTitle(title)
             .setSubtitle(decisionLabel)
             .setAllowedAuthenticators(authenticators)
             .build()
@@ -78,18 +91,18 @@ internal class ApprovalAuthorization(private val activity: ComponentActivity) {
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                finish(request, "Device authentication: $errString")
+                finish(request, activity.getString(R.string.review_auth_error, errString))
             }
         })
     }
 
     @Suppress("DEPRECATION") // The device-credential intent is the platform API on Android 9 and 10.
-    private fun useDeviceCredential(request: Request, decisionLabel: String) {
+    private fun useDeviceCredential(request: Request, title: String, decisionLabel: String) {
         val lock = activity.getSystemService(KeyguardManager::class.java)
         val intent = lock?.takeIf { it.isDeviceSecure }
-            ?.createConfirmDeviceCredentialIntent("Confirm Harw approval decision", decisionLabel)
+            ?.createConfirmDeviceCredentialIntent(title, decisionLabel)
         if (intent == null) {
-            finish(request, "Set up a secure screen lock to decide approvals.")
+            finish(request, activity.getString(R.string.review_auth_lock))
         } else {
             awaitingCredential = true
             credential.launch(intent)

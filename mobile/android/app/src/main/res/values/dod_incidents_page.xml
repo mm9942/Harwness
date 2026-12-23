@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_incidents_stored">
+        <item quantity="one">%1$s entry is stored.</item>
+        <item quantity="other">%1$s entries are stored.</item>
+    </plurals>
+    <string name="dod_incidents_oldest">The oldest is from %1$s.</string>
+    <plurals name="dod_incidents_log">
+        <item quantity="one">%1$s entry in this part of the server log</item>
+        <item quantity="other">%1$s entries in this part of the server log</item>
+    </plurals>
+    <string name="dod_incidents_older_page">You are looking at older entries.</string>
+    <string name="dod_incidents_newest">Newest</string>
+    <string name="dod_incidents_older">Show older</string>
+    <string name="dod_incidents_end">No older entries are stored.</string>
+
+    <string name="dod_incidents_news">There are new entries.</string>
+    <string name="dod_incidents_news_show">Show the newest entries</string>
+    <string name="dod_incidents_lost">The list changed. You now see the newest entries.</string>
+    <string name="dod_incidents_incomplete">The list may be incomplete. The server is still filling it or could not save it.</string>
+    <plurals name="dod_incidents_unreadable">
+        <item quantity="one">%1$s line could not be read. It may have contained a report.</item>
+        <item quantity="other">%1$s lines could not be read. They may have contained reports.</item>
+    </plurals>
+    <string name="dod_incidents_log_only">The server sent no history of its own. This list shows what its log still holds. The times say when a report was processed, and the counts cover only the part shown.</string>
+    <string name="dod_incidents_unavailable">The server sent no list of incidents.</string>
+    <string name="dod_incidents_empty">No entries</string>
+    <string name="dod_incidents_empty_text">The server has stored no reports.</string>
+    <string name="dod_incidents_empty_unsure">Nothing can be shown here. That does not mean that nothing happened.</string>
+    <string name="dod_incidents_open">Incidents still being assessed: %1$s</string>
+    <string name="dod_incidents_open_unknown">It is not known how many incidents are still being assessed. The server has not confirmed a current number.</string>
+
+    <string name="dod_incidents_kind_group">Incident</string>
+    <string name="dod_incidents_kind_repeated">Repeated report</string>
+    <string name="dod_incidents_kind_single">Single report</string>
+    <string name="dod_incidents_kind_other">Entry</string>
+    <string name="dod_incidents_gone">Details no longer stored</string>
+    <string name="dod_incidents_gone_text">The server still knows the time and how the report was handled, but not its content.</string>
+    <string name="dod_incidents_not_loaded">Details not loaded</string>
+    <string name="dod_incidents_not_loaded_text">The server log names this report, but its content is not part of the loaded data.</string>
+    <plurals name="dod_incidents_reports_last">
+        <item quantity="one">%1$s report, the last: %2$s</item>
+        <item quantity="other">%1$s reports, the last: %2$s</item>
+    </plurals>
+    <string name="dod_incidents_result_none">No result has been recorded yet.</string>
+    <string name="dod_incidents_result_unfamiliar">The server reports a result this app does not know.</string>
+
+    <string name="dod_incidents_when_title">When did it happen?</string>
+    <string name="dod_incidents_reported">Reported</string>
+    <string name="dod_incidents_first">First report</string>
+    <string name="dod_incidents_last">Last report</string>
+    <string name="dod_incidents_reports">Number of reports</string>
+    <string name="dod_incidents_source_note">This is shown for the most serious report of this entry.</string>
+
+    <string name="dod_incidents_answer_title">What was answered?</string>
+    <string name="dod_incidents_answer_given">Answer: %1$s</string>
+    <string name="dod_incidents_answer_waiting">A question about this is waiting in the inbox.</string>
+    <string name="dod_incidents_answer_open">Open the inbox</string>
+    <string name="dod_incidents_answer_elsewhere">An answer was saved. Its content is not part of the loaded data.</string>
+    <string name="dod_incidents_answer_none">No answer is part of the loaded data.</string>
+
+    <string name="dod_incidents_result_title">What was the result?</string>
+    <string name="dod_incidents_assessment">Automatic assessment: %1$s</string>
+    <string name="dod_incidents_protection">Protective action: %1$s. Result: %2$s</string>
+    <string name="dod_incidents_result_note">This says how the report was handled. It does not prove that the danger is over.</string>
+
+    <string name="dod_incidents_steps_title">What happened step by step?</string>
+    <string name="dod_incidents_step_seen">Reported by a sensor: %1$s</string>
+    <string name="dod_incidents_step_running">The assessment is running.</string>
+    <string name="dod_incidents_step_after_answer">After the answer, the report is handled normally.</string>
+    <string name="dod_incidents_steps_partial">Only steps that clearly belong to this entry and are part of the loaded data are shown. There may be more.</string>
+    <string name="dod_incidents_steps_none">No single steps are part of the loaded data.</string>
+
+    <string name="dod_incidents_linked_title">Linked reports</string>
+    <string name="dod_incidents_linked_open">Open report</string>
+    <plurals name="dod_incidents_linked_missing">
+        <item quantity="one">%1$s further report is not part of the loaded data.</item>
+        <item quantity="other">%1$s further reports are not part of the loaded data.</item>
+    </plurals>
+    <string name="dod_incidents_linked_more">The server counted more reports than it names here.</string>
+    <string name="dod_incidents_id">Entry ID: %1$s</string>
+</resources>

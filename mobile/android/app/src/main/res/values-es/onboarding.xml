@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onboarding_title">Te damos la bienvenida a %1$s</string>
+    <string name="onboarding_intro">Elige cómo empezar. Puedes omitir la configuración y continuar más tarde en Ajustes.</string>
+    <string name="onboarding_connect_title">Conectar con tu ordenador o servidor</string>
+    <string name="onboarding_connect_detail">Usa un código QR o un perfil para vincular la aplicación con %1$s en tu ordenador o servidor. Allí se ejecutan los agentes, las tareas, Codex y Claude.</string>
+    <string name="onboarding_connect_action">Configurar la conexión</string>
+    <string name="onboarding_provider_title">Usar tu propio proveedor</string>
+    <string name="onboarding_provider_detail">Introduce una clave de API de OpenAI, Anthropic, OpenRouter u otro proveedor. La clave se guarda cifrada en este dispositivo.</string>
+    <string name="onboarding_provider_action">Configurar el proveedor</string>
+    <string name="onboarding_local_title">Cargar un modelo local</string>
+    <string name="onboarding_local_detail">Descarga o importa un modelo GGUF para mantener el modelo y el historial de chat en este dispositivo.</string>
+    <string name="onboarding_local_action">Abrir modelos locales</string>
+    <string name="onboarding_skip_action">Omitir la configuración</string>
+</resources>

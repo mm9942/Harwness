@@ -6,10 +6,19 @@
 //! gewählte Strategie, um das Goal zu erreichen. Ein Context-Compact, ein Modellwechsel
 //! oder ein gescheiterter Worker dürfen das Goal deshalb **niemals** reduzieren:
 //! [`GoalPatch`] (für [`GoalAction::Refine`]) und [`GoalAction::Condense`] können
-//! `statement` und `open_questions` verdichten, erreichen `acceptance_criteria` und
-//! `invariants` aber gar nicht — diese können nur über [`GoalAction::AddCriterion`] /
-//! [`GoalAction::AddInvariant`] wachsen, niemals schrumpfen. Das ist keine Konvention,
-//! sondern durch die Typen selbst erzwungen.
+//! `statement` und `open_questions` verdichten. `invariants` erreichen beide gar nicht,
+//! `acceptance_criteria` erreicht `Condense` nicht und ein `Refine` eines Modells nie:
+//! beide wachsen nur über [`GoalAction::AddCriterion`] / [`GoalAction::AddInvariant`].
+//! Die einzige Ausnahme ist [`GoalPatch::draft_criteria`]: ein Mensch bearbeitet einen
+//! Entwurf, den noch niemand verfolgt. [`validate_goal_action`] prüft dafür Akteur und
+//! Status, unabhängig vom Aufrufer.
+//!
+//! # Priorität, Frist und Abhängigkeiten
+//! Ein [`GoalTerm`] ist der lesbare Teil einer [`Constraint`]. Er ist nur eine Angabe:
+//! kein Term startet, blockiert oder beendet etwas, und nichts in diesem Modul wertet
+//! ihn aus. Ein Store hält genau ein Goal, eine Abhängigkeit nennt das andere Goal
+//! deshalb nur mit seiner ID. Ein Entwurf neben dem aktuellen Ziel liegt in einem
+//! eigenen Store.
 //!
 //! # Runtime besitzt Status, Modell schlägt vor
 //! Ein Modell darf ein Goal per [`GoalAction::SetStatus`] vorschlagen, aber nur ein
@@ -21,8 +30,8 @@
 //!
 //! # Verantwortungsbereich
 //! - Typisierte Kennung [`GoalId`] und Lebenszyklus-Status [`GoalStatus`].
-//! - Domänentypen [`Invariant`], [`ConstraintKind`], [`Constraint`] und der
-//!   Aggregat-Typ [`Goal`] selbst.
+//! - Domänentypen [`Invariant`], [`ConstraintKind`], [`Constraint`], [`GoalTerm`],
+//!   [`GoalPriority`] und der Aggregat-Typ [`Goal`] selbst.
 //! - Mutationsvokabular [`GoalAction`] / [`GoalPatch`] und das persistente Ergebnis
 //!   [`GoalEvent`].
 //! - Store-Schnittstelle [`GoalStore`].
@@ -50,10 +59,14 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::error::{PlanError, PlanResult};
 use crate::ids::{PlanId, RevisionId, TaskId};
 use crate::types::{Criterion, EvidenceKind, EvidenceRef, Plan, PlanNodeStatus, VerificationStep};
+
+/// Höchstzahl der Goals, von denen ein Goal abhängen kann.
+pub const MAX_GOAL_DEPENDENCIES: usize = 8;
 
 /// Eindeutiger Bezeichner eines Goals.
 ///
@@ -163,6 +176,80 @@ pub struct Constraint {
     pub kind: ConstraintKind,
     /// Menschenlesbare Beschreibung der Rahmenbedingung.
     pub statement: String,
+    /// Strukturierte Angabe, falls die Rahmenbedingung eine ist.
+    ///
+    /// Bestehende Zeilen haben keine: sie behalten ihre genaue Bedeutung und
+    /// serialisieren byte-identisch, Digests über das Goal bleiben also gültig. Ein
+    /// Freitext wird nie als Term gelesen, auch nicht bei [`ConstraintKind::Time`]
+    /// oder [`ConstraintKind::Dependency`].
+    ///
+    /// Eine ältere Programmversion liest eine neue Zeile, zeigt `statement` als
+    /// gewöhnlichen Freitext und ignoriert `term`. Schreibt sie das Goal danach, bleibt
+    /// der Text, aber die Struktur ist weg: diese Version sieht dann eine einfache
+    /// Rahmenbedingung und keine Frist, Priorität oder Abhängigkeit mehr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<GoalTerm>,
+}
+
+/// Priorität eines Goals. Sie ordnet nur für den Leser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalPriority {
+    /// Kann warten.
+    Low,
+    /// Üblich.
+    Normal,
+    /// Zuerst.
+    High,
+}
+
+/// Strukturierte Angabe einer [`Constraint`] (siehe Modulkopf).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalTerm {
+    /// Priorität des Goals.
+    Priority {
+        /// Die gewählte Stufe.
+        priority: GoalPriority,
+    },
+    /// Frist des Goals.
+    Due {
+        /// Zeitpunkt, bis zu dem das Goal erreicht sein soll.
+        #[serde(with = "time::serde::rfc3339")]
+        at: OffsetDateTime,
+    },
+    /// Abhängigkeit von einem anderen Goal, dessen Stand hier unbekannt ist.
+    Goal {
+        /// ID des anderen Goals.
+        id: GoalId,
+    },
+}
+
+impl From<GoalTerm> for Constraint {
+    /// Der Text bleibt auch ohne `term` verständlich (ältere Programmversion).
+    fn from(term: GoalTerm) -> Self {
+        let (kind, statement) = match &term {
+            GoalTerm::Priority { priority } => (
+                ConstraintKind::Policy,
+                match priority {
+                    GoalPriority::Low => "priority: low",
+                    GoalPriority::Normal => "priority: normal",
+                    GoalPriority::High => "priority: high",
+                }
+                .to_owned(),
+            ),
+            GoalTerm::Due { at } => (
+                ConstraintKind::Time,
+                at.format(&Rfc3339).unwrap_or_else(|_| at.to_string()),
+            ),
+            GoalTerm::Goal { id } => (ConstraintKind::Dependency, id.as_str().to_owned()),
+        };
+        Self {
+            kind,
+            statement,
+            term: Some(term),
+        }
+    }
 }
 
 /// Ein Goal — Desired State, kein Plan (siehe Modulkopf).
@@ -214,13 +301,95 @@ pub struct Goal {
     pub tenant: Option<harw_types::TenantId>,
 }
 
+impl Goal {
+    /// Baut einen leeren Entwurf für [`GoalAction::Set`].
+    ///
+    /// # Description
+    /// Er nennt nur das Statement: keine Kriterien, keine Rahmenbedingungen, keinen Plan
+    /// und keine Evidenz. `revision` und beide Zeitpunkte gehören dem Store und sind hier
+    /// nur Platzhalter.
+    #[must_use]
+    pub fn draft(id: GoalId, statement: String, tenant: Option<harw_types::TenantId>) -> Self {
+        Self {
+            id,
+            revision: 0,
+            statement,
+            non_goals: Vec::new(),
+            invariants: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            constraints: Vec::new(),
+            open_questions: Vec::new(),
+            status: GoalStatus::Draft,
+            plan_id: None,
+            plan_revision: None,
+            evidence: Vec::new(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            tenant,
+        }
+    }
+
+    /// Gibt die Priorität zurück. `None` heißt: keine gesetzt.
+    #[must_use]
+    pub fn priority(&self) -> Option<GoalPriority> {
+        self.constraints.iter().find_map(|row| match row.term {
+            Some(GoalTerm::Priority { priority }) => Some(priority),
+            _ => None,
+        })
+    }
+
+    /// Gibt die Frist zurück. `None` heißt: keine gesetzt.
+    #[must_use]
+    pub fn due_at(&self) -> Option<OffsetDateTime> {
+        self.constraints.iter().find_map(|row| match row.term {
+            Some(GoalTerm::Due { at }) => Some(at),
+            _ => None,
+        })
+    }
+
+    /// Die IDs der Goals, von denen dieses abhängt, in gespeicherter Reihenfolge.
+    pub fn depends_on(&self) -> impl Iterator<Item = &GoalId> {
+        self.constraints.iter().filter_map(|row| match &row.term {
+            Some(GoalTerm::Goal { id }) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// Baut die vollständige neue Liste für [`GoalPatch::constraints`].
+    ///
+    /// # Description
+    /// Jede Rahmenbedingung ohne Term bleibt unverändert und in ihrer Reihenfolge.
+    /// Dahinter stehen genau die übergebenen Angaben; `None` und eine leere Liste
+    /// entfernen die bisherigen.
+    #[must_use]
+    pub fn constraints_with(
+        &self,
+        priority: Option<GoalPriority>,
+        due_at: Option<OffsetDateTime>,
+        depends_on: Vec<GoalId>,
+    ) -> Vec<Constraint> {
+        let terms = priority
+            .map(|priority| GoalTerm::Priority { priority })
+            .into_iter()
+            .chain(due_at.map(|at| GoalTerm::Due { at }))
+            .chain(depends_on.into_iter().map(|id| GoalTerm::Goal { id }));
+        self.constraints
+            .iter()
+            .filter(|row| row.term.is_none())
+            .cloned()
+            .chain(terms.map(Constraint::from))
+            .collect()
+    }
+}
+
 /// Teilaktualisierung eines Goals für [`GoalAction::Refine`].
 ///
 /// # Description
-/// `acceptance_criteria` und `invariants` sind bewusst **nicht** Teil dieses Typs:
-/// Kriterien und Invarianten können nie über `Refine` entfernt oder ersetzt werden,
-/// sondern nur über [`GoalAction::AddCriterion`] / [`GoalAction::AddInvariant`]
-/// wachsen. Das erzwingt die "Goal darf nicht schrumpfen"-Regel auf Typebene.
+/// `invariants` ist bewusst **nicht** Teil dieses Typs: Invarianten können nie über
+/// `Refine` entfernt oder ersetzt werden, sondern nur über
+/// [`GoalAction::AddInvariant`] wachsen. Kriterien wachsen ebenso nur über
+/// [`GoalAction::AddCriterion`]; allein [`Self::draft_criteria`] ersetzt sie, und
+/// [`validate_goal_action`] lässt das nur einem Menschen an einem Entwurf zu.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GoalPatch {
     /// Neues Ziel-Statement (falls gesetzt).
@@ -231,6 +400,13 @@ pub struct GoalPatch {
     pub constraints: Option<Vec<Constraint>>,
     /// Neue Liste offener Fragen (falls gesetzt, ersetzt die alte Liste).
     pub open_questions: Option<Vec<String>>,
+    /// Vollständige neue Kriterienliste. Nur für ein Goal in [`GoalStatus::Draft`] und
+    /// nur durch einen Akteur ohne `"model:"`-Präfix.
+    ///
+    /// Eine ältere Programmversion ignoriert dieses Feld in der History; das Ergebnis
+    /// steht im Snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_criteria: Option<Vec<Criterion>>,
 }
 
 /// Eine Goal-Aktion — die einzige Art, ein Goal zu mutieren.
@@ -369,6 +545,29 @@ pub trait GoalStore: Send + Sync {
         self.apply(action, actor)
     }
 
+    /// Apply a decision derived from a particular goal revision. Pass `None`
+    /// only when the operation observed an empty store. Compare the captured
+    /// revision inside the write guard, even when a UI refresh has advanced
+    /// the shared handle since the caller read the goal.
+    ///
+    /// # Errors
+    /// [`PlanError::StoreContended`] on a stale decision. Other errors and
+    /// atomicity guarantees are those of [`Self::apply_guarded`].
+    fn apply_at_revision(
+        &self,
+        expected: Option<u64>,
+        action: GoalAction,
+        actor: &str,
+    ) -> PlanResult<GoalEvent> {
+        self.apply_guarded(action, actor, &|goal| {
+            if goal.map(|goal| goal.revision) == expected {
+                Ok(())
+            } else {
+                Err(PlanError::StoreContended)
+            }
+        })
+    }
+
     /// Gibt die Event-History zurück.
     ///
     /// # Arguments
@@ -464,6 +663,37 @@ fn validate_status_transition(
     Ok(())
 }
 
+/// Prüft die Terme einer vollständigen Constraint-Liste des Goals `id`.
+///
+/// Höchstens eine Priorität und eine Frist, höchstens [`MAX_GOAL_DEPENDENCIES`]
+/// verschiedene andere Goals. Rahmenbedingungen ohne Term sind immer gültig.
+fn validate_terms(id: &GoalId, constraints: &[Constraint]) -> PlanResult<()> {
+    let (mut priority, mut due) = (false, false);
+    let mut goals: Vec<&GoalId> = Vec::new();
+    for constraint in constraints {
+        let valid = match &constraint.term {
+            None => true,
+            Some(GoalTerm::Priority { .. }) => !std::mem::replace(&mut priority, true),
+            Some(GoalTerm::Due { .. }) => !std::mem::replace(&mut due, true),
+            Some(GoalTerm::Goal { id: other }) => {
+                let valid = !other.as_str().trim().is_empty()
+                    && other != id
+                    && goals.len() < MAX_GOAL_DEPENDENCIES
+                    && !goals.contains(&other);
+                goals.push(other);
+                valid
+            }
+        };
+        if !valid {
+            return Err(PlanError::InvalidId {
+                field: "constraints",
+                value: constraint.statement.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validiert eine Goal-Aktion (rein).
 ///
 /// # Description
@@ -476,9 +706,16 @@ fn validate_status_transition(
 ///   Aufrufer, siehe [`evaluate_goal`]).
 /// - `Achieved`/`Abandoned` sind nur mit einem `actor` erlaubt, der nicht mit
 ///   `"model:"` beginnt — sonst [`PlanError::ActorNotAuthorized`].
-/// - `Refine`/`Condense` können `acceptance_criteria`/`invariants` gar nicht
-///   berühren (durch die Typen [`GoalPatch`] und [`GoalAction::Condense`]
-///   garantiert).
+/// - `Refine`/`Condense` können `invariants` gar nicht berühren und `Condense` auch
+///   `acceptance_criteria` nicht (durch die Typen [`GoalPatch`] und
+///   [`GoalAction::Condense`] garantiert).
+/// - `Refine` mit [`GoalPatch::draft_criteria`] ist nur ohne `"model:"`-Präfix
+///   (sonst [`PlanError::ActorNotAuthorized`]) und nur im Status `Draft` erlaubt
+///   (sonst [`PlanError::GoalTransitionReserved`]).
+/// - Terme bei `Set` und `Refine`: höchstens eine Priorität, eine Frist und
+///   [`MAX_GOAL_DEPENDENCIES`] verschiedene andere Goals, sonst
+///   [`PlanError::InvalidId`] mit `field = "constraints"`. Ob eine Frist vorbei ist
+///   oder ein anderes Goal erreicht wurde, prüft hier nichts.
 /// - Eine leere `statement` bei `Set` → [`PlanError::InvalidId`] mit
 ///   `field = "statement"`.
 /// - Jede Aktion außer `Set` verlangt ein bereits existierendes Goal, sonst
@@ -508,7 +745,7 @@ pub fn validate_goal_action(
                     value: new_goal.statement.to_owned(),
                 });
             }
-            Ok(())
+            validate_terms(&new_goal.id, &new_goal.constraints)
         }
 
         GoalAction::SetStatus { status, .. } => {
@@ -521,8 +758,31 @@ pub fn validate_goal_action(
             )
         }
 
-        GoalAction::Refine { .. }
-        | GoalAction::AddCriterion { .. }
+        GoalAction::Refine { patch } => {
+            let current = goal.ok_or(PlanError::GoalNotFound)?;
+            if patch.draft_criteria.is_some() {
+                if actor.starts_with("model:") {
+                    return Err(PlanError::ActorNotAuthorized {
+                        action: "Goal::Refine(draft_criteria)".to_owned(),
+                        actor: actor.to_owned(),
+                    });
+                }
+                if current.status != GoalStatus::Draft {
+                    return Err(PlanError::GoalTransitionReserved {
+                        status: format!(
+                            "{:?} (Kriterien lassen sich nur im Entwurf ersetzen)",
+                            current.status
+                        ),
+                    });
+                }
+            }
+            match &patch.constraints {
+                Some(constraints) => validate_terms(&current.id, constraints),
+                None => Ok(()),
+            }
+        }
+
+        GoalAction::AddCriterion { .. }
         | GoalAction::AddInvariant { .. }
         | GoalAction::AttachEvidence { .. }
         | GoalAction::BindPlan { .. }
@@ -568,6 +828,9 @@ pub fn apply_goal_action(goal: &mut Goal, action: &GoalAction, now: OffsetDateTi
             }
             if let Some(open_questions) = &patch.open_questions {
                 goal.open_questions = open_questions.clone();
+            }
+            if let Some(criteria) = &patch.draft_criteria {
+                goal.acceptance_criteria = criteria.clone();
             }
         }
         GoalAction::AddCriterion { criterion } => {
@@ -651,11 +914,23 @@ fn all_verification_satisfied(steps: &[VerificationStep], evidence: &[&EvidenceR
 /// Kriterien definiert sind), blockierenden Knoten und Vorschlägen für nächste
 /// Schritte.
 pub fn evaluate_goal(goal: &Goal, plan: &Plan) -> GoalReport {
-    let completed_evidence: Vec<&EvidenceRef> = plan
-        .nodes
+    evaluate_evidence(goal, Some(plan), &[])
+}
+
+/// Evaluate a goal for interactive review or the WorkDriver. The caller
+/// supplies only its visible plan, if any. This report never changes status.
+#[must_use]
+pub fn evaluate_goal_with_evidence(goal: &Goal, plan: Option<&Plan>) -> GoalReport {
+    evaluate_evidence(goal, plan, &goal.evidence)
+}
+
+fn evaluate_evidence(goal: &Goal, plan: Option<&Plan>, direct: &[EvidenceRef]) -> GoalReport {
+    let nodes = plan.map(|plan| plan.nodes.as_slice()).unwrap_or_default();
+    let completed_evidence: Vec<&EvidenceRef> = nodes
         .iter()
         .filter(|n| n.status == PlanNodeStatus::Completed)
         .flat_map(|n| n.evidence.iter())
+        .chain(direct)
         .collect();
 
     let mut criteria_met = Vec::new();
@@ -684,7 +959,7 @@ pub fn evaluate_goal(goal: &Goal, plan: &Plan) -> GoalReport {
     let blocking_nodes: Vec<TaskId> = if criteria_open.is_empty() {
         Vec::new()
     } else {
-        plan.nodes
+        nodes
             .iter()
             .filter(|n| matches!(n.status, PlanNodeStatus::Ready | PlanNodeStatus::Blocked))
             .map(|n| n.id.clone())
@@ -1015,5 +1290,270 @@ mod tests {
         let back: Goal = serde_json::from_str(&json)?;
         assert_eq!(back.tenant, goal.tenant);
         Ok(())
+    }
+
+    /// Ein neuer Entwurf ist sofort speicherbar und kann danach aktiv werden.
+    #[test]
+    fn test_goal_draft_can_be_stored_and_become_active() -> TestResult {
+        let draft = Goal::draft(GoalId::new("g-new"), "Buch fertigstellen".to_owned(), None);
+        assert_eq!((draft.status, draft.revision), (GoalStatus::Draft, 0));
+        assert!(!serde_json::to_string(&draft)?.contains("tenant"));
+        let actor = "owner-device:fixture";
+        let set = GoalAction::Set {
+            goal: draft.clone(),
+        };
+        validate_goal_action(None, &set, actor)?;
+        let active = GoalAction::SetStatus {
+            status: GoalStatus::Active,
+            reason: None,
+        };
+        validate_goal_action(Some(&draft), &active, actor)?;
+
+        let tenant = harw_types::TenantId::from_str("tenant-a");
+        let owned = Goal::draft(GoalId::new("g-new"), "Buch".to_owned(), Some(tenant));
+        assert!(serde_json::to_string(&owned)?.contains("\"tenant\":\"tenant-a\""));
+        Ok(())
+    }
+
+    fn free(kind: ConstraintKind, statement: &str) -> Constraint {
+        Constraint {
+            kind,
+            statement: statement.to_owned(),
+            term: None,
+        }
+    }
+
+    fn refine(patch: GoalPatch) -> GoalAction {
+        GoalAction::Refine { patch }
+    }
+
+    /// Eine Zeile von vor den Termen bleibt byte-identisch.
+    #[test]
+    fn test_constraint_without_term_keeps_its_stored_form() -> TestResult {
+        let stored = r#"{"kind":"time","statement":"2027-01-01T00:00:00Z"}"#;
+        let row: Constraint = serde_json::from_str(stored)?;
+        assert_eq!(row.term, None);
+        assert_eq!(serde_json::to_string(&row)?, stored);
+        // Auch ein lesbares Datum bleibt Freitext.
+        let mut goal = make_goal(GoalStatus::Active);
+        goal.constraints = vec![row, free(ConstraintKind::Dependency, "g-other")];
+        assert_eq!(goal.due_at(), None);
+        assert_eq!(goal.depends_on().count(), 0);
+
+        let patch = serde_json::to_string(&GoalPatch::default())?;
+        assert!(!patch.contains("draft_criteria"), "{patch}");
+        let stored =
+            r#"{"statement":null,"non_goals":null,"constraints":null,"open_questions":null}"#;
+        assert_eq!(patch, stored);
+        assert!(
+            serde_json::from_str::<GoalPatch>(stored)?
+                .draft_criteria
+                .is_none()
+        );
+        Ok(())
+    }
+
+    /// Eine ältere Programmversion kennt `term` nicht und liest den Text.
+    #[test]
+    fn test_new_constraint_stays_readable_without_its_term() -> TestResult {
+        #[derive(Serialize, Deserialize)]
+        struct Old {
+            kind: ConstraintKind,
+            statement: String,
+        }
+        let goal = make_goal(GoalStatus::Draft);
+        let rows = goal.constraints_with(
+            Some(GoalPriority::High),
+            Some(OffsetDateTime::UNIX_EPOCH),
+            vec![GoalId::new("g-other")],
+        );
+        let stored = serde_json::to_string(&rows)?;
+        let old: Vec<Old> = serde_json::from_str(&stored)?;
+        let read: Vec<_> = old
+            .iter()
+            .map(|row| (row.kind, row.statement.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (ConstraintKind::Policy, "priority: high"),
+                (ConstraintKind::Time, "1970-01-01T00:00:00Z"),
+                (ConstraintKind::Dependency, "g-other"),
+            ]
+        );
+
+        let mut goal = make_goal(GoalStatus::Draft);
+        goal.constraints = serde_json::from_str(&stored)?;
+        assert_eq!(goal.priority(), Some(GoalPriority::High));
+        assert_eq!(goal.due_at(), Some(OffsetDateTime::UNIX_EPOCH));
+        assert!(goal.depends_on().eq([&GoalId::new("g-other")]));
+
+        // Was sie zurückschreibt, ist nur noch Freitext.
+        goal.constraints = serde_json::from_str(&serde_json::to_string(&old)?)?;
+        assert_eq!((goal.priority(), goal.due_at()), (None, None));
+        assert_eq!(goal.depends_on().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_constraints_with_replaces_only_terms() {
+        let mut goal = make_goal(GoalStatus::Active);
+        goal.constraints = vec![
+            free(ConstraintKind::Time, "vor dem Sommer"),
+            GoalTerm::Priority {
+                priority: GoalPriority::Low,
+            }
+            .into(),
+            free(ConstraintKind::Policy, "priority: high"),
+            GoalTerm::Goal {
+                id: GoalId::new("g-old"),
+            }
+            .into(),
+        ];
+        goal.constraints = goal.constraints_with(
+            Some(GoalPriority::Normal),
+            None,
+            vec![GoalId::new("g-b"), GoalId::new("g-a")],
+        );
+        let texts: Vec<_> = goal
+            .constraints
+            .iter()
+            .map(|row| row.statement.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "vor dem Sommer",
+                "priority: high",
+                "priority: normal",
+                "g-b",
+                "g-a"
+            ]
+        );
+        assert_eq!(goal.priority(), Some(GoalPriority::Normal));
+        let kept = goal.constraints_with(None, None, Vec::new());
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|row| row.term.is_none()));
+    }
+
+    #[test]
+    fn test_validate_goal_action_refuses_contradicting_terms() {
+        let goal = make_goal(GoalStatus::Active);
+        let ids = |ids: &[&str]| ids.iter().map(|id| GoalId::new(*id)).collect::<Vec<_>>();
+        let many: Vec<_> = (0..=MAX_GOAL_DEPENDENCIES)
+            .map(|index| GoalId::new(format!("g-{index}")))
+            .collect();
+        let mut twice = goal.constraints_with(Some(GoalPriority::Low), None, Vec::new());
+        twice.extend(goal.constraints_with(Some(GoalPriority::High), None, Vec::new()));
+        let now = Some(OffsetDateTime::UNIX_EPOCH);
+        let mut dates = goal.constraints_with(None, now, Vec::new());
+        dates.extend(goal.constraints_with(None, now, Vec::new()));
+        for constraints in [
+            twice,
+            dates,
+            goal.constraints_with(None, None, ids(&["g-test"])),
+            goal.constraints_with(None, None, ids(&["g-a", "g-a"])),
+            goal.constraints_with(None, None, ids(&[" "])),
+            goal.constraints_with(None, None, many.clone()),
+        ] {
+            let set = GoalAction::Set {
+                goal: Goal {
+                    constraints: constraints.clone(),
+                    ..goal.clone()
+                },
+            };
+            let patch = GoalPatch {
+                constraints: Some(constraints),
+                ..GoalPatch::default()
+            };
+            for action in [refine(patch), set] {
+                assert!(matches!(
+                    validate_goal_action(Some(&goal), &action, "human:tester"),
+                    Err(PlanError::InvalidId {
+                        field: "constraints",
+                        ..
+                    })
+                ));
+            }
+        }
+        let most = many.into_iter().take(MAX_GOAL_DEPENDENCIES).collect();
+        let mut constraints = goal.constraints_with(Some(GoalPriority::Low), now, most);
+        // Gleiche Freitexte waren immer erlaubt.
+        constraints.push(free(ConstraintKind::Dependency, "g-test"));
+        constraints.push(free(ConstraintKind::Dependency, "g-test"));
+        let patch = GoalPatch {
+            constraints: Some(constraints),
+            ..GoalPatch::default()
+        };
+        assert!(validate_goal_action(Some(&goal), &refine(patch), "human:tester").is_ok());
+    }
+
+    #[test]
+    fn test_only_a_person_replaces_the_criteria_of_a_draft() {
+        let action = refine(GoalPatch {
+            draft_criteria: Some(vec![]),
+            ..GoalPatch::default()
+        });
+        let mut draft = make_goal(GoalStatus::Draft);
+        assert!(validate_goal_action(Some(&draft), &action, "owner-device:x").is_ok());
+        assert!(matches!(
+            validate_goal_action(Some(&draft), &action, "model:x"),
+            Err(PlanError::ActorNotAuthorized { .. })
+        ));
+        assert!(matches!(
+            validate_goal_action(None, &action, "owner-device:x"),
+            Err(PlanError::GoalNotFound)
+        ));
+        for status in [
+            GoalStatus::Active,
+            GoalStatus::Blocked,
+            GoalStatus::Achieved,
+            GoalStatus::Abandoned,
+            GoalStatus::Superseded,
+        ] {
+            assert!(matches!(
+                validate_goal_action(Some(&make_goal(status)), &action, "owner-device:x"),
+                Err(PlanError::GoalTransitionReserved { .. })
+            ));
+        }
+        apply_goal_action(&mut draft, &action, OffsetDateTime::UNIX_EPOCH);
+        assert!(draft.acceptance_criteria.is_empty());
+        assert_eq!(draft.statement, "Testziel");
+    }
+
+    /// Eine vergangene Frist und offene Abhängigkeiten sind nur Angaben.
+    #[test]
+    fn test_terms_change_no_transition_and_no_report() {
+        let statuses = [
+            GoalStatus::Draft,
+            GoalStatus::Active,
+            GoalStatus::Blocked,
+            GoalStatus::Achieved,
+            GoalStatus::Abandoned,
+            GoalStatus::Superseded,
+        ];
+        for from in statuses {
+            let plain = make_goal(from);
+            let mut dated = plain.clone();
+            dated.constraints = plain.constraints_with(
+                Some(GoalPriority::High),
+                Some(OffsetDateTime::UNIX_EPOCH),
+                vec![GoalId::new("g-open")],
+            );
+            for status in statuses {
+                let action = GoalAction::SetStatus {
+                    status,
+                    reason: None,
+                };
+                assert_eq!(
+                    validate_goal_action(Some(&plain), &action, "human:tester").is_ok(),
+                    validate_goal_action(Some(&dated), &action, "human:tester").is_ok(),
+                    "{from:?} -> {status:?}"
+                );
+            }
+            let plan = make_plan(vec![make_node("t1", PlanNodeStatus::Ready)]);
+            let (before, after) = (evaluate_goal(&plain, &plan), evaluate_goal(&dated, &plan));
+            assert_eq!(format!("{before:?}"), format!("{after:?}"));
+        }
     }
 }

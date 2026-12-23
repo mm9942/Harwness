@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_archive_off">Das Verlaufsarchiv ist auf dieser Verbindung nicht verfügbar.</string>
+    <string name="live_chat_archive_tip">Sichere eine vom Host bestätigte Fassung. Nicht bestätigte ältere Fassungen bleiben davon getrennt.</string>
+    <string name="live_chat_archive_save">Diesen Stand sichern</string>
+    <string name="live_chat_before_edit">Vor der Bearbeitung</string>
+    <string name="live_chat_before_replace">Vor der Verlaufsersetzung</string>
+    <string name="live_chat_previous_saved">Frühere bestätigte Fassung öffnen</string>
+    <string name="live_chat_even_older">Noch frühere Fassung öffnen</string>
+    <string name="live_chat_opening">Session wird geöffnet …</string>
+    <string name="live_chat_waiting">Warte auf eine aktive Session.</string>
+    <string name="live_chat_empty">Noch keine Nachrichten.</string>
+    <string name="live_chat_error_close">Fehlermeldung schließen</string>
+    <string name="live_chat_open_archive">Server-Archiv öffnen</string>
+    <string name="live_chat_unverified_image">Bildreferenz nicht eindeutig bestätigt</string>
+    <string name="live_chat_fork">Bis hier in neuem Chat fortsetzen (Fork)</string>
+    <string name="live_chat_edit">Nachricht bearbeiten</string>
+    <string name="live_chat_version_readonly">Ältere Fassung (nur Ansicht)</string>
+    <string name="live_chat_older">Ältere Fassung</string>
+    <string name="live_chat_newer">Neuere Fassung</string>
+    <string name="live_chat_regenerate">Neu generieren</string>
+    <string name="live_chat_resume">Fortsetzen</string>
+    <string name="live_chat_uncertain">Zustellung unbekannt – prüfe den Verlauf, bevor du erneut sendest</string>
+    <string name="live_chat_review_latest">Neuesten Verlauf ansehen</string>
+    <string name="live_chat_discard">Entwurf verwerfen</string>
+    <string name="live_chat_commands">Befehle</string>
+    <string name="live_chat_activity">Aktivität</string>
+    <string name="live_chat_choose_provider">Provider wählen</string>
+    <string name="live_chat_choose_model">Modell wählen</string>
+    <string name="live_chat_catalog_empty">Keine Modelle im Katalog.</string>
+    <string name="live_chat_next_reply">Gilt ab der nächsten Antwort.</string>
+    <string name="live_chat_profile_default">Standardmodell verwenden</string>
+    <string name="live_chat_no_providers">Keine Provider eingerichtet. Richte sie unter Einstellungen ein.</string>
+    <string name="live_chat_error_label">Fehler</string>
+    <string name="live_chat_notice_label">Hintergrundmeldung</string>
+    <string name="live_chat_reasoning_label">Denkprozess</string>
+</resources>

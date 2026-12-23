@@ -214,6 +214,14 @@
 //! vom Neustart ausnimmt: eine Ablehnung ist dauerhaft, kein vorübergehender
 //! Absturz.
 //!
+//! Dasselbe gilt für ein geprüftes Objekt, das sich auf diesem Kernel aus
+//! einem dauerhaften Grund nicht laden oder anheften lässt
+//! (`BpfError::is_permanent_start_failure`): [`run`] meldet die gewählten
+//! Sensoren ([`report_impossible_start`]), und `main` endet mit
+//! [`EXIT_START_IMPOSSIBLE`] (69, `EX_UNAVAILABLE`), den die Unit ebenfalls
+//! vom Neustart ausnimmt. Ein vorübergehender Grund (z. B. Speichermangel)
+//! endet mit [`EXIT_RUN_FAILED`] und wird neu gestartet.
+//!
 //! Endet die Sammelschleife (dauerhafter Fehler, z. B. Sentinel weg), werden
 //! alle geladenen Objekte über [`collect::unload_all`] kontrolliert
 //! entladen, bevor [`run`] den Fehler zurückgibt. Ein Prozessende per Signal
@@ -244,6 +252,12 @@ mod cli;
 mod collect;
 mod error;
 mod landlock;
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-sentinel/src/log_gate.rs"]
+mod log_gate;
 mod profile;
 mod real_loader;
 mod scope_rescan;
@@ -274,6 +288,7 @@ use crate::landlock::FsRoot;
 use cli::{Cli, LogLevel};
 use collect::WireSource;
 use error::ProbeError;
+use log_gate::{LogGate, LogStep};
 use profile::{ProbeScope, SensorSelection};
 use scope_rescan::{SCOPE_RESCAN_INTERVAL, ScopeRescan};
 use sensors::{ObjectUnavailable, ResolvedBpfObject, UnavailableSensor, UnresolvedPair};
@@ -292,9 +307,10 @@ use sink::EventSink;
 /// wenn kein einziger Sensor registriert wäre — die Sammelschleife endet
 /// sonst nur über einen Fehler). [`EXIT_INTEGRITY_REFUSED`] (78), wenn die
 /// Manifestprüfung der eBPF-Objekte den Start ablehnt
-/// ([`exit_status_for`]). `ExitCode::FAILURE` bei jedem anderen Fehlerpfad —
-/// Kommandozeile, Landlock-Schranke, nicht degradierender Ladefehler,
-/// fehlender Sentinel.
+/// ([`exit_status_for`]). [`EXIT_START_IMPOSSIBLE`] (69), wenn sich ein
+/// geprüftes Objekt dauerhaft nicht laden oder anheften lässt.
+/// `ExitCode::FAILURE` bei jedem anderen Fehlerpfad — Kommandozeile,
+/// Landlock-Schranke, vorübergehender Ladefehler, fehlender Sentinel.
 /// Der `completions`-Unterbefehl endet mit `ExitCode::SUCCESS` bzw.
 /// `ExitCode::FAILURE`, bevor Socket, Landlock oder Sensoren angefasst werden.
 fn main() -> ExitCode {
@@ -368,6 +384,16 @@ fn main() -> ExitCode {
 /// `SensorDegraded` zu senden.
 const EXIT_INTEGRITY_REFUSED: u8 = 78;
 
+/// Exit-Status, wenn ein geprüftes Objekt auf diesem Kernel nicht laufen
+/// kann: **69** (`EX_UNAVAILABLE` aus `sysexits.h`).
+///
+/// # Description
+/// Laden oder Anheften scheiterte aus einem Grund, der sich nicht von selbst
+/// ändert (`BpfError::is_permanent_start_failure`), z. B. einem fehlenden
+/// Recht oder einem Kernel ohne den Haken. Die systemd-Unit nimmt den Status
+/// über `RestartPreventExitStatus=69` vom Neustart aus.
+const EXIT_START_IMPOSSIBLE: u8 = 69;
+
 /// Exit-Status jedes anderen Fehlers aus [`run`]: **1**, derselbe Wert wie
 /// `ExitCode::FAILURE` unter Linux.
 const EXIT_RUN_FAILED: u8 = 1;
@@ -379,12 +405,14 @@ const EXIT_RUN_FAILED: u8 = 1;
 ///
 /// # Returns
 /// [`EXIT_INTEGRITY_REFUSED`] für [`ProbeError::BpfObjectIntegrity`],
+/// [`EXIT_START_IMPOSSIBLE`] für einen dauerhaften Lade- oder Anheftfehler
+/// ([`ProbeError::BpfLoad`] mit `BpfError::is_permanent_start_failure`),
 /// sonst [`EXIT_RUN_FAILED`].
 fn exit_status_for(err: &ProbeError) -> u8 {
-    if matches!(err, ProbeError::BpfObjectIntegrity { .. }) {
-        EXIT_INTEGRITY_REFUSED
-    } else {
-        EXIT_RUN_FAILED
+    match err {
+        ProbeError::BpfObjectIntegrity { .. } => EXIT_INTEGRITY_REFUSED,
+        ProbeError::BpfLoad(source) if source.is_permanent_start_failure() => EXIT_START_IMPOSSIBLE,
+        _ => EXIT_RUN_FAILED,
     }
 }
 
@@ -452,21 +480,14 @@ fn run_completions(args: &harw_completions::CompletionsArgs) -> Result<(), Probe
 /// - `/proc/self`: `CapEff` aus `/proc/self/status`
 ///   (`RealBpfLoader`s Fähigkeitsprüfung vor dem Anheften);
 /// - `/sys/kernel/btf`: `vmlinux`-BTF für CO-RE-Relokationen und das
-///   Laden der `fentry`-Programme;
-/// - `/sys/kernel/tracing` und `/sys/kernel/debug/tracing`: Tracepoint-IDs
-///   für das Anheften an `sched:*` (je nach Mount einer von beiden);
+///   Laden der `fentry`- und BTF-Tracepoint-Programme;
 /// - `/sys/devices/system/cpu`: die möglichen CPUs, gebraucht beim Lesen
 ///   der per-CPU-Verlustzähler in der Sammelschleife.
 ///
 /// Nur Verzeichnisse, nie Einzeldateien: eine `PathBeneath`-Regel auf einer
 /// Datei vertrüge die Verzeichnisrechte aus `AccessFs::from_read` nicht.
-const KERNEL_INTERFACE_ROOTS: [&str; 5] = [
-    "/proc/self",
-    "/sys/kernel/btf",
-    "/sys/kernel/tracing",
-    "/sys/kernel/debug/tracing",
-    "/sys/devices/system/cpu",
-];
+const KERNEL_INTERFACE_ROOTS: [&str; 3] =
+    ["/proc/self", "/sys/kernel/btf", "/sys/devices/system/cpu"];
 
 /// Führt den eigentlichen Sondenbetrieb aus.
 ///
@@ -526,8 +547,11 @@ const KERNEL_INTERFACE_ROOTS: [&str; 5] = [
 /// erreichbar ist; [`error::ProbeError::LandlockUnavailable`] wenn Landlock
 /// den Ausschnitt nicht vollständig durchsetzt;
 /// [`error::ProbeError::BpfLoad`] wenn das Laden eines Sensors mit einem
-/// nicht degradierenden Fehler scheitert (siehe [`degrades_sensor`]); jeder
-/// dauerhafte Fehler der Sammelschleife.
+/// nicht degradierenden Fehler scheitert (siehe [`degrades_sensor`]); ist
+/// er dauerhaft, gehen vorher Meldungen an den Sentinel
+/// ([`report_impossible_start`]), und der Prozess endet mit
+/// [`EXIT_START_IMPOSSIBLE`] (69); jeder dauerhafte Fehler der
+/// Sammelschleife.
 fn run(cli: Cli, sentinel_socket: &Path) -> Result<(), ProbeError> {
     let profile = profile::load_active_profile(cli.config.as_deref())?;
     let selection = SensorSelection::from_profile(profile.sensors());
@@ -564,8 +588,12 @@ fn run(cli: Cli, sentinel_socket: &Path) -> Result<(), ProbeError> {
     let mut degraded: Vec<Arc<dyn Sensor>> = Vec::new();
     let mut sources: Vec<WireSource> = Vec::new();
 
+    // Ein Ladefehler beendet die ganze Sonde: gemeldet wird jeder gewählte
+    // Sensor, nicht nur der betroffene.
+    let selected = selected_sensor_ids(selection, &cli.sensor_id_procmon, &cli.sensor_id_flow);
+
     if let Some(objects) = procmon_objects {
-        setup_sensor(
+        let procmon = setup_sensor(
             &loader,
             SensorId::from_str(cli.sensor_id_procmon.clone()),
             objects,
@@ -573,8 +601,14 @@ fn run(cli: Cli, sentinel_socket: &Path) -> Result<(), ProbeError> {
                 harw_dod_procmon::procmon_contracts(sensor, exec, exit, scope.clone())
             },
             None,
-        )?
-        .register(&mut degraded, &mut sources);
+        );
+        match procmon {
+            Ok(setup) => setup.register(&mut degraded, &mut sources),
+            Err(err) => {
+                report_impossible_start(&err, &selected, sink.as_ref(), Timestamp::now());
+                return Err(err);
+            }
+        }
     } else {
         tracing::info!(
             sensor = %cli.sensor_id_procmon,
@@ -597,6 +631,7 @@ fn run(cli: Cli, sentinel_socket: &Path) -> Result<(), ProbeError> {
             Err(err) => {
                 // Bereits geladene Prozess-Objekte nicht angeheftet zurücklassen.
                 collect::unload_all(&loader, &sources);
+                report_impossible_start(&err, &selected, sink.as_ref(), Timestamp::now());
                 return Err(err);
             }
         }
@@ -891,8 +926,9 @@ fn selected_sensor_ids(selection: SensorSelection, procmon: &str, flow: &str) ->
     sensors
 }
 
-/// Meldet die gewählten Sensoren vor dem Abbruch wegen der Manifestprüfung
-/// als degradiert.
+/// Meldet die gewählten Sensoren vor einem Startabbruch als degradiert, der
+/// nicht wiederholt wird: die Manifestprüfung lehnt ab, oder ein geprüftes
+/// Objekt kann hier nicht laufen ([`report_impossible_start`]).
 ///
 /// # Description
 /// Genau ein `EventKind::SensorDegraded` je verschiedener Kennung
@@ -916,11 +952,40 @@ fn report_integrity_refusal(sensors: &[SensorId], sink: &dyn EventSink, now: Tim
             Err(err) => tracing::warn!(
                 sensor = %event.sensor,
                 error = %err,
-                "could not report SensorDegraded before refusing to load bpf objects"
+                "could not report SensorDegraded before ending the start"
             ),
         }
     }
     sent
+}
+
+/// Meldet die gewählten Sensoren als degradiert, wenn der Start aus einem
+/// dauerhaften Grund endet und deshalb nicht wiederholt wird.
+///
+/// # Description
+/// Nur für Fehler mit [`EXIT_START_IMPOSSIBLE`]: ohne Neustart bliebe die
+/// Sonde sonst stumm. Ein vorübergehender Fehler meldet nichts, die Unit
+/// startet neu. Best effort wie [`report_integrity_refusal`]; der Fehler
+/// selbst bleibt unverändert.
+///
+/// # Arguments
+/// - `err` (`&ProbeError`): der Fehler, mit dem der Start endet.
+/// - `sensors` (`&[SensorId]`): die gewählten Sensoren.
+/// - `sink` (`&dyn EventSink`): die Senke zum Sentinel.
+/// - `now` (`Timestamp`): `observed_at` der Meldungen.
+///
+/// # Returns
+/// Die Zahl der erfolgreich gesendeten Meldungen.
+fn report_impossible_start(
+    err: &ProbeError,
+    sensors: &[SensorId],
+    sink: &dyn EventSink,
+    now: Timestamp,
+) -> usize {
+    if exit_status_for(err) != EXIT_START_IMPOSSIBLE {
+        return 0;
+    }
+    report_integrity_refusal(sensors, sink, now)
 }
 
 /// Resolves the attach-time scope of the active profile, before Landlock.
@@ -1120,7 +1185,8 @@ fn setup_sensor(
 /// Degradierend sind die dokumentierten Betriebsfälle: fehlende Fähigkeiten
 /// (`AttachCapabilitiesUnavailable`, `CapabilityUnavailable`) und ein
 /// Objekt, das dem v1-Vertrag nicht entspricht (`InvalidProgramContract`).
-/// Alles andere (z. B. `ProgramLoadFailed`, `Io`) beendet den Prozess.
+/// Alles andere (z. B. `ProgramLoadFailed`, `ProgramStepFailed`, `Io`)
+/// beendet den Prozess.
 ///
 /// # Arguments
 /// - `err` (`&harw_dod_bpf::BpfError`): der Ladefehler.
@@ -1174,21 +1240,29 @@ fn collect_forever(
         tracing::warn!("no bpf sensor registered; nothing to collect");
         return Ok(());
     }
+    // Je Aufruf ein eigenes Tor: ein Erfolg des einen beendet nicht die
+    // Störung des anderen.
+    let mut degraded_log = LogGate::new();
+    let mut rescan_log = LogGate::new();
+    let mut drain_log = LogGate::new();
     loop {
         if !degraded.is_empty() {
-            retry_transient(collect::run_once(degraded, sink, Timestamp::now()))?;
+            retry_transient(
+                collect::run_once(degraded, sink, Timestamp::now()),
+                &mut degraded_log,
+            )?;
         }
         if !sources.is_empty() {
             if let Some(rescan) = rescan.as_deref_mut() {
-                retry_transient(collect::rescan_scope_once(
-                    rescan,
-                    loader,
-                    sources,
-                    sink,
-                    Instant::now(),
-                ))?;
+                retry_transient(
+                    collect::rescan_scope_once(rescan, loader, sources, sink, Instant::now()),
+                    &mut rescan_log,
+                )?;
             }
-            retry_transient(collect::drain_wire_once(loader, sources, sink))?;
+            retry_transient(
+                collect::drain_wire_once(loader, sources, sink),
+                &mut drain_log,
+            )?;
         }
     }
 }
@@ -1197,18 +1271,35 @@ fn collect_forever(
 ///
 /// # Arguments
 /// - `result` (`Result<usize, ProbeError>`): das Ergebnis einer Runde.
+/// - `log` (`&mut LogGate`): begrenzt die Zeilen dieses Aufrufs über alle
+///   Runden: die erste Störung, dann höchstens stündlich eine Anzahl, dann
+///   das Ende.
 ///
 /// # Returns
 /// `Ok(())` bei Erfolg oder bei `ProbeError::Sensor` mit
-/// `Permanence::Transient` (dann geloggt).
+/// `Permanence::Transient`.
 ///
 /// # Errors
 /// Jeder andere Fehler, unverändert.
-fn retry_transient(result: Result<usize, ProbeError>) -> Result<(), ProbeError> {
+fn retry_transient(result: Result<usize, ProbeError>, log: &mut LogGate) -> Result<(), ProbeError> {
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if let Some(unlogged) = log.recovered() {
+                tracing::info!(unlogged, "transient sensor error is over");
+            }
+            Ok(())
+        }
         Err(ProbeError::Sensor(err)) if err.permanence() == Permanence::Transient => {
-            tracing::warn!(error = %err, "transient sensor error; retrying");
+            let step = log.hit(Instant::now());
+            if step == LogStep::Quiet {
+                tracing::debug!(error = %err, "transient sensor error persists; retrying");
+            } else {
+                tracing::warn!(
+                    error = %err,
+                    occurrences = step.occurrences(),
+                    "transient sensor error; retrying"
+                );
+            }
             Ok(())
         }
         Err(err) => Err(err),
@@ -1221,7 +1312,7 @@ fn retry_transient(result: Result<usize, ProbeError>) -> Result<(), ProbeError> 
 /// Die vorhandenen Verzeichnisse aus [`KERNEL_INTERFACE_ROOTS`] — **nie**
 /// das eBPF-Objektverzeichnis: die Objekte sind vor Landlock bereits
 /// eingelesen (siehe [`run`]). Fehlende Verzeichnisse (z. B.
-/// `/sys/kernel/debug/tracing` ohne debugfs) werden ausgelassen, statt bei
+/// `/sys/kernel/btf` auf einem Kernel ohne BTF) werden ausgelassen, statt bei
 /// jedem Start eine Warnung aus `landlock::enforce_fs_scope` zu erzeugen;
 /// ausgelassen heißt dort ohnehin unlesbar. Welche Wurzeln mit welchen
 /// Rechten entstehen, entscheidet die reine Funktion [`landlock_roots`].
@@ -1299,10 +1390,13 @@ mod tests {
     use std::ffi::OsString;
     use std::io::ErrorKind;
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
     use clap::Parser as _;
     use harw_dod_bpf::cgroup_walk::{HostCgroupFs, WalkLimits};
-    use harw_dod_bpf::{BpfError, BpfProgramSource, RealBpfLoader};
+    use harw_dod_bpf::{
+        BpfError, BpfLoadStep, BpfProgramLabel, BpfProgramSource, BpfStepFailure, RealBpfLoader,
+    };
     use harw_dod_cap::SensorError;
     use harw_dod_signals::EventKind;
     use harw_types::SensorId;
@@ -1311,17 +1405,19 @@ mod tests {
     use landlock::{ABI, AccessFs};
 
     use super::{
-        EXIT_INTEGRITY_REFUSED, EXIT_RUN_FAILED, KERNEL_INTERFACE_ROOTS, SelectedObjects,
-        SensorObjects, SensorSetup, UnresolvedObjects, degrades_sensor, exit_status_for,
-        fs_scope_roots, landlock_roots, network_scope, objects_to_verify, report_integrity_refusal,
-        resolve_and_verify_objects, retry_transient, selected_sensor_ids, setup_sensor,
-        unresolved_objects, verify_selected_objects,
+        EXIT_INTEGRITY_REFUSED, EXIT_RUN_FAILED, EXIT_START_IMPOSSIBLE, KERNEL_INTERFACE_ROOTS,
+        SelectedObjects, SensorObjects, SensorSetup, UnresolvedObjects, degrades_sensor,
+        exit_status_for, fs_scope_roots, landlock_roots, network_scope, objects_to_verify,
+        report_impossible_start, report_integrity_refusal, resolve_and_verify_objects,
+        retry_transient, selected_sensor_ids, setup_sensor, unresolved_objects,
+        verify_selected_objects,
     };
     use crate::bpf_manifest::IntegrityFailure;
     use crate::bpf_manifest::test_fixture::{Fixture, object_bytes};
     use crate::cli::Cli;
     use crate::error::ProbeError;
     use crate::landlock::{FsRoot, RootAccess};
+    use crate::log_gate::{LogGate, LogStep};
     use crate::profile::test_tree::{FakeTree, cgroup_scope};
     use crate::profile::{ProbeScope, SensorSelection, resolve_scope};
     use crate::sensors::{
@@ -1839,14 +1935,71 @@ mod tests {
         assert_ne!(EXIT_RUN_FAILED, EXIT_INTEGRITY_REFUSED);
     }
 
+    /// Ein Anheftfehler des exec-Programms mit der Systemfehlernummer `errno`.
+    fn attach_failure(errno: Option<i32>) -> BpfError {
+        BpfError::ProgramStepFailed(BpfStepFailure {
+            program: BpfProgramLabel::Exec,
+            step: BpfLoadStep::Attach,
+            errno,
+        })
+    }
+
+    #[test]
+    fn test_only_a_permanent_load_failure_exits_without_a_restart() {
+        for (errno, status) in [
+            (Some(13), EXIT_START_IMPOSSIBLE),
+            (None, EXIT_START_IMPOSSIBLE),
+            (Some(11), EXIT_RUN_FAILED),
+            (Some(12), EXIT_RUN_FAILED),
+        ] {
+            let err = ProbeError::BpfLoad(attach_failure(errno));
+            assert_eq!(exit_status_for(&err), status, "{errno:?}");
+        }
+        assert_eq!(EXIT_START_IMPOSSIBLE, 69);
+        assert_ne!(EXIT_START_IMPOSSIBLE, EXIT_INTEGRITY_REFUSED);
+        assert_ne!(EXIT_START_IMPOSSIBLE, EXIT_RUN_FAILED);
+    }
+
+    #[test]
+    fn test_impossible_start_reports_every_selected_sensor_once() -> TestResult {
+        let sensors = ["probe-bpf-procmon-0", "probe-bpf-flow-0"].map(SensorId::from_str);
+        let permanent = ProbeError::BpfLoad(attach_failure(Some(13)));
+        let transient = ProbeError::BpfLoad(attach_failure(Some(12)));
+        let now = Timestamp::UNIX_EPOCH;
+        let sink = RecordingSink::default();
+        assert_eq!(report_impossible_start(&transient, &sensors, &sink, now), 0);
+        assert_eq!(report_impossible_start(&permanent, &sensors, &sink, now), 2);
+        let sent = sink
+            .sent
+            .lock()
+            .map_err(|_| TestError::Unexpected("recording sink poisoned".into()))?;
+        assert_eq!(sent.len(), 2);
+        for (event, expected) in sent.iter().zip(&sensors) {
+            assert!(matches!(
+                &event.kind,
+                EventKind::SensorDegraded { sensor } if sensor == expected
+            ));
+        }
+        assert_eq!(
+            report_impossible_start(&permanent, &sensors, &FailingSink, now),
+            0
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_systemd_unit_does_not_restart_after_an_integrity_refusal() {
         // Die Unit ist die Gegenseite von `exit_status_for`: sie muss genau
-        // diesen Status vom Neustart ausnehmen und das Manifest übergeben.
+        // diese Status vom Neustart ausnehmen und das Manifest übergeben.
         let unit = include_str!("../../../../deploy/systemd/harw-probe-bpf.service");
-        let directive = format!("RestartPreventExitStatus={EXIT_INTEGRITY_REFUSED}");
-        assert!(unit.lines().any(|line| line == directive), "{directive}");
+        for status in [EXIT_INTEGRITY_REFUSED, EXIT_START_IMPOSSIBLE] {
+            let directive = format!("RestartPreventExitStatus={status}");
+            assert!(unit.lines().any(|line| line == directive), "{directive}");
+        }
         assert!(unit.lines().any(|line| line == "Restart=on-failure"));
+        for required in ["LogRateLimitIntervalSec=600", "LogRateLimitBurst=300"] {
+            assert!(unit.lines().any(|line| line == required), "{required}");
+        }
         assert!(unit.lines().any(|line| {
             line.starts_with("ExecStart=")
                 && line.contains(" --bpf-manifest @BPFDIR@/manifest.json")
@@ -1879,6 +2032,8 @@ mod tests {
     #[test]
     fn test_degrades_sensor_is_false_for_other_load_errors() {
         assert!(!degrades_sensor(&BpfError::ProgramLoadFailed));
+        assert!(!degrades_sensor(&attach_failure(Some(13))));
+        assert!(!degrades_sensor(&attach_failure(Some(12))));
         assert!(!degrades_sensor(&BpfError::UnknownHandle));
         assert!(!degrades_sensor(&BpfError::MalformedEvent));
     }
@@ -2450,19 +2605,40 @@ mod tests {
 
     #[test]
     fn test_retry_transient_passes_success_and_transient_sensor_errors() -> TestResult {
-        retry_transient(Ok(3)).map_err(ctx("success passes"))?;
-        retry_transient(Err(ProbeError::Sensor(SensorError::MalformedSource)))
+        let mut log = LogGate::new();
+        retry_transient(Ok(3), &mut log).map_err(ctx("success passes"))?;
+        retry_transient(
+            Err(ProbeError::Sensor(SensorError::MalformedSource)),
+            &mut log,
+        )
+        .map_err(ctx("transient sensor error passes"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_retry_transient_keeps_a_persisting_error_out_of_the_log() -> TestResult {
+        let mut log = LogGate::new();
+        for _ in 0..1_000 {
+            retry_transient(
+                Err(ProbeError::Sensor(SensorError::MalformedSource)),
+                &mut log,
+            )
             .map_err(ctx("transient sensor error passes"))?;
+        }
+        assert_eq!(log.hit(Instant::now()), LogStep::Quiet);
+        retry_transient(Ok(0), &mut log).map_err(ctx("success passes"))?;
+        assert_eq!(log.recovered(), None, "the recovery was already reported");
         Ok(())
     }
 
     #[test]
     fn test_retry_transient_returns_permanent_and_non_sensor_errors() -> TestResult {
-        match retry_transient(Err(ProbeError::Sensor(SensorError::OutsideScope))) {
+        let mut log = LogGate::new();
+        match retry_transient(Err(ProbeError::Sensor(SensorError::OutsideScope)), &mut log) {
             Err(ProbeError::Sensor(SensorError::OutsideScope)) => {}
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
-        match retry_transient(Err(ProbeError::SentinelSendFailed)) {
+        match retry_transient(Err(ProbeError::SentinelSendFailed), &mut log) {
             Err(ProbeError::SentinelSendFailed) => Ok(()),
             other => Err(TestError::Unexpected(format!("{other:?}"))),
         }

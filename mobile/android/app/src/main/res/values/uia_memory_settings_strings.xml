@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_settings_title">Memory settings</string>
+    <string name="uia_memory_settings_change">Change settings</string>
+    <string name="uia_memory_settings_learning_off">Learns nothing</string>
+    <string name="uia_memory_settings_learning_manual">Proposals wait for you</string>
+    <string name="uia_memory_settings_learning_automatic">Keeps proposals without asking</string>
+    <string name="uia_memory_settings_kept">Entries stay until you delete them</string>
+    <string name="uia_memory_settings_retain">Days until removal after the last change: %1$s</string>
+    <string name="uia_memory_settings_no_reminder">No review reminder</string>
+    <string name="uia_memory_settings_reminder">Days until a review reminder: %1$s</string>
+    <string name="uia_memory_settings_retain_label">Days until removal</string>
+    <string name="uia_memory_settings_retain_hint">Leave empty to keep entries until you delete them.</string>
+    <string name="uia_memory_settings_review_label">Days until a reminder</string>
+    <string name="uia_memory_settings_review_hint">Leave empty for no reminder.</string>
+    <string name="uia_memory_settings_days_rule">Enter whole days from 1 to %1$s or leave the field empty.</string>
+    <string name="uia_memory_settings_needs_forget">Removing entries earlier also needs the right to delete.</string>
+    <string name="uia_memory_settings_due">To review: %1$s</string>
+    <string name="uia_memory_settings_removes">Entries removed now: %1$s</string>
+    <string name="uia_memory_settings_removes_derived">This includes everything derived from them, also in other memories.</string>
+</resources>

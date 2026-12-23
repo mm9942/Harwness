@@ -45,14 +45,16 @@ impl ActiveOwnerLifecycle for NetsecOwnerLifecycle {
                         .enable_all()
                         .build()
                         .ok()?;
-                    runtime.block_on(self.client.active_epoch(node_id)).ok().flatten()
+                    runtime
+                        .block_on(self.client.active_epoch(node_id))
+                        .ok()
+                        .flatten()
                 })
                 .ok()?;
             worker.join().ok().flatten()
         })
     }
 }
-
 
 impl<A: HubSessionGrants> HubTransportIngress<NetsecOwnerLifecycle, A> {
     /// Compose the already-selected directory, explicitly pinned live NetSec

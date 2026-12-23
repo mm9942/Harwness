@@ -1,7 +1,9 @@
 package dev.harw.mobile
 
+import java.util.UUID
 import org.junit.Assert.*
 import org.junit.Test
+import uniffi.harw_mobile_ffi.UiaModelChoice
 
 class UiaRoomPresentationTest {
     private val roomId = UiaRoomId.parse("uia-local-v1:0123456789abcdef0123456789abcdef")!!
@@ -86,5 +88,96 @@ class UiaRoomPresentationTest {
         assertNull(UiaRoomSnapshot.fromCore(lease, 1, listOf(UiaCommittedPair("valid", ""))))
         val maxPair = UiaCommittedPair("x".repeat(8192), "y".repeat(16384))
         assertNull(UiaRoomSnapshot.fromCore(lease, 11, List(11) { maxPair }))
+    }
+
+    @Test fun theNextPartIsNeededExactlyWhenALongestTurnNoLongerFits() {
+        val lease = UiaRoomUnlockLease(roomId)
+        fun needs(count: Int, pair: UiaCommittedPair) =
+            UiaRoomSnapshot.fromCore(lease, count.toLong(), List(count) { pair })!!.needsNextPart
+        val small = UiaCommittedPair("question", "answer")
+        assertFalse(needs(0, small))
+        assertFalse(needs(127, small))
+        assertTrue(needs(128, small))
+        val largest = UiaCommittedPair("x".repeat(8192), "y".repeat(16384))
+        assertFalse(needs(9, largest))
+        assertTrue(needs(10, largest))
+    }
+
+    @Test fun aSnapshotKnowsItsPart() {
+        val lease = UiaRoomUnlockLease(roomId)
+        assertEquals(0, UiaRoomSnapshot.fromCore(lease, 0, emptyList())!!.segment)
+        assertEquals(4, UiaRoomSnapshot.fromCore(lease, 0, emptyList(), 4)!!.segment)
+        assertNull(UiaRoomSnapshot.fromCore(lease, 0, emptyList(), -1))
+    }
+
+    @Test fun onlyPartsOfOneUnlockShareIt() {
+        val old = UiaRoomUnlockLease(roomId)
+        assertSame(old.unlock, UiaRoomUnlockLease(roomId, old.unlock).unlock)
+        assertNotSame(old.unlock, UiaRoomUnlockLease(roomId).unlock)
+    }
+
+    @Test fun aPhotoDraftFollowsOnlyTheSameUnlockWithAnOpenLibrary() {
+        val old = UiaRoomUnlockLease(roomId)
+        val image = UiaRoomImageDraft(
+            old, 7L,
+            PrivateLibraryAssistantImage(
+                PrivateLibraryLease(), VaultPinScope(UUID(1L, 2L), 1L), 1uL,
+                PrivateLibraryId.fromNative("0123456789abcdef0123456789abcdef")!!, "Foto",
+            ),
+        )
+        fun snapshot(lease: UiaRoomUnlockLease) = UiaRoomSnapshot.fromCore(lease, 0, emptyList(), 1)!!
+        val next = snapshot(UiaRoomUnlockLease(roomId, old.unlock))
+        assertSame(image, rebindRoomImage(image, snapshot(old), libraryActive = false))
+        assertNull(rebindRoomImage(image, next, libraryActive = false))
+        assertNull(rebindRoomImage(image, snapshot(UiaRoomUnlockLease(roomId)), libraryActive = true))
+        val bound = rebindRoomImage(image, next, libraryActive = true)!!
+        assertSame(image.selection, bound.selection)
+        assertTrue(bound.isFor(UiaRoomState.Open(next, UiaRoomWork.Idle)))
+        assertFalse(image.isFor(UiaRoomState.Open(next, UiaRoomWork.Idle)))
+    }
+
+    @Test fun nothingIsSentWhileContinuing() {
+        val snapshot = UiaRoomSnapshot.fromCore(UiaRoomUnlockLease(roomId), 0, emptyList())!!
+        val request = prepareUiaRoomSend(UiaRoomState.Open(snapshot, UiaRoomWork.Idle), "hello")!!
+        val continuing = UiaRoomState.Open(snapshot, UiaRoomWork.Continuing)
+        assertFalse(continuing.permitsSend)
+        assertNull(prepareUiaRoomSend(continuing, "hello"))
+        assertFalse(request.isFor(continuing))
+    }
+
+    private fun choice(selection: String, approved: Boolean, onDevice: Boolean = false) = UiaModelChoice(
+        selection = selection, onDevice = onDevice, providerName = if (onDevice) "" else "api (example.org)",
+        destination = if (onDevice) "" else "digest", approved = approved, effort = null,
+    )
+
+    @Test fun theShownModelIsTheOneThatIsSent() {
+        val provider = localUiaModelState(choice("api/vendor/model", approved = true), activeLocal = "active")
+        assertTrue(provider.sendable)
+        assertEquals("api/vendor/model", provider.sentModel)
+        assertEquals("api (example.org)", (provider.destination as UiaRoomDestination.Provider).name)
+
+        val local = localUiaModelState(choice("local-gguf/one", approved = true, onDevice = true), activeLocal = null)
+        assertEquals("local-gguf/one", local.sentModel)
+        assertSame(UiaRoomDestination.OnDevice, local.destination)
+
+        val active = localUiaModelState(null, activeLocal = "active")
+        assertEquals("active", (active as LocalUiaModelState.ActiveLocal).model)
+        assertTrue(active.sendable)
+        assertNull("the active model is sent without a model field", active.sentModel)
+        assertSame(UiaRoomDestination.OnDevice, active.destination)
+    }
+
+    @Test fun anUnapprovedModelNeverFallsBackToTheActiveOne() {
+        val outdated = localUiaModelState(choice("api/one", approved = false), activeLocal = "active")
+        assertTrue((outdated as LocalUiaModelState.NeedsChoice).outdated)
+        for (none in listOf(null, "")) {
+            assertFalse((localUiaModelState(null, none) as LocalUiaModelState.NeedsChoice).outdated)
+        }
+        for (state in listOf(outdated, LocalUiaModelState.Loading, LocalUiaModelState.Failed)) {
+            assertFalse(state.sendable)
+            assertNull(state.sentModel)
+        }
+        assertSame(UiaRoomDestination.NotChosen, outdated.destination)
+        assertSame(UiaRoomDestination.Unknown, LocalUiaModelState.Failed.destination)
     }
 }

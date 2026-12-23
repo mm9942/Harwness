@@ -1,5 +1,6 @@
-//! `harw device list|set-tier|revoke`: die enrollten Geräte des Own-Cloud-
-//! Listeners verwalten (PL-94, Zyklus N1).
+//! `harw device …`: die enrollten Geräte des Own-Cloud-Listeners verwalten
+//! (PL-94, Zyklus N1). Hier stehen `list`, `set-tier` und `revoke`; Anfragen
+//! auf Gerätezugang und neue Geräte liegen in den Untermodulen.
 //!
 //! # Beschreibung
 //! Dünne CLI-Schicht über [`harw_node_listener::DeviceRegistry`]
@@ -22,6 +23,23 @@ use serde_json::json;
 use crate::cli::{DeviceAction, DeviceTier, GlobalArgs};
 use crate::output::{Printer, render_table};
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod add;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod code;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod console;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod gate;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod menu;
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+mod request_tests;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod requests;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod words;
+
 /// Längste Zeichenzahl einer verworfenen Zeile in der Warnung.
 const MAX_WARNING_CHARS: usize = 120;
 
@@ -30,7 +48,8 @@ const MAX_WARNING_CHARS: usize = 120;
 /// # Errors
 /// Ein deutscher Fehlertext bei nicht auflösbarem Home, unlesbarer oder
 /// nicht schreibbarer Registry, unbekanntem/mehrdeutigem/widerrufenem Gerät
-/// oder fehlendem `--yes-owner`.
+/// oder fehlendem `--yes-owner`. Die Befehle zu Anfragen und neuen Geräten
+/// antworten in der eingestellten Sprache.
 pub(crate) fn run(g: &GlobalArgs, action: DeviceAction) -> Result<(), String> {
     let home = crate::home::resolve_home(g.home.clone())?;
     let dir = crate::session_serve_remote::remote_state_dir(&home)?;
@@ -38,6 +57,8 @@ pub(crate) fn run(g: &GlobalArgs, action: DeviceAction) -> Result<(), String> {
     match action {
         DeviceAction::List => {
             let report = list(&dir)?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let report = report.with_accesses(&home);
             for warning in report.warnings() {
                 eprintln!("{warning}");
             }
@@ -54,6 +75,33 @@ pub(crate) fn run(g: &GlobalArgs, action: DeviceAction) -> Result<(), String> {
         DeviceAction::Revoke { device } => {
             let outcome = revoke(&dir, &device)?;
             printer.value(&outcome.text(), outcome.json())
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Requests => requests::show(g, &home, &dir),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Approve {
+            id,
+            duration,
+            until_revoked,
+            confirm,
+        } => {
+            use harw_protocol::device_access::Term;
+
+            let term = match (duration, until_revoked) {
+                (Some(seconds), false) => Some(Term::Seconds(seconds)),
+                (None, true) => Some(Term::UntilRevoked),
+                _ => None,
+            };
+            requests::approve(g, &home, &dir, id.as_deref(), term, confirm.as_deref())
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Refuse { id } => requests::refuse(g, &home, &dir, &id),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Add { file } => add::run(g, &home, &dir, file.as_deref()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        DeviceAction::Join { name, label, file } => {
+            use crate::attach_cmd::join::{JoinArgs, run};
+            run(g, &home, JoinArgs { name, label, file })
         }
     }
 }
@@ -91,14 +139,99 @@ fn parse_device(raw: &str) -> Result<DeviceId, String> {
         .map_err(|error| format!("Ungültige Geräte-ID '{}': {error}", clean(raw)))
 }
 
+/// Wann eine Rolle oder ein Zugang endet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    Revoked,
+    /// Unix-Sekunden, auch vergangene.
+    At(i64),
+    /// Das gespeicherte Ende ist nicht lesbar.
+    Unknown,
+}
+
+impl Until {
+    /// Das Ende der Rolle; eine Owner-Rolle hat keins.
+    fn of_role(registry: &DeviceRegistry, record: &DeviceRecord) -> Self {
+        if record.tier == PermissionTier::Owner {
+            return Self::Revoked;
+        }
+        match registry.role_end(&record.device) {
+            Ok(None) => Self::Revoked,
+            Ok(Some(unix)) => Self::At(unix),
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    fn time(self) -> Option<jiff::Timestamp> {
+        match self {
+            Self::At(unix) => jiff::Timestamp::from_second(unix).ok(),
+            Self::Revoked | Self::Unknown => None,
+        }
+    }
+
+    fn past(self) -> bool {
+        matches!(self, Self::At(unix) if unix <= jiff::Timestamp::now().as_second())
+    }
+
+    fn text(self) -> String {
+        if self == Self::Revoked {
+            return "bis zum Widerruf".to_owned();
+        }
+        self.time().map_or_else(
+            || "unbekannt".to_owned(),
+            |time| {
+                let time = time.strftime("%Y-%m-%d %H:%M UTC");
+                if self.past() {
+                    format!("{time} (beendet)")
+                } else {
+                    time.to_string()
+                }
+            },
+        )
+    }
+
+    fn json(self) -> serde_json::Value {
+        let at = self.time().map(|time| time.to_string());
+        let state = match self {
+            Self::Revoked => "until_revoked",
+            Self::At(_) if at.is_some() => "at",
+            Self::At(_) | Self::Unknown => "unknown",
+        };
+        json!({ "state": state, "at": at })
+    }
+}
+
+/// Der gespeicherte Zugang eines Geräts zu einem Assistenten.
+#[derive(Debug)]
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "onion")),
+    allow(dead_code, reason = "nur mit Onion lesbar")
+)]
+struct AssistantEnd {
+    device: String,
+    instance: String,
+    name: String,
+    end: Until,
+    /// Der Zugang ist jetzt nutzbar.
+    current: bool,
+}
+
 /// Ergebnis von `harw device list`.
 #[derive(Debug)]
 pub(crate) struct ListReport {
     path: String,
     records: Vec<DeviceRecord>,
     rejected: Vec<RejectedLine>,
-    /// Kurze Schlüssel-Fingerabdrücke aus `node-peers.conf`, je node_id.
+    /// Vollständige hexadezimale Schlüssel-Fingerabdrücke aus `node-peers.conf`, je node_id.
     fingerprints: std::collections::BTreeMap<String, String>,
+    /// Nicht widerrufene Einträge, deren Rolle beendet ist.
+    ended: Vec<DeviceRecord>,
+    /// Je Eintrag von `records` das Ende der Rolle.
+    role_ends: Vec<Until>,
+    /// `None`, wenn die Assistentenzugänge nicht gelesen wurden.
+    accesses: Option<Vec<AssistantEnd>>,
+    /// Kein Assistent fehlt in `accesses`.
+    accesses_complete: bool,
 }
 
 /// Liest die Registry unter `remote_dir` samt verworfener Zeilen.
@@ -113,17 +246,105 @@ pub(crate) fn list(remote_dir: &Path) -> Result<ListReport, String> {
     // Optional: eine fehlende oder unlesbare Peers-Datei ist hier kein Fehler.
     let fingerprints =
         std::fs::read_to_string(remote_dir.join(crate::session_listener::PEERS_FILE))
-            .map(|text| crate::session_listener::peer_fingerprints(&text))
+            .map(|text| {
+                crate::session_listener::peer_key_fingerprints(&text)
+                    .into_iter()
+                    .map(|(node, key)| (node, blake3::Hash::from_bytes(key).to_hex().to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
+    let role_ends = scan
+        .records
+        .iter()
+        .map(|record| Until::of_role(&registry, record))
+        .collect();
     Ok(ListReport {
         path: registry.path().display().to_string(),
         records: scan.records,
         rejected: scan.rejected,
         fingerprints,
+        ended: scan.expired,
+        role_ends,
+        accesses: None,
+        accesses_complete: false,
     })
 }
 
 impl ListReport {
+    /// Ergänzt die Assistentenzugänge. Jeder Fehler lässt sie unbekannt; die
+    /// Liste selbst bleibt nutzbar.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn with_accesses(mut self, home: &Path) -> Self {
+        use harw_protocol::device_access::{DecidedBy, End};
+
+        let stored = crate::device_access::LocalOwner::open(home, DecidedBy::Local)
+            .and_then(|owner| owner.accesses());
+        if let Ok(stored) = stored {
+            self.accesses_complete = stored.complete;
+            self.accesses = Some(
+                stored
+                    .rows
+                    .into_iter()
+                    .map(|row| AssistantEnd {
+                        device: row.device.as_str().to_owned(),
+                        instance: row.access.instance.as_str().to_owned(),
+                        name: row.access.name,
+                        end: match row.end {
+                            End::At(unix) => Until::At(unix),
+                            End::UntilRevoked => Until::Revoked,
+                        },
+                        current: row.current,
+                    })
+                    .collect(),
+            );
+        }
+        self
+    }
+
+    fn is_ended(&self, record: &DeviceRecord) -> bool {
+        self.ended.contains(record)
+    }
+
+    fn accesses_of<'a>(
+        &'a self,
+        device: &'a DeviceId,
+    ) -> Option<impl Iterator<Item = &'a AssistantEnd>> {
+        self.accesses.as_ref().map(|rows| {
+            rows.iter()
+                .filter(move |access| access.device == device.as_str())
+        })
+    }
+
+    fn access_text(&self, device: &DeviceId) -> String {
+        let Some(rows) = self.accesses_of(device) else {
+            return "unbekannt".to_owned();
+        };
+        let mut shown: Vec<String> = rows
+            .map(|access| {
+                let rests = if access.current || access.end.past() {
+                    ""
+                } else {
+                    " (ruht)"
+                };
+                format!("{}: {}{rests}", clean(&access.name), access.end.text())
+            })
+            .collect();
+        if !self.accesses_complete {
+            shown.push("unvollständig".to_owned());
+        }
+        if shown.is_empty() {
+            "-".to_owned()
+        } else {
+            shown.join("; ")
+        }
+    }
+
+    fn short_fingerprint(&self, node: &str) -> Option<String> {
+        self.fingerprints
+            .get(node)
+            .map(|digest| format!("blake3:{digest:.16}"))
+    }
+
     /// Eine Warnung je vom Parser verworfener Zeile (mit Zeilennummer).
     pub(crate) fn warnings(&self) -> Vec<String> {
         self.rejected
@@ -146,18 +367,25 @@ impl ListReport {
         let rows: Vec<Vec<String>> = self
             .records
             .iter()
-            .map(|r| {
+            .zip(&self.role_ends)
+            .map(|(r, role_end)| {
                 vec![
                     clean(r.device.as_str()),
                     clean(r.node_id.as_str()),
                     clean(r.tenant.as_str()),
                     tier_name(r.tier).to_owned(),
-                    status_name(r).to_owned(),
+                    match role_end {
+                        // Bei unlesbarem Ende gewährt der Listener nichts.
+                        Until::Unknown if self.is_ended(r) => "unbekannt",
+                        _ if self.is_ended(r) => "beendet",
+                        _ => status_name(r),
+                    }
+                    .to_owned(),
                     clean(&r.label),
-                    self.fingerprints
-                        .get(r.node_id.as_str())
-                        .cloned()
+                    self.short_fingerprint(r.node_id.as_str())
                         .unwrap_or_else(|| "-".to_owned()),
+                    role_end.text(),
+                    self.access_text(&r.device),
                 ]
             })
             .collect();
@@ -170,6 +398,8 @@ impl ListReport {
                 "STATUS",
                 "LABEL",
                 "FINGERPRINT",
+                "ROLLE BIS",
+                "ZUGANG BIS",
             ],
             &rows,
         )
@@ -177,12 +407,27 @@ impl ListReport {
         .to_owned()
     }
 
-    /// `{"registry", "devices": [...], "rejected_lines": [...]}`.
+    /// `{"registry", "devices": [...], "rejected_lines": [...]}`. `status` bleibt
+    /// bei einem beendeten Gerät `active`; `ended` sagt, dass seine Rolle nichts
+    /// mehr gewährt, auch wegen eines unlesbaren Endes (`role_end` ist dann
+    /// `unknown`). `assistant_access` ist `null`, solange der Stand unbekannt ist.
     pub(crate) fn json(&self) -> serde_json::Value {
         let devices: Vec<_> = self
             .records
             .iter()
-            .map(|r| {
+            .zip(&self.role_ends)
+            .map(|(r, role_end)| {
+                let accesses: Option<Vec<_>> = self.accesses_of(&r.device).map(|rows| {
+                    rows.map(|access| {
+                        json!({
+                            "instance": access.instance,
+                            "name": access.name,
+                            "end": access.end.json(),
+                            "current": access.current,
+                        })
+                    })
+                    .collect()
+                });
                 json!({
                     "device": r.device.as_str(),
                     "node_id": r.node_id.as_str(),
@@ -191,7 +436,12 @@ impl ListReport {
                     "status": status_name(r),
                     "label": r.label,
                     "approve_optin": r.approve_optin,
-                    "fingerprint": self.fingerprints.get(r.node_id.as_str()),
+                    "fingerprint": self.short_fingerprint(r.node_id.as_str()),
+                    "cloud_files_fingerprint": self.fingerprints.get(r.node_id.as_str()),
+                    "ended": self.is_ended(r),
+                    "role_end": role_end.json(),
+                    "assistant_access": accesses,
+                    "assistant_access_complete": self.accesses_complete,
                 })
             })
             .collect();
@@ -215,6 +465,8 @@ pub(crate) struct SetTierOutcome {
     before: PermissionTier,
     after: PermissionTier,
     written: bool,
+    /// Das gespeicherte Ende der Rolle; der neue Tier ändert es nicht.
+    role_end: Until,
 }
 
 /// Setzt den Tier von `device`.
@@ -262,6 +514,10 @@ pub(crate) fn set_tier(
             "Gerät '{}' ist widerrufen; sein Tier wird nicht geändert.",
             clean(id.as_str())
         ),
+        TierChangeError::OwnerRole => format!(
+            "Gerät '{}' hat eine Owner-Rolle; sie hat kein Ende und wird hier nicht geändert.",
+            clean(id.as_str())
+        ),
         TierChangeError::Io(detail) => format!("Geräte-Registry nicht schreibbar: {detail}"),
     })?;
     Ok(SetTierOutcome {
@@ -269,23 +525,40 @@ pub(crate) fn set_tier(
         before: change.before.tier,
         after: change.after.tier,
         written: change.written,
+        role_end: Until::of_role(&registry, &change.after),
     })
 }
 
 impl SetTierOutcome {
     pub(crate) fn text(&self) -> String {
         let device = clean(&self.device);
-        if !self.written {
-            return format!(
+        let mut text = if self.written {
+            format!(
+                "Gerät '{device}': Tier {} -> {}.\nHinweis: wirkt beim nächsten Handshake des Geräts; eine bestehende Verbindung behält ihren bisherigen Tier bis dahin.",
+                tier_name(self.before),
+                tier_name(self.after)
+            )
+        } else {
+            format!(
                 "Gerät '{device}' hat den Tier {} bereits; nichts geändert.",
                 tier_name(self.after)
-            );
+            )
+        };
+        match self.role_end {
+            Until::Revoked => {}
+            Until::At(_) if self.role_end.past() => text.push_str(&format!(
+                "\nDie Rolle ist bereits beendet: {}. Dieser Befehl gibt dem Gerät keinen Zugang.",
+                self.role_end.text()
+            )),
+            Until::At(_) => text.push_str(&format!(
+                "\nDas gespeicherte Ende der Rolle bleibt in Kraft: {}.",
+                self.role_end.text()
+            )),
+            Until::Unknown => {
+                text.push_str("\nDas gespeicherte Ende der Rolle ist nicht lesbar.");
+            }
         }
-        format!(
-            "Gerät '{device}': Tier {} -> {}.\nHinweis: wirkt beim nächsten Handshake des Geräts; eine bestehende Verbindung behält ihren bisherigen Tier bis dahin.",
-            tier_name(self.before),
-            tier_name(self.after)
-        )
+        text
     }
 
     pub(crate) fn json(&self) -> serde_json::Value {
@@ -294,6 +567,7 @@ impl SetTierOutcome {
             "before": tier_name(self.before),
             "after": tier_name(self.after),
             "written": self.written,
+            "role_end": self.role_end.json(),
         })
     }
 }
@@ -453,6 +727,10 @@ mod tests {
         };
         let json = report.json();
         assert_eq!(json["devices"][0]["fingerprint"], json!(expected));
+        assert_eq!(
+            json["devices"][0]["cloud_files_fingerprint"],
+            json!(blake3::hash(&[0xab; 1952]).to_hex().to_string())
+        );
         // node-b has an invalid key: no fingerprint, no error.
         assert_eq!(json["devices"][1]["fingerprint"], json!(null));
         let text = report.text();
@@ -582,6 +860,206 @@ mod tests {
             .ok_or(TestError::Missing("an error"))?;
         assert!(error.contains("widerrufen"), "{error}");
         assert_eq!(read(&dir)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn list_names_the_end_of_each_role_and_never_invents_an_access() -> TestResult {
+        let (home, dir) = fixture(
+            "n1|ended|t|operator|active|a\nn2|timed|t|operator|active|b\n\
+             n3|open|t|operator|active|c\nn4|boss|t|owner|active|d\n",
+        )?;
+        let registry = DeviceRegistry::new(&dir);
+        for (device, end) in [("ended", 1), ("timed", 4_000_000_000)] {
+            let device = DeviceId::try_from_str(device).map_err(ctx("device"))?;
+            registry
+                .set_role_end(&device, Some(end))
+                .map_err(|_| TestError::Missing("role end"))?;
+        }
+        let report = list(&dir).map_err(TestError::Unexpected)?;
+        let text = report.text();
+        for needle in [
+            "ROLLE BIS",
+            "ZUGANG BIS",
+            "beendet",
+            "bis zum Widerruf",
+            "unbekannt",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        let json = report.json();
+        let device = |name: &str| {
+            json["devices"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["device"] == json!(name)))
+                .cloned()
+                .ok_or(TestError::Missing("device"))
+        };
+        for (name, ended, end) in [
+            (
+                "ended",
+                true,
+                json!({ "state": "at", "at": "1970-01-01T00:00:01Z" }),
+            ),
+            (
+                "timed",
+                false,
+                json!({ "state": "at", "at": "2096-10-02T07:06:40Z" }),
+            ),
+            (
+                "open",
+                false,
+                json!({ "state": "until_revoked", "at": null }),
+            ),
+            (
+                "boss",
+                false,
+                json!({ "state": "until_revoked", "at": null }),
+            ),
+        ] {
+            let row = device(name)?;
+            // The present values stay as they were.
+            assert_eq!(row["status"], json!("active"), "{name}");
+            assert_eq!(row["ended"], json!(ended), "{name}");
+            assert_eq!(row["role_end"], end, "{name}");
+            // Not read, so unknown and not empty.
+            assert_eq!(row["assistant_access"], json!(null));
+            assert_eq!(row["assistant_access_complete"], json!(false));
+            for key in [
+                "device",
+                "node_id",
+                "tenant",
+                "tier",
+                "label",
+                "approve_optin",
+                "fingerprint",
+                "cloud_files_fingerprint",
+            ] {
+                assert!(row.get(key).is_some(), "{key}");
+            }
+        }
+        // Without a usable server configuration the list still works.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        {
+            let report = report.with_accesses(home.path());
+            assert_eq!(report.json()["devices"][0]["assistant_access"], json!(null));
+        }
+        drop(home);
+        Ok(())
+    }
+
+    #[test]
+    fn known_accesses_are_listed_and_an_incomplete_read_says_so() -> TestResult {
+        let (_home, dir) = fixture("n1|a|t|operator|active|x\nn2|b|t|operator|active|y\n")?;
+        let mut report = list(&dir).map_err(TestError::Unexpected)?;
+        report.accesses = Some(vec![AssistantEnd {
+            device: "a".to_owned(),
+            instance: "one".to_owned(),
+            name: "\u{1b}Helper".to_owned(),
+            end: Until::Revoked,
+            current: false,
+        }]);
+        report.accesses_complete = true;
+        let id = |name| DeviceId::try_from_str(name).map_err(ctx("device"));
+        assert_eq!(
+            report.access_text(&id("a")?),
+            "?Helper: bis zum Widerruf (ruht)"
+        );
+        assert_eq!(report.access_text(&id("b")?), "-");
+        assert_eq!(
+            report.json()["devices"][0]["assistant_access"][0]["current"],
+            json!(false)
+        );
+        report.accesses_complete = false;
+        assert_eq!(report.access_text(&id("b")?), "unvollständig");
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_device_needs_yes_owner_and_a_lower_tier_keeps_the_end() -> TestResult {
+        let (_home, dir) = fixture("n|d|t|operator|active|x\n")?;
+        let device = DeviceId::try_from_str("d").map_err(ctx("device"))?;
+        DeviceRegistry::new(&dir)
+            .set_role_end(&device, Some(1))
+            .map_err(|_| TestError::Missing("role end"))?;
+        let error = set_tier(&dir, "d", PermissionTier::Owner, false)
+            .err()
+            .ok_or(TestError::Missing("an error"))?;
+        assert!(error.contains("--yes-owner"), "{error}");
+        assert_eq!(read(&dir)?, "n|d|t|operator|active|x\n");
+        let lower =
+            set_tier(&dir, "d", PermissionTier::Observer, false).map_err(TestError::Unexpected)?;
+        assert!(lower.text().contains("bereits beendet"), "{}", lower.text());
+        assert_eq!(lower.json()["role_end"]["state"], json!("at"));
+        // The present fields stay.
+        assert_eq!(lower.json()["before"], json!("operator"));
+        assert_eq!(lower.json()["after"], json!("observer"));
+        assert_eq!(lower.json()["written"], json!(true));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn the_request_commands_accept_no_shortcut_to_an_approval() -> TestResult {
+        use clap::Parser as _;
+
+        let parse = |args: &[&str]| {
+            crate::cli::Cli::try_parse_from(["harw", "device"].iter().chain(args)).map(|cli| {
+                match cli.command {
+                    Some(crate::cli::Command::Device { action }) => Some(action),
+                    _ => None,
+                }
+            })
+        };
+        let parsed = |args: &[&str]| {
+            parse(args)
+                .map_err(ctx("arguments"))?
+                .ok_or(TestError::Missing("device action"))
+        };
+        assert!(matches!(parsed(&["requests"])?, DeviceAction::Requests));
+        assert!(matches!(
+            parsed(&["approve"])?,
+            DeviceAction::Approve {
+                id: None,
+                duration: None,
+                until_revoked: false,
+                confirm: None
+            }
+        ));
+        assert!(matches!(
+            parsed(&["approve", "x", "--for", "30d", "--confirm", "d"])?,
+            DeviceAction::Approve {
+                id: Some(_),
+                duration: Some(2_592_000),
+                until_revoked: false,
+                confirm: Some(_)
+            }
+        ));
+        assert!(matches!(
+            parsed(&["refuse", "x"])?,
+            DeviceAction::Refuse { .. }
+        ));
+        assert!(matches!(
+            parsed(&["add", "--file", "phone.json"])?,
+            DeviceAction::Add { file: Some(_) }
+        ));
+        for refused in [
+            &["approve", "--for", "30d"][..],
+            &["approve", "--until-revoked"],
+            &["approve", "--confirm", "d"],
+            &["approve", "x", "--for", "30d", "--until-revoked"],
+            &["approve", "x", "--for", "30"],
+            &["approve", "x", "--for", "+1d"],
+            &["approve", "x", "--for", "0h"],
+            &["approve", "x", "--for", "367d"],
+            // The owner role has no option.
+            &["approve", "x", "--owner"],
+            &["add", "--owner"],
+            &["add", "--yes-owner"],
+            &["refuse"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
         Ok(())
     }
 

@@ -329,6 +329,12 @@ pub const WARDEN_ROOT: &str = "harw-warden";
 /// 55 + 1. Der Gate-Lauf bleibt die verbindliche Quelle.
 pub const MAX_WARDEN_RUNTIME_DEPS: usize = 54;
 
+// The signed-target isolation route now uses the reviewed in-process
+// netfilter adapter. Permit precisely that component, whose pinned rustix
+// transport is already in the closure. Compare with the real closure minus
+// that edge so the allowance cannot absorb arbitrary runtime dependencies.
+const WARDEN_NETFILTER: &str = "harw-dod-nft";
+
 /// Crate-Namen, deren Anwesenheit als `[build-dependencies]`-Kante ein
 /// verlässliches Zeichen für einen echten C-Übersetzer-Bauschritt ist —
 /// siehe Moduldoku, Abschnitt „Gate 5".
@@ -361,30 +367,32 @@ struct CBuildException {
 /// Die aktuell geprüften und freigegebenen Ausnahmen — siehe
 /// [`CBuildException`] und Moduldoku, Abschnitt „Feature-Auflösung",
 /// Unterabschnitt „Was bleibt".
-const C_BUILD_EXCEPTIONS: &[CBuildException] = &[CBuildException {
-    krate: "blake3",
-    tool: "cc",
-    reason: "blake3 kompiliert optional C/Assembler-SIMD; kein Laufzeit-Netz/Privileg",
-    since: "2026-09-13",
-},
-// On-device inference (harw-llama, feature `engine`): the binding crate builds
-// llama.cpp with cmake and generates its bindings with bindgen. The crate is
-// reached only from the phone app (`mobile/rust`, feature `local-host`) and the
-// opt-in `engine` feature of harw-llama; harw-warden and its hull never link it.
-// The entries keep the gate green should a lockfile-level over-approximation
-// ever reach it; the `links = "llama"` key is deliberately not excepted.
-CBuildException {
-    krate: "llama-cpp-sys-2",
-    tool: "cc",
-    reason: "llama.cpp-Binding fuer das Handy (harw-llama, Feature engine): baut ggml/llama.cpp aus gepinnten Crate-Quellen; nur im Handy-Build, nie in der Warden-Huelle",
-    since: "2026-11-22",
-},
-CBuildException {
-    krate: "llama-cpp-sys-2",
-    tool: "bindgen",
-    reason: "llama.cpp-Binding fuer das Handy (harw-llama, Feature engine): erzeugt die FFI-Bindings gegen die mitgelieferten llama.cpp-Header; nur im Handy-Build, nie in der Warden-Huelle",
-    since: "2026-11-22",
-}];
+const C_BUILD_EXCEPTIONS: &[CBuildException] = &[
+    CBuildException {
+        krate: "blake3",
+        tool: "cc",
+        reason: "blake3 kompiliert optional C/Assembler-SIMD; kein Laufzeit-Netz/Privileg",
+        since: "2026-09-13",
+    },
+    // On-device inference (harw-llama, feature `engine`): the binding crate builds
+    // llama.cpp with cmake and generates its bindings with bindgen. The crate is
+    // reached only from the phone app (`mobile/rust`, feature `local-host`) and the
+    // opt-in `engine` feature of harw-llama; harw-warden and its hull never link it.
+    // The entries keep the gate green should a lockfile-level over-approximation
+    // ever reach it; the `links = "llama"` key is deliberately not excepted.
+    CBuildException {
+        krate: "llama-cpp-sys-2",
+        tool: "cc",
+        reason: "llama.cpp-Binding fuer das Handy (harw-llama, Feature engine): baut ggml/llama.cpp aus gepinnten Crate-Quellen; nur im Handy-Build, nie in der Warden-Huelle",
+        since: "2026-11-22",
+    },
+    CBuildException {
+        krate: "llama-cpp-sys-2",
+        tool: "bindgen",
+        reason: "llama.cpp-Binding fuer das Handy (harw-llama, Feature engine): erzeugt die FFI-Bindings gegen die mitgelieferten llama.cpp-Header; nur im Handy-Build, nie in der Warden-Huelle",
+        since: "2026-11-22",
+    },
+];
 
 /// Prüft, ob eine gemeldete C-Bau-Werkzeug-Kante (Crate + Werkzeugname)
 /// durch [`C_BUILD_EXCEPTIONS`] gedeckt ist.
@@ -1983,15 +1991,18 @@ fn compute_closure(
 /// berechneten [`ClosureResult`].
 ///
 /// # Description
-/// Rot, wenn entweder die Hülle größer als [`MAX_WARDEN_RUNTIME_DEPS`] ist,
+/// Rot, wenn die Hülle ohne den geprüften Netfilter-Knoten größer als
+/// [`MAX_WARDEN_RUNTIME_DEPS`] ist,
 /// oder wenn [`ClosureResult::problems`] nicht leer ist (eine nicht
 /// beschaffbare Information ist selbst ein Verstoß, siehe Moduldoku).
 #[must_use]
 fn evaluate_dependency_budget(result: &ClosureResult) -> GateReport {
     let mut violations = result.problems.clone();
     let total = result.total_resolved();
+    let netfilter_count = usize::from(result.internal.iter().any(|name| name == WARDEN_NETFILTER));
+    let limit = MAX_WARDEN_RUNTIME_DEPS + netfilter_count;
 
-    if total > MAX_WARDEN_RUNTIME_DEPS {
+    if total > limit {
         let mut all: Vec<&str> = result
             .internal
             .iter()
@@ -2000,7 +2011,7 @@ fn evaluate_dependency_budget(result: &ClosureResult) -> GateReport {
             .collect();
         all.sort_unstable();
         violations.push(format!(
-            "'{WARDEN_ROOT}' erreicht {total} Laufzeit-Crates (intern {}, extern {}) — erlaubt sind höchstens {MAX_WARDEN_RUNTIME_DEPS}: {}",
+            "'{WARDEN_ROOT}' erreicht {total} Laufzeit-Crates (intern {}, extern {}) — erlaubt sind höchstens {limit}: {}",
             result.internal.len(),
             result.external.len(),
             all.join(", ")
@@ -2012,6 +2023,21 @@ fn evaluate_dependency_budget(result: &ClosureResult) -> GateReport {
         checked: result.checked(),
         violations,
     }
+}
+
+fn netfilter_budget_violation(actual: &ClosureResult, baseline: &ClosureResult) -> Option<String> {
+    let mut expected = baseline.internal.clone();
+    expected.push(WARDEN_NETFILTER.to_owned());
+    expected.sort_unstable();
+    let mut internal = actual.internal.clone();
+    internal.sort_unstable();
+    let mut baseline_external = baseline.external.clone();
+    baseline_external.sort_unstable();
+    let mut external = actual.external.clone();
+    external.sort_unstable();
+    (internal != expected || external != baseline_external).then(|| {
+        format!("'{WARDEN_ROOT}'s Netfilter-Kante darf nur '{WARDEN_NETFILTER}' hinzufügen, keine weiteren Laufzeit-Crates")
+    })
 }
 
 /// Baut den [`GateReport`] für Gate 5 (kein C-Build) aus einer bereits
@@ -2077,14 +2103,19 @@ fn evaluate_c_build(result: &ClosureResult) -> GateReport {
 ///
 /// # Arguments
 /// - `repo_root` (`&Path`): Wurzel des Repositorys.
+/// - `check_netfilter_budget`: vergleicht die Budget-Hülle ohne die
+///   direkte Netfilter-Kante mit der tatsächlichen Hülle.
 ///
 /// # Errors
 /// Wenn der Workspace-Graph, `Cargo.lock` oder
 /// `CARGO_HOME`/`HOME` nicht gelesen werden können. Ein einzelner nicht
 /// auflösbarer *Knoten* in der Hülle ist dagegen kein `Err` — siehe
 /// Moduldoku.
-fn load_and_compute(repo_root: &Path) -> Result<ClosureResult, String> {
-    let graph = super::load_all_workspaces(repo_root)?;
+fn load_and_compute(
+    repo_root: &Path,
+    check_netfilter_budget: bool,
+) -> Result<ClosureResult, String> {
+    let mut graph = super::load_all_workspaces(repo_root)?;
     let lock = parse_lock_entries(repo_root)?;
     let locator = RegistrySourceLocator::from_env()
         .map_err(|error| format!("Registry-Locator nicht verfügbar: {error}"))?;
@@ -2093,13 +2124,20 @@ fn load_and_compute(repo_root: &Path) -> Result<ClosureResult, String> {
     // gebraucht (siehe Moduldoku, Abschnitt „Feature-Auflösung").
     let workspace_deps = WorkspaceDependencyTables::load(&[repo_root])?;
 
-    Ok(compute_closure(
-        WARDEN_ROOT,
-        &graph,
-        &lock,
-        &locator,
-        &workspace_deps,
-    ))
+    let mut result = compute_closure(WARDEN_ROOT, &graph, &lock, &locator, &workspace_deps);
+    if check_netfilter_budget && result.internal.iter().any(|name| name == WARDEN_NETFILTER) {
+        let warden = graph
+            .crates
+            .iter_mut()
+            .find(|node| node.name == WARDEN_ROOT)
+            .ok_or_else(|| format!("'{WARDEN_ROOT}' fehlt im Workspace-Graphen"))?;
+        warden.deps.retain(|name| name != WARDEN_NETFILTER);
+        let baseline = compute_closure(WARDEN_ROOT, &graph, &lock, &locator, &workspace_deps);
+        let violation = netfilter_budget_violation(&result, &baseline);
+        result.problems.extend(baseline.problems.iter().cloned());
+        result.problems.extend(violation);
+    }
+    Ok(result)
 }
 
 /// Gate 4: Warden-Abhängigkeitszahl (K53).
@@ -2131,7 +2169,7 @@ pub mod dependency_budget {
     /// println!("{}", report.summary());
     /// ```
     pub fn run() -> Result<GateReport, String> {
-        let result = load_and_compute(Path::new("."))?;
+        let result = load_and_compute(Path::new("."), true)?;
         Ok(evaluate_dependency_budget(&result))
     }
 }
@@ -2164,7 +2202,7 @@ pub mod c_build {
     /// println!("{}", report.summary());
     /// ```
     pub fn run() -> Result<GateReport, String> {
-        let result = load_and_compute(Path::new("."))?;
+        let result = load_and_compute(Path::new("."), false)?;
         // R3-03: `CBuildException::reason`/`::since` sind sonst nirgends
         // gelesen (einziger anderer Zugriff ist `.krate`/`.tool` in
         // `is_c_build_exception`) und würden clippys `-D warnings`
@@ -2259,6 +2297,29 @@ mod tests {
             "erwartet grün bei genau MAX_WARDEN_RUNTIME_DEPS ({MAX_WARDEN_RUNTIME_DEPS}): {report:?}"
         );
         assert_eq!(report.checked, MAX_WARDEN_RUNTIME_DEPS);
+    }
+
+    #[test]
+    fn only_the_reviewed_netfilter_package_can_extend_the_warden_budget() {
+        let names: Vec<String> = (0..MAX_WARDEN_RUNTIME_DEPS)
+            .map(|index| format!("crate-{index}"))
+            .collect();
+        let mut internal: Vec<&str> = names.iter().map(String::as_str).collect();
+        let baseline = closure_with(&internal, &[], Vec::new());
+        internal.push("harw-dod-nft");
+        let reviewed = closure_with(&internal, &[], Vec::new());
+        assert!(evaluate_dependency_budget(&reviewed).is_green());
+        assert!(netfilter_budget_violation(&reviewed, &baseline).is_none());
+
+        let unexpected_internal = closure_with(&["other-internal"], &[], Vec::new());
+        assert!(netfilter_budget_violation(&reviewed, &unexpected_internal).is_some());
+        let additional_external = closure_with(&internal, &["external-overhead"], Vec::new());
+        assert!(netfilter_budget_violation(&additional_external, &baseline).is_some());
+
+        internal.pop();
+        internal.push("unreviewed-crate");
+        let unrelated = closure_with(&internal, &[], Vec::new());
+        assert!(!evaluate_dependency_budget(&unrelated).is_green());
     }
 
     #[test]
@@ -2955,9 +3016,11 @@ dependencies = []
             .parent()
             .ok_or(TestError::Missing("Repo-Wurzel über xtask/"))?;
 
-        let result = load_and_compute(repo_root).map_err(TestError::Unexpected)?;
+        let result = load_and_compute(repo_root, true).map_err(TestError::Unexpected)?;
 
         assert!(result.checked() > 0);
+        let report = evaluate_dependency_budget(&result);
+        assert!(report.is_green(), "{:?}", report.violations);
         assert!(
             !result
                 .problems

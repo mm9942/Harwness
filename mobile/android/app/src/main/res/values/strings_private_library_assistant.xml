@@ -7,9 +7,11 @@
     <string name="private_library_assistant_description_missing">This item no longer has a saved description. Nothing was added.</string>
     <string name="private_library_assistant_draft_unavailable">The private Assistant draft is unavailable or too long. Nothing was added.</string>
     <string name="private_library_assistant_draft_heading">Description from my private Library (text only, no image):</string>
-    <string name="private_library_assistant_photo_intro">A photo can be attached to the private Assistant on this device. A saved description can also be added as text only.</string>
+    <string name="private_library_assistant_photo_intro">A photo can be attached to the private Assistant. A saved description can also be added as text only.</string>
     <string name="private_library_assistant_attach_photo">Attach photo to private Assistant</string>
     <string name="private_library_assistant_photo_consent">Attach “%1$s” to this draft? When you press Send, only your on-device vision model will see this photo. Nothing is uploaded.</string>
+    <string name="private_library_assistant_photo_consent_provider">Attach “%1$s” to this draft? This phone UIA answers through %2$s. When you send, this photo leaves your device and goes to %2$s together with your message. Harw asks you once more before that.</string>
+    <string name="private_library_assistant_photo_consent_open">Attach “%1$s” to this draft? It is not yet known which model will answer. If it is at a provider, the photo goes there only after you allow it when sending.</string>
     <string name="private_library_assistant_stage_photo">Attach to draft</string>
     <string name="private_library_assistant_photo_draft">Attached photo: %1$s</string>
     <string name="private_library_assistant_remove_photo">Remove photo</string>

@@ -14,9 +14,7 @@ use harw_node_transport::{
     OwnerProcessChannelBinding, PinnedPeers, SignFuture, SignerError, full_body,
     node_key_fingerprint, wrap_transcript,
 };
-use harw_protocol::methods::{
-    METHOD_DIRECT_OWNER_STATUS_FENCED, METHOD_RESERVE_OWNER_OBSERVATION,
-};
+use harw_protocol::methods::{METHOD_DIRECT_OWNER_STATUS_FENCED, METHOD_RESERVE_OWNER_OBSERVATION};
 use harw_protocol::owner_placement::{
     DirectOwnerStatusExpectation, FencedDirectOwnerStatus, OwnerObservationReservationId,
     OwnerObservationReservationReceipt, OwnerPlacementLookupId, OwnerPlacementLookupPair,
@@ -34,6 +32,11 @@ use tokio::time::Instant;
 
 use crate::conn::{Effect, bounded, upgrade_node};
 use crate::{ConnectOptions, NodeEndpoint, RemoteConnection};
+
+#[cfg(feature = "onion")]
+mod genesis;
+#[cfg(feature = "onion")]
+mod managed;
 
 const HUB_PAIR_PATH: &str = "/v1/hub/direct-owner-placement-pair";
 const MAX_HUB_REQUEST: usize = 512;
@@ -84,13 +87,14 @@ impl NodeSigner for MatchingLocalSigner {
             // Support the two existing NodeTransport signing profiles. This
             // verifies actual handshake output, not the caller's key label.
             if self.key.verify(&self.node, transcript, &signature).is_ok()
-                || wrap_transcript(transcript).is_ok_and(|wrapped| {
-                    self.key.verify(&self.node, &wrapped, &signature).is_ok()
-                })
+                || wrap_transcript(transcript)
+                    .is_ok_and(|wrapped| self.key.verify(&self.node, &wrapped, &signature).is_ok())
             {
                 Ok(signature)
             } else {
-                Err(SignerError::new("local node signature did not match its configured key"))
+                Err(SignerError::new(
+                    "local node signature did not match its configured key",
+                ))
             }
         })
     }
@@ -104,19 +108,24 @@ impl OwnerStatusDevice {
     /// # Errors
     /// Refuses an invalid local key description.
     pub fn from_enrolled_node(local: &LocalNode) -> Result<Self, PortError> {
-        let key_fingerprint = node_key_fingerprint(&local.identity.public_key)
-            .ok_or_else(unavailable)?;
+        let key_fingerprint =
+            node_key_fingerprint(&local.identity.public_key).ok_or_else(unavailable)?;
         let node = local.node_id().clone();
         let mut key = PinnedPeers::new();
-        key.pin_identity(&local.identity).map_err(|_| unavailable())?;
+        key.pin_identity(&local.identity)
+            .map_err(|_| unavailable())?;
         let signer = Arc::new(MatchingLocalSigner {
             delegate: Arc::clone(&local.signer),
             node: node.clone(),
             key,
         });
         Ok(Self {
-            local: LocalNode::new(local.identity.clone(), signer),
-            binding: DeviceBinding { node, key_fingerprint },
+            local: LocalNode::new(local.identity.clone(), signer)
+                .with_required_transport(local.required_transport()),
+            binding: DeviceBinding {
+                node,
+                key_fingerprint,
+            },
         })
     }
 
@@ -131,8 +140,14 @@ impl OwnerStatusDevice {
         options: &ClientOptions,
     ) -> Result<OwnerStatusHubLink, PortError> {
         let client = NodeTransportClient::connect_with(
-            endpoint.addr, &self.local, &endpoint.expected_node, verifier, options,
-        ).await.map_err(|_| transport_error())?;
+            endpoint.addr,
+            &self.local,
+            &endpoint.expected_node,
+            verifier,
+            options,
+        )
+        .await
+        .map_err(|_| transport_error())?;
         self.hub_link(client, &endpoint.expected_node)
     }
 
@@ -151,9 +166,10 @@ impl OwnerStatusDevice {
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let client = NodeTransportClient::connect_over(
-            io, &self.local, expected_hub, verifier, options,
-        ).await.map_err(|_| transport_error())?;
+        let client =
+            NodeTransportClient::connect_over(io, &self.local, expected_hub, verifier, options)
+                .await
+                .map_err(|_| transport_error())?;
         self.hub_link(client, expected_hub)
     }
 
@@ -171,14 +187,20 @@ impl OwnerStatusDevice {
         configure_owner_status(&mut options);
         let attempt = async {
             let client = NodeTransportClient::connect(
-                endpoint.addr, &self.local, &endpoint.expected_node, verifier,
-            ).await.map_err(|_| crate::RemoteError::Connect("owner authentication failed".into()))?;
+                endpoint.addr,
+                &self.local,
+                &endpoint.expected_node,
+                verifier,
+            )
+            .await
+            .map_err(|_| crate::RemoteError::Connect("owner authentication failed".into()))?;
             verified_channel(&client, &endpoint.expected_node)
                 .map_err(|_| crate::RemoteError::Connect("owner pin is not verified".into()))?;
             upgrade_node(client, &options).await
         };
         let connection = bounded(options.limits.hello_timeout, attempt)
-            .await.map_err(|_| transport_error())?;
+            .await
+            .map_err(|_| transport_error())?;
         self.owner_link(connection, endpoint.expected_node)
     }
 
@@ -201,14 +223,21 @@ impl OwnerStatusDevice {
         configure_owner_status(&mut options);
         let attempt = async {
             let client = NodeTransportClient::connect_over(
-                io, &self.local, expected_owner, verifier, transport,
-            ).await.map_err(|_| crate::RemoteError::Connect("owner authentication failed".into()))?;
+                io,
+                &self.local,
+                expected_owner,
+                verifier,
+                transport,
+            )
+            .await
+            .map_err(|_| crate::RemoteError::Connect("owner authentication failed".into()))?;
             verified_channel(&client, expected_owner)
                 .map_err(|_| crate::RemoteError::Connect("owner pin is not verified".into()))?;
             upgrade_node(client, &options).await
         };
         let connection = bounded(options.limits.hello_timeout, attempt)
-            .await.map_err(|_| transport_error())?;
+            .await
+            .map_err(|_| transport_error())?;
         self.owner_link(connection, expected_owner.clone())
     }
 
@@ -231,11 +260,27 @@ impl OwnerStatusDevice {
         connection: RemoteConnection,
         owner_node: NodeId,
     ) -> Result<FencedOwnerStatusLink, PortError> {
+        self.owner_link_with_feature(
+            connection,
+            owner_node,
+            features::DIRECT_OWNER_STATUS_FENCED_V1,
+        )
+    }
+
+    fn owner_link_with_feature(
+        &self,
+        connection: RemoteConnection,
+        owner_node: NodeId,
+        expected_feature: &str,
+    ) -> Result<FencedOwnerStatusLink, PortError> {
         let ack = connection.hello_ack();
         if ack.wire_minor < DIRECT_OWNER_STATUS_WIRE_MINOR
             || ack.host_epoch == 0
             || ack.granted != ClientCaps::OBSERVE
-            || !ack.features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_FENCED_V1)
+            || !ack
+                .features
+                .iter()
+                .any(|feature| feature == expected_feature)
         {
             return Err(unavailable());
         }
@@ -260,11 +305,14 @@ fn verified_channel(
     client: &NodeTransportClient,
     expected_peer: &NodeId,
 ) -> Result<OwnerProcessChannelBinding, PortError> {
-    client.owner_process_channel_binding().filter(|channel| {
-        channel.is_dialer()
-            && &channel.peer().node_id == expected_peer
-            && channel.verified_peer_key_fingerprint().is_some()
-    }).ok_or_else(unavailable)
+    client
+        .owner_process_channel_binding()
+        .filter(|channel| {
+            channel.is_dialer()
+                && &channel.peer().node_id == expected_peer
+                && channel.verified_peer_key_fingerprint().is_some()
+        })
+        .ok_or_else(unavailable)
 }
 
 /// Authenticated, non-upgraded link to one configured Root Hub.
@@ -299,14 +347,18 @@ struct HubPairResponse {
 }
 
 fn valid_hub_id(value: &str) -> bool {
-    !value.trim().is_empty() && value.len() <= MAX_HUB_ID
-        && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= MAX_HUB_ID && !value.chars().any(char::is_control)
 }
 
-fn response_json_length(headers: &http::HeaderMap) -> Result<usize, PortError> {
+fn response_json_length(
+    headers: &http::HeaderMap,
+    max_response: usize,
+) -> Result<usize, PortError> {
     let types = headers.get_all(header::CONTENT_TYPE);
     let mut types = types.iter();
-    if !types.next().is_some_and(|value| value.as_bytes() == b"application/json")
+    if !types
+        .next()
+        .is_some_and(|value| value.as_bytes() == b"application/json")
         || types.next().is_some()
         || headers.contains_key(header::CONTENT_ENCODING)
         || headers.contains_key(header::TRANSFER_ENCODING)
@@ -315,13 +367,16 @@ fn response_json_length(headers: &http::HeaderMap) -> Result<usize, PortError> {
     }
     let lengths = headers.get_all(header::CONTENT_LENGTH);
     let mut lengths = lengths.iter();
-    let raw = lengths.next().and_then(|value| value.to_str().ok())
+    let raw = lengths
+        .next()
+        .and_then(|value| value.to_str().ok())
         .ok_or_else(invalid_response)?;
     if lengths.next().is_some() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid_response());
     }
-    raw.parse::<usize>().ok()
-        .filter(|length| (1..=MAX_HUB_RESPONSE).contains(length))
+    raw.parse::<usize>()
+        .ok()
+        .filter(|length| (1..=max_response).contains(length))
         .ok_or_else(invalid_response)
 }
 
@@ -342,11 +397,41 @@ impl OwnerStatusHubLink {
             version: 2,
             session,
             reservation: reservation.as_bytes(),
-        }).map_err(|_| invalid_response())?;
-        if body.len() > MAX_HUB_REQUEST {
+        })
+        .map_err(|_| invalid_response())?;
+        let response: HubPairResponse = self
+            .exchange_pair(
+                HUB_PAIR_PATH,
+                body,
+                MAX_HUB_REQUEST,
+                MAX_HUB_RESPONSE,
+                deadline,
+            )
+            .await?;
+        if response.schema != "harw.owner-placement-pair"
+            || response.version != 2
+            || &response.reservation != reservation.as_bytes()
+            || &response.session != session
+            || !valid_hub_id(response.node.as_str())
+        {
+            return Err(invalid_response());
+        }
+        Ok(response)
+    }
+
+    async fn exchange_pair<T: serde::de::DeserializeOwned>(
+        &mut self,
+        path: &'static str,
+        body: Vec<u8>,
+        max_request: usize,
+        max_response: usize,
+        deadline: Instant,
+    ) -> Result<T, PortError> {
+        if !self.usable || Instant::now() >= deadline || body.len() > max_request {
             return Err(unavailable());
         }
-        let request = Request::post(HUB_PAIR_PATH)
+        self.require_live()?;
+        let request = Request::post(path)
             .header(header::HOST, "localhost")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, body.len().to_string())
@@ -356,41 +441,51 @@ impl OwnerStatusHubLink {
         // Cancellation does not demonstrate that the request did not reach
         // the Hub. Retire this client link rather than replaying the fetch.
         self.usable = false;
-        let response = tokio::time::timeout_at(deadline.min(Instant::now() + HUB_DEADLINE), async {
-            let response = self.client.send_request(request).await.map_err(|_| transport_error())?;
-            if response.status() != StatusCode::OK {
-                return Err(unavailable());
-            }
-            let length = response_json_length(response.headers())?;
+        let response =
+            tokio::time::timeout_at(deadline.min(Instant::now() + HUB_DEADLINE), async {
+                let response = self
+                    .client
+                    .send_request(request)
+                    .await
+                    .map_err(|_| transport_error())?;
+                if response.status() != StatusCode::OK {
+                    return Err(unavailable());
+                }
+                let length = response_json_length(response.headers(), max_response)?;
 
-            let mut body = response.into_body();
-            let mut bytes = Vec::with_capacity(length);
-            while let Some(frame) = body.frame().await {
-                let data = frame.map_err(|_| transport_error())?
-                    .into_data().map_err(|_| invalid_response())?;
-                if data.len() > length - bytes.len() {
+                let mut body = response.into_body();
+                let mut bytes = Vec::with_capacity(length);
+                while let Some(frame) = body.frame().await {
+                    let data = frame
+                        .map_err(|_| transport_error())?
+                        .into_data()
+                        .map_err(|_| invalid_response())?;
+                    if data.len() > length - bytes.len() {
+                        return Err(invalid_response());
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+                if bytes.len() != length {
                     return Err(invalid_response());
                 }
-                bytes.extend_from_slice(&data);
-            }
-            if bytes.len() != length {
-                return Err(invalid_response());
-            }
-            serde_json::from_slice::<HubPairResponse>(&bytes).map_err(|_| invalid_response())
-        }).await.map_err(|_| transport_error())??;
+                serde_json::from_slice::<T>(&bytes).map_err(|_| invalid_response())
+            })
+            .await
+            .map_err(|_| transport_error())??;
         self.require_live()?;
-
-        if response.schema != "harw.owner-placement-pair" || response.version != 2
-            || &response.reservation != reservation.as_bytes()
-            || &response.session != session || !valid_hub_id(response.node.as_str())
-        {
-            return Err(invalid_response());
-        }
         Ok(response)
     }
 
-    fn require_live(&self) -> Result<(), PortError> {
-        let current = self.client.owner_process_channel_binding().ok_or_else(transport_error)?;
+    /// Confirm the original Hub channel is still bound before reserving
+    /// a status read on a separately established Owner link.
+    ///
+    /// # Errors
+    /// Returns a transport error if the channel ended or its binding changed.
+    pub fn require_live(&self) -> Result<(), PortError> {
+        let current = self
+            .client
+            .owner_process_channel_binding()
+            .ok_or_else(transport_error)?;
         if !self.channel.same_live_channel(&current) {
             return Err(transport_error());
         }
@@ -424,30 +519,42 @@ impl FencedOwnerStatusLink {
         }
         self.require_live()?;
         let deadline = Instant::now() + RESERVATION_LIFETIME;
-        let params = SessionRef { session_id: session };
+        let params = SessionRef {
+            session_id: session,
+        };
         // Keep this link retired until a definitive result. In particular,
         // dropping the reservation does not permit replacing it on this link.
         self.usable = false;
-        let result = tokio::time::timeout(OWNER_DEADLINE, self.connection.call::<_, OwnerObservationReservationReceipt>(
-            METHOD_RESERVE_OWNER_OBSERVATION, &params, Effect::None,
-        )).await.map_err(|_| transport_error())?;
+        let result = tokio::time::timeout(
+            OWNER_DEADLINE,
+            self.connection
+                .call::<_, OwnerObservationReservationReceipt>(
+                    METHOD_RESERVE_OWNER_OBSERVATION,
+                    &params,
+                    Effect::None,
+                ),
+        )
+        .await
+        .map_err(|_| transport_error())?;
         self.require_live()?;
         let receipt = owner_rpc_result(result, &mut self.usable)?;
         let reservation = receipt.into_id().ok_or_else(invalid_response)?;
         Ok(ReservedOwnerStatus {
-            owner: self, session: params.session_id, reservation, deadline,
+            owner: self,
+            session: params.session_id,
+            reservation,
+            deadline,
         })
     }
 
     fn require_live(&self) -> Result<(), PortError> {
-        self.connection.require_live().map_err(|_| transport_error())
+        self.connection
+            .require_live()
+            .map_err(|_| transport_error())
     }
 }
 
-fn owner_rpc_result<T>(
-    result: Result<T, PortError>,
-    usable: &mut bool,
-) -> Result<T, PortError> {
+fn owner_rpc_result<T>(result: Result<T, PortError>, usable: &mut bool) -> Result<T, PortError> {
     match result {
         Ok(value) => Ok(value),
         Err(PortError::Denied(_) | PortError::NotFound | PortError::Busy(_)) => {
@@ -479,8 +586,16 @@ impl ReservedOwnerStatus<'_> {
     /// # Errors
     /// Refuses different devices, dead or mismatched peers, expiry, and
     /// malformed, denied or indeterminate results without a fallback.
-    pub async fn read(self, hub: &mut OwnerStatusHubLink) -> Result<OwnerObservationStatus, PortError> {
-        let Self { owner, session, reservation, deadline } = self;
+    pub async fn read(
+        self,
+        hub: &mut OwnerStatusHubLink,
+    ) -> Result<OwnerObservationStatus, PortError> {
+        let Self {
+            owner,
+            session,
+            reservation,
+            deadline,
+        } = self;
         if owner.device != hub.device || Instant::now() >= deadline {
             return Err(unavailable());
         }
@@ -496,24 +611,40 @@ impl ReservedOwnerStatus<'_> {
         {
             return Err(unavailable());
         }
-        let before = OwnerPlacementLookupId::from_bytes(response.before)
-            .ok_or_else(invalid_response)?;
-        let after = OwnerPlacementLookupId::from_bytes(response.after)
-            .ok_or_else(invalid_response)?;
+        let before =
+            OwnerPlacementLookupId::from_bytes(response.before).ok_or_else(invalid_response)?;
+        let after =
+            OwnerPlacementLookupId::from_bytes(response.after).ok_or_else(invalid_response)?;
         let pair = OwnerPlacementLookupPair::new(before, after).ok_or_else(invalid_response)?;
-        let wire = FencedDirectOwnerStatus::new(DirectOwnerStatusExpectation {
+        let expected = DirectOwnerStatusExpectation {
             session_id: session,
             owner_instance: response.instance,
             placement_generation: response.generation,
             owner_epoch: response.owner_epoch,
-        }, pair, reservation).ok_or_else(invalid_response)?;
+        };
+        Self::finish(owner, hub, expected, pair, reservation, deadline).await
+    }
 
+    async fn finish(
+        owner: &mut FencedOwnerStatusLink,
+        hub: &mut OwnerStatusHubLink,
+        expected: DirectOwnerStatusExpectation,
+        pair: OwnerPlacementLookupPair,
+        reservation: OwnerObservationReservationId,
+        deadline: Instant,
+    ) -> Result<OwnerObservationStatus, PortError> {
+        let wire = FencedDirectOwnerStatus::new(expected, pair, reservation)
+            .ok_or_else(invalid_response)?;
         let result = tokio::time::timeout_at(
             deadline.min(Instant::now() + OWNER_DEADLINE),
             owner.connection.call::<_, OwnerObservationStatus>(
-                METHOD_DIRECT_OWNER_STATUS_FENCED, &wire, Effect::None,
+                METHOD_DIRECT_OWNER_STATUS_FENCED,
+                &wire,
+                Effect::None,
             ),
-        ).await.map_err(|_| transport_error())?;
+        )
+        .await
+        .map_err(|_| transport_error())?;
         owner.require_live()?;
         hub.require_live()?;
         if Instant::now() >= deadline {

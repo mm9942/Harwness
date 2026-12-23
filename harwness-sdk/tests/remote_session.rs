@@ -18,11 +18,12 @@ use harw_session_host::driver::{
 use harw_session_host::replay::MemoryTranscripts;
 use harw_session_host::{HostConfig, SessionHost};
 use harw_types::{
-    ApprovalId, ItemId, ReviewDecision, RiskLevel, SessionId, ThreadId, TurnId, WorkId,
+    ApprovalId, ItemId, PermissionTier, ReviewDecision, RiskLevel, SessionId, ThreadId, TurnId,
+    WorkId,
 };
 use harwness_sdk::prelude::*;
 use harwness_sdk::serde_json::{self, Value};
-use harwness_sdk::{ApprovalRequest, RemoteHarwness};
+use harwness_sdk::{ApprovalRequest, ReasoningEffort, RemoteCallErrorKind, RemoteHarwness};
 use tokio::sync::watch;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -30,6 +31,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct Driver {
     approvals: Arc<MemoryApprovals>,
     turn: AtomicU32,
+    settings: Arc<Mutex<Vec<Setting>>>,
 }
 
 impl Driver {
@@ -111,7 +113,10 @@ impl TurnDriver for Driver {
         })
     }
 
-    fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+    fn apply_setting(&self, _: &SessionId, setting: Setting) -> DriverFuture<'_, ()> {
+        if let Ok(mut all) = self.settings.lock() {
+            all.push(setting);
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -123,31 +128,43 @@ impl TurnDriver for Driver {
 struct Daemon {
     _dir: tempfile::TempDir,
     socket: std::path::PathBuf,
+    settings: Arc<Mutex<Vec<Setting>>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<(), DaemonError>>,
 }
 
 async fn start() -> TestResult<Daemon> {
+    start_with(PermissionTier::Operator).await
+}
+
+/// Like [`start`], with an explicit tier for the served uid. Only `Maintainer`
+/// and `Owner` carry the `control` capability.
+async fn start_with(tier: PermissionTier) -> TestResult<Daemon> {
     let dir = tempfile::tempdir()?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
     let uid = std::fs::metadata(dir.path())?.uid();
     let socket = dir.path().join("session.sock");
     let approvals = Arc::new(MemoryApprovals::new());
+    let settings = Arc::new(Mutex::new(Vec::new()));
     let host = SessionHost::open(
         HostConfig::new(dir.path().join("state")),
         Arc::new(Driver {
             approvals: Arc::clone(&approvals),
             turn: AtomicU32::new(0),
+            settings: Arc::clone(&settings),
         }),
         Arc::new(MemoryTranscripts::new()),
         approvals,
     )?;
-    let server = UdsServer::bind(UdsConfig::new(&socket, uid)).await?;
+    let mut config = UdsConfig::new(&socket, uid);
+    config.tier = tier;
+    let server = UdsServer::bind(config).await?;
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(server.run(host, rx));
     Ok(Daemon {
         _dir: dir,
         socket,
+        settings,
         shutdown,
         task,
     })
@@ -199,9 +216,15 @@ async fn send_runs_a_turn_through_an_approval_and_reports_it() -> TestResult {
     assert_eq!(report.text.as_deref(), Some("answer 1"));
     assert_eq!(report.approvals, 1);
     assert_eq!(&report.session_id, session.id());
+    let session_ref = session.session_ref();
+    assert_eq!(report.remote_session(), Some(&session_ref));
+    assert!(session_ref.source().is_local());
+    assert_eq!(session_ref.source().node_id(), None);
+    assert_eq!(session_ref.source().key_fingerprint(), None);
 
     let asked = seen.lock().map_err(|e| e.to_string())?.clone();
     assert_eq!(asked.len(), 1, "the handler is asked once");
+    assert_eq!(asked[0].remote_session(), Some(&session_ref));
     assert_eq!(asked[0].tool, "shell");
     assert_eq!(asked[0].arguments, serde_json::json!({ "cmd": "ls" }));
     assert_eq!(
@@ -223,6 +246,12 @@ async fn send_runs_a_turn_through_an_approval_and_reports_it() -> TestResult {
         "the answer is reported as a final message"
     );
     assert!(events.last().is_some_and(SdkEvent::is_root_finish));
+    assert!(
+        events
+            .iter()
+            .filter_map(SdkEvent::source)
+            .all(|event_source| event_source.remote_source() == Some(harwness.source()))
+    );
     daemon.stop().await;
     Ok(())
 }
@@ -286,6 +315,10 @@ async fn a_second_client_can_attach_later_and_send_on_the_same_session() -> Test
         .turn_timeout(Duration::from_secs(10))
         .connect()
         .await?;
+    assert_eq!(
+        second.attach_ref(&a.session_ref()).await.unwrap_err(),
+        SdkError::ForeignSessionSource,
+    );
     let mut b = second.attach(a.id()).await?;
     let report_b = b.send("two").await?;
     assert_eq!(
@@ -332,5 +365,81 @@ async fn connecting_without_a_socket_or_to_nothing_fails_clearly() -> TestResult
         .await;
     assert!(matches!(gone, Err(SdkError::Session { .. })), "{gone:?}");
     let _: Option<Value> = None;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_reach_the_driver_with_their_wire_values() -> TestResult {
+    let daemon = start_with(PermissionTier::Owner).await?;
+    let harwness = RemoteHarwness::builder()
+        .socket(daemon.socket.clone())
+        .connect()
+        .await?;
+    let session = harwness.create_session(None).await?;
+    // Spawning also checks that the setters do not borrow the session.
+    tokio::spawn(session.set_mode(Mode::Plan)).await??;
+    tokio::spawn(session.set_model("  example-model ")).await??;
+    tokio::spawn(session.set_effort(ReasoningEffort::High)).await??;
+    assert!(matches!(
+        session.set_model("two\nlines").await,
+        Err(SdkError::InvalidInput { .. })
+    ));
+    let applied = daemon.settings.lock().map_err(|e| e.to_string())?.clone();
+    assert_eq!(
+        applied,
+        vec![
+            Setting::Mode("plan".to_owned()),
+            Setting::Model("example-model".to_owned()),
+            Setting::Effort("high".to_owned()),
+        ]
+    );
+    daemon.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_without_authority_are_refused_before_the_host() -> TestResult {
+    // The default operator tier has no `control` capability.
+    let daemon = start().await?;
+    let harwness = RemoteHarwness::builder()
+        .socket(daemon.socket.clone())
+        .connect()
+        .await?;
+    let session = harwness.create_session(None).await?;
+    let reference = session.session_ref();
+    assert_eq!(
+        session.set_mode(Mode::Plan).await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    );
+    assert!(daemon.settings.lock().map_err(|e| e.to_string())?.is_empty());
+    assert!(matches!(
+        harwness.rename_session_v1(&reference, "renamed").await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    ));
+    assert_eq!(
+        harwness.move_session_v1(&reference, "project").await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    );
+
+    let second = RemoteHarwness::builder()
+        .socket(daemon.socket.clone())
+        .with_session_management()
+        .connect()
+        .await?;
+    assert!(matches!(
+        second.rename_session_v1(&reference, "renamed").await,
+        Err(SdkError::ForeignSessionSource)
+    ));
+    assert_eq!(
+        second.move_session_v1(&reference, "project").await,
+        Err(SdkError::ForeignSessionSource)
+    );
+    // This host has no profile share, so it grants no project assignment.
+    let own = second.attach(session.id()).await?.session_ref();
+    assert_eq!(
+        second.move_session_v1(&own, "project").await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    );
+    daemon.stop().await;
     Ok(())
 }

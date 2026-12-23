@@ -468,6 +468,10 @@ fn remove_files_if_present(paths: &[PathBuf]) -> Result<(), ServiceError> {
 /// `spec.exec`), `WorkingDirectory`, optionalen `EnvironmentVariables`,
 /// `KeepAlive` (true) und `RunAtLoad` (true).
 ///
+/// `StandardOutPath` und `StandardErrorPath` fehlen absichtlich: launchd
+/// kennt weder Rotation noch eine Ratengrenze, eine solche Datei wüchse
+/// unbegrenzt.
+///
 /// # Arguments
 /// - `spec` (`&ServiceSpec`): Dienstbeschreibung.
 ///
@@ -574,6 +578,12 @@ mod tests {
         let plist = render_launchd_plist(&spec());
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<key>KeepAlive</key>"));
+    }
+
+    #[test]
+    fn test_render_unit_names_no_unbounded_log_file() {
+        let plist = render_launchd_plist(&spec());
+        assert!(!plist.contains("StandardOutPath") && !plist.contains("StandardErrorPath"));
     }
 
     #[test]

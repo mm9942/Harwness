@@ -12,15 +12,19 @@
 //! Deutsche `String`-Fehler ohne Geheimnisse.
 
 mod account;
-mod audit;
-mod enroll;
+pub(crate) mod audit;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) mod child_info_journal;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) mod endpoint_credentials;
+pub(crate) mod enroll;
 pub(crate) mod membership;
 mod totp;
 mod web;
 
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use harw_config::{AdminSection, ResolvedConfig};
 use secrecy::SecretString;
@@ -48,28 +52,168 @@ pub(crate) fn run(g: &GlobalArgs, action: AdminAction) -> Result<(), String> {
         AdminAction::Status => status(&home, &config),
         AdminAction::Serve => web::serve(&home, &config),
         AdminAction::Membership { action } => membership::run(&home, action),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::ChildInfoJournal { options } => options.run(),
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::EndpointCredentials { options } => options.run(),
         AdminAction::OnionRotate { yes } => onion_rotate(&home, &config, yes),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionLocatorAuthorities { options } => options.run().map_err(str::to_owned),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionRollover { options } => options.run().map_err(str::to_owned),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        AdminAction::OnionManagedIdentity { options } => {
+            options.run(&home, &config).map_err(str::to_owned)
+        }
+        AdminAction::OnionClientIdentity {
+            agent_tools,
+            operation,
+        } => {
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                use crate::cli::ClientOnionIdentityOperation as Action;
+                use crate::onion_identity::client::{Operation, Service, prepare};
+                let action = match operation {
+                    Action::Provision if agent_tools => {
+                        return Err(
+                            "Provisionierung ist nur für den Client-Dienst verfügbar.".into()
+                        );
+                    }
+                    Action::Provision => Operation::Provision,
+                    Action::Backup => Operation::Backup,
+                    Action::Restore => Operation::Restore,
+                    Action::Migrate => Operation::Migrate,
+                };
+                let remote = crate::session_serve_remote::remote_state_dir(&home)?;
+                if agent_tools {
+                    #[cfg(feature = "onion-agent-tools")]
+                    return crate::session_serve_remote::agent_tools::legacy_identity(
+                        &remote, &config, action,
+                    );
+                    #[cfg(not(feature = "onion-agent-tools"))]
+                    return Err("Diese Sicherung benötigt die R18-Agent-Tools.".into());
+                }
+                #[cfg(target_os = "linux")]
+                let _fence =
+                    crate::onion_identity::publication_fence::ClientPublicationFence::legacy(
+                        &remote,
+                    )?;
+                let dir = client_onion_dir(&home, &config)?;
+                let authority = client_authority(&config)?;
+                let pin = prepare(&home, &dir, &authority, Service::Client, action)?;
+                println!(
+                    "Client-Onion-Identität geprüft. Generation {}",
+                    pin.generation.get()
+                );
+                Ok(())
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            {
+                let _ = (agent_tools, operation);
+                Err(
+                    "Die Client-Onion-Identität benötigt einen Build mit Onion-Unterstützung."
+                        .into(),
+                )
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        AdminAction::OnionInternalRecipient {
+            config: file,
+            operation,
+        } => crate::onion_rollover::internal::recipient::run(&config, &file, operation),
+        AdminAction::OnionInternalIdentity {
+            config: file,
+            operation,
+        } => {
+            #[cfg(all(unix, feature = "onion"))]
+            {
+                crate::onion_internal::identity(
+                    &home,
+                    &config,
+                    &file,
+                    &client_onion_dir(&home, &config)?,
+                    operation,
+                )
+            }
+            #[cfg(not(all(unix, feature = "onion")))]
+            {
+                let _ = (file, operation);
+                Err(
+                    "Die interne Onion-Identität benötigt einen Build mit Onion-Unterstützung."
+                        .into(),
+                )
+            }
+        }
     }
 }
 
-fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
+fn client_onion_dir(home: &Path, config: &ResolvedConfig) -> Result<PathBuf, String> {
     let remote_dir = crate::session_serve_remote::remote_state_dir(home)?;
-    let state_dir = remote_dir.parent().map(Path::to_path_buf).unwrap_or(remote_dir);
-    let onion_dir = config
+    let state_dir = remote_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(remote_dir);
+    Ok(config
         .harness
         .session_listener
         .onion_dir
         .as_ref()
-        .map_or_else(|| state_dir.join(crate::session_listener::ONION_DIR), std::path::PathBuf::from);
+        .map_or_else(
+            || state_dir.join(crate::session_listener::ONION_DIR),
+            PathBuf::from,
+        ))
+}
+
+#[cfg(all(unix, feature = "onion"))]
+pub(crate) fn client_authority(
+    config: &ResolvedConfig,
+) -> Result<crate::onion_identity::sealed::Authority, String> {
+    let node = config
+        .harness
+        .session_listener
+        .node_id
+        .as_deref()
+        .and_then(|raw| harw_types::NodeId::try_from_str(raw).ok())
+        .ok_or("Ungültige Node-ID für die Client-Onion-Identität.")?;
+    crate::onion_identity::sealed::Authority::resolve(
+        config,
+        crate::session_listener::NODE_IDENTITY_NAMESPACE,
+        &node,
+    )
+}
+
+fn onion_rotate(home: &Path, config: &ResolvedConfig, yes: bool) -> Result<(), String> {
+    let onion_dir = client_onion_dir(home, config)?;
     if !yes {
-        println!("Das ändert die .onion-Adresse dauerhaft. Alle Geräte müssen danach einmal direkt neu verbunden werden.");
-        println!("Zum Ausführen: harw admin onion-rotate --yes   (Onion-Ordner: {})", onion_dir.display());
+        println!(
+            "Das ändert die .onion-Adresse dauerhaft. Alle Geräte müssen danach einmal direkt neu verbunden werden."
+        );
+        println!(
+            "Zum Ausführen: harw admin onion-rotate --yes   (Onion-Ordner: {})",
+            onion_dir.display()
+        );
         return Ok(());
     }
-    let retired = crate::onion_identity::rotate(&onion_dir)?;
-    println!("Onion-Identität zurückgesetzt. Alter Schlüssel: {}", retired.display());
-    println!("Starte das Gateway neu (systemctl --user restart harw-gateway.service); die neue Adresse steht danach in {}/locator.", onion_dir.display());
-    Ok(())
+    #[cfg(all(unix, feature = "onion"))]
+    {
+        #[cfg(target_os = "linux")]
+        let _fence = crate::onion_identity::publication_fence::ClientPublicationFence::legacy(
+            &crate::session_serve_remote::remote_state_dir(home)?,
+        )?;
+        let retired =
+            crate::onion_identity::client::retire(home, &onion_dir, &client_authority(config)?)?;
+        println!(
+            "Onion-Identität stillgelegt. Verschlüsselte Sicherung unter {}",
+            retired.display()
+        );
+        println!(
+            "Starte das Gateway neu. Die neue Adresse steht danach in {}/locator.",
+            onion_dir.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(all(unix, feature = "onion")))]
+    Err("Die Rotation benötigt einen Build mit Onion-Unterstützung.".into())
 }
 
 fn load_config(home: &Path) -> Result<ResolvedConfig, String> {
@@ -88,7 +232,8 @@ pub(crate) fn public_base(admin: &AdminSection) -> Result<Option<String>, String
         return Ok(None);
     };
     let value = raw.trim().trim_end_matches('/');
-    let bad = || "[admin] public_url muss https://host[:port] sein (http nur für Loopback)".to_owned();
+    let bad =
+        || "[admin] public_url muss https://host[:port] sein (http nur für Loopback)".to_owned();
     if value.is_empty()
         || value.len() > 256
         || !value.bytes().all(|b| b.is_ascii_graphic())
@@ -181,8 +326,17 @@ fn init(home: &Path, config: &ResolvedConfig) -> Result<(), String> {
     drop(password);
     let mut account = Account::new(username, email, hash);
     account.save(home)?;
-    audit::record(home, "admin_init", "cli", serde_json::json!({ "user": account.username }));
-    println!("Admin-Konto '{}' angelegt ({}).", account.username, Account::path(home).display());
+    audit::record(
+        home,
+        "admin_init",
+        "cli",
+        serde_json::json!({ "user": account.username }),
+    );
+    println!(
+        "Admin-Konto '{}' angelegt ({}).",
+        account.username,
+        Account::path(home).display()
+    );
     let answer = prompt_line("TOTP (Zwei-Faktor) jetzt einrichten? [J/n]: ")?;
     if !answer.eq_ignore_ascii_case("n") {
         setup_totp(home, config, &mut account)?;
@@ -203,9 +357,16 @@ fn passwd(home: &Path) -> Result<(), String> {
     drop(password);
     account.clear_failures();
     account.save(home)?;
-    audit::record(home, "admin_passwd", "cli", serde_json::json!({ "user": account.username }));
+    audit::record(
+        home,
+        "admin_passwd",
+        "cli",
+        serde_json::json!({ "user": account.username }),
+    );
     println!("Passwort geändert; Fehlversuche und Sperre zurückgesetzt.");
-    println!("Hinweis: laufende Web-Sitzungen enden spätestens mit ihrer Lebensdauer; `harw admin serve` neu starten beendet sie sofort.");
+    println!(
+        "Hinweis: laufende Web-Sitzungen enden spätestens mit ihrer Lebensdauer; `harw admin serve` neu starten beendet sie sofort."
+    );
     Ok(())
 }
 
@@ -251,7 +412,10 @@ fn setup_totp(home: &Path, config: &ResolvedConfig, account: &mut Account) -> Re
         println!("{qr}");
     }
     println!("otpauth-URI: {}", uri.as_str());
-    println!("Manuell: Schlüssel {} (SHA1, 6 Stellen, 30 s)", totp::base32(&secret));
+    println!(
+        "Manuell: Schlüssel {} (SHA1, 6 Stellen, 30 s)",
+        totp::base32(&secret)
+    );
     let code = prompt_line("Aktuellen 6-stelligen Code zur Bestätigung eingeben: ")?;
     let step = totp::verify(&secret, &code, account::now_unix(), 0)
         .ok_or_else(|| "Code falsch; TOTP wurde nicht aktiviert.".to_owned())?;
@@ -268,7 +432,10 @@ fn setup_totp(home: &Path, config: &ResolvedConfig, account: &mut Account) -> Re
             // Rueckfall: Der Secret-Store (z. B. AuthHub-Schluessel) ist nicht nutzbar.
             // Das Geheimnis liegt dann in einer eigenen Datei, nur fuer den Besitzer lesbar
             // (wie bei Linux-PAM-TOTP), im selben Verzeichnis wie das Passwort-Hash-Konto.
-            eprintln!("Hinweis: Secret-Store nicht nutzbar ({error}); TOTP-Geheimnis wird in {} abgelegt.", account::admin_dir(home).join(TOTP_SEED_FILE).display());
+            eprintln!(
+                "Hinweis: Secret-Store nicht nutzbar ({error}); TOTP-Geheimnis wird in {} abgelegt.",
+                account::admin_dir(home).join(TOTP_SEED_FILE).display()
+            );
             account::ensure_admin_dir(home)?;
             account::write_private_atomic(
                 &account::admin_dir(home).join(TOTP_SEED_FILE),
@@ -285,7 +452,11 @@ fn setup_totp(home: &Path, config: &ResolvedConfig, account: &mut Account) -> Re
     audit::record(home, "admin_totp_enabled", "cli", serde_json::json!({}));
     println!(
         "TOTP aktiviert ({}).",
-        if in_store { "Geheimnis versiegelt im Secret-Store" } else { "Geheimnis in Datei mit Modus 0600" }
+        if in_store {
+            "Geheimnis versiegelt im Secret-Store"
+        } else {
+            "Geheimnis in Datei mit Modus 0600"
+        }
     );
     Ok(())
 }
@@ -300,7 +471,11 @@ fn mode_text(path: &Path) -> String {
         };
     }
     #[allow(unreachable_code)]
-    if path.exists() { "vorhanden".to_owned() } else { "nicht vorhanden".to_owned() }
+    if path.exists() {
+        "vorhanden".to_owned()
+    } else {
+        "nicht vorhanden".to_owned()
+    }
 }
 
 fn status(home: &Path, config: &ResolvedConfig) -> Result<(), String> {
@@ -310,30 +485,43 @@ fn status(home: &Path, config: &ResolvedConfig) -> Result<(), String> {
         Some(account) => {
             let now = account::now_unix();
             println!("Admin-Konto: {} <{}>", account.username, account.email);
-            println!("  TOTP:           {}", if account.totp_secret_ref.is_some() { "aktiv" } else { "aus" });
+            println!(
+                "  TOTP:           {}",
+                if account.totp_secret_ref.is_some() {
+                    "aktiv"
+                } else {
+                    "aus"
+                }
+            );
             println!("  Fehlversuche:   {}", account.failed_count);
             if account.is_locked(now) {
                 println!("  Gesperrt noch:  {} s", account.locked_until - now);
             }
-            println!("  Datei:          {} ({})", Account::path(home).display(), mode_text(&Account::path(home)));
+            println!(
+                "  Datei:          {} ({})",
+                Account::path(home).display(),
+                mode_text(&Account::path(home))
+            );
         }
     }
-    println!("Audit-Log:       {} ({})", audit::path(home).display(), mode_text(&audit::path(home)));
+    println!(
+        "Audit-Log:       {} ({})",
+        audit::path(home).display(),
+        mode_text(&audit::path(home))
+    );
     println!("Webdienst:       listen = {}", admin.listen);
     match admin.listen.parse::<SocketAddr>() {
         Ok(addr) if addr.ip().is_loopback() => {}
-        _ => println!("  Warnung: [admin] listen ist keine Loopback-Adresse; `harw admin serve` startet so nicht."),
+        _ => println!(
+            "  Warnung: [admin] listen ist keine Loopback-Adresse; `harw admin serve` startet so nicht."
+        ),
     }
     for line in address_lines(admin) {
         println!("{line}");
     }
     println!(
-        "Gateway-Neustart nach Freigabe: {}",
-        if admin.restart_gateway {
-            format!("ja (systemctl --user restart {})", admin.gateway_unit)
-        } else {
-            "nein (manuell nötig)".to_owned()
-        }
+        "Gateway-Neustart nach Freigabe: nie automatisch; falls nötig: systemctl --user restart {}",
+        admin.gateway_unit
     );
     Ok(())
 }

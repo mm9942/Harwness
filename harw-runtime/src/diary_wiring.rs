@@ -23,6 +23,10 @@
 //! Sitzungsende-Eintrag, und nur, wenn in ihnen etwas geschah — eine sofort
 //! wieder geschlossene Sitzung erzeugt keinen Eintrag.
 //!
+//! Mit gebundenem Gedächtniskontext ([`DiaryRecorder::with_home_context`])
+//! schreibt der Recorder nur, solange der Kontext gilt, und nur in den
+//! Wissensspeicher, der zu ihm gehört.
+//!
 //! # Fehler
 //! Best-effort wie der Handoff: ein Schreibfehler wird nur mit
 //! `tracing::warn!` gemeldet und bricht weder Verdichtung noch Sitzungsende.
@@ -37,12 +41,14 @@ use std::sync::{Arc, Mutex};
 use harw_core::AgentEventHub;
 use harw_core::capture::{ToolOutcome, ToolOutcomeObserver};
 use harw_core::compaction::{CompactionObserver, CompactionOutcome};
+use harw_home::ResolvedHomeContext;
 use harw_knowledge::diary::{self, DiaryTrigger};
 use harw_knowledge::{AgentId, KnowledgeStore};
 use harw_types::SessionId;
 use jiff::Timestamp;
 
 use crate::assembly::SessionLifecycleHook;
+use crate::project_memory::{knowledge_matches, loggable, may_write};
 
 /// Fläche im `AgentEventKind::Knowledge`-Event (wie `harw_ops::AREA_DIARY`).
 const AREA_DIARY: &str = "diary";
@@ -80,13 +86,18 @@ pub struct DiaryRecorder {
     events: Option<AgentEventHub>,
     clock: DiaryClock,
     sessions: Mutex<HashMap<SessionId, SessionTally>>,
+    /// Aufgelöster Gedächtniskontext; vor jedem Schreiben erneut geprüft.
+    home_context: Option<Arc<ResolvedHomeContext>>,
 }
 
 impl std::fmt::Debug for DiaryRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiaryRecorder")
-            .field("store", &self.store.root())
-            .field("default_agent", &self.default_agent)
+        let mut out = f.debug_struct("DiaryRecorder");
+        // Mit Kontext nennt der Pfad womöglich den Teil eines Projekts.
+        if self.home_context.is_none() {
+            out.field("store", &self.store.root());
+        }
+        out.field("default_agent", &self.default_agent)
             .finish_non_exhaustive()
     }
 }
@@ -108,7 +119,16 @@ impl DiaryRecorder {
             events: None,
             clock: Arc::new(Timestamp::now),
             sessions: Mutex::new(HashMap::new()),
+            home_context: None,
         }
+    }
+
+    /// Bindet den Gedächtniskontext der Sitzung. Gilt er beim Schreiben nicht
+    /// mehr oder gehört der Speicher nicht zu ihm, entsteht kein Eintrag.
+    #[must_use]
+    pub fn with_home_context(mut self, context: Arc<ResolvedHomeContext>) -> Self {
+        self.home_context = Some(context);
+        self
     }
 
     /// Meldet jeden Schreibvorgang als `AgentEventKind::Knowledge
@@ -268,6 +288,14 @@ impl DiaryRecorder {
     }
 
     fn write(&self, id: &SessionId, agent: &AgentId, trigger: DiaryTrigger, text: &str) {
+        let context = self.home_context.as_deref();
+        if !may_write(context, "diary") {
+            return;
+        }
+        if context.is_some_and(|context| !knowledge_matches(context, &self.store)) {
+            tracing::warn!(trigger = trigger.label(), "diary.auto_entry.foreign_store");
+            return;
+        }
         let now = (self.clock)();
         match diary::record(&self.store, agent, trigger, text, now) {
             Ok(_) => {
@@ -283,7 +311,7 @@ impl DiaryRecorder {
                 session_id = %id,
                 agent = %agent,
                 trigger = trigger.label(),
-                %error,
+                error = %loggable(context, &error),
                 "diary.auto_entry.failed"
             ),
         }
@@ -362,6 +390,8 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
+    use crate::project_memory::fixture::{Reads, World, files, part_root};
+    use crate::project_memory::knowledge_store;
     use crate::test_support::{TestError, TestResult, ctx};
 
     fn temporary_store(label: &str) -> TestResult<Arc<KnowledgeStore>> {
@@ -526,5 +556,40 @@ mod tests {
             "3m 07s"
         );
         assert_eq!(format_duration(jiff::SignedDuration::from_secs(-5)), "0s");
+    }
+
+    /// Meldet eine Verdichtung und ein Sitzungsende an einen Recorder über
+    /// `store`.
+    fn record_session(store: KnowledgeStore, context: Arc<ResolvedHomeContext>) -> DiaryRecorder {
+        let recorder =
+            DiaryRecorder::new(Arc::new(store), AgentId::new("root")).with_home_context(context);
+        let session = SessionId::from_str("s-1");
+        recorder.compacted(&session, &summarized("Stand: Parser fertig."));
+        recorder.session_closed(&session);
+        recorder
+    }
+
+    #[test]
+    fn a_bound_recorder_writes_only_into_a_valid_part() -> TestResult {
+        let world = World::new()?;
+        let (record, context) = world.isolated("garden", Reads::default())?;
+        let part = part_root(&context)?;
+        let own = || knowledge_store(&context).ok_or(TestError::Missing("knowledge store"));
+
+        let recorder = record_session(own()?, Arc::clone(&context));
+        let written = files(&part.join("knowledge"))?;
+        assert!(!written.is_empty());
+        let part_id = context.memory.part().ok_or(TestError::Missing("part"))?;
+        assert!(!format!("{recorder:?}").contains(part_id.as_str()));
+
+        // Der Speicher des Profils gehört nicht zu diesem Kontext.
+        let profile = harw_home::knowledge_dir(&world.profile_dir());
+        record_session(KnowledgeStore::new(&profile), Arc::clone(&context));
+        assert!(!profile.exists());
+
+        world.delete(&record)?;
+        record_session(own()?, Arc::clone(&context));
+        assert_eq!(files(&part.join("knowledge"))?, written);
+        Ok(())
     }
 }

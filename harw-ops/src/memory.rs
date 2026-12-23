@@ -60,6 +60,7 @@
 //! # Scopes und Wurzeln (Contract §2, Design §2)
 //! - `Project`: `<projekt-root>/.harw/memories/` — bleibt im Repo,
 //!   versionierbar, gewährt keine Rechte (siehe [`project_memories_root`]).
+//!   Bei einem isolierten Projekt stattdessen `memories/` in dessen Anteil.
 //! - `Global`: `<root-space>/profiles/<profil>/memories/` des an die Sitzung
 //!   gebundenen Root-Space (`harw_home::ResolvedHomeContext`, siehe
 //!   [`global_memories_root`]) — nie `HARW_HOME` oder `~/.harw` des
@@ -67,6 +68,20 @@
 //!   `consolidate --global` geschlossen fehl; `recall`/`forget`/`promote`
 //!   überspringen die globale Wurzel dann und bleiben auf das Projekt
 //!   beschränkt.
+//!
+//! # Isoliertes Projekt
+//! Alle Subcommands schreiben nur in den eigenen Anteil; `--global` und
+//! `--to-global` werden abgelehnt. `recall` und `topics` zeigen aus dem
+//! gemeinsamen Gedächtnis nur, was die Leserechte des Projekts erlauben, und
+//! filtern nach Herkunft, bevor gekürzt und gezählt wird. Ist das
+//! Projektgedächtnis gesperrt oder nicht verfügbar, schlägt jedes Subcommand
+//! fehl (siehe [`crate::project_memory`]).
+//!
+//! # Freigegebene Anteile anderer Projekte
+//! `recall` liest sie nur, wenn die Laufzeit einen [`ReleasedDelivery`] in den
+//! Kontext legt: vor dem ersten Treffer hält er fest, ab wann das Gespräch
+//! fremdes Wissen enthält, und die Unterhaltung wird in der Quelle als Leserin
+//! verzeichnet. Ohne ihn bleibt es bei einem Hinweis.
 //!
 //! # Nebenläufigkeit
 //! Die Op selbst ist zustandslos; das v2-Backend
@@ -78,9 +93,11 @@
 //! - [`OpError::NotAvailable`] — kein v2-Memory-Backend im Kontext
 //!   registriert (nur für `list`/`stats`/`maintain`), oder kein Root-Space
 //!   an die Sitzung gebunden (nur für `record --global`/`consolidate
-//!   --global`).
-//! - [`OpError::InvalidArguments`] — Argumentgrammatik verletzt, oder
-//!   `forget` fand keinen passenden Fakt.
+//!   --global`), oder das Projektgedächtnis ist nicht verfügbar, inzwischen
+//!   geändert oder darf aus dieser Unterhaltung nicht lernen.
+//! - [`OpError::InvalidArguments`] — Argumentgrammatik verletzt, `forget`
+//!   fand keinen passenden Fakt, oder eine Wirkung außerhalb eines isolierten
+//!   Projekts war verlangt.
 //! - [`OpError::Execution`] — Backend-/Dateisystemfehler (I/O, Serde,
 //!   Tier-Overflow, Lock, Projekt-Erkennung).
 
@@ -88,12 +105,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use harw_knowledge::KnowledgeStore;
+use harw_knowledge::artifact::ArtifactKind;
 use harw_knowledge::memory::topic;
+use harw_knowledge::{KnowledgeStore, OriginFilter};
 use harw_macros::operation;
 use harw_memory::consolidation::Deadline;
-use harw_memory::{Fact, FactScope, FactStore, FactType, Memory, slugify};
+use harw_memory::{
+    Fact, FactScope, FactStore, FactType, FileMemoryStore, Memory, MemoryError, MemoryResult,
+    Origin, PartId, PartState, ProjectId, ProjectPartStore, slugify,
+};
 use harw_operations::{OpContext, OpError, OpOutput};
+use harw_registry_defaults::memory_tools::ReleasedDelivery;
 
 use crate::knowledge_args::{FlagSpec, KnowledgeArgs};
 use crate::knowledge_common::{
@@ -102,10 +124,16 @@ use crate::knowledge_common::{
 use crate::memory_job::{
     MaintenanceScope, MemoryMaintenanceOp, MemoryMaintenanceSpec, enqueue_memory_maintenance,
 };
+use crate::project_memory::{self, MemoryScope, knowledge_origin_of, refuse_isolated};
 
 /// Obergrenze der Treffer je Wurzel bei `recall` (wie zuvor bei der
 /// WARM-Suche des v2-Backends).
 const RECALL_LIMIT: usize = 8;
+
+/// Obergrenze aller Treffer von außerhalb des Projekts, die `recall` zusammen
+/// zeigt: freigegebene Anteile und bei einem isolierten Projekt auch das
+/// gemeinsame Gedächtnis und andere Projekte.
+const FOREIGN_RECALL_LIMIT: usize = 8;
 
 /// Obergrenze der `description`-Länge (Unicode-Zeichen) bei `record`, bevor
 /// sie mit `…` gekürzt wird.
@@ -142,9 +170,9 @@ impl harw_operations::FromRawArgs for MemoryArgs {
 /// # Argumente
 /// - `ctx` — Ausführungskontext; `list`/`stats`/`maintain` benötigen
 ///   `Arc<dyn Memory>` als Service. Die Fakt-Subcommands (`recall`/`record`/
-///   `forget`/`promote`/`consolidate`) lesen die globale Wurzel aus dem
-///   gebundenen Root-Space (`Arc<harw_home::ResolvedHomeContext>`) und
-///   erkennen die Projekt-Wurzel über die Sandbox.
+///   `forget`/`promote`/`consolidate`) nehmen beide Wurzeln aus dem
+///   gebundenen Root-Space (`Arc<harw_home::ResolvedHomeContext>`); ohne
+///   Bindung erkennen sie die Projekt-Wurzel über die Sandbox.
 /// - `args` — bereits geparst (Subcommand + Tail-Tokens).
 ///
 /// # Rückgabe
@@ -160,6 +188,12 @@ impl harw_operations::FromRawArgs for MemoryArgs {
     command(path = "/memory", visibility = "channel_parity")
 )]
 async fn memory(ctx: &OpContext, args: MemoryArgs) -> Result<OpOutput, OpError> {
+    project_memory::resolve(ctx)?;
+    dispatch(ctx, &args).map_err(|error| project_memory::redact(ctx, error))
+}
+
+/// Verteilt auf die Subcommands.
+fn dispatch(ctx: &OpContext, args: &MemoryArgs) -> Result<OpOutput, OpError> {
     let sub = args.sub.as_deref().unwrap_or("list");
     match sub {
         "list" => render_hot(&*memory_store(ctx)?),
@@ -168,11 +202,13 @@ async fn memory(ctx: &OpContext, args: MemoryArgs) -> Result<OpOutput, OpError> 
         "record" => record_dispatch(ctx, &args.tail),
         "forget" => forget_fact(ctx, &args.tail),
         "promote" => promote_dispatch(ctx, &args.tail),
-        "topics" => {
-            let knowledge = knowledge_store(ctx)?;
-            list_provisional_topics(&knowledge, &KnowledgeCaller::from_context(ctx))
+        "topics" => topics_dispatch(ctx),
+        "maintain" => {
+            if let Some(scope) = project_memory::resolve(ctx)? {
+                scope.check_current()?;
+            }
+            run_maintain(&*memory_store(ctx)?)
         }
-        "maintain" => run_maintain(&*memory_store(ctx)?),
         "consolidate" => consolidate_dispatch(ctx, &args.tail),
         other => Err(OpError::InvalidArguments(format!(
             "unbekannter /memory-Subcommand: {other} (list, stats, recall, record, forget, promote, topics, maintain, consolidate)"
@@ -180,8 +216,23 @@ async fn memory(ctx: &OpContext, args: MemoryArgs) -> Result<OpOutput, OpError> 
     }
 }
 
-/// Löst das v2-`Arc<dyn Memory>`-Backend aus der `ServiceMap` auf.
+/// Löst das v2-`Arc<dyn Memory>`-Backend aus der `ServiceMap` auf; ein
+/// isoliertes Projekt bekommt statt dessen immer den Tier seines Anteils.
 fn memory_store(ctx: &OpContext) -> Result<Arc<dyn Memory>, OpError> {
+    if let Some(scope) = project_memory::resolve(ctx)?
+        && let Some(layout) = scope.layout()
+    {
+        scope.check_current()?;
+        scope.prepare_part()?;
+        let store = FileMemoryStore::open(&layout.tier).map_err(|error| {
+            OpError::Execution(format!("Projektgedächtnis öffnen fehlgeschlagen: {error}"))
+        })?;
+        let store = match scope.fact_origin() {
+            Some(label) => store.with_origin(label),
+            None => store,
+        };
+        return Ok(Arc::new(store));
+    }
     ctx.service::<Arc<dyn Memory>>()
         .cloned()
         .ok_or_else(|| OpError::NotAvailable("kein Memory-Backend im Kontext".to_owned()))
@@ -229,19 +280,33 @@ fn run_maintain(store: &dyn Memory) -> Result<OpOutput, OpError> {
 
 // ── Fakt-Speicher (v3): Wurzeln, Scope-Flags ────────────────────────────────
 
-/// Löst `<projekt-root>/.harw/memories` auf und stellt sicher, dass sie
-/// existiert (Contract §2/§3, Design §2).
+/// Löst die Fakt-Wurzel des Projekts auf und stellt sicher, dass sie existiert
+/// (Contract §2/§3, Design §2).
 ///
 /// # Beschreibung
-/// Das Projekt wird ab dem Workspace-Root der Sandbox erkannt. Die
+/// Mit gebundenem Root-Space ist es die seines Projekt-Homes:
+/// `<projekt-root>/.harw/memories`, bei einem isolierten Projekt `memories` in
+/// dessen Anteil.
+///
+/// Ohne Bindung wird das Projekt ab dem Workspace-Root der Sandbox erkannt. Die
 /// Projekt-Marker kommen aus [`crate::provider::resolved_config`]
-/// (Live-Config, Config-Dienst, sonst Discovery im gebundenen Root-Space);
-/// ist keine Config auflösbar, gelten die Standard-Marker.
+/// (Live-Config, Config-Dienst); ist keine Config auflösbar, gelten die
+/// Standard-Marker. Ein als isoliert markierter Ordner wird dann abgelehnt,
+/// weil sein Anteil ohne Root-Space nicht bestimmbar ist.
 ///
 /// # Errors
-/// [`OpError::Execution`], wenn Projekt-Erkennung oder das Anlegen des
-/// Projekt-Homes fehlschlägt.
+/// - [`OpError::NotAvailable`]: das Projektgedächtnis ist nicht verfügbar.
+/// - [`OpError::Execution`]: Projekt-Erkennung oder das Anlegen des
+///   Projekt-Homes schlug fehl.
 fn project_memories_root(ctx: &OpContext) -> Result<PathBuf, OpError> {
+    if let Some(scope) = project_memory::resolve(ctx)? {
+        scope.prepare_part()?;
+        let project_home = &scope.home().project_home;
+        project_home.ensure().map_err(|error| {
+            OpError::Execution(format!("Projekt-Home anlegen fehlgeschlagen: {error}"))
+        })?;
+        return Ok(project_home.memories_dir());
+    }
     let markers = crate::provider::resolved_config(ctx)
         .ok()
         .and_then(|config| config.harness.project_root_markers.clone())
@@ -250,11 +315,53 @@ fn project_memories_root(ctx: &OpContext) -> Result<PathBuf, OpError> {
     let project = harw_home::discover_project(cwd, &markers).map_err(|error| {
         OpError::Execution(format!("Projekt-Erkennung fehlgeschlagen: {error}"))
     })?;
+    refuse_marked_folder(&project.root, cwd)?;
     let project_home = harw_home::ProjectHome::at(&project);
     project_home.ensure().map_err(|error| {
         OpError::Execution(format!("Projekt-Home anlegen fehlgeschlagen: {error}"))
     })?;
     Ok(project_home.memories_dir())
+}
+
+/// Lehnt einen Ordner ab, der selbst oder über dem ein Marker eines isolierten
+/// Projekts liegt. Auch ein nicht prüfbarer Marker zählt.
+///
+/// # Errors
+/// [`OpError::NotAvailable`].
+fn refuse_marked_folder(project_root: &Path, cwd: &Path) -> Result<(), OpError> {
+    let marked = std::iter::once(project_root)
+        .chain(cwd.ancestors())
+        .map(|folder| {
+            folder
+                .join(harw_home::project_dir_name())
+                .join("state")
+                .join("project-id")
+        })
+        .any(|marker| {
+            !matches!(
+                fs::symlink_metadata(marker),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        });
+    if marked {
+        return Err(OpError::NotAvailable(project_memory::unavailable_text(
+            "the folder is marked as an isolated project, but this session has no root space",
+        )));
+    }
+    Ok(())
+}
+
+/// Wie [`project_memories_root`], aber `None` für eine Wurzel, die sich nicht
+/// auflösen lässt. Ein nicht verfügbares Projektgedächtnis bleibt ein Fehler.
+///
+/// # Errors
+/// [`OpError::NotAvailable`].
+fn optional_project_root(ctx: &OpContext) -> Result<Option<PathBuf>, OpError> {
+    match project_memories_root(ctx) {
+        Ok(root) => Ok(Some(root)),
+        Err(error @ OpError::NotAvailable(_)) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Löst `<root-space>/profiles/<profil>/memories` des an die Sitzung
@@ -263,12 +370,17 @@ fn project_memories_root(ctx: &OpContext) -> Result<PathBuf, OpError> {
 /// # Beschreibung
 /// Root-Space und Profil kommen aus der Bindung
 /// ([`crate::config_util::bound_home`]); es gibt bewusst keinen Rückfall auf
-/// `HARW_HOME`, `~/.harw` oder das aktive Profil des Prozesses.
+/// `HARW_HOME`, `~/.harw` oder das aktive Profil des Prozesses. Ein isoliertes
+/// Projekt schreibt nie dorthin und bekommt die Wurzel darum nicht.
 ///
 /// # Errors
-/// [`OpError::NotAvailable`], wenn an die Sitzung kein Root-Space gebunden
-/// ist.
+/// - [`OpError::NotAvailable`]: an die Sitzung ist kein Root-Space gebunden
+///   oder das Projektgedächtnis ist nicht verfügbar.
+/// - [`OpError::InvalidArguments`]: das Projekt ist isoliert.
 fn global_memories_root(ctx: &OpContext) -> Result<PathBuf, OpError> {
+    if project_memory::resolve(ctx)?.is_some_and(|scope| scope.is_isolated()) {
+        return Err(refuse_isolated("globaler Scope"));
+    }
     Ok(crate::config_util::bound_home(ctx)?
         .profile_dir
         .join("memories"))
@@ -399,10 +511,15 @@ fn record_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpError
 
 /// Schreibt `text` als [`Fact`] in den `scope`-Wurzel-Speicher.
 ///
+/// Hat das Projekt eine Kennung, vermerkt der Fakt sie als Herkunft, auch im
+/// globalen Scope.
+///
 /// # Errors
-/// - [`OpError::InvalidArguments`]: `text` ist (nach Trimmen) leer.
+/// - [`OpError::InvalidArguments`]: `text` ist (nach Trimmen) leer, oder
+///   `scope` ist Global in einem isolierten Projekt.
 /// - [`OpError::NotAvailable`]: `scope` ist Global, aber an die Sitzung ist
-///   kein Root-Space gebunden.
+///   kein Root-Space gebunden; oder aus dieser Unterhaltung darf nicht gelernt
+///   werden ([`MemoryScope::ensure_learnable`]).
 /// - [`OpError::Execution`]: Projekt-Erkennung, Öffnen oder Schreiben des
 ///   [`FactStore`] schlug fehl.
 fn record_fact(ctx: &OpContext, scope: FactScope, text: &str) -> Result<OpOutput, OpError> {
@@ -412,12 +529,17 @@ fn record_fact(ctx: &OpContext, scope: FactScope, text: &str) -> Result<OpOutput
             "/memory record <text…> [--project|--global] braucht Text".to_owned(),
         ));
     }
+    let memory = project_memory::resolve_learnable(ctx)?;
+    let isolated = memory.is_some_and(|memory| memory.is_isolated());
+    if isolated && scope == FactScope::Global {
+        return Err(refuse_isolated("--global"));
+    }
     let root = match scope {
         FactScope::Project => project_memories_root(ctx)?,
         FactScope::Global => global_memories_root(ctx)?,
     };
     let settings = memory_settings(ctx);
-    let store = FactStore::open(&root, scope)
+    let mut store = FactStore::open(&root, scope)
         .map_err(|error| {
             OpError::Execution(format!("Fakt-Speicher öffnen fehlgeschlagen: {error}"))
         })?
@@ -425,6 +547,9 @@ fn record_fact(ctx: &OpContext, scope: FactScope, text: &str) -> Result<OpOutput
             max_facts: settings.max_facts,
             max_body_bytes: settings.max_body_bytes,
         });
+    if let Some(label) = memory.and_then(|memory| memory.fact_origin()) {
+        store = store.with_origin(label);
+    }
     // Globale Wurzel: gegen gleichzeitige Konsolidierung/Promotion/Schreiber
     // sperren (Lock bleibt bis zum Ende dieser Funktion gehalten).
     let _global_lock = match scope {
@@ -449,9 +574,14 @@ fn record_fact(ctx: &OpContext, scope: FactScope, text: &str) -> Result<OpOutput
     store
         .write(&fact)
         .map_err(|error| OpError::Execution(format!("Fakt schreiben fehlgeschlagen: {error}")))?;
+    // Der Pfad des Anteils enthält dessen Kennung.
+    let place = if isolated {
+        "isoliertes Projektgedächtnis".to_owned()
+    } else {
+        root.display().to_string()
+    };
     Ok(OpOutput::from(format!(
-        "Fakt '{name}' aufgezeichnet ({scope}, {}).",
-        root.display()
+        "Fakt '{name}' aufgezeichnet ({scope}, {place})."
     )))
 }
 
@@ -460,10 +590,11 @@ fn record_fact(ctx: &OpContext, scope: FactScope, text: &str) -> Result<OpOutput
 /// Wurzel, die nicht geöffnet werden kann (z. B. kein Projekt erkennbar oder
 /// kein Root-Space gebunden), wird stillschweigend übersprungen statt die
 /// gesamte Suche fehlschlagen zu lassen — die jeweils andere Wurzel bleibt
-/// durchsuchbar.
+/// durchsuchbar. Ein isoliertes Projekt sucht über [`render_isolated_recall`].
 ///
 /// # Errors
-/// [`OpError::InvalidArguments`]: keine Suchbegriffe angegeben.
+/// - [`OpError::InvalidArguments`]: keine Suchbegriffe angegeben.
+/// - [`OpError::NotAvailable`]: das Projektgedächtnis ist nicht verfügbar.
 fn render_fact_recall(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpError> {
     if tail.is_empty() {
         return Err(OpError::InvalidArguments(
@@ -471,14 +602,24 @@ fn render_fact_recall(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpEr
         ));
     }
     let keywords: Vec<&str> = tail.iter().map(String::as_str).collect();
+    let memory = project_memory::resolve(ctx)?;
+    if let Some(memory) = memory.filter(MemoryScope::is_isolated) {
+        return render_isolated_recall(ctx, memory, &keywords);
+    }
+    let released = match memory {
+        Some(memory) => released_recall(ctx, memory, &keywords, FOREIGN_RECALL_LIMIT),
+        None => ReleasedHits::default(),
+    };
+    let notice = released.notice.as_str();
     let mut hits: Vec<(FactScope, Fact)> = Vec::new();
 
-    if let Ok(root) = project_memories_root(ctx)
+    if let Some(root) = optional_project_root(ctx)?
         && let Ok(store) = FactStore::open(&root, FactScope::Project)
         && let Ok(found) = store.search(&keywords, RECALL_LIMIT)
     {
         hits.extend(found.into_iter().map(|fact| (FactScope::Project, fact)));
     }
+    // Der Zustand ist oben geprüft; hier fehlt höchstens der Root-Space.
     if let Ok(root) = global_memories_root(ctx)
         && let Ok(store) = FactStore::open(&root, FactScope::Global)
         && let Ok(found) = store.search(&keywords, RECALL_LIMIT)
@@ -486,31 +627,306 @@ fn render_fact_recall(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpEr
         hits.extend(found.into_iter().map(|fact| (FactScope::Global, fact)));
     }
 
-    if hits.is_empty() {
-        return Ok(OpOutput::from(format!(
-            "Keine Treffer für: {}",
-            tail.join(" ")
+    if let Some(memory) = memory.filter(|_| !released.facts.is_empty()) {
+        memory.check_current()?;
+    }
+    let count = hits.len() + released.facts.len();
+    if count == 0 {
+        return Ok(OpOutput::from(join_notice(
+            format!("Keine Treffer für: {}", tail.join(" ")),
+            notice,
         )));
     }
-    let mut buf = format!("{} Treffer:\n", hits.len());
+    let mut buf = format!("{count} Treffer:\n");
     for (scope, fact) in &hits {
-        buf.push_str(&format!(
-            "· [{scope}] {} — {}\n  {}\n",
-            fact.name,
-            fact.description,
-            fact.body.trim()
+        push_hit(&mut buf, &scope.to_string(), fact);
+    }
+    for fact in &released.facts {
+        push_hit(&mut buf, RELEASED_SOURCE, fact);
+    }
+    buf.push_str(notice);
+    Ok(OpOutput::from(buf))
+}
+
+fn push_hit(buf: &mut String, source: &str, fact: &Fact) {
+    buf.push_str(&format!(
+        "· [{source}] {} — {}\n  {}\n",
+        fact.name,
+        fact.description,
+        fact.body.trim()
+    ));
+}
+
+/// Hängt einen Hinweis als eigene Zeile an.
+fn join_notice(text: String, notice: &str) -> String {
+    if notice.is_empty() {
+        text
+    } else {
+        format!("{text}\n{notice}")
+    }
+}
+
+/// Herkunft eines Treffers aus dem freigegebenen Anteil eines anderen Projekts.
+const RELEASED_SOURCE: &str = "freigegebenes Projekt";
+
+/// Was `recall` aus freigegebenen Anteilen anderer Projekte zeigt.
+#[derive(Default)]
+struct ReleasedHits {
+    facts: Vec<Fact>,
+    /// Hinweiszeilen, jede mit Zeilenende; nennen keine Quelle.
+    notice: String,
+}
+
+/// Durchsucht die freigegebenen Anteile, höchstens `room` Treffer.
+///
+/// # Beschreibung
+/// Vor dem ersten Treffer einer Quelle steht [`ReleasedDelivery::admit`], dann
+/// der Leser-Eintrag; scheitert eines davon, zählt sie als nicht verfügbar. Ohne
+/// den Dienst wird nichts gelesen und kein Leser verzeichnet.
+///
+/// Der Aufrufer prüft danach mit [`MemoryScope::check_current`], bevor er die
+/// Treffer zeigt.
+fn released_recall(
+    ctx: &OpContext,
+    memory: MemoryScope<'_>,
+    keywords: &[&str],
+    room: usize,
+) -> ReleasedHits {
+    let home = memory.home();
+    let sources = &home.memory.reads().sources;
+    let mut unavailable = home.memory.unavailable_sources().len();
+    let mut hits = ReleasedHits::default();
+    if sources.is_empty() && unavailable == 0 {
+        return hits;
+    }
+    let Some(delivery) = ctx.service::<Arc<dyn ReleasedDelivery>>() else {
+        hits.notice =
+            "Hinweis: freigegebene Projektquellen sind hier nicht enthalten.\n".to_owned();
+        return hits;
+    };
+    let parts = ProjectPartStore::new(harw_home::project_parts_dir(&home.profile_dir));
+    let own = home
+        .memory
+        .project()
+        .and_then(|project| ProjectId::parse(project.as_str()).ok());
+    let mut cut = false;
+    for source in sources {
+        let found = own.as_ref().and_then(|own| {
+            let part = PartId::parse(source.part.as_str()).ok()?;
+            let own_area = (!memory.is_isolated()).then_some(own);
+            let facts = search_released(&parts, &part, source, own_area, keywords)?;
+            Some((own, part, facts))
+        });
+        let Some((own, part, facts)) = found else {
+            unavailable += 1;
+            continue;
+        };
+        if facts.is_empty() {
+            continue;
+        }
+        let left = room.saturating_sub(hits.facts.len());
+        if left == 0 {
+            cut = true;
+            break;
+        }
+        let session = ctx.session_id().as_str();
+        if delivery.admit(session, source).is_err()
+            || parts.record_reader(&part, session, own).is_err()
+        {
+            unavailable += 1;
+            continue;
+        }
+        cut |= facts.len() > left;
+        hits.facts.extend(facts.into_iter().take(left));
+    }
+    if cut {
+        hits.notice.push_str(&cut_notice());
+    }
+    if unavailable > 0 {
+        hits.notice.push_str(&format!(
+            "Hinweis: nicht verfügbare freigegebene Projektquellen: {unavailable}.\n"
         ));
     }
+    hits
+}
+
+/// Fakten des Anteils und, mit `reading`, die des Leserbereichs, den dieses
+/// Projekt dort schon hat. `None`, wenn die Quelle nicht lesbar ist.
+fn search_released(
+    parts: &ProjectPartStore,
+    part: &PartId,
+    source: &harw_home::ReleasedSource,
+    reading: Option<&ProjectId>,
+    keywords: &[&str],
+) -> Option<Vec<Fact>> {
+    let record = parts.load(part).ok()??;
+    if record.state() != PartState::Active
+        || record.project().as_str() != source.project.as_str()
+        || source.root != parts.part_dir(part)
+    {
+        return None;
+    }
+    let search = |root: &Path| {
+        search_foreign(&root.join("memories"), FactScope::Project, keywords, |_| {
+            true
+        })
+        .ok()
+    };
+    let mut found = search(&source.root)?;
+    if let Some(reading) = reading
+        && record
+            .readers()
+            .iter()
+            .any(|reader| reader.project() == reading)
+    {
+        found.extend(search(&parts.reader_area(part, reading).ok()?)?);
+    }
+    Some(found)
+}
+
+fn cut_notice() -> String {
+    format!(
+        "Hinweis: gekürzt, höchstens {FOREIGN_RECALL_LIMIT} Treffer von außerhalb des \
+         Projekts.\n"
+    )
+}
+
+/// Durchsucht eine fremde Fakt-Wurzel, ohne dort etwas anzulegen. Eine
+/// fehlende Wurzel hat keine Treffer.
+///
+/// `allows` filtert nach Herkunft, bevor gekürzt wird.
+fn search_foreign(
+    root: &Path,
+    scope: FactScope,
+    keywords: &[&str],
+    allows: impl Fn(&Origin) -> bool,
+) -> MemoryResult<Vec<Fact>> {
+    let store = match FactStore::open_existing(root, scope) {
+        Ok(store) => store,
+        Err(MemoryError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut found = store.search(keywords, usize::MAX)?;
+    found.retain(|fact| allows(&store.origin_of(fact, |_| false)));
+    // Einer mehr als gezeigt wird, damit die Kürzung sichtbar bleibt.
+    found.truncate(FOREIGN_RECALL_LIMIT + 1);
+    Ok(found)
+}
+
+/// `/memory recall` eines isolierten Projekts.
+///
+/// # Beschreibung
+/// Zuerst die eigenen Fakten. Danach, nur soweit die Leserechte es erlauben,
+/// belegte Fakten des gemeinsamen Gedächtnisses, die der vertrauten
+/// gewöhnlichen Projekte und die freigegebener Anteile ([`released_recall`]),
+/// zusammen höchstens [`FOREIGN_RECALL_LIMIT`]. Fremde Fakten werden nur
+/// gelesen. Zurückgehaltene Einträge kommen in keiner Zahl und keinem Hinweis
+/// vor.
+///
+/// # Errors
+/// - [`OpError::NotAvailable`]: der aufgelöste Kontext gilt nicht mehr.
+/// - [`OpError::Execution`]: die eigenen Fakten sind nicht lesbar.
+fn render_isolated_recall(
+    ctx: &OpContext,
+    memory: MemoryScope<'_>,
+    keywords: &[&str],
+) -> Result<OpOutput, OpError> {
+    memory.check_current()?;
+    let own_root = project_memories_root(ctx)?;
+    let own = FactStore::open(&own_root, FactScope::Project)
+        .and_then(|store| store.search(keywords, RECALL_LIMIT))
+        .map_err(|error| {
+            OpError::Execution(format!("Projekt-Fakten lesen fehlgeschlagen: {error}"))
+        })?;
+
+    let home = memory.home();
+    let reads = home.memory.reads();
+    let mut foreign: Vec<(String, Fact)> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
+    if reads.general || reads.project_entries {
+        let root = home.profile_dir.join("memories");
+        match search_foreign(&root, FactScope::Global, keywords, |origin| {
+            memory.allows(origin)
+        }) {
+            Ok(found) => {
+                foreign.extend(found.into_iter().map(|fact| ("gemeinsam".to_owned(), fact)));
+            }
+            Err(_) => unreadable.push("gemeinsames Gedächtnis".to_owned()),
+        }
+    }
+    if reads.project_entries {
+        match harw_home::trusted_ordinary_roots(&home.home) {
+            Ok(roots) => {
+                for root in roots
+                    .iter()
+                    .filter(|root| *root != home.memory.project_root())
+                {
+                    let name = root.file_name().map_or_else(
+                        || "Projekt".to_owned(),
+                        |name| format!("Projekt {}", name.to_string_lossy()),
+                    );
+                    let memories = root.join(harw_home::project_dir_name()).join("memories");
+                    match search_foreign(&memories, FactScope::Project, keywords, |_| true) {
+                        Ok(found) => {
+                            foreign.extend(found.into_iter().map(|fact| (name.clone(), fact)));
+                        }
+                        Err(_) => unreadable.push(name),
+                    }
+                }
+            }
+            Err(_) => unreadable.push("andere Projekte".to_owned()),
+        }
+    }
+    let cut = foreign.len() > FOREIGN_RECALL_LIMIT;
+    foreign.truncate(FOREIGN_RECALL_LIMIT);
+    let room = FOREIGN_RECALL_LIMIT - foreign.len();
+    let released = released_recall(ctx, memory, keywords, room);
+    if !released.facts.is_empty() {
+        memory.check_current()?;
+    }
+    foreign.extend(
+        released
+            .facts
+            .into_iter()
+            .map(|fact| (RELEASED_SOURCE.to_owned(), fact)),
+    );
+
+    let count = own.len() + foreign.len();
+    let mut buf = if count == 0 {
+        format!("Keine Treffer für: {}\n", keywords.join(" "))
+    } else {
+        format!("{count} Treffer:\n")
+    };
+    for fact in &own {
+        push_hit(&mut buf, FactScope::Project.as_str(), fact);
+    }
+    for (source, fact) in &foreign {
+        push_hit(&mut buf, source, fact);
+    }
+    if cut && !released.notice.contains(&cut_notice()) {
+        buf.push_str(&cut_notice());
+    }
+    if !unreadable.is_empty() {
+        buf.push_str(&format!(
+            "Hinweis: nicht lesbar: {}.\n",
+            unreadable.join(", ")
+        ));
+    }
+    buf.push_str(&released.notice);
     Ok(OpOutput::from(buf))
 }
 
 /// `/memory forget <name>` — löscht `<name>` aus Projekt und Global, wo
 /// immer er existiert (Design §6, §7 „Löschen ist immer möglich und
-/// vollständig").
+/// vollständig"). Ein isoliertes Projekt löscht nur im eigenen Anteil.
 ///
 /// # Errors
 /// [`OpError::InvalidArguments`]: kein Name angegeben, oder in keiner Wurzel
 /// gefunden.
+/// [`OpError::NotAvailable`]: das Projektgedächtnis ist nicht verfügbar oder
+/// geändert, oder der Job-Store gehört nicht zum isolierten Projekt.
 /// [`OpError::Execution`]: Löschen in einer erreichbaren Wurzel schlug fehl
 /// (Wurzeln, die gar nicht auflösbar sind — etwa Global ohne gebundenen
 /// Root-Space —, werden wie bei `recall` übersprungen).
@@ -520,16 +936,32 @@ fn forget_fact(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpError> {
             "/memory forget <name>".to_owned(),
         ));
     };
+    let spec = forget_spec(ctx, name)?;
+    enqueue_memory_maintenance(ctx, &spec)
+}
 
+/// Prüft den Projektkontext und baut die Payload von [`forget_fact`].
+fn forget_spec(ctx: &OpContext, name: &str) -> Result<MemoryMaintenanceSpec, OpError> {
+    let memory = project_memory::resolve(ctx)?;
+    if let Some(memory) = &memory {
+        memory.check_current()?;
+        memory.job_ledger_ok(ctx)?;
+    }
     let settings = memory_settings(ctx);
     let mut spec = maintenance_spec(
-        MemoryMaintenanceOp::Forget { name: name.clone() },
+        MemoryMaintenanceOp::Forget {
+            name: name.to_owned(),
+        },
         settings.forget_deadline_secs,
         &settings,
     );
-    spec.project_root = project_memories_root(ctx).ok();
-    spec.global_root = global_memories_root(ctx).ok();
-    enqueue_memory_maintenance(ctx, &spec)
+    if memory.is_some_and(|memory| memory.is_isolated()) {
+        spec.project_root = Some(project_memories_root(ctx)?);
+    } else {
+        spec.project_root = optional_project_root(ctx)?;
+        spec.global_root = global_memories_root(ctx).ok();
+    }
+    Ok(spec)
 }
 
 /// Kern von [`forget_fact`] mit Frist: erst prüfen (wo existiert der Fakt?),
@@ -629,7 +1061,8 @@ fn lock_root(
 /// verwechseln mit `/memory promote <fact-id>` (Palace-Thema).
 ///
 /// # Errors
-/// [`OpError::InvalidArguments`] bei Grammatik/unbekanntem/abgelehntem Fakt;
+/// [`OpError::InvalidArguments`] bei Grammatik/unbekanntem/abgelehntem Fakt und
+/// in einem isolierten Projekt;
 /// [`OpError::NotAvailable`] ohne gebundenen Root-Space;
 /// [`OpError::Execution`] bei Frist-/Lock-/I/O-Fehlern.
 fn promote_to_global(ctx: &OpContext, args: &KnowledgeArgs) -> Result<OpOutput, OpError> {
@@ -641,6 +1074,9 @@ fn promote_to_global(ctx: &OpContext, args: &KnowledgeArgs) -> Result<OpOutput, 
     let [fact_id] = args.positionals() else {
         return Err(OpError::InvalidArguments(PROMOTE_USAGE.to_owned()));
     };
+    if project_memory::resolve(ctx)?.is_some_and(|memory| memory.is_isolated()) {
+        return Err(refuse_isolated("--to-global"));
+    }
     let project_root = project_memories_root(ctx)?;
     let global_root = global_memories_root(ctx)?;
     let label = project_root
@@ -671,16 +1107,21 @@ fn promote_to_global(ctx: &OpContext, args: &KnowledgeArgs) -> Result<OpOutput, 
 /// Sucht den Fakt im gewählten Scope bzw. ohne Flag erst im Projekt, dann
 /// global, und übergibt ihn an [`promote_fact`]. Nicht auflösbare Wurzeln
 /// (etwa Global ohne gebundenen Root-Space) werden wie bei `recall`
-/// übersprungen. Meldet nach Erfolg das Knowledge-Ereignis
+/// übersprungen. Das Thema übernimmt die belegte Herkunft des Fakts. Ein
+/// isoliertes Projekt übernimmt nur eigene Fakten in den eigenen
+/// Wissensspeicher. Meldet nach Erfolg das Knowledge-Ereignis
 /// `palace`/`topic/<slug>`.
 ///
 /// # Errors
 /// - [`OpError::InvalidArguments`] — Grammatik, widersprüchliche Flags,
-///   unbekannter Fakt, Themen-Konflikt.
-/// - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext.
+///   unbekannter Fakt, Themen-Konflikt, `--global` im isolierten Projekt.
+/// - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext, oder aus
+///   dieser Unterhaltung darf nicht gelernt werden.
 /// - [`OpError::Execution`] — Lese-/Schreibfehler.
 fn promote_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpError> {
     let args = KnowledgeArgs::parse(tail, PROMOTE_FLAGS)?;
+    let memory = project_memory::resolve_learnable(ctx)?;
+    let isolated = memory.is_some_and(|memory| memory.is_isolated());
     if args.switch("to-global") {
         return promote_to_global(ctx, &args);
     }
@@ -694,32 +1135,49 @@ fn promote_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpErro
                     .to_owned(),
             ));
         }
+        (false, true) if isolated => return Err(refuse_isolated("--global")),
         (true, false) => vec![FactScope::Project],
         (false, true) => vec![FactScope::Global],
+        (false, false) if isolated => vec![FactScope::Project],
         (false, false) => vec![FactScope::Project, FactScope::Global],
     };
-    let mut found: Option<Fact> = None;
+    let mut found: Option<(Fact, Origin)> = None;
     for scope in scopes {
         let root = match scope {
-            FactScope::Project => project_memories_root(ctx),
-            FactScope::Global => global_memories_root(ctx),
+            FactScope::Project => optional_project_root(ctx)?,
+            // Der Zustand ist oben geprüft; hier fehlt höchstens der Root-Space.
+            FactScope::Global => global_memories_root(ctx).ok(),
         };
-        let Ok(root) = root else { continue };
-        let Ok(store) = FactStore::open(&root, scope) else {
+        let Some(root) = root else { continue };
+        let Ok(mut store) = FactStore::open(&root, scope) else {
             continue;
         };
+        // Im Projektordner zählt nur ein Label des eigenen Projekts.
+        if scope == FactScope::Project
+            && let Some(label) = memory.and_then(|memory| memory.fact_origin())
+        {
+            store = store.with_origin(label);
+        }
         if let Some(fact) = store
             .read(fact_id)
             .map_err(|error| OpError::Execution(format!("Fakt lesen fehlgeschlagen: {error}")))?
         {
-            found = Some(fact);
+            let origin = store.origin_of(&fact, |_| false);
+            found = Some((fact, origin));
             break;
         }
     }
-    let fact = found.ok_or_else(|| {
+    let (fact, origin) = found.ok_or_else(|| {
         OpError::InvalidArguments(format!("/memory promote: kein Fakt '{fact_id}' gefunden"))
     })?;
-    let knowledge = knowledge_store(ctx)?;
+    let mut knowledge = knowledge_store(ctx)?;
+    // Der Speicher eines isolierten Projekts ist schon an dessen Herkunft
+    // gebunden.
+    if memory.is_some() && !isolated {
+        knowledge = Arc::new(
+            KnowledgeStore::clone(&knowledge).with_write_origin(knowledge_origin_of(&origin)),
+        );
+    }
     let caller = KnowledgeCaller::from_context(ctx);
     let output = promote_fact(
         &knowledge,
@@ -736,6 +1194,36 @@ fn promote_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpErro
         .map(str::to_owned);
     publish_knowledge(ctx, AREA_PALACE, id);
     Ok(output)
+}
+
+/// `/memory topics` — die eigenen vorläufigen Themen, bei einem isolierten
+/// Projekt danach die gemeinsamen, die seine Leserechte zulassen.
+///
+/// # Errors
+/// - [`OpError::NotAvailable`] — kein Knowledge-Store im Kontext oder
+///   Projektgedächtnis nicht verfügbar.
+/// - Sonst wie [`list_provisional_topics`].
+fn topics_dispatch(ctx: &OpContext) -> Result<OpOutput, OpError> {
+    let knowledge = knowledge_store(ctx)?;
+    let caller = KnowledgeCaller::from_context(ctx);
+    let mut topics = collect_topics(&knowledge, &caller, None)?;
+    if let Some(memory) = project_memory::resolve(ctx)?.filter(MemoryScope::is_isolated) {
+        let filter = memory.origin_filter();
+        if filter != OriginFilter::default() {
+            let shared = KnowledgeStore::new(&harw_home::knowledge_dir(&memory.home().profile_dir));
+            topics.extend(collect_topics(&shared, &caller, Some(&filter))?);
+        }
+    }
+    Ok(render_topics(&topics))
+}
+
+/// Ein vorläufiges Thema in der Ausgabe von `/memory topics`.
+struct ListedTopic {
+    slug: String,
+    title: String,
+    origin: serde_json::Value,
+    /// Aus dem gemeinsamen Wissensspeicher; hier nur lesbar.
+    shared: bool,
 }
 
 /// `/memory topics` — die `provisional` Themen, die `caller` sehen darf.
@@ -757,6 +1245,16 @@ pub fn list_provisional_topics(
     store: &KnowledgeStore,
     caller: &KnowledgeCaller,
 ) -> Result<OpOutput, OpError> {
+    collect_topics(store, caller, None).map(|topics| render_topics(&topics))
+}
+
+/// Sammelt die sichtbaren vorläufigen Themen eines Speichers. Mit `shared` ist
+/// es der gemeinsame Speicher, und nur die zugelassene Herkunft erscheint.
+fn collect_topics(
+    store: &KnowledgeStore,
+    caller: &KnowledgeCaller,
+    shared: Option<&OriginFilter>,
+) -> Result<Vec<ListedTopic>, OpError> {
     use harw_knowledge::memory::palace::{PalaceStatus, artifact_status};
 
     let dir = store.root().join("topics");
@@ -776,10 +1274,18 @@ pub fn list_provisional_topics(
         }
     }
     slugs.sort();
-    let mut topics: Vec<serde_json::Value> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
+    let mut topics = Vec::new();
     for slug in slugs {
-        let Ok(artifact) = topic::read(store, &slug) else {
+        let read = match shared {
+            None => topic::read(store, &slug).map(Some),
+            Some(filter) => store.read_artifact_from_origins(
+                &store.topic_path(&slug),
+                topic::topic_id(&slug),
+                ArtifactKind::TopicMemory,
+                filter,
+            ),
+        };
+        let Ok(Some(artifact)) = read else {
             continue;
         };
         if artifact_status(&artifact) != PalaceStatus::Provisional
@@ -800,14 +1306,45 @@ pub fn list_provisional_topics(
             .get(topic::ORIGIN_KEY)
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        lines.push(format!("· topic/{slug} — {title}"));
-        topics.push(serde_json::json!({
-            "slug": slug,
-            "title": title,
-            "status": PalaceStatus::Provisional.label(),
-            "origin": origin,
-        }));
+        topics.push(ListedTopic {
+            slug,
+            title,
+            origin,
+            shared: shared.is_some(),
+        });
     }
+    Ok(topics)
+}
+
+/// Text und Nutzlast von `/memory topics`. Der Schlüssel `shared` steht nur bei
+/// gemeinsamen Themen.
+fn render_topics(topics: &[ListedTopic]) -> OpOutput {
+    let lines: Vec<String> = topics
+        .iter()
+        .map(|topic| {
+            let mark = if topic.shared {
+                " (gemeinsam, hier nur lesbar)"
+            } else {
+                ""
+            };
+            format!("· topic/{} — {}{mark}", topic.slug, topic.title)
+        })
+        .collect();
+    let data: Vec<serde_json::Value> = topics
+        .iter()
+        .map(|topic| {
+            let mut entry = serde_json::json!({
+                "slug": topic.slug,
+                "title": topic.title,
+                "status": harw_knowledge::memory::palace::PalaceStatus::Provisional.label(),
+                "origin": topic.origin,
+            });
+            if topic.shared {
+                entry["shared"] = serde_json::Value::Bool(true);
+            }
+            entry
+        })
+        .collect();
     let text = if lines.is_empty() {
         "Keine vorläufigen Themen.".to_owned()
     } else {
@@ -817,10 +1354,10 @@ pub fn list_provisional_topics(
             lines.join("\n")
         )
     };
-    Ok(OpOutput {
+    OpOutput {
         text,
-        data: Some(serde_json::json!({ "topics": topics })),
-    })
+        data: Some(serde_json::json!({ "topics": data })),
+    }
 }
 
 /// Kern der Brücke Fakt → Thema (testbar ohne `OpContext`).
@@ -884,15 +1421,31 @@ pub fn promote_fact(
 
 // ── Konsolidierung (Phase 2, Design §5.3/§6) ────────────────────────────────
 
-/// `/memory consolidate [--project|--global]` (Default `--project`).
+/// `/memory consolidate [--project|--global]` (Default `--project`). Ein
+/// isoliertes Projekt pflegt nur den eigenen Anteil.
 ///
 /// # Errors
 /// - [`OpError::NotAvailable`]: `--global`, aber an die Sitzung ist kein
-///   Root-Space gebunden.
+///   Root-Space gebunden; das Projektgedächtnis ist nicht verfügbar oder
+///   geändert; der Job-Store gehört nicht zum isolierten Projekt.
+/// - [`OpError::InvalidArguments`]: `--global` in einem isolierten Projekt.
 /// - [`OpError::Execution`]: Projekt-Erkennung schlug fehl.
 /// - Sonst siehe [`run_consolidate`].
 fn consolidate_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, OpError> {
     let (_positional, scope) = parse_memory_scope_flags(tail, FactScope::Project)?;
+    let spec = consolidate_spec(ctx, scope)?;
+    enqueue_memory_maintenance(ctx, &spec)
+}
+
+/// Prüft den Projektkontext und baut die Payload von [`consolidate_dispatch`].
+fn consolidate_spec(ctx: &OpContext, scope: FactScope) -> Result<MemoryMaintenanceSpec, OpError> {
+    if let Some(memory) = project_memory::resolve(ctx)? {
+        if memory.is_isolated() && scope == FactScope::Global {
+            return Err(refuse_isolated("--global"));
+        }
+        memory.check_current()?;
+        memory.job_ledger_ok(ctx)?;
+    }
     let root = match scope {
         FactScope::Project => project_memories_root(ctx)?,
         FactScope::Global => global_memories_root(ctx)?,
@@ -913,7 +1466,7 @@ fn consolidate_dispatch(ctx: &OpContext, tail: &[String]) -> Result<OpOutput, Op
         FactScope::Project => spec.project_root = Some(root),
         FactScope::Global => spec.global_root = Some(root),
     }
-    enqueue_memory_maintenance(ctx, &spec)
+    Ok(spec)
 }
 
 /// Stößt Phase 2 der Konsolidierung (Design §5.3) an der Fakt-Wurzel `root`
@@ -1630,6 +2183,461 @@ mod job_dispatch_tests {
             matches!(result, Err(OpError::NotAvailable(_))),
             "{result:?}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod project_scope_tests {
+    use super::*;
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
+    use crate::test_support::{TestError, TestResult, ctx};
+    use crate::testutil::toks;
+    use harw_memory::OriginLabel;
+    use harw_operations::context::ServiceMap;
+    use harw_session_store::JobStore;
+
+    fn run(op: &OpContext, tokens: &[&str]) -> Result<OpOutput, OpError> {
+        let tokens = toks(tokens);
+        dispatch(
+            op,
+            &MemoryArgs {
+                sub: tokens.first().cloned(),
+                tail: tokens.into_iter().skip(1).collect(),
+            },
+        )
+    }
+
+    fn write(root: &Path, scope: FactScope, name: &str, origin: Option<OriginLabel>) -> TestResult {
+        let mut store = FactStore::open(root, scope).map_err(ctx("open fact store"))?;
+        if let Some(origin) = origin {
+            store = store.with_origin(origin);
+        }
+        let now = time::OffsetDateTime::now_utc();
+        store
+            .write(&Fact {
+                name: name.to_owned(),
+                description: format!("Gartenregel {name}"),
+                fact_type: FactType::Fact,
+                scope,
+                created: now,
+                updated: now,
+                confidence: 1.0,
+                sources: Vec::new(),
+                tags: Vec::new(),
+                body: "Gartenregel".to_owned(),
+            })
+            .map_err(ctx("write fact"))
+    }
+
+    /// Gemeinsames Gedächtnis mit je einem Eintrag jeder Herkunft.
+    fn seed_shared(project: &IsolatedProject) -> TestResult {
+        let root = project.profile_dir().join("memories");
+        write(
+            &root,
+            FactScope::Global,
+            "allgemein",
+            Some(OriginLabel::General),
+        )?;
+        let other = harw_memory::ProjectId::parse(&"c".repeat(32)).map_err(ctx("other id"))?;
+        write(
+            &root,
+            FactScope::Global,
+            "fremdprojekt",
+            Some(OriginLabel::Project(other)),
+        )?;
+        write(&root, FactScope::Global, "unbelegt", None)
+    }
+
+    #[test]
+    fn an_isolated_project_records_only_into_its_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = project.op_context()?;
+        let recorded = run(&op, &["record", "Gartenregel", "eins"]).map_err(ctx("record fact"))?;
+        let part = project.part()?;
+        assert!(!recorded.text.contains(part.as_str()), "{}", recorded.text);
+
+        let store =
+            FactStore::open_existing(project.layout()?.root.join("memories"), FactScope::Project)
+                .map_err(ctx("open part facts"))?;
+        let facts = store.list().map_err(ctx("list part facts"))?;
+        assert_eq!(facts.len(), 1);
+        let label = OriginLabel::Project(project.project()?).as_source();
+        assert_eq!(facts[0].sources, [label]);
+        assert!(!project.folder.join(".harw/memories").exists());
+        assert!(!project.profile_dir().join("memories").exists());
+
+        let recalled = run(&op, &["recall", "Gartenregel"]).map_err(ctx("recall"))?;
+        assert!(recalled.text.starts_with("1 Treffer"), "{}", recalled.text);
+        Ok(())
+    }
+
+    #[test]
+    fn the_tier_of_an_isolated_project_lies_in_its_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = project.op_context()?;
+        for sub in ["list", "stats", "maintain"] {
+            run(&op, &[sub]).map_err(ctx("tier subcommand"))?;
+        }
+        assert!(project.layout()?.tier.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn global_effects_of_an_isolated_project_are_refused_and_write_nothing() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let op = project.op_context()?;
+        for tokens in [
+            &["record", "Gartenregel", "--global"][..],
+            &["promote", "--to-global", "gartenregel"],
+            &["promote", "gartenregel", "--global"],
+            &["consolidate", "--global"],
+        ] {
+            let result = run(&op, tokens);
+            assert!(
+                matches!(result, Err(OpError::InvalidArguments(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        assert!(!project.profile_dir().join("memories").exists());
+        assert!(!project.layout()?.root.join("memories").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recall_shows_shared_facts_only_as_far_as_they_are_granted() -> TestResult {
+        let cases: [(Reads, &[&str]); 4] = [
+            (Reads::default(), &[]),
+            (
+                Reads {
+                    general: true,
+                    ..Reads::default()
+                },
+                &["allgemein"],
+            ),
+            (
+                Reads {
+                    general: true,
+                    unknown: true,
+                    projects: false,
+                },
+                &["allgemein", "unbelegt"],
+            ),
+            (
+                Reads {
+                    projects: true,
+                    ..Reads::default()
+                },
+                &["fremdprojekt"],
+            ),
+        ];
+        for (reads, visible) in cases {
+            let project = IsolatedProject::new(reads)?;
+            seed_shared(&project)?;
+            let op = project.op_context()?;
+            let text = run(&op, &["recall", "Gartenregel"])
+                .map_err(ctx("recall"))?
+                .text;
+            for name in ["allgemein", "fremdprojekt", "unbelegt"] {
+                assert_eq!(text.contains(name), visible.contains(&name), "{text}");
+            }
+            let count = if visible.is_empty() {
+                "Keine Treffer".to_owned()
+            } else {
+                format!("{} Treffer", visible.len())
+            };
+            assert!(text.starts_with(&count), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recall_reads_trusted_projects_only_with_the_grant() -> TestResult {
+        for granted in [false, true] {
+            let project = IsolatedProject::new(Reads {
+                projects: granted,
+                ..Reads::default()
+            })?;
+            let other = project
+                .folder
+                .parent()
+                .ok_or(TestError::Missing("work folder"))?
+                .join("meadow");
+            write(
+                &other.join(".harw/memories"),
+                FactScope::Project,
+                "wiese",
+                None,
+            )?;
+            harw_home::trust_project(&project.home, &other).map_err(ctx("trust project"))?;
+            let op = project.op_context()?;
+            let text = run(&op, &["recall", "Gartenregel"])
+                .map_err(ctx("recall"))?
+                .text;
+            assert_eq!(text.contains("Projekt meadow"), granted, "{text}");
+        }
+        Ok(())
+    }
+
+    /// Zählt bei jeder Zulassung, wie viele Leser die Quelle schon hatte.
+    struct CountingDelivery {
+        parts: ProjectPartStore,
+        allow: bool,
+        readers_seen: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl ReleasedDelivery for CountingDelivery {
+        fn admit(&self, _session: &str, source: &harw_home::ReleasedSource) -> Result<(), String> {
+            let part = PartId::parse(source.part.as_str()).map_err(|error| error.to_string())?;
+            let record = self.parts.load(&part).map_err(|error| error.to_string())?;
+            self.readers_seen
+                .lock()
+                .map_err(|error| error.to_string())?
+                .push(record.map_or(0, |record| record.readers().len()));
+            if self.allow {
+                Ok(())
+            } else {
+                Err("not recorded".to_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn recall_reads_a_released_project_only_with_the_delivery_service() -> TestResult {
+        use harw_home::project_registry::{
+            PolicyChange, register_ordinary, select_source, update_policy,
+        };
+
+        // Kein Dienst, ein ablehnender und ein zulassender.
+        for allow in [None, Some(false), Some(true)] {
+            let source = IsolatedProject::new(Reads::default())?;
+            let principal =
+                harw_home::UiaPrincipal::profile_root("default").map_err(ctx("principal"))?;
+            let change = PolicyChange {
+                released: Some(true),
+                ..PolicyChange::default()
+            };
+            update_policy(
+                &source.home,
+                &source.record.id,
+                &principal,
+                source.record.revision,
+                change,
+            )
+            .map_err(ctx("release"))?;
+            let part = source.part()?;
+            source
+                .parts()
+                .create(&part, &source.project()?)
+                .map_err(ctx("create part"))?;
+            let memories = source.layout()?.root.join("memories");
+            write(&memories, FactScope::Project, "beet", None)?;
+
+            let folder = source
+                .folder
+                .parent()
+                .ok_or(TestError::Missing("work folder"))?
+                .join("shop");
+            fs::create_dir_all(&folder).map_err(ctx("create shop"))?;
+            let shop = register_ordinary(&source.home, &folder, "shop").map_err(ctx("register"))?;
+            select_source(
+                &source.home,
+                &shop.id,
+                &principal,
+                shop.revision,
+                &source.record.id,
+            )
+            .map_err(ctx("select source"))?;
+            let project = harw_home::ProjectRoot {
+                trust_key: folder.clone(),
+                root: folder,
+                kind: harw_home::ProjectKind::Directory,
+            };
+            let context =
+                harw_home::ResolvedHomeContext::new(&source.home, "default".to_owned(), project)
+                    .map_err(ctx("bind ordinary project"))?;
+
+            let mut services = ServiceMap::new();
+            services.insert(Arc::new(context));
+            let delivery = allow.map(|allow| {
+                Arc::new(CountingDelivery {
+                    parts: source.parts(),
+                    allow,
+                    readers_seen: std::sync::Mutex::new(Vec::new()),
+                })
+            });
+            if let Some(delivery) = &delivery {
+                let service: Arc<dyn ReleasedDelivery> = delivery.clone();
+                services.insert(service);
+            }
+            let op = crate::knowledge_test_support::op_context(services)?;
+            let text = run(&op, &["recall", "Gartenregel"])
+                .map_err(ctx("recall"))?
+                .text;
+
+            assert!(!text.contains(part.as_str()), "{text}");
+            assert_eq!(text.contains("beet"), allow == Some(true), "{text}");
+            let expected = match allow {
+                None => "sind hier nicht enthalten",
+                Some(false) => "nicht verfügbare freigegebene Projektquellen: 1.",
+                Some(true) => "[freigegebenes Projekt] beet",
+            };
+            assert!(text.contains(expected), "{text}");
+            if let Some(delivery) = &delivery {
+                let seen = delivery
+                    .readers_seen
+                    .lock()
+                    .map_err(ctx("readers seen"))?
+                    .clone();
+                assert_eq!(seen, [0], "admitted before the reader is recorded");
+            }
+            let readers = source
+                .parts()
+                .load(&part)
+                .map_err(ctx("load part"))?
+                .map_or(0, |record| record.readers().len());
+            assert_eq!(readers, usize::from(allow == Some(true)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn memory_jobs_of_an_isolated_project_need_its_own_ledger() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let shared = Arc::new(JobStore::new(&project.profile_dir()));
+        let mut services = project.services();
+        services.insert(Arc::clone(&shared));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        for tokens in [&["forget", "eins"][..], &["consolidate"]] {
+            let result = run(&op, tokens);
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        assert!(!shared.root().exists(), "no job was admitted");
+
+        let mut services = project.services();
+        services.insert(Arc::new(JobStore::new(&project.layout()?.root)));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let own = project.layout()?.root.join("memories");
+        for spec in [
+            forget_spec(&op, "eins").map_err(ctx("forget spec"))?,
+            consolidate_spec(&op, FactScope::Project).map_err(ctx("consolidate spec"))?,
+        ] {
+            assert_eq!(spec.project_root.as_ref(), Some(&own));
+            assert_eq!(spec.global_root, None);
+        }
+        run(&op, &["forget", "eins"]).map_err(ctx("forget with own ledger"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_context_is_refused_before_anything_is_written() -> TestResult {
+        let project = IsolatedProject::new(Reads {
+            general: true,
+            ..Reads::default()
+        })?;
+        let op = project.op_context()?;
+        project.withdraw_general()?;
+        for tokens in [
+            &["record", "Gartenregel"][..],
+            &["recall", "Gartenregel"],
+            &["list"],
+            &["maintain"],
+        ] {
+            let result = run(&op, tokens);
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(_))),
+                "{tokens:?}: {result:?}"
+            );
+        }
+        assert!(!project.layout()?.root.join("memories").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_keeps_its_folder_and_gets_no_label() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = crate::config_util::test_home_context(home.path())?;
+        let mut services = ServiceMap::new();
+        services.insert(Arc::clone(&context));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let recorded = run(&op, &["record", "Gartenregel", "eins"]).map_err(ctx("record fact"))?;
+        let root = context.project.root.join(".harw/memories");
+        assert_eq!(context.project_home.memories_dir(), root);
+        assert!(recorded.text.contains(&root.display().to_string()));
+        let facts = FactStore::open_existing(&root, FactScope::Project)
+            .and_then(|store| store.list())
+            .map_err(ctx("list project facts"))?;
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].sources.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_marked_folder_without_a_bound_home_is_refused() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let nested = project.folder.join("beds");
+        for (root, cwd) in [(&project.folder, &project.folder), (&nested, &nested)] {
+            assert!(matches!(
+                refuse_marked_folder(root, cwd),
+                Err(OpError::NotAvailable(_))
+            ));
+        }
+        refuse_marked_folder(&project.home, &project.home).map_err(ctx("unmarked folder"))
+    }
+
+    #[test]
+    fn topics_of_an_isolated_project_follow_the_grant() -> TestResult {
+        use harw_knowledge::KnowledgeOrigin;
+
+        let project = IsolatedProject::new(Reads {
+            general: true,
+            ..Reads::default()
+        })?;
+        let profile = KnowledgeStore::new(&harw_home::knowledge_dir(&project.profile_dir()));
+        let mut services = project.services();
+        services.insert(Arc::new(profile.clone()));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let caller = KnowledgeCaller::from_context(&op);
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        for (store, name) in [
+            (
+                profile.clone().with_write_origin(KnowledgeOrigin::General),
+                "allgemein",
+            ),
+            (profile, "unbelegt"),
+        ] {
+            let time = time::OffsetDateTime::UNIX_EPOCH;
+            let fact = Fact {
+                name: name.to_owned(),
+                description: name.to_owned(),
+                fact_type: FactType::Fact,
+                scope: FactScope::Global,
+                created: time,
+                updated: time,
+                confidence: 1.0,
+                sources: Vec::new(),
+                tags: Vec::new(),
+                body: "Gartenregel".to_owned(),
+            };
+            promote_fact(&store, &caller, &fact, None, now).map_err(ctx("seed topic"))?;
+        }
+        run(&op, &["record", "eigen"]).map_err(ctx("record own fact"))?;
+        run(&op, &["promote", "eigen"]).map_err(ctx("promote own fact"))?;
+
+        let listed = run(&op, &["topics"]).map_err(ctx("topics"))?;
+        let data = listed.data.ok_or(TestError::Missing("topics data"))?;
+        let topics = data["topics"]
+            .as_array()
+            .ok_or(TestError::Missing("topics"))?;
+        assert_eq!(topics.len(), 2, "{}", listed.text);
+        assert_eq!(topics[0]["slug"], "eigen");
+        assert!(topics[0].get("shared").is_none());
+        assert_eq!(topics[1]["slug"], "allgemein");
+        assert_eq!(topics[1]["shared"], true);
+        assert!(!listed.text.contains("unbelegt"), "{}", listed.text);
         Ok(())
     }
 }

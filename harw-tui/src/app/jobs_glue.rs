@@ -27,8 +27,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harw_ops::work_driver::{WorkDriverActivity, latest_owned_activity_matching};
 use harw_tool_job::{Caller, JobEvent, JobId, JobManager, JobState, JobStatus};
 use harw_types::SessionId;
+use tokio::sync::oneshot;
 
 use super::background_agents::enqueue_background_notice;
 use super::{AgentDetailState, ChatApp, Overlay, Role};
@@ -38,6 +40,7 @@ use crate::jobs_panel::{JobDetail, JobRow};
 
 /// Takt, in dem die Jobs-Gruppe (Laufzeit, Fortschritt) nachgeführt wird.
 pub(crate) const JOBS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WORK_DRIVER_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Wahl im Beenden-Dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,9 @@ pub(crate) struct PendingStop {
 pub(crate) struct JobsUi {
     /// Zeitpunkt des letzten Nachführens der Jobs-Gruppe.
     last_refresh: Option<Instant>,
+    pub(super) work_driver: Option<WorkDriverActivity>,
+    work_driver_last_refresh: Option<Instant>,
+    work_driver_read: Option<oneshot::Receiver<Option<WorkDriverActivity>>>,
     /// PL-97 C4: zum Stoppen bestätigter Job (siehe [`note_stop_requested`]).
     pending_stop: Option<PendingStop>,
     /// Im Beenden-Dialog getroffene Wahl (wird beim nächsten Beenden
@@ -88,7 +94,7 @@ pub(crate) struct JobsUi {
 /// Die Job-Verwaltung der Sitzung (nur TUI-Montage).
 pub(crate) fn manager(app: &ChatApp) -> Option<Arc<JobManager>> {
     #[cfg(test)]
-    if let Some(manager) = &app.jobs_ui.test_manager {
+    if let Some(manager) = &app.monitoring.jobs_ui.test_manager {
         return Some(Arc::clone(manager));
     }
     app.runtime
@@ -116,7 +122,124 @@ pub(crate) async fn wait_for_event(router: Option<Arc<harw_runtime::job_wiring::
 
 /// `true`, solange ein Job läuft (Leerlauf-Takt für Laufzeit/Fortschritt).
 pub(crate) fn has_running(app: &ChatApp) -> bool {
-    app.agent_monitor.jobs().iter().any(|row| row.active)
+    app.monitoring
+        .agent_monitor
+        .jobs()
+        .iter()
+        .any(|row| row.active)
+}
+
+fn work_driver_source(
+    app: &ChatApp,
+) -> Option<(
+    &Arc<harw_runtime::RuntimeAssembly>,
+    &crate::WorkDriverActivityFilter,
+)> {
+    let filter = app.monitoring.work_driver_activity_filter.as_ref()?;
+    let runtime = app.runtime().filter(|runtime| {
+        runtime.principal().kind() == harw_types::PrincipalKind::Human
+            && runtime.job_store().is_some()
+            && runtime
+                .operations()
+                .find_by_name("work_driver.status")
+                .is_some()
+    })?;
+    Some((runtime, filter))
+}
+
+fn process_jobs_need_refresh(app: &ChatApp) -> bool {
+    has_running(app)
+        || app.monitoring.jobs_ui.pending_stop.is_some()
+        || app
+            .monitoring
+            .agent_detail
+            .as_ref()
+            .is_some_and(|detail| detail.job.is_some())
+}
+
+/// Keep the idle loop able to discover WorkDriver jobs admitted outside this TUI.
+pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
+    process_jobs_need_refresh(app) || work_driver_source(app).is_some()
+}
+
+pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
+    let mut line = format!("WorkDriver · {}", activity.state_label());
+    if let Some(round) = activity.round {
+        line.push_str(&format!(" · round {round}"));
+    }
+    for detail in [
+        activity
+            .reason
+            .as_deref()
+            .or(activity.work_scope.as_deref()),
+        activity.verification,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        line.push_str(" · ");
+        line.push_str(&crate::sanitize::sanitize_inline(detail));
+    }
+    line
+}
+
+fn refresh_work_driver(app: &mut ChatApp) -> bool {
+    let Some((runtime, filter)) =
+        work_driver_source(app).map(|(runtime, filter)| (Arc::clone(runtime), Arc::clone(filter)))
+    else {
+        app.monitoring.jobs_ui.work_driver_read = None;
+        app.monitoring.jobs_ui.work_driver_last_refresh = None;
+        return app.monitoring.jobs_ui.work_driver.take().is_some();
+    };
+    let ui = &mut app.monitoring.jobs_ui;
+    let mut changed = false;
+    if let Some(read) = ui.work_driver_read.as_mut() {
+        match read.try_recv() {
+            Ok(activity) => {
+                changed = ui.work_driver != activity;
+                ui.work_driver = activity;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                changed = ui.work_driver.take().is_some();
+            }
+        }
+        ui.work_driver_read = None;
+    }
+    let interval = if ui
+        .work_driver
+        .as_ref()
+        .is_some_and(WorkDriverActivity::is_active)
+    {
+        JOBS_REFRESH_INTERVAL
+    } else {
+        WORK_DRIVER_IDLE_REFRESH_INTERVAL
+    };
+    if ui
+        .work_driver_last_refresh
+        .is_some_and(|at| at.elapsed() < interval)
+    {
+        return changed;
+    }
+    let (send, receive) = oneshot::channel();
+    ui.work_driver_read = Some(receive);
+    ui.work_driver_last_refresh = Some(Instant::now());
+    tokio::task::spawn_blocking(move || {
+        let activity = runtime.job_store().and_then(|store| {
+            latest_owned_activity_matching(
+                store,
+                runtime.principal(),
+                runtime.sandbox().workspace(),
+                |work_id| filter(store, work_id),
+            )
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "could not refresh WorkDriver activity");
+                None
+            })
+        });
+        let _ = send.send(activity);
+    });
+    changed
 }
 
 /// Führt die Jobs-Gruppe (und eine offene Job-Detailansicht) nach.
@@ -130,23 +253,37 @@ pub(crate) fn refresh(app: &mut ChatApp, force: bool) -> bool {
     crate::i18n::with_language(app.language, || refresh_scoped(app, force))
 }
 
+/// Refresh idle status without re-listing process jobs on a WorkDriver-only wake.
+pub(crate) fn refresh_idle(app: &mut ChatApp) -> bool {
+    crate::i18n::with_language(app.language, || refresh_idle_scoped(app))
+}
+
+fn refresh_idle_scoped(app: &mut ChatApp) -> bool {
+    if app.monitoring.jobs_ui.last_refresh.is_none() || process_jobs_need_refresh(app) {
+        return refresh_scoped(app, false);
+    }
+    refresh_work_driver(app)
+}
+
 fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
+    let work_driver_changed = refresh_work_driver(app);
     let Some(manager) = manager(app) else {
-        return false;
+        return work_driver_changed;
     };
     if !force
         && app
+            .monitoring
             .jobs_ui
             .last_refresh
             .is_some_and(|at| at.elapsed() < JOBS_REFRESH_INTERVAL)
     {
-        return false;
+        return work_driver_changed;
     }
-    app.jobs_ui.last_refresh = Some(Instant::now());
+    app.monitoring.jobs_ui.last_refresh = Some(Instant::now());
     let rows = rows_of(&manager.list(Caller::Operator));
-    let mut changed = app.agent_monitor.set_jobs(rows);
+    let mut changed = app.monitoring.agent_monitor.set_jobs(rows) || work_driver_changed;
     changed |= report_stop_state(app, Instant::now());
-    if let Some(detail) = app.agent_detail.as_mut()
+    if let Some(detail) = app.monitoring.agent_detail.as_mut()
         && let Some(job) = detail.job.clone()
     {
         let view = detail_of(&manager, &job);
@@ -165,7 +302,7 @@ pub(crate) fn note_stop_requested(
     app: &mut ChatApp,
     target: &crate::mission::stop_job::StopTarget,
 ) {
-    app.jobs_ui.pending_stop = Some(PendingStop {
+    app.monitoring.jobs_ui.pending_stop = Some(PendingStop {
         id: target.job.as_str().to_owned(),
         name: target.name.clone(),
         state: target.state,
@@ -181,10 +318,11 @@ pub(crate) fn note_stop_requested(
 /// # Rückgabe
 /// `true`, wenn eine Zeile hinzukam.
 fn report_stop_state(app: &mut ChatApp, now: Instant) -> bool {
-    let Some(pending) = app.jobs_ui.pending_stop.as_ref() else {
+    let Some(pending) = app.monitoring.jobs_ui.pending_stop.as_ref() else {
         return false;
     };
     let row = app
+        .monitoring
         .agent_monitor
         .jobs()
         .iter()
@@ -204,7 +342,7 @@ fn report_stop_state(app: &mut ChatApp, now: Instant) -> bool {
             ("state", &(state).to_string()),
         ],
     );
-    app.jobs_ui.pending_stop = None;
+    app.monitoring.jobs_ui.pending_stop = None;
     app.push_line(Role::System, line);
     true
 }
@@ -232,15 +370,18 @@ pub(crate) fn open_detail(app: &mut ChatApp) -> bool {
 }
 
 fn open_detail_scoped(app: &mut ChatApp) -> bool {
-    let Some(job) = app.agent_monitor.selected_job() else {
+    let Some(job) = app.monitoring.agent_monitor.selected_job() else {
         return false;
     };
     let job_view = manager(app).and_then(|manager| detail_of(&manager, &job));
     let prev_maximized = app
+        .monitoring
         .agent_detail
         .as_ref()
-        .map_or(app.panels.maximized, |detail| detail.prev_maximized);
-    app.agent_detail = Some(AgentDetailState {
+        .map_or(app.monitoring.panels.maximized, |detail| {
+            detail.prev_maximized
+        });
+    app.monitoring.agent_detail = Some(AgentDetailState {
         agent: SessionId(job.clone()),
         scroll: ChatScroll::new(),
         show_reasoning: true,
@@ -248,7 +389,7 @@ fn open_detail_scoped(app: &mut ChatApp) -> bool {
         job: Some(job),
         job_view,
     });
-    app.panels.maximized = true;
+    app.monitoring.panels.maximized = true;
     true
 }
 
@@ -262,7 +403,7 @@ pub(crate) fn poll(app: &mut ChatApp) -> bool {
 
 fn poll_scoped(app: &mut ChatApp) -> bool {
     let Some(router) = waker(app) else {
-        return false;
+        return refresh_work_driver(app);
     };
     let ui_events = router.take_ui_events();
     let root_notes = router.take_root_notes();
@@ -279,9 +420,17 @@ fn poll_scoped(app: &mut ChatApp) -> bool {
             auto_turn,
             "tui.jobs.root_note"
         );
-        enqueue_background_notice(app, notification.event.render_note(), auto_turn);
+        if let Some(record) =
+            harw_runtime::job_wiring::job_background_result(&notification, app.session_id())
+        {
+            enqueue_background_notice(app, record, auto_turn);
+        }
     }
-    let refreshed = refresh(app, any);
+    let refreshed = if any {
+        refresh_scoped(app, true)
+    } else {
+        refresh_idle_scoped(app)
+    };
     any || refreshed
 }
 
@@ -488,9 +637,10 @@ impl JobsQuitPrompt {
 }
 
 pub(crate) fn refresh_quit_presentation(app: &mut ChatApp) {
-    if let (Some(source), Some(Overlay::JobsQuitChoice(dialog))) =
-        (&app.jobs_ui.quit_prompt, &mut app.overlay)
-    {
+    if let (Some(source), Some(Overlay::JobsQuitChoice(dialog))) = (
+        &app.monitoring.jobs_ui.quit_prompt,
+        &mut app.session_ui.overlay,
+    ) {
         dialog.refresh_owned_presentation(source.dialog());
     }
 }
@@ -518,11 +668,11 @@ pub(crate) async fn before_quit(app: &mut ChatApp) -> bool {
     if manager.running_count() == 0 {
         return true;
     }
-    if app.pending_quit.is_some() {
+    if app.session_ui.pending_quit.is_some() {
         detach_for_exit(app);
         return true;
     }
-    match app.jobs_ui.quit_choice.take() {
+    match app.monitoring.jobs_ui.quit_choice.take() {
         Some(JobsQuitChoice::Stop) => {
             let stopped = manager.stop_all().await;
             tracing::info!(stopped, "tui.jobs.quit_stop_all");
@@ -539,11 +689,11 @@ pub(crate) async fn before_quit(app: &mut ChatApp) -> bool {
                 .filter(|status| !status.meta.state.is_terminal())
                 .collect();
             let source = JobsQuitPrompt::from_statuses(&running);
-            app.overlay = Some(Overlay::JobsQuitChoice(crate::i18n::with_language(
+            app.session_ui.overlay = Some(Overlay::JobsQuitChoice(crate::i18n::with_language(
                 app.language,
                 || source.dialog(),
             )));
-            app.jobs_ui.quit_prompt = Some(source);
+            app.monitoring.jobs_ui.quit_prompt = Some(source);
             false
         }
     }
@@ -667,8 +817,37 @@ mod tests {
             .await
             .map_err(ctx("start"))?;
         let mut app = ChatApp::new(Vec::new(), sandbox(dir)?, SessionId::new());
-        app.jobs_ui.test_manager = Some(Arc::clone(&manager));
+        app.monitoring.jobs_ui.test_manager = Some(Arc::clone(&manager));
         Ok((app, manager, status.meta.job_id))
+    }
+
+    #[test]
+    fn work_driver_idle_tick_skips_the_process_listing_but_job_events_refresh_it() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
+        app.monitoring.jobs_ui.test_manager = Some(
+            JobManager::new(
+                JobManagerConfig::new(dir.path().join("state")),
+                Arc::new(NoopNotifier),
+            )
+            .map_err(ctx("manager"))?,
+        );
+
+        refresh_idle(&mut app);
+        assert!(app.monitoring.jobs_ui.last_refresh.is_some());
+        let past = Instant::now() - JOBS_REFRESH_INTERVAL * 2;
+        app.monitoring.jobs_ui.last_refresh = Some(past);
+        refresh_idle(&mut app);
+        assert_eq!(app.monitoring.jobs_ui.last_refresh, Some(past));
+
+        refresh(&mut app, true);
+        assert!(
+            app.monitoring
+                .jobs_ui
+                .last_refresh
+                .is_some_and(|at| at > past)
+        );
+        Ok(())
     }
 
     /// Plan R9, Teil F: mit laufenden Jobs öffnet das Beenden den Dialog;
@@ -678,13 +857,16 @@ mod tests {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let (mut app, manager, id) = app_with_running_job(dir.path(), false).await?;
         assert!(refresh(&mut app, true), "Jobs-Gruppe übernimmt den Job");
-        assert_eq!(app.agent_monitor.jobs().len(), 1);
+        assert_eq!(app.monitoring.agent_monitor.jobs().len(), 1);
 
         assert!(!before_quit(&mut app).await, "erst fragen");
-        assert!(matches!(app.overlay, Some(Overlay::JobsQuitChoice(_))));
+        assert!(matches!(
+            app.session_ui.overlay,
+            Some(Overlay::JobsQuitChoice(_))
+        ));
 
-        app.overlay = None;
-        app.jobs_ui.quit_choice = Some(JobsQuitChoice::Detach);
+        app.session_ui.overlay = None;
+        app.monitoring.jobs_ui.quit_choice = Some(JobsQuitChoice::Detach);
         assert!(before_quit(&mut app).await);
         assert_eq!(
             manager.running_count(),
@@ -697,7 +879,7 @@ mod tests {
         assert_eq!(status.meta.state, harw_tool_job::JobState::Detached);
         assert!(status.meta.detached);
         // Warnung: der Sandbox-Job endet trotzdem mit harw.
-        let warned = app.export_entries.iter().any(|entry| {
+        let warned = app.session_ui.export_entries.iter().any(|entry| {
             matches!(
                 entry,
                 crate::export::ExportEntry::System(text)
@@ -718,7 +900,7 @@ mod tests {
     async fn quit_choice_stop_stops_all_running_jobs() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let (mut app, manager, id) = app_with_running_job(dir.path(), true).await?;
-        app.jobs_ui.quit_choice = Some(JobsQuitChoice::Stop);
+        app.monitoring.jobs_ui.quit_choice = Some(JobsQuitChoice::Stop);
         assert!(before_quit(&mut app).await);
         let status = manager
             .status(&id, Caller::Operator)
@@ -728,7 +910,7 @@ mod tests {
             before_quit(&mut app).await,
             "nichts läuft mehr: kein Dialog"
         );
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
         Ok(())
     }
 
@@ -739,14 +921,16 @@ mod tests {
         let (mut app, manager, id) = app_with_running_job(dir.path(), true).await?;
         refresh(&mut app, true);
         let index = app
+            .monitoring
             .agent_monitor
             .panel_entries()
             .iter()
             .position(|entry| matches!(entry, crate::agent_monitor::PanelEntry::Job { .. }))
             .ok_or(TestError::Missing("Job-Eintrag"))?;
-        app.agent_monitor.selected = index;
+        app.monitoring.agent_monitor.selected = index;
         assert!(app.open_agent_detail());
         let detail = app
+            .monitoring
             .agent_detail
             .as_ref()
             .ok_or(TestError::Missing("Detail"))?;
@@ -805,7 +989,7 @@ mod tests {
         let tool_id = tool_job.meta.job_id.clone();
         assert!(refresh(&mut app, true), "Jobs-Gruppe übernimmt die Jobs");
 
-        let rows = app.agent_monitor.jobs();
+        let rows = app.monitoring.agent_monitor.jobs();
         let plain = rows
             .iter()
             .find(|row| row.id == plain_id.as_str())
@@ -858,20 +1042,20 @@ mod tests {
     /// bestätigt ihn; liefert die einzige Zeile, die auf dem Bus ankam.
     fn confirm_stop_via_x(app: &mut ChatApp) -> TestResult<String> {
         draw(app, 70, 90)?;
-        app.panels.focus = crate::panes::PaneFocus::Jobs;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Jobs;
         let (bus, mut receiver) = crate::events::harw_event_channel();
         assert!(super::super::handle_key(
             app,
             press(KeyCode::Char('x')),
             &bus
         ));
-        assert!(matches!(app.overlay, Some(Overlay::StopJob(_))));
+        assert!(matches!(app.session_ui.overlay, Some(Overlay::StopJob(_))));
         assert!(
             receiver.try_recv().is_err(),
             "der Dialog schickt noch nichts"
         );
         assert!(super::super::handle_key(app, press(KeyCode::Enter), &bus));
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
         let line = match receiver.try_recv() {
             Ok(crate::events::HarwEvent::Command(line)) => line,
             other => {
@@ -885,7 +1069,7 @@ mod tests {
     }
 
     fn system_text(app: &ChatApp, needle: &str) -> bool {
-        app.export_entries.iter().any(|entry| {
+        app.session_ui.export_entries.iter().any(|entry| {
             matches!(entry, crate::export::ExportEntry::System(text) if text.contains(needle))
         })
     }
@@ -911,7 +1095,7 @@ mod tests {
         let recorder = crate::mission::stop_job::tests::RecordingJobs::new();
         let output = crate::command_exec::execute_command_as(
             &recorder.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Operator,
             &line,
@@ -933,7 +1117,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Owner,
             &line,
@@ -953,9 +1137,12 @@ mod tests {
                 &format!("“ladybird build” – observed state now: {label}")
             ),
             "{:?}",
-            app.export_entries
+            app.session_ui.export_entries
         );
-        assert!(app.jobs_ui.pending_stop.is_none(), "einmal gemeldet");
+        assert!(
+            app.monitoring.jobs_ui.pending_stop.is_none(),
+            "einmal gemeldet"
+        );
         Ok(())
     }
 
@@ -966,22 +1153,22 @@ mod tests {
         let (mut app, manager, id) = app_with_running_job(dir.path(), true).await?;
         refresh(&mut app, true);
         draw(&app, 70, 90)?;
-        app.panels.focus = crate::panes::PaneFocus::Jobs;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Jobs;
         let (bus, mut receiver) = crate::events::harw_event_channel();
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Char('x')),
             &bus
         ));
-        assert!(matches!(app.overlay, Some(Overlay::StopJob(_))));
+        assert!(matches!(app.session_ui.overlay, Some(Overlay::StopJob(_))));
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Esc),
             &bus
         ));
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
         assert!(receiver.try_recv().is_err(), "Esc schickt nichts");
-        assert!(app.jobs_ui.pending_stop.is_none());
+        assert!(app.monitoring.jobs_ui.pending_stop.is_none());
         let status = manager
             .status(&id, Caller::Operator)
             .map_err(ctx("status"))?;
@@ -1009,7 +1196,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Observer,
             &line,
@@ -1028,14 +1215,17 @@ mod tests {
         assert!(!status.meta.stop_requested, "kein Rückfall auf die Job-API");
 
         refresh(&mut app, true);
-        assert!(app.jobs_ui.pending_stop.is_some(), "noch nichts zu melden");
+        assert!(
+            app.monitoring.jobs_ui.pending_stop.is_some(),
+            "noch nichts zu melden"
+        );
         let later = Instant::now() + STOP_STATE_REPORT_AFTER;
         assert!(report_stop_state(&mut app, later));
         let label = crate::jobs_panel::job_state_label(JobState::Running);
         assert!(
             system_text(&app, &format!("observed state now: {label}")),
             "{:?}",
-            app.export_entries
+            app.session_ui.export_entries
         );
         let _ = manager
             .stop(&id, Caller::Operator, harw_tool_job::JobSignal::Kill)
@@ -1058,12 +1248,13 @@ mod tests {
             }),
             ..crate::mission::projection::tests::job_in(id, JobState::Failed)
         };
-        app.agent_monitor
+        app.monitoring
+            .agent_monitor
             .set_jobs(vec![failed("job-1"), failed("job-2")]);
         let rows = |app: &ChatApp| {
             crate::mission::projection::terminal_aggregate(
-                &app.agent_monitor,
-                app.agent_monitor.jobs(),
+                &app.monitoring.agent_monitor,
+                app.monitoring.agent_monitor.jobs(),
             )
         };
         let row = rows(&app);
@@ -1074,22 +1265,25 @@ mod tests {
         );
         let (bus, _receiver) = crate::events::harw_event_channel();
         draw(&app, 70, 90)?;
-        app.panels.focus = crate::panes::PaneFocus::Finished;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Finished;
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Enter),
             &bus
         ));
-        assert!(app.mission.finished_expanded, "Enter klappt zuerst auf");
-        assert!(app.overlay.is_none());
+        assert!(
+            app.monitoring.mission.finished_expanded,
+            "Enter klappt zuerst auf"
+        );
+        assert!(app.session_ui.overlay.is_none());
         draw(&app, 70, 90)?;
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Char('a')),
             &bus
         ));
-        assert!(app.agent_monitor.job_failure_seen("job-1"));
-        assert!(app.agent_monitor.job_failure_seen("job-2"));
+        assert!(app.monitoring.agent_monitor.job_failure_seen("job-1"));
+        assert!(app.monitoring.agent_monitor.job_failure_seen("job-2"));
         let after = rows(&app);
         assert_eq!(
             after
@@ -1104,14 +1298,20 @@ mod tests {
             press(KeyCode::Enter),
             &bus
         ));
-        assert!(matches!(app.overlay, Some(Overlay::View(_))), "Einzelläufe");
+        assert!(
+            matches!(app.session_ui.overlay, Some(Overlay::View(_))),
+            "Einzelläufe"
+        );
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Esc),
             &bus
         ));
-        assert!(app.overlay.is_none());
-        assert_eq!(app.panels.focus, crate::panes::PaneFocus::Finished);
+        assert!(app.session_ui.overlay.is_none());
+        assert_eq!(
+            app.monitoring.panels.focus,
+            crate::panes::PaneFocus::Finished
+        );
         Ok(())
     }
 
@@ -1140,42 +1340,51 @@ mod tests {
         use crate::mission::projection::{TerminalCategory, UNKNOWN_JOB_LABEL, terminal_aggregate};
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
-        app.agent_monitor.apply(&crate::mission::tests::turn_event(
-            "r1",
-            UNKNOWN_JOB_LABEL,
-            harw_protocol::TurnEvent::TurnFailed {
-                turn_id: harw_types::TurnId::new(),
-                reason: "kaputt".to_owned(),
-                retryable: false,
-            },
-        ));
-        app.agent_monitor
+        app.monitoring
+            .agent_monitor
+            .apply(&crate::mission::tests::turn_event(
+                "r1",
+                UNKNOWN_JOB_LABEL,
+                harw_protocol::TurnEvent::TurnFailed {
+                    turn_id: harw_types::TurnId::new(),
+                    reason: "kaputt".to_owned(),
+                    retryable: false,
+                },
+            ));
+        app.monitoring
+            .agent_monitor
             .set_jobs(vec![crate::mission::projection::tests::job_in(
                 "job-1",
                 JobState::Failed,
             )]);
         let role = TerminalCategory::Role(UNKNOWN_JOB_LABEL.to_owned());
         let index_of = |app: &ChatApp, category: &TerminalCategory| {
-            terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs())
-                .iter()
-                .position(|row| row.category == *category)
-                .ok_or(TestError::Missing("Kategorie"))
+            terminal_aggregate(
+                &app.monitoring.agent_monitor,
+                app.monitoring.agent_monitor.jobs(),
+            )
+            .iter()
+            .position(|row| row.category == *category)
+            .ok_or(TestError::Missing("Kategorie"))
         };
         let unseen_of = |app: &ChatApp, category: &TerminalCategory| {
-            terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs())
-                .iter()
-                .find(|row| row.category == *category)
-                .map(|row| row.unseen_failures)
+            terminal_aggregate(
+                &app.monitoring.agent_monitor,
+                app.monitoring.agent_monitor.jobs(),
+            )
+            .iter()
+            .find(|row| row.category == *category)
+            .map(|row| row.unseen_failures)
         };
         let (bus, _receiver) = crate::events::harw_event_channel();
         draw(&app, 70, 90)?;
-        app.panels.focus = crate::panes::PaneFocus::Finished;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Finished;
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Enter),
             &bus
         ));
-        assert!(app.mission.finished_expanded);
+        assert!(app.monitoring.mission.finished_expanded);
         draw(&app, 70, 90)?;
         // Auf die Job-Zeile gleicher Bezeichnung gehen und quittieren.
         assert!(super::super::handle_key(
@@ -1195,7 +1404,7 @@ mod tests {
             press(KeyCode::Char('a')),
             &bus
         ));
-        assert!(app.agent_monitor.job_failure_seen("job-1"));
+        assert!(app.monitoring.agent_monitor.job_failure_seen("job-1"));
         assert_eq!(unseen_of(&app, &TerminalCategory::UnknownJob), Some(0));
         assert_eq!(unseen_of(&app, &role), Some(1), "die Rolle bleibt NEW");
 
@@ -1218,7 +1427,10 @@ mod tests {
             press(KeyCode::Enter),
             &bus
         ));
-        assert!(matches!(app.overlay, Some(Overlay::View(_))), "Einzelläufe");
+        assert!(
+            matches!(app.session_ui.overlay, Some(Overlay::View(_))),
+            "Einzelläufe"
+        );
         assert_eq!(unseen_of(&app, &role), Some(0));
         let shown = screen_text(&app, 70, 90)?;
         assert!(shown.contains("kaputt"), "die Liste der Rolle: {shown}");
@@ -1234,28 +1446,37 @@ mod tests {
     fn cards_without_a_finished_window_keep_unseen_failures_on_screen() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
-        crate::mission::tests::thinking(&mut app.agent_monitor, "w7", "uia-worker", "");
-        app.agent_monitor.apply(&crate::mission::tests::turn_event(
-            "f1",
-            "uia-tester",
-            harw_protocol::TurnEvent::TurnFailed {
-                turn_id: harw_types::TurnId::new(),
-                reason: "kaputt".to_owned(),
-                retryable: false,
-            },
-        ));
+        crate::mission::tests::thinking(&mut app.monitoring.agent_monitor, "w7", "uia-worker", "");
+        app.monitoring
+            .agent_monitor
+            .apply(&crate::mission::tests::turn_event(
+                "f1",
+                "uia-tester",
+                harw_protocol::TurnEvent::TurnFailed {
+                    turn_id: harw_types::TurnId::new(),
+                    reason: "kaputt".to_owned(),
+                    retryable: false,
+                },
+            ));
         let shown = screen_text(&app, 100, 12)?;
-        let regions = app.last_regions.get();
+        let regions = app.viewport.last_regions.get();
         assert!(regions.agents.is_some(), "{regions:?}");
         assert!(regions.finished.is_none(), "{regions:?}");
         assert!(shown.contains("✗ 1"), "{shown}");
         assert!(shown.contains("uia-tester"), "{shown}");
-        assert_eq!(app.agent_monitor.panel_entries().len(), 2, "w7 und f1");
+        assert_eq!(
+            app.monitoring.agent_monitor.panel_entries().len(),
+            2,
+            "w7 und f1"
+        );
 
         let shown = screen_text(&app, 100, 13)?;
-        assert!(app.last_regions.get().finished.is_some(), "{shown}");
+        assert!(
+            app.viewport.last_regions.get().finished.is_some(),
+            "{shown}"
+        );
         assert_eq!(
-            app.agent_monitor.panel_entries().len(),
+            app.monitoring.agent_monitor.panel_entries().len(),
             1,
             "nur w7 neben Finished/Failed"
         );
@@ -1270,27 +1491,30 @@ mod tests {
     async fn stop_job_confirmed_during_a_turn_takes_the_typed_busy_path() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let (mut app, manager, id) = app_with_running_job(dir.path(), true).await?;
-        app.command_registry = crate::CommandRegistry::built_in().map_err(ctx("built_in"))?;
+        app.interaction.command_registry =
+            crate::CommandRegistry::built_in().map_err(ctx("built_in"))?;
         assert!(refresh(&mut app, true));
         draw(&app, 70, 90)?;
-        app.panels.focus = crate::panes::PaneFocus::Jobs;
+        app.monitoring.panels.focus = crate::panes::PaneFocus::Jobs;
         let (bus, mut receiver) = crate::events::harw_event_channel();
         assert!(super::super::handle_key(
             &mut app,
             press(KeyCode::Char('x')),
             &bus
         ));
-        assert!(matches!(app.overlay, Some(Overlay::StopJob(_))));
+        assert!(matches!(app.session_ui.overlay, Some(Overlay::StopJob(_))));
 
         let typed = format!("/jobs stop {id}");
-        let class = crate::command_exec::busy_availability_for(&app.command_registry, &typed);
+        let class =
+            crate::command_exec::busy_availability_for(&app.interaction.command_registry, &typed);
         assert!(class.runs_during_turn(), "{class:?}");
         assert_eq!(
             super::super::route_busy_overlay_key(&mut app, press(KeyCode::Enter)),
             super::super::BusyKeyOutcome::Dispatch(class)
         );
-        assert!(app.overlay.is_none());
+        assert!(app.session_ui.overlay.is_none());
         let queued: Vec<(String, harw_operations::BusyAvailability)> = app
+            .turn_ui
             .busy_jobs
             .queued()
             .iter()
@@ -1392,7 +1616,7 @@ mod tests {
         let mut row = crate::mission::projection::tests::job_in("job-raw", JobState::Running);
         row.name = "raw name {name} 👩🏽‍💻".repeat(12);
         app.language = UiLanguage::German;
-        app.overlay = Some(Overlay::StopJob(
+        app.session_ui.overlay = Some(Overlay::StopJob(
             with_language(app.language, || {
                 crate::mission::stop_job::StopJobDialog::for_row(&row)
             })
@@ -1418,18 +1642,23 @@ mod tests {
         );
         assert!(receiver.try_recv().is_err());
         assert!(
-            app.export_entries.is_empty(),
+            app.session_ui.export_entries.is_empty(),
             "confirmation never reports stop success"
         );
-        app.jobs_ui.quit_prompt = Some(JobsQuitPrompt {
+        app.monitoring.jobs_ui.quit_prompt = Some(JobsQuitPrompt {
             names: vec!["“raw job” (job-raw)".to_owned()],
             count: 1,
             sandboxed: 1,
         });
-        app.overlay = Some(Overlay::JobsQuitChoice(with_language(app.language, || {
-            app.jobs_ui.quit_prompt.as_ref().expect("source").dialog()
+        app.session_ui.overlay = Some(Overlay::JobsQuitChoice(with_language(app.language, || {
+            app.monitoring
+                .jobs_ui
+                .quit_prompt
+                .as_ref()
+                .expect("source")
+                .dialog()
         })));
-        if let Some(Overlay::JobsQuitChoice(dialog)) = app.overlay.as_mut() {
+        if let Some(Overlay::JobsQuitChoice(dialog)) = app.session_ui.overlay.as_mut() {
             dialog.handle_key(press(KeyCode::Down));
         }
         for language in UiLanguage::ALL {
@@ -1445,7 +1674,7 @@ mod tests {
             );
             assert!(shown.contains("job-raw"), "{shown}");
         }
-        if let Some(Overlay::JobsQuitChoice(dialog)) = app.overlay.as_mut() {
+        if let Some(Overlay::JobsQuitChoice(dialog)) = app.session_ui.overlay.as_mut() {
             assert_eq!(
                 handle_quit_choice(dialog, press(KeyCode::Enter)),
                 Some(Some(JobsQuitChoice::Detach))
@@ -1453,9 +1682,10 @@ mod tests {
         } else {
             return Err(TestError::Missing("quit dialog"));
         }
-        app.agent_monitor.set_jobs(vec![row]);
+        app.monitoring.agent_monitor.set_jobs(vec![row]);
         app.language = UiLanguage::French;
         let pending = app
+            .monitoring
             .jobs_ui
             .pending_stop
             .as_ref()
@@ -1472,7 +1702,10 @@ mod tests {
             &[("p0", "job-raw"), ("p1", &raw_name), ("state", state)],
         );
         assert!(system_text(&app, &expected));
-        assert_eq!(app.agent_monitor.jobs()[0].state, JobState::Running);
+        assert_eq!(
+            app.monitoring.agent_monitor.jobs()[0].state,
+            JobState::Running
+        );
         Ok(())
     }
 }

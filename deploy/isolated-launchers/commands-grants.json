@@ -1,0 +1,6 @@
+{
+  "execution_scope": "isolated",
+  "capability": "operator_command",
+  "revision": 1,
+  "grants": []
+}

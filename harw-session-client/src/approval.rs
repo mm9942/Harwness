@@ -5,6 +5,7 @@
 //! with stable tool names for the first two (`shell.exec`, `fs.patch`), and
 //! never passes on the **bodies** of a patch: only the file names. A diff can
 //! be large and carry secrets, and approving does not need it in a prompt.
+//! The question text of the host is kept unchanged.
 
 use harw_protocol::{ApprovalKind, ApprovalRequest};
 
@@ -20,6 +21,8 @@ pub struct ApprovalSummary {
     pub tool: String,
     /// Arguments as JSON.
     pub arguments: serde_json::Value,
+    /// The question in full, exactly as the host sent and stored it.
+    pub summary: String,
 }
 
 /// Describes `request`.
@@ -51,6 +54,7 @@ pub fn describe(request: &ApprovalRequest) -> ApprovalSummary {
         call_id: request.work_id.as_str().to_owned(),
         tool,
         arguments,
+        summary: request.summary.clone(),
     }
 }
 
@@ -118,6 +122,32 @@ mod tests {
             s.arguments == serde_json::json!({"files": ["a.rs", "b.rs"]}),
             "sorted names",
         )?;
+        ensure(!s.arguments.to_string().contains("SECRET"), "no diff body")
+    }
+
+    #[test]
+    fn the_question_is_kept_in_full() -> TestResult {
+        let question = format!(
+            "tool 'agent.grant' requires approval; {}\n  second line <b>\u{1b}[1m ",
+            "a long reason ".repeat(40)
+        );
+        let mut request = wire(ApprovalKind::DynamicTool {
+            turn_id: TurnId::from_str("t"),
+            tool_name: "agent.grant".to_owned(),
+            arguments: serde_json::json!({"request_id": "r-1"}),
+        });
+        request.summary.clone_from(&question);
+        ensure(describe(&request).summary == question, "grant question")?;
+
+        let mut changes = std::collections::HashMap::new();
+        changes.insert("a.rs".to_owned(), "SECRET DIFF".to_owned());
+        let mut request = wire(ApprovalKind::Patch {
+            turn_id: TurnId::from_str("t"),
+            changes,
+        });
+        request.summary.clone_from(&question);
+        let s = describe(&request);
+        ensure(s.summary == question, "patch question")?;
         ensure(!s.arguments.to_string().contains("SECRET"), "no diff body")
     }
 }

@@ -20,6 +20,11 @@
 //! brauchen zusätzlich eine autoritative Anhänge-Quelle (siehe unten); ohne
 //! sie überspringt der Job die Klasse in beiden Modi.
 //!
+//! # Projektgedächtnis
+//! Alle Klassen gehören zum Home oder zum Profil; im Anteil eines isolierten
+//! Projekts liegt nichts davon. Ein Sweep läuft deshalb weder aus dem Ledger
+//! eines Anteils noch für ein isoliertes Projekt, auch nicht als Probelauf.
+//!
 //! # Store-eigene Klassen (PL-100 WP 2.3)
 //! Klassen, die der Session-Store besitzt
 //! ([`StoreClass::from_id`]: `session_transcripts`,
@@ -120,6 +125,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use harw_home::{ProjectMemoryState, ResolvedHomeContext};
 use harw_job_runtime::{
     Budget, Job, JobKind, JobOutcome, JobScope, RetryPolicy, StoredJob, WorkId,
 };
@@ -136,7 +142,9 @@ use harw_untrusted_text::escape_line;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::memory_job::{BLOCKING_GRACE, CANCEL_POLL_INTERVAL, MaintenanceFailure};
+use crate::memory_job::{
+    BLOCKING_GRACE, CANCEL_POLL_INTERVAL, MaintenanceFailure, inside_part, is_part_ledger,
+};
 
 /// [`JobKind::Custom`]-Name der Aufbewahrungs-Sweeps.
 pub const RETENTION_SWEEP_JOB_KIND: &str = "retention_sweep";
@@ -219,11 +227,28 @@ pub fn is_retention_sweep_kind(kind: &JobKind) -> bool {
     matches!(kind, JobKind::Custom(name) if name == RETENTION_SWEEP_JOB_KIND)
 }
 
+/// Lehnt einen Sweep aus dem Ledger oder für die Pfade eines isolierten
+/// Projektteils ab.
+///
+/// # Errors
+/// Fester Text ohne Kennungen und Pfade.
+fn refuse_part(jobs: &JobStore, spec: &RetentionSweepSpec) -> Result<(), String> {
+    let isolated = is_part_ledger(jobs)
+        || inside_part(&spec.home)
+        || spec.project.as_deref().is_some_and(inside_part);
+    if isolated {
+        Err("ein isoliertes Projektgedächtnis hat keine Aufbewahrungsklassen".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 /// Legt einen `Ready`-Job für `spec` im `jobs`-Store an und gibt seine Id
 /// sofort zurück.
 ///
 /// # Errors
-/// Text bei Frist `0` oder wenn der Store den Job ablehnt.
+/// Text bei Frist `0`, für den Anteil eines isolierten Projekts oder wenn der
+/// Store den Job ablehnt.
 pub fn admit_retention_sweep(
     jobs: &JobStore,
     scope: JobScope,
@@ -232,6 +257,7 @@ pub fn admit_retention_sweep(
     if spec.deadline_secs == 0 {
         return Err("deadline_secs muss größer als 0 sein".to_owned());
     }
+    refuse_part(jobs, spec)?;
     let now = Timestamp::now();
     let wall = SignedDuration::from_secs(i64::try_from(spec.deadline_secs).unwrap_or(i64::MAX));
     let mut job = Job::new(
@@ -275,12 +301,23 @@ pub fn admit_retention_sweep(
 /// `harw cleanup`).
 ///
 /// # Errors
+/// [`OpError::InvalidArguments`] in einem isolierten Projekt,
 /// [`OpError::NotAvailable`] ohne Job-Store, [`OpError::Execution`] wenn der
 /// Store den Job ablehnt.
 pub fn enqueue_retention_sweep(
     ctx: &OpContext,
     spec: &RetentionSweepSpec,
 ) -> Result<OpOutput, OpError> {
+    // Nur der Zustand zählt: ein nicht verfügbares Projektgedächtnis hindert
+    // einen gewöhnlichen Ordner nicht am Aufräumen.
+    if ctx
+        .service::<Arc<ResolvedHomeContext>>()
+        .is_some_and(|home| home.memory.state() == ProjectMemoryState::Isolated)
+    {
+        return Err(crate::project_memory::refuse_isolated(
+            "Aufbewahrungs-Sweep",
+        ));
+    }
     let jobs = ctx.service::<Arc<JobStore>>().ok_or_else(|| {
         OpError::NotAvailable("kein dauerhafter Job-Store konfiguriert".to_owned())
     })?;
@@ -820,7 +857,8 @@ fn display_dir(dir: &Path) -> String {
 }
 
 /// Gemeinsamer asynchroner Treiber: Handler-Kern in `spawn_blocking`, Abbruch
-/// per Signal und per Store-Poll (`Cancelled` im Job-Store).
+/// per Signal und per Store-Poll (`Cancelled` im Job-Store). Für einen Anteil
+/// endet der Job als `Failed`, bevor etwas gelesen oder gelöscht wird.
 pub async fn run_retention_sweep_job<F>(
     spec: RetentionSweepSpec,
     work_id: WorkId,
@@ -834,6 +872,9 @@ where
         return JobOutcome::Cancelled {
             reason: "cancelled before the retention sweep started".to_owned(),
         };
+    }
+    if let Err(reason) = refuse_part(&store, &spec) {
+        return JobOutcome::Failed { reason };
     }
     let flag = SweepCancel::new();
     let wait = Duration::from_secs(spec.deadline_secs).saturating_add(BLOCKING_GRACE);
@@ -1869,6 +1910,100 @@ mod tests {
         assert!(!old.exists(), "the aged backup is gone");
         assert!(recent.exists(), "the newest backup stays");
         assert!(transcript.exists(), "a transcript is never a backup");
+        Ok(())
+    }
+
+    // -- Projektgedächtnis --------------------------------------------------
+
+    use crate::project_memory::fixture::{IsolatedProject, Reads};
+    use harw_session_store::JobListQuery;
+    use harw_types::{TenantId, WorkspaceId};
+
+    fn scope() -> JobScope {
+        JobScope::new(
+            TenantId::from_str("test-tenant"),
+            WorkspaceId::from_str("ws"),
+            ApprovalActor::Operator {
+                id: "tester".to_owned(),
+            },
+        )
+    }
+
+    fn listed(jobs: &JobStore) -> TestResult<usize> {
+        jobs.list(&JobListQuery::default())
+            .map(|page| page.jobs.len())
+            .map_err(ctx("list jobs"))
+    }
+
+    #[tokio::test]
+    async fn a_sweep_never_runs_from_or_for_an_isolated_part() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let part = project.layout()?.root;
+        let (home, plain) = setup()?;
+        let in_part = |apply| RetentionSweepSpec {
+            project: Some(part.join("state")),
+            apply,
+            ..plain.clone()
+        };
+        let own = Arc::new(JobStore::new(&part));
+        let shared = Arc::new(JobStore::new(&project.profile_dir()));
+        for apply in [false, true] {
+            let spec = RetentionSweepSpec {
+                apply,
+                ..plain.clone()
+            };
+            for (jobs, spec) in [(&own, spec), (&shared, in_part(apply))] {
+                let Err(reason) = admit_retention_sweep(jobs, scope(), &spec) else {
+                    return Err(TestError::Missing("refusal"));
+                };
+                ensure(
+                    !reason.contains(project.part()?.as_str()),
+                    "the refusal hides the part",
+                )?;
+                let outcome = run_retention_sweep_job(
+                    spec,
+                    WorkId::new(),
+                    Arc::clone(jobs),
+                    std::future::pending::<()>(),
+                )
+                .await;
+                assert_eq!(outcome, JobOutcome::Failed { reason });
+            }
+        }
+        assert_eq!((listed(&own)?, listed(&shared)?), (0, 0));
+        assert_eq!(count_logs(&home)?, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_ledger_still_sweeps() -> TestResult {
+        let (home, mut spec) = setup()?;
+        spec.apply = true;
+        let jobs = Arc::new(JobStore::new(&home.path().join("state")));
+        let id = admit_retention_sweep(&jobs, scope(), &spec).map_err(ctx("admit"))?;
+        let outcome = run_retention_sweep_job(spec, id, jobs, std::future::pending::<()>()).await;
+        ensure(
+            matches!(outcome, JobOutcome::Succeeded { .. }),
+            "the sweep runs",
+        )?;
+        assert_eq!(count_logs(&home)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_cannot_enqueue_a_sweep() -> TestResult {
+        let project = IsolatedProject::new(Reads::default())?;
+        let (_home, spec) = setup()?;
+        let jobs = Arc::new(JobStore::new(&project.profile_dir()));
+        let mut services = project.services();
+        services.insert(Arc::clone(&jobs));
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let result = enqueue_retention_sweep(&op, &spec);
+        ensure(
+            matches!(result, Err(OpError::InvalidArguments(_))),
+            "an isolated project is refused",
+        )?;
+        assert_eq!(listed(&jobs)?, 0);
         Ok(())
     }
 }

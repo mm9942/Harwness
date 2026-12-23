@@ -1,7 +1,7 @@
 //! Composition-Root-Helfer für `harw`-Einstiege über [`harw_runtime`].
 //!
 //! # Beschreibung
-//! Sieben kleine, seiteneffektarme Bausteine, aus denen ein Einstieg (TUI,
+//! Kleine, seiteneffektarme Bausteine, aus denen ein Einstieg (TUI,
 //! One-Shot, Gateway, Job-Worker, Doctor, …) seinen Aufruf von
 //! [`harw_runtime::RuntimeAssembly::builder`] zusammensetzt, statt die
 //! Montage-Reihenfolge (Spec → Sitzungswurzel → Speicher → Modell → Bau) an
@@ -21,13 +21,19 @@
 //!   Einstiege.
 //! - [`doctor_assembly`] — die Runtime-Montage für `harw doctor`
 //!   ([`EntryKind::Doctor`], flüchtiger Speicher, keine Jobs/Freigaben).
+//! - [`LocalMemory`] — das eine aufgelöste Projekt-Gedächtnis eines lokalen
+//!   Chats; Ledger, Tier- und Fakten-Speicher werden erst danach geöffnet.
+//! - [`profile_memory_context`], [`refuse_isolated`] — dieselbe Auflösung für
+//!   Einstiege, die nur im Namen des Profils laufen.
 //!
 //! # Nebenläufigkeit
-//! Alle sieben Funktionen sind zustandslos bezüglich `self`;
+//! Alle Funktionen sind zustandslos bezüglich `self`;
 //! [`profile_sessions_root`] legt ein Verzeichnis an
-//! (`std::fs::create_dir_all`), sonst kein I/O außer dem, das
-//! [`build_assembly`]/[`doctor_assembly`] über den Builder und
-//! [`configured_secret_resolver`] über den versiegelten Speicher auslösen.
+//! (`std::fs::create_dir_all`), [`LocalMemory::open`] registriert ein
+//! gewöhnliches Projekt und legt das Projekt-Home an. Sonst kein I/O außer dem
+//! Lesen der Projekt-Registry und dem, das [`build_assembly`]/
+//! [`doctor_assembly`] über den Builder und [`configured_secret_resolver`]
+//! über den versiegelten Speicher auslösen.
 //!
 //! # Fehler
 //! [`profile_sessions_root`], [`build_assembly`], [`configured_secret_resolver`]
@@ -40,13 +46,19 @@ use std::sync::Arc;
 
 use harw_config::{ResolvedConfig, SessionSection};
 use harw_core::{InMemoryStateStore, SessionThreadMapper, StateStore, TranscriptStateStore};
-use harw_home::{active_profile_name, profile_dir};
+use harw_home::{
+    MemoryRequest, ProjectMemoryState, ResolvedHomeContext, SessionBinding, UiaPrincipal,
+    active_profile_name, profile_dir,
+};
 use harw_protocol::SessionEvent;
+use harw_registry_defaults::ConfigAgents;
+use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_runtime::{
     EmbeddedAgent, EntryKind, ModelSource, RuntimeAssembly, RuntimeSpec, RuntimeStores,
+    discover_memory_project, open_home_context, resolve_home_context, session_binding,
 };
-use harw_session_store::TranscriptStore;
-use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+use harw_session_store::{PartId, TranscriptStore};
+use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind, SessionId};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Baut das [`EmbeddedAgent`] aus der verifizierten eingebetteten UIA
@@ -64,6 +76,13 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Artefakt (das schon einmal verifiziert wurde) sich unerwartet nicht noch
 /// einmal als Bundle lesen lässt.
 fn embedded_uia_agent() -> Option<Arc<EmbeddedAgent>> {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+    ))]
+    if crate::embedded_uia::gateway_selected() {
+        return crate::embedded_uia::profiled::gateway_agent();
+    }
     let uia = crate::embedded_uia::embedded_uia()?;
     let bundle = harw_agent_artifact::Bundle::from_artifact(&uia.artifact).ok()?;
     EmbeddedAgent::from_bundle(bundle, &uia.artifact)
@@ -113,8 +132,8 @@ pub(crate) fn runtime_spec(
         // `harw-runtime/src/assembly.rs::resolve_embedded_uia`). `None` in
         // jedem gewöhnlichen (nicht personalisierten) Build.
         embedded: embedded_uia_agent(),
-        // #22 Welle 3C: `harw-cli` verdrahtet kein `ChildBackend` — jeder
-        // Kind-Lauf bleibt in-process wie bisher.
+        // A DualPlane gateway may install a private child backend after
+        // revalidating the hosted creator for the selected root.
         child_backend: None,
     }
 }
@@ -467,8 +486,435 @@ pub(crate) fn doctor_assembly(home: &Path, cwd: &Path) -> Result<RuntimeAssembly
     .map_err(|error| format!("doctor: {error}"))
 }
 
+/// Gemeldet, wenn sich Zustand, Teil oder Schreibwurzel seit dem Start
+/// geändert haben: die geöffneten Speicher gehören dann nicht mehr zum Projekt.
+const MEMORY_CHANGED: &str = "Das Projekt-Gedächtnis hat sich geändert; bitte neu starten.";
+
+/// Die Identität, unter der ein lokaler Lauf Projekt-Gedächtnis schreibt.
+///
+/// Folgt der Auswahl der Montage: `--agent` bzw. ein konfigurierter
+/// Wurzel-Agent und jeder Einstieg ohne UIA laufen im Namen des Profils;
+/// Tui und One-Shot unter der eingebetteten, sonst der konfigurierten UIA. Es
+/// zählt die ID der Definition, nicht ihr Name in der Konfiguration.
+/// `spec.active_agent` muss deshalb vorher gesetzt sein.
+///
+/// `None`: die konfigurierte UIA ist nicht bekannt. Ob das ein Fehler ist,
+/// entscheidet die Montage; die persönliche UIA-Arbeit ersetzt die Auswahl.
+///
+/// # Errors
+/// Die eingebauten Definitionen sind nicht ladbar oder die Identität ist
+/// ungültig.
+pub(crate) fn memory_principal(
+    spec: &RuntimeSpec,
+    config: &ResolvedConfig,
+    agents: &ConfigAgents,
+    profile: &str,
+) -> Result<Option<UiaPrincipal>, String> {
+    let uia_entry = matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot);
+    let principal = if spec.active_agent.is_some() || !uia_entry {
+        UiaPrincipal::profile_root(profile)
+    } else if let Some(embedded) = spec.embedded.as_deref() {
+        let ir = harw_agent_dsl::executable::ExecutableAgentIr::from(embedded.root_ir());
+        UiaPrincipal::local_definition(profile, ir.id().to_string())
+    } else if let Some(name) = config.harness.active_uia_definition.as_deref() {
+        let definition = match agents.executable_agents.get(name) {
+            Some(ir) => Some(ir.id().to_string()),
+            None => builtin_agent_definitions(&agents.executable_agents)
+                .map_err(|error| error.to_string())?
+                .get(name)
+                .map(|ir| ir.id().to_string()),
+        };
+        let Some(definition) = definition else {
+            return Ok(None);
+        };
+        UiaPrincipal::local_definition(profile, definition)
+    } else {
+        // Ohne UIA lehnt die Montage den Einstieg mit ihrer eigenen Meldung ab.
+        UiaPrincipal::profile_root(profile)
+    };
+    principal.map(Some).map_err(|error| error.to_string())
+}
+
+/// Das einmal aufgelöste Projekt-Gedächtnis eines lokalen Chats.
+///
+/// Alles, was der Chat an Projektspeichern öffnet, stammt aus
+/// [`Self::context`]. Vor jedem Start und jeder Übernahme einer Sitzung prüft
+/// [`Self::check_session`], dass Sitzung und Ordner noch zusammengehören.
+#[derive(Clone)]
+pub(crate) struct LocalMemory {
+    request: MemoryRequest,
+    profile: String,
+    sessions_root: PathBuf,
+    context: Arc<ResolvedHomeContext>,
+    /// Die UIA ließ sich nicht bestimmen; `request.principal` ist dann nur ein
+    /// Ersatz.
+    unknown_uia: bool,
+}
+
+impl LocalMemory {
+    /// Die UIA dieses Chats; `None`, wenn sie unbekannt ist. Nie ersatzweise
+    /// das Profil.
+    pub(crate) fn principal(&self) -> Option<&UiaPrincipal> {
+        (!self.unknown_uia).then_some(&self.request.principal)
+    }
+
+    /// Löst das Projekt für einen Chat auf, der gleich arbeitet: registriert
+    /// ein gewöhnliches Projekt und legt das Projekt-Home an.
+    ///
+    /// # Errors
+    /// Projekt nicht erkennbar, nicht benutzbar oder nicht anlegbar, oder ein
+    /// isoliertes Projekt mit unbekannter UIA. Ein Fehler heißt nie
+    /// „gewöhnlich".
+    ///
+    /// # Concurrency
+    /// Wartet bis zu zehn Sekunden auf die Sperre der Projekt-Registry.
+    pub(crate) fn open(
+        spec: &RuntimeSpec,
+        config: &ResolvedConfig,
+        agents: &ConfigAgents,
+        sessions_root: &Path,
+    ) -> Result<Self, String> {
+        Self::with(spec, config, agents, sessions_root, open_home_context)
+    }
+
+    /// Wie [`Self::open`], schreibt aber nichts; für Listen und Prüfungen.
+    ///
+    /// # Errors
+    /// Wie [`Self::open`].
+    pub(crate) fn resolve(
+        spec: &RuntimeSpec,
+        config: &ResolvedConfig,
+        agents: &ConfigAgents,
+        sessions_root: &Path,
+    ) -> Result<Self, String> {
+        Self::with(spec, config, agents, sessions_root, resolve_home_context)
+    }
+
+    fn with(
+        spec: &RuntimeSpec,
+        config: &ResolvedConfig,
+        agents: &ConfigAgents,
+        sessions_root: &Path,
+        resolve: fn(&MemoryRequest, &str) -> harw_runtime::RuntimeResult<ResolvedHomeContext>,
+    ) -> Result<Self, String> {
+        let home = std::path::absolute(&spec.home).map_err(|error| error.to_string())?;
+        let profile = active_profile_name(&home);
+        let principal = memory_principal(spec, config, agents, &profile)?;
+        let unknown_uia = principal.is_none();
+        let request = MemoryRequest {
+            principal: match principal {
+                Some(principal) => principal,
+                None => UiaPrincipal::profile_root(profile.as_str())
+                    .map_err(|error| error.to_string())?,
+            },
+            part_base: profile_dir(&home, &profile).map_err(|error| error.to_string())?,
+            home,
+            cwd: spec.cwd.clone(),
+            project: discover_memory_project(&spec.cwd, &config.harness)
+                .map_err(|error| error.to_string())?,
+            session: SessionBinding::New,
+        };
+        // Nur ein Teil hängt an der Identität. Mit unbekannter UIA wird deshalb
+        // nichts angelegt; ein gewöhnliches Projekt überlässt den Fehler der
+        // Montage.
+        let context = if unknown_uia {
+            resolve_home_context(&request, &profile)
+        } else {
+            resolve(&request, &profile)
+        };
+        let context = context.map_err(|error| error.to_string())?;
+        if unknown_uia && context.memory.state() == ProjectMemoryState::Isolated {
+            let name = config.harness.active_uia_definition.as_deref();
+            return Err(format!(
+                "UIA '{}' did not resolve",
+                name.unwrap_or_default()
+            ));
+        }
+        Ok(Self {
+            request,
+            profile,
+            sessions_root: sessions_root.to_path_buf(),
+            context: Arc::new(context),
+            unknown_uia,
+        })
+    }
+
+    /// Der Kontext, aus dem alle Projektspeicher dieses Chats stammen.
+    pub(crate) fn context(&self) -> &Arc<ResolvedHomeContext> {
+        &self.context
+    }
+
+    /// Ob das Projekt ein eigenes, getrenntes Gedächtnis hat.
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.context.memory.state() == ProjectMemoryState::Isolated
+    }
+
+    /// Der Teil, dessen Sitzungen zu diesem Projekt gehören; `None` außer beim
+    /// isolierten Projekt.
+    ///
+    /// # Errors
+    /// Der Teil des isolierten Projekts lässt sich nicht bestimmen.
+    pub(crate) fn session_part(&self) -> Result<Option<PartId>, String> {
+        if !self.is_isolated() {
+            return Ok(None);
+        }
+        self.context
+            .memory
+            .part()
+            .and_then(|part| PartId::parse(part.as_str()).ok())
+            .map(Some)
+            .ok_or_else(|| "Das isolierte Projekt lässt sich nicht bestimmen.".to_owned())
+    }
+
+    /// Prüft, dass `session` (oder eine neue Sitzung) in diesem Ordner
+    /// weitergehen darf und das Projekt-Gedächtnis noch dasselbe ist. Schreibt
+    /// nichts.
+    ///
+    /// # Errors
+    /// Die Sitzung gehört zu einem anderen Projekt (der Text nennt dessen
+    /// Ordner), ihre Zuordnung ist nicht prüfbar, oder das Gedächtnis hat sich
+    /// seit dem Start geändert.
+    pub(crate) fn check_session(&self, session: Option<&SessionId>) -> Result<(), String> {
+        let request = MemoryRequest {
+            session: session.map_or(SessionBinding::New, |session| {
+                session_binding(&self.sessions_root, session)
+            }),
+            ..self.request.clone()
+        };
+        let now =
+            resolve_home_context(&request, &self.profile).map_err(|error| error.to_string())?;
+        let (now, then) = (&now.memory, &self.context.memory);
+        if now.state() == then.state()
+            && now.part() == then.part()
+            && now.write_root() == then.write_root()
+        {
+            Ok(())
+        } else {
+            Err(MEMORY_CHANGED.to_owned())
+        }
+    }
+}
+
+/// Löst das Projekt-Gedächtnis von `cwd` im Namen des Profils auf, ohne die
+/// Konfiguration zu laden und ohne etwas zu schreiben.
+///
+/// # Errors
+/// Ordner nicht erkennbar oder nicht benutzbar; der Text nennt Ordner und Grund.
+pub(crate) fn profile_memory_context(
+    home: &Path,
+    cwd: &Path,
+) -> Result<ResolvedHomeContext, String> {
+    let home = std::path::absolute(home).map_err(|error| error.to_string())?;
+    let profile = active_profile_name(&home);
+    let request = MemoryRequest {
+        principal: UiaPrincipal::profile_root(profile.as_str())
+            .map_err(|error| error.to_string())?,
+        part_base: profile_dir(&home, &profile).map_err(|error| error.to_string())?,
+        home,
+        cwd: cwd.to_path_buf(),
+        project: harw_home::discover_project(cwd, &[]).map_err(|error| error.to_string())?,
+        session: SessionBinding::New,
+    };
+    resolve_home_context(&request, &profile).map_err(|error| error.to_string())
+}
+
+/// Lehnt `what` in einem isolierten Projekt ab: der Einstieg schreibt noch in
+/// die Speicher des Profils. Schreibt nichts.
+///
+/// # Errors
+/// Isoliertes Projekt, oder ein Ordner, der nicht benutzbar ist
+/// ([`profile_memory_context`]).
+pub(crate) fn refuse_isolated(home: &Path, cwd: &Path, what: &str) -> Result<(), String> {
+    if profile_memory_context(home, cwd)?.memory.state() == ProjectMemoryState::Isolated {
+        return Err(format!(
+            "{what} ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar"
+        ));
+    }
+    Ok(())
+}
+
+/// Ein Home mit Projekten für die Gedächtnis-Tests dieses Crates.
+#[cfg(test)]
+pub(crate) mod memory_fixture {
+    use super::*;
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_home::project_registry::{
+        CreateIsolated, PendingOperation, SessionInventory, activate_create, begin_create,
+        prepare_create,
+    };
+    use harw_session_store::{RecordKind, TranscriptRecord};
+    use harw_types::ThreadRef;
+
+    pub(crate) const UIA: &str = "harwness.agent.memory-uia@1";
+
+    /// `<tempdir>/user` mit Harwness-Home und Projektordnern darin; direkt im
+    /// Tempdir endet die Projektsuche.
+    pub(crate) struct World {
+        _dir: tempfile::TempDir,
+        user: PathBuf,
+        pub(crate) home: PathBuf,
+    }
+
+    impl World {
+        /// Ein gescaffoldetes Home mit der aktiven UIA [`UIA`].
+        pub(crate) fn new() -> TestResult<Self> {
+            let dir = tempfile::tempdir().map_err(ctx("world"))?;
+            let user = std::fs::canonicalize(dir.path())
+                .map_err(ctx("canonical world"))?
+                .join("user");
+            let home = user.join(".harw");
+            harw_home::ensure_home(&home).map_err(ctx("scaffold home"))?;
+            let profile = home.join("profiles/default");
+            let agent = profile.join("agents/memory-uia");
+            std::fs::create_dir_all(&agent).map_err(ctx("uia dir"))?;
+            std::fs::write(
+                agent.join("definition.toml"),
+                format!(
+                    "schema = \"harwness.agent/v1\"\nid = \"{UIA}\"\nversion = \"1.0.0\"\n\
+                     role = \"user-interface\"\nspecialization = \"terminal-ui\"\n"
+                ),
+            )
+            .map_err(ctx("uia definition"))?;
+            let config = profile.join("config.toml");
+            let existing = std::fs::read_to_string(&config).map_err(ctx("profile config"))?;
+            // Vorangestellt: die Vorlage endet in einer offenen Tabelle.
+            std::fs::write(
+                &config,
+                format!("active_uia_definition = \"{UIA}\"\n\n{existing}"),
+            )
+            .map_err(ctx("activate uia"))?;
+            Ok(Self {
+                _dir: dir,
+                user,
+                home,
+            })
+        }
+
+        pub(crate) fn folder(&self, name: &str) -> TestResult<PathBuf> {
+            let folder = self.user.join(name);
+            std::fs::create_dir_all(&folder).map_err(ctx("project folder"))?;
+            Ok(folder)
+        }
+
+        pub(crate) fn profile_dir(&self) -> PathBuf {
+            self.home.join("profiles/default")
+        }
+
+        pub(crate) fn sessions(&self) -> TestResult<PathBuf> {
+            profile_sessions_root(&self.home).map_err(TestError::Unexpected)
+        }
+
+        /// Ein neuer Projektordner mit eigenem Gedächtnis.
+        pub(crate) fn isolated(&self, name: &str) -> TestResult<PathBuf> {
+            let folder = self.folder(name)?;
+            let request = CreateIsolated {
+                folder: folder.clone(),
+                name: "Garden".to_owned(),
+                request_id: harw_home::project_key(&folder),
+                principal: UiaPrincipal::profile_root("default").map_err(ctx("principal"))?,
+                read_general: false,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: false,
+                part_base: self.profile_dir(),
+            };
+            let record = begin_create(
+                &self.home,
+                &request,
+                &SessionInventory::complete(Vec::new()),
+            )
+            .map_err(ctx("begin create"))?;
+            let Some(PendingOperation::Create { operation, .. }) = &record.pending else {
+                return Err(TestError::Missing("open creation"));
+            };
+            prepare_create(&self.home, &record.id, operation).map_err(ctx("prepare create"))?;
+            activate_create(&self.home, &record.id, operation).map_err(ctx("activate create"))?;
+            Ok(folder)
+        }
+
+        pub(crate) fn damage_registry(&self) -> TestResult {
+            let path = harw_home::project_registry_path(&self.home);
+            std::fs::write(path, "not a registry").map_err(ctx("damage registry"))
+        }
+
+        /// Das Gedächtnis, das der Chat in `folder` hätte.
+        pub(crate) fn memory(&self, folder: &Path) -> TestResult<LocalMemory> {
+            let principal = local_principal(IngressSurface::Tui);
+            let spec = runtime_spec(EntryKind::Tui, &self.home, folder, principal);
+            let (config, agents, _trust) =
+                harw_runtime::load_config_with_agents(&spec).map_err(ctx("load config"))?;
+            LocalMemory::open(&spec, &config, &agents, &self.sessions()?)
+                .map_err(TestError::Unexpected)
+        }
+
+        /// Eine Sitzung mit einer Nachricht, wie sie der Chat in `folder`
+        /// angelegt hätte.
+        pub(crate) fn session(&self, folder: &Path, id: &str) -> TestResult<SessionId> {
+            let sessions = self.sessions()?;
+            let id = SessionId::from_str(id);
+            harw_runtime::bind_new_session(self.memory(folder)?.context(), &sessions, &id)
+                .map_err(ctx("bind session"))?;
+            TranscriptStore::new(&sessions)
+                .append(&TranscriptRecord::new(
+                    id.clone(),
+                    ThreadRef::from_str("root"),
+                    0,
+                    jiff::Timestamp::now(),
+                    RecordKind::Item,
+                    serde_json::json!({
+                        "type": "user_message",
+                        "content": [{ "type": "text", "text": "Hallo" }],
+                    }),
+                ))
+                .map_err(ctx("append record"))?;
+            let key = harw_home::project_key(folder);
+            harw_session_store::meta::set_project(
+                &sessions,
+                &id,
+                Some(folder),
+                Some(folder),
+                Some(&key),
+            )
+            .map_err(ctx("tag session"))?;
+            Ok(id)
+        }
+    }
+
+    /// Alle Pfade unterhalb von `root`, sortiert; leer, wenn es ihn nicht gibt.
+    pub(crate) fn tree(root: &Path) -> TestResult<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        let mut open = vec![root.to_path_buf()];
+        while let Some(directory) = open.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ctx("read directory")(error)),
+            };
+            for entry in entries {
+                let path = entry.map_err(ctx("directory entry"))?.path();
+                if path.is_dir() {
+                    open.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// Der Verzeichnisname des Teils von `memory`; er darf in keinem Text stehen.
+    pub(crate) fn part_name(memory: &LocalMemory) -> TestResult<String> {
+        let part = memory.context().memory.part();
+        Ok(part
+            .ok_or(TestError::Missing("isolated part"))?
+            .as_str()
+            .to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::memory_fixture::{UIA, World, part_name, tree};
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_types::{IngressSurface, PermissionTier, PrincipalKind, SessionId, ThreadRef};
@@ -689,6 +1135,191 @@ mod tests {
         assert_eq!(snapshot.entry, EntryKind::Doctor);
         assert_eq!(snapshot.principal.surface(), IngressSurface::Cli);
         assert_eq!(snapshot.principal.tier(), PermissionTier::Operator);
+        Ok(())
+    }
+
+    fn refused(result: Result<(), String>) -> TestResult<String> {
+        result.err().ok_or(TestError::Missing("refusal"))
+    }
+
+    /// Dieselbe Regel wie die Montage: nur eine UIA an einer Nutzeroberfläche
+    /// hat eine eigene Identität, und es zählt die ID ihrer Definition.
+    #[test]
+    fn memory_principal_follows_the_root_selection() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("shop")?;
+        let spec = |entry| {
+            let principal = local_principal(IngressSurface::Tui);
+            runtime_spec(entry, &world.home, &folder, principal)
+        };
+        let (config, agents, _trust) =
+            harw_runtime::load_config_with_agents(&spec(EntryKind::Tui)).map_err(ctx("config"))?;
+        let of = |spec: &RuntimeSpec| {
+            memory_principal(spec, &config, &agents, "default")
+                .map_err(TestError::Unexpected)?
+                .ok_or(TestError::Missing("known UIA"))
+        };
+        let profile = UiaPrincipal::profile_root("default").map_err(ctx("profile root"))?;
+        let ir = agents
+            .agent_irs
+            .get(UIA)
+            .ok_or(TestError::Missing("UIA IR"))?;
+        let uia = UiaPrincipal::local_definition("default", ir.id.to_string())
+            .map_err(ctx("local definition"))?;
+
+        assert_eq!(of(&spec(EntryKind::Tui))?, uia);
+        assert_eq!(of(&spec(EntryKind::OneShot))?, uia);
+        for entry in [EntryKind::Analyze, EntryKind::Web, EntryKind::GatewayDream] {
+            assert_eq!(of(&spec(entry))?, profile);
+        }
+
+        let mut with_agent = spec(EntryKind::Tui);
+        with_agent.active_agent = Some("planner".to_owned());
+        assert_eq!(of(&with_agent)?, profile);
+
+        // Die eingebettete UIA gewinnt über die konfigurierte.
+        let builtin = harw_registry_defaults::embedded_agents::builtin_agent_definitions(
+            &std::collections::HashMap::new(),
+        )
+        .map_err(ctx("builtin roles"))?;
+        let mut other = config.clone();
+        other.harness.active_uia_definition = Some("explorer".to_owned());
+        let explorer = builtin
+            .get("explorer")
+            .ok_or(TestError::Missing("explorer"))?;
+        assert_eq!(
+            memory_principal(&spec(EntryKind::Tui), &other, &agents, "default")
+                .map_err(TestError::Unexpected)?,
+            Some(
+                UiaPrincipal::local_definition("default", explorer.id().to_string())
+                    .map_err(ctx("builtin definition"))?
+            )
+        );
+        let artifact = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+            id: ir.id.to_string(),
+            name: "memory-uia".to_owned(),
+            ir: serde_json::to_value(ir).map_err(ctx("serialize IR"))?,
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()
+        .map_err(ctx("bundle"))?;
+        let bundle =
+            harw_agent_artifact::Bundle::from_artifact(&artifact).map_err(ctx("read bundle"))?;
+        let mut embedded = spec(EntryKind::Tui);
+        embedded.embedded = Some(Arc::new(
+            EmbeddedAgent::from_bundle(bundle, &artifact).map_err(ctx("embedded agent"))?,
+        ));
+        assert_eq!(
+            memory_principal(&embedded, &other, &agents, "default")
+                .map_err(TestError::Unexpected)?,
+            Some(uia)
+        );
+        Ok(())
+    }
+
+    /// Eine unbekannte UIA meldet beim gewöhnlichen Projekt die Montage; ein
+    /// isoliertes wird abgelehnt, bevor ein Teil unter falscher Identität
+    /// entsteht.
+    #[test]
+    fn an_unknown_uia_is_refused_only_in_an_isolated_project() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let sessions = world.sessions()?;
+        let start = |folder: &Path, write: bool| -> TestResult<Result<LocalMemory, String>> {
+            let principal = local_principal(IngressSurface::Tui);
+            let spec = runtime_spec(EntryKind::Tui, &world.home, folder, principal);
+            let (mut config, agents, _trust) =
+                harw_runtime::load_config_with_agents(&spec).map_err(ctx("config"))?;
+            config.harness.active_uia_definition = Some("no-such-uia".to_owned());
+            Ok(if write {
+                LocalMemory::open(&spec, &config, &agents, &sessions)
+            } else {
+                LocalMemory::resolve(&spec, &config, &agents, &sessions)
+            })
+        };
+        let before = tree(&world.profile_dir())?;
+        for write in [false, true] {
+            let memory = start(&shop, write)?.map_err(TestError::Unexpected)?;
+            assert!(!memory.is_isolated());
+            memory.check_session(None).map_err(TestError::Unexpected)?;
+            assert_eq!(
+                refused(start(&garden, write)?.map(|_| ()))?,
+                "UIA 'no-such-uia' did not resolve"
+            );
+        }
+        assert_eq!(tree(&world.profile_dir())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn check_session_names_the_right_folder_and_never_the_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let own = world.session(&garden, "garden-1")?;
+        let ordinary = world.session(&shop, "shop-1")?;
+        let inside = world.memory(&garden)?;
+        let outside = world.memory(&shop)?;
+        assert!(inside.is_isolated() && !outside.is_isolated());
+        assert!(
+            outside
+                .session_part()
+                .map_err(TestError::Unexpected)?
+                .is_none()
+        );
+
+        for (memory, session) in [(&inside, &own), (&outside, &ordinary)] {
+            memory
+                .check_session(Some(session))
+                .map_err(TestError::Unexpected)?;
+            memory.check_session(None).map_err(TestError::Unexpected)?;
+        }
+        let part = part_name(&inside)?;
+        for (memory, session) in [(&inside, &ordinary), (&outside, &own)] {
+            let error = refused(memory.check_session(Some(session)))?;
+            assert!(error.contains(&garden.display().to_string()), "{error}");
+            assert!(!error.contains(&part), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_session_refuses_a_project_that_was_isolated_after_the_start() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        // Nur aufgelöst, nicht registriert: danach lässt sich der Ordner noch
+        // isolieren.
+        let principal = local_principal(IngressSurface::Tui);
+        let spec = runtime_spec(EntryKind::Tui, &world.home, &folder, principal);
+        let (config, agents, _trust) =
+            harw_runtime::load_config_with_agents(&spec).map_err(ctx("config"))?;
+        let memory = LocalMemory::resolve(&spec, &config, &agents, &world.sessions()?)
+            .map_err(TestError::Unexpected)?;
+        assert!(!harw_home::project_registry_path(&world.home).exists());
+        assert!(tree(&folder)?.is_empty(), "resolve writes nothing");
+
+        world.isolated("garden")?;
+        assert_eq!(refused(memory.check_session(None))?, MEMORY_CHANGED);
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_isolated_lets_ordinary_and_unmarked_folders_pass() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let refuse = |folder: &Path| refuse_isolated(&world.home, folder, "harw test");
+        assert_eq!(refuse(&shop), Ok(()));
+        let error = refused(refuse(&garden))?;
+        assert!(error.starts_with("harw test ist"), "{error}");
+
+        // Mit beschädigter Registry arbeitet nur ein Ordner ohne Kennzeichen.
+        world.damage_registry()?;
+        assert_eq!(refuse(&shop), Ok(()));
+        let error = refused(refuse(&garden))?;
+        assert!(error.contains(&garden.display().to_string()), "{error}");
         Ok(())
     }
 }

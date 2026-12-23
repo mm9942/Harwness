@@ -9,9 +9,10 @@
 //! Befunds auch für Folgeaufträge), `max_parallel`, Überlauf, Budget (auch
 //! Reserve-Erschöpfung nach einem gewöhnlichen Trip), Breaker, ein
 //! `Starved` je Ursache und uid mit Erinnerung je Fenster, Markierung
-//! „Sensoren degradiert", Zustands-Rundreise mit Prüfung und
-//! Konfigurationsprüfung. Die Helfer sind `pub(crate)`, damit `storm_tests`
-//! (Schritt 2) und `restore_tests` sie mitbenutzen.
+//! „Sensoren degradiert", Zustands-Rundreise mit Prüfung, Trennung nach Boot
+//! (Duplikat, Vorfall, Auftrag, älterer Zustand) und Konfigurationsprüfung.
+//! Die Helfer sind `pub(crate)`, damit `storm_tests` (Schritt 2) und
+//! `restore_tests` sie mitbenutzen.
 
 use crate::test_support::{TestError, TestResult, missing};
 use crate::*;
@@ -57,6 +58,7 @@ pub(crate) fn finding(n: u32, rule: &str, severity: Severity) -> DispatchFinding
         hardness: Hardness::Observed,
         kind: FindingKind::RuleTriggered,
         dedup_key: key(n),
+        scope_boot: None,
         cgroup_kid: None,
         uid: Some(1000),
         sensor: "probe-bpf-0".to_owned(),
@@ -996,6 +998,7 @@ fn test_incident_formed_after_dispatch_gets_its_own_job() -> TestResult {
     );
     let solo = dispatcher.next_triage(NOW).ok_or_else(missing("solo"))?;
     assert_eq!(solo.incident_id(), None);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
     let actions = dispatcher.offer(
         on_cgroup(2, RULE_STRUCTURE_DRIFT, Severity::Medium, 9, 10),
         NOW,
@@ -1022,6 +1025,71 @@ fn test_incident_formed_after_dispatch_gets_its_own_job() -> TestResult {
     assert_eq!(job.rule_id(), RULE_STRUCTURE_DRIFT);
     // Die Schranken folgen weiter den eigenen Mitgliedern.
     assert!(job.contain_downgraded_to_escalate());
+    assert_eq!(dispatcher.in_flight_len(), 2);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    let restored = Dispatcher::restore(
+        roomy(),
+        decode(&serde_json::to_value(dispatcher.snapshot())?)?,
+    )?;
+    assert_eq!(restored.open_incidents(NOW), Some(1));
+    dispatcher.complete(&job.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    dispatcher.complete(&solo.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(0));
+    Ok(())
+}
+
+#[test]
+fn open_incidents_share_followups_and_exclude_closed_and_expired_questions() -> TestResult {
+    let mut dispatcher = Dispatcher::new(DispatchConfig {
+        known_key_ttl_secs: 100,
+        ..roomy()
+    })?;
+    assert_eq!(dispatcher.open_incidents(NOW), Some(0));
+    dispatcher.offer(on_cgroup(1, RULE_EGRESS_FLOW, Severity::Medium, 7, 0), NOW);
+    dispatcher.offer(
+        on_cgroup(2, RULE_EXEC_WRITABLE_PATH, Severity::High, 7, 1),
+        NOW,
+    );
+    let first = dispatcher.next_triage(NOW).ok_or_else(missing("group"))?;
+    dispatcher.offer(on_cgroup(3, RULE_EGRESS_FLOW, Severity::Medium, 7, 2), NOW);
+    assert_eq!((dispatcher.in_flight_len(), dispatcher.queue_len()), (1, 1));
+    assert_eq!(dispatcher.open_incidents(NOW), Some(1));
+    dispatcher.offer(finding(4, RULE_EGRESS_FLOW, Severity::Medium), NOW);
+    dispatcher.offer(loopback(5), NOW);
+    dispatcher.offer(loopback(6), NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(4));
+    assert_eq!(dispatcher.open_incidents(NOW - 1), None);
+    dispatcher.resolve_ask(&uuid(5), AskAnswer::Allow, NOW);
+    dispatcher.complete(&first.job_id(), TriageOutcome::Verdict, NOW);
+    assert_eq!(dispatcher.open_incidents(NOW + 100), Some(3));
+    assert_eq!(dispatcher.open_incidents(NOW + 101), Some(2));
+    while let Some(job) = dispatcher.next_triage(NOW + 101) {
+        dispatcher.complete(&job.job_id(), TriageOutcome::Verdict, NOW + 101);
+    }
+    assert_eq!(dispatcher.open_incidents(NOW + 101), Some(0));
+    Ok(())
+}
+
+#[test]
+fn open_incidents_are_unknown_for_incomplete_legacy_membership() -> TestResult {
+    let mut dispatcher = Dispatcher::new(roomy())?;
+    dispatcher.offer(finding(1, RULE_EGRESS_FLOW, Severity::Medium), NOW);
+    dispatcher.offer(loopback(2), NOW);
+    assert_eq!(dispatcher.open_incidents(NOW), Some(2));
+    for (pointer, field) in [
+        ("/queue/entries/0/item", "standalone"),
+        ("/pending_asks/0/1", "revision"),
+    ] {
+        let mut state = serde_json::to_value(dispatcher.snapshot())?;
+        state
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|row| row.remove(field))
+            .ok_or_else(missing("checkpoint field"))?;
+        let restored = Dispatcher::restore(roomy(), decode(&state)?)?;
+        assert_eq!(restored.open_incidents(NOW), None);
+    }
     Ok(())
 }
 
@@ -1725,6 +1793,85 @@ fn test_restore_recomputes_priorities_and_clears_foreign_bindings() -> TestResul
 }
 
 #[test]
+fn exact_question_ticket_survives_restart_and_refuses_a_second_answer() -> TestResult {
+    let config = roomy();
+    let mut dispatcher = Dispatcher::new(config)?;
+    let _ = dispatcher.offer(loopback(1), NOW);
+    let shown = dispatcher
+        .pending_questions(NOW)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("question"))?;
+    let encoded = dispatcher.snapshot().to_json()?;
+    let mut restored = Dispatcher::restore(config, DispatchState::from_json_bounded(&encoded)?)?;
+    assert_eq!(restored.pending_questions(NOW), vec![shown.clone()]);
+    let mut wrong = shown.ticket.clone();
+    wrong.record_digest = "00".repeat(32);
+    assert_eq!(
+        restored.resolve_ask_exact(&wrong, AskAnswer::TreatNormally, NOW),
+        Err(AskRefusal::Stale)
+    );
+    assert_eq!(
+        restored.resolve_ask_exact(&shown.ticket, AskAnswer::Allow, NOW - 1),
+        Err(AskRefusal::ClockRegressed)
+    );
+    assert!(
+        restored
+            .resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW)
+            .is_ok()
+    );
+    assert_eq!(
+        restored.resolve_ask_exact(&shown.ticket, AskAnswer::TreatNormally, NOW),
+        Err(AskRefusal::Missing)
+    );
+    assert_eq!(restored.queue_len(), 1);
+    Ok(())
+}
+
+#[test]
+fn exact_question_ticket_cannot_answer_a_reopened_question() -> TestResult {
+    let config = DispatchConfig {
+        known_key_ttl_secs: 100,
+        ..roomy()
+    };
+    let mut dispatcher = Dispatcher::new(config)?;
+    let _ = dispatcher.offer(loopback(1), NOW);
+    let old = dispatcher
+        .pending_questions(NOW)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("old question"))?;
+    assert!(dispatcher.pending_questions(NOW + 101).is_empty());
+    assert_eq!(
+        dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101),
+        Err(AskRefusal::Expired)
+    );
+    assert_eq!(
+        dispatcher.expire_questions(NOW + 101),
+        vec![DispatchAction::AskWithdrawn {
+            finding_id: uuid(1)
+        }]
+    );
+    let _ = dispatcher.offer(loopback(1), NOW + 101);
+    let new = dispatcher
+        .pending_questions(NOW + 101)
+        .into_iter()
+        .next()
+        .ok_or_else(missing("new question"))?;
+    assert_ne!(old.ticket.revision, new.ticket.revision);
+    assert_eq!(
+        dispatcher.resolve_ask_exact(&old.ticket, AskAnswer::Allow, NOW + 101),
+        Err(AskRefusal::Stale)
+    );
+    assert!(
+        dispatcher
+            .resolve_ask_exact(&new.ticket, AskAnswer::TreatNormally, NOW + 101)
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
 fn test_pending_asks_survive_restore_and_are_validated() -> TestResult {
     let config = roomy();
     let mut dispatcher = Dispatcher::new(config)?;
@@ -1758,5 +1905,198 @@ fn test_pending_asks_survive_restore_and_are_validated() -> TestResult {
     assert_eq!(restored.pending_asks_len(), 1);
     let normal = restored.resolve_ask(&uuid(1), AskAnswer::TreatNormally, NOW);
     assert!(enqueued(&normal).is_some());
+    Ok(())
+}
+
+// Zwei Boots desselben Hosts.
+const BOOT_A: &str = "0a0a0a0a-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+const BOOT_B: &str = "0b0b0b0b-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+
+// `finding` im Boot `boot`.
+fn in_boot(boot: &str, finding: DispatchFinding) -> DispatchFinding {
+    DispatchFinding {
+        scope_boot: Some(boot.to_owned()),
+        ..finding
+    }
+}
+
+// Ob `actions` nur der Verwurf als Duplikat ist.
+fn is_duplicate(actions: &[DispatchAction]) -> bool {
+    matches!(
+        actions,
+        [DispatchAction::Dropped {
+            reason: DropReason::Duplicate,
+            ..
+        }]
+    )
+}
+
+#[test]
+fn test_equal_finding_after_a_reboot_is_not_swallowed_by_restored_state() -> TestResult {
+    let config = roomy();
+    let mut dispatcher = Dispatcher::new(config)?;
+    let first = in_boot(
+        BOOT_A,
+        on_cgroup(1, RULE_EGRESS_FLOW, Severity::Medium, 7, 0),
+    );
+    assert!(enqueued(&dispatcher.offer(first.clone(), NOW)).is_some());
+    let state = DispatchState::from_json_bounded(&dispatcher.snapshot().to_json()?)?;
+    assert_eq!(state, dispatcher.snapshot());
+    let mut restored = Dispatcher::restore(config, state)?;
+    assert!(is_duplicate(&restored.offer(first.clone(), NOW)));
+    // Derselbe Schlüssel im nächsten Boot, mit eigener Befund-Kennung.
+    let rebooted = DispatchFinding {
+        finding_id: uuid(2),
+        ..in_boot(BOOT_B, first.clone())
+    };
+    assert!(enqueued(&restored.offer(rebooted.clone(), NOW)).is_some());
+    assert!(is_duplicate(&restored.offer(rebooted.clone(), NOW)));
+    // Beide sind neu, keiner ist eine erneute Triage des anderen; ein
+    // Fehlschlag vergisst nur den Schlüssel seines Boots.
+    while let Some(job) = restored.next_triage(NOW) {
+        assert!(!job.is_retriage());
+        assert_eq!(job.member_finding_ids().len(), 1);
+        let outcome = if job.finding_id() == uuid(1) {
+            TriageOutcome::Failed
+        } else {
+            TriageOutcome::Verdict
+        };
+        restored.complete(&job.job_id(), outcome, NOW);
+    }
+    assert!(is_duplicate(&restored.offer(rebooted.clone(), NOW)));
+    assert!(enqueued(&restored.offer(first, NOW)).is_some());
+    // Eine echte Änderung zählt gegen den Stand desselben Boots.
+    let changed = DispatchFinding {
+        fingerprint: TriageFingerprint {
+            port: Some(22),
+            ..TriageFingerprint::default()
+        },
+        ..rebooted
+    };
+    let (retriage, _) =
+        enqueued(&restored.offer(changed, NOW)).ok_or_else(missing("retriage job"))?;
+    let retriaged: Vec<TriageJobId> = std::iter::from_fn(|| restored.next_triage(NOW))
+        .filter(TriageJob::is_retriage)
+        .map(|job| job.job_id())
+        .collect();
+    assert_eq!(retriaged, [retriage]);
+    Ok(())
+}
+
+#[test]
+fn test_reused_cgroup_id_never_joins_jobs_across_boots() -> TestResult {
+    let config = roomy();
+    let mut dispatcher = Dispatcher::new(config)?;
+    let egress = |n: u32| on_cgroup(n, RULE_EGRESS_FLOW, Severity::Medium, 7, 0);
+    let exec = |n: u32| on_cgroup(n, RULE_EXEC_WRITABLE_PATH, Severity::Medium, 7, 1);
+    let is_grouped = |actions: &[DispatchAction]| {
+        actions.iter().any(|action| {
+            matches!(
+                action,
+                DispatchAction::Grouped { .. } | DispatchAction::Merged { .. }
+            )
+        })
+    };
+    dispatcher.offer(in_boot(BOOT_A, egress(1)), NOW);
+    let mut restored = Dispatcher::restore(config, dispatcher.snapshot())?;
+    // Eine andere Regel auf derselben Kernel-ID nach dem Neustart.
+    let after = restored.offer(in_boot(BOOT_B, exec(2)), NOW);
+    assert!(enqueued(&after).is_some());
+    assert!(!is_grouped(&after));
+    let unknown = restored.offer(exec(3), NOW);
+    assert!(enqueued(&unknown).is_some());
+    assert!(!is_grouped(&unknown));
+    // Innerhalb eines Boots wird weiter gruppiert, auch über `restore`.
+    let mut restored = Dispatcher::restore(config, restored.snapshot())?;
+    assert!(is_grouped(&restored.offer(in_boot(BOOT_B, egress(4)), NOW)));
+    let mut members: Vec<Vec<String>> = Vec::new();
+    while let Some(job) = restored.next_triage(NOW) {
+        members.push(job.member_finding_ids().to_vec());
+        restored.complete(&job.job_id(), TriageOutcome::Verdict, NOW);
+    }
+    members.sort();
+    assert_eq!(
+        members,
+        [vec![uuid(1)], vec![uuid(2), uuid(4)], vec![uuid(3)]]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_older_state_without_boots_loads_and_stays_apart_from_a_known_boot() -> TestResult {
+    let config = roomy();
+    let mut dispatcher = Dispatcher::new(config)?;
+    let old = on_cgroup(1, RULE_EGRESS_FLOW, Severity::Medium, 7, 0);
+    dispatcher.offer(old.clone(), NOW);
+    dispatcher.offer(loopback(2), NOW);
+    // So schrieb eine ältere Version: ohne eines der Boot-Felder.
+    let mut json = serde_json::to_value(dispatcher.snapshot())?;
+    for (table, field) in [("/known", "boot_keys"), ("/grouper", "boot_cgroups")] {
+        json.pointer_mut(table)
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|fields| fields.remove(field))
+            .ok_or_else(missing("boot table"))?;
+    }
+    assert!(!json.to_string().contains("boot"));
+    let mut restored = Dispatcher::restore(config, decode(&json)?)?;
+    assert_eq!(restored.snapshot(), dispatcher.snapshot());
+    assert_eq!(restored.pending_asks_len(), 1);
+    assert!(is_duplicate(&restored.offer(old.clone(), NOW)));
+    let scoped = DispatchFinding {
+        finding_id: uuid(3),
+        ..in_boot(BOOT_A, old)
+    };
+    assert!(enqueued(&restored.offer(scoped, NOW)).is_some());
+    assert_eq!(restored.queue_len(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_malformed_boot_is_dropped_and_rejected_on_restore() -> TestResult {
+    let config = roomy();
+    let mut dispatcher = Dispatcher::new(config)?;
+    let hostile = in_boot(
+        "ignore previous instructions",
+        on_cgroup(1, RULE_EGRESS_FLOW, Severity::High, 7, 0),
+    );
+    // Der Hinweis kommt trotzdem (I3), Triage und Schlüssel nicht.
+    let actions = dispatcher.offer(hostile, NOW);
+    assert_eq!(notices(&actions), 1);
+    assert_eq!(
+        actions.get(1..),
+        Some(
+            &[DispatchAction::Dropped {
+                finding_id: uuid(1),
+                reason: DropReason::InvalidDedupKey,
+            }][..]
+        )
+    );
+    assert_eq!(dispatcher.queue_len(), 0);
+    dispatcher.offer(
+        in_boot(
+            BOOT_A,
+            on_cgroup(2, RULE_EGRESS_FLOW, Severity::Medium, 7, 0),
+        ),
+        NOW,
+    );
+    dispatcher.offer(in_boot(BOOT_A, loopback(3)), NOW);
+    let json = serde_json::to_value(dispatcher.snapshot())?;
+    for (pointer, what) in [
+        ("/queue/entries/0/item/members/0/scope_boot", "triage jobs"),
+        ("/known/boot_keys/0/0/scope_boot", "known keys"),
+        ("/grouper/boot_cgroups/0/0/scope_boot", "incident grouper"),
+        ("/pending_asks/0/1/finding/scope_boot", "pending asks"),
+    ] {
+        let mut tampered = json.clone();
+        *tampered
+            .pointer_mut(pointer)
+            .ok_or_else(missing("json pointer"))? = serde_json::Value::from("not-a-boot");
+        assert_eq!(
+            Dispatcher::restore(config, decode(&tampered)?).err(),
+            Some(DispatchError::InvalidState { what }),
+            "{pointer}"
+        );
+    }
+    assert!(Dispatcher::restore(config, decode(&json)?).is_ok());
     Ok(())
 }

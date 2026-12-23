@@ -48,30 +48,45 @@ internal sealed interface ChatTranscriptText {
     data object TooLarge : ChatTranscriptText
 }
 
-/** Export precisely the bound, visible user and agent entries, never internal frames or media references. */
+/** Export bound conversation text and visible background notices. */
 internal fun renderChatTranscript(
     entries: List<TranscriptEntry>,
     userLabel: String,
     agentLabel: String,
+    noticeLabel: String,
+    fileNote: (Int) -> String,
     imageNote: (Int) -> String,
+    assistantLabel: String = userLabel,
 ): ChatTranscriptText {
     val output = StringBuilder()
+    val notices = mutableSetOf<String>()
     for (entry in entries) {
         val label = when (entry.kind) {
             TranscriptKind.USER -> userLabel
             TranscriptKind.ASSISTANT -> agentLabel
+            TranscriptKind.NOTICE -> {
+                if (entry.id.isBlank() || !notices.add(entry.id)) continue
+                noticeLabel
+            }
             else -> continue
         }
         if (entry.kind == TranscriptKind.USER && !isDurableRewriteItemId(entry.id)) continue
-        val (text, images) = if (entry.kind == TranscriptKind.USER) {
+        val (sent, images) = if (entry.kind == TranscriptKind.USER) {
             entry.userTextAndImageCount()
         } else entry.text to 0
-        if (output.length.toLong() + label.length + text.length > MaxTranscriptBytes) {
+        val instructed = entry.kind == TranscriptKind.USER && isAssistantInstruction(sent)
+        val text = if (instructed) userMessageText(sent) else sent
+        val author = if (instructed) assistantLabel else label
+        if (output.length.toLong() + author.length + text.length > MaxTranscriptBytes) {
             return ChatTranscriptText.TooLarge
         }
         if (output.isNotEmpty()) output.append("\n\n")
-        output.append(label).append(":\n").append(text)
+        output.append(author).append(":\n").append(text)
         if (images > 0) output.append('\n').append(imageNote(images))
+        // Saving an original requires its own live attachment check and destination.
+        if (entry.kind == TranscriptKind.USER && entry.files.isNotEmpty()) {
+            output.append('\n').append(fileNote(entry.files.size))
+        }
     }
     if (output.isEmpty()) return ChatTranscriptText.Empty
     val text = output.append('\n').toString()
@@ -102,7 +117,15 @@ internal fun rememberChatTranscriptExporter(): (String, () -> Boolean) -> Boolea
                     if (!request.stillAuthorized()) return@withContext false
                     val output = context.contentResolver.openOutputStream(uri, "wt")
                         ?: return@withContext false
-                    output.bufferedWriter(Charsets.UTF_8).use { it.write(request.text) }
+                    output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        var start = 0
+                        while (start < request.text.length) {
+                            if (!request.stillAuthorized()) return@withContext false
+                            val count = minOf(16 * 1024, request.text.length - start)
+                            writer.write(request.text, start, count)
+                            start += count
+                        }
+                    }
                     true
                 }
             } catch (cancelled: CancellationException) {

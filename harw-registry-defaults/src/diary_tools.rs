@@ -21,9 +21,17 @@
 //! Halter ([`harw_knowledge::diary::DiaryDay::agent_id`]) dieser Agent ist.
 //! Die reservierte Operator-Id `operator` wird nie gebunden.
 //!
+//! # Projektgedächtnis (Plan 24)
+//! Mit [`ToolMemory`] ([`DiaryToolProvider::with_project_memory`]) liest ein
+//! isoliertes Projekt das Tagebuch seines Anteils. Erlaubte fremde Einträge
+//! desselben Agenten und Zeitraums stehen getrennt unter `foreign`, mit Quelle
+//! und gemeinsamem Turn-Budget; `total` zählt nur die eigenen.
+//!
 //! # Rechteklasse
-//! Rein lesend, [`Permission::ReadWorkspace`]
-//! ([`DiaryToolProvider::TOOL_PERMISSIONS`]).
+//! Lesend, [`Permission::ReadWorkspace`]
+//! ([`DiaryToolProvider::TOOL_PERMISSIONS`]). Nur beim Lesen eines
+//! freigegebenen Anteils wird die Sitzung dort als Leserin verzeichnet
+//! (harness-eigener Zustand).
 //!
 //! # Deckel
 //! Höchstens [`MAX_RANGE_DAYS`] Tage je Aufruf, [`MAX_ENTRIES`] Einträge und
@@ -41,12 +49,15 @@ use harw_extension_api::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
     ToolSpec,
 };
-use harw_knowledge::diary::{self, DiaryTrigger};
-use harw_knowledge::{AgentId, KnowledgeStore};
+use harw_home::PartLayout;
+use harw_knowledge::diary::{self, DiaryDay, DiaryTrigger};
+use harw_knowledge::{AgentId, KnowledgeOrigin, KnowledgeStore};
 use harw_tools::args::parse_args_or_default;
 use harw_tools::schema_helpers::string_property;
 use harw_tools::{AdditionalProperties, FunctionToolSpec, JsonSchema, JsonSchemaType, Permission};
 use serde::Deserialize;
+
+use crate::memory_tools::{FoundHits, MemoryCall, ToolMemory, guarded, mark_origin};
 
 /// Name des Lese-Werkzeugs.
 pub const DIARY_READ: &str = "diary.read";
@@ -69,6 +80,7 @@ const OPERATOR_ID: &str = "operator";
 pub struct DiaryToolProvider {
     store: Arc<KnowledgeStore>,
     agent: AgentId,
+    memory: Option<ToolMemory>,
 }
 
 impl DiaryToolProvider {
@@ -82,7 +94,19 @@ impl DiaryToolProvider {
     ///   Einträge schreibt).
     #[must_use]
     pub fn new(store: Arc<KnowledgeStore>, agent: AgentId) -> Self {
-        Self { store, agent }
+        Self {
+            store,
+            agent,
+            memory: None,
+        }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 }
 
@@ -96,6 +120,7 @@ harw_tools::tool_provider! {
             executor: DiaryReadExecutor {
                 store: Arc::clone(&provider.store),
                 agent: provider.agent.clone(),
+                memory: provider.memory.clone(),
             },
         },
     }
@@ -149,22 +174,30 @@ fn read_spec() -> ToolSpec {
 struct DiaryReadExecutor {
     store: Arc<KnowledgeStore>,
     agent: AgentId,
+    memory: Option<ToolMemory>,
 }
 
 impl ToolExecutor for DiaryReadExecutor {
     fn execute<'a>(
         &'a self,
-        _context: &'a ToolExecutionContext,
+        context: &'a ToolExecutionContext,
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
         let arguments = call.arguments.clone();
+        let session = context.session_id().to_string();
+        let turn = context.turn_id().to_string();
         Box::pin(async move {
-            Ok(execute_read(
-                &self.store,
-                &self.agent,
-                arguments,
-                jiff::Timestamp::now(),
-            ))
+            let now = jiff::Timestamp::now();
+            Ok(match &self.memory {
+                None => execute_read(&self.store, &self.agent, arguments, now),
+                Some(memory) => read_in_context(
+                    memory.call(&session, &turn),
+                    &self.store,
+                    &self.agent,
+                    arguments,
+                    now,
+                ),
+            })
         })
     }
 }
@@ -186,12 +219,123 @@ struct Found {
     time: String,
     trigger: &'static str,
     text: String,
+    origin: KnowledgeOrigin,
+}
+
+impl Found {
+    fn into_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "date": self.date,
+            "time": self.time,
+            "trigger": self.trigger,
+            "text": self.text,
+        })
+    }
+}
+
+/// Die Einträge von `agent` mit dem gewünschten Auslöser, aufsteigend.
+fn entries_of(days: Vec<DiaryDay>, agent: &AgentId, trigger: Option<DiaryTrigger>) -> Vec<Found> {
+    days.into_iter()
+        // Identitätsprüfung statt Sichtbarkeit (Moduldoku).
+        .filter(|day| &day.agent_id == agent)
+        .flat_map(|day| {
+            let date = day.date;
+            day.entries.into_iter().map(move |entry| Found {
+                date: date.clone(),
+                time: entry.recorded_at.strftime("%H:%M:%S").to_string(),
+                trigger: entry.trigger.label(),
+                text: entry.text,
+                origin: entry.origin,
+            })
+        })
+        .filter(|entry| trigger.is_none_or(|wanted| entry.trigger == wanted.label()))
+        .collect()
+}
+
+/// Hängt die fremden Einträge desselben Agenten und Zeitraums an `output`.
+/// Angeboten werden die jüngsten zuerst, ausgegeben wird aufsteigend.
+fn attach_foreign(
+    call: MemoryCall<'_>,
+    agent: &AgentId,
+    (from, to): (&str, &str),
+    trigger: Option<DiaryTrigger>,
+    output: &mut serde_json::Value,
+) -> Result<(), String> {
+    const TEXT: &str = "text";
+    let mut foreign = call.foreign(MAX_ENTRIES);
+    foreign.add_shared(TEXT, |store, filter| {
+        let days = diary::read_range_from_origins(store, agent, from, to, filter)
+            .map_err(|error| error.to_string())?;
+        let hits = entries_of(days, agent, trigger)
+            .into_iter()
+            .rev()
+            .map(|entry| {
+                let origin = entry.origin.clone();
+                let mut hit = entry.into_json();
+                mark_origin(&mut hit, &origin);
+                hit
+            })
+            .collect();
+        Ok(FoundHits {
+            hits,
+            truncated: false,
+        })
+    });
+    foreign.add_released(TEXT, |dir| {
+        let store = KnowledgeStore::new(&PartLayout::at(dir.to_path_buf()).knowledge);
+        let days = diary::read_range(&store, agent, from, to).map_err(|error| error.to_string())?;
+        let hits = entries_of(days, agent, trigger)
+            .into_iter()
+            .rev()
+            .map(Found::into_json)
+            .collect();
+        Ok(FoundHits {
+            hits,
+            truncated: false,
+        })
+    });
+    foreign.arrange(|hits| {
+        let time = |hit: &serde_json::Value| {
+            let text = |key: &str| hit[key].as_str().unwrap_or_default().to_owned();
+            (text("date"), text("time"))
+        };
+        // Das Umdrehen erhält die Schreibreihenfolge gleicher Zeitpunkte.
+        hits.reverse();
+        hits.sort_by_key(time);
+    });
+    foreign.attach(output)
+}
+
+/// `diary.read` mit aufgelöstem Projektgedächtnis.
+fn read_in_context(
+    call: MemoryCall<'_>,
+    store: &KnowledgeStore,
+    agent: &AgentId,
+    arguments: serde_json::Value,
+    now: jiff::Timestamp,
+) -> ToolOutput {
+    guarded(
+        Some(call.memory),
+        DIARY_READ,
+        |memory| memory.check_knowledge_read(store),
+        || read_with(store, agent, Some(call), arguments, now),
+    )
 }
 
 /// Kern von `diary.read` (testbar ohne Sandbox-Kontext).
 fn execute_read(
     store: &KnowledgeStore,
     agent: &AgentId,
+    arguments: serde_json::Value,
+    now: jiff::Timestamp,
+) -> ToolOutput {
+    read_with(store, agent, None, arguments, now)
+}
+
+fn read_with(
+    store: &KnowledgeStore,
+    agent: &AgentId,
+    call: Option<MemoryCall<'_>>,
     arguments: serde_json::Value,
     now: jiff::Timestamp,
 ) -> ToolOutput {
@@ -228,21 +372,7 @@ fn execute_read(
         Ok(days) => days,
         Err(error) => return fail(error.to_string()),
     };
-    let mut found: Vec<Found> = days
-        .into_iter()
-        // Identitätsprüfung statt Sichtbarkeit (Moduldoku).
-        .filter(|day| &day.agent_id == agent)
-        .flat_map(|day| {
-            let date = day.date;
-            day.entries.into_iter().map(move |entry| Found {
-                date: date.clone(),
-                time: entry.recorded_at.strftime("%H:%M:%S").to_string(),
-                trigger: entry.trigger.label(),
-                text: entry.text,
-            })
-        })
-        .filter(|entry| trigger.is_none_or(|wanted| entry.trigger == wanted.label()))
-        .collect();
+    let mut found = entries_of(days, agent, trigger);
     let total = found.len();
     // Die jüngsten Einträge gewinnen: von hinten füllen, dann umdrehen.
     let mut kept: Vec<Found> = Vec::new();
@@ -262,25 +392,21 @@ fn execute_read(
         kept.push(entry);
     }
     kept.reverse();
-    let entries: Vec<serde_json::Value> = kept
-        .into_iter()
-        .map(|entry| {
-            serde_json::json!({
-                "date": entry.date,
-                "time": entry.time,
-                "trigger": entry.trigger,
-                "text": entry.text,
-            })
-        })
-        .collect();
-    ToolOutput::json(serde_json::json!({
+    let entries: Vec<serde_json::Value> = kept.into_iter().map(Found::into_json).collect();
+    let mut output = serde_json::json!({
         "agent": agent.as_str(),
         "from": from,
         "to": to,
         "total": total,
         "truncated": truncated,
         "entries": entries,
-    }))
+    });
+    if let Some(call) = call
+        && let Err(error) = attach_foreign(call, agent, (&from, &to), trigger, &mut output)
+    {
+        return fail(error);
+    }
+    ToolOutput::json(output)
 }
 
 /// Parst `YYYY-MM-DD` streng (Ziffernform plus gültiges Kalenderdatum).
@@ -486,6 +612,67 @@ mod tests {
                 matches!(output, ToolOutput::Error { .. }),
                 "{arguments} → {output:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_reads_foreign_entries_only_by_origin() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World, error_of, json_of, values};
+        use harw_knowledge::OriginProjectId;
+        let world = World::new()?;
+        let me = AgentId::new("explorer");
+        let now = noon()?;
+        const NONE: &[&str] = &[];
+        let project =
+            OriginProjectId::parse(&"a".repeat(32)).ok_or(TestError::Missing("project id"))?;
+        for (text, origin) in [
+            ("unbekannt", KnowledgeOrigin::Unknown),
+            ("allgemein", KnowledgeOrigin::General),
+            ("projekt", KnowledgeOrigin::Project(project)),
+        ] {
+            let store = world.shared_knowledge().with_write_origin(origin);
+            diary::record(&store, &me, DiaryTrigger::Manual, text, now)
+                .map_err(ctx("shared entry"))?;
+        }
+        for (name, general, unknown, projects, expected) in [
+            ("none", false, false, false, NONE),
+            ("general", true, false, false, &["allgemein"][..]),
+            (
+                "unknown",
+                true,
+                true,
+                false,
+                &["allgemein", "unbekannt"][..],
+            ),
+            ("projects", false, false, true, &["projekt"][..]),
+        ] {
+            let reads = Reads {
+                general,
+                unknown,
+                projects,
+            };
+            let record = world.isolate(name, reads, false)?;
+            let own = KnowledgeStore::new(&PartLayout::at(world.part_dir(&record)?).knowledge);
+            diary::record(&own, &me, DiaryTrigger::Manual, "eigen", now)
+                .map_err(ctx("own entry"))?;
+            let memory = world.memory(name)?;
+            let read = |store: &KnowledgeStore| {
+                read_in_context(
+                    memory.call("s", "t"),
+                    store,
+                    &me,
+                    serde_json::Value::Null,
+                    now,
+                )
+            };
+            let output = json_of(read(&own))?;
+            assert_eq!(texts(&output), ["eigen"]);
+            assert_eq!(output["total"], 1);
+            assert_eq!(values(&output, "foreign", "text"), expected);
+            assert_eq!(output.get("foreign").is_none(), expected.is_empty());
+            let wrong = error_of(read(&world.shared_knowledge()))?;
+            assert!(wrong.contains("gehört nicht"), "{wrong}");
         }
         Ok(())
     }

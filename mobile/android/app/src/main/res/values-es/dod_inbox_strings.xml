@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s solicitud de DoD abierta</item>
+        <item quantity="other">%s solicitudes de DoD abiertas</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Buscar en esta página</string>
+    <string name="dod_inbox_filter_all">Todas</string>
+    <string name="dod_inbox_filter_open">Abiertas</string>
+    <string name="dod_inbox_filter_unconfirmed">Sin confirmar</string>
+    <string name="dod_inbox_filter_answered">Respondidas</string>
+    <string name="dod_inbox_no_matches">No hay resultados en esta página.</string>
+    <string name="dod_findings_severity_other">Otra</string>
+    <string name="dod_findings_filter_shown">Entradas cargadas visibles: %1$d de %2$d.</string>
+    <string name="dod_findings_filter_hides">El filtro oculta todas las entradas cargadas (%1$d). Solo se busca en las entradas cargadas, así que puede haber hallazgos coincidentes en otras páginas.</string>
+    <string name="dod_findings_filter_reset">Restablecer búsqueda y gravedad</string>
+    <string name="dod_answer_allow">Permitir este caso</string>
+    <string name="dod_answer_low">Tratar como leve</string>
+    <string name="dod_answer_normal">Revisar normalmente</string>
+    <string name="dod_answer_confirm_skip">¿No revisar más este caso?</string>
+    <string name="dod_answer_confirm_normal">¿Enviar este caso a la revisión automática normal?</string>
+</resources>

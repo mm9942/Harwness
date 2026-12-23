@@ -4,12 +4,15 @@
 //!   prebuilt `harw-agent-runner` ([`runner`] finds it and checks its
 //!   capabilities). With `--artifact-only` only the `.harwa` file is made.
 //! - **Backend B (`--native`)**: [`native`] generates a crate and runs cargo.
+//! - **Install files**: a Linux build with a transport profile also gets the
+//!   unit, account and Containerfile of [`package`] next to the executable.
 //!
 //! Every build is installed as a version under `~/.harw/bin`
 //! ([`crate::bin_dir`]); `-o` additionally copies the result. After a
 //! native build the cache collector runs ([`crate::cache`]).
 
 pub mod native;
+pub mod package;
 pub mod runner;
 
 use std::collections::BTreeSet;
@@ -96,6 +99,8 @@ pub struct BuildReport {
     pub features: Vec<String>,
     /// The installed version.
     pub installed: InstalledVersion,
+    /// Install files written next to the executable.
+    pub package: Vec<PathBuf>,
     /// The `-o` copy.
     pub output: Option<PathBuf>,
     /// The runner used (backend A).
@@ -201,6 +206,7 @@ pub fn build(
             record: record.clone(),
             current: false,
         },
+        package: Vec::new(),
         output: None,
         runner: None,
         native: None,
@@ -222,8 +228,33 @@ pub fn build(
             // Nur die Tool-Provider: `required_features` enthält zusätzlich die
             // Interfaces (Cargo-Features des nativen Builds), die der Runner
             // unter `interfaces` meldet und `problems` getrennt prüft.
-            let feature_list: Vec<String> = compiled.unit.features.iter().cloned().collect();
-            let problems = capabilities.problems(&report.interfaces, &feature_list);
+            let transport_feature = compiled
+                .unit
+                .transport
+                .and_then(|m| m.profile.cargo_feature());
+            let feature_list: Vec<String> = compiled
+                .unit
+                .features
+                .iter()
+                .filter(|feature| Some(feature.as_str()) != transport_feature)
+                .cloned()
+                .collect();
+            let mut problems = capabilities.problems(&report.interfaces, &feature_list);
+            let bundle = crate::artifact_out::bundle_of(&compiled.artifact)?;
+            problems.extend(
+                capabilities.persona_problem(crate::artifact_out::requires_persona_ir(&bundle)),
+            );
+            let reads_persona_fields = crate::artifact_out::requires_persona_fields_ir(&bundle);
+            problems.extend(capabilities.persona_fields_problem(reads_persona_fields));
+            let reads_selection = crate::artifact_out::requires_selection_ir(&bundle);
+            problems.extend(capabilities.selection_problem(reads_selection));
+            if let Some(problem) = compiled
+                .unit
+                .transport
+                .and_then(|manifest| capabilities.transport_problem(manifest))
+            {
+                problems.push(problem);
+            }
             if !problems.is_empty() {
                 return Err(CompileError::RunnerIncompatible {
                     runner: runner.path.clone(),
@@ -290,6 +321,31 @@ pub fn build(
         .map_err(CompileError::io(format!("create {}", bin.root().display())))?;
     report.installed = bin.install(&record, &bytes, executable, executable)?;
     progress(&format!("installed {}", report.installed.file.display()));
+    let packaged = compiled
+        .unit
+        .transport
+        .filter(|_| executable)
+        .and_then(|manifest| {
+            package::package_flavor(manifest.profile).map(|wanted| (manifest.profile, wanted))
+        });
+    if let Some((profile, wanted)) = packaged {
+        let flavor = report
+            .native
+            .as_ref()
+            .map_or(NativeFlavor::Runner, |native| native.flavor);
+        // Never write a unit this executable cannot serve.
+        if flavor == wanted && target.contains("-linux-") && !target.contains("android") {
+            report.package = package::write_package(profile, &report.installed.dir)?;
+        } else {
+            let wanted = match wanted {
+                NativeFlavor::Harw => "harw",
+                NativeFlavor::Runner => "runner",
+            };
+            report.notes.push(format!(
+                "no install files for transport profile {profile}: it needs a Linux build of the {wanted} flavor"
+            ));
+        }
+    }
 
     if let Some(output) = &options.output {
         let path = output_path(env, output, &record.file);
@@ -336,5 +392,225 @@ pub fn output_path(env: &CompilerEnv, output: &Path, file_name: &str) -> PathBuf
         path.join(file_name)
     } else {
         path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use harw_agent_artifact::{TRANSPORT_MANIFEST_VERSION, TransportManifest, TransportProfile};
+    use harw_agent_dsl::Diagnostics;
+    use harw_agent_dsl::diagnostics::SourceFile;
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::ir_v2::{
+        PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY, SELECTION_IR_CAPABILITY,
+    };
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+
+    use super::runner::{CAPABILITIES_SCHEMA, RunnerCapabilities};
+    use super::*;
+    use crate::artifact_out::build_artifact;
+    use crate::unit::CompileUnit;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// A runner that announces exactly these features.
+    struct Announces(&'static [&'static str]);
+
+    impl RunnerProbe for Announces {
+        fn capabilities(&self, _runner: &Path) -> Result<RunnerCapabilities, CompileError> {
+            Ok(RunnerCapabilities {
+                schema: CAPABILITIES_SCHEMA.to_owned(),
+                runner_version: HARW_VERSION.to_owned(),
+                target: "x".to_owned(),
+                artifact_formats: vec![harw_agent_artifact::FORMAT_VERSION],
+                ir_schema: harw_agent_dsl::AGENT_IR_SCHEMA.to_owned(),
+                interfaces: vec!["cli".to_owned()],
+                features: self.0.iter().map(|name| (*name).to_owned()).collect(),
+                child_protocol: None,
+                transport_manifest_versions: Vec::new(),
+                transport_profiles: Vec::new(),
+            })
+        }
+    }
+
+    /// A runner compiled with exactly this transport profile.
+    struct AnnouncesTransport(TransportProfile);
+
+    impl RunnerProbe for AnnouncesTransport {
+        fn capabilities(&self, runner: &Path) -> Result<RunnerCapabilities, CompileError> {
+            let mut capabilities = Announces(&["core"]).capabilities(runner)?;
+            capabilities.transport_manifest_versions = vec![TRANSPORT_MANIFEST_VERSION];
+            capabilities.transport_profiles = vec![self.0.as_str().to_owned()];
+            Ok(capabilities)
+        }
+    }
+
+    fn compiled(body: &str) -> TestResult<Compiled> {
+        compiled_as("worker", body)
+    }
+
+    fn compiled_as(role: &str, body: &str) -> TestResult<Compiled> {
+        let files = vec![SourceFile::new(
+            DefinitionLayer::UserGlobal,
+            "agents/t/definition.toml",
+            format!(
+                "schema = \"harwness.agent/v1\"\nid = \"acme.agent.t@1\"\nversion = \"1.0.0\"\nrole = \"{role}\"\nspecialization = \"t\"\n\n{body}\n"
+            ),
+        )];
+        let ir = compile_agent(
+            &DefinitionId::parse("acme.agent.t@1")?,
+            &LowerSources::new(&files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string())?;
+        let unit = CompileUnit::new("t".to_owned(), ir, None, Arc::new(files));
+        let artifact = build_artifact(&unit)?;
+        Ok(Compiled {
+            unit,
+            diagnostics: Diagnostics::new(),
+            artifact,
+        })
+    }
+
+    #[test]
+    fn test_build_refuses_a_runner_that_does_not_read_the_selection_fields() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
+        let runner = root.path().join("runner");
+        std::fs::write(&runner, b"test runner")?;
+        let options = BuildOptions {
+            runner: Some(runner),
+            ..BuildOptions::default()
+        };
+        let old = Announces(&["core"]);
+        let selecting = compiled("[selection]\ngeneric = true\n")?;
+        let refused = build(&env, &selecting, &options, &old, &mut |_| {});
+        let Err(CompileError::RunnerIncompatible { reason, .. }) = refused else {
+            return Err("an older runner must be refused".into());
+        };
+        assert_eq!(
+            reason,
+            "it does not read the agent selection and pass-on fields"
+        );
+        assert!(!env.bin_dir().exists(), "nothing is installed");
+
+        let current = Announces(&["core", SELECTION_IR_CAPABILITY]);
+        let report = build(&env, &selecting, &options, &current, &mut |_| {})?;
+        assert!(report.installed.file.is_file());
+        assert!(
+            !report
+                .features
+                .iter()
+                .any(|feature| feature == SELECTION_IR_CAPABILITY),
+            "an IR capability is no provider feature"
+        );
+        // An agent without the fields still builds with the older runner.
+        build(&env, &compiled("")?, &options, &old, &mut |_| {})?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_refuses_a_runner_that_does_not_read_the_later_persona_fields() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
+        let runner = root.path().join("runner");
+        std::fs::write(&runner, b"test runner")?;
+        let options = BuildOptions {
+            runner: Some(runner),
+            ..BuildOptions::default()
+        };
+        let old = Announces(&["core", PERSONA_IR_CAPABILITY]);
+        let localized = compiled_as(
+            "user-interface",
+            "[persona.by_language.de]\nform_of_address = \"Freundin\"\n",
+        )?;
+        let refused = build(&env, &localized, &options, &old, &mut |_| {});
+        let Err(CompileError::RunnerIncompatible { reason, .. }) = refused else {
+            return Err("an older runner must be refused".into());
+        };
+        assert_eq!(
+            reason,
+            "it does not read persona values per language or reflection bindings"
+        );
+        assert!(!env.bin_dir().exists(), "nothing is installed");
+
+        let current = Announces(&["core", PERSONA_IR_CAPABILITY, PERSONA_FIELDS_IR_CAPABILITY]);
+        let report = build(&env, &localized, &options, &current, &mut |_| {})?;
+        assert!(report.installed.file.is_file());
+        assert!(
+            !report
+                .features
+                .iter()
+                .any(|feature| feature == PERSONA_FIELDS_IR_CAPABILITY),
+            "an IR capability is no provider feature"
+        );
+        // A persona without the fields still builds with the older runner.
+        let general = compiled_as(
+            "user-interface",
+            "[persona.identity]\nform_of_address = \"Freundin\"\n",
+        )?;
+        build(&env, &general, &options, &old, &mut |_| {})?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_install_files_need_the_flavor_and_target_of_the_profile() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let env = CompilerEnv::isolated(root.path().join("home"), root.path().to_path_buf());
+        let runner = root.path().join("runner");
+        std::fs::write(&runner, b"test runner")?;
+        let run = |profile: TransportProfile,
+                   target: &str,
+                   artifact_only: bool|
+         -> TestResult<BuildReport> {
+            let mut profiled = compiled("")?;
+            profiled.unit.transport = Some(TransportManifest::new(profile));
+            profiled.artifact = build_artifact(&profiled.unit)?;
+            let options = BuildOptions {
+                runner: Some(runner.clone()),
+                target: Some(target.to_owned()),
+                artifact_only,
+                ..BuildOptions::default()
+            };
+            let probe = AnnouncesTransport(profile);
+            Ok(build(&env, &profiled, &options, &probe, &mut |_| {})?)
+        };
+        let linux = "x86_64-unknown-linux-gnu";
+
+        let worker = run(TransportProfile::AgentOutbound, linux, false)?;
+        let dir = worker.installed.dir.join("package");
+        assert_eq!(
+            worker.package,
+            [
+                dir.join("harw-eop-agent-outbound.service"),
+                dir.join("harw-eop-agent-outbound.sysusers.conf"),
+                dir.join("Containerfile"),
+            ]
+        );
+        assert!(worker.package.iter().all(|path| path.is_file()));
+
+        // A gateway needs the personalized harw, not the runner.
+        let gateway = run(TransportProfile::ClientGateway, linux, false)?;
+        assert!(gateway.package.is_empty());
+        assert!(!gateway.installed.dir.join("package").exists());
+        let note = "no install files for transport profile client-gateway: it needs a Linux build of the harw flavor";
+        assert!(gateway.notes.iter().any(|line| line == note));
+
+        let android = run(TransportProfile::AgentPeer, "aarch64-linux-android", false)?;
+        assert!(android.package.is_empty());
+        assert!(android.notes.iter().any(|line| line.contains("agent-peer")));
+
+        for (profile, artifact_only) in [
+            (TransportProfile::Offline, false),
+            (TransportProfile::AgentOutbound, true),
+        ] {
+            let plain = run(profile, linux, artifact_only)?;
+            assert!(plain.package.is_empty());
+            assert!(!plain.notes.iter().any(|line| line.contains("install")));
+        }
+        Ok(())
     }
 }

@@ -16,12 +16,16 @@ int dod_tcp_v4_connect(unsigned long long *ctx)
 {
     const void *uaddr = (const void *)(unsigned long)ctx[1];
     struct hwd_sockaddr_in addr = {};
+    __u8 address[16] = {};
 
     if (bpf_probe_read_kernel(&addr, sizeof(addr), uaddr) != 0)
         return 0;
     if (addr.family != 2)
         return 0;
-    return hwd_emit_tcp(4, addr.port_be, addr.address);
+    /* The wire address field is 16 bytes.  IPv4 uses the first four and the
+     * rest must be zero; the host parser rejects anything else. */
+    hwd_memcpy(address, addr.address, sizeof(addr.address));
+    return hwd_emit_tcp(4, addr.port_be, address);
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

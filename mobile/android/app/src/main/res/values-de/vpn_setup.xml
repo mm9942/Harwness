@@ -1,0 +1,7 @@
+<resources>
+    <string name="vpn_setup_profile">VPN-Profil einrichten</string>
+    <string name="vpn_setup_help">Erlaube Harw, als Android-VPN zu arbeiten. Android kann dabei dein bisheriges VPN trennen. Mit dem Schalter startest du Harw.</string>
+    <string name="vpn_setup_confirmed">Android hat die VPN-Berechtigung bestätigt.</string>
+    <string name="vpn_setup_denied">Android hat die VPN-Berechtigung nicht erteilt. Prüfe in den Android-VPN-Einstellungen das aktive oder dauerhaft eingeschaltete VPN und versuche es erneut.</string>
+    <string name="vpn_setup_unavailable">Die Android-VPN-Einrichtung konnte nicht geöffnet werden. Prüfe die Einstellungen deines Geräts oder Arbeitsprofils.</string>
+</resources>

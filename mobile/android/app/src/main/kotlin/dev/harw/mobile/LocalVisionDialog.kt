@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -97,7 +98,9 @@ internal fun LocalVisionDialog(
         if (startedIds == null && picked.isNotEmpty()) {
             val combined = appendLocalVisionRefs(refs, picked, nextId)
             if (combined == null) {
-                pickerNotice = "Höchstens $LocalVisionMaxRefs Bilder. Die Auswahl blieb unverändert."
+                pickerNotice = context.resources.getQuantityString(
+                    R.plurals.library_screen_vision_max_images, LocalVisionMaxRefs, LocalVisionMaxRefs,
+                )
             } else {
                 nextId += (combined.size - refs.size).toULong()
                 refs = combined
@@ -131,23 +134,23 @@ internal fun LocalVisionDialog(
     val displayIds = startedIds ?: refs.map { it.id }
     AlertDialog(
         onDismissRequest = ::close,
-        title = { Text("Lokale Modellanalyse") },
+        title = { Text(stringResource(R.string.library_screen_vision_title)) },
         text = {
             LazyColumn(
                 modifier = Modifier.heightIn(max = 460.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item {
-                    Text("Ein Ergebnis pro Bild, nur mit einem Modell auf diesem Gerät. Harw sendet dabei weder die Bilder noch Chatdaten an einen Server und fügt die Ergebnisse nicht zum Chat hinzu.")
+                    Text(stringResource(R.string.library_screen_vision_intro))
                 }
                 when {
-                    loadFailed -> item { Text("Das lokale Modell konnte nicht abgefragt werden.") }
+                    loadFailed -> item { Text(stringResource(R.string.library_screen_vision_query_failed)) }
                     choices == null -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     choices.isNullOrEmpty() -> item {
-                        Text("Kein kompatibles Bildmodell geladen. Die lokale Analyse lädt oder wechselt kein Modell.")
+                        Text(stringResource(R.string.library_screen_vision_none_loaded))
                     }
                     eligible.isNullOrEmpty() -> item {
-                        Text("Das bevorzugte Bildmodell ist nicht geladen. Eine lokale Alternative ist in den Einstellungen nicht freigegeben.")
+                        Text(stringResource(R.string.library_screen_vision_preferred_not_loaded))
                     }
                 }
                 if (modelFailed && !running) {
@@ -157,9 +160,9 @@ internal fun LocalVisionDialog(
                     if (!eligible.isNullOrEmpty()) {
                         item {
                             Column(Modifier.selectableGroup()) {
-                                Text("Geladenes Vision-Modell", style = MaterialTheme.typography.titleSmall)
+                                Text(stringResource(R.string.library_screen_vision_loaded_model), style = MaterialTheme.typography.titleSmall)
                                 preference.modelId?.let {
-                                    Text("Bevorzugt: " + label(it), style = MaterialTheme.typography.bodySmall)
+                                    Text(stringResource(R.string.library_screen_vision_preferred, label(it)), style = MaterialTheme.typography.bodySmall)
                                 }
                                 for (option in eligible.orEmpty()) {
                                     Row(
@@ -171,8 +174,13 @@ internal fun LocalVisionDialog(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         RadioButton(selected = selectedModel == option, onClick = null)
-                                        val prefix = if (isLoadedVisionAlternative(preference, option)) "Lokale Alternative: " else ""
-                                        Text(prefix + label(option.modelId), Modifier.padding(start = 8.dp))
+                                        val name = label(option.modelId)
+                                        Text(
+                                            if (isLoadedVisionAlternative(preference, option)) {
+                                                stringResource(R.string.library_screen_vision_alternative, name)
+                                            } else name,
+                                            Modifier.padding(start = 8.dp),
+                                        )
                                     }
                                 }
                             }
@@ -186,7 +194,7 @@ internal fun LocalVisionDialog(
                         TextButton(
                             enabled = refs.size < LocalVisionMaxRefs && !eligible.isNullOrEmpty(),
                             onClick = { picker.launch(arrayOf("image/*")) },
-                        ) { Text("Lokale Bilder auswählen (${refs.size}/$LocalVisionMaxRefs)") }
+                        ) { Text(stringResource(R.string.library_screen_vision_pick_images, refs.size, LocalVisionMaxRefs)) }
                         pickerNotice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     }
                 } else {
@@ -202,7 +210,12 @@ internal fun LocalVisionDialog(
                                 it == LocalVisionItemState.InvalidInput || it == LocalVisionItemState.Failed
                         }
                         val settled = complete + partial + failed
-                        Text("$settled von ${displayIds.size} ausgewertet · $complete vollständig · $partial teilweise · $failed fehlgeschlagen")
+                        Text(
+                            stringResource(
+                                R.string.library_screen_vision_counts,
+                                settled, displayIds.size, complete, partial, failed,
+                            ),
+                        )
                         batchNotice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (running) {
                             LinearProgressIndicator(
@@ -210,37 +223,46 @@ internal fun LocalVisionDialog(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        if (stopped) Text("Gestoppt. Bereits angezeigte Ergebnisse bleiben erhalten.")
+                        if (stopped) Text(stringResource(R.string.library_screen_vision_stopped))
                     }
                 }
                 itemsIndexed(displayIds, key = { _, id -> id.toLong() }) { index, id ->
                     val number = index + 1
                     Column {
-                        Text("Bild $number", style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.library_screen_image_number, number), style = MaterialTheme.typography.titleSmall)
                         if (startedIds == null) {
                             TextButton(onClick = {
                                 refs = refs.filterNot { it.id == id }
                                 pickerNotice = null
-                            }) { Text("Bild $number entfernen") }
+                            }) { Text(stringResource(R.string.vision_dialog_api_remove_image, number)) }
                         } else {
                             when (val status = results[id]) {
                                 is LocalVisionItemState.Caption -> LocalVisionCaption(context, index, status.text)
                                 is LocalVisionItemState.Partial -> {
                                     Text(when (status.cause) {
-                                        LocalVisionPartialCause.OutputLimit -> "Teilbeschreibung · Ausgabelimit"
-                                        LocalVisionPartialCause.ContextLimit -> "Teilbeschreibung · Kontextlimit"
+                                        LocalVisionPartialCause.OutputLimit -> stringResource(R.string.library_screen_vision_partial_output)
+                                        LocalVisionPartialCause.ContextLimit -> stringResource(R.string.library_screen_vision_partial_context)
                                     })
                                     if (status.text.isNotBlank()) LocalVisionCaption(context, index, status.text)
                                 }
-                                LocalVisionItemState.Unreadable -> Text("Bild nicht lesbar.")
-                                LocalVisionItemState.SizeLimit -> Text("Bild überschreitet das Größenlimit.")
-                                LocalVisionItemState.InvalidInput -> Text("Bild kann vom Modell nicht verarbeitet werden.")
-                                LocalVisionItemState.Failed -> Text("Keine Beschreibung vom lokalen Modell erhalten.")
+                                LocalVisionItemState.Unreadable -> Text(stringResource(R.string.library_screen_vision_unreadable))
+                                LocalVisionItemState.SizeLimit -> Text(stringResource(R.string.library_screen_vision_size_limit))
+                                LocalVisionItemState.InvalidInput -> Text(stringResource(R.string.library_screen_vision_invalid_input))
+                                LocalVisionItemState.Failed -> Text(stringResource(R.string.library_screen_vision_failed))
                                 LocalVisionItemState.Preparing ->
-                                    Text(if (stopped) "Nicht abgeschlossen." else "Bild wird vorbereitet …")
+                                    Text(
+                                        if (stopped) stringResource(R.string.library_screen_vision_not_completed)
+                                        else stringResource(R.string.vision_dialog_api_status_preparing),
+                                    )
                                 LocalVisionItemState.Admitted ->
-                                    Text(if (stopped) "Nicht abgeschlossen." else "Für die lokale Analyse vorbereitet …")
-                                null -> Text(if (stopped) "Nicht gestartet." else "Wartet …")
+                                    Text(
+                                        if (stopped) stringResource(R.string.library_screen_vision_not_completed)
+                                        else stringResource(R.string.library_screen_vision_admitted),
+                                    )
+                                null -> Text(
+                                    if (stopped) stringResource(R.string.vision_dialog_api_status_not_started)
+                                    else stringResource(R.string.vision_dialog_api_status_waiting),
+                                )
                             }
                         }
                     }
@@ -254,7 +276,7 @@ internal fun LocalVisionDialog(
                     val approved = refs
                     if (startedIds != null || approved.isEmpty()) return@TextButton
                     startedIds = approved.map { it.id }
-                    val labels = approved.mapIndexed { index, ref -> ref.id to "Bild ${index + 1}" }.toMap()
+                    val labels = approved.mapIndexed { index, ref -> ref.id to context.getString(R.string.library_screen_image_number, index + 1) }.toMap()
                     refs = emptyList()
                     job = scope.launch {
                         try {
@@ -279,10 +301,10 @@ internal fun LocalVisionDialog(
                                             },
                                         )
                                     } catch (error: MobileException.Busy) {
-                                        if (!stopped) batchNotice = "Das lokale Modell arbeitet noch. Schließe den Dialog und versuche es später erneut."
+                                        if (!stopped) batchNotice = context.getString(R.string.library_screen_vision_busy)
                                         throw error
                                     } catch (error: MobileException.Session) {
-                                        if (!stopped) batchNotice = "Das ausgewählte Modell ist nicht mehr verfügbar. Öffne die lokale Analyse erneut."
+                                        if (!stopped) batchNotice = context.getString(R.string.library_screen_vision_model_gone)
                                         throw error
                                     }
                                 },
@@ -294,16 +316,25 @@ internal fun LocalVisionDialog(
                     }
                 }) {
                     val chosen = selectedModel
-                    Text(refs.size.toString() + " Bilder " +
-                        (if (chosen != null && isLoadedVisionAlternative(preference, chosen)) "mit lokaler Alternative" else "lokal") +
-                        " analysieren")
+                    val count = refs.size
+                    Text(
+                        pluralStringResource(
+                            if (chosen != null && isLoadedVisionAlternative(preference, chosen)) {
+                                R.plurals.library_screen_vision_analyze_alternative
+                            } else R.plurals.library_screen_vision_analyze_local,
+                            count,
+                            count,
+                        ),
+                    )
                 }
             } else if (running) {
-                TextButton(onClick = ::stop) { Text("Stoppen") }
+                TextButton(onClick = ::stop) { Text(stringResource(R.string.overview_stop)) }
             }
         },
         dismissButton = {
-            TextButton(onClick = ::close) { Text(if (running) "Schließen und stoppen" else "Schließen") }
+            TextButton(onClick = ::close) {
+                Text(if (running) stringResource(R.string.vision_dialog_api_close_and_stop) else stringResource(R.string.review_close))
+            }
         },
     )
 }
@@ -312,7 +343,7 @@ internal fun LocalVisionDialog(
 private fun LocalVisionCaption(context: Context, index: Int, text: String) {
     Text(text)
     TextButton(onClick = { copyVisionCaption(context, index, text) }) {
-        Text("Beschreibung für Bild ${index + 1} kopieren")
+        Text(stringResource(R.string.vision_dialog_api_copy_description, index + 1))
     }
 }
 

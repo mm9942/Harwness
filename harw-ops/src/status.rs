@@ -76,7 +76,7 @@ use crate::sandbox_lease::{HostLeaseState, active_lease_text, host_lease_state};
 /// Auslöser, ob zusammengefasst wurde, und die Zahl ausgelassener
 /// Werkzeugergebnisse — oder `keine`.
 #[must_use]
-pub(crate) fn format_context_line(usage: &ContextUsageSnapshot) -> String {
+pub fn format_context_line(usage: &ContextUsageSnapshot) -> String {
     fn opt(value: Option<u64>) -> String {
         value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
     }
@@ -114,6 +114,74 @@ pub(crate) fn format_context_line(usage: &ContextUsageSnapshot) -> String {
         threshold = opt(usage.threshold_tokens),
         reserve = opt(usage.reserve_tokens),
     )
+}
+
+/// Shared, content-free projection for /status and /usage. All byte counts
+/// are estimates; observed provider usage is deliberately separate.
+pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String {
+    fn opt(value: Option<u64>) -> String {
+        value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
+    }
+    let s = &d.size;
+    let observed = d.observed_usage.as_ref();
+    let prompt = observed.map(harw_types::TokenUsage::prompt_tokens);
+    let mut report = format!(
+        "Letzte Modellrunde (geschätzt): {} Tokens / {} Byte\n  System: {}, Instruktionen: {}, Daten: {}, Verlauf: {}, Medienäquivalent: {}, Tool-Schemas: {} Byte\n  Legacy-Kontext (nicht im HTTP-Prompt): {} Byte\n  Tools: {}, Fragmente: {} aufgenommen / {} ausgelassen, Verlaufseinträge entfernt: {}\n  Gemeldet: Prompt {}, Cache-Read {}, Cache-Write {}, Output {}, Reasoning {} Tokens",
+        d.estimated_prompt_tokens,
+        s.total_bytes(),
+        s.system_bytes,
+        s.instruction_bytes,
+        s.data_bytes,
+        s.history_bytes,
+        s.media_bytes,
+        s.tool_schema_bytes,
+        s.legacy_context_bytes,
+        d.offered_tools,
+        d.included_fragments,
+        d.omitted_fragments,
+        d.history_items_dropped,
+        opt(prompt),
+        opt(observed.and_then(|usage| usage.cached_tokens)),
+        opt(observed.and_then(|usage| usage.cache_write_tokens)),
+        opt(observed.map(|usage| usage.output_tokens)),
+        opt(observed.and_then(|usage| usage.reasoning_tokens)),
+    );
+    if let Some(i) = d.inspector.as_deref().filter(|i| i.valid_labels()) {
+        let e = &i.estimated;
+        let o = &i.omissions;
+        let model = i.model_id.as_deref().unwrap_or("n/v");
+        let revision = i.revision.as_deref().unwrap_or("n/v");
+        let compacted = if i.preflight_compaction { "ja" } else { "nein" };
+        let residual = d
+            .residual_tokens()
+            .map_or_else(|| "n/v".to_owned(), |v| format!("{v:+}"));
+        let cost = i.ceiling.map_or_else(
+            || "n/v".to_owned(),
+            |c| {
+                format!(
+                    "{} von {} Kosteneinheiten (gewährt {})",
+                    c.spent, c.limit, c.granted
+                )
+            },
+        );
+        report.push_str(&format!(
+            "\n  Runde {} · {} · {} · Modell {} · Quellrevision {}\n  Geschätzte Tokens für System {}, Instruktionen {}, Daten {}, Verlauf {}, Medien {}, Tool-Schemas {}\n  Abweichung zum gemeldeten Prompt {} Tokens (u. a. Rahmen, Replay, Tokenisierung)\n  Kontextbudget {} · vor dem Senden verdichtet {}\n  Ausgelassen wegen Budget {}, Obergrenze {}, Programm {}, Ersetzung {}, sonstige {}",
+            i.round, i.mode, i.role, model, revision, e.system, e.instructions, e.data, e.history,
+            e.media, e.tool_schemas, residual, cost, compacted, o.over_budget,
+            o.below_ceiling, o.excluded_by_program, o.superseded, o.other,
+        ));
+        for (kind, ids, count) in [
+            ("Tool", &i.tool_ids, d.offered_tools),
+            ("Skill", &i.skill_ids, i.skill_count),
+        ] {
+            report.push_str(&format!("\n  {kind}-IDs ({} von {count})", ids.len()));
+            if !ids.is_empty() {
+                report.push(' ');
+                report.push_str(&ids.join(" "));
+            }
+        }
+    }
+    report
 }
 
 /// Leerer Argument-Container für die `/status`-Operation.
@@ -211,6 +279,12 @@ async fn status(ctx: &OpContext, _args: StatusArgs) -> Result<OpOutput, OpError>
     // wird die Zeile stillschweigend weggelassen.
     if let Some(usage) = &context_usage {
         lines.push(format_context_line(usage));
+    }
+    if let Some(diagnostics) = ctx
+        .service::<SharedSessionController>()
+        .and_then(|controller| controller.request_diagnostics())
+    {
+        lines.push(format_request_diagnostics(&diagnostics));
     }
 
     // W6b — UIA-Sichtbarkeit: Nebenläufigkeits-/Rate-Limit-Zustand des aktiven
@@ -624,6 +698,85 @@ mod tests {
              Ausgabe-Reserve 20000, letzte Kompaktierung: 150000→40000 Tokens \
              (auto, zusammengefasst, 3 Ergebnisse ausgelassen)"
         );
+    }
+
+    #[test]
+    fn request_inspector_formats_cost_aliases_and_signed_residual_without_untrusted_labels() {
+        let mut d = harw_types::RequestDiagnostics {
+            estimated_prompt_tokens: 120,
+            inspector: Some(Box::new(harw_types::RequestInspector {
+                round: 2,
+                mode: "plan".to_owned(),
+                role: "agent".to_owned(),
+                skill_ids: vec!["a2b3c4d5e6f78901".to_owned()],
+                skill_count: 1,
+                ceiling: Some(harw_types::AdmittedContextCost {
+                    spent: 5,
+                    limit: 6,
+                    granted: 20,
+                }),
+                ..Default::default()
+            })),
+            observed_usage: Some(harw_types::TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(90),
+                cache_write_tokens: Some(5),
+                cache_separate: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&d);
+        assert!(report.contains("Runde 2"));
+        assert!(report.contains("5 von 6 Kosteneinheiten (gewährt 20)"));
+        assert!(report.contains("Prompt -15 Tokens"));
+        assert!(report.contains("a2b3c4d5e6f78901"));
+        if let Some(i) = d.inspector.as_mut() {
+            i.tool_ids.push("private label".to_owned());
+        }
+        assert!(!super::format_request_diagnostics(&d).contains("private label"));
+    }
+
+    #[test]
+    fn request_diagnostics_distinguish_estimated_and_reported_values() {
+        let diagnostics = harw_types::RequestDiagnostics {
+            estimated_prompt_tokens: 12,
+            size: harw_types::RequestSizeBreakdown {
+                system_bytes: 20,
+                tool_schema_bytes: 16,
+                legacy_context_bytes: 99,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&diagnostics);
+        assert!(report.contains("12 Tokens / 36 Byte"));
+        assert!(report.contains("Legacy-Kontext (nicht im HTTP-Prompt): 99 Byte"));
+        assert!(report.contains("Prompt n/v, Cache-Read n/v, Cache-Write n/v"));
+
+        let measured = harw_types::RequestDiagnostics {
+            observed_usage: Some(harw_types::TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(5),
+                cache_write_tokens: Some(2),
+                cache_separate: true,
+                ..Default::default()
+            }),
+            ..diagnostics
+        };
+        let report = super::format_request_diagnostics(&measured);
+        assert!(report.contains("Prompt 17, Cache-Read 5, Cache-Write 2"));
+
+        let zero = harw_types::RequestDiagnostics {
+            observed_usage: Some(harw_types::TokenUsage {
+                cached_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&zero);
+        assert!(report.contains("Prompt 0, Cache-Read 0, Cache-Write 0, Output 0, Reasoning n/v"));
     }
 
     #[test]

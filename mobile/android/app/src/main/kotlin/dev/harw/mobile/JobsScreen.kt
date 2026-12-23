@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileJob
@@ -29,6 +30,10 @@ internal fun jobRows(jobs: List<MobileJob>): List<MobileJob> =
 /** Nur Jobs, die noch nicht beendet sind (`state_code` des Hosts), lassen sich abbrechen. */
 internal fun jobCancellable(job: MobileJob): Boolean =
     job.state == "queued" || job.state == "running" || job.state == "suspended"
+
+@Composable
+internal fun jobStateText(state: String): String =
+    jobStateLabelResource(state)?.let { stringResource(it) } ?: state
 
 @Composable
 internal fun JobsScreen(
@@ -48,9 +53,11 @@ internal fun JobsScreen(
     confirming?.let { job ->
         AlertDialog(
             onDismissRequest = { confirming = null },
-            title = { Text("Job abbrechen?") },
-            text = { Text("Der Job \"${job.kind}\" wird beendet.") },
-            dismissButton = { TextButton(onClick = { confirming = null }) { Text("Zurück") } },
+            title = { Text(stringResource(R.string.session_work_job_cancel_title)) },
+            text = { Text(stringResource(R.string.session_work_job_cancel_text, job.kind)) },
+            dismissButton = {
+                TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.session_work_job_cancel_dismiss)) }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirming = null
@@ -60,17 +67,23 @@ internal fun JobsScreen(
                         pending = pending - job.workId
                         failure = error
                     }
-                }) { Text("Job abbrechen") }
+                }) { Text(stringResource(R.string.session_work_job_cancel)) }
             },
         )
     }
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Jobs", onBack = onBack) {}
-        failure?.let { StatusMessage("Job abbrechen: $it", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
+        HarwHeader(title = stringResource(R.string.session_work_jobs_title), onBack = onBack) {}
+        failure?.let {
+            StatusMessage(
+                stringResource(R.string.session_work_job_cancel_failed, it),
+                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                error = true,
+            )
+        }
         if (snapshot == null) {
-            StatusMessage("Nicht mit dieser Session verbunden.", Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.session_work_disconnected), Modifier.padding(12.dp))
         } else if (snapshot.jobs.isEmpty()) {
-            StatusMessage("Keine Jobs in dieser Session.", Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.session_work_jobs_empty), Modifier.padding(12.dp))
         } else {
             val rows = remember(snapshot.jobs) { jobRows(snapshot.jobs) }
             val now = System.currentTimeMillis()
@@ -86,19 +99,22 @@ internal fun JobsScreen(
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(job.kind, style = MaterialTheme.typography.titleSmall)
-                            Text(job.state, style = MaterialTheme.typography.bodyMedium)
+                            Text(jobStateText(job.state), style = MaterialTheme.typography.bodyMedium)
                             job.summary?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                             Text(
-                                formatElapsed(job.updatedMs.toLong(), now) + " ago",
+                                stringResource(R.string.session_work_updated_ago, formatElapsed(job.updatedMs.toLong(), now)),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             if (canCancel && jobCancellable(job)) {
                                 TextButton(onClick = { confirming = job }, enabled = job.workId !in pending) {
                                     Text(
-                                        if (job.workId in pending) "Wird abgebrochen…" else "Job abbrechen",
+                                        stringResource(
+                                            if (job.workId in pending) R.string.session_work_job_cancelling
+                                            else R.string.session_work_job_cancel,
+                                        ),
                                         color = MaterialTheme.colorScheme.error,
                                     )
                                 }

@@ -1,19 +1,39 @@
 #!/usr/bin/env python3
-"""harw Update-Dienst (upd.harw.dev): Manifest, SSE-Ereignisstrom und APK-Download."""
-import json, os, re, sys, time
+"""harw Update-Dienst (upd.harw.dev): Manifest, SSE-Ereignisstrom und APK-Download,
+dazu Manifest und Archive der CLI."""
+import json, os, re, stat, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = os.environ.get("HARW_UPD_ROOT", os.path.expanduser("~/harw-updates"))
-LATEST = os.path.join(ROOT, "latest.json")
+LATEST = {"stable": "latest.json", "beta": "latest-beta.json"}
+CLI_LATEST = {"stable": "cli-latest.json", "beta": "cli-latest-beta.json"}
 APK_DIR = os.path.join(ROOT, "apk")
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}\.apk$")
+CLI_DIR = os.path.join(ROOT, "cli")
+JSON_CONTENT_TYPE = "application/json"
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.apk")
+CLI_NAME_RE = re.compile(r"harw-v[0-9][A-Za-z0-9._-]{0,120}\.tar\.gz")
 
 
-def read_latest():
+def open_regular(directory, name):
+    parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with open(LATEST, "rb") as f:
-            return f.read()
-    except OSError:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError("Kein reguläres Update-Artefakt")
+    return os.fdopen(fd, "rb")
+
+
+def read_latest(channel, manifests=LATEST):
+    try:
+        with open_regular(ROOT, manifests[channel]) as f:
+            data = f.read(1048577)
+            if len(data) <= 1048576 and isinstance(json.loads(data), dict):
+                return data
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -38,21 +58,29 @@ class H(BaseHTTPRequestHandler):
     do_HEAD = lambda self: self.do_GET()
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/v1/latest":
-            data = read_latest()
+        request = urlsplit(self.path)
+        path = request.path
+        if path in ("/v1/latest", "/v1/events", "/v1/cli/latest"):
+            values = parse_qs(request.query, keep_blank_values=True).get("channel", ["stable"])
+            if len(values) != 1 or values[0] not in LATEST:
+                return self._send(400, b'{"error":"unknown channel"}', JSON_CONTENT_TYPE)
+            channel = values[0]
+        if path in ("/v1/latest", "/v1/cli/latest"):
+            data = read_latest(channel, LATEST if path == "/v1/latest" else CLI_LATEST)
             if data is None:
-                return self._send(404, b'{"error":"no release"}', "application/json")
-            return self._send(200, data, "application/json")
+                return self._send(404, b'{"error":"no release"}', JSON_CONTENT_TYPE)
+            return self._send(200, data, JSON_CONTENT_TYPE)
         if path == "/v1/events":
-            return self._events()
+            return self._events(channel)
         if path.startswith("/apk/"):
             return self._apk(path[5:])
+        if path.startswith("/cli/"):
+            return self._cli(path[5:])
         if path in ("/", "/healthz"):
             return self._send(200, b"harw update service\n")
         self._send(404, b"Nicht gefunden.\n")
 
-    def _events(self):
+    def _events(self, channel):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -63,7 +91,7 @@ class H(BaseHTTPRequestHandler):
         idle = 0
         try:
             while True:
-                data = read_latest()
+                data = read_latest(channel)
                 if data is not None and data != last:
                     last = data
                     one = json.dumps(json.loads(data))  # eine Zeile
@@ -81,17 +109,24 @@ class H(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _apk(self, name):
-        if not NAME_RE.match(name):
+        if not NAME_RE.fullmatch(name):
             return self._send(404, b"Nicht gefunden.\n")
-        p = os.path.join(APK_DIR, name)
+        self._file(APK_DIR, name, "application/vnd.android.package-archive")
+
+    def _cli(self, name):
+        if not CLI_NAME_RE.fullmatch(name):
+            return self._send(404, b"Nicht gefunden.\n")
+        self._file(CLI_DIR, name, "application/gzip")
+
+    def _file(self, directory, name, ctype):
         try:
-            size = os.path.getsize(p)
-            f = open(p, "rb")
+            f = open_regular(directory, name)
         except OSError:
             return self._send(404, b"Nicht gefunden.\n")
         with f:
+            size = os.fstat(f.fileno()).st_size
             self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
             self.end_headers()

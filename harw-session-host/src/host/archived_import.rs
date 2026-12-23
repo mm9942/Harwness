@@ -42,6 +42,8 @@ struct ArchiveSourceScope {
     generation: u32,
     owner: String,
     project: Option<ResolvedProject>,
+    /// The isolated project part the source is bound to; the copy joins it.
+    part: Option<harw_session_store::PartId>,
 }
 
 impl HostConnection {
@@ -105,6 +107,8 @@ impl HostConnection {
         })
     }
 
+    /// Fixture entry without a durable operation. The product uses `fork_inclusive_wire`.
+    #[cfg(test)]
     pub(super) async fn import_archive_ticket(
         &self,
         ticket: &IssuedArchiveTicket,
@@ -142,7 +146,11 @@ impl HostConnection {
 
     // Direct Fork also supported an attached read-only profile-view source.
     // This does not adopt it or grant archive/checkpoint authority.
-    fn fork_source_scope(&self, id: &SessionId, allow_profile_view: bool) -> Result<ArchiveSourceScope, HostError> {
+    fn fork_source_scope(
+        &self,
+        id: &SessionId,
+        allow_profile_view: bool,
+    ) -> Result<ArchiveSourceScope, HostError> {
         self.granted()?;
         if self.host.is_draining() || self.identity.agent.is_some() {
             return Err(HostError::Denied(
@@ -153,7 +161,9 @@ impl HostConnection {
         let source = self.observed_slot(id)?;
         let (tenant, generation, owner) = {
             let state = source.lock()?;
-            if (!allow_profile_view && state.ephemeral) || state.record.tenant != self.identity.tenant {
+            if (!allow_profile_view && state.ephemeral)
+                || state.record.tenant != self.identity.tenant
+            {
                 return Err(HostError::NotFound);
             }
             (
@@ -169,6 +179,7 @@ impl HostConnection {
                 "archive transcript store does not match source profile".into(),
             ));
         }
+        let part = harw_session_store::session_part(&root, id)?;
         let project = match meta::load(&root, id)? {
             Some(source_meta) if source_meta.project_key.is_some() => {
                 let key = source_meta
@@ -199,6 +210,7 @@ impl HostConnection {
             generation,
             owner,
             project,
+            part,
         })
     }
 
@@ -216,6 +228,8 @@ impl HostConnection {
         Ok(())
     }
 
+    /// Fixture entry without a durable operation. The product uses `fork_inclusive_wire`.
+    #[cfg(test)]
     fn commit_archive_destination(
         &self,
         ticket: &IssuedArchiveTicket,
@@ -248,6 +262,12 @@ impl HostConnection {
         let mut record = self.new_record(target.clone(), title, None, ticket.scope.tenant.clone());
         record.created_at = destination.at;
         record.updated_at = destination.at;
+        record.agent = self
+            .observed_slot(&ticket.source)?
+            .lock()?
+            .record
+            .agent
+            .clone();
 
         let binding = self.host.driver.archive_journal_binding(&target)?;
         if std::fs::canonicalize(binding.root)? != ticket.scope.root {
@@ -255,7 +275,17 @@ impl HostConnection {
                 "archive target store does not match source profile".into(),
             ));
         }
+        // The binding decides where every file of the target lives, so it comes
+        // before the first path. Repeating it for the same target is harmless.
+        self.steering_share()?
+            .index
+            .bind_fork(&ticket.source, &target)?;
         let store = TranscriptStore::new(&ticket.scope.root);
+        if harw_session_store::session_part(&ticket.scope.root, &target)? != ticket.scope.part {
+            return Err(HostError::Denied(
+                crate::index::DENIED_PROJECT_MEMORY.into(),
+            ));
+        }
         let transcript = store.transcript_path(&target)?;
         let project_meta = meta::meta_path(&ticket.scope.root, &target);
         if path_exists(&transcript)? {
@@ -333,7 +363,9 @@ impl HostConnection {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            std::fs::File::open(&ticket.scope.root)?.sync_all()?;
+            // Beside the metadata of a bound target, not always the store root.
+            let directory = project_meta.parent().unwrap_or(&ticket.scope.root);
+            std::fs::File::open(directory)?.sync_all()?;
             self.host.records.remove_archive_intent(&target)?;
         }
         if path_exists(&project_meta)? {

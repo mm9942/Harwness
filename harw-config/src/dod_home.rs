@@ -211,7 +211,7 @@ pub fn ensure_dod_defaults(harw_home: &Path) -> ConfigResult<bool> {
     };
     let document = content
         .parse::<DocumentMut>()
-        .map_err(|error| ConfigError::TomlParse(error.to_string()))?;
+        .map_err(|error| ConfigError::toml_parse(&path, &content, error.span(), error.message()))?;
     if tui_tty_present(document.as_item())? {
         return Ok(false);
     }

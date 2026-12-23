@@ -29,12 +29,17 @@ use super::writer_namespace;
 
 const MAX_CONNECTIONS: usize = 4;
 
-type Answer<'a> = Pin<Box<dyn Future<Output = Result<OwnerReadinessResponse, HostError>> + Send + 'a>>;
+type Answer<'a> =
+    Pin<Box<dyn Future<Output = Result<OwnerReadinessResponse, HostError>> + Send + 'a>>;
 
 struct ProofHandler(Arc<GuardedWriterReadiness>);
 
 impl OwnerReadinessHandler for ProofHandler {
-    fn answer<'a>(&'a self, channel: &'a OwnerProcessChannelBinding, challenge: &'a OwnerReadinessChallenge) -> Answer<'a> {
+    fn answer<'a>(
+        &'a self,
+        channel: &'a OwnerProcessChannelBinding,
+        challenge: &'a OwnerReadinessChallenge,
+    ) -> Answer<'a> {
         Box::pin(self.0.answer(channel, challenge))
     }
 }
@@ -53,15 +58,24 @@ impl LiveProofHandler {
 }
 
 impl OwnerReadinessHandler for LiveProofHandler {
-    fn answer<'a>(&'a self, channel: &'a OwnerProcessChannelBinding, challenge: &'a OwnerReadinessChallenge) -> Answer<'a> {
+    fn answer<'a>(
+        &'a self,
+        channel: &'a OwnerProcessChannelBinding,
+        challenge: &'a OwnerReadinessChallenge,
+    ) -> Answer<'a> {
         Box::pin(async move {
-            let unavailable = || HostError::Denied("private writer readiness lane unavailable".into());
-            if !self.current() { return Err(unavailable()); }
+            let unavailable =
+                || HostError::Denied("private writer readiness lane unavailable".into());
+            if !self.current() {
+                return Err(unavailable());
+            }
             let response = self.inner.answer(channel, challenge).await?;
             // The stream cancellation watcher is only a backstop. Never
             // release a proof during the interval between ordinary listener
             // loss and the next watcher tick.
-            if !self.current() { return Err(unavailable()); }
+            if !self.current() {
+                return Err(unavailable());
+            }
             Ok(response)
         })
     }
@@ -77,16 +91,23 @@ struct BoundPath {
 
 impl BoundPath {
     fn same_socket(&self) -> bool {
-        writer_namespace::readiness_socket_path(&self.remote).ok().as_deref() == Some(self.path.as_path())
+        writer_namespace::readiness_socket_path(&self.remote)
+            .ok()
+            .as_deref()
+            == Some(self.path.as_path())
             && std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-                metadata.file_type().is_socket() && metadata.dev() == self.dev && metadata.ino() == self.ino
-                    && metadata.uid() == self.uid && metadata.nlink() == 1
+                metadata.file_type().is_socket()
+                    && metadata.dev() == self.dev
+                    && metadata.ino() == self.ino
+                    && metadata.uid() == self.uid
+                    && metadata.nlink() == 1
             })
     }
 
     fn current(&self) -> bool {
-        self.same_socket() && std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|metadata| metadata.mode() & 0o777 == 0o600)
+        self.same_socket()
+            && std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|metadata| metadata.mode() & 0o777 == 0o600)
     }
 }
 
@@ -113,7 +134,11 @@ impl Prepared {
         &self.hub
     }
 
-    pub(super) fn start(self, ordinary_host: AbortHandle, mut stop: watch::Receiver<bool>) -> ReadinessLane {
+    pub(super) fn start(
+        self,
+        ordinary_host: AbortHandle,
+        mut stop: watch::Receiver<bool>,
+    ) -> ReadinessLane {
         let bound = Arc::clone(&self.bound);
         let handler: Arc<dyn OwnerReadinessHandler> = Arc::new(LiveProofHandler {
             inner: Arc::clone(&self.handler),
@@ -165,7 +190,10 @@ impl Prepared {
             }
             // Dropping the JoinSet cancels all connections, including sealed witnesses.
         });
-        ReadinessLane { task, _bound: bound }
+        ReadinessLane {
+            task,
+            _bound: bound,
+        }
     }
 }
 
@@ -180,25 +208,42 @@ impl Drop for ReadinessLane {
     }
 }
 
-pub(super) fn prepare(host: SessionHost, remote: &Path, local: &LocalNode) -> Result<Prepared, String> {
+pub(super) fn prepare(
+    host: SessionHost,
+    remote: &Path,
+    local: &LocalNode,
+) -> Result<Prepared, String> {
     let configured = readiness::open_configured(host, remote, local)?;
     let hub_key = node_key_fingerprint(&configured.hub_public_key)
         .ok_or_else(|| "invalid proof-only Hub transport pin".to_owned())?;
     let mut peers = PinnedPeers::new();
-    peers.pin(configured.hub.clone(), configured.hub_public_key).map_err(|error| error.to_string())?;
+    peers
+        .pin(configured.hub.clone(), configured.hub_public_key)
+        .map_err(|error| error.to_string())?;
     let mut options = ServerOptions::default();
     options.max_connections = MAX_CONNECTIONS;
     options.header_read_timeout = Duration::from_secs(2);
     let server = NodeTransportServer::new(
-        local.clone(), Arc::new(TranscriptWrappedVerifier::new(peers)), options,
-    ).map_err(|error| format!("private writer readiness transport: {error}"))?;
-    let path = writer_namespace::readiness_socket_path(remote).map_err(|error| error.to_string())?;
+        local.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(peers)),
+        options,
+    )
+    .map_err(|error| format!("private writer readiness transport: {error}"))?;
+    let path =
+        writer_namespace::readiness_socket_path(remote).map_err(|error| error.to_string())?;
     // bind refuses any existing path. Writer namespace is 0700, and is
     // deliberately inaccessible to another UID even before chmod completes.
-    let listener = UnixListener::bind(&path).map_err(|error| format!("private writer readiness socket: {error}"))?;
+    let listener = UnixListener::bind(&path)
+        .map_err(|error| format!("private writer readiness socket: {error}"))?;
     let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
     let uid = rustix::process::geteuid().as_raw();
-    let bound = Arc::new(BoundPath { path, remote: remote.to_owned(), dev: metadata.dev(), ino: metadata.ino(), uid });
+    let bound = Arc::new(BoundPath {
+        path,
+        remote: remote.to_owned(),
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        uid,
+    });
     if !bound.same_socket() {
         return Err("private writer readiness socket changed during bind".into());
     }
@@ -208,5 +253,12 @@ pub(super) fn prepare(host: SessionHost, remote: &Path, local: &LocalNode) -> Re
         return Err("private writer readiness socket is not private".into());
     }
     let handler = Arc::new(ProofHandler(configured.producer));
-    Ok(Prepared { server, listener, bound, hub: configured.hub, hub_key, handler })
+    Ok(Prepared {
+        server,
+        listener,
+        bound,
+        hub: configured.hub,
+        hub_key,
+        handler,
+    })
 }

@@ -4,10 +4,11 @@
 //! # Verantwortungsbereich
 //! Einziger Ort dieser Crate, der [`harw_dod_signals::Sensor`] implementiert.
 //! Orchestriert genau zwei Schritte je Abruf: Listener-Tabellen lesen
-//! ([`crate::procnet::collect_listeners`]), dann — nur für die dabei
-//! gefundenen Inodes — Besitzer auflösen
-//! ([`crate::owner::resolve_owners`], [`crate::owner::read_actor`]). Enthält
-//! selbst keine Parselogik für `/proc/net/*` oder `/proc/<pid>/*` — das ist
+//! ([`crate::procnet`]), dann — nur für die dabei gefundenen Inodes —
+//! Besitzer auflösen ([`crate::owner`]). Protokoll, lokale Adresse,
+//! Socket-UID und der Stand der Besitzer-Auflösung reisen als
+//! [`harw_dod_signals::ListenerEndpoint`] im Ereignis, nur im Speicher.
+//! Enthält selbst keine Parselogik für `/proc/net/*` oder `/proc/<pid>/*` — das ist
 //! Sache der beiden genannten Module.
 //!
 //! # Kardinalität
@@ -26,9 +27,9 @@
 //!
 //! # Nebenläufigkeit
 //! [`ListenerSensor`] ist `Send + Sync` (alle Felder sind es); [`Sensor::poll`]
-//! nimmt `&self` und hält keinen Zustand über den Aufruf hinaus — konkurrierende
-//! Aufrufe auf demselben Sensor sind sicher, auch wenn sie sich gegenseitig
-//! verlangsamen (beide durchlaufen `/proc` unabhängig voneinander).
+//! nimmt `&self`. Ein einzelner, zeitgebundener Inventardigest kann bis zum
+//! nächsten Abruf abgeholt werden. Der Sensor speichert keine Adressen; die
+//! lokale Adresse steht nur im zurückgegebenen Ereignis.
 //!
 //! # Fehler
 //! [`harw_dod_cap::SensorError`], ausschließlich aus
@@ -67,9 +68,10 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use harw_dod_cap::{Bound, Capability, ReadScope, SensorError, SensorHandle};
-use harw_dod_signals::{EventKind, SecurityEvent, Sensor, SensorReading};
+use harw_dod_signals::{EventKind, ListenerEndpoint, SecurityEvent, Sensor, SensorReading};
 use harw_types::SensorId;
 use jiff::Timestamp;
 
@@ -85,10 +87,12 @@ use crate::procnet;
 #[derive(Debug)]
 pub struct ListenerSensor {
     handle: SensorHandle<Bound>,
+    inventory: Mutex<Option<(Timestamp, usize, harw_types::ContentDigest)>>,
     /// Die `/proc`-Wurzel, aus der Netz-Tabellen, Prozess-Deskriptoren und
     /// Prozess-Metadaten gelesen werden. In Produktion `/proc`; Tests setzen
     /// hier die Wurzel eines Fixture-Baums mit derselben Unterstruktur
-    /// (`net/tcp`, `<pid>/fd`, `<pid>/status`, `<pid>/cgroup`).
+    /// (`net/tcp`, `<pid>/fd`, `<pid>/status`, `<pid>/stat`, `<pid>/comm`,
+    /// `<pid>/cgroup`).
     root: PathBuf,
 }
 
@@ -100,12 +104,12 @@ impl ListenerSensor {
     /// [`ReadScope`], dessen einzige Wurzel `root` ist. In Produktion ist
     /// `root` `/proc`: dieser Sensor braucht — anders als es der Name der
     /// Fähigkeit nahelegt — mehr als nur `/proc/net`, nämlich auch
-    /// `/proc/<pid>/fd`, `/proc/<pid>/status` und `/proc/<pid>/cgroup`, um die
-    /// in Knoten AW2-14 verlangte Besitzer- und cgroup-Auflösung
-    /// durchzuführen (siehe [`crate::owner`]). [`Capability::probe`] bleibt
-    /// rein informativ und wird von keiner Stelle dieser Crate zur
-    /// Zugriffsentscheidung herangezogen — das leistet ausschließlich der
-    /// hier gebundene [`ReadScope`].
+    /// `/proc/<pid>/fd`, `/proc/<pid>/status`, `/proc/<pid>/stat`,
+    /// `/proc/<pid>/comm` und `/proc/<pid>/cgroup`, um die in Knoten AW2-14
+    /// verlangte Besitzer- und cgroup-Auflösung durchzuführen (siehe
+    /// [`crate::owner`]). [`Capability::probe`] bleibt rein informativ und wird
+    /// von keiner Stelle dieser Crate zur Zugriffsentscheidung herangezogen —
+    /// das leistet ausschließlich der hier gebundene [`ReadScope`].
     ///
     /// # Arguments
     /// - `id` (`SensorId`): Kennung dieses Sensors.
@@ -126,7 +130,23 @@ impl ListenerSensor {
     pub fn new(id: SensorId, root: PathBuf) -> Self {
         let scope = ReadScope::from_roots([root.clone()]);
         let handle = SensorHandle::new(id, Capability::ReadProcNet).bind(scope);
-        Self { handle, root }
+        Self {
+            handle,
+            root,
+            inventory: Mutex::default(),
+        }
+    }
+
+    /// Consume the complete inventory from this poll only. Missing tables,
+    /// empty inventories and partial reads cannot witness a baseline.
+    #[must_use]
+    pub fn take_inventory(
+        &self,
+        now: Timestamp,
+        count: usize,
+    ) -> Option<harw_types::ContentDigest> {
+        let (at, rows, digest) = self.inventory.try_lock().ok()?.take()?;
+        (at == now && rows == count && rows > 0).then_some(digest)
     }
 }
 
@@ -145,22 +165,36 @@ impl Sensor for ListenerSensor {
     /// scheitern.
     fn poll(&self, now: Timestamp) -> Result<SensorReading, SensorError> {
         let scope = self.handle.scope();
-        let listeners = procnet::collect_listeners(scope, &self.root)?;
+        let mut inventory = self.inventory.try_lock().ok();
+        if let Some(slot) = inventory.as_deref_mut() {
+            *slot = None;
+        }
+        let (listeners, digest) = procnet::collect_inventory(scope, &self.root)?;
+        if let Some(slot) = inventory.as_deref_mut() {
+            *slot = digest.map(|digest| (now, listeners.len(), digest));
+        }
+        drop(inventory);
 
-        let inodes: HashSet<u64> = listeners.iter().map(|record| record.inode).collect();
-        let owners = owner::resolve_owners(scope, &self.root, &inodes);
+        let inodes: HashSet<u64> = listeners.iter().map(|(record, _)| record.inode).collect();
+        let owners = owner::scan_owners(scope, &self.root, &inodes);
 
         let events: Vec<SecurityEvent> = listeners
             .into_iter()
-            .map(|record| {
-                let actor = owners
-                    .get(&record.inode)
-                    .and_then(|&pid| owner::read_actor(scope, &self.root, pid));
+            .map(|(record, local)| {
+                let (actor, owner) = owners.owner_of(scope, &self.root, record.inode);
                 SecurityEvent {
                     sensor: self.handle.id().clone(),
                     observed_at: now,
                     actor,
-                    kind: EventKind::ListenerOpened { port: record.port },
+                    kind: EventKind::ListenerOpened {
+                        port: record.port,
+                        endpoint: local.map(|local| ListenerEndpoint {
+                            protocol: local.protocol,
+                            address: local.address,
+                            socket_uid: local.uid,
+                            owner,
+                        }),
+                    },
                 }
             })
             .collect();
@@ -179,6 +213,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
+    use harw_dod_signals::{ListenerOwner, ListenerTransport};
     use tempfile::tempdir;
 
     use super::*;
@@ -229,10 +264,26 @@ mod tests {
         rem_address: &str,
         inode: u64,
     ) -> String {
+        // Wie der Kernel: das Adresswort in nativer Bytereihenfolge.
+        let local = u32::from_ne_bytes([127, 0, 0, 1]);
         format!(
-            "   0: 0100007F:{local_port_hex} {rem_address} {state} 00000000:00000000 \
+            "   0: {local:08X}:{local_port_hex} {rem_address} {state} 00000000:00000000 \
              00:00000000 00000000  1000        0 {inode} 1 0000000000000000 100 0 0 10 0"
         )
+    }
+
+    /// Das Ereignis zu einer Zeile aus [`listen_line_with_state`]: Loopback,
+    /// Socket-UID 1000.
+    fn opened(port: u16, protocol: ListenerTransport, owner: ListenerOwner) -> EventKind {
+        EventKind::ListenerOpened {
+            port,
+            endpoint: Some(ListenerEndpoint {
+                protocol,
+                address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                socket_uid: 1000,
+                owner,
+            }),
+        }
     }
 
     fn sensor_for(root: &Path) -> ListenerSensor {
@@ -248,6 +299,8 @@ mod tests {
         Ok(())
     }
 
+    /// `status` und `stat` eines Prozesses; ohne lesbare Startzeit gilt ein
+    /// Besitzer als nicht gefunden.
     fn write_status(root: &Path, pid: u32, uid: u32) -> TestResult {
         let pid_dir = root.join(pid.to_string());
         fs::create_dir_all(&pid_dir).map_err(ctx("pid-Verzeichnis anlegen"))?;
@@ -256,6 +309,12 @@ mod tests {
             format!("Name:\tfixture\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
         )
         .map_err(ctx("status schreiben"))?;
+        // Feld 22 (Startzeit) folgt auf Zustand und 18 weitere Felder.
+        fs::write(
+            pid_dir.join("stat"),
+            format!("{pid} (fixture) S {}4711 4096 1\n", "0 ".repeat(18)),
+        )
+        .map_err(ctx("stat schreiben"))?;
         Ok(())
     }
 
@@ -277,6 +336,8 @@ mod tests {
         write_socket_fd(dir.path(), 1000, 3, 111)?;
         write_status(dir.path(), 1000, 1000)?;
         write_cgroup(dir.path(), 1000, "/user.slice/foo.scope")?;
+        fs::write(dir.path().join("1000").join("comm"), "nginx\n")
+            .map_err(ctx("comm schreiben"))?;
 
         let sensor = sensor_for(dir.path());
         let reading = sensor
@@ -289,7 +350,10 @@ mod tests {
         );
         assert_eq!(reading.events.len(), 1);
         let event = &reading.events[0];
-        assert_eq!(event.kind, EventKind::ListenerOpened { port: 8080 });
+        assert_eq!(
+            event.kind,
+            opened(8080, ListenerTransport::Tcp, ListenerOwner::Resolved)
+        );
         let actor = event
             .actor
             .as_ref()
@@ -302,6 +366,10 @@ mod tests {
         );
         // PL-100 WP0.15: die besitzende pid erreicht den Akteur.
         assert_eq!(actor.process.as_ref().map(|p| p.pid), Some(1000));
+        assert_eq!(
+            actor.process.as_ref().and_then(|p| p.comm.as_deref()),
+            Some("nginx")
+        );
         Ok(())
     }
 
@@ -349,7 +417,7 @@ mod tests {
         assert_eq!(reading.events.len(), 1);
         assert_eq!(
             reading.events[0].kind,
-            EventKind::ListenerOpened { port: 443 }
+            opened(443, ListenerTransport::Tcp, ListenerOwner::NotFound)
         );
         assert_eq!(
             reading.events[0].actor, None,
@@ -384,10 +452,13 @@ mod tests {
             .map_err(ctx("poll muss gelingen"))?;
 
         let materialized = format!("{:?}", reading.events);
-        assert!(
-            !materialized.contains("0A0A0A01"),
-            "die entfernte Adresse darf im Ergebnis nicht auftauchen: {materialized}"
-        );
+        // Hexform und die dekodierte Adresse in beiden Bytereihenfolgen.
+        for remote in ["0A0A0A01", "1.10.10.10", "10.10.10.1"] {
+            assert!(
+                !materialized.contains(remote),
+                "die entfernte Adresse darf im Ergebnis nicht auftauchen: {materialized}"
+            );
+        }
         assert!(
             !materialized.contains("01BB"),
             "der entfernte Port darf im Ergebnis nicht auftauchen: {materialized}"
@@ -415,7 +486,7 @@ mod tests {
         assert_eq!(reading.events.len(), 1);
         assert_eq!(
             reading.events[0].kind,
-            EventKind::ListenerOpened { port: 0xA2A9 }
+            opened(0xA2A9, ListenerTransport::Udp, ListenerOwner::NotFound)
         );
         Ok(())
     }
@@ -433,6 +504,32 @@ mod tests {
             "fehlende Tabellen dürfen den Abruf nicht scheitern lassen",
         ))?;
         assert!(reading.events.is_empty());
+        Ok(())
+    }
+
+    /// Ein Prozess mit offenem Socket, aber ohne lesbare Startzeit, ist kein
+    /// belegter Besitzer: der Listener wird ohne Akteur gemeldet.
+    #[cfg(unix)]
+    #[test]
+    fn test_poll_owner_without_a_start_time_is_not_found() -> TestResult {
+        let dir = tempdir().map_err(ctx("tempdir"))?;
+        write_tcp_table(dir.path(), &[listen_line("1F90", "00000000:0000", 111)])?;
+        write_socket_fd(dir.path(), 1000, 3, 111)?;
+        write_status(dir.path(), 1000, 1000)?;
+        fs::remove_file(dir.path().join("1000").join("stat")).map_err(ctx("stat entfernen"))?;
+
+        let reading = sensor_for(dir.path())
+            .poll(Timestamp::UNIX_EPOCH)
+            .map_err(ctx("poll muss gelingen"))?;
+        let event = reading
+            .events
+            .first()
+            .ok_or(TestError::Missing("Listener-Ereignis"))?;
+        assert_eq!(event.actor, None);
+        assert_eq!(
+            event.kind,
+            opened(8080, ListenerTransport::Tcp, ListenerOwner::NotFound)
+        );
         Ok(())
     }
 
@@ -484,7 +581,7 @@ mod tests {
             .events
             .iter()
             .map(|event| match event.kind {
-                EventKind::ListenerOpened { port } => Ok(port),
+                EventKind::ListenerOpened { port, .. } => Ok(port),
                 _ => Err(TestError::Unexpected(
                     "unerwartete EventKind-Variante in einem Listener-Sensor-Ergebnis".to_owned(),
                 )),

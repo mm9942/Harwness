@@ -20,8 +20,10 @@
 //!   Ausführungszustand, den er danach fortsetzen könnte.
 //! - **Knowledge/Dream** — ein idle-getriggerter, **governter** Traum-Scheduler
 //!   (via [`harw_job_runtime::Job`] + [`harw_job_runtime::Budget`]): schläft die
-//!   KI (keine Channel-Aktivität), konsolidiert sie in einem budgetierten
-//!   Reflexions-Turn und schreibt einen **review-gated** [`DreamReport`].
+//!   KI (seit der letzten Nachricht eines Nutzers, ohne eine solche seit dem
+//!   Start, ist die Idle-Zeit vergangen), konsolidiert sie in einem
+//!   budgetierten Reflexions-Turn und schreibt einen **review-gated**
+//!   [`DreamReport`].
 //!
 //! Der Grund, dass Workbench/Dream hier leben: `harw-knowledge` liefert nur die
 //! Datentypen und delegiert File-Watching (Workbench) und Job-Scheduling (Dream)
@@ -136,7 +138,23 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::home::resolve_home;
 use crate::runtime_gateway::{GatewayEntry, channel_principal, gateway_assembly};
 
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
+#[path = "gateway/embedded.rs"]
+mod embedded;
 mod telegram_attachments;
+#[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
+pub(crate) use embedded::children::{
+    attach as attach_remote_child, prepare as prepare_remote_child,
+    worker_address as remote_worker_address, worker_current as remote_worker_current,
+};
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "eop-client-gateway", feature = "eop-dual-plane")
+))]
+pub(crate) use embedded::run as run_embedded;
 mod telegram_callbacks;
 mod telegram_commands;
 mod telegram_session;
@@ -329,6 +347,8 @@ fn is_telegram_pairing_command(text: &str) -> bool {
 struct GatewayTelegramConsumer {
     commands: TelegramCommandHandler,
     sessions: TelegramSessionDispatcher,
+    /// Siehe [`note_user_message`].
+    activity: ActivityClock,
 }
 
 impl AdmittedEventConsumer for GatewayTelegramConsumer {
@@ -338,14 +358,14 @@ impl AdmittedEventConsumer for GatewayTelegramConsumer {
             tracing::warn!(channel = %key.channel, peer = %key.peer, "Telegram event has neither text nor attachments for runtime handoff");
             return;
         }
-        if let Some(text) = text.as_deref() {
-            if is_telegram_pairing_command(text) {
-                tracing::debug!(channel = %key.channel, peer = %key.peer, "Telegram pairing command consumed outside model runtime");
-                return;
-            }
-            if self.commands.handle(&key, &event, text) == CommandDisposition::Handled {
-                return;
-            }
+        if !note_user_message(&self.activity, text.as_deref()) {
+            tracing::debug!(channel = %key.channel, peer = %key.peer, "Telegram pairing command consumed outside model runtime");
+            return;
+        }
+        if let Some(text) = text.as_deref()
+            && self.commands.handle(&key, &event, text) == CommandDisposition::Handled
+        {
+            return;
         }
         self.sessions.dispatch(key, event);
     }
@@ -356,7 +376,10 @@ impl AdmittedEventConsumer for GatewayTelegramConsumer {
 /// (`harw_ops::dream_run::DreamSettings`).
 const DREAM_TICK: Duration = Duration::from_secs(60);
 
-/// Ein Zeitstempel-Griff für die Idle-Erkennung des Traum-Schedulers.
+/// Ein Zeitstempel-Griff für die Idle-Erkennung des Traum-Schedulers: der
+/// Zeitpunkt der letzten Nachricht eines Nutzers, ohne eine solche der Start
+/// des Gateways. Ein beendeter Traumlauf stellt sie ebenfalls neu; andere
+/// automatische Arbeit nie.
 type ActivityClock = Arc<Mutex<Instant>>;
 
 /// Startet den Gateway-Daemon (blockiert bis SIGINT/SIGTERM).
@@ -387,7 +410,8 @@ type ActivityClock = Arc<Mutex<Instant>>;
 ///   der Montage folgen diesem cwd).
 /// - fehlgeschlagener Gateway-Montage ([`mount_gateway_assembly`], Präfix
 ///   `"gateway: "`): Konfiguration, Vertrauen (defekter Trust-Store, nicht
-///   vertrauensfähiges Projekt), **Provider fehlt/nicht baubar** — kein
+///   vertrauensfähiges Projekt), **Projekt mit eigenem Gedächtnis**
+///   ([`refuse_isolated_workspace`]), **Provider fehlt/nicht baubar** — kein
 ///   Echo-Fallback, G-048 — und **KEK fehlt** für einen aktivierten
 ///   `secrets:`-Provider (`"gateway: enabled sealed-secret provider requires
 ///   a configured KEK"`) bzw. nicht ladbares KEK-Material/nicht zu öffnender
@@ -406,6 +430,7 @@ pub fn run(
     crate::home::ensure_home(&home).map_err(|error| error.to_string())?;
     let cwd = std::env::current_dir()
         .map_err(|error| format!("gateway: Arbeitsverzeichnis nicht lesbar: {error}"))?;
+    refuse_isolated_workspace(&home, &cwd)?;
 
     // Profil vor der Montage auflösen: der Telegram-Verlaufsspeicher der
     // Assembly liegt unter der Session-Wurzel des Profils (`[session]
@@ -428,6 +453,7 @@ pub fn run(
     // re-opens the configured secret store each tick instead of holding one).
     let config = Arc::clone(assemblies.dream.config());
     let session_model = Arc::clone(assemblies.dream.model());
+    let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
     let providers = GatewayProviders {
         telegram: assemblies
             .telegram
@@ -435,6 +461,7 @@ pub fn run(
             .map(|entry| (entry.binding_id.clone(), Arc::clone(entry.assembly.model())))
             .collect(),
         dream: Arc::clone(assemblies.dream.model()),
+        activity: Arc::clone(&activity),
     };
 
     let telemetry_sinks = crate::observe::build(&home, &telemetry, &config.harness.retention)?;
@@ -463,6 +490,29 @@ pub fn run(
         sessions: sessions_root,
     };
 
+    #[cfg(target_os = "linux")]
+    let dod_watch = match crate::runtime_gateway::mount_dod_watch(
+        &home,
+        &roots.profile,
+        Arc::clone(&telemetry_sinks.dod_metrics),
+    ) {
+        Ok(watch) => watch,
+        Err(error)
+            if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some()
+                || std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() =>
+        {
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some() {
+        return Err("HARW_DOD_OWNER_CONFIG requires Linux".into());
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -472,16 +522,16 @@ pub fn run(
     // explicit, so a start failure ends the gateway with an error before any
     // other subsystem runs.
     let session_serve = session_socket.map(|socket| {
-        (
-            crate::session_serve::SessionServeConfig::for_profile(
-                &home,
-                &cwd,
-                &roots.profile,
-                socket,
-                std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-            ),
-            Arc::clone(&session_model),
-        )
+        let local = crate::session_serve::SessionServeConfig::for_profile(
+            &home,
+            &cwd,
+            &roots.profile,
+            socket,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        #[cfg(target_os = "linux")]
+        let local = local.with_local_dod(dod_watch.clone(), &config.dod.dispatch);
+        (local, Arc::clone(&session_model))
     });
 
     // Remote (own-cloud) session ingress: `[session_listener]` is global-only
@@ -514,13 +564,46 @@ pub fn run(
                     &home,
                     &cwd,
                     model,
+                    #[cfg(target_os = "linux")]
+                    dod_watch.clone(),
                 )
                 .await?;
-                eprintln!("  session listener: {}", ingress.addr());
+                watch_user_messages(&ingress.host, &activity)?;
+                if let Some(addr) = ingress.addr() {
+                    eprintln!("  session listener: {addr}");
+                } else {
+                    eprintln!("  session listener: Onion ingress");
+                }
                 Some(ingress)
             }
             None => None,
         };
+        #[cfg(all(unix, feature = "onion"))]
+        let internal_only = if remote.is_none() {
+            if let Some(settings) = crate::onion_internal::Settings::load()? {
+                let service = crate::onion_internal::PreparedService::prepare(
+                    &home,
+                    settings,
+                    config.infrastructure.as_ref(),
+                    None,
+                )
+                .await?;
+                let manager = harw_onion::OnionServiceManager::new(
+                    crate::onion_internal::DUAL_LIMITS,
+                    [service.spec.clone()],
+                )
+                .map_err(|error| error.to_string())?;
+                Some(service.start(&manager)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "onion")))]
+        if std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some() {
+            return Err("The internal Onion service requires a Unix Onion build.".into());
+        }
         let ingress = match session_serve {
             Some((config, model)) => {
                 let ingress = match (&remote, shared_socket_tenant) {
@@ -528,13 +611,31 @@ pub fn run(
                         crate::session_serve::start_shared(&config, remote.host.clone(), tenant)
                             .await?
                     }
-                    _ => crate::session_serve::start(&config, model).await?,
+                    // Der Host von `start_shared` meldet Nachrichten schon.
+                    _ => {
+                        let ingress = crate::session_serve::start(&config, model).await?;
+                        watch_user_messages(&ingress.host, &activity)?;
+                        ingress
+                    }
                 };
                 eprintln!("  session socket : {}", ingress.socket().display());
                 Some(ingress)
             }
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        let dod_task = dod_watch
+            .as_ref()
+            .and_then(|owner| owner.as_local())
+            .map(|watch| {
+                tracing::info!(
+                    status = watch.route_status(),
+                    "DoD dispatcher owner mounted"
+                );
+                let cancel = harw_types::cancel::CancelToken::new();
+                let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
+                (cancel, task)
+            });
         let result = supervise(
             &home,
             Arc::clone(&config),
@@ -545,13 +646,24 @@ pub fn run(
             audit_chain_check_interval_secs,
         )
         .await;
+        #[cfg(target_os = "linux")]
+        if let Some((cancel, task)) = dod_task {
+            cancel.cancel(harw_types::cancel::CancelReason::Shutdown);
+            if task.await.is_err() {
+                tracing::warn!("DoD dispatcher worker stopped unexpectedly");
+            }
+        }
         // `supervise` returns on the gateway's shutdown signal; drain the
         // session host (and remove its socket) before the runtime ends.
         if let Some(ingress) = ingress {
             ingress.shutdown().await;
         }
         if let Some(remote) = remote {
-            remote.shutdown().await;
+            remote.shutdown_gateway().await;
+        }
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(internal) = internal_only {
+            internal.stop_and_join().await;
         }
         result
     });
@@ -593,8 +705,8 @@ struct TelegramAssembly {
     assembly: harw_runtime::RuntimeAssembly,
 }
 
-/// Die Wurzel-Modelle der Gateway-Montagen, gebündelt für
-/// [`supervise`] (hält dessen Parameterliste unter der
+/// Die Wurzel-Modelle der Gateway-Montagen und die Aktivitätsuhr, gebündelt
+/// für [`supervise`] (hält dessen Parameterliste unter der
 /// `clippy::too_many_arguments`-Schwelle, ohne `#[allow]`).
 struct GatewayProviders {
     /// Modell je Telegram-Bindung (`GatewayAssemblies::telegram`, Schlüssel =
@@ -603,6 +715,19 @@ struct GatewayProviders {
     /// Modell der **eigenen** Dream-Montage (`GatewayAssemblies::dream`,
     /// Befunde G1/G3); geht an [`dream_scheduler`].
     dream: Arc<dyn ModelProvider>,
+    /// Uhr der letzten Nutzernachricht; [`dream_scheduler`] liest sie.
+    activity: ActivityClock,
+}
+
+/// Lehnt den Start in einem Projekt mit eigenem Gedächtnis ab: Dream, Telegram
+/// und der Wissensspeicher des Gateways gehören dem Profil. Öffnet nichts.
+///
+/// # Errors
+/// `String` mit Präfix `"gateway: "`; bei einem nicht benutzbaren Ordner nennt
+/// er ihn und den Grund.
+fn refuse_isolated_workspace(home: &Path, cwd: &Path) -> Result<(), String> {
+    crate::runtime_entry::refuse_isolated(home, cwd, "harw gateway")
+        .map_err(|error| format!("gateway: {error}"))
 }
 
 /// Die vor dem Runtime-Eintritt aufgelösten Profil-Wurzeln eines
@@ -755,7 +880,9 @@ fn mount_gateway_assembly(
         home,
         cwd,
         dream_principal,
-        Arc::new(harw_runtime::dream_run::build_dream_state_store(sessions_root)),
+        Arc::new(harw_runtime::dream_run::build_dream_state_store(
+            sessions_root,
+        )),
         secret_resolver.as_ref().map(Arc::clone),
     )?;
 
@@ -912,14 +1039,14 @@ async fn supervise(
         eprintln!("  mcp            : aktiviert in Config (separat via `harw serve`)");
     }
 
-    // Gemeinsame Aktivitätsuhr: Dream liest sie. Eine Telegram-Bindung
-    // startet erst, nachdem Transport-, Identity-Pinning-, Credential- und
+    // Gemeinsame Aktivitätsuhr: jede Bindung stellt sie bei einer Nachricht
+    // eines Nutzers, Dream liest sie. Eine Telegram-Bindung startet erst,
+    // nachdem Transport-, Identity-Pinning-, Credential- und
     // Admitted-Event-Handoff-Gates für genau diese Bindung bestanden sind.
-    let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
-
     let GatewayProviders {
         telegram: mut telegram_providers,
         dream: dream_provider,
+        activity,
     } = providers;
     let telegram_profile = roots.profile.clone();
     // Ein einziger `WorkRequestStore` für alle Bindungen: er serialisiert
@@ -957,6 +1084,7 @@ async fn supervise(
                     home,
                     &plan.binding,
                     &telegram_profile,
+                    &activity,
                 ) {
                     Ok(services) => services,
                     Err(reason) => {
@@ -999,12 +1127,18 @@ async fn supervise(
     // derselbe Kern wie `/dream run` (`harw_runtime::dream_run`), der Lauf
     // steht als `JobKind::Dream` im Profil-Ledger, der Zustand in
     // `knowledge/dreams/state.json` übersteht Neustarts.
-    let dream_launcher = harw_runtime::dream_run::RuntimeDreamLauncher::new(
+    // Er liest nur gewöhnliche Sitzungen; `DreamScope::Profile` lässt die der
+    // isolierten Projekte und die Sitzungen aus, die daraus gelesen haben.
+    let dream_launcher = harw_runtime::dream_run::RuntimeDreamLauncher::for_scope(
         Arc::clone(&dream_provider),
         Arc::new(knowledge.clone()),
         Some(Arc::new(harw_session_store::JobStore::new(&roots.profile))),
         roots.sessions.clone(),
         Arc::clone(&config),
+        harw_runtime::dream_run::DreamScope::Profile {
+            home: home.to_path_buf(),
+            profile_dir: roots.profile.clone(),
+        },
     );
     let dream = dream_scheduler(&dream_launcher, &activity);
 
@@ -1028,7 +1162,7 @@ async fn supervise(
     }
     // Der `channels`-Zweig (und damit jeder Webhook-Listener) ist hier
     // bereits verworfen; erst jetzt den Webhook bei Telegram abmelden.
-    teardown_telegram_webhooks(&webhook_teardowns).await;
+    teardown_telegram_webhooks(webhook_teardowns, delete_telegram_webhook).await;
     Ok(())
 }
 
@@ -1071,12 +1205,11 @@ pub(crate) async fn shutdown_signal() {
 /// „niemand hat nachgesehen" unterscheiden (siehe `harw_secrets::audit::telemetry`-
 /// Moduldoku, Abschnitt „Die Falle"). Die zweite Fassung rief ihn zwar auf,
 /// aber auf [`harw_secrets::SecretStore::audit_log`] einer frisch geöffneten
-/// Instanz: `SecretStore::open`/`open_with_key_material` lesen `audit.log`
-/// nie von der Platte zurück, jede Instanz beginnt leer und wächst nur um
-/// Mutationen, die innerhalb genau dieser Instanz passieren. Da dieser
-/// Gateway-Prozess selbst nie `create`/`rotate`/`delete` aufruft, war diese
-/// Kette in der Praxis **immer leer** — eine Manipulationsprüfung auf einer
-/// stets leeren Kette prüft nichts. Und die Angriffsrichtung, um die es
+/// Instanz: `SecretStore::open`/`open_with_key_material` lasen `audit.log`
+/// damals nie von der Platte zurück, die Kette war in diesem Prozess also
+/// immer leer. Heute lädt das Öffnen die Historie; ein offener Handle zeigt
+/// aber nur den Stand beim Öffnen oder seiner letzten Änderung. Die Prüfung
+/// liest deshalb weiter selbst die Datei, denn die Angriffsrichtung, um die es
 /// geht (ein Angreifer schreibt an `audit.log` vorbei oder manipuliert es
 /// nachträglich), ist von einer im Speicher gehaltenen Kette per Definition
 /// nicht sichtbar.
@@ -1391,9 +1524,8 @@ const TELEGRAM_ALLOWED_UPDATES: [&str; 3] = ["message", "edited_message", "callb
 /// Von Telegram für Webhooks akzeptierte Ports (Bot-API `setWebhook`).
 const TELEGRAM_WEBHOOK_PORTS: [u16; 4] = [443, 80, 88, 8443];
 
-/// Obergrenze für einen einzelnen `deleteWebhook`-Aufruf beim Shutdown: der
-/// Client wiederholt Serverfehler mit Backoff, der Shutdown darf daran aber
-/// nicht beliebig lange hängen.
+/// Gemeinsame Frist für alle `deleteWebhook`-Aufrufe beim Shutdown,
+/// einschließlich der Wartezeit nach Serverfehlern.
 const TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mindestlaufzeit eines gestarteten Transports, ab der er als „stabil"
@@ -1732,10 +1864,35 @@ fn telegram_http_client(request_timeout: Duration) -> Result<reqwest::Client, St
 /// [`start_telegram_binding`] übergibt.
 enum RunningTelegramIngress {
     /// Eigener Long-Poll-Thread; endet mit einem `TransportResult`.
-    LongPoll(std::thread::JoinHandle<TransportResult<()>>),
+    LongPoll(RunningLongPoll),
     /// Fertig konfigurierter Webhook-Listener; läuft, bis
     /// [`run_webhook_server_with_shutdown`] zurückkehrt oder der Future verworfen wird.
     Webhook(WebhookConfig),
+}
+
+/// Keep the stop signal on the supervisor side. Dropping the Tokio handle
+/// alone leaves runtime shutdown waiting for the blocking thread join.
+struct RunningLongPoll {
+    shutdown: LongPollShutdown,
+    joined: tokio::task::JoinHandle<std::thread::Result<TransportResult<()>>>,
+}
+
+impl RunningLongPoll {
+    fn new(
+        handle: std::thread::JoinHandle<TransportResult<()>>,
+        shutdown: LongPollShutdown,
+    ) -> Self {
+        Self {
+            shutdown,
+            joined: tokio::task::spawn_blocking(move || handle.join()),
+        }
+    }
+}
+
+impl Drop for RunningLongPoll {
+    fn drop(&mut self) {
+        self.shutdown.request_shutdown();
+    }
 }
 
 /// Zugangsdaten, um den Webhook einer Bindung beim Shutdown abzumelden.
@@ -1817,6 +1974,8 @@ struct TelegramBindingServices {
     unknown_command_fallback: UnknownCommandFallback,
     /// Alias des Workspaces mit `default = true`, falls vorhanden.
     default_workspace_alias: Option<String>,
+    /// Uhr der letzten Nutzernachricht, geteilt mit [`dream_scheduler`].
+    activity: ActivityClock,
 }
 
 /// Baut die bindungsbezogenen Dienste aus der Konfiguration.
@@ -1830,6 +1989,7 @@ fn telegram_binding_services(
     home: &Path,
     binding: &TelegramChannelToml,
     profile: &Path,
+    activity: &ActivityClock,
 ) -> Result<TelegramBindingServices, String> {
     let registrations = binding
         .workspaces
@@ -1876,6 +2036,7 @@ fn telegram_binding_services(
         admin_sender_ids,
         unknown_command_fallback,
         default_workspace_alias,
+        activity: Arc::clone(activity),
     })
 }
 
@@ -2031,6 +2192,7 @@ async fn start_telegram_binding(
             default_workspace_alias: services.default_workspace_alias.clone(),
         },
         sessions,
+        activity: Arc::clone(&services.activity),
     });
     let (ingress_tx, ingress_rx) = mpsc::sync_channel(128);
     let (throttle_tx, throttle_rx) = mpsc::channel::<ThrottleNotice>();
@@ -2123,17 +2285,20 @@ async fn start_telegram_binding(
                 &plan.binding.id,
             ));
             let poll_http = telegram_http_client(TELEGRAM_LONG_POLL_REQUEST_TIMEOUT)?;
+            let shutdown = LongPollShutdown::default();
             let long_poll = LongPollConfig::new(
                 TelegramClient::with_http_client(poll_http, plan.bot_token.expose_secret()),
                 channel_id.as_str(),
                 bot,
                 offset_store,
                 ingress_tx,
-                LongPollShutdown::default(),
+                shutdown.clone(),
             )
             .with_callback_consumer(callback_consumer);
             spawn_long_poll_thread(long_poll)
-                .map(RunningTelegramIngress::LongPoll)
+                .map(|handle| {
+                    RunningTelegramIngress::LongPoll(RunningLongPoll::new(handle, shutdown))
+                })
                 .map_err(|_| "Telegram long-poll thread could not start".to_owned())
         }
         TelegramTransportPlan::Webhook(webhook) => Ok(RunningTelegramIngress::Webhook(
@@ -2193,24 +2358,20 @@ async fn supervise_telegram_binding(
         )
         .await
         {
-            Ok(RunningTelegramIngress::LongPoll(handle)) => {
-                // Das blockierende `JoinHandle::join()` gehört nicht auf die
-                // Tokio-Event-Loop dieser Task.
-                match tokio::task::spawn_blocking(move || handle.join()).await {
-                    Ok(Ok(Ok(()))) => {
-                        tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
-                    }
-                    Ok(Ok(Err(error))) => {
-                        tracing::error!(binding = %binding_id, error = %error, "Telegram long-poll runner stopped; restarting with backoff");
-                    }
-                    Ok(Err(_)) => {
-                        tracing::error!(binding = %binding_id, "Telegram long-poll runner panicked; restarting with backoff");
-                    }
-                    Err(_) => {
-                        tracing::error!(binding = %binding_id, "Telegram long-poll supervision task panicked; restarting with backoff");
-                    }
+            Ok(RunningTelegramIngress::LongPoll(mut runner)) => match (&mut runner.joined).await {
+                Ok(Ok(Ok(()))) => {
+                    tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
                 }
-            }
+                Ok(Ok(Err(error))) => {
+                    tracing::error!(binding = %binding_id, error = %error, "Telegram long-poll runner stopped; restarting with backoff");
+                }
+                Ok(Err(_)) => {
+                    tracing::error!(binding = %binding_id, "Telegram long-poll runner panicked; restarting with backoff");
+                }
+                Err(_) => {
+                    tracing::error!(binding = %binding_id, "Telegram long-poll supervision task panicked; restarting with backoff");
+                }
+            },
             Ok(RunningTelegramIngress::Webhook(config)) => {
                 match run_webhook_server_with_shutdown(config, std::future::pending::<()>()).await {
                     Ok(()) => {
@@ -2246,36 +2407,48 @@ fn telegram_attempt_after_run(attempt: u32, ran_for: Duration) -> u32 {
     }
 }
 
-/// Meldet beim Shutdown den Webhook jeder Webhook-Bindung ab.
-///
-/// `drop_pending_updates = false`: Telegram puffert ausstehende Updates und
-/// liefert sie nach dem nächsten `setWebhook` (oder an einen Long-Poll)
-/// aus. Jeder Aufruf ist durch [`TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT`]
-/// begrenzt; Fehler werden nur geloggt — der Shutdown läuft weiter.
-async fn teardown_telegram_webhooks(teardowns: &[TelegramWebhookTeardown]) {
-    for teardown in teardowns {
-        let http = match telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT) {
-            Ok(http) => http,
-            Err(error) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
-                continue;
-            }
-        };
-        let client = TelegramClient::with_http_client(http, teardown.bot_token.expose_secret());
-        match tokio::time::timeout(
-            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT,
-            client.delete_webhook(false),
-        )
+/// Bei `drop_pending_updates = false` puffert Telegram ausstehende Updates
+/// bis zum nächsten `setWebhook` oder Long-Poll.
+async fn delete_telegram_webhook(bot_token: SecretString) -> Result<(), String> {
+    let http = telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT)?;
+    TelegramClient::with_http_client(http, bot_token)
+        .delete_webhook(false)
         .await
-        {
+        .map_err(|error| error.to_string())
+}
+
+/// Meldet alle Webhooks gleichzeitig ab. Ein langsamer Bot darf weder die
+/// übrigen Abmeldungen aufhalten noch die Wartezeit bis zum geordneten
+/// Herunterfahren des Session-Hosts je Bindung verlängern.
+async fn teardown_telegram_webhooks<F>(
+    teardowns: Vec<TelegramWebhookTeardown>,
+    delete: impl Fn(SecretString) -> F,
+) where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT;
+    let mut pending = tokio::task::JoinSet::new();
+    for teardown in teardowns {
+        let request = delete(teardown.bot_token);
+        pending.spawn(async move {
+            let result = tokio::time::timeout_at(deadline, request).await;
+            (teardown.binding_id, result)
+        });
+    }
+    while let Some(joined) = pending.join_next().await {
+        let Ok((binding_id, result)) = joined else {
+            tracing::warn!("Telegram webhook removal task failed on shutdown");
+            continue;
+        };
+        match result {
             Ok(Ok(())) => {
-                tracing::info!(binding = %teardown.binding_id, "Telegram webhook removed on shutdown");
+                tracing::info!(binding = %binding_id, "Telegram webhook removed on shutdown");
             }
             Ok(Err(error)) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
+                tracing::warn!(binding = %binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
             }
             Err(_) => {
-                tracing::warn!(binding = %teardown.binding_id, "Telegram webhook removal timed out on shutdown");
+                tracing::warn!(binding = %binding_id, "Telegram webhook removal timed out on shutdown");
             }
         }
     }
@@ -2326,6 +2499,32 @@ fn touch_activity(activity: &ActivityClock) {
     }
 }
 
+/// Vermerkt eine zugelassene Nachricht eines Nutzers (`text` ist `None` bei
+/// reinen Anhängen). `false` für `/pair`, das nie zu einem Gespräch gehört
+/// (auch als Wiederholung) und die Uhr nicht berührt.
+fn note_user_message(activity: &ActivityClock, text: Option<&str>) -> bool {
+    if text.is_some_and(is_telegram_pairing_command) {
+        return false;
+    }
+    touch_activity(activity);
+    true
+}
+
+/// Lässt jede Nachricht eines Nutzers an diesen Session-Host die Uhr stellen.
+fn watch_user_messages(
+    host: &harw_session_host::SessionHost,
+    activity: &ActivityClock,
+) -> Result<(), String> {
+    host.install_user_activity(activity_hook(activity))
+        .map_err(|error| error.to_string())
+}
+
+/// Der Rückruf hinter [`watch_user_messages`].
+fn activity_hook(activity: &ActivityClock) -> Arc<dyn Fn() + Send + Sync> {
+    let activity = Arc::clone(activity);
+    Arc::new(move || touch_activity(&activity))
+}
+
 /// Liefert die vergangene Zeit seit der letzten Aktivität.
 fn idle_for(activity: &ActivityClock) -> Duration {
     activity
@@ -2373,6 +2572,7 @@ async fn dream_scheduler(
     }
     let mut ticker = tokio::time::interval(DREAM_TICK);
     let mut reported_invalid = false;
+    let mut reported_error = None;
 
     loop {
         ticker.tick().await;
@@ -2404,6 +2604,7 @@ async fn dream_scheduler(
 
         match launcher.launch(trigger).await {
             Ok(outcome) => {
+                reported_error = None;
                 eprintln!(
                     "dream: Bericht abgelegt → {} ({} Vorschlag/Vorschläge, /dream review {})",
                     outcome.report_path.display(),
@@ -2415,9 +2616,22 @@ async fn dream_scheduler(
                 touch_activity(activity);
             }
             Err(DreamRunError::Busy) => {}
-            Err(error) => eprintln!("dream: Lauf fehlgeschlagen: {error}"),
+            // Eine anhaltende Ursache träfe jeden Takt; einmal genügt.
+            Err(error) => {
+                if let Some(text) = new_report(&mut reported_error, error.to_string()) {
+                    eprintln!("dream: Lauf fehlgeschlagen: {text}");
+                }
+            }
         }
     }
+}
+
+/// `text`, wenn es noch nicht gemeldet wurde; merkt es sich in `reported`.
+fn new_report(reported: &mut Option<String>, text: String) -> Option<&str> {
+    if reported.as_ref() == Some(&text) {
+        return None;
+    }
+    Some(reported.insert(text).as_str())
 }
 
 /// Keeps Telegram transcript provenance separate from CLI, worker, and Dream
@@ -2533,6 +2747,69 @@ mod tests {
         assert!(idle_for(&clock) < Duration::from_secs(1));
     }
 
+    /// Eine Uhr, die seit zwei Sekunden niemand berührt hat.
+    fn two_seconds_idle() -> TestResult<ActivityClock> {
+        let earlier = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .ok_or(TestError::Missing("earlier instant"))?;
+        Ok(Arc::new(Mutex::new(earlier)))
+    }
+
+    #[test]
+    fn user_message_restarts_the_idle_time_before_a_dream() -> TestResult {
+        use harw_ops::dream_run::{
+            DreamSettings, DreamTrigger, SchedulerDecision, scheduler_decision,
+        };
+
+        let clock = two_seconds_idle()?;
+        let settings = DreamSettings {
+            idle: Duration::from_secs(1),
+            ..DreamSettings::from_config(&ResolvedConfig::default())
+        };
+        let state = harw_knowledge::DreamSchedulerState::default();
+        let decide =
+            || scheduler_decision(&settings, &state, Some(idle_for(&clock)), Timestamp::now());
+
+        let before = decide();
+        assert!(
+            matches!(before, SchedulerDecision::Due(DreamTrigger::Idle { .. })),
+            "{before:?}"
+        );
+
+        assert!(note_user_message(&clock, Some("hello")));
+
+        let after = decide();
+        assert!(
+            matches!(
+                after,
+                SchedulerDecision::AwaitingIdle { remaining: Some(_) }
+            ),
+            "{after:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_to_the_session_host_touches_the_idle_clock() -> TestResult {
+        let clock = two_seconds_idle()?;
+        activity_hook(&clock)();
+        assert!(idle_for(&clock) < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_command_does_not_touch_the_idle_clock() -> TestResult {
+        let clock = two_seconds_idle()?;
+
+        assert!(!note_user_message(&clock, Some("/pair Y2GQ-DEYE")));
+        assert!(idle_for(&clock) >= Duration::from_secs(1));
+
+        // Nur ein Anhang, kein Text.
+        assert!(note_user_message(&clock, None));
+        assert!(idle_for(&clock) < Duration::from_secs(1));
+        Ok(())
+    }
+
     #[test]
     fn telegram_ingress_fails_closed_without_an_enabled_binding() {
         let mode = telegram_ingress_modes(&ResolvedConfig::default());
@@ -2577,6 +2854,82 @@ pinned_identities = [123456789]
         assert!(is_telegram_pairing_command(" /PAIR@LinLinBot Y2GQ-DEYE "));
         assert!(!is_telegram_pairing_command("/pairing Y2GQ-DEYE"));
         assert!(!is_telegram_pairing_command("hey /pair Y2GQ-DEYE"));
+    }
+
+    #[tokio::test]
+    async fn dropping_telegram_supervision_stops_the_runner_waiting_in_join() -> TestResult {
+        let shutdown = LongPollShutdown::default();
+        let worker_stop = shutdown.clone();
+        let (polling, started) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || -> TransportResult<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            // Bound the worker itself so a missing stop cannot hang runtime drop.
+            let stopped = runtime.block_on(async {
+                let _ = polling.send(());
+                tokio::time::timeout(Duration::from_secs(3), worker_stop.cancelled())
+                    .await
+                    .is_ok()
+            });
+            let _ = done.send(stopped);
+            Ok(())
+        });
+        let mut runner = RunningLongPoll::new(worker, shutdown);
+        let binding: TelegramBindingTask = Box::pin(async move {
+            let _ = (&mut runner.joined).await;
+            std::future::pending::<Infallible>().await
+        });
+        // Poll the binding, then discard the whole supervisor just as
+        // the gateway does when its shutdown branch wins.
+        tokio::select! {
+            biased;
+            never = drive_telegram_bindings(vec![binding]) => match never {},
+            result = started => result.map_err(ctx("long-poll runner startup"))?,
+        }
+        assert!(finished.await.map_err(ctx("long-poll runner completion"))?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webhook_shutdown_shares_one_deadline_and_joins_every_request() -> TestResult {
+        let bindings = (0..12)
+            .map(|index| TelegramWebhookTeardown {
+                binding_id: format!("bot-{index}"),
+                bot_token: SecretString::from(format!("fixture-{index}")),
+            })
+            .collect();
+        let start = tokio::time::Instant::now();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = teardown_telegram_webhooks(bindings, move |token| {
+            let events = events.clone();
+            async move {
+                let _ = events.send("started");
+                match token.expose_secret() {
+                    "fixture-10" => Err("fixture error".into()),
+                    "fixture-11" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = events.send("finished");
+                        Ok(())
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        });
+        tokio::time::timeout(
+            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT + Duration::from_secs(1),
+            shutdown,
+        )
+        .await
+        .map_err(ctx("webhook removal exceeded shared deadline"))?;
+        assert!(start.elapsed() >= TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT);
+        for _ in 0..12 {
+            assert_eq!(observed.try_recv(), Ok("started"));
+        }
+        assert_eq!(observed.try_recv(), Ok("finished"));
+        assert!(observed.is_closed());
+        Ok(())
     }
 
     #[test]
@@ -2987,8 +3340,10 @@ default = true
             &[("HARW_GW_TEST_SERVICES_TOKEN", "444:token")],
         )?;
         let binding = first_telegram_binding(&config)?;
-        let services = telegram_binding_services(home.path(), binding, home.path())
+        let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
+        let services = telegram_binding_services(home.path(), binding, home.path(), &activity)
             .map_err(TestError::Unexpected)?;
+        assert!(Arc::ptr_eq(&services.activity, &activity));
         assert_eq!(services.default_workspace_alias.as_deref(), Some("ops"));
         assert!(services.admin_sender_ids.contains("42"));
         assert_eq!(services.admin_sender_ids.len(), 1);
@@ -3005,6 +3360,7 @@ default = true
     #[test]
     fn telegram_binding_services_fail_closed_on_unresolvable_workspace_or_fallback() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("temp home"))?;
+        let activity: ActivityClock = Arc::new(Mutex::new(Instant::now()));
         let missing_root = telegram_test_config(
             r#"
 [[channel.telegram]]
@@ -3023,7 +3379,8 @@ root = "does-not-exist"
             telegram_binding_services(
                 home.path(),
                 first_telegram_binding(&missing_root)?,
-                home.path()
+                home.path(),
+                &activity
             )
             .is_err()
         );
@@ -3043,7 +3400,8 @@ unknown_command_fallback = "bogus"
             telegram_binding_services(
                 home.path(),
                 first_telegram_binding(&bogus_fallback)?,
-                home.path()
+                home.path(),
+                &activity
             )
             .is_err()
         );
@@ -3689,5 +4047,34 @@ unknown_command_fallback = "bogus"
 
         assert!(resolver.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn gateway_refuses_an_isolated_project_and_creates_nothing() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, part_name, tree};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let part = part_name(&world.memory(&garden)?)?;
+        let before = (tree(&world.home)?, tree(&garden)?);
+        let error = refuse_isolated_workspace(&world.home, &garden)
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+        assert!(error.starts_with("gateway: harw gateway ist"), "{error}");
+        assert!(!error.contains(&part), "{error}");
+        assert_eq!((tree(&world.home)?, tree(&garden)?), before);
+        assert_eq!(refuse_isolated_workspace(&world.home, &shop), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lasting_dream_error_is_reported_once() {
+        let mut reported = None;
+        assert_eq!(new_report(&mut reported, "a".to_owned()), Some("a"));
+        assert_eq!(new_report(&mut reported, "a".to_owned()), None);
+        assert_eq!(new_report(&mut reported, "b".to_owned()), Some("b"));
+        reported = None;
+        assert_eq!(new_report(&mut reported, "b".to_owned()), Some("b"));
     }
 }

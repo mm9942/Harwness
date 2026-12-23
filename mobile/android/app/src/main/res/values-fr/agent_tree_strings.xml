@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agent_tree_title">Agents et tâches</string>
+    <string name="agent_tree_loading">Lecture des agents et des tâches…</string>
+    <string name="agent_tree_unsupported">Cet hôte n’affiche pas les agents et les tâches d’une discussion.</string>
+    <string name="agent_tree_refused">Les agents et les tâches de cette discussion ne sont pas disponibles.</string>
+    <string name="agent_tree_stale">Cette vue n’est peut-être plus à jour. Elle est relue.</string>
+    <string name="agent_tree_truncated">Agents non affichés : %1$s</string>
+    <string name="agent_tree_jobs_heading">Tâches</string>
+    <string name="agent_tree_jobs_truncated">Cette discussion a peut-être plus de tâches que celles listées.</string>
+    <string name="agent_tree_jobs_unknown">L’hôte ne peut pas indiquer les tâches de cette discussion.</string>
+    <string name="agent_tree_jobs_empty">Cette discussion n’a aucune tâche.</string>
+    <string name="agent_tree_flat">Cet hôte liste les agents sans leurs relations.</string>
+    <string name="agent_tree_flat_empty">Aucun sous-agent n’est en cours dans cette discussion.</string>
+    <string name="agent_tree_orphan">agent parent inconnu</string>
+    <string name="agent_tree_state_cancelled">annulé</string>
+    <string name="agent_tree_tokens">%1$s jetons</string>
+</resources>

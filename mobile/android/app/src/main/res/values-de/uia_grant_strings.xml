@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_grant_expired">Diese Zugriffsprüfung ist abgelaufen. Rufe die aktuellen Rechte erneut ab.</string>
+    <string name="uia_grant_until">Freigabe bis höchstens %1$s. Ein Widerruf kann sie früher beenden.</string>
+</resources>

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_edit_failed">La acción ha fallado.</string>
+    <string name="uia_edit_intro">El agente de interfaz es tu punto de partida: recibe tus peticiones y trabaja en la carpeta de trabajo de este dispositivo. Aquí puedes crear, editar y eliminar definiciones. Elige la UIA de este dispositivo en Ajustes &gt; UIA personal &gt; Local. Una nueva elección se aplica a partir de la próxima respuesta.</string>
+    <string name="uia_edit_existing">Agentes de interfaz existentes</string>
+    <string name="uia_edit_empty">Aún no hay agentes de interfaz.</string>
+    <string name="uia_edit_active">Activo</string>
+    <string name="uia_edit_available">Disponible</string>
+    <string name="uia_edit_edit">Editar</string>
+    <string name="uia_edit_delete">Eliminar</string>
+    <string name="uia_edit_new_title">Crear un nuevo agente de interfaz</string>
+    <string name="uia_edit_name">Nombre del agente de interfaz (obligatorio)</string>
+    <string name="uia_edit_identity">Autodescripción (opcional)</string>
+    <string name="uia_edit_identity_hint">Si lo dejas vacío, la UIA dice su nombre y describe su función local.</string>
+    <string name="uia_edit_personality">Personalidad</string>
+    <string name="uia_edit_personality_hint">La personalidad predeterminada es neutral.</string>
+    <string name="uia_edit_user_name">¿Cómo debe dirigirse a ti el agente? (opcional)</string>
+    <string name="uia_edit_context">Contexto para el agente (opcional)</string>
+    <string name="uia_edit_secrets">No introduzcas contraseñas, claves de API ni otros secretos.</string>
+    <string name="uia_edit_preview">Mostrar vista previa</string>
+    <string name="uia_edit_preview_title">Vista previa</string>
+    <string name="uia_edit_preview_create">El agente se creará. La UIA elegida para este dispositivo se mantiene; cámbiala en Ajustes &gt; UIA personal &gt; Local. No incluyas secretos en el contexto.</string>
+    <string name="uia_edit_preview_save">Esto reemplaza la configuración guardada. Los chats y la selección activa se conservan. No incluyas secretos en el contexto.</string>
+    <string name="uia_edit_confirm_create">Confirmar vista previa y crear agente de interfaz</string>
+    <string name="uia_edit_confirm_save">Confirmar vista previa y guardar cambios</string>
+    <string name="uia_edit_preview_close">Cerrar vista previa</string>
+    <string name="uia_edit_created">«%1$s» se ha creado. Elígela en Ajustes &gt; UIA personal &gt; Local.</string>
+    <string name="uia_edit_saved">«%1$s» se ha guardado.</string>
+    <string name="uia_edit_deleted">«%1$s» se ha eliminado.</string>
+    <string name="uia_edit_title">Editar agente de interfaz</string>
+    <string name="uia_edit_hint">Los cambios se aplican a partir de la próxima respuesta. Los chats y la selección activa se conservan.</string>
+    <string name="uia_edit_reload">Cargar versión actual</string>
+    <string name="uia_edit_reload_hint">Al cargarla se reemplazan los datos de este formulario.</string>
+    <string name="uia_edit_delete_title">¿Eliminar agente de interfaz?</string>
+    <string name="uia_edit_delete_text">«%1$s» se eliminará de este dispositivo.</string>
+    <string name="uia_edit_cancel">Cancelar</string>
+    <string name="uia_edit_error_missing">Este agente de interfaz ya no existe o no es único.</string>
+    <string name="uia_edit_error_not_editable">Este agente de interfaz no se puede editar aquí porque su texto no se creó con este formulario.</string>
+    <string name="uia_edit_error_changed">Este agente de interfaz ha cambiado entretanto. No se ha guardado nada.</string>
+    <string name="uia_edit_error_invalid">Un dato es demasiado largo o contiene caracteres no válidos. El nombre puede tener hasta 60 caracteres.</string>
+    <string name="uia_edit_error_storage">No se ha podido leer ni guardar el agente de interfaz.</string>
+</resources>

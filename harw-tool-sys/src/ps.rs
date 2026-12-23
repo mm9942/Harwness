@@ -509,6 +509,7 @@ fn forest(rows: Vec<Row>) -> Vec<(usize, Row)> {
 #[harw_macros::tool(
     name = "sys.ps",
     description = "Lists processes like ps from /proc: filter by pids, ppids, user, name, name_contains, redacted command text and states; sort by cpu, mem, rss, start, pid or name; choose fields; tree=true for a process tree. By default (scope='own') only this session's processes are listed: its cgroup subtree including its job cgroups, or its process tree where cgroups are unusable; scope='all' lists every process but only in Full Access approval mode. Use when you need to find or inspect your own running processes instead of running ps. Returns JSON {processes:[{pid, ppid, user, state, cpu_percent, mem_percent, rss_kib, start, name, command}], count, matched, truncated, scope}; command is redacted to the process name plus the argument count (argument values are never shown), output is bounded (default 100, hard 2000), vanishing processes are tolerated. Read-only, Linux only.",
+    model_description = "Lists processes from /proc with filters, sorting, field selection and tree view. scope 'own' (default) covers only this session; 'all' needs Full Access approval mode, else errors. Commands show only name and argument count. Default 100, max 2000. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools",

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_delivery_title">Recent notification activity</string>
+    <string name="dod_delivery_empty">No live alerts recorded for this profile on this connection.</string>
+    <string name="dod_delivery_scope">Up to 32 live alerts for this profile during the current connection. A submission to Android does not confirm display or reading.</string>
+    <string name="dod_delivery_totals">Submitted to Android · %1$d\nOpened from notifications · %2$d</string>
+    <string name="dod_delivery_issues">Blocked · %1$d   Failed · %2$d</string>
+    <string name="dod_delivery_grouped">Submissions grouping multiple alerts · %1$d</string>
+    <string name="dod_delivery_event">%1$s · %2$s</string>
+    <string name="dod_delivery_submitted">Submitted to Android</string>
+    <string name="dod_delivery_blocked">Android blocked notifications for the app or channel.</string>
+    <string name="dod_delivery_failed">Submission to Android failed.</string>
+    <string name="dod_delivery_opened">View opened from notification · %1$s</string>
+    <string name="dod_delivery_less">Show latest only</string>
+    <string name="dod_delivery_all">Show all entries (%1$d)</string>
+    <plurals name="dod_delivery_batch">
+        <item quantity="one">Submitted to Android with %1$d additional finding.</item>
+        <item quantity="other">Submitted to Android with %1$d additional findings.</item>
+    </plurals>
+    <plurals name="dod_delivery_burst">
+        <item quantity="one">Silent update submitted to Android · %1$d repeat in this burst</item>
+        <item quantity="other">Silent update submitted to Android · %1$d repeats in this burst</item>
+    </plurals>
+    <string name="dod_medium_channel">DoD · Medium findings</string>
+    <string name="dod_medium_title">Harw medium findings</string>
+    <string name="dod_medium_message">Open DoD to review them.</string>
+    <string name="dod_medium_note">One quiet notification with a count. Off by default.</string>
+    <plurals name="dod_medium_count">
+        <item quantity="one">%1$d new medium finding</item>
+        <item quantity="other">%1$d new medium findings</item>
+    </plurals>
+</resources>

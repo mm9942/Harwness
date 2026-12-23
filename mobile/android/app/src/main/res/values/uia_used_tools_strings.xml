@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_used_tools_line">Tools: %1$s</string>
+    <string name="uia_used_tools_peer">another assistant</string>
+    <string name="uia_used_tools_investigation">diagnosis</string>
+    <string name="uia_used_tools_status">own work</string>
+    <string name="uia_used_tools_sessions">sessions</string>
+    <string name="uia_used_tools_web">web page</string>
+    <string name="uia_used_tools_work">background work</string>
+    <string name="uia_used_tools_proposals">proposal</string>
+    <string name="uia_used_tools_refused">%1$s (refused)</string>
+    <string name="uia_used_tools_unknown">%1$s (outcome unknown)</string>
+</resources>

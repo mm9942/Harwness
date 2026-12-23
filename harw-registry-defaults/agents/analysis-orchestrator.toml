@@ -17,8 +17,9 @@
 # seine Ziele kommen ohne Netz aus.
 #
 # ── Tiefe / Budget ──────────────────────────────────────────────────────────
-# `max_depth = 1` (nur Worker darunter); Budget unter dem des
-# `root-orchestrator` (monoton).
+# `max_depth = 1` (nur Worker darunter); dieselben Budgetdeckel wie der
+# `root-orchestrator`, weil er auch direkt unter der UIA laufen kann. Unter einem
+# Root kürzt die Admission sie auf das, was dem Elternteil noch bleibt (monoton).
 
 schema = "harwness.agent/v1"
 id = "harwness.agent.analysis-orchestrator@1"
@@ -27,7 +28,7 @@ role = "child-orchestrator"
 specialization = "analysis-orchestrator"
 
 name = "Analysis Orchestrator"
-description = "Führt Verdichtungs- und Triage-Wellen: startet Analysten bzw. die parametergetriebenen Security-Triage-Rollen, joint deren Ergebnisse und liefert dem Root-Orchestrator eine ReturnEnvelope."
+description = "Führt Analysen: Material auswerten, verdichten und Sicherheitsbefunde sichten. Startet Analysten bzw. die Security-Triage-Rollen, führt deren Ergebnisse zusammen und liefert dem Auftraggeber eine ReturnEnvelope."
 
 [work]
 mode = "orchestration"
@@ -111,6 +112,15 @@ admitted = [
 ]
 forbidden = ["fs.write", "fs.edit", "shell.exec", "web.fetch", "web.search", "web.docs_rs", "web.crates_io"]
 
+[selection]
+task_kinds = ["analysis", "security-triage"]
+keywords = [
+  "analyse", "analysieren", "analysis", "analyze", "auswerten", "evaluate",
+  "verdichten", "zusammenfassen", "summarize", "synthese", "synthesis", "bewerten",
+  "assess", "ursachen", "causes", "befund", "befunde", "findings", "triage",
+  "egress", "baseline", "sicherheitsbefund", "alert",
+]
+
 # Zugelassene Delegationsziele (siehe `coding-orchestrator.toml`).
 [delegation]
 targets = [
@@ -123,17 +133,30 @@ targets = [
   "security-structure-triage",
   "security-endpoint-triage",
 ]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+# Bewusst ohne Web-, Shell- und Schreibwerkzeuge.
+pass_on_tools = [
+  "fsread.ls", "fsread.stat", "fsread.find", "fsread.du",
+  "fsread.df", "fsread.wc", "fsread.head", "fsread.tail",
+  "fsread.cat", "fsread.file", "fsread.tree", "fsread.readlink",
+  "fsread.realpath", "fsread.hash", "fsread.diff", "fsread.json",
+  "git.status", "git.diff", "git.log", "git.show", "git.branch", "git.blame",
+  "dod.status", "dod.findings", "dod.sensors", "dod.finding", "dod.related", "dod.labels",
+]
 
 [spawn]
 max_depth = 1
 child_orchestrators = []
 
 # Plan R9, Teil C: der Verbrauch der Nachkommen wird angerechnet (siehe
-# `root-orchestrator.toml`); die Deckel bleiben unter denen des Roots.
+# `root-orchestrator.toml`); die Deckel gleichen denen des Roots, weil der
+# Orchestrator auch direkt unter der UIA laufen kann. Unter einem Root kürzt die
+# Admission sie auf das, was dem Elternteil noch bleibt.
 [spawn.budget]
-max_tokens = 1000000
-max_tool_calls = 400
-max_wall_secs = 7200
+max_tokens = 1500000
+max_tool_calls = 600
+max_wall_secs = 14400
 
 [return]
 contract = "harwness.return.envelope@1"

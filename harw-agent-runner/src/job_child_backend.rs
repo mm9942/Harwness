@@ -43,6 +43,7 @@
 
 #[cfg(test)]
 use std::collections::VecDeque;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(test)]
@@ -50,7 +51,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(test)]
 use crate::child_protocol::FrameReader;
 use harw_core::child_backend::{
     ChildBackend, ChildBackendFuture, ChildIo, ChildRunOutcome, ChildRunSpec, ChildRunStatus,
@@ -64,12 +64,12 @@ use harw_tool_job::{
 use harw_types::cancel::CancelReason;
 #[cfg(test)]
 use tokio::io::AsyncBufReadExt;
-use tokio::io::AsyncWriteExt;
 #[cfg(test)]
 use tokio::io::BufReader;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::process::Child;
-use tokio::process::{ChildStdin, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::child_protocol::{
@@ -112,20 +112,7 @@ impl ChildProcessSpawner for CurrentExeSpawner {
     fn command_for(&self, agent_id: &str) -> Command {
         let exe = std::env::current_exe()
             .unwrap_or_else(|_| std::path::PathBuf::from("harw-agent-runner"));
-        let mut command = Command::new(exe);
-        command
-            .arg("--child")
-            .arg(agent_id)
-            .arg("--child-protocol")
-            .arg("stdio");
-        if self.offline_echo {
-            command.arg("--offline-echo");
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+        let mut command = child_command(&exe, agent_id, "stdio", self.offline_echo);
         #[cfg(unix)]
         {
             // Own process group (pgid == pid): `cancel` kills the whole
@@ -133,6 +120,49 @@ impl ChildProcessSpawner for CurrentExeSpawner {
             command.process_group(0);
         }
         command
+    }
+}
+
+fn child_command(executable: &Path, agent_id: &str, protocol: &str, offline_echo: bool) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args(["--child", agent_id, "--child-protocol", protocol])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(false);
+    if offline_echo {
+        command.arg("--offline-echo");
+    }
+    command
+}
+
+/// Builds the encrypted worker's recipe. The broker still submits it through
+/// `isolated_worker_launch` and the existing job owner.
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+pub(crate) fn prepare_brokered_worker(
+    executable: &Path,
+    agent_id: &str,
+    required: bool,
+    offline_echo: bool,
+) -> PreparedJob {
+    let mut command = child_command(
+        executable,
+        agent_id,
+        crate::brokered_child::BOOTSTRAP_PROTOCOL,
+        offline_echo,
+    );
+    command
+        .env_clear()
+        .env("HARW_HOME", "/tmp/harw-worker")
+        .env("HARW_EMBEDDED_CHILD_TRANSPORT_PROFILE", "local-broker");
+    if required {
+        command.env("HARW_EMBEDDED_TRANSPORT_PROFILE", "local-broker");
+    }
+    PreparedJob {
+        command,
+        executed_on_host: false,
+        env_cleared: true,
     }
 }
 
@@ -153,6 +183,8 @@ pub struct JobChildBackend<S: ChildProcessSpawner = CurrentExeSpawner> {
     workspace_root: Option<std::path::PathBuf>,
     /// Whether the fallback to the host submission was logged already.
     fallback_logged: AtomicBool,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    brokered_worker: Option<crate::brokered_child::BrokeredWorker>,
 }
 
 impl JobChildBackend<CurrentExeSpawner> {
@@ -167,6 +199,8 @@ impl JobChildBackend<CurrentExeSpawner> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_worker: None,
         }
     }
 }
@@ -183,6 +217,8 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_worker: None,
         }
     }
 
@@ -197,7 +233,19 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
             execution: SandboxExecution::default(),
             workspace_root: None,
             fallback_logged: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            brokered_worker: None,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    #[must_use]
+    pub(crate) fn with_brokered_worker(
+        mut self,
+        worker: crate::brokered_child::BrokeredWorker,
+    ) -> Self {
+        self.brokered_worker = Some(worker);
+        self
     }
 
     /// Chooses how the job-managed path submits each child (config
@@ -273,6 +321,16 @@ impl<S: ChildProcessSpawner> JobChildBackend<S> {
 }
 
 impl<S: ChildProcessSpawner> ChildBackend for JobChildBackend<S> {
+    fn wants_project_export(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        return self
+            .brokered_worker
+            .as_ref()
+            .is_some_and(|worker| worker.project_export.is_some());
+        #[cfg(not(all(target_os = "linux", feature = "eop-local-broker")))]
+        false
+    }
+
     fn run<'a>(&'a self, spec: ChildRunSpec, io: &'a dyn ChildIo) -> ChildBackendFuture<'a> {
         Box::pin(async move {
             match &self.job_manager {
@@ -374,6 +432,17 @@ async fn run_job_managed<S: ChildProcessSpawner>(
     spec: ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if let Some(worker) = &backend.brokered_worker {
+        return crate::brokered_child::run(
+            worker,
+            job_manager,
+            backend.workspace_root.as_deref(),
+            &spec,
+            io,
+        )
+        .await;
+    }
     let command = backend.spawner.command_for(&spec.agent_id);
     let command_text = describe_command(&command);
     let prepared = PreparedJob {
@@ -639,9 +708,46 @@ fn fill_stderr_tail(
 /// [`run_direct`] or [`run_job_managed`] spawned. Returns once the child
 /// sends `Result`, the process exits without one (a crash), or a protocol
 /// violation makes the stream unusable.
-async fn drive_protocol(
-    stdin: &mut ChildStdin,
-    stdout_lines: &mut StdoutSource,
+pub(crate) trait ProtocolLines {
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn take_model_export(&mut self) -> Option<crate::worker_model::WorkerModelBroker> {
+        None
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn project_offer(
+        &self,
+    ) -> std::io::Result<Option<harw_runtime::deployment::worker_project::WorkerProjectOffer>> {
+        Ok(None)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    fn project_read(&self) -> std::io::Result<Option<&str>> {
+        Ok(None)
+    }
+
+    fn next_line(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<String>, FrameReadError>> + Send;
+
+    fn on_hello(&mut self, _agent: &str, _digest: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn on_result(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ProtocolLines for StdoutSource {
+    async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
+        StdoutSource::next_line(self).await
+    }
+}
+
+pub(crate) async fn drive_protocol(
+    stdin: &mut (impl AsyncWrite + Unpin + Send),
+    stdout_lines: &mut impl ProtocolLines,
     spec: &ChildRunSpec,
     io: &dyn ChildIo,
 ) -> ChildRunOutcome {
@@ -679,7 +785,11 @@ async fn drive_protocol(
     // protocol version.
     let line = next_line_or_end!();
     match decode_line::<ChildToParent>(&line) {
-        Ok(ChildToParent::Hello { protocol, .. }) => {
+        Ok(ChildToParent::Hello {
+            protocol,
+            agent_id,
+            digest,
+        }) => {
             if let Err(error) = verify_protocol(&protocol) {
                 return ChildRunOutcome {
                     status: ChildRunStatus::Failed {
@@ -690,17 +800,45 @@ async fn drive_protocol(
                     continuation: None,
                 };
             }
+            if let Err(error) = stdout_lines.on_hello(&agent_id, &digest) {
+                return failed_outcome(error.to_string());
+            }
         }
         Ok(_) | Err(_) => {
             return ChildRunOutcome {
                 status: ChildRunStatus::Failed {
-                    reason: format!("expected Hello as the child's first frame, got: {line}"),
+                    reason: "expected Hello as the child's first frame".to_owned(),
                 },
                 text: None,
                 usage: ChildUsage::default(),
                 continuation: None,
             };
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let mut model_export = stdout_lines.take_model_export();
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if model_export.is_some()
+        && write_frame(stdin, &ParentToChild::TextModelV1)
+            .await
+            .is_err()
+    {
+        crash_if_stream_ended!();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    match stdout_lines.project_offer() {
+        Ok(Some(offer)) => {
+            if write_frame(stdin, &ParentToChild::ProjectSnapshot { offer })
+                .await
+                .is_err()
+            {
+                crash_if_stream_ended!();
+            }
+        }
+        Ok(None) => {}
+        Err(error) => return failed_outcome(error.to_string()),
     }
 
     // Rights, then the task itself.
@@ -744,17 +882,20 @@ async fn drive_protocol(
     {
         crash_if_stream_ended!();
     }
-    if write_frame(
-        stdin,
-        &ParentToChild::Task {
-            task: spec.task.clone(),
-            context: spec.context.clone(),
-            continue_from: spec.continue_from.clone(),
+    let task = ParentToChild::Task {
+        task: spec.task.clone(),
+        context: spec.context.clone(),
+        continue_from: spec.continue_from.clone(),
+    };
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    let task = match stdout_lines.project_read() {
+        Ok(Some(path)) => ParentToChild::ReadProjectFile {
+            path: path.to_owned(),
         },
-    )
-    .await
-    .is_err()
-    {
+        Ok(None) => task,
+        Err(error) => return failed_outcome(error.to_string()),
+    };
+    if write_frame(stdin, &task).await.is_err() {
         crash_if_stream_ended!();
     }
 
@@ -766,6 +907,39 @@ async fn drive_protocol(
     loop {
         let line = next_line_or_end!();
         match decode_line::<ChildToParent>(&line) {
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ChildToParent::ModelRequest { number, prompt }) => {
+                let Some(model) = model_export.as_mut() else {
+                    return failed_outcome("worker model export is unavailable".to_owned());
+                };
+                let response = Box::pin(drive_model_request(
+                    stdout_lines,
+                    model,
+                    number,
+                    prompt,
+                    spec,
+                    io,
+                ))
+                .await;
+                let reply = match response {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        let mut outcome = failed_outcome(error.to_string());
+                        outcome.usage.tokens = model.observed_fresh_tokens();
+                        return outcome;
+                    }
+                };
+                if write_frame(stdin, &ParentToChild::ModelReply { number, reply })
+                    .await
+                    .is_err()
+                {
+                    crash_if_stream_ended!();
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+            Ok(ChildToParent::ModelCancel { .. }) => {
+                return failed_outcome("worker model request ended".to_owned());
+            }
             Ok(ChildToParent::Hello { .. }) => {
                 // A second Hello is a protocol violation, not a reason to
                 // restart the handshake.
@@ -828,18 +1002,36 @@ async fn drive_protocol(
                 usage,
                 continuation,
             }) => {
+                if let Err(error) = stdout_lines.on_result() {
+                    return failed_outcome(error.to_string());
+                }
                 // Only a budget end is resumable; a token on any other end
                 // is ignored rather than trusted.
                 let continuation =
                     continuation.filter(|_| status == ChildResultStatus::BudgetExhausted);
+                let usage = from_wire_usage(usage);
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                let usage = {
+                    let mut usage = usage;
+                    if let Some(model) = &model_export {
+                        usage.tokens = usage.tokens.max(model.observed_fresh_tokens());
+                    }
+                    usage
+                };
                 return ChildRunOutcome {
                     status: from_wire_status(status),
                     text,
-                    usage: from_wire_usage(usage),
+                    usage,
                     continuation,
                 };
             }
             Err(error) => {
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                if let Some(model) = &model_export {
+                    let mut outcome = failed_outcome("malformed mounted worker frame".to_owned());
+                    outcome.usage.tokens = model.observed_fresh_tokens();
+                    return outcome;
+                }
                 return ChildRunOutcome {
                     status: ChildRunStatus::Failed {
                         reason: error.to_string(),
@@ -854,6 +1046,36 @@ async fn drive_protocol(
 }
 
 /// A [`ChildRunStatus::Failed`] outcome with nothing else to report.
+#[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+async fn drive_model_request(
+    input: &mut impl ProtocolLines,
+    model: &mut crate::worker_model::WorkerModelBroker,
+    number: u32,
+    prompt: harw_runtime::deployment::worker_provider::WorkerPrompt,
+    spec: &ChildRunSpec,
+    io: &dyn ChildIo,
+) -> std::io::Result<harw_runtime::deployment::worker_provider::WorkerTextReply> {
+    let mut response = std::pin::pin!(model.respond(number, prompt, &spec.cancel));
+    loop {
+        tokio::select! {
+            biased;
+            () = spec.cancel.cancelled() => return Err(std::io::Error::other("worker model request ended")),
+            line = input.next_line() => {
+                let line = line.map_err(|_| std::io::Error::other("worker control stream failed"))?
+                    .ok_or_else(|| std::io::Error::other("worker model caller disconnected"))?;
+                match decode_line::<ChildToParent>(&line) {
+                    Ok(ChildToParent::Event { sdk_event }) => io.on_event(sdk_event),
+                    Ok(ChildToParent::ModelCancel { number: cancelled }) if cancelled == number => {
+                        return Err(std::io::Error::other("worker model caller abandoned the request"));
+                    }
+                    _ => return Err(std::io::Error::other("unexpected control while the worker model was pending")),
+                }
+            }
+            result = &mut response => return result,
+        }
+    }
+}
+
 fn failed_outcome(reason: String) -> ChildRunOutcome {
     ChildRunOutcome {
         status: ChildRunStatus::Failed { reason },
@@ -863,7 +1085,10 @@ fn failed_outcome(reason: String) -> ChildRunOutcome {
     }
 }
 
-async fn write_frame(stdin: &mut ChildStdin, frame: &ParentToChild) -> std::io::Result<()> {
+async fn write_frame(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    frame: &ParentToChild,
+) -> std::io::Result<()> {
     let line = encode_line(frame).map_err(|error| std::io::Error::other(error.to_string()))?;
     stdin.write_all(line.as_bytes()).await?;
     stdin.flush().await
@@ -975,6 +1200,94 @@ mod tests {
             r#"printf '{{"type":"hello","agent_id":"fixture-child","protocol":"{version}","digest":"d"}}\n'; read _rights; read _mode; read _task; printf '{{"type":"result","status":"completed","text":"done","usage":{{"input_tokens":1,"output_tokens":2,"cached_input_tokens":0,"tool_calls":0,"wall_time_ms":0}}}}\n'"#,
             version = crate::child_protocol::PROTOCOL_VERSION,
         )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    #[tokio::test]
+    async fn brokered_child_without_confinement_never_uses_legacy_spawner() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let manager = JobManager::new(
+            harw_tool_job::JobManagerConfig::new(dir.path()),
+            Arc::new(harw_tool_job::NoopNotifier),
+        )?;
+        let backend = JobChildBackend::with_spawner_and_job_manager(
+            ShellSpawner {
+                script: hello_then_result_script(),
+            },
+            Arc::clone(&manager),
+        )
+        .with_brokered_worker(crate::brokered_child::BrokeredWorker {
+            mode: crate::brokered_child::WorkerMode::Native,
+            offline_echo: true,
+            model_export: false,
+            project_export: None,
+            bundle_digest: "fixture".to_owned(),
+        });
+        let spec = spec(harw_types::cancel::CancelToken::new());
+        let parent = spec.parent.clone();
+        let outcome = backend.run(spec, &RecordingIo).await;
+        assert!(matches!(outcome.status, ChildRunStatus::Failed { .. }));
+        assert!(manager.list(Caller::Agent(parent.as_str())).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn child_milestones_require_matching_hello_and_typed_result() -> TestResult {
+        #[derive(Default)]
+        struct FixtureFrames {
+            lines: std::collections::VecDeque<String>,
+            milestones: Vec<&'static str>,
+        }
+        impl ProtocolLines for FixtureFrames {
+            async fn next_line(&mut self) -> Result<Option<String>, FrameReadError> {
+                Ok(self.lines.pop_front())
+            }
+            fn on_hello(&mut self, agent: &str, digest: &str) -> std::io::Result<()> {
+                if (agent, digest) != ("fixture-child", "bundle-a") {
+                    return Err(std::io::Error::other("wrong admitted artifact"));
+                }
+                self.milestones.push("ready");
+                Ok(())
+            }
+            fn on_result(&mut self) -> std::io::Result<()> {
+                self.milestones.push("handoff");
+                Ok(())
+            }
+        }
+        let hello = |agent: &str, digest: &str, protocol: &str| {
+            serde_json::json!({"type":"hello", "agent_id":agent, "digest":digest, "protocol":protocol}).to_string()
+        };
+        let version = crate::child_protocol::PROTOCOL_VERSION;
+        let valid_hello = hello("fixture-child", "bundle-a", version);
+        let result = r#"{"type":"result","status":"failed","text":"fixture","usage":{"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"tool_calls":0,"wall_time_ms":0}}"#;
+        for (lines, expected) in [
+            (vec![], &[][..]),
+            (vec![hello("wrong", "bundle-a", version)], &[][..]),
+            (vec![hello("fixture-child", "bundle-b", version)], &[][..]),
+            (
+                vec![hello("fixture-child", "bundle-a", "wrong-version")],
+                &[][..],
+            ),
+            (vec![valid_hello.clone()], &["ready"][..]),
+            (
+                vec![valid_hello.clone(), "malformed".to_owned()],
+                &["ready"][..],
+            ),
+            (
+                vec![valid_hello, result.to_owned()],
+                &["ready", "handoff"][..],
+            ),
+        ] {
+            let mut reader = FixtureFrames {
+                lines: lines.into(),
+                ..Default::default()
+            };
+            let spec = spec(harw_types::cancel::CancelToken::new());
+            let _outcome =
+                drive_protocol(&mut tokio::io::sink(), &mut reader, &spec, &RecordingIo).await;
+            assert_eq!(reader.milestones, expected);
+        }
+        Ok(())
     }
 
     #[tokio::test]

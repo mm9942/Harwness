@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -127,7 +128,7 @@ private fun CloudLibraryAttached(
     val work = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf<MobileCloudLibraryReply.Snapshot?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var issue by remember { mutableStateOf<String?>(null) }
+    var issue by remember { mutableStateOf<Int?>(null) }
     var edit by remember { mutableStateOf<CloudLibraryEdit?>(null) }
     var imageEdit by remember(scope) { mutableStateOf<CloudLibraryEditSelection?>(null) }
     var preview by remember { mutableStateOf<CloudLibraryPreview?>(null) }
@@ -169,15 +170,15 @@ private fun CloudLibraryAttached(
                 throw cancelled
             } catch (_: MobileException.Ambiguous) {
                 snapshot = null
-                issue = "Der Speicherstand ist unklar. Lade diese Library neu. Es wird nichts automatisch wiederholt."
+                issue = R.string.cloud_screen_library_ambiguous
             } catch (_: MobileException.Busy) {
                 snapshot = null
-                issue = "Die Library wurde geändert oder ist belegt. Lade sie neu und wähle erneut."
+                issue = R.string.cloud_screen_library_busy
             } catch (_: MobileException.Revoked) {
                 snapshot = null
-                issue = "Der Zugriff auf diese Cloud Library wurde entzogen."
+                issue = R.string.cloud_screen_library_revoked
             } catch (_: Exception) {
-                issue = "Die Aktion in der Cloud Library ist fehlgeschlagen."
+                issue = R.string.cloud_screen_library_failed
             } finally {
                 busy = false
             }
@@ -187,27 +188,28 @@ private fun CloudLibraryAttached(
     LaunchedEffect(scope) { perform { refresh() } }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Cloud Library", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.directory_cloud_library), onBack = onBack) {}
         Text(
-            "Gateway: ${server}. Getrennt von deiner lokalen Library. Der Gateway kann hochgeladene Bilder verarbeiten und speichert sie verschlüsselt.",
+            stringResource(R.string.cloud_screen_library_gateway, server),
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             style = MaterialTheme.typography.bodySmall,
         )
+        ServerVisibilityNote(Modifier.padding(horizontal = 16.dp))
         FlowRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = !busy && snapshot != null && !pickerBusy && photo == null, onClick = {
                 snapshot?.revision?.let(onPick)
-            }) { Text("Bild auswählen") }
-            TextButton(enabled = !busy, onClick = { perform { refresh() } }) { Text("Neu laden") }
+            }) { Text(stringResource(R.string.cloud_screen_pick_image)) }
+            TextButton(enabled = !busy, onClick = { perform { refresh() } }) { Text(stringResource(R.string.chat_approval_reload)) }
             if (busy) CircularProgressIndicator(Modifier.padding(8.dp))
         }
-        issue?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+        issue?.let { Text(stringResource(it), Modifier.padding(horizontal = 16.dp)) }
         snapshot?.let { data ->
-            if (data.assets.isEmpty()) Text("Noch keine Cloud-Bilder.", Modifier.padding(16.dp))
+            if (data.assets.isEmpty()) Text(stringResource(R.string.cloud_screen_library_empty), Modifier.padding(16.dp))
             LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 items(data.assets) { asset ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                         Text(asset.name, style = MaterialTheme.typography.titleMedium)
-                        Text(asset.description ?: "Keine Beschreibung", style = MaterialTheme.typography.bodySmall)
+                        Text(asset.description ?: stringResource(R.string.cloud_screen_no_description), style = MaterialTheme.typography.bodySmall)
                         FlowRow {
                             TextButton(enabled = !busy, onClick = {
                                 perform {
@@ -220,18 +222,21 @@ private fun CloudLibraryAttached(
                                     } ?: error("Invalid preview")
                                     preview = CloudLibraryPreview(asset.name, decoded)
                                 }
-                            }) { Text("Vorschau") }
-                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Rename) }) { Text("Umbenennen") }
-                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Describe) }) { Text("Beschreibung") }
+                            }) { Text(stringResource(R.string.cloud_screen_preview)) }
+                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Rename) }) { Text(stringResource(R.string.workspace_rename)) }
+                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Describe) }) { Text(stringResource(R.string.cloud_screen_description)) }
                             TextButton(enabled = !busy, onClick = {
                                 perform {
                                     requireCaptionCurrent(data.revision, asset.assetId)
                                     val access = connection.cloudLibraryCaptionAccess(scope, data.revision, asset.assetId)
                                     var retained = false
                                     try {
-                                        val loaded = optionalVisionChoices { device.localVisionChoices() }.orEmpty()
+                                        // Manual selection is explicit; the preferred automatic model
+                                        // only affects ordering, never substitutes another model.
+                                        val installed = optionalVisionChoices { device.libraryVisionChoices() }.orEmpty()
                                         val prefs = context.getSharedPreferences(UI_PREFS, android.content.Context.MODE_PRIVATE)
-                                        val local = eligibleLoadedVisionModels(readLocalVisionPreference(prefs), loaded)
+                                        val preferred = readLocalVisionPreference(prefs).modelId
+                                        val local = installed.sortedByDescending { it.modelId == preferred }
                                         val api = optionalVisionChoices { appApiVisionRoutes(context) }
                                         requireCaptionCurrent(data.revision, asset.assetId)
                                         captionRequest = CloudLibraryCaptionRequest(data.revision, asset, access, local, api)
@@ -240,7 +245,7 @@ private fun CloudLibraryAttached(
                                         if (!retained) access.destroy()
                                     }
                                 }
-                            }) { Text("Bild beschreiben") }
+                            }) { Text(stringResource(R.string.cloud_screen_describe)) }
                             TextButton(enabled = !busy && !pickerBusy && photo == null, onClick = {
                                 val started = connection.state.value
                                 if (!stillOpen() || !started.online || started.generation == null) return@TextButton
@@ -252,8 +257,8 @@ private fun CloudLibraryAttached(
                                     stillOpen() && current.online && current.profile == started.profile &&
                                         current.generation == started.generation
                                 }
-                            }) { Text("Mit API bearbeiten") }
-                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Remove) }) { Text("Entfernen") }
+                            }) { Text(stringResource(R.string.cloud_screen_edit_api)) }
+                            TextButton(enabled = !busy, onClick = { edit = CloudLibraryEdit(data.revision, asset, CloudLibraryChange.Remove) }) { Text(stringResource(R.string.cloud_screen_remove)) }
                         }
                     }
                 }
@@ -308,21 +313,23 @@ private fun CloudLibraryAttached(
     }
 
     photo?.let { selected ->
-        var name by remember(selected) { mutableStateOf("Bild") }
+        val defaultName = stringResource(R.string.cloud_screen_image_default_name)
+        var name by remember(selected) { mutableStateOf(defaultName) }
         AlertDialog(
             onDismissRequest = { onConsumePhoto(selected) },
             properties = CloudSecureDialog,
-            title = { Text("Bild an ${server} senden?") },
+            title = { Text(stringResource(R.string.cloud_screen_upload_title, server)) },
             text = {
-                Column {
-                    Text(
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(stringResource(
                         if (snapshot != null && snapshot?.revision != selected.revision) {
-                            "Die Cloud Library wurde geändert. Wähle das Bild erneut aus."
+                            R.string.cloud_screen_upload_changed
                         } else {
-                            "Dieses Bild wird an deinen Gateway übertragen und dort verschlüsselt gespeichert. Es wird nicht an einen Chat oder ein KI-Modell gesendet."
+                            R.string.cloud_screen_upload_body
                         },
-                    )
-                    OutlinedTextField(name, { if (it.length <= 160) name = it }, label = { Text("Name") }, singleLine = true)
+                    ))
+                    ServerVisibilityNote()
+                    OutlinedTextField(name, { if (it.length <= 160) name = it }, label = { Text(stringResource(R.string.cloud_screen_name_label)) }, singleLine = true)
                 }
             },
             confirmButton = {
@@ -339,9 +346,9 @@ private fun CloudLibraryAttached(
                         }
                         refresh()
                     }
-                }) { Text("An Gateway senden") }
+                }) { Text(stringResource(R.string.cloud_screen_upload_confirm)) }
             },
-            dismissButton = { TextButton(onClick = { onConsumePhoto(selected) }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { onConsumePhoto(selected) }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -349,17 +356,17 @@ private fun CloudLibraryAttached(
         var entered by remember(request) {
             mutableStateOf(if (request.change == CloudLibraryChange.Rename) request.item.name else request.item.description.orEmpty())
         }
-        val title = when (request.change) {
-            CloudLibraryChange.Rename -> "Cloud-Bild umbenennen"
-            CloudLibraryChange.Describe -> "Cloud-Beschreibung ändern"
-            CloudLibraryChange.Remove -> "Cloud-Bild entfernen?"
-        }
+        val title = stringResource(when (request.change) {
+            CloudLibraryChange.Rename -> R.string.cloud_screen_rename_image_title
+            CloudLibraryChange.Describe -> R.string.cloud_screen_edit_description_title
+            CloudLibraryChange.Remove -> R.string.cloud_screen_remove_title
+        })
         AlertDialog(
             onDismissRequest = { edit = null },
             properties = CloudSecureDialog,
             title = { Text(title) },
             text = {
-                if (request.change == CloudLibraryChange.Remove) Text("Entfernt das Bild nur aus dieser Cloud Library.")
+                if (request.change == CloudLibraryChange.Remove) Text(stringResource(R.string.cloud_screen_remove_body))
                 else {
                     val max = if (request.change == CloudLibraryChange.Rename) 160 else 4096
                     OutlinedTextField(entered, { if (it.length <= max) entered = it }, label = { Text(title) })
@@ -377,9 +384,9 @@ private fun CloudLibraryAttached(
                         edit = null
                         perform { invoke(change); refresh() }
                     },
-                ) { Text("Bestätigen") }
+                ) { Text(stringResource(R.string.cloud_screen_confirm)) }
             },
-            dismissButton = { TextButton(onClick = { edit = null }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { edit = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 
@@ -427,10 +434,10 @@ private fun CloudLibraryAttached(
         AlertDialog(
             onDismissRequest = { if (!busy) captionResult = null },
             properties = CloudSecureDialog,
-            title = { Text("Beschreibung für ${result.asset.name} speichern?") },
+            title = { Text(stringResource(R.string.cloud_screen_caption_save_title, result.asset.name)) },
             text = {
                 Column(Modifier.heightIn(max = 430.dp).verticalScroll(rememberScrollState())) {
-                    Text("Der Text ersetzt erst nach dem Speichern die bisherige Beschreibung in deiner Cloud Library auf ${server}.")
+                    Text(stringResource(R.string.cloud_screen_caption_save_body, server))
                     Text(generated, Modifier.padding(top = 12.dp))
                 }
             },
@@ -446,9 +453,9 @@ private fun CloudLibraryAttached(
                             captionResult = null
                         }
                     }
-                }) { Text("In Cloud Library speichern") }
+                }) { Text(stringResource(R.string.cloud_screen_caption_save)) }
             },
-            dismissButton = { TextButton(enabled = !busy, onClick = { captionResult = null }) { Text("Verwerfen") } },
+            dismissButton = { TextButton(enabled = !busy, onClick = { captionResult = null }) { Text(stringResource(R.string.cloud_screen_discard)) } },
         )
     }
 
@@ -458,9 +465,9 @@ private fun CloudLibraryAttached(
             properties = CloudSecureDialog,
             title = { Text(shown.label) },
             text = {
-                Image(shown.pixels, "Cloud-Bild", Modifier.fillMaxWidth().heightIn(max = 360.dp), contentScale = ContentScale.Fit)
+                Image(shown.pixels, stringResource(R.string.cloud_screen_image_content_description), Modifier.fillMaxWidth().heightIn(max = 360.dp), contentScale = ContentScale.Fit)
             },
-            confirmButton = { TextButton(onClick = { preview = null }) { Text("Schließen") } },
+            confirmButton = { TextButton(onClick = { preview = null }) { Text(stringResource(R.string.review_close)) } },
         )
     }
 }
@@ -485,29 +492,37 @@ private fun CloudLibraryCaptionChoiceDialog(
     AlertDialog(
         onDismissRequest = onClose,
         properties = CloudSecureDialog,
-        title = { Text("Bild beschreiben: ${request.asset.name}") },
+        title = { Text(stringResource(R.string.cloud_screen_caption_title, request.asset.name)) },
         text = {
             LazyColumn(Modifier.heightIn(max = 430.dp)) {
                 item {
-                    Text("Nur dieses Bild wird von deinem Gateway geladen. Kein Chat und keine anderen Bilder werden verwendet.")
+                    Text(stringResource(R.string.cloud_screen_caption_only_this))
                 }
                 if (request.local.isEmpty() && apiChoices.isEmpty()) item {
-                    Text("Kein passendes lokales Modell geladen und keine geeignete Bild-API eingerichtet.")
+                    Text(stringResource(R.string.cloud_screen_caption_none))
                 }
                 items(request.local) { model ->
                     val candidate = CloudLibraryVisionChoice.Local(model)
                     TextButton(enabled = !busy, onClick = { choice = candidate }) {
-                        Text((if (selected == candidate) "✓ " else "") + "Auf diesem Gerät · ${model.modelId}")
+                        Text((if (selected == candidate) "✓ " else "") + stringResource(
+                            if (model.loadedRevision == 0uL) R.string.cloud_screen_caption_local_loading
+                            else R.string.cloud_screen_caption_local_loaded,
+                            model.modelId,
+                        ))
                     }
                 }
                 items(apiChoices) { route ->
                     val candidate = CloudLibraryVisionChoice.Api(route)
                     TextButton(enabled = !busy, onClick = { choice = candidate }) {
-                        Text((if (selected == candidate) "✓ " else "") + "Externe API · ${route.routeId} · ${route.modelId}\n${route.endpoint}")
+                        Text((if (selected == candidate) "✓ " else "") + stringResource(
+                            R.string.cloud_screen_caption_api, route.routeId, route.modelId, route.endpoint,
+                        ))
                     }
                 }
                 if (selected is CloudLibraryVisionChoice.Api) item {
-                    Text("Beim Bestätigen wird nur dieses Bild an ${selected.route.endpoint} für das Modell ${selected.route.modelId} gesendet.")
+                    Text(stringResource(
+                        R.string.cloud_screen_caption_api_notice, selected.route.endpoint, selected.route.modelId,
+                    ))
                 }
                 if (busy) item { CircularProgressIndicator(Modifier.padding(8.dp)) }
             }
@@ -515,8 +530,11 @@ private fun CloudLibraryCaptionChoiceDialog(
         confirmButton = {
             TextButton(enabled = !busy && canConfirm && selected != null, onClick = {
                 if (selected != null) onConfirm(selected)
-            }) { Text(if (selected is CloudLibraryVisionChoice.Api) "Bild an API senden" else "Lokal beschreiben") }
+            }) { Text(stringResource(
+                if (selected is CloudLibraryVisionChoice.Api) R.string.cloud_screen_caption_send_api
+                else R.string.cloud_screen_caption_run_local,
+            )) }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Abbrechen") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text(stringResource(R.string.common_cancel)) } },
     )
 }

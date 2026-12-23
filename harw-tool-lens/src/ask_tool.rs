@@ -266,6 +266,7 @@ fn ask_with_home(
 #[harw_macros::tool(
     name = "lens.ask",
     description = "Stellt eine Frage an alle für diesen Aufrufer sichtbaren Lens-Indizes und liefert verschmolzene Treffer samt übersprungener Indizes. Die Antwort nennt das Einbettungsmodell (`embedding_model`); ohne konfigurierten Remote-Endpunkt sind es Platzhalter-Einbettungen ohne semantischen Gehalt (`placeholder_embeddings: true`) -- Treffer dann nur als grobe Stichwortnähe werten.",
+    model_description = "Searches all lens indexes visible to this caller; returns merged hits, queried and skipped indexes and embedding_model. With placeholder_embeddings=true treat hits as rough keyword matches only. question must be non-empty; limit per index default 10, max 50. Errors if no index is visible. Read-only.",
     permission = "read_workspace"
 )]
 async fn lens_ask(

@@ -8,7 +8,8 @@
 //! Vertrag: `docs/design/build-history.md`, Abschnitt A.6.
 //!
 //! # Exportierte Typen
-//! [`FileSink`], [`ObserveFileError`], [`ObserveFileResult`].
+//! [`FileSink`], [`DEFAULT_MAX_TOTAL_BYTES`], [`ObserveFileError`],
+//! [`ObserveFileResult`].
 //!
 //! # Nebenläufigkeit
 //! [`FileSink`] ist `Send + Sync + Debug`; alle veränderlichen Felder
@@ -46,7 +47,7 @@ mod error;
 mod sink;
 
 pub use error::{ObserveFileError, ObserveFileResult};
-pub use sink::FileSink;
+pub use sink::{DEFAULT_MAX_TOTAL_BYTES, FileSink};
 
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]

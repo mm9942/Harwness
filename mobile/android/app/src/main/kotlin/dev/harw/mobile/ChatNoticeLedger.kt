@@ -8,12 +8,12 @@ import androidx.compose.runtime.setValue
 /** Lives with the window, not with a particular composition of an opened chat. */
 internal class ChatNoticeLedger(private val elapsed: () -> Long = SystemClock::elapsedRealtime) {
     private var notices by mutableStateOf<Map<Any, Notice>>(emptyMap())
-    private data class Notice(val sendUntil: Long, val dismissed: Boolean = false)
+    private data class Notice(val deadline: Long?, val dismissed: Boolean = false)
 
-    fun show(key: Any): Long {
+    fun show(key: Any, persistent: Boolean = false): Long? {
         val existing = notices[key]
-        if (existing != null) return existing.sendUntil
-        val deadline = elapsed() + NoticeDurationMs
+        if (existing != null) return existing.deadline
+        val deadline = if (persistent) null else elapsed() + NoticeDurationMs
         val next = LinkedHashMap(notices)
         if (next.size >= MaxNotices) next.remove(next.keys.first())
         next[key] = Notice(deadline)
@@ -21,7 +21,7 @@ internal class ChatNoticeLedger(private val elapsed: () -> Long = SystemClock::e
         return deadline
     }
 
-    fun isDismissed(key: Any): Boolean = notices[key]?.let { it.dismissed || elapsed() >= it.sendUntil } == true
+    fun isDismissed(key: Any): Boolean = notices[key]?.let { it.dismissed || (it.deadline?.let { deadline -> elapsed() >= deadline } == true) } == true
 
     fun dismiss(key: Any) {
         val notice = notices[key] ?: return

@@ -19,6 +19,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import uniffi.harw_mobile_ffi.MobileAgent
 import uniffi.harw_mobile_ffi.MobileAgentState
@@ -47,6 +49,10 @@ internal fun agentStoppable(agent: MobileAgent): Boolean =
     agent.state == MobileAgentState.RUNNING || agent.state == MobileAgentState.WAITING
 
 @Composable
+internal fun agentStatusText(agent: MobileAgent): String =
+    agent.currentTool ?: stringResource(agentStateLabelResource(agent.state))
+
+@Composable
 internal fun AgentsScreen(
     state: WorkspaceState,
     sessionId: String,
@@ -64,9 +70,11 @@ internal fun AgentsScreen(
     confirming?.let { agent ->
         AlertDialog(
             onDismissRequest = { confirming = null },
-            title = { Text("Agent stoppen?") },
-            text = { Text("Der Agent \"${agent.role}\" und seine Unteragenten werden beendet. Bereits getane Arbeit bleibt erhalten.") },
-            dismissButton = { TextButton(onClick = { confirming = null }) { Text("Abbrechen") } },
+            title = { Text(stringResource(R.string.session_work_agent_stop_title)) },
+            text = { Text(stringResource(R.string.session_work_agent_stop_text, agent.role)) },
+            dismissButton = {
+                TextButton(onClick = { confirming = null }) { Text(stringResource(android.R.string.cancel)) }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirming = null
@@ -76,16 +84,22 @@ internal fun AgentsScreen(
                         pending = pending - agent.id
                         failure = error
                     }
-                }) { Text("Stoppen") }
+                }) { Text(stringResource(R.string.session_work_agent_stop_confirm)) }
             },
         )
     }
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Agenten", onBack = onBack) {}
-        failure?.let { StatusMessage("Agent stoppen: $it", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
+        HarwHeader(title = stringResource(R.string.session_work_agents_title), onBack = onBack) {}
+        failure?.let {
+            StatusMessage(
+                stringResource(R.string.session_work_agent_stop_failed, it),
+                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                error = true,
+            )
+        }
         when {
-            snapshot == null -> StatusMessage("Nicht mit dieser Session verbunden.")
-            snapshot.agents.isEmpty() -> StatusMessage("Keine Agenten in dieser Session.")
+            snapshot == null -> StatusMessage(stringResource(R.string.session_work_disconnected))
+            snapshot.agents.isEmpty() -> StatusMessage(stringResource(R.string.session_work_agents_empty))
             else -> {
                 val rows = remember(snapshot.agents) { agentRows(snapshot.agents) }
                 val nowMs = System.currentTimeMillis()
@@ -125,16 +139,21 @@ private fun AgentCard(row: AgentRow, nowMs: Long, onStop: (() -> Unit)?, stoppin
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(agent.role, style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
-            Text(agent.model ?: "default", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            Text(agentStatus(agent), style = MaterialTheme.typography.bodyMedium, color = stateColor)
+            Text(agent.model ?: stringResource(R.string.session_work_default_model), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Text(agentStatusText(agent), style = MaterialTheme.typography.bodyMedium, color = stateColor)
+            val toolCalls = agent.toolCalls.toInt()
+            val toolCallText = pluralStringResource(R.plurals.session_work_tool_calls, toolCalls, toolCalls)
             Text(
-                "${formatElapsed(agent.startedMs.toLong(), nowMs)} - ${agent.toolCalls} tool calls",
+                "${formatElapsed(agent.startedMs.toLong(), nowMs)} - $toolCallText",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
             )
             if (onStop != null) {
                 TextButton(onClick = onStop, enabled = !stopping) {
-                    Text(if (stopping) "Wird gestoppt…" else "Agent stoppen", color = colors.error)
+                    Text(
+                        stringResource(if (stopping) R.string.session_work_agent_stopping else R.string.session_work_agent_stop),
+                        color = colors.error,
+                    )
                 }
             }
         }

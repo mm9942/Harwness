@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s demande DoD ouverte</item>
+        <item quantity="other">%s demandes DoD ouvertes</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Rechercher dans cette page</string>
+    <string name="dod_inbox_filter_all">Toutes</string>
+    <string name="dod_inbox_filter_open">Ouvertes</string>
+    <string name="dod_inbox_filter_unconfirmed">Non confirmées</string>
+    <string name="dod_inbox_filter_answered">Réponses reçues</string>
+    <string name="dod_inbox_no_matches">Aucun résultat sur cette page.</string>
+    <string name="dod_findings_severity_other">Autre</string>
+    <string name="dod_findings_filter_shown">Entrées chargées affichées : %1$d sur %2$d.</string>
+    <string name="dod_findings_filter_hides">Le filtre masque toutes les entrées chargées (%1$d). La recherche porte uniquement sur les entrées chargées. D’autres pages peuvent contenir des constats correspondants.</string>
+    <string name="dod_findings_filter_reset">Réinitialiser la recherche et la gravité</string>
+    <string name="dod_answer_allow">Autoriser ce cas</string>
+    <string name="dod_answer_low">Traiter comme mineur</string>
+    <string name="dod_answer_normal">Vérifier normalement</string>
+    <string name="dod_answer_confirm_skip">Ne pas vérifier davantage ce cas ?</string>
+    <string name="dod_answer_confirm_normal">Envoyer ce cas à la vérification automatique habituelle ?</string>
+</resources>

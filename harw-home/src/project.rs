@@ -201,7 +201,7 @@ pub fn discover_project_with_home_stop(
 /// Kanonisches System-Temp-Verzeichnis als zusätzlicher Such-Stopper und als
 /// unzulässiger Projekt-Root (siehe [`discover_project_with_home_stop`] und
 /// `classify_project_home_root`).
-fn temp_dir_canonical() -> Option<PathBuf> {
+pub(crate) fn temp_dir_canonical() -> Option<PathBuf> {
     let temp = std::env::temp_dir();
     std::fs::canonicalize(&temp).ok()
 }
@@ -211,7 +211,7 @@ fn temp_dir_canonical() -> Option<PathBuf> {
 /// Nur für den Vergleich in [`discover_project`]; `None`, wenn `$HOME` nicht
 /// gesetzt oder nicht kanonisierbar ist — dann läuft die Suche wie bisher bis
 /// zum Dateisystem-Root.
-fn user_home_canonical() -> Option<PathBuf> {
+pub(crate) fn user_home_canonical() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
     let home_path = PathBuf::from(home);
     Some(std::fs::canonicalize(&home_path).unwrap_or(home_path))
@@ -299,7 +299,7 @@ fn resolve_worktree_trust_key(root: &Path, git_file: &Path) -> Option<PathBuf> {
 
 /// Liest eine kleine Datei symlinkfrei; `None` bei jedem Fehler (fehlt, ist
 /// Symlink/Sondertyp, überschreitet [`MAX_GIT_POINTER_FILE_BYTES`]).
-fn read_small_file_nofollow(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_small_file_nofollow(path: &Path) -> Option<Vec<u8>> {
     let file = open_nofollow(path, OpenMode::read_only()).ok()?;
     let mut buffer = Vec::new();
     file.take(MAX_GIT_POINTER_FILE_BYTES.saturating_add(1))
@@ -397,8 +397,10 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectHome {
-    /// `<root>/.harw`.
+    /// `<root>/.harw`, bei einem isolierten Projekt das Verzeichnis des Teils.
     pub dir: PathBuf,
+    /// `true` für den Teil eines isolierten Projekts ([`Self::for_part`]).
+    part: bool,
 }
 
 impl ProjectHome {
@@ -407,7 +409,17 @@ impl ProjectHome {
     pub fn at(root: &ProjectRoot) -> Self {
         Self {
             dir: root.root.join(crate::paths::project_dir_name()),
+            part: false,
         }
+    }
+
+    /// Baut das Projekt-Home für den Teil eines isolierten Projekts.
+    ///
+    /// `dir` liegt außerhalb des Projektordners; [`Self::ensure`] legt dort
+    /// nur Verzeichnisse an und fasst keine `.gitignore` an.
+    #[must_use]
+    pub fn for_part(dir: PathBuf) -> Self {
+        Self { dir, part: true }
     }
 
     /// Verzeichnis der Projekt-Erinnerungen (`.harw/memories`).
@@ -446,6 +458,8 @@ impl ProjectHome {
     /// idempotent um `.harw/` ergänzt; im Home-Verzeichnis nicht, weil `~`
     /// kein Repository ist und keine `~/.gitignore` entstehen soll.
     ///
+    /// Für einen Teil ([`Self::for_part`]) entstehen nur die Verzeichnisse.
+    ///
     /// Die Ignore-Regel ist best-effort (siehe `ensure_gitignore_best_effort`):
     /// ein nicht beschreibbarer oder für alle beschreibbarer Projektroot
     /// blockiert den Start nicht.
@@ -455,15 +469,34 @@ impl ProjectHome {
     ///
     /// # Errors
     /// - [`HomeError::UnsupportedProjectHomeRoot`]: `root` ist `/`.
-    /// - [`HomeError::Io`]: `root` nicht kanonisierbar oder Anlegen eines
-    ///   Verzeichnisses schlägt fehl.
+    /// - [`HomeError::Io`]: `root` nicht kanonisierbar, der Teil ist kein
+    ///   echtes Verzeichnis, oder Anlegen eines Verzeichnisses schlägt fehl.
     pub fn ensure(&self) -> HomeResult<()> {
+        if self.part {
+            if std::fs::symlink_metadata(&self.dir).is_ok_and(|meta| !meta.is_dir()) {
+                return Err(HomeError::io(
+                    &self.dir,
+                    std::io::Error::other("a project part must be a real directory"),
+                ));
+            }
+            return self.create_directories();
+        }
         let root = self
             .dir
             .parent()
             .ok_or_else(|| HomeError::io(&self.dir, project_home_without_parent()))?;
         let root_is_user_home = classify_project_home_root(root)?;
 
+        self.create_directories()?;
+
+        if !root_is_user_home {
+            ensure_gitignore_best_effort(root);
+        }
+        Ok(())
+    }
+
+    /// Legt die Verzeichnisse mit `0700` an.
+    fn create_directories(&self) -> HomeResult<()> {
         for dir in [
             self.dir.clone(),
             self.memories_dir(),
@@ -472,10 +505,6 @@ impl ProjectHome {
             self.state_dir(),
         ] {
             create_private_dir(&dir)?;
-        }
-
-        if !root_is_user_home {
-            ensure_gitignore_best_effort(root);
         }
         Ok(())
     }
@@ -490,7 +519,7 @@ impl ProjectHome {
 /// im privaten Git-Verzeichnis und landet nicht im Repository). Scheitert
 /// auch das, fehlt die Regel eben: eine fehlende Ignore-Regel darf
 /// den Start nie blockieren.
-fn ensure_gitignore_best_effort(root: &Path) {
+pub(crate) fn ensure_gitignore_best_effort(root: &Path) {
     if ensure_root_gitignore(root).is_ok() {
         return;
     }
@@ -588,7 +617,7 @@ fn classify_project_home_root(root: &Path) -> HomeResult<bool> {
 
 /// Legt ein Verzeichnis (rekursiv) mit `0700` an; bestehende Rechte anderer
 /// Verzeichnisse bleiben unberührt.
-fn create_private_dir(path: &Path) -> HomeResult<()> {
+pub(crate) fn create_private_dir(path: &Path) -> HomeResult<()> {
     std::fs::create_dir_all(path).map_err(|error| HomeError::io(path, error))?;
     harden_dir(path)
 }
@@ -968,6 +997,33 @@ mod tests {
             existed_before || !home.dir.exists(),
             "must never attempt to create /.harw"
         );
+    }
+
+    #[test]
+    fn ensure_for_a_part_creates_private_directories_without_gitignore() -> TestResult {
+        let base = TempDir::new("ensure-part")?;
+        let home = ProjectHome::for_part(base.path().join("part"));
+
+        home.ensure()?;
+        home.ensure()?;
+
+        for dir in [
+            &home.dir,
+            &home.memories_dir(),
+            &home.plans_dir(),
+            &home.goals_dir(),
+            &home.state_dir(),
+        ] {
+            let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{dir:?} must be 0700");
+        }
+        assert!(!base.path().join(".gitignore").exists());
+        assert!(!home.dir.join(".gitignore").exists());
+
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&home.dir, &link)?;
+        assert!(ProjectHome::for_part(link).ensure().is_err());
+        Ok(())
     }
 
     #[test]

@@ -42,7 +42,7 @@ class CommandsScreenTest {
     @Test
     fun groupsInFixedOrderAndUnknownGoesToMisc() {
         val groups = groupCommands(listOf(cmd("zukunft", "future"), cmd("agent", "agents"), cmd("status", "session")))
-        assertEquals(listOf("Unterhaltung", "Agenten", "Sonstiges"), groups.map { it.first })
+        assertEquals(listOf(R.string.tools_screen_group_session, R.string.tools_screen_group_agents, R.string.tools_screen_group_misc), groups.map { it.first })
         assertEquals(listOf("zukunft"), groups[2].second.map { it.name })
     }
 
@@ -93,12 +93,11 @@ class CommandsScreenTest {
     }
 
     @Test
-    fun effectLabelsAreGerman() {
+    fun effectLabelsAreDistinctResources() {
         val labels = ManageEffect.values().map { effectLabel(it) }
         assertEquals(ManageEffect.values().size, labels.toSet().size)
-        assertEquals("Abgelehnt", effectLabel(ManageEffect.REFUSED))
-        assertEquals("Ausgeführt", effectLabel(ManageEffect.APPLIED))
-        assertTrue(labels.all { it.isNotBlank() })
+        assertEquals(R.string.tools_screen_effect_refused, effectLabel(ManageEffect.REFUSED))
+        assertEquals(R.string.tools_screen_effect_applied, effectLabel(ManageEffect.APPLIED))
     }
 
     @Test

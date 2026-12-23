@@ -146,8 +146,8 @@ impl LiveOrder {
 impl ChatApp {
     /// Momentaufnahme eines Kindes aus Monitor und Info-Zwischenständen.
     fn child_activity(&self, id: String) -> ChildActivity {
-        let live = self.agent_monitor.agent(&id);
-        let info_at = self.child_infos.get(&id).map(|(_, at)| *at);
+        let live = self.monitoring.agent_monitor.agent(&id);
+        let info_at = self.monitoring.child_infos.get(&id).map(|(_, at)| *at);
         ChildActivity {
             phase: live.map(|live| live.phase),
             unseen_failure: live.is_some_and(AgentLive::is_unseen_failure),
@@ -171,7 +171,7 @@ impl ChatApp {
     /// # Returns
     /// Genau die Schlüssel von `ChatApp::child_infos`, jeden einmal.
     pub(super) fn child_info_display_order(&self, now: Instant) -> Vec<String> {
-        let mut ids: Vec<String> = self.child_infos.keys().cloned().collect();
+        let mut ids: Vec<String> = self.monitoring.child_infos.keys().cloned().collect();
         for run in super::background_agents::running(self) {
             let id = run.child.as_str().to_owned();
             if !ids.contains(&id) {
@@ -183,19 +183,20 @@ impl ChatApp {
         ids.sort();
         let children: Vec<ChildActivity> =
             ids.into_iter().map(|id| self.child_activity(id)).collect();
-        let pin = (self.panels.focus == PaneFocus::Agents)
-            .then(|| self.agent_monitor.selected_agent())
+        let pin = (self.monitoring.panels.focus == PaneFocus::Agents)
+            .then(|| self.monitoring.agent_monitor.selected_agent())
             .flatten()
             .map(|id| id.as_str().to_owned());
-        let ranked = match self.live_order.try_borrow_mut() {
+        let ranked = match self.monitoring.live_order.try_borrow_mut() {
             Ok(mut order) => order.order(now, pin.as_deref(), &children),
             Err(_) => Vec::new(),
         };
         let mut shown: Vec<String> = ranked
             .into_iter()
-            .filter(|id| self.child_infos.contains_key(id))
+            .filter(|id| self.monitoring.child_infos.contains_key(id))
             .collect();
         let mut rest: Vec<String> = self
+            .monitoring
             .child_infos
             .keys()
             .filter(|id| !shown.contains(id))
@@ -316,7 +317,7 @@ mod tests {
             role: "uia-worker".to_owned(),
             kind: AgentEventKind::Turn(kind),
         };
-        app.agent_monitor.apply(&event(
+        app.monitoring.agent_monitor.apply(&event(
             "z-fail",
             TurnEvent::TurnFailed {
                 turn_id: TurnId::new(),
@@ -324,7 +325,7 @@ mod tests {
                 retryable: false,
             },
         ));
-        app.agent_monitor.apply(&event(
+        app.monitoring.agent_monitor.apply(&event(
             "m-run",
             TurnEvent::ContextUpdated {
                 turn_id: TurnId::new(),
@@ -334,9 +335,10 @@ mod tests {
                 estimated_next_tokens: None,
                 threshold_tokens: None,
                 reserve_tokens: None,
+                diagnostics: None,
             },
         ));
-        app.agent_monitor.apply(&event(
+        app.monitoring.agent_monitor.apply(&event(
             "a-done",
             TurnEvent::TurnAborted {
                 turn_id: TurnId::new(),
@@ -365,7 +367,7 @@ mod tests {
     #[test]
     fn focused_agents_panel_pins_the_selected_child() -> TestResult {
         let mut app = app_with_three_children()?;
-        app.panels.focus = PaneFocus::Agents;
+        app.monitoring.panels.focus = PaneFocus::Agents;
         let order = app.child_info_display_order(Instant::now());
         assert_eq!(order, ["m-run", "z-fail", "a-done"]);
         Ok(())
@@ -376,7 +378,7 @@ mod tests {
     #[test]
     fn display_order_lists_exactly_the_info_entries() -> TestResult {
         let mut app = app_with_three_children()?;
-        app.agent_monitor.apply(&AgentEvent {
+        app.monitoring.agent_monitor.apply(&AgentEvent {
             agent: SessionId::from_str("q-ohne-info"),
             parent: Some(app.session_id().clone()),
             role: "uia-worker".to_owned(),

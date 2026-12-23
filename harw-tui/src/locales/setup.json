@@ -406,5 +406,41 @@
     "ko": "안내: API 키 대신 구독 OAuth/설정 토큰(Claude Free/Pro/Max)을 사용 중입니다. Anthropic 이용 약관에 따르면 구독 OAuth는 Claude Code와 Anthropic 기본 앱용이며, 타사 도구는 Claude Console의 API 키를 사용해야 합니다. Anthropic은 2026년 6월로 예정된 타사 사용 요금 변경을 일시 중단했지만, 사전 통지 없이 제한을 적용할 권리를 보유하며 요청은 언제든 거부될 수 있습니다. 사용에 따른 위험은 본인이 부담합니다. 안정적인 선택: API 키(platform.claude.com). 출처: https://code.claude.com/docs/en/legal-and-compliance",
     "vi": "Lưu ý: Bạn đang dùng token OAuth/thiết lập của gói đăng ký (Claude Free/Pro/Max) thay vì khóa API. Theo điều khoản của Anthropic, OAuth đăng ký dành cho Claude Code và ứng dụng gốc của Anthropic; công cụ bên thứ ba nên dùng khóa API từ Claude Console. Anthropic đã tạm hoãn thay đổi tính phí dự kiến cho bên thứ ba vào tháng 6 năm 2026, nhưng bảo lưu quyền áp dụng hạn chế mà không báo trước — yêu cầu có thể bị từ chối bất cứ lúc nào. Bạn tự chịu rủi ro khi sử dụng. Lựa chọn ổn định: khóa API (platform.claude.com). Nguồn: https://code.claude.com/docs/en/legal-and-compliance",
     "hi": "सूचना: आप API कुंजी के बजाय सदस्यता OAuth/सेटअप टोकन (Claude Free/Pro/Max) उपयोग कर रहे हैं। Anthropic की शर्तों के अनुसार, सदस्यता OAuth, Claude Code और Anthropic के मूल ऐप के लिए है; तृतीय पक्ष के टूल को Claude Console की API कुंजियाँ उपयोग करनी चाहिए। Anthropic ने जून 2026 में तृतीय पक्ष उपयोग के लिए नियोजित बिलिंग बदलाव को फिलहाल रोक दिया है, लेकिन बिना सूचना प्रतिबंध लागू करने का अधिकार सुरक्षित रखा है — अनुरोध कभी भी अस्वीकार हो सकते हैं। उपयोग का जोखिम आपका है। स्थिर विकल्प: API कुंजी (platform.claude.com)। स्रोत: https://code.claude.com/docs/en/legal-and-compliance"
+  },
+  "setup.stage_place": {
+    "en": "This computer",
+    "de": "Dieser Rechner",
+    "es": "Este ordenador",
+    "fr": "Cet ordinateur",
+    "pt": "Este computador",
+    "ja": "このコンピューター",
+    "zh-CN": "此计算机",
+    "ko": "이 컴퓨터",
+    "vi": "Máy tính này",
+    "hi": "यह कंप्यूटर"
+  },
+  "setup.place_local": {
+    "en": "Set up this computer",
+    "de": "Diesen Rechner einrichten",
+    "es": "Configurar este ordenador",
+    "fr": "Configurer cet ordinateur",
+    "pt": "Configurar este computador",
+    "ja": "このコンピューターを設定する",
+    "zh-CN": "设置此计算机",
+    "ko": "이 컴퓨터 설정",
+    "vi": "Thiết lập máy tính này",
+    "hi": "इस कंप्यूटर को सेट अप करें"
+  },
+  "setup.place_server": {
+    "en": "Connect to an existing server",
+    "de": "Mit einem vorhandenen Server verbinden",
+    "es": "Conectar a un servidor existente",
+    "fr": "Se connecter à un serveur existant",
+    "pt": "Conectar a um servidor existente",
+    "ja": "既存のサーバーに接続する",
+    "zh-CN": "连接到现有服务器",
+    "ko": "기존 서버에 연결",
+    "vi": "Kết nối với một máy chủ có sẵn",
+    "hi": "मौजूदा सर्वर से जोड़ें"
   }
 }

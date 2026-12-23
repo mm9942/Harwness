@@ -407,6 +407,12 @@ pub trait SessionController: Send + Sync {
     fn context_usage(&self) -> Option<ContextUsageSnapshot> {
         None
     }
+
+    /// Latest completed model request for this session, without prompt text.
+    /// Hosts not yet projecting these events return None.
+    fn request_diagnostics(&self) -> Option<harw_types::RequestDiagnostics> {
+        None
+    }
 }
 
 // ── SharedSessionController ───────────────────────────────────────────────────

@@ -142,6 +142,12 @@ pub enum SessionStoreError {
     #[msg("job '{work_id}' is not claimable from state {state:?}")]
     JobNotClaimable { work_id: WorkId, state: JobState },
 
+    #[msg("job '{work_id}' changed since its exact claim was authorized")]
+    JobClaimChanged { work_id: WorkId },
+
+    #[msg("authority to publish the completion of job '{work_id}' is no longer current")]
+    JobCompletionRefused { work_id: WorkId },
+
     #[msg("job '{work_id}' cannot be cancelled from state {state:?}")]
     JobNotCancellable { work_id: WorkId, state: JobState },
 
@@ -175,6 +181,10 @@ pub enum SessionStoreError {
     /// A-STORE (G-020): `JobStore::unblock` on a job that is not `Blocked`.
     #[msg("job '{work_id}' cannot be unblocked from state {state:?}")]
     JobNotBlocked { work_id: WorkId, state: JobState },
+
+    /// The caller did not select this exact personal WorkDriver pause.
+    #[msg("job '{work_id}' requires the current ApprovalId from jobs show or /review")]
+    JobApprovalMismatch { work_id: WorkId },
 
     /// `JobStore::deny_blocked` on a job that is not `Blocked`. `/deny` falls
     /// back to `JobStore::cancel` for every other source state; this variant

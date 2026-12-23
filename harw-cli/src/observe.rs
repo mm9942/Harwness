@@ -110,6 +110,15 @@
 //! bis ein Flush ohne Sendefehler durchläuft. Kumulative Stände machen die
 //! Wiederholung harmlos; File-Sink und Prometheus bekommen nichts doppelt.
 //!
+//! # Grenzen der eigenen Logs
+//! `<home>/telemetry` bleibt unter einer harten Gesamtgrenze
+//! ([`telemetry_max_total_bytes`]). Zusätzlich startet [`build`]
+//! [`LogUpkeep`]: der Thread `harw-log-upkeep` begrenzt die umgeleiteten Logs
+//! unter `<home>/logs` ([`crate::lifecycle::cap_home_logs`]) und meldet
+//! unterdrückte Wiederholungen ([`RepeatLog`]): eine gleiche Warnung steht
+//! einmal im Log und danach nur noch als Zählung `log.repeated`. Er ist vom
+//! Flush-Thread getrennt, weil jener an einem Collector hängen kann.
+//!
 //! # Vorgabe: beide zusätzlichen Sinks aus
 //! Ohne `--metrics-prometheus-port`/`--metrics-otlp-endpoint` bleibt
 //! ausschließlich der File-Sink aktiv. Kein Endpunkt bindet, kein
@@ -121,6 +130,8 @@
 //! (kein TLS in `harw-observe-otlp`, siehe dortige Moduldoku „TLS"). [`build`]
 //! gibt diesen Fehler unverändert weiter: ein Startfehler bei einem falsch
 //! konfigurierten Endpunkt ist besser als ein Sink, der still nichts sendet.
+//! Dasselbe gilt für `http://` zu einem Host außerhalb von Loopback: Metriken
+//! verlassen diesen Host nie im Klartext.
 //!
 //! # Nebenläufigkeit
 //! Der zurückgegebene [`harw_observe::RoutingSink`] ist `Send + Sync` und
@@ -134,8 +145,9 @@
 //! [`build`] gibt [`TelemetryBuildError`] zurück. Ein Fehlschlag beim
 //! Anlegen des Telemetrie-Verzeichnisses, beim Öffnen des File-Sinks, beim
 //! Binden des Prometheus-Endpunkts, beim Bau des OTLP-`HttpTransport`s, beim
-//! Installieren der DoD-Null-Serien oder beim Start des Flush-Threads bricht
-//! den Aufbau ab, statt still auf `NullSink` zurückzufallen oder zu paniken.
+//! Installieren der DoD-Null-Serien oder beim Start eines der beiden
+//! Hintergrund-Threads bricht den Aufbau ab, statt still auf `NullSink`
+//! zurückzufallen oder zu paniken.
 //! Der Rest der Composition-Root (`gateway.rs`) arbeitet mit
 //! `Result<_, String>`; dafür gibt es `From<TelemetryBuildError> for String`,
 //! sodass `?` dort unverändert funktioniert.
@@ -146,12 +158,14 @@
 //! die `harw-mcp-server` und `harw-web` bereits im Baum auflösen. Dieses
 //! Modul selbst zieht keine zusätzliche Abhängigkeit.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_observe::{DispatchMetrics, ObserveError, RoutingSink, TelemetrySink};
 use harw_observe_file::{FileSink, ObserveFileError};
@@ -166,7 +180,8 @@ use crate::cli::TelemetryArgs;
 ///
 /// Ausreichend groß, um mehrere Betriebsstunden JSONL-Zeilen zu fassen, ohne
 /// bei jedem Gateway-Start neu zu rotieren; endlich, damit ein vergessener
-/// Prozess das Home-Verzeichnis nicht unbegrenzt füllt.
+/// Prozess das Home-Verzeichnis nicht unbegrenzt füllt. Die Grenze für das
+/// ganze Verzeichnis setzt [`telemetry_max_total_bytes`].
 const FILE_SINK_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Abstand des periodischen Telemetrie-Flushs ([`PeriodicFlush`]).
@@ -188,6 +203,19 @@ pub(crate) fn telemetry_max_files(retention: &RetentionConfig) -> Option<usize> 
         return None;
     }
     class.max_files.and_then(|n| usize::try_from(n).ok())
+}
+
+/// Gesamtgrenze von `<home>/telemetry` in Bytes
+/// (`[retention.telemetry_rotated] max_bytes`), aktive Datei und Beidateien
+/// eingeschlossen.
+///
+/// Gilt auch bei `enabled = false`: das Abschalten der Klasse hebt nur die
+/// Grenze der Anzahl auf ([`telemetry_max_files`]). Wer mehr behalten will,
+/// erhöht `max_bytes`.
+pub(crate) fn telemetry_max_total_bytes(retention: &RetentionConfig) -> u64 {
+    harw_retention::policy_for(retention, "telemetry_rotated")
+        .and_then(|class| class.max_bytes)
+        .unwrap_or(harw_observe_file::DEFAULT_MAX_TOTAL_BYTES)
 }
 
 /// Ergebnis von [`build`]: der zusammengesetzte Sink, das
@@ -217,12 +245,7 @@ pub(crate) struct TelemetrySinks {
     /// nie, schreiben aber synchron in den File-Sink: aus async-Code über
     /// `tokio::task::spawn_blocking` aufrufen. Im OTLP-Ziel werden Stände
     /// mit dem nächsten Takt des [`PeriodicFlush`] sichtbar.
-    // Noch ohne Produzenten im Gateway: bis `supervise` bzw. die
-    // DodWatch-Anbindung `Arc::clone(&telemetry_sinks.dod_metrics)` an
-    // `accept_security_verdict`, den Override-Pfad und die
-    // DodWatch-Meldungen übergibt, liest nur der Kompositionstest das Feld.
-    // Dann entfällt dieses `allow`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) dod_metrics: Arc<DispatchMetrics>,
     /// Der laufende periodische Flush; muss für die Prozesslaufzeit
     /// gehalten werden (siehe Typdoku).
@@ -233,6 +256,10 @@ pub(crate) struct TelemetrySinks {
     /// Prozesslaufzeit gehalten werden (siehe Typdoku).
     #[allow(dead_code)]
     prometheus_endpoint: Option<PromEndpoint>,
+    /// Die laufende Logpflege; muss für die Prozesslaufzeit gehalten werden.
+    // Nur seines `Drop` wegen gehalten.
+    #[allow(dead_code)]
+    log_upkeep: LogUpkeep,
 }
 
 /// Fehler beim Aufbau der Telemetrie-Sinks in [`build`].
@@ -265,9 +292,10 @@ pub(crate) enum TelemetryBuildError {
         /// Der Fehler aus `harw-observe-prom`.
         source: PromError,
     },
-    /// Der OTLP-Transport ließ sich nicht bauen (z. B. `https://`).
+    /// Der OTLP-Transport ließ sich nicht bauen (z. B. `https://` oder
+    /// `http://` zu einem Host außerhalb von Loopback).
     Otlp {
-        /// Der konfigurierte Endpunkt.
+        /// Der konfigurierte Endpunkt ohne Zugangsdaten, Query und Fragment.
         endpoint: String,
         /// Der Fehler aus `harw-observe-otlp`.
         source: OtlpError,
@@ -278,11 +306,29 @@ pub(crate) enum TelemetryBuildError {
         /// Der Fehler aus `harw_observe::DodMetrics::install`.
         source: ObserveError,
     },
-    /// Der Thread des periodischen Flushs ließ sich nicht starten.
+    /// Der Thread des periodischen Flushs oder der Logpflege
+    /// ([`LogUpkeep`]) ließ sich nicht starten.
     FlushThread {
         /// Der I/O-Fehler aus `std::thread::Builder::spawn`.
         source: std::io::Error,
     },
+}
+
+/// Entfernt Zugangsdaten, Query und Fragment aus einer Endpunkt-URL, bevor
+/// sie in Fehlertext oder Log landet.
+fn printable_endpoint(endpoint: &str) -> String {
+    let end = endpoint.find(['?', '#']).unwrap_or(endpoint.len());
+    let visible = &endpoint[..end];
+    let (scheme, rest) = match visible.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, visible),
+    };
+    // Bis zum letzten `@`, auch hinter einem `/`: lieber zu viel verbergen.
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_owned(),
+    }
 }
 
 impl std::fmt::Display for TelemetryBuildError {
@@ -337,7 +383,8 @@ impl From<TelemetryBuildError> for String {
 /// - `args` (`&TelemetryArgs`): geparste `--metrics-prometheus-port`/
 ///   `--metrics-otlp-endpoint`-Flags.
 /// - `retention` (`&RetentionConfig`): `[retention]`; Klasse
-///   `telemetry_rotated` begrenzt die rotierten Dateien (Paar-Pruning).
+///   `telemetry_rotated` begrenzt die Zahl der rotierten Dateien
+///   (Paar-Pruning) und die Gesamtgröße des Verzeichnisses.
 ///
 /// # Returns
 /// [`TelemetrySinks`] mit dem File-Sink als `default_sink`, optional
@@ -345,8 +392,9 @@ impl From<TelemetryBuildError> for String {
 /// an alle Standardziele emittierten Null-Serien der Rolle
 /// [`harw_observe::DodEmitter::Dispatch`] (im File-Sink bereits geflusht,
 /// im OTLP-Sink gepuffert bis zum ersten Takt des periodischen Flushs), dem
-/// Produzenten-Handle [`TelemetrySinks::dod_metrics`] und dem laufenden
-/// [`PeriodicFlush`] (alle [`TELEMETRY_FLUSH_PERIOD`]). Das
+/// Produzenten-Handle [`TelemetrySinks::dod_metrics`], dem laufenden
+/// [`PeriodicFlush`] und der [`LogUpkeep`] (beide alle
+/// [`TELEMETRY_FLUSH_PERIOD`]). Das
 /// `SecurityExportGate` bleibt geschlossen: kein Exportziel für
 /// `security.*`/`warden.*`.
 ///
@@ -355,10 +403,11 @@ impl From<TelemetryBuildError> for String {
 /// oder der File-Sink nicht geöffnet werden kann
 /// ([`harw_observe_file::ObserveFileError`]), der Prometheus-Endpunkt nicht
 /// binden kann ([`harw_observe_prom::PromError`]), der OTLP-Endpunkt keine
-/// gültige `http://`-URI ist ([`harw_observe_otlp::OtlpError`] — dazu
-/// zählt jedes `https://`, siehe Moduldoc), die DoD-Null-Serien sich
+/// gültige `http://`-URI auf Loopback ist
+/// ([`harw_observe_otlp::OtlpError`] — dazu zählt jedes `https://` und jeder
+/// Host außerhalb von Loopback, siehe Moduldoc), die DoD-Null-Serien sich
 /// nicht installieren lassen ([`harw_observe::ObserveError`]) oder der
-/// Flush-Thread nicht startet (`std::io::Error`).
+/// Flush- oder Logpflege-Thread nicht startet (`std::io::Error`).
 ///
 /// # Concurrency
 /// Synchroner Aufbau; der zurückgegebene Sink ist danach unveränderlich
@@ -410,6 +459,8 @@ fn build_with_otlp_transport(
                 path: telemetry_dir.display().to_string(),
                 source,
             })?
+            // Zuerst die Gesamtgrenze: die nächste Methode räumt schon mit ihr auf.
+            .with_max_total_bytes(telemetry_max_total_bytes(retention))
             .with_max_rotated_files(telemetry_max_files(retention)),
     );
 
@@ -435,14 +486,17 @@ fn build_with_otlp_transport(
             resource_service_name: "harw".to_owned(),
         };
         let transport = otlp_transport(&config).map_err(|source| TelemetryBuildError::Otlp {
-            endpoint: endpoint.to_owned(),
+            endpoint: printable_endpoint(endpoint),
             source,
         })?;
         let clock: Arc<dyn OtlpClock> = Arc::new(SystemClock);
         let otlp = Arc::new(OtlpSink::new(transport, clock, config));
         extra_targets.push(Arc::clone(&otlp) as Arc<dyn TelemetrySink>);
         otlp_sink = Some(otlp);
-        tracing::info!(endpoint, "observe.otlp.configured");
+        tracing::info!(
+            endpoint = %printable_endpoint(endpoint),
+            "observe.otlp.configured"
+        );
     }
 
     // Genau ein zusätzliches Ziel: direkt unter "app." routen. Zwei
@@ -491,12 +545,15 @@ fn build_with_otlp_transport(
     let ticker = Arc::new(FlushTicker::new(Arc::clone(&sink), otlp_repair));
     let periodic_flush = PeriodicFlush::start(ticker, flush_period)
         .map_err(|source| TelemetryBuildError::FlushThread { source })?;
+    let log_upkeep = LogUpkeep::start(home.to_path_buf(), flush_period)
+        .map_err(|source| TelemetryBuildError::FlushThread { source })?;
 
     Ok(TelemetrySinks {
         sink,
         dod_metrics,
         periodic_flush,
         prometheus_endpoint,
+        log_upkeep,
     })
 }
 
@@ -639,6 +696,258 @@ impl Drop for PeriodicFlush {
     }
 }
 
+/// Target der Zählmeldung [`RepeatLog::report`]; geht am [`RepeatFilter`]
+/// vorbei.
+const REPEAT_TARGET: &str = "harw_cli::observe::repeats";
+
+/// Höchstzahl gemerkter Meldungen. Ist sie erreicht, geht jede weitere
+/// ungezählt durch: lieber mehr Zeilen als eine stumm verlorene.
+const REPEAT_KEYS_MAX: usize = 1024;
+
+/// So lange muss eine Meldung ausbleiben, bis sie als beendet gilt und beim
+/// nächsten Mal wieder voll erscheint.
+const REPEAT_QUIET: Duration = Duration::from_secs(5 * 60);
+
+/// Abstand der Zählmeldungen, solange eine Wiederholung anhält.
+const REPEAT_REPORT_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+/// Eine schon geschriebene Meldung und ihre seither unterdrückten
+/// Wiederholungen.
+struct Repeated {
+    /// Statische Daten der Aufrufstelle; Feldwerte werden nie aufgehoben.
+    meta: &'static tracing::Metadata<'static>,
+    /// Unterdrückte Wiederholungen seit der letzten Zählmeldung.
+    count: u64,
+    /// Zeitpunkt des letzten Auftretens.
+    last: Instant,
+    /// Zeitpunkt der ersten Zeile bzw. der letzten Zählmeldung.
+    reported: Instant,
+}
+
+/// Merkt sich geschriebene Warnungen und Fehler und zählt gleiche
+/// Wiederholungen, statt sie erneut zu schreiben.
+///
+/// # Description
+/// Gleich heißt: dieselbe Aufrufstelle mit denselben Feldwerten. Der
+/// umgebende Span wird nicht verglichen; die gleiche Meldung aus zwei
+/// Sitzungen zählt also als Wiederholung. Aus den Feldwerten entsteht nur ein
+/// Hash, denn sie können private Daten enthalten.
+///
+/// Unterdrückt erst, wenn [`LogUpkeep`] läuft: nur dann folgt auf jede
+/// Unterdrückung auch eine Zählmeldung. Andere Befehle schreiben unverändert
+/// alles.
+///
+/// # Concurrency
+/// `Send + Sync`. Die Sperre wird nie gehalten, während ein Ereignis entsteht.
+pub(crate) struct RepeatLog {
+    active: AtomicBool,
+    seen: Mutex<BTreeMap<u64, Repeated>>,
+}
+
+/// Das eine Gedächtnis dieses Prozesses.
+static REPEATS: RepeatLog = RepeatLog::new();
+
+impl RepeatLog {
+    // Inaktiv und leer.
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock_seen(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Repeated>> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // Ob `event` geschrieben werden soll. Läuft mitten in der Zustellung eines
+    // Ereignisses und darf deshalb selbst keines auslösen.
+    fn admit(&self, event: &tracing::Event<'_>, now: Instant) -> bool {
+        let meta = event.metadata();
+        if !self.active.load(Ordering::Relaxed)
+            || *meta.level() > tracing::Level::WARN
+            || meta.target() == REPEAT_TARGET
+        {
+            return true;
+        }
+        // Vor der Sperre: `Debug` eines Feldwerts ist fremder Code.
+        let key = event_key(event);
+        let mut seen = self.lock_seen();
+        if let Some(known) = seen.get_mut(&key) {
+            known.count = known.count.saturating_add(1);
+            known.last = now;
+            return false;
+        }
+        if seen.len() < REPEAT_KEYS_MAX {
+            seen.insert(
+                key,
+                Repeated {
+                    meta,
+                    count: 0,
+                    last: now,
+                    reported: now,
+                },
+            );
+        }
+        true
+    }
+
+    // Schreibt die fälligen Zählungen: für beendete Wiederholungen einmal zum
+    // Schluss, für anhaltende höchstens einmal je `REPEAT_REPORT_PERIOD`. Mit
+    // `all` werden alle gemeldet und vergessen.
+    fn report(&self, now: Instant, all: bool) {
+        let mut due = Vec::new();
+        self.lock_seen().retain(|_, known| {
+            let ended = all || now.saturating_duration_since(known.last) >= REPEAT_QUIET;
+            let periodic = now.saturating_duration_since(known.reported) >= REPEAT_REPORT_PERIOD;
+            if known.count > 0 && (ended || periodic) {
+                due.push((known.meta, known.count));
+                known.count = 0;
+                known.reported = now;
+            }
+            !ended
+        });
+        // Erst nach der Sperre: die Meldung läuft selbst durch den Filter.
+        for (meta, count) in due {
+            tracing::warn!(
+                target: REPEAT_TARGET,
+                origin = meta.target(),
+                line = meta.line(),
+                repeated = count,
+                "log.repeated"
+            );
+        }
+    }
+}
+
+/// Hash über Aufrufstelle, Feldnamen und Feldwerte eines Ereignisses.
+fn event_key(event: &tracing::Event<'_>) -> u64 {
+    let mut fields = FieldHasher(DefaultHasher::new());
+    event.metadata().callsite().hash(&mut fields.0);
+    event.record(&mut fields);
+    fields.0.finish()
+}
+
+/// Nimmt Feldwerte als Text in den Hash auf, ohne sie zwischenzuspeichern.
+struct FieldHasher(DefaultHasher);
+
+impl std::fmt::Write for FieldHasher {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
+
+impl tracing::field::Visit for FieldHasher {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+
+        field.name().hash(&mut self.0);
+        // `write_str` scheitert nie; ein scheiterndes `Debug` kürzt nur den Text.
+        let _ = write!(self, "{value:?}");
+        // Trennt den Wert vom nächsten Feldnamen; kommt in UTF-8 nicht vor.
+        self.0.write_u8(0xff);
+    }
+}
+
+/// `tracing`-Filter, der gleiche Warnungen und Fehler nach der ersten Zeile
+/// zurückhält (siehe [`RepeatLog`]). Gehört an den `fmt`-Layer des Prozesses.
+pub(crate) struct RepeatFilter(&'static RepeatLog);
+
+impl RepeatFilter {
+    /// Der Filter über dem Gedächtnis, das [`LogUpkeep`] im Gateway pflegt.
+    pub(crate) fn gateway() -> Self {
+        Self(&REPEATS)
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::layer::Filter<S> for RepeatFilter {
+    fn enabled(
+        &self,
+        _meta: &tracing::Metadata<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        true
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.0.admit(event, Instant::now())
+    }
+}
+
+/// Die laufende Logpflege: ein eigener Thread, den `Drop` stoppt und
+/// einsammelt.
+///
+/// # Description
+/// Der Thread `harw-log-upkeep` begrenzt sofort und dann je Periode die Logs
+/// unter `<home>/logs` und meldet fällige Zählungen von [`REPEATS`]. Der erste
+/// Durchlauf läuft im Thread, eine große Altdatei hält den Start also nicht
+/// auf. `Drop` schaltet die Unterdrückung ab und meldet alle offenen
+/// Zählungen.
+#[derive(Debug)]
+struct LogUpkeep {
+    // Fällt der Sender, endet die Warteschleife des Threads sofort.
+    stop: Option<mpsc::Sender<()>>,
+    // Der Pflege-Thread; `None` nach dem Einsammeln.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LogUpkeep {
+    // Startet den Thread und schaltet erst danach die Unterdrückung ein;
+    // `period == 0` wird auf eine Millisekunde angehoben.
+    fn start(home: PathBuf, period: Duration) -> Result<Self, std::io::Error> {
+        let (stop, stop_signal) = mpsc::channel::<()>();
+        let period = period.max(Duration::from_millis(1));
+        let thread = std::thread::Builder::new()
+            .name("harw-log-upkeep".to_owned())
+            .spawn(move || run_log_upkeep(&home, &stop_signal, period))?;
+        REPEATS.active.store(true, Ordering::Relaxed);
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+// Die Schleife der Logpflege: ein Durchlauf sofort, dann je Periode einer, bis
+// der Stopp-Sender fällt. Eine gescheiterte Begrenzung wird nur beim Wechsel
+// von gut nach gescheitert gemeldet.
+fn run_log_upkeep(home: &Path, stop_signal: &mpsc::Receiver<()>, period: Duration) {
+    let mut cap_failed = false;
+    loop {
+        let capped = crate::lifecycle::cap_home_logs(home);
+        if let Err(error) = &capped
+            && !cap_failed
+        {
+            tracing::warn!(error = ?error.kind(), "observe.log_cap.failed");
+        }
+        cap_failed = capped.is_err();
+        REPEATS.report(Instant::now(), false);
+        match stop_signal.recv_timeout(period) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+impl Drop for LogUpkeep {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        let joined = self.thread.take().map(JoinHandle::join);
+        REPEATS.active.store(false, Ordering::Relaxed);
+        REPEATS.report(Instant::now(), true);
+        if matches!(joined, Some(Err(_))) {
+            tracing::warn!("observe.log_upkeep.thread_panicked");
+        }
+    }
+}
+
 /// Verteilt jeden Messwert unverändert an mehrere Ziel-Sinks.
 ///
 /// # Description
@@ -687,8 +996,6 @@ impl OtlpClock for SystemClock {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx, some_or};
     use harw_observe::{
@@ -864,6 +1171,162 @@ mod tests {
         assert_eq!(telemetry_max_files(&cfg), None);
     }
 
+    #[test]
+    fn test_telemetry_total_is_always_bounded() {
+        let mut cfg = RetentionConfig::default();
+        assert_eq!(telemetry_max_total_bytes(&cfg), 256 * 1024 * 1024);
+        cfg.telemetry_rotated.max_bytes = Some(1_000_000);
+        assert_eq!(telemetry_max_total_bytes(&cfg), 1_000_000);
+        cfg.telemetry_rotated.enabled = Some(false);
+        assert_eq!(telemetry_max_total_bytes(&cfg), 1_000_000);
+    }
+
+    // ── Wiederholte Meldungen ───────────────────────────────────────────
+
+    /// Ereignisse, die einen Layer erreichen: Target und Wert von `repeated`.
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<(String, Option<u64>)>>>);
+
+    impl Seen {
+        fn events(&self) -> Vec<(String, Option<u64>)> {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _cx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Count(Option<u64>);
+            impl tracing::field::Visit for Count {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "repeated" {
+                        self.0 = Some(value);
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    _field: &tracing::field::Field,
+                    _value: &dyn std::fmt::Debug,
+                ) {
+                }
+            }
+            let mut count = Count(None);
+            event.record(&mut count);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((event.metadata().target().to_owned(), count.0));
+        }
+    }
+
+    // Führt `emit` unter einem Subscriber mit `RepeatFilter` über `log` aus und
+    // liefert, was durchkam.
+    fn filtered(log: &'static RepeatLog, emit: impl FnOnce()) -> Vec<(String, Option<u64>)> {
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let seen = Seen::default();
+        let subscriber =
+            tracing_subscriber::registry().with(seen.clone().with_filter(RepeatFilter(log)));
+        tracing::subscriber::with_default(subscriber, emit);
+        seen.events()
+    }
+
+    // Eine Warnung und eine Info von je einer festen Aufrufstelle.
+    fn warn_with(attempt: u64) {
+        tracing::warn!(attempt, "test.repeat");
+    }
+
+    fn info_once() {
+        tracing::info!("test.info");
+    }
+
+    #[test]
+    fn test_identical_warnings_are_written_once_and_then_counted() {
+        static LOG: RepeatLog = RepeatLog::new();
+        LOG.active.store(true, Ordering::Relaxed);
+        let events = filtered(&LOG, || {
+            for _ in 0..3 {
+                warn_with(1);
+            }
+            warn_with(2);
+            for _ in 0..3 {
+                info_once();
+            }
+            LOG.report(Instant::now(), false);
+            LOG.report(Instant::now(), true);
+            LOG.report(Instant::now(), true);
+        });
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|(target, _)| target == REPEAT_TARGET)
+            .collect();
+        assert_eq!(summaries, [&(REPEAT_TARGET.to_owned(), Some(2))]);
+        // Zwei verschiedene Warnungen, drei Infos, eine Zählung.
+        assert_eq!(events.len(), 6, "{events:?}");
+    }
+
+    #[test]
+    fn test_repeat_counts_are_reported_hourly_and_after_a_quiet_phase() {
+        static LOG: RepeatLog = RepeatLog::new();
+        LOG.active.store(true, Ordering::Relaxed);
+        let events = filtered(&LOG, || {
+            warn_with(1);
+            warn_with(1);
+            let start = Instant::now();
+            // Noch nicht fällig.
+            LOG.report(start, false);
+            // Beendet: gemeldet und vergessen, die nächste erscheint voll.
+            LOG.report(start + REPEAT_QUIET, false);
+            warn_with(1);
+            warn_with(1);
+            // Hält an: gemeldet, aber weiter unterdrückt.
+            let later = start + REPEAT_REPORT_PERIOD + Duration::from_secs(60);
+            for known in LOG.lock_seen().values_mut() {
+                known.last = later;
+            }
+            LOG.report(later, false);
+            warn_with(1);
+        });
+        let counts: Vec<_> = events.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, [None, Some(1), None, Some(1)]);
+    }
+
+    #[test]
+    fn test_inactive_repeat_log_passes_everything() {
+        static LOG: RepeatLog = RepeatLog::new();
+        let events = filtered(&LOG, || {
+            for _ in 0..3 {
+                warn_with(1);
+            }
+            LOG.report(Instant::now(), true);
+        });
+        assert_eq!(events.len(), 3, "{events:?}");
+    }
+
+    #[test]
+    fn test_log_upkeep_caps_logs_off_the_start_path_and_stops_on_drop() -> TestResult {
+        let home = tempfile::tempdir()
+            .map_err(|error| TestError::Unexpected(format!("tempdir: {error}")))?;
+        let logs = harw_home::paths::logs_dir(home.path());
+        std::fs::create_dir_all(&logs).map_err(ctx("create logs"))?;
+        let log = logs.join("work-driver.log");
+        let file = std::fs::File::create(&log).map_err(ctx("create log"))?;
+        file.set_len(9 * 1024 * 1024).map_err(ctx("grow log"))?;
+
+        // Der erste Durchlauf läuft sofort; `Drop` wartet ihn ab.
+        drop(
+            LogUpkeep::start(home.path().to_path_buf(), Duration::from_secs(3600))
+                .map_err(ctx("start upkeep"))?,
+        );
+        assert_eq!(std::fs::metadata(&log).map_err(ctx("log size"))?.len(), 0);
+        assert!(logs.join("work-driver.log.1").exists());
+        Ok(())
+    }
+
     // ── Kompositionstest: DoD-Null-Serien und Produzenten-Handle ────────
 
     /// Ein beobachteter Messpunkt eines Ziels: Name, `partition`-Label
@@ -877,14 +1340,15 @@ mod tests {
 
     /// Die sieben erwarteten Null-Serien der Dispatch-Rolle (Name,
     /// Partition), unabhängig von der Registry von Hand aufgezählt (5 Namen,
-    /// `breaker_trips_total` × 3).
-    const EXPECTED_ZERO_SERIES: [(&str, Option<&str>); 7] = [
+    /// `breaker_trips_total` × 4).
+    const EXPECTED_ZERO_SERIES: [(&str, Option<&str>); 8] = [
         ("dod_triage_verdicts_total", None),
         ("human_overrides_total", None),
         ("unbound_verdict_total", None),
         ("breaker_trips_total", Some("uid")),
         ("breaker_trips_total", Some("cgroup")),
         ("breaker_trips_total", Some("sensor")),
+        ("breaker_trips_total", Some("combined")),
         ("untriaged_backlog", None),
     ];
 
@@ -1419,6 +1883,42 @@ mod tests {
         assert!(std::error::Error::source(&error).is_some());
         let message = String::from(error);
         assert!(message.starts_with("OTLP-Endpunkt https://collector.example/v1/metrics: "));
+        Ok(())
+    }
+
+    #[test]
+    fn test_printable_endpoint_hides_credentials_and_query() {
+        for (endpoint, shown) in [
+            (
+                "http://127.0.0.1:4318/v1/metrics",
+                "http://127.0.0.1:4318/v1/metrics",
+            ),
+            (
+                "https://user:pw@host/v1/metrics?key=x#y",
+                "https://host/v1/metrics",
+            ),
+            ("http://user:p/w@host/v1", "http://host/v1"),
+            ("user:pw@host", "host"),
+        ] {
+            assert_eq!(printable_endpoint(endpoint), shown);
+        }
+    }
+
+    #[test]
+    fn test_build_rejects_remote_plaintext_otlp() -> TestResult {
+        let home = tempfile::tempdir()
+            .map_err(|error| TestError::Unexpected(format!("tempdir: {error}")))?;
+        let args = TelemetryArgs {
+            metrics_prometheus_port: None,
+            metrics_otlp_endpoint: Some("http://collector.example/v1/metrics".to_owned()),
+        };
+        let Err(error) = build(home.path(), &args, &RetentionConfig::default()) else {
+            return Err(TestError::Unexpected(
+                "a plaintext OTLP endpoint outside loopback must fail the build".to_owned(),
+            ));
+        };
+        assert!(matches!(error, TelemetryBuildError::Otlp { .. }));
+        assert!(error.to_string().contains("loopback"), "{error}");
         Ok(())
     }
 

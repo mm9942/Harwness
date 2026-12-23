@@ -94,9 +94,23 @@ impl ConfigTrustReport {
 /// Die Fehlertexte übernehmen nur `Display` der Fach-Fehler; diese nennen
 /// Pfade, Feld- und Referenznamen, aber keine Geheimnis-**Werte**
 /// (`harw-config/src/error.rs`: `PlaintextSecret` trägt nur `file`/`field`,
-/// `InvalidSecretRef`/`UnresolvedRef` nur die Referenz-Zeichenkette).
+/// `InvalidSecretRef` nur einen festen Grund, `UnresolvedRef` nur die
+/// Referenz-Zeichenkette).
 pub fn load_config(spec: &RuntimeSpec) -> RuntimeResult<(ResolvedConfig, ConfigTrustReport)> {
     load_config_with_agents(spec).map(|(config, _agents, trust)| (config, trust))
+}
+
+/// Loads configuration for a profile the caller already selected. Both
+/// profile configuration and profile-scoped project settings use that name.
+///
+/// # Errors
+/// The same discovery, trust and validation errors as [`load_config`].
+pub fn load_config_for_profile(
+    spec: &RuntimeSpec,
+    profile: &str,
+) -> RuntimeResult<(ResolvedConfig, ConfigTrustReport)> {
+    load_config_with_agents_for_profile(spec, profile)
+        .map(|(config, _agents, trust)| (config, trust))
 }
 
 /// Wie [`load_config`], liefert aber zusätzlich die gesenkten
@@ -118,8 +132,16 @@ pub fn load_config(spec: &RuntimeSpec) -> RuntimeResult<(ResolvedConfig, ConfigT
 pub fn load_config_with_agents(
     spec: &RuntimeSpec,
 ) -> RuntimeResult<(ResolvedConfig, ConfigAgents, ConfigTrustReport)> {
-    let report =
-        harw_home::config_layers_report_at(&spec.home, &spec.cwd).map_err(map_home_error)?;
+    let profile = active_profile_name(&spec.home);
+    load_config_with_agents_for_profile(spec, &profile)
+}
+
+fn load_config_with_agents_for_profile(
+    spec: &RuntimeSpec,
+    profile: &str,
+) -> RuntimeResult<(ResolvedConfig, ConfigAgents, ConfigTrustReport)> {
+    let report = harw_home::paths::config_layers_report_at_profile(&spec.home, profile, &spec.cwd)
+        .map_err(map_home_error)?;
     let LayerReport {
         mut layers,
         untrusted_repo,
@@ -143,14 +165,13 @@ pub fn load_config_with_agents(
     // Repo-Layer in die vertrauenswürdige Präzedenzkette. Der Loader wählt
     // dort `settings.toml`; fehlt diese Datei, bleibt `config.toml` der
     // rückwärtskompatible Fallback.
-    let profile = active_profile_name(&spec.home);
     let markers = base_config
         .harness
         .project_root_markers
         .clone()
         .unwrap_or_default();
     let project = discover_project(&spec.cwd, &markers).map_err(map_home_error)?;
-    let settings_dir = project_settings_dir(&spec.home, &profile, &project_key(&project.root))
+    let settings_dir = project_settings_dir(&spec.home, profile, &project_key(&project.root))
         .map_err(map_home_error)?;
     let settings_path = settings_dir.join("settings.toml");
     if settings_path.is_file() || settings_dir.join("config.toml").is_file() {
@@ -248,13 +269,20 @@ pub fn load_config_embedded_with_agents(
                 instructions: (!ir.instructions.text.is_empty())
                     .then(|| ir.instructions.text.clone()),
                 delegation_targets: ir.spawn.delegation_targets.clone(),
+                // The least trusted origin until the caller states a better one.
+                origin: harw_registry_defaults::config_agents::AgentOrigin::Run,
             },
         );
     }
 
     config.harness.active_agent_definition = Some(embedded.root_id().to_owned());
 
-    if let Some(models) = embedded.root_ir().models.as_ref() {
+    if let Some(models) = embedded
+        .root_ir()
+        .models
+        .as_ref()
+        .filter(|_| embedded.worker_model().is_none())
+    {
         if let Some(provider) = models.provider.clone() {
             config.harness.default_provider = Some(provider);
         }
@@ -838,6 +866,11 @@ required_env = ["EMBEDDED_TEST_MISSING_VAR"]
             .ok_or(TestError::Missing("agent_irs[root]"))?;
         assert_eq!(ir.specialization, "embedded-cfg");
         assert!(agents.executable_agents.contains_key(&root_id));
+        let meta = agents
+            .agent_definition_meta
+            .get(&root_id)
+            .ok_or(TestError::Missing("agent_definition_meta[root]"))?;
+        assert_eq!(meta.origin, harw_registry_defaults::AgentOrigin::Run);
         Ok(())
     }
 

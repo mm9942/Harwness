@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -43,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -89,6 +91,8 @@ internal fun ApiImageEditDialog(
     dialogProperties: DialogProperties = DialogProperties(),
 ) {
     val context = LocalContext.current.applicationContext
+    // The application context lacks the in-app language; read text from the activity resources.
+    val resources = LocalContext.current.resources
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val isCurrent by rememberUpdatedState(isCurrentChat)
@@ -151,7 +155,7 @@ internal fun ApiImageEditDialog(
             throw error
         } catch (_: Exception) {
             choices = emptyList()
-            notice = "Die konfigurierten Bildbearbeitungsrouten konnten nicht gelesen werden."
+            notice = resources.getString(R.string.vision_dialog_edit_routes_failed)
         } finally {
             unownedStore?.destroy()
         }
@@ -182,7 +186,7 @@ internal fun ApiImageEditDialog(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
-                    notice = "Speichern fehlgeschlagen. Die gewählte Datei kann unvollständig sein."
+                    notice = resources.getString(R.string.vision_dialog_edit_export_failed)
                 } finally {
                     png.fill(0)
                     phase = EditPhase.Ready
@@ -236,7 +240,7 @@ internal fun ApiImageEditDialog(
                 }
                 if (!isCurrent()) return@launch
                 if (ready == null) {
-                    notice = "Dieses Foto konnte nicht als begrenztes PNG vorbereitet werden."
+                    notice = resources.getString(R.string.vision_dialog_edit_prepare_png_failed)
                 } else {
                     preview = ready
                     unowned = null
@@ -245,7 +249,7 @@ internal fun ApiImageEditDialog(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                notice = editFailure(error, "Die Bildvorschau konnte nicht vorbereitet werden.")
+                notice = editFailure(resources, error, resources.getString(R.string.vision_dialog_edit_preview_failed))
             } finally {
                 unowned?.destroy()
                 unownedBitmap?.recycle()
@@ -277,7 +281,7 @@ internal fun ApiImageEditDialog(
                 }
                 if (isCurrent()) {
                     result = decoded
-                    if (decoded == null) notice = "Das gelieferte Bild konnte nicht angezeigt werden."
+                    if (decoded == null) notice = resources.getString(R.string.vision_dialog_edit_result_unshowable)
                     else {
                         unownedAsset = null
                         unownedDecoded = null
@@ -286,7 +290,9 @@ internal fun ApiImageEditDialog(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                notice = editFailure(error, "Bildbearbeitung wurde nicht abgeschlossen. Harw sendet nichts erneut.")
+                notice = editFailure(
+                    resources, error, resources.getString(R.string.vision_dialog_edit_incomplete),
+                )
             } finally {
                 unownedDecoded?.bitmap?.recycle()
                 unownedAsset?.png?.fill(0)
@@ -318,15 +324,15 @@ internal fun ApiImageEditDialog(
             } catch (error: CancellationException) {
                 throw error
             } catch (_: MobileException.Ambiguous) {
-                notice = "Der Speicherstand ist unklar. Lade die Library neu. Harw wiederholt das Speichern nicht."
+                notice = resources.getString(R.string.vision_dialog_edit_save_state_unclear)
             } catch (error: PrivateLibraryException) {
                 notice = when (error.issue) {
-                    PrivateLibraryIssue.Interrupted -> "Der Speicherstand ist unklar. Öffne die private Library erneut. Harw wiederholt das Speichern nicht."
-                    PrivateLibraryIssue.Full -> "Die private Library ist voll. Harw wiederholt das Speichern nicht."
-                    else -> "Speichern fehlgeschlagen oder die private Library wurde geändert oder gesperrt. Harw wiederholt es nicht."
+                    PrivateLibraryIssue.Interrupted -> resources.getString(R.string.vision_dialog_edit_save_private_unclear)
+                    PrivateLibraryIssue.Full -> resources.getString(R.string.vision_dialog_edit_save_private_full)
+                    else -> resources.getString(R.string.vision_dialog_edit_save_private_failed)
                 }
             } catch (_: Exception) {
-                notice = "Speichern fehlgeschlagen oder die gewählte Library wurde geändert. Harw wiederholt es nicht."
+                notice = resources.getString(R.string.vision_dialog_edit_save_failed)
             } finally {
                 jpeg?.fill(0)
                 phase = EditPhase.Ready
@@ -337,7 +343,7 @@ internal fun ApiImageEditDialog(
     AlertDialog(
         onDismissRequest = ::close,
         properties = dialogProperties,
-        title = { Text("Bild bearbeiten") },
+        title = { Text(stringResource(R.string.vision_dialog_edit_title)) },
         text = {
             Column(
                 Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
@@ -347,65 +353,67 @@ internal fun ApiImageEditDialog(
                 val review = preview
                 when {
                     edited != null -> {
-                        Text("Bearbeitetes Bild", style = MaterialTheme.typography.titleSmall)
-                        EditBitmap(edited.bitmap, "Bearbeitetes Bild")
-                        Text("1024 × 1024 · PNG · neues Ergebnis. Das Original wurde nicht geändert.")
+                        Text(stringResource(R.string.vision_dialog_edit_result), style = MaterialTheme.typography.titleSmall)
+                        EditBitmap(edited.bitmap, stringResource(R.string.vision_dialog_edit_result))
+                        Text(stringResource(R.string.vision_dialog_edit_result_info))
                         Text(
-                            "Quelle der Bearbeitung: ${edited.route.routeId} · ${edited.route.modelId} · BLAKE3 ${edited.asset.contentDigest.take(16)}…",
+                            stringResource(
+                                R.string.vision_dialog_edit_result_source,
+                                edited.route.routeId, edited.route.modelId, edited.asset.contentDigest.take(16),
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        Text("Das Bild bleibt in dieser Vorschau, wenn du es nicht ausdrücklich speicherst.")
+                        Text(stringResource(R.string.vision_dialog_edit_result_unsaved))
                         if (library == null) {
                             TextButton(enabled = idle, onClick = {
                                 try {
-                                    export?.launch("harw-bild.png")
+                                    export?.launch(resources.getString(R.string.vision_dialog_edit_export_filename))
                                 } catch (_: Exception) {
-                                    notice = "Android konnte keinen Speicherort öffnen."
+                                    notice = resources.getString(R.string.vision_dialog_edit_export_no_location)
                                 }
-                            }) { Text("PNG speichern unter …") }
-                            if (saved) Text("PNG gespeichert.")
+                            }) { Text(stringResource(R.string.vision_dialog_edit_export_png)) }
+                            if (saved) Text(stringResource(R.string.vision_dialog_edit_png_saved))
                         } else {
                             TextButton(enabled = idle && !librarySaveStarted && isCurrent(), onClick = {
                                 confirmLibrarySave = true
                             }) {
-                                Text(if (destination == LibraryImageEditDestination.PrivateDevice)
-                                    "Als neues Bild privat speichern" else "Als neues Bild in Cloud Library speichern")
+                                Text(stringResource(if (destination == LibraryImageEditDestination.PrivateDevice)
+                                    R.string.vision_dialog_edit_save_new_private
+                                else R.string.vision_dialog_edit_save_new_cloud))
                             }
-                            if (saved) Text(if (destination == LibraryImageEditDestination.PrivateDevice)
-                                "Die Kopie wurde verschlüsselt in dieser privaten Geräte-Library gespeichert."
-                            else "Neu gespeichert. Wähle die Kopie bei Bedarf im Chat aus der gleichen Cloud Library.")
+                            if (saved) Text(stringResource(if (destination == LibraryImageEditDestination.PrivateDevice)
+                                R.string.vision_dialog_edit_saved_private
+                            else R.string.vision_dialog_edit_saved_cloud))
                         }
                     }
                     review != null -> {
-                        Text("Genau dieses Bild wird gesendet.", style = MaterialTheme.typography.titleSmall)
-                        EditBitmap(review.bitmap, "Vorschau des Bilds, das gesendet wird")
-                        Text("Auftrag: ${review.instruction}")
-                        Text("Anbieter: ${review.route.routeId} · ${review.route.modelId}")
+                        Text(stringResource(R.string.vision_dialog_edit_review_heading), style = MaterialTheme.typography.titleSmall)
+                        EditBitmap(review.bitmap, stringResource(R.string.vision_dialog_edit_review_preview_description))
+                        Text(stringResource(R.string.vision_dialog_edit_review_instruction, review.instruction))
+                        Text(stringResource(R.string.vision_dialog_edit_review_provider, review.route.routeId, review.route.modelId))
                         Text(review.route.endpoint, style = MaterialTheme.typography.bodySmall)
                         Text(when (destination) {
-                            null -> "Nur das Bild und dieser Auftrag gehen über den Provider dieses Geräts an den gewählten Anbieter. Weder Chatinhalte noch Library- oder Gateway-Zugangsdaten werden verwendet."
-                            LibraryImageEditDestination.PrivateDevice -> "Bei deiner Bestätigung verlassen nur dieses private Bild und der Auftrag das Gerät über den oben genannten API-Anbieter. Es werden weder PIN, Vault-Schlüssel, andere Bilder noch Chatinhalte geteilt. Harw lädt nichts in eine Cloud Library."
-                            is LibraryImageEditDestination.Cloud -> "Nur dieses zuvor aus deiner Cloud Library geladene Bild und der Auftrag gehen über den API-Schlüssel dieses Geräts an den Anbieter. Keine Chatinhalte, weiteren Library-Bilder oder Gateway-Zugangsdaten werden gesendet."
+                            null -> stringResource(R.string.vision_dialog_edit_review_scope_device)
+                            LibraryImageEditDestination.PrivateDevice -> stringResource(R.string.vision_dialog_edit_review_scope_private)
+                            is LibraryImageEditDestination.Cloud -> stringResource(R.string.vision_dialog_edit_review_scope_cloud)
                         })
-                        Text("Die Anfrage kann Kosten verursachen. Stoppen holt bereits übertragene Daten nicht zurück.")
+                        Text(stringResource(R.string.vision_dialog_edit_review_cost))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = syncApproved, enabled = idle && !attempted,
                                 onCheckedChange = { syncApproved = it })
-                            Text("Eine synchrone Einzelanfrage ohne Streaming bestätigen")
+                            Text(stringResource(R.string.vision_dialog_edit_review_confirm_sync))
                         }
                     }
-                    attempted -> Text("Keine automatische Wiederholung und kein Ersatzanbieter.")
-                    choices == null -> Text("Bildbearbeitungsrouten werden geprüft …")
-                    choices.isNullOrEmpty() -> Text(
-                        "Kein passender Anbieter. Hinterlege auf diesem Gerät einen offiziellen OpenAI-API-Schlüssel und füge gpt-image-1.5 zu dessen Modellen hinzu. Diese Funktion nutzt keine benutzerdefinierten Anbieter-Header.",
-                    )
+                    attempted -> Text(stringResource(R.string.vision_dialog_edit_no_retry))
+                    choices == null -> Text(stringResource(R.string.vision_dialog_edit_routes_checking))
+                    choices.isNullOrEmpty() -> Text(stringResource(R.string.vision_dialog_edit_no_provider))
                     else -> {
                         Text(when (destination) {
-                            null -> "Wähle eine eingerichtete API-Route und genau ein Foto."
+                            null -> stringResource(R.string.vision_dialog_edit_intro_device)
                             LibraryImageEditDestination.PrivateDevice ->
-                                "Quelle: ${library?.label}. Die Vorschau entsteht in der entsperrten Geräte-Library. Zum Anbieter geht das Bild erst nach deiner gesonderten Bestätigung."
+                                stringResource(R.string.vision_dialog_edit_intro_private, library?.label.orEmpty())
                             is LibraryImageEditDestination.Cloud ->
-                                "Quelle: ${library?.label}. Erst wird das gewählte Bild vom Gateway für die Vorschau geladen. Zum Anbieter geht es erst nach deiner gesonderten Bestätigung."
+                                stringResource(R.string.vision_dialog_edit_intro_cloud, library?.label.orEmpty())
                         })
                         Column(Modifier.selectableGroup()) {
                             choices.orEmpty().forEach { option ->
@@ -431,10 +439,11 @@ internal fun ApiImageEditDialog(
                             try {
                                 picker?.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             } catch (_: Exception) {
-                                notice = "Die Android-Fotoauswahl konnte nicht geöffnet werden."
+                                notice = resources.getString(R.string.vision_dialog_edit_picker_failed)
                             }
-                        }) { Text(if (source == null) "Foto auswählen" else "Anderes Foto auswählen") }
-                        if (source != null) Text("1 Foto ausgewählt.")
+                        }) { Text(stringResource(if (source == null) R.string.vision_dialog_edit_pick_photo
+                            else R.string.vision_dialog_edit_pick_other_photo)) }
+                        if (source != null) Text(stringResource(R.string.vision_dialog_edit_photo_selected))
                         OutlinedTextField(
                             value = instruction,
                             onValueChange = {
@@ -445,19 +454,19 @@ internal fun ApiImageEditDialog(
                             },
                             enabled = idle,
                             maxLines = 5,
-                            label = { Text("Was soll im Bild geändert werden?") },
+                            label = { Text(stringResource(R.string.vision_dialog_edit_instruction_label)) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
                 if (!idle || choices == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                 when (phase) {
-                    EditPhase.Preparing -> Text("Vorschau wird nur auf diesem Gerät vorbereitet …")
-                    EditPhase.Sending -> Text("Bearbeitung läuft beim gewählten Anbieter …")
+                    EditPhase.Preparing -> Text(stringResource(R.string.vision_dialog_edit_preparing))
+                    EditPhase.Sending -> Text(stringResource(R.string.vision_dialog_edit_sending))
                     EditPhase.Saving -> Text(when (destination) {
-                        null -> "PNG wird am gewählten Ort gespeichert …"
-                        LibraryImageEditDestination.PrivateDevice -> "Die neue Bildkopie wird auf diesem Gerät verschlüsselt gespeichert …"
-                        is LibraryImageEditDestination.Cloud -> "Die neue Bildkopie wird in dieser Cloud Library gespeichert …"
+                        null -> stringResource(R.string.vision_dialog_edit_saving_png)
+                        LibraryImageEditDestination.PrivateDevice -> stringResource(R.string.vision_dialog_edit_saving_private)
+                        is LibraryImageEditDestination.Cloud -> stringResource(R.string.vision_dialog_edit_saving_cloud)
                     })
                     EditPhase.Ready -> Unit
                 }
@@ -466,15 +475,15 @@ internal fun ApiImageEditDialog(
         },
         confirmButton = {
             when {
-                phase == EditPhase.Sending -> TextButton(onClick = ::close) { Text("Stoppen") }
+                phase == EditPhase.Sending -> TextButton(onClick = ::close) { Text(stringResource(R.string.overview_stop)) }
                 preview != null && !attempted -> TextButton(
                     enabled = idle && syncApproved,
                     onClick = ::send,
-                ) { Text("Bild und Auftrag einmal senden") }
+                ) { Text(stringResource(R.string.vision_dialog_edit_send_once)) }
                 !attempted && !choices.isNullOrEmpty() -> TextButton(
                     enabled = idle && (source != null || library != null) && choice != null && instruction.isNotBlank(),
                     onClick = ::review,
-                ) { Text("Vorschau prüfen") }
+                ) { Text(stringResource(R.string.vision_dialog_edit_check_preview)) }
             }
         },
         dismissButton = {
@@ -482,9 +491,9 @@ internal fun ApiImageEditDialog(
                 TextButton(onClick = {
                     preview = null
                     syncApproved = false
-                }) { Text("Zur Auswahl") }
+                }) { Text(stringResource(R.string.vision_dialog_edit_back_to_selection)) }
             } else {
-                TextButton(onClick = ::close, enabled = phase != EditPhase.Saving) { Text("Schließen") }
+                TextButton(onClick = ::close, enabled = phase != EditPhase.Saving) { Text(stringResource(R.string.review_close)) }
             }
         },
     )
@@ -492,22 +501,23 @@ internal fun ApiImageEditDialog(
         onDismissRequest = { confirmLibrarySave = false },
         properties = dialogProperties,
         title = { Text(when (destination) {
-            LibraryImageEditDestination.PrivateDevice -> "Neue Bildkopie privat speichern?"
-            is LibraryImageEditDestination.Cloud -> "Neue Bildkopie an ${destination.gateway} senden?"
+            LibraryImageEditDestination.PrivateDevice -> stringResource(R.string.vision_dialog_edit_confirm_title_private)
+            is LibraryImageEditDestination.Cloud -> stringResource(R.string.vision_dialog_edit_confirm_title_cloud, destination.gateway)
         }) },
         text = { Text(when (destination) {
             LibraryImageEditDestination.PrivateDevice ->
-                "Die bearbeitete Kopie wird als JPEG (ohne Transparenz, bei Bedarf verkleinert) getrennt vom Original in dieser Geräte-Library verschlüsselt gespeichert. Beim Speichern wird nichts ins Netz oder an einen Chat gesendet."
+                stringResource(R.string.vision_dialog_edit_confirm_body_private)
             is LibraryImageEditDestination.Cloud ->
-                "Die bearbeitete Kopie wird als JPEG (ohne Transparenz, bei Bedarf verkleinert) getrennt vom Original verschlüsselt in dieser Cloud Library gespeichert. Kein Chat wird gesendet."
+                stringResource(R.string.vision_dialog_edit_confirm_body_cloud)
         }) },
         confirmButton = {
             TextButton(enabled = idle && isCurrent(), onClick = ::saveToLibrary) {
-                Text(if (destination == LibraryImageEditDestination.PrivateDevice)
-                    "Verschlüsselt speichern" else "Kopie an Gateway senden")
+                Text(stringResource(if (destination == LibraryImageEditDestination.PrivateDevice)
+                    R.string.vision_dialog_edit_confirm_save_private
+                else R.string.vision_dialog_edit_confirm_send_cloud))
             }
         },
-        dismissButton = { TextButton(onClick = { confirmLibrarySave = false }) { Text("Abbrechen") } },
+        dismissButton = { TextButton(onClick = { confirmLibrarySave = false }) { Text(stringResource(R.string.cloud_files_cancel)) } },
     )
 }
 
@@ -517,16 +527,16 @@ private fun EditBitmap(bitmap: Bitmap, description: String) {
     Image(image, description, Modifier.fillMaxWidth().heightIn(max = 220.dp), contentScale = ContentScale.Fit)
 }
 
-private fun editFailure(error: Exception, fallback: String): String = when (error) {
+private fun editFailure(resources: Resources, error: Exception, fallback: String): String = when (error) {
     is MobileException.Session -> error.detail
-    is MobileException.Busy -> "Die Quelle wurde geändert oder ist belegt. Wähle das Bild erneut. Harw sendet nichts erneut."
+    is MobileException.Busy -> resources.getString(R.string.vision_dialog_edit_source_busy)
     is PrivateLibraryException -> when (error.issue) {
-        PrivateLibraryIssue.Locked -> "Die private Library ist gesperrt. Harw sendet nichts erneut."
+        PrivateLibraryIssue.Locked -> resources.getString(R.string.vision_dialog_edit_private_locked)
         PrivateLibraryIssue.Changed, PrivateLibraryIssue.Interrupted ->
-            "Die private Library wurde geändert oder unterbrochen. Wähle das Bild erneut."
+            resources.getString(R.string.vision_dialog_edit_private_changed)
         else -> fallback
     }
-    is MobileException.Disconnected -> "Die Bearbeitung wurde unterbrochen. Harw sendet nichts erneut."
+    is MobileException.Disconnected -> resources.getString(R.string.vision_dialog_edit_interrupted)
     else -> fallback
 }
 

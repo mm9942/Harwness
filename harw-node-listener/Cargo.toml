@@ -8,7 +8,25 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+onion-internal-probe = ["dep:harw-onion", "dep:serde_json", "dep:aws-lc-rs"]
+onion-child-info-broker = ["onion-internal-probe", "dep:chacha20poly1305", "dep:getrandom", "dep:serde"]
+onion-rollover = ["onion-files", "dep:aws-lc-rs", "dep:serde_json"]
+live-onion-terminal-rollover = ["live-onion-rollover", "onion-terminal", "harw-session-remote/terminal"]
+live-onion-operator-rollover = ["live-onion-terminal-rollover", "onion-operator-command", "harw-session-remote/operator-command"]
+live-onion-rollover = ["onion-rollover", "harw-onion/service", "harw-session-remote/onion"]
+live-onion-files = ["onion-files", "harw-onion/service", "harw-session-remote/onion"]
+onion-files = ["dep:harw-onion", "dep:harw-cloud-files", "dep:getrandom", "harw-session-host/onion-files", "harw-session-ws/private-payload-logs"]
+onion-terminal = ["harw-session-ws/terminal-wire", "dep:harw-onion", "dep:harw-terminal", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
+onion-operator-command = ["dep:harw-onion", "harw-terminal/operator-command", "harw-session-ws/terminal-wire", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
+read-only-workspace-tools = ["harw-session-host/read-only-workspace-tools"]
+# The independent Chat publisher uses StreamIntake::serve_onion on the Client plane.
+live-onion-internal = ["onion-internal", "onion-internal-probe", "onion-files", "harw-onion/service", "harw-session-remote/onion"]
+onion-internal = ["harw-session-ws/private-payload-logs", "dep:harw-onion", "dep:serde_json"]
+
 [dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+harw-onion = { path = "../harw-onion", optional = true }
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
 harw-fsutil = { path = "../harw-fsutil" }
@@ -23,8 +41,22 @@ bytes = "1"
 tower-service = "0.3"
 thiserror = "2"
 tracing = { workspace = true }
+serde_json = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+chacha20poly1305 = { version = "0.11.0", optional = true }
+getrandom = { version = "0.4.3", features = ["std"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+harw-cloud-files = { path = "../harw-cloud-files", optional = true }
+harw-terminal = { path = "../harw-terminal", optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
+harw-session-store = { path = "../harw-session-store" }
+harw-session-remote = { path = "../harw-session-remote" }
+harw-sealed-files = { path = "../harw-sealed-files" }
 # Test-only ML-DSA-65 signer for the stream-intake tests (same pin as harw-node-transport).
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 tempfile = { workspace = true }

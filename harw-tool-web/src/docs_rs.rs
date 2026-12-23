@@ -302,6 +302,7 @@ pub fn truncate_with_hint(text: &str, max_chars: usize) -> (String, bool) {
 #[harw_macros::tool(
     name = "web.docs_rs",
     description = "Holt die offizielle Dokumentation einer Crate von docs.rs als Markdown.",
+    model_description = "Fetches a crate's docs.rs page as Markdown (version default latest, optional item_path). Invalid names or paths are refused; long pages are cut at 20000 chars. Read-only, needs network access.",
     permission = "network_access",
     parallel_safe
 )]

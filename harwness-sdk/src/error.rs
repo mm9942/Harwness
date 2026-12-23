@@ -60,6 +60,27 @@ pub enum SdkError {
         /// Die angefragte Sitzungskennung.
         id: String,
     },
+    /// An authenticated node connection attempt failed.
+    #[cfg(feature = "remote")]
+    RemoteConnect(crate::RemoteConnectError),
+    /// An opted-in Onion rollover could not establish its exact durable route.
+    #[cfg(feature = "onion")]
+    Rollover(crate::RolloverFailure),
+    /// An operation or stream on an authenticated session connection failed.
+    #[cfg(feature = "remote")]
+    RemoteCall(crate::RemoteCallErrorKind),
+    /// The host acknowledged a new session, then attaching to it failed.
+    #[cfg(feature = "remote")]
+    #[non_exhaustive]
+    RemoteAttachAfterCreate {
+        /// The session the host created.
+        session: crate::RemoteSessionRef,
+        /// Why the follow-up attach failed.
+        kind: crate::RemoteCallErrorKind,
+    },
+    /// The session reference belongs to a different connected client.
+    #[cfg(feature = "remote")]
+    ForeignSessionSource,
     /// Der Turn konnte nicht ausgeführt werden (Kernfehler, nicht ein
     /// regulärer Ausgang wie Abbruch oder Ablehnung — die meldet
     /// [`crate::TurnReport::status`]).
@@ -75,6 +96,11 @@ pub enum SdkError {
 }
 
 impl SdkError {
+    #[cfg(feature = "onion")]
+    pub(crate) fn from_rollover(error: harw_session_remote::rollover::RolloverError) -> Self {
+        Self::Rollover(error.into())
+    }
+
     /// Baut [`SdkError::InvalidInput`].
     pub(crate) fn invalid(field: &'static str, reason: impl Into<String>) -> Self {
         Self::InvalidInput {
@@ -125,6 +151,25 @@ impl fmt::Display for SdkError {
             Self::Session { detail } => write!(f, "harwness-sdk: session error: {detail}"),
             Self::SessionNotFound { id } => {
                 write!(f, "harwness-sdk: no stored session with id '{id}'")
+            }
+            #[cfg(feature = "remote")]
+            Self::RemoteConnect(error) => {
+                write!(f, "harwness-sdk: remote connection failed: {error}")
+            }
+            #[cfg(feature = "onion")]
+            Self::Rollover(error) => write!(f, "harwness-sdk: Onion rollover failed: {error}"),
+            #[cfg(feature = "remote")]
+            Self::RemoteCall(kind) => write!(f, "harwness-sdk: remote session failed: {kind:?}"),
+            #[cfg(feature = "remote")]
+            Self::RemoteAttachAfterCreate { kind, .. } => {
+                write!(
+                    f,
+                    "harwness-sdk: session created but attach failed: {kind:?}"
+                )
+            }
+            #[cfg(feature = "remote")]
+            Self::ForeignSessionSource => {
+                f.write_str("harwness-sdk: session reference belongs to another remote client")
             }
             Self::Turn { detail } => write!(f, "harwness-sdk: turn error: {detail}"),
             Self::Approval { detail } => write!(f, "harwness-sdk: approval error: {detail}"),

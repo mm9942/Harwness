@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_transcript_title">Ohne Verbindung lesen</string>
+    <string name="uia_transcript_explain">Speichert die neuesten Nachrichten verschlüsselt auf diesem Telefon. Sie sind höchstens 7 Tage lesbar.</string>
+    <string name="uia_transcript_failed">Die Einstellung konnte nicht gespeichert werden.</string>
+    <string name="uia_transcript_stale">Gespeicherte Kopie, nicht aktuell</string>
+    <string name="uia_transcript_confirmed">Zuletzt bestätigt: %1$s</string>
+    <string name="uia_transcript_note">Es besteht keine Verbindung zum Assistenten. Hier kannst du nur lesen. Dateien und Angaben zu Werkzeugen sind nicht gespeichert.</string>
+    <string name="uia_transcript_delete">Ausschalten und Kopie löschen</string>
+</resources>

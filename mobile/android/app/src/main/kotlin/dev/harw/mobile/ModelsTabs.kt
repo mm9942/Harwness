@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -8,11 +9,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import uniffi.harw_mobile_ffi.ProviderStore
 
-internal enum class ModelsTab(val label: String) {
-    Local("Lokal"),
-    Cloud("Cloud"),
+internal enum class ModelsTab(@StringRes val labelRes: Int) {
+    Local(R.string.models_screen_tab_local),
+    Cloud(R.string.models_screen_tab_cloud),
 }
 
 /**
@@ -34,7 +36,7 @@ internal fun ModelsAndProviders(
     val tabs: @Composable () -> Unit = {
         TabRow(selectedTabIndex = tab.ordinal) {
             ModelsTab.entries.forEach { t ->
-                Tab(selected = tab == t, onClick = { tab = t }, text = { Text(t.label) })
+                Tab(selected = tab == t, onClick = { tab = t }, text = { Text(stringResource(t.labelRes)) })
             }
         }
     }

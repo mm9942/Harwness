@@ -24,7 +24,9 @@ use tempfile::TempDir;
 
 use super::attempt::{AttemptRecord, attempt_id_for};
 use super::capture::OutputCapture;
-use super::executor::AttemptContext;
+use super::executor::{
+    AttemptContext, AttemptPreparation, AttemptRun, Executor, Probe, StartedAttempt,
+};
 use super::linux::{LinuxExecutor, LinuxExecutorOptions};
 use super::runner::{
     Coordinator, CoordinatorConfig, JobHandle, JobResult, RecoveryDecision, retry_attempt_id,
@@ -268,6 +270,25 @@ async fn echo_succeeds_and_is_recorded() -> TestResult {
     let attempt = read_attempt(store, attempt_id.as_str())?.ok_or(TestError::Missing("attempt"))?;
     assert_eq!(attempt.state, LifecycleState::Succeeded);
     assert!(attempt.identity.is_some(), "identity was persisted");
+    let stored = store.load_job(&job_id).map_err(ctx("completed record"))?;
+    assert!(attempt.matches_completion(&stored, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed.lease_epoch += 1;
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed.job.state = JobState::Failed;
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let mut changed = stored.clone();
+    changed
+        .completion
+        .as_mut()
+        .ok_or(TestError::Missing("completion"))?
+        .outcome = JobOutcome::Succeeded {
+        result: serde_json::json!({"attempt_id":"another-attempt", "exit":"0"}),
+    };
+    assert!(!attempt.matches_completion(&changed, &stored.scope, &runner, &attempt_id));
+    let other = attempt_id_for(&job_id, stored.lease_epoch + 1).map_err(ctx("later attempt"))?;
+    assert!(!attempt.matches_completion(&stored, &stored.scope, &runner, &other));
     assert!(attempt.started_at.is_some());
     let states: Vec<_> = attempt
         .transitions
@@ -1988,23 +2009,26 @@ async fn existing_process_dispatch_refuses_wrong_scope_kind_and_redacted_input()
 
 /// Validation must be bound to the very record claimed; a concurrent change
 /// cannot substitute a command or scope between dispatch load and claim.
-#[test]
-fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> TestResult {
+#[tokio::test]
+async fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> TestResult {
     let fixture = Fixture::new()?;
     let owner = runner("durable-change")?;
     let coordinator =
         fixture.coordinator(&owner, fixture.shim_options(), Duration::from_secs(3))?;
     for change in ["input", "scope"] {
         let expected = coordinator
-            .new_record(&sh("printf original")?, Timestamp::now())
+            .new_record(
+                &sh("printf original > refused-exact-claim")?,
+                Timestamp::now(),
+            )
             .map_err(ctx("new record"))?;
         let work_id = expected.job.id.clone();
         coordinator
             .store()
             .create_job(expected.clone())
             .map_err(ctx("persist admission"))?;
-        let substituted =
-            serde_json::to_value(sh("printf substituted")?).map_err(ctx("substituted envelope"))?;
+        let substituted = serde_json::to_value(sh("printf substituted > refused-exact-claim")?)
+            .map_err(ctx("substituted envelope"))?;
         let changed: harw_job_store::StoreResult<()> =
             coordinator
                 .store()
@@ -2026,18 +2050,13 @@ fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> T
             .store()
             .load(&work_id)
             .map_err(ctx("changed record"))?;
-        let refused = coordinator.store().claim_existing_job(
-            expected,
-            &owner,
-            ClaimTerms {
-                lease_ttl: SignedDuration::from_secs(3),
-                now: Timestamp::now(),
-            },
-        );
-        assert!(matches!(
-            refused,
-            Err(harw_job_store::StoreError::Conflict { .. })
-        ));
+        let refused = coordinator
+            .start_reviewed_existing(
+                expected,
+                Box::new(|_| panic!("changed row must not reach review")),
+            )
+            .await;
+        assert!(refused.is_err_and(|error| error.is_store_conflict()));
         assert_eq!(
             coordinator
                 .store()
@@ -2049,6 +2068,206 @@ fn existing_process_claim_refuses_changed_input_and_scope_without_a_lease() -> T
         assert_eq!(before.lease_epoch, 0);
         assert_eq!(before.job.state, JobState::Ready);
     }
+    assert!(!fixture.workspace().join("refused-exact-claim").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn current_review_refuses_exact_job_before_its_lease_is_published() -> TestResult {
+    let fixture = Fixture::new()?;
+    let owner = runner("reviewed-claim-refusal")?;
+    let coordinator =
+        fixture.coordinator(&owner, fixture.shim_options(), Duration::from_secs(3))?;
+    let ready = coordinator
+        .new_record(
+            &sh("printf forbidden > refused-current-review")?,
+            Timestamp::now(),
+        )
+        .map_err(ctx("new record"))?;
+    let id = ready.job.id.clone();
+    coordinator
+        .store()
+        .create_job(ready.clone())
+        .map_err(ctx("admit ready record"))?;
+    let reviewed = ready.clone();
+    let refused = coordinator
+        .start_reviewed_existing(
+            ready.clone(),
+            Box::new(move |actual| {
+                assert_eq!(actual, &reviewed);
+                Err(harw_job_store::StoreError::Conflict {
+                    id: actual.job.id.as_str().into(),
+                    conflict: harw_job_store::Conflict::Rejected {
+                        detail: "local approval expired".into(),
+                    },
+                })
+            }),
+        )
+        .await;
+    assert!(refused.is_err_and(|error| error.is_store_conflict()));
+    assert_eq!(
+        coordinator
+            .store()
+            .load(&id)
+            .map_err(ctx("unchanged record"))?,
+        ready
+    );
+    assert!(!fixture.workspace().join("refused-current-review").exists());
+    Ok(())
+}
+
+struct ParkedPreparation {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<AttemptContext>>>,
+    resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
+}
+
+impl Executor for ParkedPreparation {
+    type Identity = LinuxRecoveryIdentity;
+
+    fn prepare(&self, _: &JobSpec, ctx: &AttemptContext) -> Option<AttemptPreparation> {
+        let ctx = ctx.clone();
+        let entered = self.entered.lock().unwrap().take()?;
+        let resume = self.resume.lock().unwrap().take()?;
+        Some(Box::new(move || {
+            let _ = entered.send(ctx);
+            let success =
+                resume
+                    .recv_timeout(LIMIT)
+                    .map_err(|error| super::RuntimeError::TaskFailed {
+                        detail: error.to_string(),
+                    })?;
+            assert!(success, "preparation worker panic fixture");
+            Ok(())
+        }))
+    }
+
+    fn start(
+        &self,
+        _: &JobSpec,
+        _: &AttemptContext,
+    ) -> Result<StartedAttempt<Self::Identity>, super::RuntimeError> {
+        panic!("a cancelled or failed preparation must never launch")
+    }
+
+    fn probe(&self, _: &Self::Identity) -> Result<Probe, super::RuntimeError> {
+        panic!("no launched process to probe")
+    }
+
+    fn reattach(
+        &self,
+        _: &Self::Identity,
+        _: &AttemptContext,
+    ) -> Result<AttemptRun, super::RuntimeError> {
+        panic!("no launched process to reattach")
+    }
+}
+
+async fn park_preparation(
+    fixture: &Fixture,
+    ttl: Duration,
+) -> TestResult<(
+    Coordinator<FsJobRecordStore, ParkedPreparation>,
+    JobHandle,
+    AttemptContext,
+    std::sync::mpsc::Sender<bool>,
+)> {
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let coordinator = Coordinator::new(
+        fixture.store()?,
+        ParkedPreparation {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            resume: std::sync::Mutex::new(Some(resume_rx)),
+        },
+        CoordinatorConfig::new(runner("attempt-preparation")?, fixture.workspace())
+            .with_lease_ttl(ttl),
+    )
+    .map_err(ctx("coordinator"))?;
+    let ready = coordinator
+        .new_record(&sh("true")?, Timestamp::now())
+        .map_err(ctx("new record"))?;
+    coordinator
+        .store()
+        .create_job(ready.clone())
+        .map_err(ctx("save ready record"))?;
+    let handle = coordinator
+        .start_reviewed_existing(ready, Box::new(|_| Ok(())))
+        .await
+        .map_err(ctx("claim"))?;
+    let attempt = tokio::time::timeout(LIMIT, entered)
+        .await
+        .map_err(ctx("begin preparation within deadline"))?
+        .map_err(ctx("begin preparation"))?;
+    Ok((coordinator, handle, attempt, resume))
+}
+
+#[tokio::test]
+async fn attempt_preparation_follows_claim_and_cancellation_refuses_launch() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (coordinator, handle, attempt, resume) =
+        park_preparation(&fixture, Duration::from_secs(3)).await?;
+    let job = coordinator
+        .store()
+        .load(&attempt.job_id)
+        .map_err(ctx("read durable claim"))?;
+    assert_eq!(job.job.state, JobState::Running);
+    assert_eq!(job.lease_epoch, attempt.lease_epoch);
+    let sidecar = read_attempt(coordinator.store(), attempt.attempt_id.as_str())?
+        .ok_or_else(|| TestError::Unexpected("missing durable attempt".into()))?;
+    assert_eq!(sidecar.state, LifecycleState::Starting);
+    let expires_at = job
+        .lease
+        .ok_or_else(|| TestError::Unexpected("missing live lease".into()))?
+        .expires_at;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let current = coordinator
+                .store()
+                .load(&attempt.job_id)
+                .map_err(ctx("read renewed lease"))?;
+            if current
+                .lease
+                .is_some_and(|lease| lease.expires_at > expires_at)
+            {
+                assert_eq!(current.lease_epoch, attempt.lease_epoch);
+                break Ok::<_, TestError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(ctx("preparation must renew the original lease"))??;
+    handle.cancel();
+    resume.send(true).map_err(ctx("finish preparation"))?;
+    let result = wait(handle).await?;
+    assert_eq!(result.state, LifecycleState::Cancelled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn attempt_preparation_panic_records_terminal_failure_without_launch() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (coordinator, handle, attempt, resume) = park_preparation(&fixture, LIMIT).await?;
+    resume
+        .send(false)
+        .map_err(ctx("trigger preparation panic"))?;
+    let result = wait(handle).await?;
+    assert_eq!(result.state, LifecycleState::Failed);
+    assert!(
+        result
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("preparation worker panic fixture"))
+    );
+    let job = coordinator
+        .store()
+        .load(&attempt.job_id)
+        .map_err(ctx("read durable job failure"))?;
+    assert_eq!(job.job.state, JobState::Failed);
+    assert!(job.lease.is_none());
+    let sidecar = read_attempt(coordinator.store(), attempt.attempt_id.as_str())?
+        .ok_or_else(|| TestError::Unexpected("missing terminal attempt".into()))?;
+    assert_eq!(sidecar.state, LifecycleState::Failed);
     Ok(())
 }
 

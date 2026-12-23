@@ -1,7 +1,9 @@
-//! LIVE window: a small read-only projection of one selected agent
+//! LIVE window: a read-only projection of WorkDriver activity or one selected agent
 //! (PL-94 W02 "Live source and selection", PL-97 §3.3.3).
 //!
-//! Source: [`super::MissionUi::live_source`] (pinned agent, else the active
+//! An active WorkDriver supplies the default body. Explicit agent pinning or
+//! detail takes precedence. The agent source comes from
+//! [`super::MissionUi::live_source`] (pinned agent, else the active
 //! root orchestrator, else the top ranked candidate). Content comes from the
 //! agent's [`AgentLive`] only, in this order, each line sanitized and clipped
 //! to one row:
@@ -31,6 +33,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harw_ops::work_driver::WorkDriverActivity;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -84,6 +87,30 @@ struct LiveLine {
     style: Style,
 }
 
+/// Renders a fixed activity row below the scrollable part of an activity pane.
+pub(crate) fn reserve_activity_row(
+    mut area: Rect,
+    activity: Option<&str>,
+    buf: &mut Buffer,
+    theme: Theme,
+) -> Rect {
+    if let Some(activity) = activity.filter(|_| area.height > 0) {
+        area.height -= 1;
+        let row = Rect::new(area.x, area.y.saturating_add(area.height), area.width, 1);
+        render_activity_row(activity, row, buf, theme);
+    }
+    area
+}
+
+pub(crate) fn render_activity_row(activity: &str, area: Rect, buf: &mut Buffer, theme: Theme) {
+    if area.width > 0 && area.height > 0 {
+        let text = fit_width(activity, usize::from(area.width));
+        Paragraph::new(text)
+            .style(style::dim_style(theme))
+            .render(area, buf);
+    }
+}
+
 /// Content of the LIVE window for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveView {
@@ -95,6 +122,8 @@ pub(crate) struct LiveView {
     /// The whole reasoning preview, sanitized with collapsed whitespace
     /// (the landscape window wraps it instead of showing its tail).
     reasoning: String,
+    /// Read-only WorkDriver context that can wrap and scroll below the phase.
+    blocked_reason: Option<String>,
 }
 
 impl LiveView {
@@ -107,6 +136,14 @@ impl LiveView {
             .or_else(|| self.lines.first())
     }
 
+    /// Keep the highest-priority status rows unless the phase is pinned
+    /// and the remaining checkpoint rows can scroll with a blocked reason.
+    pub(crate) fn limit_body_rows(&mut self, max_rows: u16) {
+        if self.blocked_reason.is_none() {
+            self.lines.truncate(usize::from(max_rows));
+        }
+    }
+
     /// Body lines this view can fill (geometry input; the geometry clamps it
     /// to [`harw_tui_layout::MINI_LIVE_MAX_BODY_LINES`]).
     #[must_use]
@@ -114,6 +151,37 @@ impl LiveView {
         u16::try_from(self.lines.len())
             .unwrap_or(u16::MAX)
             .min(harw_tui_layout::MINI_LIVE_MAX_BODY_LINES)
+    }
+}
+
+/// A bounded status view of the selected job's trusted checkpoint.
+pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> LiveView {
+    let style = style::dim_style(theme);
+    let status = |text| LiveLine {
+        kind: LineKind::Status,
+        text,
+        style,
+    };
+    let mut lines = vec![status(format!("phase: {}", activity.state_label()))];
+    if let Some(round) = activity.round {
+        lines.push(status(format!("round {round}")));
+    }
+    if let Some(parallel) = activity.effective_parallel {
+        lines.push(status(format!("wave limit {parallel}")));
+    }
+    if let Some(verification) = activity.verification {
+        lines.push(status(verification.to_owned()));
+    }
+    LiveView {
+        label: Some("WorkDriver".to_owned()),
+        lines,
+        reasoning: String::new(),
+        blocked_reason: activity
+            .reason
+            .as_deref()
+            .filter(|_| activity.is_blocked())
+            .map(|reason| collapse_whitespace(&sanitize_inline(reason)))
+            .filter(|reason| !reason.is_empty()),
     }
 }
 
@@ -296,6 +364,7 @@ pub(crate) fn view(
         label,
         lines,
         reasoning: full_reasoning,
+        blocked_reason: None,
     }
 }
 
@@ -417,6 +486,7 @@ pub(crate) fn render_window(
     theme: Theme,
     scroll: &ChatScroll,
     focused: bool,
+    work_driver: Option<&str>,
 ) {
     let area = area.intersection(buf.area);
     if area.width < 3 || area.height < 3 {
@@ -441,11 +511,27 @@ pub(crate) fn render_window(
         .title(fit_width(&title, inner_width));
     let inner = block.inner(area);
     block.render(area, buf);
+    let mut inner = reserve_activity_row(inner, work_driver, buf, theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut body = view.lines.as_slice();
+    // Keep the phase visible even when the end of a long reason is in view.
+    // The compact footer is for agent overrides only and cannot scroll.
+    if let (Some(reason), Some((phase, details))) = (&view.blocked_reason, body.split_first()) {
+        if inner.height == 1 {
+            let summary = format!("{} · {reason}", phase.text);
+            let _ = scroll.sync_layout(1, 1, inner.width);
+            render_activity_row(&summary, inner, buf, theme);
+            return;
+        }
+        render_activity_row(&phase.text, Rect { height: 1, ..inner }, buf, theme);
+        inner.y = inner.y.saturating_add(1);
+        inner.height -= 1;
+        body = details;
+    }
     if !view.reasoning.is_empty() {
         lines.push(Line::styled(
             format!("∴ {}", view.reasoning),
@@ -453,11 +539,13 @@ pub(crate) fn render_window(
         ));
     }
     lines.extend(
-        view.lines
-            .iter()
+        body.iter()
             .filter(|line| line.kind != LineKind::Reasoning)
             .map(|line| Line::styled(fit_width(&line.text, inner_width), line.style)),
     );
+    if let Some(reason) = &view.blocked_reason {
+        lines.push(Line::styled(reason.clone(), style::dim_style(theme)));
+    }
     if lines.is_empty() {
         lines.push(Line::styled(
             fit_width(
@@ -732,7 +820,15 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                render_window(view, area, frame.buffer_mut(), Theme::Dark, scroll, true);
+                render_window(
+                    view,
+                    area,
+                    frame.buffer_mut(),
+                    Theme::Dark,
+                    scroll,
+                    true,
+                    None,
+                );
             })
             .map_err(ctx("draw"))?;
         let buffer = terminal.backend().buffer();

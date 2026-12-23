@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_threads_title">Conversaciones</string>
+    <string name="uia_threads_main">Conversación principal</string>
+    <string name="uia_threads_unnamed">Conversación con nombre</string>
+    <string name="uia_threads_header">%1$s · %2$s</string>
+    <string name="uia_threads_current">Se muestra ahora</string>
+    <string name="uia_threads_created">Creada: %1$s</string>
+    <string name="uia_threads_archived">Archivada</string>
+    <string name="uia_threads_show_archived">Mostrar conversaciones archivadas</string>
+    <string name="uia_threads_more">Mostrar más</string>
+    <string name="uia_threads_open">Abrir</string>
+    <string name="uia_threads_new">Nueva conversación</string>
+    <string name="uia_threads_name">Nombre</string>
+    <string name="uia_threads_create">Crear</string>
+    <string name="uia_threads_rename">Cambiar nombre</string>
+    <string name="uia_threads_archive">Archivar</string>
+    <string name="uia_threads_restore">Recuperar</string>
+    <string name="uia_threads_archive_confirm">¿Archivar «%1$s»? No se borra nada. Puedes recuperarla en cualquier momento.</string>
+    <string name="uia_threads_note">Esta conversación aún no admite archivos.</string>
+    <string name="uia_threads_read_only">Este dispositivo puede ver las conversaciones, pero no cambiarlas ni abrirlas.</string>
+    <string name="uia_threads_busy">Puedes cambiar cuando termine el mensaje o la página actual.</string>
+    <string name="uia_threads_too_many">Ya hay 64 conversaciones con nombre. Las archivadas también cuentan.</string>
+    <string name="uia_threads_missing">Esta conversación ya no existe. Vuelve a cargar la lista.</string>
+    <string name="uia_threads_is_archived">Esta conversación está archivada. Recupérala para escribir en ella.</string>
+    <string name="uia_threads_bad_name">Este nombre no se puede usar. Elige uno más corto y sin caracteres especiales.</string>
+    <string name="uia_threads_changed">La lista se cambió en otro lugar. Aquí no se cambió nada. Vuelve a cargarla.</string>
+    <string name="uia_threads_unconfirmed">No está claro si el cambio se guardó.</string>
+    <string name="uia_threads_retry">Comprobar de nuevo</string>
+    <string name="uia_threads_expired">La lista ya no está al día. Vuelve a cargarla.</string>
+    <string name="uia_threads_reload">Volver a cargar</string>
+    <string name="uia_threads_not_remembered">La conversación está abierta. Este dispositivo no pudo guardarla como la última.</string>
+    <string name="uia_threads_last_unknown">No se encontró la última conversación. Esta es la conversación principal.</string>
+    <string name="uia_threads_open_failed">No se pudo abrir esta conversación. Después se abre la conversación principal.</string>
+    <string name="uia_threads_receipt_unknown">El servidor no puede decir si este mensaje llegó. Mira en la conversación y luego quita el aviso.</string>
+    <string name="uia_threads_sent_unclear">No está claro si este mensaje llegó. Mira en la conversación antes de enviarlo otra vez.</string>
+    <string name="uia_threads_receipt_elsewhere">Un mensaje de otra conversación sigue sin confirmar.</string>
+    <string name="uia_threads_receipt_open">Abrir esa conversación</string>
+</resources>

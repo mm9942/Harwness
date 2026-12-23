@@ -136,6 +136,13 @@ const ESCALATION_PROGRAMS: &[&str] = &[
     "sudo", "sudo-rs", "sudoedit", "doas", "pkexec", "su", "run0",
 ];
 
+/// Der Prozess-Beender (`killer`, `harw kill`): startet für fremde Prozesse
+/// selbst `sudo`, außer mit einer Option aus [`KILLER_WITHOUT_SUDO`].
+pub(crate) const KILLER_PROGRAM: &str = "killer";
+
+/// Optionen, mit denen der Prozess-Beender nie `sudo` startet.
+const KILLER_WITHOUT_SUDO: &[&str] = &["--no-sudo", "--dry-run", "--help", "-h"];
+
 /// Wörter, nach denen in einer Shell-Zeile noch ein Befehl folgt
 /// (Wrapper wie `env sudo …`, `nohup sudo …`, Schlüsselwörter wie `then`).
 const COMMAND_PREFIX_WORDS: &[&str] = &[
@@ -886,6 +893,18 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
             if let Some(found) = escalation_name(word) {
                 return Some(found);
             }
+            let killer = match basename(word) {
+                KILLER_PROGRAM => true,
+                "harw" => words.clone().any(|arg| arg == "kill"),
+                _ => false,
+            };
+            if killer
+                && !words
+                    .clone()
+                    .any(|arg| KILLER_WITHOUT_SUDO.contains(&arg.as_str()))
+            {
+                return Some(KILLER_PROGRAM);
+            }
             if depth < MAX_SHELL_C_DEPTH && SHELL_INTERPRETERS.contains(&basename(word)) {
                 // `bash -c 'cmd'`, `sh -lc "cmd"`: das Argument nach der
                 // ersten Option mit `c` ist selbst eine Befehlszeile.
@@ -917,6 +936,12 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
 /// oder reichten den Befehl an die Nutzerin weiter.
 #[must_use]
 pub fn shell_escalation_message(program: &str) -> String {
+    if program == KILLER_PROGRAM {
+        return "shell.exec: `killer`/`harw kill` läuft hier nur mit `--no-sudo`, weil es für \
+                fremde Prozesse selbst sudo startet. Beende eigene Prozesse mit dem Werkzeug \
+                `process.kill`; seine Freigabe zeigt dem Nutzer, was beendet wird."
+            .to_owned();
+    }
     format!(
         "shell.exec: `{program}` läuft nicht über shell.exec — sudo selbst funktioniert aber: \
          Root-Befehle laufen über das Werkzeug `{SUDO_EXEC_TOOL}` mit exaktem argv (ohne \
@@ -1820,7 +1845,7 @@ impl SudoToolProvider {
 // `host.sudo_exec` ist das einzige Werkzeug; der Executor trägt Kanal, Worker,
 // Limits, Zeitfenster und Audit-Senke des Providers. `parallel_safe: none` —
 // ein Aufruf als root ist nie kommutativ.
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for SudoToolProvider as provider, parallel_safe: none {
         SUDO_EXEC_TOOL => {
             spec: ToolSpec::Function(FunctionToolSpec {
@@ -1852,6 +1877,38 @@ harw_tools::tool_provider! {
                 sudo_path: None,
             },
         },
+    }
+}
+
+// Hand-written because the generated impl cannot carry authored model help.
+impl harw_extension_api::contributors::ToolProvider for SudoToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored help only; the callable contract stays that of the full spec.
+        let help = match name.as_str() {
+            SUDO_EXEC_TOOL => {
+                "Runs ONE exact command as root on the local host via sudo, after the user approves argv and reason in a TUI window and types any password there. Never ask for the password in chat or command, use sudo -S, or call sudo via shell.exec. If denied or authentication fails, do not retry on your own; ask the user. Returns exit_code/stdout/stderr. Never say sudo is impossible while this tool is available."
+            }
+            _ => return None,
+        };
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn harw_tools::ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        SudoToolProvider::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -2138,6 +2195,9 @@ mod tests {
             "bash -c 'sudo id'",
             "sh -lc \"apt update && sudo apt upgrade\"",
             "ls\nsudo id",
+            "killer -p node -y",
+            "/usr/bin/harw kill --pid 7 -y",
+            "bash -c 'harw kill -p node -y'",
         ] {
             assert!(escalation_program(command).is_some(), "{command}");
         }
@@ -2158,6 +2218,10 @@ mod tests {
             "echo x # ; sudo id",
             "bash -c 'echo sudo'",
             "bash script.sh sudo",
+            "killer --no-sudo -p node -y",
+            "harw kill -p node --dry-run",
+            "harw doctor",
+            "grep killer notes.md",
         ] {
             assert_eq!(escalation_program(command), None, "{command}");
         }
@@ -2284,6 +2348,32 @@ mod tests {
         assert_eq!(specs[0].name(), SUDO_EXEC_TOOL);
         assert!(!provider.parallel_safe(&ToolName::new(SUDO_EXEC_TOOL)));
         assert!(provider.executor(&ToolName::new("shell.exec")).is_none());
+    }
+
+    #[test]
+    fn test_authored_help_is_concise_and_keeps_approval_conditions() -> TestResult {
+        let (sender, _receiver) = sudo_prompt_channel();
+        let provider = SudoToolProvider::new(sender, "uia-shell-worker");
+        let full = provider
+            .tools()
+            .pop()
+            .ok_or(TestError::Missing("sudo spec"))?;
+        let projected = provider
+            .model_tool_spec(&ToolName::new(SUDO_EXEC_TOOL))
+            .ok_or(TestError::Missing("authored projection"))?;
+        harw_tools::model_schema::authored_model_spec(&full, projected.clone())
+            .map_err(ctx("same callable contract"))?;
+        let (ToolSpec::Function(full), ToolSpec::Function(concise)) = (full, projected);
+        assert!(concise.description.len() < full.description.len());
+        for needle in [
+            "user approves",
+            "Never ask for the password",
+            "do not retry",
+            "shell.exec",
+        ] {
+            assert!(concise.description.contains(needle), "missing {needle:?}");
+        }
+        Ok(())
     }
 
     // ── Freigabe-Kette (fail-closed) ─────────────────────────────────────

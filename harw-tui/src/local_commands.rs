@@ -846,7 +846,10 @@ mod tests {
         ));
         let restricted = empty().with_hidden(&["uia-model", "settings"]);
         for raw in ["/models uia", "/models settings"] {
-            assert!(matches!(restricted.run(raw), Some(LocalIntercept::System(_))));
+            assert!(matches!(
+                restricted.run(raw),
+                Some(LocalIntercept::System(_))
+            ));
         }
         Ok(())
     }

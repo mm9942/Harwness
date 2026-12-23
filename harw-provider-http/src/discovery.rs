@@ -312,6 +312,11 @@ fn prepare_discovery(
             });
         }
     };
+    crate::validate_endpoint_with(base, provider.allow_insecure_lan).map_err(|_| {
+        DiscoveryError::Decode {
+            detail: "invalid provider endpoint".into(),
+        }
+    })?;
     Ok(PreparedDiscovery {
         plan,
         codex_route,
@@ -386,12 +391,7 @@ async fn discover_prepared(
         });
     }
 
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_error| DiscoveryError::Decode {
-            detail: format!("Antwort von Provider '{provider_name}' ist kein gültiges JSON"),
-        })?;
+    let body = read_catalog(response).await?;
     if plan.is_some() {
         return parse_account_models_response(&body, true);
     }
@@ -446,7 +446,7 @@ async fn merge_lmstudio_context_lengths(
     if !response.status().is_success() {
         return;
     }
-    let Ok(body) = response.json::<Value>().await else {
+    let Ok(body) = read_catalog(response).await else {
         return;
     };
     let extra = parse_models_response(&body);
@@ -497,7 +497,13 @@ async fn list_anthropic_models_paginated(
                     .bearer_auth(secret.expose_secret())
                     .header("anthropic-beta", crate::anthropic::ANTHROPIC_OAUTH_BETA),
                 crate::AnthropicCredential::ApiKey(secret) => {
-                    request.header("x-api-key", secret.expose_secret())
+                    let key =
+                        crate::sensitive_header_value(secret.expose_secret()).map_err(|_| {
+                            DiscoveryError::Decode {
+                                detail: "invalid credential".into(),
+                            }
+                        })?;
+                    request.header("x-api-key", key)
                 }
                 crate::AnthropicCredential::Bearer(secret) => {
                     request.bearer_auth(secret.expose_secret())
@@ -526,12 +532,7 @@ async fn list_anthropic_models_paginated(
             });
         }
 
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_error| DiscoveryError::Decode {
-                detail: format!("Antwort von Provider '{provider_name}' ist kein gültiges JSON"),
-            })?;
+        let body = read_catalog(response).await?;
 
         let page_models = parse_models_response(&body);
         let page_had_entries = !page_models.is_empty();
@@ -543,6 +544,16 @@ async fn list_anthropic_models_paginated(
         }
     }
     Ok(all_models)
+}
+
+async fn read_catalog(response: reqwest::Response) -> Result<Value, DiscoveryError> {
+    let invalid = || DiscoveryError::Decode {
+        detail: "invalid or oversized model catalog".into(),
+    };
+    let bytes = crate::bounded_document(response, 8 * 1024 * 1024, DISCOVERY_TIMEOUT)
+        .await
+        .map_err(|_| invalid())?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
 /// Bestimmt anhand einer Anthropic-`/v1/models`-Antwortseite, ob eine weitere

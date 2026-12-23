@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_document_add">Choose a local document</string>
+    <string name="personal_document_file">File reference</string>
+    <string name="personal_document_image">Image reference (JPEG or PNG)</string>
+    <string name="personal_document_text">Quote a UTF-8 text file</string>
+    <string name="personal_document_privacy">References include size and SHA-256 only, up to 8 MiB. Quoting includes the full text, up to 2,048 bytes. Sending shares the draft with this conversation and its model.</string>
+    <string name="personal_document_waiting">Document selected. Reopen this assistant and its latest messages to review the draft within five minutes.</string>
+    <string name="personal_document_discard">Discard document</string>
+    <string name="personal_document_review">Add to draft for review</string>
+    <string name="personal_document_failed">Could not prepare this document. Check the selection, format and size.</string>
+</resources>

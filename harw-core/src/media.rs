@@ -75,6 +75,21 @@ impl Cache {
         self.entries.as_ref()?.get(key).cloned()
     }
 
+    fn forget(&mut self, key: &str) {
+        let Some(mut gone) = self
+            .entries
+            .as_mut()
+            .and_then(|entries| entries.remove(key))
+        else {
+            return;
+        };
+        self.order.retain(|known| known != key);
+        self.bytes = self.bytes.saturating_sub(gone.len());
+        if let Some(bytes) = Arc::get_mut(&mut gone) {
+            bytes.fill(0);
+        }
+    }
+
     fn put(&mut self, key: String, data: Arc<[u8]>) {
         let size = data.len();
         if size > CACHE_BYTES {
@@ -129,6 +144,15 @@ pub fn resolve_media_with(
         detail,
         data,
     }
+}
+
+/// Drops one image from the resolver cache, for a caller whose image must not
+/// outlive its request. The bytes are overwritten if nothing else holds them.
+pub fn forget_media(media: &MediaRef) {
+    CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .forget(&media.digest().to_string());
 }
 
 pub(crate) fn resolve_cached(media: &MediaRef, detail: Option<ImageDetail>) -> ModelImage {
@@ -217,6 +241,19 @@ mod tests {
             cache.get("c").is_none(),
             "an image over the bound is not cached"
         );
+    }
+
+    #[test]
+    fn a_forgotten_image_leaves_nothing_in_the_cache() {
+        let mut cache = Cache::new();
+        cache.put("a".to_owned(), Arc::from(vec![1u8; 3]));
+        cache.put("b".to_owned(), Arc::from(vec![2u8; 5]));
+        cache.forget("a");
+        cache.forget("unknown");
+        assert!(cache.get("a").is_none());
+        assert!(cache.get("b").is_some());
+        assert_eq!(cache.bytes, 5);
+        assert_eq!(cache.order, ["b"]);
     }
 
     #[test]

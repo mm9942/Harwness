@@ -91,7 +91,9 @@ impl AuthHubClient {
     ) -> Result<Self, InfraClientError> {
         let socket = socket.into();
         if !socket.is_absolute() {
-            return Err(InfraClientError::Protocol("pinned AuthHub socket must be absolute"));
+            return Err(InfraClientError::Protocol(
+                "pinned AuthHub socket must be absolute",
+            ));
         }
         Ok(Self {
             transport: Arc::new(

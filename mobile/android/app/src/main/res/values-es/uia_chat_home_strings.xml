@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_chat_home_read_only">Solo lectura. Este dispositivo no puede escribir aquí en este momento.</string>
+    <string name="uia_chat_home_reading">Esta conversación está abierta solo para lectura.</string>
+    <string name="uia_chat_home_older">Estos son mensajes anteriores. Puedes escribir en la página más reciente.</string>
+    <string name="uia_chat_home_paused">La escritura está en pausa. Abre de nuevo la conversación para continuar. El borrador sin enviar se conserva.</string>
+</resources>

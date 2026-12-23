@@ -17,7 +17,10 @@ use std::{
 };
 
 use crypt_guard::{
-    pq_hpke::{Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPublicKey, Suite, derive_recipient_key_pair},
+    pq_hpke::{
+        Aead, HpkeEnvelope, Kdf, Kem, RecipientKeyPair, RecipientPublicKey, Suite,
+        derive_recipient_key_pair,
+    },
     sign::{
         SignAlgorithm,
         ml_dsa::{MlDsa65Impl, MlDsaSignature, MlDsaSigningKey, MlDsaVerifyingKey},
@@ -31,13 +34,17 @@ use zeroize::Zeroizing;
 
 use crate::uia_room_store::{CompletedTurn, RoomId, RoomLog, RoomVault};
 
+mod book;
+#[allow(unused_imports)] // First read outside this module by the Android room bridge.
+pub(crate) use book::BookKind;
+pub(crate) use book::{BookEntry, BookError, UiaBook};
 #[cfg(any(feature = "vault-uia-chat", test))]
 mod memory;
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 mod turn_attempt;
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 pub(crate) use turn_attempt::RoomCompletionMailbox;
-#[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
+#[cfg(any(all(feature = "vault-uia-chat", target_os = "android"), test))]
 mod cloud_work;
 #[cfg(any(feature = "vault-uia-chat", test))]
 pub(crate) use memory::{MEMORY_WIRE, MemoryChange};
@@ -114,13 +121,21 @@ impl UnwrappedMaterial {
     }
 }
 
-pub(crate) struct SealedRoomVault {
-    root: PathBuf,
-    root_fd: File,
-    id: RoomId,
-    scope: [u8; 24],
+/// One unlock. Every handle of the vault shares it, so one revoke locks all.
+struct VaultAuthority {
+    anchor: RoomId,
     revoked: AtomicBool,
     keys: Mutex<Option<Arc<SealingKeys>>>,
+}
+
+pub(crate) struct SealedRoomVault {
+    root: PathBuf,
+    root_fd: Arc<File>,
+    id: RoomId,
+    scope: [u8; 24],
+    /// Set at construction, never inferred from the id.
+    is_anchor: bool,
+    authority: Arc<VaultAuthority>,
 }
 
 struct SealingKeys {
@@ -168,30 +183,73 @@ impl SealedRoomVault {
             .map_err(|_| VaultError::Crypto)?;
         Ok(Self {
             root,
-            root_fd: dir,
-            id,
+            root_fd: Arc::new(dir),
+            id: id.clone(),
             scope,
-            revoked: AtomicBool::new(false),
-            keys: Mutex::new(Some(Arc::new(SealingKeys {
-                recipient,
-                signing_key: Arc::new(material.signing_key),
-                trusted_verifier: material.trusted_verifier,
-            }))),
+            is_anchor: true,
+            authority: Arc::new(VaultAuthority {
+                anchor: id,
+                revoked: AtomicBool::new(false),
+                keys: Mutex::new(Some(Arc::new(SealingKeys {
+                    recipient,
+                    signing_key: Arc::new(material.signing_key),
+                    trusted_verifier: material.trusted_verifier,
+                }))),
+            }),
         })
     }
 
-    /// Immediately revoke every reference to this handle. Cancel associated
+    /// Handle for another room of the same unlocked vault. No I/O: the room
+    /// may be missing. The anchor id is refused, because a second handle for
+    /// it would use the file names of a sibling.
+    pub(crate) fn sibling(&self, id: RoomId) -> Result<SealedRoomVault, VaultError> {
+        self.require_active()?;
+        if id == self.authority.anchor {
+            return Err(VaultError::InvalidKeyScope);
+        }
+        Ok(Self {
+            root: self.root.clone(),
+            root_fd: Arc::clone(&self.root_fd),
+            id,
+            scope: self.scope,
+            is_anchor: false,
+            authority: Arc::clone(&self.authority),
+        })
+    }
+
+    pub(crate) fn id(&self) -> &RoomId {
+        &self.id
+    }
+
+    /// Explicitly write the empty record of a sibling room. False if a record
+    /// is already there; it is never replaced. The anchor is only provisioned
+    /// by its enrollment.
+    pub(crate) fn create_sibling_room(&self) -> Result<bool, VaultError> {
+        if self.is_anchor {
+            return Err(VaultError::InvalidKeyScope);
+        }
+        let empty =
+            RoomLog::restore(self.id.clone(), 0, Vec::new()).map_err(|_| VaultError::Corrupt)?;
+        self.compare_and_swap(&self.id, None, &empty)
+    }
+
+    /// Immediately revoke every handle of this unlock: the anchor and all
+    /// siblings, whichever of them is asked. Cancel associated
     /// jobs and discard late results in the controller first. A crypto op
     /// that already pinned keys drops its short-lived Arc on return; this
     /// method does not wait for any crypto or file operation. No re-unlock.
     pub(crate) fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        self.authority.revoked.store(true, Ordering::Release);
+        let mut keys = self
+            .authority
+            .keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *keys = None;
     }
 
-    fn require_active(&self) -> Result<(), VaultError> {
-        if self.revoked.load(Ordering::Acquire) {
+    pub(crate) fn require_active(&self) -> Result<(), VaultError> {
+        if self.authority.revoked.load(Ordering::Acquire) {
             return Err(VaultError::Locked);
         }
         Ok(())
@@ -199,7 +257,8 @@ impl SealedRoomVault {
 
     fn active_keys(&self) -> Result<Arc<SealingKeys>, VaultError> {
         self.require_active()?;
-        self.keys
+        self.authority
+            .keys
             .lock()
             .map_err(|_| VaultError::Locked)?
             .as_ref()
@@ -269,7 +328,11 @@ impl SealedRoomVault {
         self.load_with_lock(id, false)
     }
 
-    fn load_with_lock(&self, id: &RoomId, allow_initial_lock: bool) -> Result<Option<RoomLog>, VaultError> {
+    fn load_with_lock(
+        &self,
+        id: &RoomId,
+        allow_initial_lock: bool,
+    ) -> Result<Option<RoomLog>, VaultError> {
         if id != &self.id {
             return Err(VaultError::InvalidKeyScope);
         }
@@ -340,17 +403,34 @@ impl SealedRoomVault {
     }
 
     fn encode_record(&self, keys: &SealingKeys, room: &RoomLog) -> Result<Vec<u8>, VaultError> {
-        Self::seal_room_record(keys.recipient.public_key(), &keys.signing_key, &self.aad(room.id()), room)
+        Self::seal_room_record(
+            keys.recipient.public_key(),
+            &keys.signing_key,
+            &self.aad(room.id()),
+            room,
+        )
     }
 
     // Identical authenticated frame for foreground and restricted completion.
     // In particular no alternate signer or verifier is accepted on disk.
     fn seal_room_record(
-        recipient: &RecipientPublicKey, signer: &MlDsaSigningKey, aad: &[u8], room: &RoomLog,
+        recipient: &RecipientPublicKey,
+        signer: &MlDsaSigningKey,
+        aad: &[u8],
+        room: &RoomLog,
     ) -> Result<Vec<u8>, VaultError> {
-        let attachment_count = room.completed_turns().iter().filter(|turn| turn.library_image().is_some()).count();
-        let attachment_bytes = if attachment_count == 0 { 0 } else { 2 + 50 * attachment_count };
-        let payload_size = 10 + attachment_bytes
+        let attachment_count = room
+            .completed_turns()
+            .iter()
+            .filter(|turn| turn.library_image().is_some())
+            .count();
+        let attachment_bytes = if attachment_count == 0 {
+            0
+        } else {
+            2 + 50 * attachment_count
+        };
+        let payload_size = 10
+            + attachment_bytes
             + room
                 .completed_turns()
                 .iter()
@@ -372,7 +452,9 @@ impl SealedRoomVault {
             }
         }
         if attachment_count != 0 {
-            payload.extend_from_slice(&((attachment_count as u16) | PHOTO_FINGERPRINTED).to_be_bytes());
+            payload.extend_from_slice(
+                &((attachment_count as u16) | PHOTO_FINGERPRINTED).to_be_bytes(),
+            );
             for (index, turn) in room.completed_turns().iter().enumerate() {
                 if let Some(photo) = turn.library_image() {
                     payload.extend_from_slice(&(index as u16).to_be_bytes());
@@ -446,32 +528,48 @@ fn decode_room(id: &RoomId, mut payload: &[u8]) -> Result<RoomLog, VaultError> {
     }
     let mut text = Vec::with_capacity(count);
     for _ in 0..count {
-        text.push((field(&mut payload, 8 * 1024)?, field(&mut payload, 16 * 1024)?));
+        text.push((
+            field(&mut payload, 8 * 1024)?,
+            field(&mut payload, 16 * 1024)?,
+        ));
     }
     let mut attachments = [None; MAX_TURNS];
     if !payload.is_empty() {
         let tagged = u16::from_be_bytes(bytes(&mut payload)?);
         let fingerprinted = tagged & PHOTO_FINGERPRINTED != 0;
         let attached = usize::from(tagged & !PHOTO_FINGERPRINTED);
-        if !(1..=count).contains(&attached) { return Err(VaultError::Corrupt); }
+        if !(1..=count).contains(&attached) {
+            return Err(VaultError::Corrupt);
+        }
         let mut next_index = 0;
         for _ in 0..attached {
             let index = usize::from(u16::from_be_bytes(bytes(&mut payload)?));
-            if index < next_index || index >= count { return Err(VaultError::Corrupt); }
+            if index < next_index || index >= count {
+                return Err(VaultError::Corrupt);
+            }
             let item = bytes::<16>(&mut payload)?;
             let digest = if fingerprinted {
                 let value = bytes::<32>(&mut payload)?;
                 (value != [0; 32]).then_some(value)
-            } else { None };
-            attachments[index] = Some(crate::uia_room_store::RoomPhotoIdentity::new(item, digest)
-                .map_err(|_| VaultError::Corrupt)?);
+            } else {
+                None
+            };
+            attachments[index] = Some(
+                crate::uia_room_store::RoomPhotoIdentity::new(item, digest)
+                    .map_err(|_| VaultError::Corrupt)?,
+            );
             next_index = index + 1;
         }
     }
-    if !payload.is_empty() { return Err(VaultError::Corrupt); }
-    let turns = text.into_iter().zip(attachments)
+    if !payload.is_empty() {
+        return Err(VaultError::Corrupt);
+    }
+    let turns = text
+        .into_iter()
+        .zip(attachments)
         .map(|((user, answer), image)| CompletedTurn::with_library_image(user, answer, image))
-        .collect::<Result<_, _>>().map_err(|_| VaultError::Corrupt)?;
+        .collect::<Result<_, _>>()
+        .map_err(|_| VaultError::Corrupt)?;
     RoomLog::restore(id.clone(), revision, turns).map_err(|_| VaultError::Corrupt)
 }
 
@@ -501,7 +599,11 @@ impl RoomVault for SealedRoomVault {
         }
         let keys = self.active_keys()?;
         self.confirm_private_root()?;
-        let _exclusive = if expected_revision.is_none() { self.lock()? } else { self.lock_mode(false)? };
+        let _exclusive = if expected_revision.is_none() {
+            self.lock()?
+        } else {
+            self.lock_mode(false)?
+        };
         self.require_active()?;
         let current = self.load_record(&keys, id)?;
         self.require_active()?;
@@ -543,15 +645,15 @@ mod tests {
     use crate::uia_room_store::{commit_turn, open_room};
     use crypt_guard::kem::backend::OsRng;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    fn fixture_dir() -> io::Result<tempfile::TempDir> {
+    pub(super) fn fixture_dir() -> io::Result<tempfile::TempDir> {
         let temp = tempfile::tempdir()?;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
         Ok(temp)
     }
 
-    fn material(
+    pub(super) fn material(
         secret: [u8; 32],
         id: [u8; 16],
         epoch: u64,
@@ -567,7 +669,7 @@ mod tests {
         }
     }
 
-    fn room(a: bool) -> RoomId {
+    pub(super) fn room(a: bool) -> RoomId {
         RoomId::parse(if a {
             "uia-local-v1:12345678000000000000000000000000"
         } else {
@@ -576,29 +678,238 @@ mod tests {
         .expect("fixture room")
     }
 
+    /// Room of a UIA in the vault whose anchor is `room(true)`.
+    pub(super) fn uia_room(uia_id: &str) -> RoomId {
+        RoomId::for_uia(&room(true), uia_id, 0).expect("derived room")
+    }
+
+    /// One vault directory with the keys to unlock it repeatedly.
+    pub(super) struct Unlock {
+        pub(super) dir: tempfile::TempDir,
+        signer: Vec<u8>,
+        verifier: Vec<u8>,
+    }
+
+    impl Unlock {
+        pub(super) fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let (signer, verifier) = MlDsa65Impl::keypair(&mut OsRng)?;
+            Ok(Self {
+                dir: fixture_dir()?,
+                signer: signer.as_bytes().to_vec(),
+                verifier: verifier.as_bytes().to_vec(),
+            })
+        }
+
+        pub(super) fn anchor(&self) -> SealedRoomVault {
+            SealedRoomVault::open_bound_room(
+                self.dir.path().to_owned(),
+                room(true),
+                material([7; 32], [9; 16], 1, &self.signer, &self.verifier),
+            )
+            .expect("authorized anchor")
+        }
+
+        pub(super) fn anchor_with_room(&self) -> SealedRoomVault {
+            let anchor = self.anchor();
+            open_room(&anchor, &room(true)).expect("anchor room");
+            anchor
+        }
+    }
+
+    fn say(store: &SealedRoomVault, answer: &str) {
+        let current = store
+            .load_existing(store.id())
+            .expect("authorized")
+            .expect("existing room");
+        commit_turn(store, &current, "Question", answer).expect("durable turn");
+    }
+
+    fn answers(store: &SealedRoomVault) -> Vec<String> {
+        store
+            .load_existing(store.id())
+            .expect("authorized")
+            .expect("existing room")
+            .completed_turns()
+            .iter()
+            .map(|turn| turn.answer().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn siblings_and_anchor_do_not_see_each_others_turns() -> TestResult {
+        let unlock = Unlock::new()?;
+        let anchor = unlock.anchor_with_room();
+        let reader = anchor.sibling(uia_room("reader")).expect("reader");
+        let writer = reader.sibling(uia_room("writer")).expect("writer");
+        for sibling in [&reader, &writer] {
+            assert!(matches!(sibling.load_existing(sibling.id()), Ok(None)));
+            assert!(matches!(sibling.create_sibling_room(), Ok(true)));
+            assert!(matches!(sibling.create_sibling_room(), Ok(false)));
+        }
+        say(&anchor, "from the anchor");
+        say(&reader, "from the reader");
+        assert!(matches!(reader.create_sibling_room(), Ok(false)));
+        assert_eq!(answers(&anchor), ["from the anchor"]);
+        assert_eq!(answers(&reader), ["from the reader"]);
+        assert!(answers(&writer).is_empty());
+        for (store, foreign) in [
+            (&reader, writer.id()),
+            (&reader, anchor.id()),
+            (&anchor, reader.id()),
+        ] {
+            assert!(matches!(
+                store.load(foreign),
+                Err(VaultError::InvalidKeyScope)
+            ));
+        }
+
+        std::fs::copy(reader.path(reader.id()), writer.path(writer.id()))?;
+        assert!(matches!(
+            writer.load_existing(writer.id()),
+            Err(VaultError::Corrupt)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_anchor_gets_no_second_handle_and_no_sibling_genesis() -> TestResult {
+        let unlock = Unlock::new()?;
+        let anchor = unlock.anchor();
+        let reader = anchor.sibling(uia_room("reader")).expect("reader");
+        for store in [&anchor, &reader] {
+            assert!(matches!(
+                store.sibling(room(true)),
+                Err(VaultError::InvalidKeyScope)
+            ));
+        }
+        assert!(matches!(
+            anchor.create_sibling_room(),
+            Err(VaultError::InvalidKeyScope)
+        ));
+        assert_eq!(std::fs::read_dir(unlock.dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn one_revoke_locks_every_handle_and_a_drop_locks_none() -> TestResult {
+        let unlock = Unlock::new()?;
+        let anchor = unlock.anchor_with_room();
+        let reader = anchor.sibling(uia_room("reader")).expect("reader");
+        assert!(matches!(reader.create_sibling_room(), Ok(true)));
+        reader.create_book().expect("book");
+        drop(anchor.sibling(uia_room("writer")).expect("writer"));
+        assert!(anchor.require_active().is_ok());
+        assert!(matches!(anchor.load_existing(anchor.id()), Ok(Some(_))));
+
+        anchor.revoke();
+        assert!(matches!(
+            reader.load_existing(reader.id()),
+            Err(VaultError::Locked)
+        ));
+        assert!(matches!(reader.read_book(), Err(VaultError::Locked)));
+        assert!(matches!(
+            reader.create_sibling_room(),
+            Err(VaultError::Locked)
+        ));
+        assert!(matches!(
+            anchor.sibling(uia_room("reader")),
+            Err(VaultError::Locked)
+        ));
+
+        let anchor = unlock.anchor();
+        let reader = anchor.sibling(uia_room("reader")).expect("reader");
+        reader.revoke();
+        assert!(matches!(
+            anchor.load_existing(anchor.id()),
+            Err(VaultError::Locked)
+        ));
+        Ok(())
+    }
+
     #[test]
     fn manual_memory_pins_only_a_committed_source_and_revokes_all_access() -> TestResult {
         let dir = fixture_dir()?;
         let (signing, verifier) = MlDsa65Impl::keypair(&mut OsRng)?;
         let id = room(true);
-        let open = || SealedRoomVault::open_bound_room(
-            dir.path().to_owned(), id.clone(),
-            material([7; 32], [9; 16], 1, signing.as_bytes(), verifier.as_bytes()),
-        ).expect("authorized store");
+        let open = || {
+            SealedRoomVault::open_bound_room(
+                dir.path().to_owned(),
+                id.clone(),
+                material([7; 32], [9; 16], 1, signing.as_bytes(), verifier.as_bytes()),
+            )
+            .expect("authorized store")
+        };
         let store = open();
         let empty = open_room(&store, &id).expect("initial room");
-        assert!(store.manual_memory(0, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: true })).expect("bounded admission").is_none());
-        commit_turn(&store, &empty, "secret source question", "secret source answer").expect("durable pair");
-        let saved = store.manual_memory(1, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: true })).expect("save").expect("confirmed");
+        assert!(
+            store
+                .manual_memory(
+                    0,
+                    Some(MemoryChange {
+                        expected_memory_revision: 0,
+                        ordinal: 1,
+                        save: true
+                    })
+                )
+                .expect("bounded admission")
+                .is_none()
+        );
+        commit_turn(
+            &store,
+            &empty,
+            "secret source question",
+            "secret source answer",
+        )
+        .expect("durable pair");
+        let saved = store
+            .manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 0,
+                    ordinal: 1,
+                    save: true,
+                }),
+            )
+            .expect("save")
+            .expect("confirmed");
         assert_eq!(saved[8], 1);
         store.revoke();
-        assert!(matches!(store.manual_memory(1, None), Err(VaultError::Locked)));
+        assert!(matches!(
+            store.manual_memory(1, None),
+            Err(VaultError::Locked)
+        ));
         let next = open();
         assert_eq!(next.manual_memory(1, None).expect("restart"), Some(saved));
-        assert!(next.manual_memory(1, Some(MemoryChange { expected_memory_revision: 0, ordinal: 1, save: false })).expect("stale").is_none());
-        let removed = next.manual_memory(1, Some(MemoryChange { expected_memory_revision: 1, ordinal: 1, save: false })).expect("delete").expect("confirmed");
+        assert!(
+            next.manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 0,
+                    ordinal: 1,
+                    save: false
+                })
+            )
+            .expect("stale")
+            .is_none()
+        );
+        let removed = next
+            .manual_memory(
+                1,
+                Some(MemoryChange {
+                    expected_memory_revision: 1,
+                    ordinal: 1,
+                    save: false,
+                }),
+            )
+            .expect("delete")
+            .expect("confirmed");
         assert_eq!(removed[8], 0);
-        assert_eq!(open().manual_memory(1, None).expect("deleted reference stays deleted"), Some(removed));
+        assert_eq!(
+            open()
+                .manual_memory(1, None)
+                .expect("deleted reference stays deleted"),
+            Some(removed)
+        );
         let source = next.load(&id).expect("authorized").expect("still exists");
         assert_eq!(source.completed_turns()[0].answer(), "secret source answer");
         Ok(())

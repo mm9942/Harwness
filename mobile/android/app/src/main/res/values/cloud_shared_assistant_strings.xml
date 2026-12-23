@@ -6,7 +6,7 @@
     <string name="cloud_shared_assistant_status_tab">Room status</string>
     <string name="cloud_shared_assistant_conversation_tab">Conversation</string>
     <string name="cloud_shared_assistant_host">Server: %1$s</string>
-    <string name="cloud_shared_assistant_disclosure">This is a separate, opt-in room on the selected server for approved devices on your verified account. Nothing from the local or device-only assistant is copied.</string>
+    <string name="cloud_shared_assistant_disclosure">This is a separate, opt-in room on the selected server for approved devices on your verified account. Nothing from the local or device-only assistant is copied. The server decrypts, processes and stores messages and replies, and the selected model provider receives what is sent to the model. Onion/TLS protects the transport only.</string>
     <string name="cloud_shared_assistant_unprovisioned">No shared room has been set up for this account on this server.</string>
     <string name="cloud_shared_assistant_not_granted">This device does not have access. Ask an owner device to approve the request.</string>
     <string name="cloud_shared_assistant_fingerprint_missing">This device key could not be verified. Reconnect before requesting access.</string>
@@ -21,7 +21,7 @@
     <string name="cloud_shared_assistant_message">Message</string>
     <string name="cloud_shared_assistant_answer">Shared Assistant</string>
     <string name="cloud_shared_assistant_prompt">Message to the shared Assistant</string>
-    <string name="cloud_shared_assistant_recipient_disclosure">Approved devices can read messages and replies in this room.</string>
+    <string name="cloud_shared_assistant_recipient_disclosure">Approved devices and the server can read messages and replies in this room. The selected model provider receives what is sent to the model.</string>
     <string name="cloud_shared_assistant_send">Send to shared room</string>
     <string name="cloud_shared_assistant_retry">Retry the same message</string>
     <string name="cloud_shared_assistant_retry_checked">The message ID was not in the shared history returned by the server. You can retry the same message with the same ID.</string>

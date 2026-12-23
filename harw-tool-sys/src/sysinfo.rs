@@ -235,6 +235,7 @@ pub fn run_uname(args: &UnameArgs) -> ToolOutput {
 #[harw_macros::tool(
     name = "sys.free",
     description = "Reports memory and swap like free: total, used (total minus available), free, shared, buffers, cache, available in bytes, optionally human-readable (-h). Use when you need the current memory situation instead of running free. Returns JSON {total_bytes, used_bytes, available_bytes, swap_*_bytes, used_percent}. Read-only, Linux only.",
+    model_description = "Reports memory and swap: total, used (total minus available), free, shared, buffers, cache and available. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"
@@ -250,6 +251,7 @@ async fn sys_free(
 #[harw_macros::tool(
     name = "sys.uptime",
     description = "Reports how long the system has been up, since when, and the 1/5/15 minute load averages like uptime. Use when you need system age or load instead of running uptime. Returns JSON {uptime_secs, pretty, up_since, load_average:{one,five,fifteen}, tasks_running, tasks_total}. Read-only, Linux only.",
+    model_description = "Reports uptime, boot time, 1/5/15 minute load averages and task counts. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"
@@ -268,6 +270,7 @@ async fn sys_uptime(
 #[harw_macros::tool(
     name = "sys.uname",
     description = "Reports kernel and system identification like uname: -a all, -s kernel_name (default), -n nodename, -r kernel_release, -v kernel_version, -m machine, -o operating_system. Use when you need kernel, hostname or architecture instead of running uname. Returns JSON {fields:[{field,value}], text} in uname -a order. Read-only.",
+    model_description = "Reports kernel name (default), release, version, machine, hostname and operating system like uname. Read-only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools"

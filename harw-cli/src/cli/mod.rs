@@ -36,6 +36,8 @@ mod lens;
 mod mcp;
 mod models;
 mod node;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command;
 mod pr_review;
 mod project;
 mod provider;
@@ -45,6 +47,8 @@ mod session;
 mod sessions_backfill;
 mod settings;
 mod skill;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal;
 mod tool;
 mod uia;
 pub mod values;
@@ -70,6 +74,8 @@ pub use lens::*;
 pub use mcp::*;
 pub use models::*;
 pub use node::*;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+pub use operator_command::*;
 pub use pr_review::*;
 pub use project::*;
 pub use provider::*;
@@ -79,6 +85,8 @@ pub use session::*;
 pub use sessions_backfill::*;
 pub use settings::*;
 pub use skill::*;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+pub use terminal::*;
 pub use tool::*;
 pub use uia::*;
 pub use values::*;
@@ -169,6 +177,16 @@ pub enum Command {
     },
     /// Hängt sich an eine laufende Host-Sitzung an (lokaler Socket oder Own-Cloud-Host).
     Attach(AttachArgs),
+    /// Zeigt freigegebene Diagnoseereignisse von Android und Server über den eingerichteten Onion-Host.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Diagnose(crate::diagnose::Args),
+    /// Verwaltet Terminals auf einem gepinnten Onion-Knoten.
+    #[cfg(all(unix, feature = "onion-terminal-client"))]
+    Terminal(TerminalArgs),
+    /// Führt exakt freigegebene Operatorbefehle auf einem gepinnten Onion-Knoten aus.
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    #[command(name = "command")]
+    OperatorCommand(OperatorCommandArgs),
 
     // ── Konfiguration ───────────────────────────────────────────────────
     /// Zeigt und ändert Konfigurationswerte und Freigaben; ohne Unterbefehl startet ein Menü.
@@ -313,6 +331,13 @@ pub enum Command {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         config_dir: Option<PathBuf>,
     },
+    /// Executes one previously admitted local WorkDriver job.
+    #[command(name = "__local-work-driver", hide = true)]
+    LocalWorkDriver { work_id: String },
+    /// Execute a single owner-authorized and ticketed Personal UIA cycle.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[command(name = "__local-intent-cycle", hide = true)]
+    LocalPersonalCycle { work_id: String },
     /// Startet die lokale Web-Oberfläche (Kontrollebene) auf einem Unix-Socket.
     ///
     /// Ohne Flag bindet sie `<home>/web.sock` (Entwicklungs-Rückfall). Mit
@@ -388,25 +413,43 @@ pub enum Command {
     Init,
     /// Richtet Anbieter, Modell und optional einen Kanal Schritt für Schritt ein.
     Onboard,
+    /// Liest den lokalen Einrichtungsstand ohne Modell oder Anmeldung.
+    Setup {
+        #[command(subcommand)]
+        action: SetupAction,
+    },
+    /// Listet die einkompilierten optionalen Onion-Funktionen, unabhängig von der Host-Konfiguration.
+    Features,
     /// Prüft Konfiguration und Verweise auf Fehler.
     Doctor {
         /// Statt der Home-Konfiguration genau dieses Verzeichnis prüfen.
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         config_dir: Option<PathBuf>,
     },
-    /// Sucht nach einer neuen Version und installiert sie (Release, sonst aus den Quellen).
+    /// Sucht im gewählten Kanal nach einer neuen Version und installiert sie.
     ///
-    /// Mit `--check` wird nur geprüft; Exit-Code 10 heißt „neuere Release verfügbar“.
+    /// Der Kanal ist `stable` oder `beta`; `--channel` wechselt ihn dauerhaft.
+    /// Mit `--check` wird nur geprüft; Exit-Code 10 heißt „neuere Version verfügbar“.
+    /// `--rollback` holt die Programme vor dem letzten Update zurück.
     Update {
         /// Nur prüfen und Stand anzeigen, nichts installieren.
-        #[arg(long, conflicts_with_all = ["yes", "dismiss"])]
+        #[arg(long, conflicts_with_all = ["yes", "dismiss", "restart", "rollback"])]
         check: bool,
-        /// Ohne Rückfrage installieren.
+        /// Ohne Rückfrage installieren; startet allein keinen Dienst neu.
         #[arg(long, short = 'y', conflicts_with = "dismiss")]
         yes: bool,
         /// Den Start-Hinweis auf die bekannte neueste Version ausblenden.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["channel", "restart", "rollback"])]
         dismiss: bool,
+        /// Update-Kanal wählen und merken (mit `--check` nur einmalig abfragen).
+        #[arg(long, value_enum, value_name = "KANAL")]
+        channel: Option<crate::update_cmd::ChannelArg>,
+        /// Danach die harw-Dienste neu starten, die noch die alte Version benutzen.
+        #[arg(long)]
+        restart: bool,
+        /// Die Programme vor dem letzten Update als Satz zurückholen.
+        #[arg(long, conflicts_with = "channel")]
+        rollback: bool,
     },
     /// Tailscale: Zustand des eigenen Knotens (Zugang über `harw web --tailnet`).
     Tailscale {
@@ -518,8 +561,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LensAction>,
     },
-    /// Ältere Schreibweise von `harw agent uia-new`.
-    #[command(hide = true)]
+    /// Verwaltet installierte UIAs, persönliche Instanzen und Freigaben.
     Uia {
         /// Auszuführende Aktion.
         #[command(subcommand)]
@@ -557,6 +599,51 @@ pub enum Command {
         #[arg(long, value_name = "UNIT", num_args = 0..=1, value_hint = ValueHint::Other)]
         print_systemd: Option<Option<String>>,
     },
+}
+
+/// Deterministische Systemeinrichtung.
+#[derive(Debug, Subcommand)]
+pub enum SetupAction {
+    /// Gibt den redigierten Einrichtungsstand als JSON aus.
+    Status,
+    /// Zeigt den geplanten Ablauf und die dafür erforderlichen Freigaben.
+    Plan(crate::setup_cmd::PlanCommand),
+    /// Setzt die bestätigte Einrichtung am letzten belegten Schritt fort.
+    Resume(crate::setup_cmd::ResumeArgs),
+    /// Prüft den gespeicherten Stand gegen die lokalen Nachweise.
+    Verify(crate::setup_cmd::VerifyArgs),
+    /// Legt für ein Ziel einen Einrichtungsplan an. Genehmigt und ändert keinen Schritt.
+    Start {
+        /// Umfang der gewünschten Einrichtung. Ohne Angabe werden die Möglichkeiten gezeigt.
+        #[arg(long, value_enum)]
+        topology: Option<crate::setup_cmd::StartTarget>,
+    },
+    /// Zeigt den Fortschritt des Einrichtungsplans aus Belegen und lokaler Prüfung.
+    Progress {
+        /// Lesbare Tabelle mit denselben Kennungen statt JSON ausgeben.
+        #[arg(long)]
+        text: bool,
+    },
+    /// Nennt den nächsten offenen Schritt und den passenden Befehl.
+    Next,
+    /// Überspringt einen optionalen Schritt. Davon abhängige Schritte entfallen.
+    Skip {
+        /// Zu überspringender Schritt.
+        #[arg(long, value_enum)]
+        step: crate::setup_cmd::StepId,
+    },
+    /// Nimmt einen übersprungenen Schritt wieder in den Plan auf.
+    Unskip {
+        /// Wieder aufzunehmender Schritt.
+        #[arg(long, value_enum)]
+        step: crate::setup_cmd::StepId,
+    },
+    /// Beendet den Einrichtungsplan. Belege und bereits erfolgte Änderungen bleiben.
+    Cancel,
+    /// Zeigt den vorgemerkten Einrichtungsvorschlag und den passenden Prüfbefehl. Genehmigt nichts.
+    Proposals,
+    /// Prüft den Stand und fragt auf Wunsch die Einrichtungshilfe. Merkt höchstens einen Vorschlag vor.
+    HelpChat,
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

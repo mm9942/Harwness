@@ -1,12 +1,9 @@
-// Pflichttest: kein Aufruf geht an einen Pfad, der nicht in WEB_ROUTES steht
-// (Knoten UI-07). Da `WEB_ROUTES` leer ist, müssen alle `resolve*`-Funktionen
-// `undefined` liefern und alle `fetch*`-Funktionen dürfen `fetch` NICHT
-// aufrufen — das ist der strukturelle Beweis, nicht nur eine Beobachtung.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WEB_ROUTES } from "@/lib/webClient";
 
 import {
+  ADMIN_OPERATIONS,
   fetchDefinitionRegistry,
   fetchModelBehaviorProposals,
   fetchModelCatalog,
@@ -20,8 +17,11 @@ describe("webRoutes (Verwaltungsfläche)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("WEB_ROUTES ist zum Zeitpunkt dieses Knotens leer", () => {
-    expect(WEB_ROUTES.length).toBe(0);
+  it("die Verwaltungsoperationen sind noch nicht deklariert", () => {
+    const declared = WEB_ROUTES.map((route) => route.operation);
+    for (const operation of Object.values(ADMIN_OPERATIONS)) {
+      expect(declared).not.toContain(operation);
+    }
   });
 
   it("resolve* liefert überall undefined, solange keine Route deklariert ist", () => {

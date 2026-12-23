@@ -10,21 +10,24 @@
 //! and no guessed key-file format is silently accepted.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use harw_fsutil::AtomicWriteOutcome;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::chain::{
     AUDIT_FORMAT_VERSION, AUDIT_MAGIC, AuditLog, PersistedChainStatus, canonical_bytes,
+    load_persisted_audit_log,
 };
 use crate::audit::checkpoint::{
     CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MAGIC, Checkpoint, CheckpointLog,
-    PersistedCheckpointStatus,
+    PersistedCheckpointStatus, load_persisted_checkpoint_log,
 };
 use crate::audit::event::{Actor, SubjectRef};
 use crate::dek_wrapper::DekWrapper;
@@ -99,6 +102,17 @@ impl V3MigrationReport {
 /// [`SecretEnvelopeFormat::KmsWrappedV3`]. Existing records are never
 /// rewritten implicitly: migration is the explicit
 /// [`Self::migrate_all_to_v3`].
+///
+/// Several handles and processes may use one root. Every mutation takes an
+/// exclusive lock on the root directory, loads the index and the audit
+/// history from disk again, and only then changes anything. `audit.log` is
+/// written last: it is the commit point of [`Self::create`],
+/// [`Self::delete`], [`Self::rotate`] and [`Self::migrate_all_to_v3`] as far
+/// as the returned result goes: before it a failure is undone, after it the
+/// call returns `Ok`. It does not cover a process death: if the process dies
+/// after the records changed and before `audit.log` was written, nothing is
+/// undone, and the change stays on disk without an audit event. Until its next
+/// mutation a handle reads the state it loaded last.
 pub struct SecretStore {
     root: PathBuf,
     policy: CryptoPolicy,
@@ -109,12 +123,18 @@ pub struct SecretStore {
     index: HashMap<SecretId, StoredSecret>,
     audit: AuditLog,
     checkpoints: CheckpointLog,
+    /// Whether `audit` and `checkpoints` are the persisted history.
+    audit_history_known: bool,
+    /// Whether the last commit is in place without a confirmed directory sync.
+    audit_durability_uncertain: bool,
 }
 
 impl SecretStore {
     /// Build an empty store rooted at `root` with the given policy, KEK
-    /// provenance, and current key generation. Loading records from disk is a
-    /// separate (deferred) step.
+    /// provenance, and current key generation. Nothing is read from disk here,
+    /// neither records nor audit history ([`Self::audit_history_known`] is
+    /// `false`); the first mutation loads both. Use [`Self::open`] to read an
+    /// existing store.
     #[must_use]
     pub fn new(
         root: PathBuf,
@@ -132,6 +152,8 @@ impl SecretStore {
             index: HashMap::new(),
             audit: AuditLog::new(),
             checkpoints: CheckpointLog::new(),
+            audit_history_known: false,
+            audit_durability_uncertain: false,
         }
     }
 
@@ -139,6 +161,7 @@ impl SecretStore {
     /// in-process sealed create/get/delete flow. The key material deliberately
     /// is not derived from `provenance` here: that boundary must first verify
     /// the provenance-specific file, keyring, or environment representation.
+    /// As with [`Self::new`], the first mutation loads what is on disk.
     #[must_use]
     pub fn with_key_material(
         root: PathBuf,
@@ -157,6 +180,8 @@ impl SecretStore {
             index: HashMap::new(),
             audit: AuditLog::new(),
             checkpoints: CheckpointLog::new(),
+            audit_history_known: false,
+            audit_durability_uncertain: false,
         }
     }
 
@@ -164,21 +189,75 @@ impl SecretStore {
     /// persisted under `root`. This constructor intentionally does not resolve
     /// KEK material; callers that need to unseal values must use
     /// [`Self::open_with_key_material`] after verifying that separate boundary.
+    ///
+    /// The persisted audit history (`audit.log`, `checkpoints.log`) is loaded
+    /// and checked as well. A missing, damaged or unreadable history does
+    /// **not** refuse opening: every record is authenticated by its own AEAD
+    /// and opening one never relies on the log, so reading stays safe, and the
+    /// periodic integrity check needs an open store to report the damage.
+    /// [`Self::audit_history_known`] is then `false`. Every mutation loads the
+    /// history again and is refused with
+    /// [`SecretsError::AuditHistoryUnusable`] while it is unusable, so damage
+    /// is never overwritten by a new, shorter log.
+    ///
+    /// Opening takes the store lock to finish an interrupted rotation. If the
+    /// lock is not available (another process holds it, or the file system
+    /// does not support it), the store still opens for reading, unless a
+    /// rotation is pending or running.
+    ///
+    /// # Errors
+    /// - [`SecretsError::StoreBusy`] or [`SecretsError::Io`]: the lock is not
+    ///   available while the secrets directory is being replaced.
+    /// - [`SecretsError::PersistenceFormat`] /
+    ///   [`SecretsError::RotationIncomplete`]: a record is malformed or
+    ///   belongs to another key generation.
     pub fn open(
         root: PathBuf,
         policy: CryptoPolicy,
         provenance: KekProvenance,
         key_version: KeyVersion,
     ) -> SecretsResult<Self> {
+        Self::open_with_lock_timeout(root, policy, provenance, key_version, STORE_LOCK_TIMEOUT)
+    }
+
+    fn open_with_lock_timeout(
+        root: PathBuf,
+        policy: CryptoPolicy,
+        provenance: KekProvenance,
+        key_version: KeyVersion,
+        timeout: Duration,
+    ) -> SecretsResult<Self> {
         let mut store = Self::new(root, policy, provenance, key_version);
+        fs::create_dir_all(&store.root)?;
+        // `_lock` holds the lock until this function returns.
+        let (_lock, lock_error) = match lock_store(&store.root, timeout) {
+            Ok(lock) => (Some(lock), None),
+            Err(error) => (None, Some(error)),
+        };
+        if lock_error.is_none() {
+            recover_secrets_directory(&store.root)?;
+        }
         store.index = load_index(&store.root, store.key_version)?;
+        // Without the lock nothing was reconciled: an interrupted or running
+        // replacement must not be read as an empty store.
+        if let Some(error) = lock_error
+            && replacement_pending(&store.root)?
+        {
+            return Err(error);
+        }
+        if let Ok((audit, checkpoints)) = load_audit_state(&store.root, !store.index.is_empty()) {
+            store.audit = audit;
+            store.checkpoints = checkpoints;
+            store.audit_history_known = true;
+        }
         Ok(store)
     }
 
     /// Open a store and reconstruct its index from the sealed entries already
     /// persisted under `root`. Every entry is validated before it is indexed;
     /// malformed, duplicate, or ID-mismatched data refuses startup rather than
-    /// silently dropping or replacing a secret.
+    /// silently dropping or replacing a secret. The audit history and the store
+    /// lock are handled as described for [`Self::open`].
     pub fn open_with_key_material(
         root: PathBuf,
         policy: CryptoPolicy,
@@ -244,26 +323,82 @@ impl SecretStore {
         self.index.is_empty()
     }
 
-    /// The in-memory audit log, including every successful store mutation.
+    /// The audit log as this handle knows it: the history loaded from
+    /// `audit.log` by `open` or by the last mutation, followed by the events of
+    /// this handle. Mutations of other handles appear after the next mutation
+    /// here, or after opening again. If [`Self::audit_history_known`] is
+    /// `false`, the log is empty because the history is unknown, not because
+    /// nothing was recorded.
+    ///
+    /// Versions before the history was loaded replaced `audit.log` on the
+    /// first change of each process. Such a log is intact but shortened. The
+    /// lost events cannot be restored, and the file itself does not show that
+    /// they are missing.
     #[must_use]
     pub fn audit_log(&self) -> &AuditLog {
         &self.audit
     }
 
-    /// Die In-Memory-Checkpoint-Kette dieses Handles: jeder über
-    /// [`Self::sign_checkpoint`] erfolgreich signierte und dauerhaft
-    /// geschriebene Checkpoint, in Signierreihenfolge. Wie
-    /// [`Self::audit_log`] enthält sie nur, was über dieses Handle entstand;
-    /// `open` lädt keine persistierten Checkpoints (dafür gibt es
-    /// [`Self::verify_persisted_checkpoints`]).
+    /// Die Checkpoint-Kette, wie dieses Handle sie kennt: die aus
+    /// `checkpoints.log` geladenen Checkpoints, gefolgt von den über
+    /// [`Self::sign_checkpoint`] dieses Handles signierten, in
+    /// Signierreihenfolge. Beim Laden wird die Struktur geprüft und jeder
+    /// Checkpoint gegen das Audit-Log gehalten, aber keine Signatur (dafür
+    /// gibt es [`Self::verify_checkpoints`]). Ist
+    /// [`Self::audit_history_known`] `false`, ist die Kette leer, weil die
+    /// Historie unbekannt ist.
     #[must_use]
     pub fn checkpoint_log(&self) -> &CheckpointLog {
         &self.checkpoints
     }
 
-    /// Signiert den aktuellen Kettenkopf des In-Memory-Audit-Logs (§4.2) als
-    /// neuen ML-DSA-65-Checkpoint, hängt ihn an die Checkpoint-Kette an und
-    /// schreibt `audit.log` und `checkpoints.log` (jede Datei für sich atomar).
+    /// Whether [`Self::audit_log`] and [`Self::checkpoint_log`] are the
+    /// persisted history. `false` means that it was not loaded
+    /// ([`Self::new`], [`Self::with_key_material`]) or could not be used; both
+    /// logs are then empty because the history is unknown, not because it is
+    /// zero.
+    #[must_use]
+    pub fn audit_history_known(&self) -> bool {
+        self.audit_history_known
+    }
+
+    /// Whether the last commit of this handle is in place but its directory
+    /// could not be synced, so that a crash of the machine may still undo it.
+    /// The next commit without such a failure clears this again.
+    #[must_use]
+    pub fn audit_durability_uncertain(&self) -> bool {
+        self.audit_durability_uncertain
+    }
+
+    /// Start a mutation: take the exclusive store lock, finish an interrupted
+    /// rotation, and load the index and the audit history from disk, because
+    /// another handle or process may have changed both. The returned file
+    /// holds the lock and must live until the mutation ends; the lock must not
+    /// be taken a second time meanwhile. On an error the memory state is
+    /// unchanged.
+    fn begin_mutation(&mut self) -> SecretsResult<File> {
+        let lock = lock_store(&self.root, STORE_LOCK_TIMEOUT)?;
+        recover_secrets_directory(&self.root)?;
+        let index = load_index(&self.root, self.key_version)?;
+        let (audit, checkpoints) = load_audit_state(&self.root, !index.is_empty())?;
+        self.index = index;
+        self.audit = audit;
+        self.checkpoints = checkpoints;
+        self.audit_history_known = true;
+        Ok(lock)
+    }
+
+    /// Remember whether the commit that just happened is known to be durable.
+    fn note_commit(&mut self, outcome: &AtomicWriteOutcome) {
+        self.audit_durability_uncertain =
+            matches!(outcome, AtomicWriteOutcome::DurabilityUncertain(_));
+    }
+
+    /// Signiert den aktuellen Kettenkopf des Audit-Logs (§4.2), das dafür
+    /// unter der Speichersperre neu geladen wird, als neuen
+    /// ML-DSA-65-Checkpoint, hängt ihn an die Checkpoint-Kette an und schreibt
+    /// `checkpoints.log` atomar. `audit.log` bleibt unverändert; nur wenn es
+    /// noch fehlt, wird es leer angelegt.
     ///
     /// Der Checkpoint trägt den Kettenkopf-Hash, die Ereigniszahl als
     /// Sequenznummer, den Signierzeitpunkt und die Signatur über
@@ -279,16 +414,20 @@ impl SecretStore {
     /// verwendet.
     ///
     /// Transaktional wie die Mutationen: Die In-Memory-Checkpoint-Kette
-    /// ändert sich erst, nachdem der Zustand dauerhaft geschrieben wurde.
+    /// ändert sich erst, nachdem `checkpoints.log` ersetzt wurde. Scheitert
+    /// nur noch der Verzeichnis-Sync danach, gilt der Checkpoint als
+    /// geschrieben (siehe [`Self::audit_durability_uncertain`]).
     ///
     /// # Errors
     /// - [`AuditError::NonMonotonicCheckpoint`]: seit dem letzten Checkpoint
     ///   wurde kein neues Audit-Ereignis aufgezeichnet.
     /// - [`AuditError::CheckpointSigning`]: `crypt_guard` konnte mit
     ///   `signing_key` nicht signieren (z. B. ungültige Seed-Länge).
-    /// - [`AuditError::Io`]: der Audit-/Checkpoint-Zustand konnte nicht
-    ///   dauerhaft geschrieben werden.
+    /// - [`AuditError::Io`]: die Sperre war nicht zu bekommen, die Historie
+    ///   ist unbrauchbar, oder der Checkpoint-Zustand konnte nicht geschrieben
+    ///   werden.
     pub fn sign_checkpoint(&mut self, signing_key: &SecretBox<[u8]>) -> AuditResult<Checkpoint> {
+        let _lock = self.begin_mutation().map_err(audit_persistence_error)?;
         let mut next_checkpoints = self.checkpoints.clone();
         let checkpoint = next_checkpoints
             .emit(
@@ -297,8 +436,11 @@ impl SecretStore {
                 signing_key,
             )?
             .clone();
-        persist_audit_state(&self.root, &self.audit, &next_checkpoints)
+        prepare_audit_files(&self.root, &self.audit, &self.checkpoints)
             .map_err(audit_persistence_error)?;
+        let outcome = persist_checkpoint_log(&self.root, &next_checkpoints)
+            .map_err(audit_persistence_error)?;
+        self.note_commit(&outcome);
         self.checkpoints = next_checkpoints;
         Ok(checkpoint)
     }
@@ -324,25 +466,22 @@ impl SecretStore {
     ///   (z. B. ein nach dem Checkpoint gekürztes Audit-Log).
     /// - [`AuditError::InvalidCheckpointSignature`]: eine Signatur verifiziert
     ///   nicht gegen `verification_key`.
+    /// - [`AuditError::Io`]: dieses Handle kennt die Historie nicht
+    ///   ([`Self::audit_history_known`]); zwei leere Ketten wären sonst
+    ///   fälschlich in Ordnung.
     pub fn verify_checkpoints(&self, verification_key: &[u8]) -> AuditResult<()> {
+        if !self.audit_history_known {
+            return Err(AuditError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "audit history of this handle is not loaded",
+            )));
+        }
         self.audit.verify()?;
         self.checkpoints.verify_chain()?;
         self.checkpoints.check_monotonic()?;
         self.checkpoints.check_within_log(self.audit.len() as u64)?;
         for checkpoint in self.checkpoints.checkpoints() {
-            let expected = audit_head_after(&self.audit, checkpoint.event_count).ok_or(
-                AuditError::CheckpointBeyondLog {
-                    referenced: checkpoint.event_count,
-                    actual: self.audit.len() as u64,
-                },
-            )?;
-            if expected != checkpoint.chain_head_hash {
-                return Err(AuditError::ChainBroken {
-                    index: checkpoint.event_count,
-                    expected,
-                    found: checkpoint.chain_head_hash,
-                });
-            }
+            check_checkpoint_head(&self.audit, checkpoint)?;
             self.checkpoints
                 .verify_signature(checkpoint, verification_key)?;
         }
@@ -351,17 +490,14 @@ impl SecretStore {
 
     /// Load this store's persisted `audit.log` from disk and verify its hash
     /// chain end to end, independent of `self`'s in-memory
-    /// [`Self::audit_log`] (which only accumulates mutations made through
-    /// this particular handle — see the module docs above for why `open`
-    /// does not populate it from disk).
+    /// [`Self::audit_log`].
     ///
-    /// This is a deliberately separate, explicitly-called path rather than
-    /// something `open`/`open_with_key_material` runs automatically: the
-    /// persisted chain matters to a periodic external tamper check (e.g. a
-    /// gateway re-verifying every 15 minutes), not to the in-process
-    /// create/get/delete path. Loading and rehashing the full audit history
-    /// on every `open` would tax every secret operation for a check most
-    /// callers never need.
+    /// Opening and every mutation run the same check, but a handle keeps what
+    /// it loaded then. A periodic external tamper check (e.g. a gateway
+    /// re-verifying every 15 minutes) needs the file as it is on disk now, and
+    /// it needs the exact finding, which `open` only reduces to
+    /// [`Self::audit_history_known`]. This path changes neither the handle nor
+    /// the disk and takes no lock.
     ///
     /// # Errors
     /// See [`crate::audit::chain::load_and_verify_persisted_chain`] for the
@@ -373,9 +509,10 @@ impl SecretStore {
 
     /// Load this store's persisted `checkpoints.log` from disk and verify it
     /// end to end against `audit_event_count` — the checkpoint-file
-    /// counterpart to [`Self::verify_persisted_audit_chain`], for the same
-    /// reason kept as a deliberately separate, explicitly-called path rather
-    /// than something `open`/`open_with_key_material` runs automatically.
+    /// counterpart to [`Self::verify_persisted_audit_chain`], kept as a
+    /// separate, explicitly-called path for the same reason: it looks at the
+    /// file as it is now. It is also the only path that can check the
+    /// signatures on disk; opening has no verification key.
     ///
     /// # Arguments
     /// - `audit_event_count` (`u64`): the already-verified event count of
@@ -444,8 +581,22 @@ impl SecretStore {
     /// configured (no local KEK material needed), otherwise as a V2 record
     /// under the local KEK (the default, unchanged).
     ///
-    /// The sealed entry is durably written before either the index or audit
-    /// state advances.
+    /// The value is sealed before the store lock is taken, so a missing KEK or
+    /// an unreachable KMS leaves no trace and holds no lock. The sealed entry is
+    /// durably written before the audit log, and only then the index and audit
+    /// state of this handle advance. If the audit log cannot be written, the
+    /// entry is removed again.
+    ///
+    /// # Errors
+    /// Besides sealing and I/O errors:
+    /// - [`SecretsError::AuditHistoryUnusable`]: see [`Self::open`].
+    /// - [`SecretsError::StoreBusy`]: another process holds the store lock.
+    /// - [`SecretsError::RotationIncomplete`]: another handle rotated the KEK.
+    /// - [`SecretsError::RollbackIncomplete`]: writing failed, and removing
+    ///   the new entry could not be confirmed.
+    ///
+    /// After `audit.log` was replaced this returns `Ok`, even if the final
+    /// directory sync failed ([`Self::audit_durability_uncertain`]).
     pub fn create(
         &mut self,
         name: &str,
@@ -496,6 +647,8 @@ impl SecretStore {
             },
             record,
         };
+        let _lock = self.begin_mutation()?;
+        prepare_audit_files(&self.root, &self.audit, &self.checkpoints)?;
         persist_secret(&self.root, &stored)?;
         let mut next_audit = self.audit.clone();
         next_audit.append(
@@ -503,14 +656,15 @@ impl SecretStore {
             "secret.create",
             vec![SubjectRef::new("secret", &format_secret_id(&id))],
         );
-        if let Err(error) = persist_audit_state(&self.root, &next_audit, &self.checkpoints) {
-            // The secret write committed before the audit state. Undo that
-            // write so a failed mutation is not visible after restart. Keep
-            // the audit error: a rollback failure is secondary diagnostic
-            // information and must not obscure the failed audit persistence.
-            let _ = remove_persisted_secret(&self.root, &id);
-            return Err(error);
-        }
+        let outcome = match persist_audit_log(&self.root, &next_audit) {
+            Ok(outcome) => outcome,
+            // The secret write happened before the audit write. Undo it so a
+            // failed mutation is not visible after restart.
+            Err(error) => {
+                return Err(rolled_back(error, remove_persisted_secret(&self.root, &id)));
+            }
+        };
+        self.note_commit(&outcome);
         self.audit = next_audit;
         let previous = self.index.insert(id, stored);
         debug_assert!(
@@ -600,16 +754,27 @@ impl SecretStore {
     ///
     /// The full replacement directory is staged and synced before it is
     /// promoted. The previous active directory remains as a recovery/rollback
-    /// copy until the rotation audit state is durable. Neither the in-memory
+    /// copy until the rotation audit state is written. Neither the in-memory
     /// generation nor KEK material changes until that transaction succeeds.
+    /// The records are read from disk under the store lock first, so secrets
+    /// other handles created meanwhile are rotated too.
+    ///
+    /// The caller must store the next KEK durably before calling, and keep the
+    /// current one until this returns: if the process dies between promoting
+    /// the directory and writing `audit.log`, recovery keeps the promoted
+    /// records, which only the next KEK opens, although no event was recorded.
+    /// If it dies before the promotion, only the current KEK opens them.
+    ///
+    /// # Errors
+    /// The errors listed for [`Self::create`]. After
+    /// [`SecretsError::RollbackIncomplete`] the records on disk may be wrapped
+    /// under either KEK: the caller must keep both. After any other error the
+    /// current KEK stays valid. Once `audit.log` was replaced the rotation is
+    /// committed and this returns `Ok`.
     pub fn rotate(&mut self, next_key_material: KekMaterial) -> SecretsResult<()> {
-        let current_material =
-            self.key_material
-                .as_ref()
-                .ok_or_else(|| SecretsError::KekUnavailable {
-                    kind: provenance_kind(&self.provenance).to_owned(),
-                    reason: "no validated KEK material was supplied".to_owned(),
-                })?;
+        self.require_key_material()?;
+        let _lock = self.begin_mutation()?;
+        let current_material = self.require_key_material()?;
         let next_key_version = self.key_version.next();
         let now = jiff::Timestamp::now();
         let mut rotated_index = self.index.clone();
@@ -660,10 +825,12 @@ impl SecretStore {
             stored.metadata.updated_at = now;
         }
 
+        prepare_audit_files(&self.root, &self.audit, &self.checkpoints)?;
         stage_secrets_directory(&self.root, rotated_index.values())?;
         let replacement = match promote_staged_secrets_directory(&self.root) {
             Ok(replacement) => replacement,
             Err(error) => {
+                // Only cleanup: the next open or mutation removes it as well.
                 let _ = remove_staged_secrets_directory(&self.root);
                 return Err(error);
             }
@@ -676,15 +843,16 @@ impl SecretStore {
             .map(|stored| SubjectRef::new("secret", &format_secret_id(&stored.record.id)))
             .collect();
         next_audit.append(Actor::System, "secret.rotate", subjects);
-        if let Err(error) = persist_audit_state(&self.root, &next_audit, &self.checkpoints) {
-            let _ = replacement.rollback();
-            return Err(error);
-        }
+        let outcome = match persist_audit_log(&self.root, &next_audit) {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(rolled_back(error, replacement.rollback())),
+        };
 
         // The old directory is only cleanup after the promoted replacement and
-        // audit state are durable. If cleanup fails, startup recovery safely
-        // removes it while retaining the active directory.
+        // audit state are in place. If cleanup fails, recovery at the next open
+        // or mutation safely removes it while retaining the active directory.
         let _ = replacement.finalize();
+        self.note_commit(&outcome);
         self.index = rotated_index;
         self.key_version = next_key_version;
         self.key_material = Some(next_key_material);
@@ -700,9 +868,13 @@ impl SecretStore {
     /// V3 are left untouched.
     ///
     /// Transactional like [`Self::rotate`]: the full replacement directory is
-    /// staged and promoted, then the `secret.migrate_v3` audit event is made
-    /// durable; any failure leaves memory and disk unchanged. With nothing to
-    /// migrate, nothing is written and no audit event is recorded.
+    /// staged and promoted, then the `secret.migrate_v3` audit event is
+    /// written; a failure leaves the memory state on the old records and
+    /// restores the disk, or reports [`SecretsError::RollbackIncomplete`]. If
+    /// the process dies between promoting the directory and writing
+    /// `audit.log`, recovery keeps the migrated records although no event was
+    /// recorded. With nothing to migrate, nothing is written and no audit event
+    /// is recorded.
     ///
     /// # Errors
     /// - [`SecretsError::DekWrapperUnavailable`]: no DEK wrapper configured.
@@ -710,7 +882,8 @@ impl SecretStore {
     ///   KEK material was supplied to open them.
     /// - [`SecretsError::RotationIncomplete`]: a V1/V2 record is not at the
     ///   store's current KEK generation.
-    /// - Every error of [`crate::envelope::rewrap_to_v3`] and of persistence.
+    /// - Every error of [`crate::envelope::rewrap_to_v3`] and of persistence,
+    ///   including those listed for [`Self::create`].
     pub fn migrate_all_to_v3(&mut self) -> SecretsResult<V3MigrationReport> {
         let wrapper =
             self.dek_wrapper
@@ -719,6 +892,7 @@ impl SecretStore {
                     profile: "none".to_owned(),
                     reason: "V3 migration requires a configured DEK wrapper".to_owned(),
                 })?;
+        let _lock = self.begin_mutation()?;
         let mut report = V3MigrationReport::default();
         let mut migrated_index = self.index.clone();
         let mut subjects = Vec::new();
@@ -758,10 +932,12 @@ impl SecretStore {
             return Ok(report);
         }
 
+        prepare_audit_files(&self.root, &self.audit, &self.checkpoints)?;
         stage_secrets_directory(&self.root, migrated_index.values())?;
         let replacement = match promote_staged_secrets_directory(&self.root) {
             Ok(replacement) => replacement,
             Err(error) => {
+                // Only cleanup: the next open or mutation removes it as well.
                 let _ = remove_staged_secrets_directory(&self.root);
                 return Err(error);
             }
@@ -769,12 +945,14 @@ impl SecretStore {
 
         let mut next_audit = self.audit.clone();
         next_audit.append(Actor::System, "secret.migrate_v3", subjects);
-        if let Err(error) = persist_audit_state(&self.root, &next_audit, &self.checkpoints) {
-            let _ = replacement.rollback();
-            return Err(error);
-        }
+        let outcome = match persist_audit_log(&self.root, &next_audit) {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(rolled_back(error, replacement.rollback())),
+        };
 
+        // Only cleanup, as in `rotate`.
         let _ = replacement.finalize();
+        self.note_commit(&outcome);
         self.index = migrated_index;
         self.audit = next_audit;
         Ok(report)
@@ -790,10 +968,16 @@ impl SecretStore {
     }
 
     /// Durably remove a secret before dropping it from the in-process index.
+    /// Whether the secret exists is decided by the disk, under the store lock.
     ///
-    /// If the audit state cannot be persisted afterwards, the removed entry is
+    /// If the audit log cannot be written afterwards, the removed entry is
     /// restored byte for byte from the raw durable bytes read before removal.
+    ///
+    /// # Errors
+    /// [`SecretsError::NotFound`], I/O errors and those listed for
+    /// [`Self::create`]. Once `audit.log` was replaced this returns `Ok`.
     pub fn delete(&mut self, id: &SecretId) -> SecretsResult<()> {
+        let _lock = self.begin_mutation()?;
         if !self.index.contains_key(id) {
             return Err(SecretsError::NotFound { id: *id });
         }
@@ -805,18 +989,34 @@ impl SecretStore {
         // record. These bytes are sealed ciphertext, never plaintext or KEK
         // material.
         let original_entry = fs::read(directory.join(&file_name))?;
-        remove_persisted_secret(&self.root, id)?;
+        prepare_audit_files(&self.root, &self.audit, &self.checkpoints)?;
+        if let Err(error) = remove_persisted_secret(&self.root, id) {
+            // The entry may be gone although only syncing its directory failed.
+            return Err(match entry_exists(&directory.join(&file_name)) {
+                Ok(true) => error,
+                Ok(false) => rolled_back(
+                    error,
+                    restore_secret_entry(&directory, &file_name, &original_entry),
+                ),
+                Err(check) => rolled_back(error, Err(check)),
+            });
+        }
         let mut next_audit = self.audit.clone();
         next_audit.append(
             Actor::System,
             "secret.delete",
             vec![SubjectRef::new("secret", &format_secret_id(id))],
         );
-        if let Err(error) = persist_audit_state(&self.root, &next_audit, &self.checkpoints) {
-            // Preserve the audit error if this best-effort rollback also fails.
-            let _ = atomic_write(&directory, &file_name, &original_entry);
-            return Err(error);
-        }
+        let outcome = match persist_audit_log(&self.root, &next_audit) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(rolled_back(
+                    error,
+                    restore_secret_entry(&directory, &file_name, &original_entry),
+                ));
+            }
+        };
+        self.note_commit(&outcome);
         self.audit = next_audit;
         let _ = self.index.remove(id);
         Ok(())
@@ -830,6 +1030,54 @@ const SECRETS_STAGE_DIRECTORY: &str = ".secrets-rotation-stage";
 const SECRETS_BACKUP_DIRECTORY: &str = ".secrets-rotation-backup";
 const SECRET_FILE_EXTENSION: &str = "json";
 static NEXT_TEMPORARY_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// How long a caller waits for another handle to finish its mutation.
+const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between two attempts to take the store lock.
+const STORE_LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// Take the exclusive lock of the store at `root`, waiting up to `timeout`.
+///
+/// The lock is on the root directory itself, so it adds no file, needs no
+/// write permission and disappears with its process. The returned file holds
+/// it: bind it to a name, never to `_`. The lock belongs to the open file, so
+/// taking it twice in one call path blocks until the timeout.
+fn lock_store(root: &Path, timeout: Duration) -> SecretsResult<File> {
+    fs::create_dir_all(root)?;
+    let directory = File::open(root)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match directory.try_lock() {
+            Ok(()) => return Ok(directory),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(STORE_LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => return Err(SecretsError::StoreBusy),
+            Err(TryLockError::Error(error)) => return Err(SecretsError::Io(error)),
+        }
+    }
+}
+
+/// The error of a mutation that failed with `cause` and was then undone with
+/// the result `rollback`.
+fn rolled_back(cause: SecretsError, rollback: SecretsResult<()>) -> SecretsError {
+    match rollback {
+        Ok(()) => cause,
+        Err(rollback) => SecretsError::RollbackIncomplete {
+            cause: Box::new(cause),
+            rollback: Box::new(rollback),
+        },
+    }
+}
+
+/// Whether `path` exists in any form, including a dangling symlink.
+fn entry_exists(path: &Path) -> SecretsResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(SecretsError::Io(error)),
+    }
+}
 
 fn format_secret_id(id: &SecretId) -> String {
     id.as_bytes()
@@ -897,10 +1145,18 @@ impl SecretsDirectoryReplacement {
     }
 }
 
+/// Whether an interrupted or running replacement of the secrets directory has
+/// left its stage or backup directory.
+fn replacement_pending(root: &Path) -> SecretsResult<bool> {
+    Ok(staged_secrets_root(root).try_exists()? || backup_secrets_root(root).try_exists()?)
+}
+
 /// Reconcile a previous interrupted directory promotion before inspecting the
-/// active store. The backup always wins when the active directory is absent;
-/// the staged directory is promoted only when no prior active directory exists
-/// to recover. When active exists, either sibling is stale cleanup.
+/// active store. The caller holds the store lock; without it this would remove
+/// the directories of a running rotation. The backup always wins when the
+/// active directory is absent; the staged directory is promoted only when no
+/// prior active directory exists to recover. When active exists, either
+/// sibling is stale cleanup.
 fn recover_secrets_directory(root: &Path) -> SecretsResult<()> {
     fs::create_dir_all(root)?;
     let active = secrets_root(root);
@@ -978,6 +1234,12 @@ fn stage_secrets_directory<'a>(
     sync_directory(&stage)
 }
 
+/// Undo the first step of a promotion: the backup becomes active again.
+fn restore_active_directory(root: &Path) -> SecretsResult<()> {
+    fs::rename(backup_secrets_root(root), secrets_root(root))?;
+    sync_directory(root)
+}
+
 fn promote_staged_secrets_directory(root: &Path) -> SecretsResult<SecretsDirectoryReplacement> {
     let active = secrets_root(root);
     let stage = staged_secrets_root(root);
@@ -998,22 +1260,24 @@ fn promote_staged_secrets_directory(root: &Path) -> SecretsResult<SecretsDirecto
     let had_active_directory = active.exists();
     if had_active_directory {
         fs::rename(&active, &backup)?;
-        sync_directory(root)?;
+        if let Err(error) = sync_directory(root) {
+            return Err(rolled_back(error, restore_active_directory(root)));
+        }
     }
     if let Err(error) = fs::rename(&stage, &active) {
-        if had_active_directory {
-            let _ = fs::rename(&backup, &active);
-            let _ = sync_directory(root);
-        }
-        return Err(SecretsError::Io(error));
+        let rollback = if had_active_directory {
+            restore_active_directory(root)
+        } else {
+            Ok(())
+        };
+        return Err(rolled_back(SecretsError::Io(error), rollback));
     }
     if let Err(error) = sync_directory(root) {
         let replacement = SecretsDirectoryReplacement {
             root: root.to_owned(),
             had_active_directory,
         };
-        let _ = replacement.rollback();
-        return Err(error);
+        return Err(rolled_back(error, replacement.rollback()));
     }
     Ok(SecretsDirectoryReplacement {
         root: root.to_owned(),
@@ -1060,6 +1324,9 @@ fn persist_secret(root: &Path, stored: &StoredSecret) -> SecretsResult<()> {
     persist_secret_in_directory(&directory, stored)
 }
 
+/// Write one sealed entry under a new name. If its directory cannot be synced,
+/// the entry is removed again. That is safe because production callers only
+/// write names that did not exist: a fresh id, or a fresh stage directory.
 fn persist_secret_in_directory(directory: &Path, stored: &StoredSecret) -> SecretsResult<()> {
     if stored.record.id != stored.metadata.id {
         return Err(invalid_durable_data(
@@ -1074,14 +1341,23 @@ fn persist_secret_in_directory(directory: &Path, stored: &StoredSecret) -> Secre
     let serialized = serde_json::to_vec(stored).map_err(|_| {
         persistence_format_error("encode durable secret JSON", "serialization failed")
     })?;
-    atomic_write(directory, &secret_file_name(&stored.record.id), &serialized)
+    let file_name = secret_file_name(&stored.record.id);
+    match atomic_write(directory, &file_name, &serialized)? {
+        AtomicWriteOutcome::Committed => Ok(()),
+        AtomicWriteOutcome::DurabilityUncertain(error) => Err(rolled_back(
+            SecretsError::Io(error),
+            remove_secret_entry(directory, &file_name),
+        )),
+    }
 }
 
+/// Load and validate every sealed entry. This does not finish an interrupted
+/// rotation: callers that hold the store lock run
+/// [`recover_secrets_directory`] first.
 fn load_index(
     root: &Path,
     current_key_version: KeyVersion,
 ) -> SecretsResult<HashMap<SecretId, StoredSecret>> {
-    recover_secrets_directory(root)?;
     let directory = secrets_root(root);
     match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -1143,11 +1419,17 @@ fn load_index(
 }
 
 fn remove_persisted_secret(root: &Path, id: &SecretId) -> SecretsResult<()> {
-    let directory = secrets_root(root);
-    let path = directory.join(secret_file_name(id));
-    fs::remove_file(path)?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
+    remove_secret_entry(&secrets_root(root), &secret_file_name(id))
+}
+
+fn remove_secret_entry(directory: &Path, file_name: &str) -> SecretsResult<()> {
+    fs::remove_file(directory.join(file_name))?;
+    sync_directory(directory)
+}
+
+/// Write the raw bytes of a removed entry back, as part of a rollback.
+fn restore_secret_entry(directory: &Path, file_name: &str, bytes: &[u8]) -> SecretsResult<()> {
+    atomic_write(directory, file_name, bytes).and_then(require_durable)
 }
 
 fn invalid_durable_data(reason: impl Into<String>) -> SecretsError {
@@ -1175,25 +1457,111 @@ fn audit_head_after(audit: &AuditLog, event_count: u64) -> Option<[u8; 32]> {
     audit.events().get(index).map(|event| event.prev_hash)
 }
 
-/// Überführt einen Persistenzfehler von [`persist_audit_state`] in den
-/// Audit-Fehlertyp. `persist_audit_state` erzeugt nur I/O-Fehler; jede andere
-/// Variante wird inhaltsfrei als `InvalidData` gemeldet.
-fn audit_persistence_error(error: SecretsError) -> AuditError {
-    match error {
-        SecretsError::Io(source) => AuditError::Io(source),
-        other => AuditError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            other.to_string(),
-        )),
+/// Prüft, dass `checkpoint` genau den Kettenkopf attestiert, den `audit` nach
+/// `event_count` Ereignissen hat.
+fn check_checkpoint_head(audit: &AuditLog, checkpoint: &Checkpoint) -> AuditResult<()> {
+    let expected =
+        audit_head_after(audit, checkpoint.event_count).ok_or(AuditError::CheckpointBeyondLog {
+            referenced: checkpoint.event_count,
+            actual: audit.len() as u64,
+        })?;
+    if expected != checkpoint.chain_head_hash {
+        return Err(AuditError::ChainBroken {
+            index: checkpoint.event_count,
+            expected,
+            found: checkpoint.chain_head_hash,
+        });
     }
+    Ok(())
 }
 
-fn persist_audit_state(
+/// Überführt einen Speicherfehler in den Audit-Fehlertyp. I/O-Fehler bleiben
+/// erhalten; jede andere Variante wird inhaltsfrei als `InvalidData` gemeldet.
+fn audit_persistence_error(error: SecretsError) -> AuditError {
+    let reason = match error {
+        SecretsError::Io(source) => return AuditError::Io(source),
+        // The texts of these two are fixed.
+        SecretsError::AuditHistoryUnusable { .. } | SecretsError::StoreBusy => error.to_string(),
+        _ => "the secret store could not be loaded".to_owned(),
+    };
+    AuditError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+}
+
+/// Why the persisted history cannot be continued, without hashes, counts or
+/// the source text. An I/O error that is not `InvalidData` is no damage: the
+/// files could not be looked at.
+fn audit_history_error(error: AuditError) -> SecretsError {
+    let reason = match error {
+        AuditError::Io(source) if source.kind() != std::io::ErrorKind::InvalidData => {
+            return SecretsError::Io(source);
+        }
+        AuditError::Io(_) => "audit.log or checkpoints.log is damaged or has an unknown format",
+        AuditError::ChainBroken { .. } => {
+            "a hash chain or a checkpoint does not match the recorded events"
+        }
+        AuditError::CheckpointBeyondLog { .. } => {
+            "a checkpoint covers events that audit.log does not contain"
+        }
+        AuditError::NonMonotonicCheckpoint { .. } => "the checkpoints are not in order",
+        AuditError::InvalidCheckpointSignature { .. } | AuditError::CheckpointSigning(_) => {
+            "a checkpoint signature is not valid"
+        }
+    };
+    SecretsError::AuditHistoryUnusable { reason }
+}
+
+/// Load the persisted audit history and check that it is intact and that every
+/// checkpoint fits the log. Signatures are not checked: no verification key is
+/// available here.
+///
+/// A missing `audit.log` means an empty history only while nothing else shows
+/// that the store was changed: `has_secrets` is `false` and there is no
+/// `checkpoints.log`. The number of events is never compared with the number
+/// of secrets, because older versions shortened the log.
+fn load_audit_state(root: &Path, has_secrets: bool) -> SecretsResult<(AuditLog, CheckpointLog)> {
+    let checkpoint_path = root.join(CHECKPOINT_FILE);
+    let Some(audit) =
+        load_persisted_audit_log(&root.join(AUDIT_FILE)).map_err(audit_history_error)?
+    else {
+        if has_secrets || entry_exists(&checkpoint_path)? {
+            return Err(SecretsError::AuditHistoryUnusable {
+                reason: "audit.log is missing although the store was changed before",
+            });
+        }
+        return Ok((AuditLog::new(), CheckpointLog::new()));
+    };
+    // A missing checkpoints.log counts as no checkpoint: a crash between
+    // writing the two files leaves exactly that. A deleted checkpoint file is
+    // therefore not detected here.
+    let checkpoints = load_persisted_checkpoint_log(&checkpoint_path, audit.len() as u64)
+        .map_err(audit_history_error)?
+        .unwrap_or_else(CheckpointLog::new);
+    for checkpoint in checkpoints.checkpoints() {
+        check_checkpoint_head(&audit, checkpoint).map_err(audit_history_error)?;
+    }
+    Ok((audit, checkpoints))
+}
+
+/// Create the audit files that do not exist yet, from the state that was just
+/// loaded. Every mutation calls this before its first change: a crash right
+/// after the first secret was written would otherwise leave a secret without
+/// `audit.log`, and the store would refuse changes forever. `audit.log` comes
+/// first, because `checkpoints.log` alone counts as a lost history.
+fn prepare_audit_files(
     root: &Path,
     audit: &AuditLog,
     checkpoints: &CheckpointLog,
 ) -> SecretsResult<()> {
-    fs::create_dir_all(root)?;
+    if !entry_exists(&root.join(AUDIT_FILE))? {
+        persist_audit_log(root, audit).and_then(require_durable)?;
+    }
+    if !entry_exists(&root.join(CHECKPOINT_FILE))? {
+        persist_checkpoint_log(root, checkpoints).and_then(require_durable)?;
+    }
+    Ok(())
+}
+
+fn persist_audit_log(root: &Path, audit: &AuditLog) -> SecretsResult<AtomicWriteOutcome> {
     let mut audit_bytes = Vec::from(AUDIT_MAGIC);
     audit_bytes.extend_from_slice(&AUDIT_FORMAT_VERSION.to_be_bytes());
     audit_bytes.extend_from_slice(&(audit.len() as u64).to_be_bytes());
@@ -1210,7 +1578,13 @@ fn persist_audit_state(
         audit_bytes.extend_from_slice(&event.recorded_at.subsec_nanosecond().to_be_bytes());
         audit_bytes.extend_from_slice(&event.prev_hash);
     }
+    atomic_write(root, AUDIT_FILE, &audit_bytes)
+}
 
+fn persist_checkpoint_log(
+    root: &Path,
+    checkpoints: &CheckpointLog,
+) -> SecretsResult<AtomicWriteOutcome> {
     let mut checkpoint_bytes = Vec::from(CHECKPOINT_MAGIC);
     checkpoint_bytes.extend_from_slice(&CHECKPOINT_FORMAT_VERSION.to_be_bytes());
     checkpoint_bytes.extend_from_slice(&(checkpoints.len() as u64).to_be_bytes());
@@ -1222,8 +1596,6 @@ fn persist_audit_state(
         write_bytes(&mut checkpoint_bytes, &checkpoint.signature);
         checkpoint_bytes.extend_from_slice(&checkpoint.prev_checkpoint_hash);
     }
-
-    atomic_write(root, AUDIT_FILE, &audit_bytes)?;
     atomic_write(root, CHECKPOINT_FILE, &checkpoint_bytes)
 }
 
@@ -1250,7 +1622,19 @@ fn write_bytes(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
-fn atomic_write(root: &Path, name: &str, bytes: &[u8]) -> SecretsResult<()> {
+/// Treat a write whose directory sync failed as a failure. Only for writes
+/// before a commit point: at the commit point the new state must be published.
+fn require_durable(outcome: AtomicWriteOutcome) -> SecretsResult<()> {
+    match outcome {
+        AtomicWriteOutcome::Committed => Ok(()),
+        AtomicWriteOutcome::DurabilityUncertain(error) => Err(SecretsError::Io(error)),
+    }
+}
+
+/// Replace `name` in `root`. `Err` means that the old file is still in place.
+/// Both outcomes mean that the new file is in place; `DurabilityUncertain`
+/// adds that syncing the directory failed afterwards.
+fn atomic_write(root: &Path, name: &str, bytes: &[u8]) -> SecretsResult<AtomicWriteOutcome> {
     atomic_write_with_sequence(root, name, bytes, &NEXT_TEMPORARY_FILE_ID)
 }
 
@@ -1259,19 +1643,31 @@ fn atomic_write_with_sequence(
     name: &str,
     bytes: &[u8],
     sequence: &AtomicU64,
-) -> SecretsResult<()> {
+) -> SecretsResult<AtomicWriteOutcome> {
+    #[cfg(test)]
+    let fault = write_fault::next(name);
     let target = root.join(name);
     let (temporary, mut file) = create_temporary_file(root, name, sequence)?;
     if let Err(error) = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temporary, &target)?;
-        File::open(root)?.sync_all()
+        #[cfg(test)]
+        write_fault::fail_if(fault, write_fault::WriteFault::BeforeRename)?;
+        fs::rename(&temporary, &target)
     })() {
         let _ = fs::remove_file(&temporary);
         return Err(SecretsError::Io(error));
     }
-    Ok(())
+    let synced = File::open(root).and_then(|directory| directory.sync_all());
+    #[cfg(test)]
+    let synced = synced.and(write_fault::fail_if(
+        fault,
+        write_fault::WriteFault::DirectorySync,
+    ));
+    Ok(match synced {
+        Ok(()) => AtomicWriteOutcome::Committed,
+        Err(error) => AtomicWriteOutcome::DurabilityUncertain(error),
+    })
 }
 
 fn create_temporary_file(
@@ -1306,8 +1702,57 @@ fn provenance_kind(provenance: &KekProvenance) -> &'static str {
     }
 }
 
+/// Write failures injected by tests of this module, per thread.
+#[cfg(test)]
+mod write_fault {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum WriteFault {
+        /// The write fails while the old file is still in place.
+        BeforeRename,
+        /// The new file is in place, but syncing its directory fails.
+        DirectorySync,
+    }
+
+    type Hook = Box<dyn FnMut(&str) -> Option<WriteFault>>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Removes the injected hook when dropped.
+    pub(super) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    /// Call `hook` with the target file name at the start of every atomic
+    /// write of this thread. The hook must not write through the store.
+    #[must_use]
+    pub(super) fn inject(hook: impl FnMut(&str) -> Option<WriteFault> + 'static) -> FaultGuard {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        FaultGuard
+    }
+
+    pub(super) fn next(name: &str) -> Option<WriteFault> {
+        HOOK.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)))
+    }
+
+    pub(super) fn fail_if(fault: Option<WriteFault>, stage: WriteFault) -> std::io::Result<()> {
+        if fault == Some(stage) {
+            return Err(std::io::Error::other("injected write fault"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Barrier, atomic::AtomicU64};
 
     use secrecy::ExposeSecret;
@@ -1318,6 +1763,7 @@ mod tests {
     use crate::policy::KemAlgo;
     use crate::test_support::{TestError, TestResult};
 
+    use super::write_fault::{WriteFault, inject};
     use super::*;
 
     fn store_with_key_material() -> TestResult<SecretStore> {
@@ -1379,6 +1825,91 @@ mod tests {
 
     fn material_from_seed(policy: CryptoPolicy, seed: [u8; 32]) -> TestResult<KekMaterial> {
         material_from_hpke_parts(hybrid_public_key(policy, seed)?, seed)
+    }
+
+    fn token_value() -> SecretBox<[u8]> {
+        SecretBox::new(b"token-value".to_vec().into_boxed_slice())
+    }
+
+    fn create_named(store: &mut SecretStore, name: &str) -> TestResult<SecretId> {
+        Ok(store.create(name, "provider-auth", &token_value())?)
+    }
+
+    /// Fails every write of `audit.log` in this thread until it is dropped.
+    fn fail_audit_write() -> super::write_fault::FaultGuard {
+        inject(|name| (name == AUDIT_FILE).then_some(WriteFault::BeforeRename))
+    }
+
+    /// Every file below `root` with its content.
+    fn durable_files(root: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_owned()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else {
+                    let bytes = fs::read(&path)?;
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Replace every occurrence of the hash `needle`, returning how many were
+    /// replaced.
+    fn replace_hash(bytes: &mut [u8], needle: [u8; 32], replacement: [u8; 32]) -> usize {
+        let mut replaced = 0;
+        let mut i = 0;
+        while i + 32 <= bytes.len() {
+            if bytes[i..i + 32] == needle {
+                bytes[i..i + 32].copy_from_slice(&replacement);
+                replaced += 1;
+                i += 32;
+            } else {
+                i += 1;
+            }
+        }
+        replaced
+    }
+
+    fn actions(store: &SecretStore) -> Vec<&str> {
+        store
+            .audit_log()
+            .events()
+            .iter()
+            .map(|event| event.action.as_str())
+            .collect()
+    }
+
+    /// The persisted chain is intact and is the one `store` holds in memory.
+    fn assert_disk_matches_memory(store: &SecretStore) -> TestResult {
+        assert!(store.audit_history_known());
+        store.audit_log().verify()?;
+        assert_eq!(
+            store.verify_persisted_audit_chain()?,
+            PersistedChainStatus::Intact {
+                event_count: store.audit_log().len() as u64,
+                chain_head: store.audit_log().chain_head(),
+            }
+        );
+        Ok(())
+    }
+
+    fn assert_history_unusable<T>(result: SecretsResult<T>) -> TestResult {
+        let Err(error) = result else {
+            return Err(TestError::Unexpected(
+                "Err erwartet (unusable audit history must refuse changes)".into(),
+            ));
+        };
+        assert!(
+            matches!(error, SecretsError::AuditHistoryUnusable { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(!error.to_string().contains("provider-token"));
+        Ok(())
     }
 
     #[test]
@@ -1551,7 +2082,9 @@ mod tests {
 
         for write in writes {
             match write.join() {
-                Ok(result) => result?,
+                Ok(result) => {
+                    result?;
+                }
                 Err(_) => {
                     return Err(TestError::Unexpected("write thread panicked".into()));
                 }
@@ -1823,15 +2356,14 @@ mod tests {
         // A re-serialization based rollback cannot restore this record.
         assert!(serde_json::to_vec(&reopened.index[&id]).is_err());
 
-        // Same audit-failure injection as
-        // `failed_audit_after_delete_restores_the_exact_sealed_entry`.
-        fs::remove_file(root.join(CHECKPOINT_FILE))?;
-        fs::create_dir(root.join(CHECKPOINT_FILE))?;
-
-        assert!(matches!(reopened.delete(&id), Err(SecretsError::Io(_))));
+        {
+            let _fault = fail_audit_write();
+            assert!(matches!(reopened.delete(&id), Err(SecretsError::Io(_))));
+        }
 
         assert!(reopened.contains(&id));
-        assert_eq!(reopened.audit_log().len(), 0);
+        // The event that created the record, loaded when opening.
+        assert_eq!(reopened.audit_log().len(), 1);
         assert_eq!(
             fs::read(&path)?,
             legacy_bytes,
@@ -1839,7 +2371,6 @@ mod tests {
         );
 
         // Disk and index stay consistent across a restart.
-        fs::remove_dir(root.join(CHECKPOINT_FILE))?;
         let restarted = reopen_strongest(&root)?;
         assert_eq!(restarted.record(&id)?.kem_algo, KemAlgo::LegacyMlKem768);
         Ok(())
@@ -2083,17 +2614,23 @@ mod tests {
     #[test]
     fn failed_audit_after_create_removes_the_newly_persisted_secret() -> TestResult {
         let root = test_root("create-audit-rollback");
-        fs::create_dir_all(root.join(CHECKPOINT_FILE))?;
         let mut store = store_with_root(root.clone())?;
+        // The audit files must exist, so that the injected failure hits the
+        // write after the secret and not the preparation before it.
+        let first = create_named(&mut store, "first")?;
+        store.delete(&first)?;
         let value = SecretBox::new(b"rolled-back-token".to_vec().into_boxed_slice());
 
-        assert!(matches!(
-            store.create("provider-token", "provider-auth", &value),
-            Err(SecretsError::Io(_))
-        ));
+        {
+            let _fault = fail_audit_write();
+            assert!(matches!(
+                store.create("provider-token", "provider-auth", &value),
+                Err(SecretsError::Io(_))
+            ));
+        }
 
         assert!(store.is_empty());
-        assert_eq!(store.audit_log().len(), 0);
+        assert_eq!(store.audit_log().len(), 2);
         assert!(fs::read_dir(secrets_root(&root))?.next().is_none());
         Ok(())
     }
@@ -2107,10 +2644,10 @@ mod tests {
         let path = secrets_root(&root).join(secret_file_name(&id));
         let original_entry = fs::read(&path)?;
 
-        fs::remove_file(root.join(CHECKPOINT_FILE))?;
-        fs::create_dir(root.join(CHECKPOINT_FILE))?;
-
-        assert!(matches!(store.delete(&id), Err(SecretsError::Io(_))));
+        {
+            let _fault = fail_audit_write();
+            assert!(matches!(store.delete(&id), Err(SecretsError::Io(_))));
+        }
 
         assert!(store.contains(&id));
         assert_eq!(store.audit_log().len(), 1);
@@ -2169,25 +2706,14 @@ mod tests {
 
         // The first event's hash is event index 1's `prev_hash`, present
         // once in its primary encoding and once in its redundant trailer
-        // (see `persist_audit_state`). Overwriting both occurrences with a
+        // (see `persist_audit_log`). Overwriting both occurrences with a
         // different value breaks only the chain link, not the file's
         // framing, so this must surface as `ChainBroken`, not a load error.
         let event0_hash = sha256(&canonical_bytes(&store.audit_log().events()[0]));
         let mut bytes = fs::read(root.join(AUDIT_FILE))?;
-        let replacement = [0xEE_u8; 32];
-        let mut replaced = 0;
-        let mut i = 0;
-        while i + 32 <= bytes.len() {
-            if bytes[i..i + 32] == event0_hash {
-                bytes[i..i + 32].copy_from_slice(&replacement);
-                replaced += 1;
-                i += 32;
-            } else {
-                i += 1;
-            }
-        }
         assert_eq!(
-            replaced, 2,
+            replace_hash(&mut bytes, event0_hash, [0xEE; 32]),
+            2,
             "expected the prev_hash to appear in both the primary and redundant encodings"
         );
         fs::write(root.join(AUDIT_FILE), &bytes)?;
@@ -2438,6 +2964,497 @@ mod tests {
         // einem Ereignis ist `events[1].prev_hash`.
         store.verify_checkpoints(&verification_key)?;
         assert_eq!(store.checkpoint_log().len(), 1);
+        Ok(())
+    }
+
+    // ---- Audit history across handles and processes ------------------------
+
+    #[test]
+    fn reopening_continues_the_audit_chain() -> TestResult {
+        let root = test_root("history-reopen");
+        let mut store = store_with_root(root.clone())?;
+        assert!(!store.audit_history_known());
+        create_named(&mut store, "first")?;
+        drop(store);
+
+        let mut reopened = reopen_strongest(&root)?;
+        assert!(reopened.audit_history_known());
+        assert_eq!(reopened.audit_log().len(), 1);
+        let first_event = reopened.audit_log().events()[0].id;
+        create_named(&mut reopened, "second")?;
+
+        assert_eq!(actions(&reopened), ["secret.create", "secret.create"]);
+        assert_eq!(reopened.audit_log().events()[0].id, first_event);
+        assert_disk_matches_memory(&reopened)?;
+
+        let third = reopen_strongest(&root)?;
+        assert_eq!(third.audit_log().len(), 2);
+        assert_disk_matches_memory(&third)?;
+        Ok(())
+    }
+
+    #[test]
+    fn delete_and_rotate_after_reopening_extend_the_history() -> TestResult {
+        let root = test_root("history-delete-rotate");
+        let mut store = store_with_root(root.clone())?;
+        let removed = create_named(&mut store, "removed")?;
+        let kept = create_named(&mut store, "kept")?;
+        drop(store);
+
+        let mut deleting = reopen_strongest(&root)?;
+        deleting.delete(&removed)?;
+        assert_disk_matches_memory(&deleting)?;
+        drop(deleting);
+
+        let mut rotating = reopen_strongest(&root)?;
+        rotating.rotate(material_from_seed(CryptoPolicy::strongest(), [0x5A; 32])?)?;
+
+        assert_eq!(
+            actions(&rotating),
+            [
+                "secret.create",
+                "secret.create",
+                "secret.delete",
+                "secret.rotate"
+            ]
+        );
+        assert_disk_matches_memory(&rotating)?;
+        assert_eq!(
+            rotating.get(&kept)?.expose_secret().as_ref(),
+            b"token-value"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoints_survive_reopening_and_a_new_event() -> TestResult {
+        let root = test_root("history-checkpoints");
+        let (signing_key, verification_key) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "first")?;
+        store.sign_checkpoint(&signing_key)?;
+        drop(store);
+
+        let mut reopened = reopen_strongest(&root)?;
+        assert_eq!(reopened.checkpoint_log().len(), 1);
+        create_named(&mut reopened, "second")?;
+
+        reopened.verify_checkpoints(&verification_key)?;
+        assert_eq!(
+            reopened.verify_persisted_checkpoints(2, Some(&verification_key))?,
+            PersistedCheckpointStatus::Intact {
+                checkpoint_count: 1,
+                signatures_checked: true,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_handles_keep_each_others_secrets_and_events() -> TestResult {
+        let root = test_root("history-two-handles");
+        let mut first = reopen_strongest(&root)?;
+        let mut second = reopen_strongest(&root)?;
+
+        let removed = create_named(&mut first, "removed")?;
+        let kept = create_named(&mut second, "kept")?;
+        first.delete(&removed)?;
+
+        assert!(first.contains(&kept));
+        assert_eq!(
+            actions(&first),
+            ["secret.create", "secret.create", "secret.delete"]
+        );
+        assert_disk_matches_memory(&first)?;
+        let reopened = reopen_strongest(&root)?;
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened.contains(&kept));
+        // The disk decides whether a secret exists, not the older index.
+        assert!(matches!(
+            second.delete(&removed),
+            Err(SecretsError::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_keeps_secrets_of_another_handle_and_refuses_its_old_generation() -> TestResult {
+        let root = test_root("history-rotate-two-handles");
+        let mut first = reopen_strongest(&root)?;
+        let mut second = reopen_strongest(&root)?;
+        let id = create_named(&mut first, "provider-token")?;
+
+        second.rotate(material_from_seed(CryptoPolicy::strongest(), [0x5A; 32])?)?;
+
+        assert_eq!(second.get(&id)?.expose_secret().as_ref(), b"token-value");
+        let before = durable_files(&root)?;
+        assert!(matches!(
+            first.create("late", "provider-auth", &token_value()),
+            Err(SecretsError::RotationIncomplete { .. })
+        ));
+        assert_eq!(durable_files(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_handles_lose_neither_secrets_nor_events() -> TestResult {
+        const PER_HANDLE: usize = 4;
+        let root = test_root("history-threads");
+        let start = Arc::new(Barrier::new(2));
+        let mut writers = Vec::new();
+        for name in ["left", "right"] {
+            let root = root.clone();
+            let start = Arc::clone(&start);
+            writers.push(std::thread::spawn(move || -> Result<(), String> {
+                let store = reopen_strongest(&root).map_err(|error| error.to_string());
+                start.wait();
+                let mut store = store?;
+                for _ in 0..PER_HANDLE {
+                    create_named(&mut store, name).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }));
+        }
+        for writer in writers {
+            match writer.join() {
+                Ok(result) => result.map_err(TestError::Unexpected)?,
+                Err(_) => {
+                    return Err(TestError::Unexpected("writer thread panicked".into()));
+                }
+            }
+        }
+
+        let reopened = reopen_strongest(&root)?;
+        assert_eq!(reopened.len(), 2 * PER_HANDLE);
+        assert_eq!(reopened.audit_log().len(), 2 * PER_HANDLE);
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    /// Damages a store with two secrets and two events, then checks that it
+    /// still opens and reads, and that every change is refused without
+    /// touching a file.
+    fn assert_damage_keeps_reading_and_refuses_changes(
+        label: &str,
+        damage: impl FnOnce(&Path) -> TestResult,
+    ) -> TestResult {
+        let root = test_root(label);
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+        create_named(&mut store, "second")?;
+        drop(store);
+        damage(&root)?;
+        let before = durable_files(&root)?;
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(!reopened.audit_history_known());
+        assert!(reopened.audit_log().is_empty());
+        assert!(reopened.checkpoint_log().is_empty());
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+        assert!(matches!(
+            reopened.verify_checkpoints(&[]),
+            Err(AuditError::Io(_))
+        ));
+        assert_history_unusable(reopened.create(
+            "provider-token",
+            "provider-auth",
+            &token_value(),
+        ))?;
+        assert_history_unusable(reopened.delete(&id))?;
+        let next_material = material_from_seed(CryptoPolicy::strongest(), [0x5A; 32])?;
+        assert_history_unusable(reopened.rotate(next_material))?;
+
+        assert_eq!(reopened.key_version(), KeyVersion::initial());
+        assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+        assert_eq!(durable_files(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_truncated_audit_log_refuses_changes_but_not_reading() -> TestResult {
+        assert_damage_keeps_reading_and_refuses_changes("damage-truncated", |root| {
+            let path = root.join(AUDIT_FILE);
+            let bytes = fs::read(&path)?;
+            fs::write(&path, &bytes[..bytes.len() / 2])?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_broken_audit_chain_refuses_changes_but_not_reading() -> TestResult {
+        assert_damage_keeps_reading_and_refuses_changes("damage-chain", |root| {
+            let path = root.join(AUDIT_FILE);
+            let log = load_persisted_audit_log(&path)?.ok_or(TestError::Missing("audit log"))?;
+            let event0_hash = sha256(&canonical_bytes(&log.events()[0]));
+            let mut bytes = fs::read(&path)?;
+            assert_eq!(replace_hash(&mut bytes, event0_hash, [0xEE; 32]), 2);
+            fs::write(&path, &bytes)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_unknown_audit_format_version_refuses_changes_but_not_reading() -> TestResult {
+        assert_damage_keeps_reading_and_refuses_changes("damage-version", |root| {
+            let path = root.join(AUDIT_FILE);
+            let mut bytes = fs::read(&path)?;
+            let version = AUDIT_MAGIC.len()..AUDIT_MAGIC.len() + 4;
+            bytes[version].copy_from_slice(&(AUDIT_FORMAT_VERSION + 1).to_be_bytes());
+            fs::write(&path, &bytes)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_checkpoint_that_does_not_fit_the_log_refuses_changes_but_not_reading() -> TestResult {
+        let (signing_key, _) = checkpoint_keypair()?;
+        // Two events are recorded: one checkpoint lies beyond them, the other
+        // attests a head the log never had.
+        for (label, event_count) in [("damage-beyond", 3), ("damage-head", 2)] {
+            assert_damage_keeps_reading_and_refuses_changes(label, |root| {
+                let mut checkpoints = CheckpointLog::new();
+                checkpoints.emit([0x11; 32], event_count, &signing_key)?;
+                persist_checkpoint_log(root, &checkpoints)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_audit_log_with_secrets_refuses_changes_but_not_reading() -> TestResult {
+        assert_damage_keeps_reading_and_refuses_changes("missing-log", |root| {
+            fs::remove_file(root.join(AUDIT_FILE))?;
+            Ok(())
+        })?;
+        assert_damage_keeps_reading_and_refuses_changes("missing-both-logs", |root| {
+            fs::remove_file(root.join(AUDIT_FILE))?;
+            fs::remove_file(root.join(CHECKPOINT_FILE))?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_missing_audit_log_beside_a_checkpoint_file_is_a_lost_history() -> TestResult {
+        let root = test_root("missing-log-no-secrets");
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+        store.delete(&id)?;
+        fs::remove_file(root.join(AUDIT_FILE))?;
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.is_empty());
+        assert!(!reopened.audit_history_known());
+        assert_history_unusable(reopened.create(
+            "provider-token",
+            "provider-auth",
+            &token_value(),
+        ))?;
+        assert!(!root.join(AUDIT_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_fresh_store_opens_without_writing_and_accepts_changes() -> TestResult {
+        let root = test_root("fresh-store");
+        let mut store = reopen_strongest(&root)?;
+
+        assert!(store.audit_history_known());
+        assert!(store.audit_log().is_empty());
+        assert!(durable_files(&root)?.is_empty());
+        create_named(&mut store, "provider-token")?;
+        assert_eq!(store.audit_log().len(), 1);
+        assert_disk_matches_memory(&store)?;
+        Ok(())
+    }
+
+    /// What versions left behind that replaced the log in every process.
+    #[test]
+    fn an_intact_but_shortened_log_opens_and_is_continued() -> TestResult {
+        let root = test_root("shortened-log");
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "first")?;
+        let second = create_named(&mut store, "second")?;
+        drop(store);
+        let mut shortened = AuditLog::new();
+        shortened.append(
+            Actor::System,
+            "secret.create",
+            vec![SubjectRef::new("secret", &format_secret_id(&second))],
+        );
+        persist_audit_log(&root, &shortened)?;
+
+        let mut reopened = reopen_strongest(&root)?;
+        assert!(reopened.audit_history_known());
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.audit_log().len(), 1);
+        create_named(&mut reopened, "third")?;
+
+        assert_eq!(reopened.audit_log().len(), 2);
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_sync_after_the_commit_publishes_the_new_state() -> TestResult {
+        let root = test_root("commit-sync-failure");
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "first")?;
+        assert!(!store.audit_durability_uncertain());
+
+        let second = {
+            let _fault = inject(|name| (name == AUDIT_FILE).then_some(WriteFault::DirectorySync));
+            create_named(&mut store, "second")?
+        };
+
+        assert!(store.audit_durability_uncertain());
+        assert!(store.contains(&second));
+        assert_eq!(store.audit_log().len(), 2);
+        assert_disk_matches_memory(&store)?;
+        assert!(reopen_strongest(&root)?.contains(&second));
+
+        create_named(&mut store, "third")?;
+        assert!(!store.audit_durability_uncertain());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_secret_file_leaves_no_secret_behind() -> TestResult {
+        let root = test_root("secret-sync-failure");
+        let mut store = store_with_root(root.clone())?;
+
+        {
+            let _fault =
+                inject(|name| name.ends_with(".json").then_some(WriteFault::DirectorySync));
+            assert!(matches!(
+                store.create("provider-token", "provider-auth", &token_value()),
+                Err(SecretsError::Io(_))
+            ));
+        }
+
+        assert!(store.is_empty());
+        assert!(store.audit_log().is_empty());
+        assert!(fs::read_dir(secrets_root(&root))?.next().is_none());
+        // The prepared, empty audit log keeps the store usable.
+        create_named(&mut store, "provider-token")?;
+        assert_disk_matches_memory(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_audit_write_undoes_a_rotation() -> TestResult {
+        let root = test_root("rotate-audit-rollback");
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+        let before = durable_files(&root)?;
+
+        {
+            let _fault = fail_audit_write();
+            let next_material = material_from_seed(CryptoPolicy::strongest(), [0x5A; 32])?;
+            assert!(matches!(
+                store.rotate(next_material),
+                Err(SecretsError::Io(_))
+            ));
+        }
+
+        assert_eq!(store.key_version(), KeyVersion::initial());
+        assert_eq!(store.audit_log().len(), 1);
+        assert_eq!(store.get(&id)?.expose_secret().as_ref(), b"token-value");
+        assert_eq!(durable_files(&root)?, before);
+        let reopened = reopen_strongest(&root)?;
+        assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rotation_that_cannot_be_undone_reports_both_failures() -> TestResult {
+        let root = test_root("rotate-rollback-failure");
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+
+        {
+            // A non-empty stage directory blocks moving the new records away.
+            let stage = staged_secrets_root(&root);
+            let _fault = inject(move |name| {
+                if name != AUDIT_FILE {
+                    return None;
+                }
+                fs::create_dir(&stage)
+                    .and_then(|()| fs::write(stage.join("blocker"), b"x"))
+                    .ok()
+                    .map(|()| WriteFault::BeforeRename)
+            });
+            let next_material = material_from_seed(CryptoPolicy::strongest(), [0x5A; 32])?;
+            let Err(SecretsError::RollbackIncomplete { cause, rollback }) =
+                store.rotate(next_material)
+            else {
+                return Err(TestError::Unexpected(
+                    "RollbackIncomplete erwartet (blocked rollback)".into(),
+                ));
+            };
+            assert!(matches!(*cause, SecretsError::Io(_)));
+            assert!(matches!(*rollback, SecretsError::Io(_)));
+        }
+
+        // The disk kept the next generation: only a caller that kept both
+        // KEKs can still read the secret.
+        assert_eq!(store.key_version(), KeyVersion::initial());
+        let policy = CryptoPolicy::strongest();
+        let reopened = SecretStore::open_with_key_material(
+            root,
+            policy,
+            KekProvenance::EnvSeed {
+                var: "HARW_TEST_SEED".to_owned(),
+            },
+            KeyVersion::initial().next(),
+            material_from_seed(policy, [0x5A; 32])?,
+        )?;
+        assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_lock_blocks_changes_and_recovery_but_not_reading() -> TestResult {
+        let root = test_root("store-lock");
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+        drop(store);
+        let policy = CryptoPolicy::strongest();
+        let open_without_waiting = || {
+            SecretStore::open_with_lock_timeout(
+                root.clone(),
+                policy,
+                KekProvenance::EnvSeed {
+                    var: "HARW_TEST_SEED".to_owned(),
+                },
+                KeyVersion::initial(),
+                Duration::ZERO,
+            )
+        };
+
+        let lock = lock_store(&root, STORE_LOCK_TIMEOUT)?;
+        assert!(matches!(
+            lock_store(&root, Duration::ZERO),
+            Err(SecretsError::StoreBusy)
+        ));
+        let mut reader = open_without_waiting()?;
+        reader.key_material = Some(test_material(policy)?);
+        assert!(reader.audit_history_known());
+        assert_eq!(reader.get(&id)?.expose_secret().as_ref(), b"token-value");
+
+        // The moment of a rotation in which the active directory is missing.
+        fs::rename(secrets_root(&root), backup_secrets_root(&root))?;
+        assert!(matches!(
+            open_without_waiting(),
+            Err(SecretsError::StoreBusy)
+        ));
+        assert!(backup_secrets_root(&root).is_dir());
+
+        drop(lock);
+        assert!(open_without_waiting()?.contains(&id));
         Ok(())
     }
 

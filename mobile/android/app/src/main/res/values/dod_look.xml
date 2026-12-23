@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_look_tone_action">Action needed</string>
+    <string name="dod_look_tone_attention">Worth a look</string>
+    <string name="dod_look_tone_good">Working</string>
+    <string name="dod_look_tone_neutral">Information</string>
+    <string name="dod_look_details">Technical details</string>
+    <string name="dod_look_details_open">Shown</string>
+    <string name="dod_look_details_closed">Hidden</string>
+
+    <string name="dod_look_time_now">Just now</string>
+    <string name="dod_look_time_minutes">%1$d min ago</string>
+    <string name="dod_look_time_today">Today, %1$s</string>
+    <string name="dod_look_time_yesterday">Yesterday, %1$s</string>
+
+    <string name="dod_look_rule_egress_flow_title">Connection to an address that is not allowed</string>
+    <string name="dod_look_rule_egress_flow_meaning">A program connected to an address that is not on the allowed list. This can be harmless, for example with a new service.</string>
+    <string name="dod_look_rule_listener_new_title">New open port</string>
+    <string name="dod_look_rule_listener_new_meaning">A program accepts connections on a port that was not seen on this computer before.</string>
+    <string name="dod_look_rule_exec_writable_path_title">Program started from an unusual place</string>
+    <string name="dod_look_rule_exec_writable_path_meaning">A program was started from a folder that users can change, or its folder is not known. Developer tools do this too.</string>
+    <string name="dod_look_rule_persistence_write_title">Startup or login settings changed</string>
+    <string name="dod_look_rule_persistence_write_meaning">A file was changed that can start programs automatically or allow a login. Check it if you did not change anything.</string>
+    <string name="dod_look_rule_structure_drift_title">Something differs from the known state</string>
+    <string name="dod_look_rule_structure_drift_meaning">The known state of this computer or a project changed, or a scan tool reported something.</string>
+    <string name="dod_look_rule_advisory_correlate_title">Known weakness in a software component</string>
+    <string name="dod_look_rule_advisory_correlate_meaning">A software component matches a published security warning. Check whether an update is available.</string>
+    <string name="dod_look_rule_baseline_deviation_title">Unusual reading</string>
+    <string name="dod_look_rule_baseline_deviation_meaning">A reading is outside its expected range, or that range is not set up correctly.</string>
+    <string name="dod_look_rule_sensor_degraded_title">Sensor not working properly</string>
+    <string name="dod_look_rule_sensor_degraded_meaning">Some activity may go unnoticed until the sensor works again.</string>
+    <string name="dod_look_rule_spool_degraded_title">Trouble storing new reports</string>
+    <string name="dod_look_rule_spool_degraded_meaning">The computer cannot store all new reports reliably. Some may be missing.</string>
+    <string name="dod_look_rule_dispatch_starved_title">Automatic assessment at its limit</string>
+    <string name="dod_look_rule_dispatch_starved_meaning">New reports may be assessed later or not at all.</string>
+
+    <string name="dod_look_outcome_notice">Reported only. No further step was taken.</string>
+    <string name="dod_look_outcome_queued">Waiting for assessment.</string>
+    <string name="dod_look_outcome_question_opened">A question was asked.</string>
+    <string name="dod_look_outcome_withdrawn">The question was withdrawn.</string>
+    <string name="dod_look_outcome_dropped">Not assessed automatically.</string>
+    <string name="dod_look_outcome_starved">Automatic assessment was at its limit.</string>
+    <string name="dod_look_outcome_grouped">Grouped with similar reports.</string>
+    <string name="dod_look_outcome_merged">Combined with another assessment.</string>
+    <string name="dod_look_outcome_answer_saved">An answer was saved.</string>
+    <string name="dod_look_outcome_unattributed">The source is not known.</string>
+    <string name="dod_look_outcome_source_gap">Some reports are missing or could not be read.</string>
+    <string name="dod_look_outcome_failed">The assessment ended without a result.</string>
+    <string name="dod_look_outcome_verdict">Assessed automatically.</string>
+
+    <string name="dod_look_reason_state_not_durable">The server could not save its progress.</string>
+    <string name="dod_look_reason_run_unsettled">An assessment ended without a clear result.</string>
+    <string name="dod_look_reason_source_refused">The sensor reports were refused or could not be read.</string>
+    <string name="dod_look_reason_missing_rows">Some reports are missing.</string>
+    <string name="dod_look_reason_unreadable_line">Some reports could not be read.</string>
+    <string name="dod_look_reason_legacy_coverage">An older version did not record everything.</string>
+    <string name="dod_look_reason_unrecorded">An older version did not record the reason.</string>
+    <string name="dod_look_reason_no_permission">The security service may not look into programs of other users.</string>
+    <string name="dod_look_reason_process_ended">The program had already ended.</string>
+    <string name="dod_look_reason_not_reported">The server did not report this.</string>
+    <string name="dod_look_reason_several_sources">Several sources fit, so none is named.</string>
+    <string name="dod_look_reason_withheld">The server does not send this detail.</string>
+    <string name="dod_look_reason_unverified_source">The source of this report could not be verified.</string>
+    <string name="dod_look_reason_other">The server gives no further reason.</string>
+    <string name="dod_look_reason_permanent">The sensor cannot work on this computer at the moment.</string>
+    <string name="dod_look_reason_retries_exhausted">The sensor failed several times in a row.</string>
+    <string name="dod_look_reason_virtual_machine">This is a virtual machine. It does not have this hardware.</string>
+    <string name="dod_look_reason_unsupported">This sensor is not supported or not set up here.</string>
+    <string name="dod_look_reason_stale">The sensor has not sent anything recent.</string>
+    <string name="dod_look_reason_probe_degraded">The sensor reported a problem of its own.</string>
+</resources>

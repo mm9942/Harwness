@@ -3,7 +3,8 @@
 //! # Verantwortungsbereich
 //! Eine Session hat zu jeder Zeit höchstens **einen schreibenden Prozess**
 //! (TUI, Gateway oder Job). Die Sperre ist eine Datei `<root>/<id>.lease`
-//! neben dem Transcript, gehalten über einen exklusiven `fs4`-Lock
+//! neben dem Transcript (bei einer isolierten Session also in ihrem Teil,
+//! siehe [`crate::session_route`]), gehalten über einen exklusiven `fs4`-Lock
 //! (`flock`). Der Lock ist die Wahrheit; der JSON-Inhalt der Datei
 //! (`{"holder":"tui","pid":…,"since":…}`) ist nur die Auskunft, **wer** hält.
 //!
@@ -47,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::reader::MAX_RECORD_BYTES;
 use crate::record::TranscriptRecord;
+use crate::session_route::session_dir;
 use crate::store::{TranscriptStore, safe_session_component};
 
 /// Dateiendung der Lease neben dem Transcript: `<root>/<id>.lease`.
@@ -165,17 +167,27 @@ impl SessionLease {
     /// - [`SessionStoreError::UnsafeTranscriptPath`]: unsichere Session-Id.
     /// - `SessionStoreError::LeaseHeld`: ein anderer Prozess hält die Lease.
     /// - [`SessionStoreError::Io`], [`SessionStoreError::Serde`]: Datei-Fehler
-    ///   (auch ein Symlink an Stelle der Lease-Datei).
+    ///   (auch ein Symlink an Stelle der Lease-Datei oder eine nicht prüfbare
+    ///   Zuordnung der Session).
     pub fn acquire(root: &Path, session: &SessionId, kind: HolderKind) -> SessionStoreResult<Self> {
-        let path = lease_path(root, session)?;
-        let key = registry_key(root, &path);
+        Self::acquire_in(&session_dir(root, session)?, session, kind)
+    }
+
+    /// Wie [`Self::acquire`], mit dem schon aufgelösten Verzeichnis der Session.
+    pub(crate) fn acquire_in(
+        dir: &Path,
+        session: &SessionId,
+        kind: HolderKind,
+    ) -> SessionStoreResult<Self> {
+        let path = lease_file(dir, session)?;
+        let key = registry_key(dir, &path);
 
         let mut registry = registry();
         if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
             return Ok(Self { inner: existing });
         }
 
-        std::fs::create_dir_all(root).map_err(SessionStoreError::Io)?;
+        std::fs::create_dir_all(dir).map_err(SessionStoreError::Io)?;
         let mut file = open_lease_rw(&path)?;
         lock_exclusive_with_retry(&mut file, session)?;
 
@@ -200,11 +212,18 @@ impl SessionLease {
         Ok(Self { inner })
     }
 
-    /// Klon des Handles, wenn dieser Prozess die Lease hält; sonst `None`. Keine I/O außer canonicalize.
+    /// Klon des Handles, wenn dieser Prozess die Lease hält; sonst `None`.
+    /// I/O nur für die Zuordnung der Session und canonicalize. Eine nicht
+    /// prüfbare Zuordnung ergibt `None`; das folgende `acquire` scheitert dann.
     #[must_use]
     pub fn held_here(root: &Path, session: &SessionId) -> Option<Self> {
-        let path = lease_path(root, session).ok()?;
-        let key = registry_key(root, &path);
+        Self::held_in(&session_dir(root, session).ok()?, session)
+    }
+
+    /// Wie [`Self::held_here`], mit dem schon aufgelösten Verzeichnis der Session.
+    pub(crate) fn held_in(dir: &Path, session: &SessionId) -> Option<Self> {
+        let path = lease_file(dir, session).ok()?;
+        let key = registry_key(dir, &path);
         registry()
             .get(&key)
             .and_then(Weak::upgrade)
@@ -224,12 +243,19 @@ impl SessionLease {
     }
 }
 
-/// `<root>/<safe_session_component(id)>.lease`. Fehler wie `transcript_path` (unsichere Id).
+/// `<root>/<safe_session_component(id)>.lease`, bei einer isolierten Session in
+/// ihrem Teil. Fehler wie `transcript_path`.
 ///
 /// # Errors
-/// [`SessionStoreError::UnsafeTranscriptPath`] für eine unsichere Session-Id.
+/// [`SessionStoreError::UnsafeTranscriptPath`] für eine unsichere Session-Id,
+/// [`SessionStoreError::Io`] für eine nicht prüfbare Zuordnung.
 pub fn lease_path(root: &Path, session: &SessionId) -> SessionStoreResult<PathBuf> {
-    Ok(root
+    lease_file(&session_dir(root, session)?, session)
+}
+
+/// Lease-Datei von `session` im aufgelösten Verzeichnis `dir`.
+fn lease_file(dir: &Path, session: &SessionId) -> SessionStoreResult<PathBuf> {
+    Ok(dir
         .join(safe_session_component(session)?)
         .with_extension(LEASE_EXT))
 }
@@ -248,8 +274,9 @@ pub fn lease_path(root: &Path, session: &SessionId) -> SessionStoreResult<PathBu
 /// # Errors
 /// [`SessionStoreError::UnsafeTranscriptPath`], [`SessionStoreError::Io`].
 pub fn peek_holder(root: &Path, session: &SessionId) -> SessionStoreResult<Option<LeaseHolder>> {
-    let path = lease_path(root, session)?;
-    let key = registry_key(root, &path);
+    let dir = session_dir(root, session)?;
+    let path = lease_file(&dir, session)?;
+    let key = registry_key(&dir, &path);
     if let Some(inner) = registry().get(&key).and_then(Weak::upgrade) {
         return Ok(Some(inner.holder.clone()));
     }
@@ -358,9 +385,11 @@ fn registry() -> MutexGuard<'static, Registry> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `canonicalize(root).join(<id>.lease)`, Fallback `path` wie gegeben.
-fn registry_key(root: &Path, path: &Path) -> PathBuf {
-    match (std::fs::canonicalize(root), path.file_name()) {
+/// `canonicalize(dir).join(<id>.lease)`, Fallback `path` wie gegeben. `dir` ist
+/// das Verzeichnis der Lease-Datei selbst: der Zugriff über das
+/// Wurzelverzeichnis und der direkt über einen Teil ergeben denselben Schlüssel.
+fn registry_key(dir: &Path, path: &Path) -> PathBuf {
+    match (std::fs::canonicalize(dir), path.file_name()) {
         (Ok(canonical), Some(name)) => canonical.join(name),
         _ => path.to_path_buf(),
     }

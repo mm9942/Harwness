@@ -51,15 +51,24 @@ definition's tool list. A definition on `child-orchestrator-base@1` does not
 get them from its base; the compiler's rights check and the runtime's clamp
 under the base role let these three through, and only with the table.
 
-Compiling the definition (`harw agent check`) adds one more rule: a spawn
-target's own `max_depth` must stay below the orchestrator's. The base's
-`max_depth = 1` therefore admits only targets with `max_depth = 0`; the
-built-in `explorer` (1) and `analyst` (2) are rejected with `HARW-BUILD-013`.
-`executor` and the bundled `evidence-critic` have `max_depth = 0`.
+Compiling the definition (`harw agent check`) adds two more rules, both
+reported as `HARW-BUILD-013`:
+
+- The family really embedded below the orchestrator must fit its `max_depth`.
+  A target's own `max_depth` is not compared, so under the base's
+  `max_depth = 1` the built-in `explorer` (1) and `analyst` (2) are possible
+  targets too.
+- Every tool a target names in `[selection] requires` must be one the
+  orchestrator holds itself or lists in `[delegation] pass_on_tools`. The
+  `executor` requires `shell.exec`, which no orchestrator holds. Listing it
+  there makes it available for the worker only; the orchestrator still cannot
+  call it.
 
 ```toml
 [delegation]
 targets = ["executor", "evidence-critic"]
+# for the workers only; the orchestrator cannot call these itself
+pass_on_tools = ["shell.exec", "job.start", "job.suspend", "job.resume"]
 
 [work_driver]
 worker_role = "executor"          # required; must be a spawn target
@@ -79,11 +88,38 @@ the driver should run explicitly. Check a definition with
 
 ## 2. Starting a run: the `work_driver.enqueue` tool
 
-There is no TUI slash command and no `harw` subcommand for the WorkDriver.
-It is started by the orchestrator itself through the model tool
-`work_driver.enqueue` (or through the Web API `POST
-/api/work-driver/enqueue` on an orchestrator's behalf). Both surfaces
-always require approval.
+Start a run through the `work_driver.enqueue` model tool and approve it
+when prompted. Direct requests to `POST /api/work-driver/enqueue` or
+`POST /api/work-driver/stop` require approval. The `harw-web` router
+returns `403 approval_required` to an otherwise authorized caller.
+
+In the local TUI, enable and persist plan storage to get a start prompt when
+an active goal is ready or when the current standalone structured plan has
+Ready work. The approval binds the revision under review and starts a
+detached worker and the lower LIVE pane shows its progress. The worker
+continues after the TUI closes. If the TUI closes between admission and the
+worker's claim, reopen the same profile and workspace. The launcher can
+recover an approved Ready job after it verifies the local operator,
+workspace binding and launch route.
+
+From Plan mode, ask for a structured execution graph with Ready steps, explicit
+file scopes and verification. The planner can link that graph to its written
+plan by passing `work_driver_target` with the exact `plan_id` and
+`plan_revision` to `plan.exit`. Review the graph and written plan, then select
+**Start in WorkDriver**. When the planning turn ends, approve
+`work_driver.enqueue` to start the detached worker. A changed graph requires
+a fresh review. The Plan dialog also offers its existing foreground
+implementation options.
+
+For a run with a frozen scope, the job pins the complete graph by plan ID,
+revision and digest. The trusted host can retrieve it for the original
+operator with `owned_frozen_plan_for_review` after edits or archival. Keep the
+persisted plan history with the job. In-memory stores cannot accept frozen
+admissions. A missing bootstrap, a digest mismatch
+or an incomplete history makes the review unavailable. New frozen admissions
+require a reproducible prefix of at most 4,096 events and a 16 MiB review
+budget. The worker still checks the live binding before effects. Reading the
+historical graph neither reactivates the plan nor restarts a job.
 
 **The UIA** may start a run too (R18 F6): the runtime gives the UIA root
 the caller `WorkDriverCaller::for_uia` — the UIA definition's own
@@ -96,7 +132,7 @@ a human on every call and overrides can only narrow.
 
 | Tool | Does | Approval |
 |---|---|---|
-| `work_driver.enqueue` | admits a durable `work_driver` job for the current goal, returns its job id | always |
+| `work_driver.enqueue` | admits a durable `work_driver` job for the current goal or standalone plan, returns its job id | always |
 | `work_driver.status` | reads the job and its round state | none (read-only) |
 | `work_driver.stop` | cancels the job, with an optional reason | always |
 
@@ -104,32 +140,75 @@ Arguments of `work_driver.enqueue`:
 
 | Argument | Meaning |
 |---|---|
-| `goal_id` (required) | id of the current goal; it must be `Active` |
-| `plan_id` | plan to drive against; defaults to the plan bound to the goal, and must match it if both are set |
+| `goal_id` | id of the current `Active` goal, required for a goal run |
+| `expected_goal_revision` | optional approved goal revision. When supplied, include both `plan_id` and `frozen_scope` for a bound goal and omit both for an unbound goal |
+| `plan_id` | goal runs only. Must match any goal binding and defaults to that plan unless the goal revision is pinned |
+| `plan_target` | exact `plan_id` and `plan_revision` of the current standalone structured plan. Mutually exclusive with `goal_id`, `expected_goal_revision` and top-level `plan_id` |
+| `frozen_scope` | required with `plan_target`. Supply the same `plan_revision` and the approved `scope_summary` text. Any supplied scope must match the current plan revision |
+| `reviewed_plan_digest` | optional with `plan_target` only. Admission checks the digest of the complete reviewed plan snapshot |
 | `overrides` | optional limits for this run: `max_iterations`, `max_parallel_workers`, `max_attempts_per_worker`, `stall_iterations`, `token_budget`, `wall_budget_secs` |
 
-The call fails closed, in this order: no caller (no `[work_driver]` in the
-caller's IR and not the UIA: `NotAvailable`, before any store is touched);
-a missing `goal_id`; an
-override that would widen a limit; no job store, goal tooling disabled
-(`[tools.plan] enabled = true` is needed) or no principal; a goal that is
-not the current one or not `Active`; a plan mismatch; another active run on
-the same goal.
+Select one exact target. Goal runs require the current active goal. Plan-only
+runs require the current plan at the approved revision, with Ready work and
+no goal binding. Admission also checks the caller, the job store, enabled
+plan tooling, the limits and existing active runs for that target.
 
-Overrides can only **narrow**. Each must be at least 1 and not larger than
-the orchestrator's own value (a budget the definition leaves unbounded may
-be bounded); a larger value is rejected, never silently clamped. Roles and
-`verify` cannot be overridden at all. The job's budget mirrors the
-effective token and wall-clock budgets, so the job ledger enforces them
-too. The job gets a single attempt: a crashed driver is not restarted
-behind the operator's back.
+For example, after reviewing revision 7 of the standalone plan `p-review`,
+supply these arguments to the `work_driver.enqueue` tool in the CLI session.
+The tool has no standalone CLI subcommand or slash command.
 
-`work_driver.status` returns the job plus the round state the job worker
-publishes under `<job-root>/work_driver/<job-id>.json`: round number,
-workers with their scopes and last results, the wave's verification state,
-token usage and cache hit ratio, the judge's latest verdict and the
-rationale lines of the latest decision. A missing state file just means
-the first round has not finished.
+```json
+{
+  "plan_target": { "plan_id": "p-review", "plan_revision": 7 },
+  "frozen_scope": { "plan_revision": 7, "scope_summary": "Update docs/guide.md" }
+}
+```
+
+The scope summary records what the operator reviewed. The plan's Ready
+nodes and inherited write permissions determine which files can change.
+
+Overrides can only **narrow**. Each value must be at least 1 and at most
+the caller's effective limit. An omitted token budget inherits 2,000,000
+tokens. An omitted wall-clock budget inherits four hours (14,400 seconds).
+An explicit setting replaces its default even when higher. Enqueue rejects
+larger overrides. Roles and `verify` cannot be overridden.
+
+Each WorkDriver job has a single attempt. The separate
+`max_attempts_per_worker` limit applies to workers within the run.
+
+### Reading a run
+
+Pass the returned `job_id` to `work_driver.status` in the same tenant and
+workspace. Its `lifecycle` object comes from the job record even before
+the first round. The status text shows the run's token and wall-clock
+limits, including inherited defaults. Reading status leaves the job
+unchanged and grants no permission to retry.
+
+- `lease_state` is `none`, `unexpired`, `expired` or `unknown` for an
+  inconsistent claim. `lease_expires_at` is available for a matching
+  claim. A Running job can have an expired lease while awaiting
+  reconciliation. Lease expiry alone cannot establish a crash.
+- `attempts` counts failures recorded by the job store. On the first claim,
+  `attempts` is 0, `current_attempt` is 1 and `max_attempts` is 1.
+- `terminal_reason` is null until a final result. Codes include `stopped`
+  for `work_driver.stop`, `lease_expired_exhausted` after reconciliation,
+  `cancelled`, `timed_out`, `failed` and `succeeded`.
+- `startup_recovery` reports `requires_launcher_check` for a Ready local
+  proposal awaiting launch checks. `ineligible` rules out this startup
+  path. `unknown` means the Ready record has conflicting state or prior
+  attempt history. Running jobs cannot resume through this startup path.
+
+The round snapshot adds worker scopes and results, verification, token
+usage, cache hit ratio, the latest judge verdict and available plan
+progress. A missing snapshot means no round has been recorded yet.
+
+Approved local Plan and Goal launches retain a digest of the host preparation
+in the job record. Preserve the workspace binding and any Personal UIA origin
+alongside that record. If either is lost or replaced, restore the original
+records together. The admitted job cannot be claimed as a direct job.
+For older jobs without that digest, a complete loss of the host records is
+indistinguishable from a direct submission. Review legacy backups before
+enabling the worker on a restored profile.
 
 ## 3. What one round decides
 
@@ -300,8 +379,9 @@ Every limit is absolute: reached means `GiveUp`.
 | parallelism | `max_parallel_workers` | further scopes wait for a free slot |
 | continuation chain | `max_attempts_per_worker` | the worker is respawned instead of continued |
 
-The token and wall-clock budgets are also written into the durable job's
-budget, so the job ledger enforces them independently of the driver.
+The job ledger also enforces token and wall-clock budgets supplied by the
+definition or an override. Omitted budgets stay unset in the stored input
+and job ledger. The driver applies its defaults when it runs the job.
 
 **Provider limits.** Workers share the service's provider instance and its
 rate limiter. The job worker respects the provider's limits instead of
@@ -391,8 +471,10 @@ is a child orchestrator on `child-orchestrator-base@1` with a
 `[work_driver]` table. `worker_role = "executor"` and
 `judge_role = "evidence-critic"` are both listed in `[delegation] targets`,
 and the base's `max_depth = 1` provides the spawn depth, so it lowers without
-`HARW-DRIVER-004`. Both targets have `max_depth = 0`, so it also compiles
-without `HARW-BUILD-013`:
+`HARW-DRIVER-004`. It compiles without `HARW-BUILD-013` because
+`pass_on_tools` covers the `shell.exec` the `executor` requires. Run the
+following check from the repository root.
+It validates the agent definition. Use the tool arguments in §2 to start a run.
 
 ```sh
 harw agent check ./examples/agents/driven-orchestrator

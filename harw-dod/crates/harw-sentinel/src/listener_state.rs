@@ -29,11 +29,13 @@
 //! eines regulären Files: geöffnet mit `O_NOFOLLOW` (nie über einen
 //! Symlink, auch keinen zwischen Prüfung und Öffnen eingetauschten), Typ
 //! und Größe am geöffneten Deskriptor geprüft
-//! (`crate::health_export::read_regular_bounded`). Eine fehlende Datei ist der
-//! normale erste Start. Eine unlesbare, zu große, defekte oder fremde Datei
-//! führt zu `ListenerHistory::new()` — der folgende Lernzyklus übernimmt
-//! dann **jeden** gerade offenen Listener ungeprüft, auch eine eben
-//! geöffnete Hintertür. Das geschieht deshalb nie still: der Grund
+//! (`crate::health_export::read_regular_bounded`). Nur wenn auch der
+//! separate Installationsbeleg fehlt, ist eine fehlende Datei ein Erststart.
+//! Der Beleg wird vor der Historie dauerhaft gespeichert. Eine fehlende
+//! bereits installierte, unlesbare, zu große, defekte oder fremde Historie
+//! führt zu einer leeren Historie. Vor der ersten erfolgreichen Auswertung
+//! wird diese ohne Listener vorbereitet: beobachtete Listener werden als neu
+//! ausgewertet, erst danach gelernt. Der Grund
 //! ([`LoadFailure`]) steht als `degraded` im Objekt `listener_history` von
 //! `health.json` (für die ganze Laufzeit dieses Prozesses), auf `warn` (nur
 //! der Grund, kein Pfad) und als `SensorDegraded`-Ereignis
@@ -45,7 +47,7 @@
 //!
 //! # Fehler
 //! Keine nach außen. Lade- und Schreibfehler werden gezählt bzw. gemeldet
-//! (die erste Schreibstörung auf `warn`, Wiederholungen auf `debug`) und
+//! (die erste Schreibstörung auf `warn`, danach höchstens stündlich) und
 //! beim nächsten fälligen Zyklus erneut versucht.
 //!
 //! # Examples
@@ -54,13 +56,15 @@
 //! if state.load_failure().is_some() {
 //!     sentinel.record_external_event(degraded_event(now));
 //! }
-//! // je Zyklus: auswerten mit `state.history()`, dann lernen und speichern
+//! // je Zyklus: vorbereiten, auswerten mit `state.history()`, dann lernen
+//! state.prepare_for_evaluation(now);
 //! state.learn(&delta.events, now, Some(&rule_config));
 //! state.persist_if_due(now);
 //! ```
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use harw_dod_rules::{ListenerHistory, ListenerHistoryError, ListenerKey, RuleConfig};
 use harw_dod_signals::{EventKind, SecurityEvent};
@@ -68,9 +72,15 @@ use harw_types::SensorId;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::health_export;
+use crate::log_gate::{LogGate, LogStep};
 
 /// Dateiname der Listener-Historie unter `--home`.
 pub const DEFAULT_STATE_FILE_NAME: &str = "listener-history.json";
+
+/// Separate durable witness that listener history has been established.
+pub const INSTALLATION_WITNESS_FILE_NAME: &str = "listener-history-installed";
+
+const INSTALLATION_WITNESS: &[u8] = b"harw-listener-history-v1\n";
 
 /// Modus einer neu angelegten Historie: nur der Sentinel liest und schreibt.
 pub const STATE_FILE_MODE: u32 = 0o600;
@@ -90,6 +100,10 @@ pub const LISTENER_HISTORY_STATUS_SENSOR_ID: &str = "sentinel-listener-history";
 /// Reiner Werttyp, `Copy + Send + Sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadFailure {
+    /// An installed sentinel has lost its history.
+    Missing,
+    /// The installation witness exists but cannot be verified.
+    WitnessInvalid,
     /// Der Pfad ist kein reguläres File (Symlink, Verzeichnis, …).
     NotRegularFile,
     /// Metadaten oder Inhalt ließen sich nicht lesen.
@@ -107,6 +121,8 @@ impl LoadFailure {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Missing => "state_missing",
+            Self::WitnessInvalid => "installation_witness_invalid",
             Self::NotRegularFile => "state_not_regular_file",
             Self::Unreadable => "state_unreadable",
             Self::TooLarge => "state_too_large",
@@ -170,6 +186,7 @@ pub struct ListenerState {
     history: ListenerHistory,
     // Zustandsdatei; `None` hält nur im Speicher.
     path: Option<PathBuf>,
+    witnessed: bool,
     // Warum eine vorhandene Datei beim Start verworfen wurde.
     load_failure: Option<LoadFailure>,
     // Seit dem letzten Schreiben geändert.
@@ -178,8 +195,10 @@ pub struct ListenerState {
     urgent: bool,
     // Zeitpunkt des letzten Schreibversuchs.
     last_persist: Option<Timestamp>,
-    // Der letzte Schreibversuch scheiterte (begrenzt die Warnungen).
+    // Der letzte Schreibversuch scheiterte (`write_failing`).
     failing: bool,
+    // Begrenzt die Zeilen über gescheiterte Schreibversuche.
+    log: LogGate,
 }
 
 impl ListenerState {
@@ -192,17 +211,32 @@ impl ListenerState {
     /// # Returns
     /// Den Zustand: die geladene Historie, sonst `ListenerHistory::new()` —
     /// nach einem Ladefehler mit [`Self::load_failure`] gesetzt und einer
-    /// Warnung (nur der Grund).
+    /// Warnung (nur der Grund). Der Aufrufer muss vor der Regelauswertung
+    /// [`Self::prepare_for_evaluation`] mit der Zykluszeit aufrufen.
     #[must_use]
     pub fn open(path: Option<PathBuf>) -> Self {
-        let (history, load_failure) = match path.as_deref().map(read_history) {
-            None | Some(Ok(None)) => {
+        let witness = path.as_deref().map_or(Ok(false), read_witness);
+        let witnessed = witness == Ok(true);
+        let loaded = path.as_deref().map_or(Ok(None), read_history);
+        let (history, load_failure) = match (loaded, witness) {
+            (Err(failure), _) | (_, Err(failure)) => {
+                tracing::warn!(
+                    reason = failure.label(),
+                    "listener history unusable; observed listeners will be evaluated as new"
+                );
+                (ListenerHistory::new(), Some(failure))
+            }
+            (Ok(None), Ok(false)) => {
                 tracing::debug!(
                     "no listener history yet; the first cycle learns the open listeners"
                 );
                 (ListenerHistory::new(), None)
             }
-            Some(Ok(Some(history))) => {
+            (Ok(None), Ok(true)) => {
+                tracing::warn!("installed listener history missing");
+                (ListenerHistory::new(), Some(LoadFailure::Missing))
+            }
+            (Ok(Some(history)), Ok(_)) => {
                 tracing::info!(
                     keys = history.len(),
                     primed = history.is_primed(),
@@ -210,23 +244,32 @@ impl ListenerState {
                 );
                 (history, None)
             }
-            Some(Err(failure)) => {
-                tracing::warn!(
-                    reason = failure.label(),
-                    "listener history unusable; starting a new learning cycle that accepts \
-                     every currently open listener unchecked"
-                );
-                (ListenerHistory::new(), Some(failure))
-            }
         };
+        // Backfill the independent witness for a pre-witness installation.
+        let migrate = history.is_primed() && !witnessed;
         Self {
             history,
             path,
+            witnessed,
             load_failure,
-            dirty: false,
-            urgent: false,
+            dirty: migrate,
+            urgent: migrate,
             last_persist: None,
             failing: false,
+            log: LogGate::new(),
+        }
+    }
+
+    /// Nach einem Ladefehler die leere Historie mit der injizierten Zykluszeit
+    /// vorbereiten, bevor Regeln die Beobachtungen sehen. Ein fehlender Zustand
+    /// beim echten ersten Start behält den bisherigen stillen Lernzyklus.
+    ///
+    /// Wiederholte Aufrufe ändern eine bereits vorbereitete Historie nicht.
+    pub fn prepare_for_evaluation(&mut self, now: Timestamp) {
+        if self.load_failure.is_some() && !self.history.is_primed() {
+            self.history.observe(&[], now);
+            self.dirty = true;
+            self.urgent = true;
         }
     }
 
@@ -262,7 +305,10 @@ impl ListenerState {
     /// Ruft `ListenerHistory::observe_with_config(events, now, config)` auf
     /// und merkt sich, ob gespeichert werden muss: sofort nach dem
     /// Lernzyklus oder einem neuen Schlüssel, gedrosselt, wenn nur bekannte
-    /// Listener erneut gesehen wurden.
+    /// Listener erneut gesehen wurden. Als neu zählt der genaue Schlüssel: ein
+    /// Listener, den eine frühere Datei nur ohne Protokoll und Bind-Klasse
+    /// kennt, wird also sofort unter seinem genauen Schlüssel gespeichert,
+    /// obwohl die Regel ihn nicht meldet.
     ///
     /// # Arguments
     /// - `events` (`&[SecurityEvent]`): die Ereignisse des gerade
@@ -329,30 +375,35 @@ impl ListenerState {
         if !self.urgent && !interval_elapsed {
             return false;
         }
-        let result = self
-            .history
-            .to_json()
-            .map_err(io::Error::other)
-            .and_then(|bytes| write_history(path, &bytes));
+        let result = (|| {
+            if !self.witnessed {
+                write_history(&witness_path(path), INSTALLATION_WITNESS)?;
+                self.witnessed = true;
+            }
+            let bytes = self.history.to_json().map_err(io::Error::other)?;
+            write_history(path, &bytes)
+        })();
         self.last_persist = Some(now);
         match result {
             Ok(()) => {
                 // Nur ein gelungener Schreibvorgang erledigt die Dringlichkeit.
                 self.urgent = false;
                 self.dirty = false;
-                if self.failing {
-                    tracing::info!("listener history writable again");
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(unlogged, "listener history writable again");
                 }
                 self.failing = false;
                 true
             }
             Err(error) => {
-                if self.failing {
+                let step = self.log.hit(Instant::now());
+                if step == LogStep::Quiet {
                     tracing::debug!(error = %error, "listener history still not writable");
                 } else {
                     tracing::warn!(
                         error = %error,
-                        "listener history not writable; a restart relearns every open listener"
+                        occurrences = step.occurrences(),
+                        "listener history not writable; restart may require baseline recovery"
                     );
                 }
                 self.failing = true;
@@ -408,7 +459,8 @@ fn read_history(path: &Path) -> Result<Option<ListenerHistory>, LoadFailure> {
     };
     // `from_json` lehnt mehr als `MAX_JSON_BYTES` zusätzlich vor dem Parsen ab.
     match ListenerHistory::from_json(&bytes) {
-        Ok(history) => Ok(Some(history)),
+        Ok(history) if history.is_primed() => Ok(Some(history)),
+        Ok(_) => Err(LoadFailure::Invalid),
         Err(ListenerHistoryError::TooLarge) => Err(LoadFailure::TooLarge),
         Err(error) => {
             // Inhaltsfrei (Kategorie, Zeile, Spalte), siehe `ListenerHistoryError`.
@@ -418,7 +470,22 @@ fn read_history(path: &Path) -> Result<Option<ListenerHistory>, LoadFailure> {
     }
 }
 
-/// Ersetzt die Historie atomar (Modus [`STATE_FILE_MODE`]).
+fn witness_path(history: &Path) -> PathBuf {
+    history.with_file_name(INSTALLATION_WITNESS_FILE_NAME)
+}
+
+fn read_witness(history: &Path) -> Result<bool, LoadFailure> {
+    match health_export::read_regular_bounded(
+        &witness_path(history),
+        INSTALLATION_WITNESS.len() as u64,
+    ) {
+        Ok(health_export::RegularRead::Missing) => Ok(false),
+        Ok(health_export::RegularRead::Bytes(bytes)) if bytes == INSTALLATION_WITNESS => Ok(true),
+        _ => Err(LoadFailure::WitnessInvalid),
+    }
+}
+
+/// Replaces a private state file and syncs the directory entry.
 fn write_history(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = health_export::temporary_path(path).ok_or_else(|| {
         io::Error::new(
@@ -426,7 +493,15 @@ fn write_history(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "listener history path has no file name",
         )
     })?;
-    health_export::write_atomically(path, &temporary, bytes, STATE_FILE_MODE)
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "listener state path has no parent",
+        )
+    })?;
+    let directory = std::fs::File::open(parent)?;
+    health_export::write_atomically(path, &temporary, bytes, STATE_FILE_MODE)?;
+    directory.sync_all()
 }
 
 #[cfg(test)]
@@ -451,7 +526,10 @@ mod tests {
                 cgroup: None,
                 process: None,
             }),
-            kind: EventKind::ListenerOpened { port },
+            kind: EventKind::ListenerOpened {
+                port,
+                endpoint: None,
+            },
         }
     }
 
@@ -495,6 +573,68 @@ mod tests {
         assert!(restarted.history().is_primed());
         assert_eq!(restarted.history().primed_at(), Some(at(10)?));
         assert!(restarted.history().contains(&key(8080)?));
+        assert_eq!(restarted.health().keys, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_legacy_baseline_backfills_witness_without_relearning() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("state directory"))?;
+        let path = state_path(&dir);
+        let mut legacy = ListenerHistory::new();
+        legacy.observe(&[listener(22, at(10)?)], at(10)?);
+        std::fs::write(&path, legacy.to_json().map_err(ctx("legacy history"))?)
+            .map_err(ctx("write before-upgrade history"))?;
+
+        let mut upgraded = ListenerState::open(Some(path.clone()));
+        assert_eq!(upgraded.load_failure(), None);
+        assert!(upgraded.history().contains(&key(22)?));
+        assert!(
+            upgraded.persist_if_due(at(11)?),
+            "backfill even without new observations"
+        );
+        std::fs::remove_file(&path).map_err(ctx("remove established history"))?;
+
+        let restarted = ListenerState::open(Some(path));
+        assert_eq!(restarted.load_failure(), Some(LoadFailure::Missing));
+        Ok(())
+    }
+
+    /// Eine frühere Datei kennt nur den Port. Der erste Zyklus mit Endpunkt
+    /// speichert den genauen Schlüssel sofort, ohne die Datei zu verwerfen.
+    #[test]
+    fn test_legacy_keys_are_replaced_and_persisted_at_once() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("state directory"))?;
+        let path = state_path(&dir);
+        let mut legacy = ListenerHistory::new();
+        legacy.observe(&[listener(8080, at(10)?)], at(10)?);
+        std::fs::write(&path, legacy.to_json().map_err(ctx("legacy history"))?)
+            .map_err(ctx("write before-upgrade history"))?;
+
+        let mut upgraded = ListenerState::open(Some(path.clone()));
+        assert_eq!(upgraded.load_failure(), None);
+        // Der Installationsbeleg wird unabhängig nachgetragen; danach wäre
+        // bloßes Wiedersehen eine Minute lang gedrosselt.
+        assert!(upgraded.persist_if_due(at(11)?));
+
+        let mut event = listener(8080, at(12)?);
+        event.kind = EventKind::ListenerOpened {
+            port: 8080,
+            endpoint: Some(harw_dod_signals::ListenerEndpoint {
+                protocol: harw_dod_signals::ListenerTransport::Tcp,
+                address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                socket_uid: 1000,
+                owner: harw_dod_signals::ListenerOwner::Resolved,
+            }),
+        };
+        let exact = ListenerKey::from_event(&event, None).ok_or(TestError::Missing("exact key"))?;
+        upgraded.learn(std::slice::from_ref(&event), at(12)?, None);
+        assert!(upgraded.persist_if_due(at(12)?), "the exact key is new");
+
+        let restarted = ListenerState::open(Some(path));
+        assert_eq!(restarted.load_failure(), None);
+        assert!(restarted.history().contains(&exact));
+        assert!(!restarted.history().contains(&key(8080)?));
         assert_eq!(restarted.health().keys, 1);
         Ok(())
     }
@@ -543,19 +683,33 @@ mod tests {
         Ok(())
     }
 
-    /// Ein defekter Zustand führt zu einem neuen Lernzyklus, nie zum
-    /// Abbruch, und ist sichtbar (`degraded` mit Grund).
+    /// Ein defekter Zustand führt zu einer leeren, vor der Auswertung
+    /// vorbereiteten Historie und bleibt sichtbar (`degraded` mit Grund).
     #[test]
     fn test_corrupt_state_starts_new_and_reports_degraded() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         std::fs::write(state_path(&dir), b"{\"version\": 1, \"primed_at\"")
             .map_err(ctx("write corrupt state"))?;
-        let state = ListenerState::open(Some(state_path(&dir)));
+        let mut state = ListenerState::open(Some(state_path(&dir)));
         assert_eq!(state.load_failure(), Some(LoadFailure::Invalid));
-        assert!(!state.history().is_primed(), "a fresh history");
+        assert!(!state.history().is_primed(), "not yet evaluated");
+        state.prepare_for_evaluation(at(10)?);
+        assert!(state.history().is_primed());
+        assert!(state.history().is_empty());
+        assert!(!state.history().contains(&key(4444)?));
+        state.prepare_for_evaluation(at(11)?);
+        assert_eq!(state.history().primed_at(), Some(at(10)?));
         let health = state.health();
         assert!(health.is_degraded());
         assert_eq!(health.degrade_reason(), Some("state_invalid"));
+        assert!(
+            state.persist_if_due(at(10)?),
+            "persist even an empty recovered baseline"
+        );
+        let restarted = ListenerState::open(Some(state_path(&dir)));
+        assert_eq!(restarted.load_failure(), None);
+        assert!(restarted.history().is_primed());
+        assert!(restarted.history().is_empty());
 
         std::fs::write(
             state_path(&dir),

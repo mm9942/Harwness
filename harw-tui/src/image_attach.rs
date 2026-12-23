@@ -4,7 +4,9 @@
 //! Der Befehl liest die Datei (höchstens das Limit des Medienspeichers),
 //! lässt sie von [`MediaStore::put`] prüfen und von Metadaten befreien und
 //! merkt die Referenz vor. Die nächste abgeschickte Nachricht trägt alle
-//! vorgemerkten Bilder und leert die Liste. Die Bytes liegen im Medienspeicher
+//! vorgemerkten Bilder und leert die Liste. Eine eigene Obergrenze für die
+//! Anzahl gibt es nicht: Lehnt der Anbieter sie ab, zeigt der Chat dessen
+//! Fehler. Die Bytes liegen im Medienspeicher
 //! unter dem Home (`<home>/media`), nie im Verlauf.
 
 use std::io::Read;
@@ -13,9 +15,6 @@ use std::sync::Arc;
 
 use harw_media::{MediaLimits, MediaStore};
 use harw_protocol::MediaRef;
-
-/// Wie viele Bilder höchstens an einer Nachricht hängen.
-pub(crate) const MAX_PENDING_IMAGES: usize = 10;
 
 /// Nutzungshinweis für `/image` ohne Argument.
 pub(crate) const USAGE: &str = "Bitte einen Pfad angeben: /image <pfad> (PNG, JPEG, GIF oder WebP) — /image clear verwirft die vorgemerkten Bilder";
@@ -76,11 +75,6 @@ impl ImageAttachments {
     }
 
     fn attach(&mut self, args: &str, home: Option<&Path>, base: &Path) -> Result<String, String> {
-        if self.pending.len() >= MAX_PENDING_IMAGES {
-            return Err(format!(
-                "höchstens {MAX_PENDING_IMAGES} Bilder pro Nachricht — erst absenden oder /image clear"
-            ));
-        }
         let path = resolve(args, base);
         let bytes = read_limited(&path)?;
         let store = self.store(home)?;
@@ -213,22 +207,19 @@ mod tests {
     }
 
     #[test]
-    fn clear_discards_and_the_count_is_capped() -> TestResult {
+    fn clear_discards_and_the_count_has_no_own_limit() -> TestResult {
         let dir = tempfile::tempdir()?;
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home)?;
         std::fs::write(dir.path().join("a.png"), png())?;
         let mut images = ImageAttachments::default();
-        for _ in 0..MAX_PENDING_IMAGES {
+        for _ in 0..25 {
             images.command("a.png", Some(&home), dir.path());
         }
-        assert_eq!(images.len(), MAX_PENDING_IMAGES);
-        let over = images.command("a.png", Some(&home), dir.path());
-        assert!(over.starts_with("/image:"), "{over}");
-        assert_eq!(images.len(), MAX_PENDING_IMAGES);
+        assert_eq!(images.len(), 25);
 
         let cleared = images.command("clear", Some(&home), dir.path());
-        assert!(cleared.contains("10"), "{cleared}");
+        assert!(cleared.contains("25"), "{cleared}");
         assert_eq!(images.len(), 0);
         Ok(())
     }

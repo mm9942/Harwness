@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="local_uia_open_progress">Privater Chat mit %1$s wird geöffnet…</string>
+    <string name="local_uia_open_wait">Der lokale Host braucht zum Starten eventuell einen Moment.</string>
+    <string name="local_uia_open_work">Neue Arbeits-Session</string>
+    <string name="local_uia_open_work_label">Neue Arbeits-Session mit %1$s</string>
+    <string name="local_uia_open_not_included">Diese Version der App enthält den privaten Assistenten nicht. Eine Arbeits-Session kannst du trotzdem starten.</string>
+    <string name="local_uia_open_host_failed">Der lokale Host konnte nicht gestartet werden. Der private Chat wurde nicht geöffnet.</string>
+    <string name="local_uia_open_unavailable">Der private Assistent ist auf diesem Handy nicht verfügbar. Eine Arbeits-Session kannst du trotzdem starten.</string>
+    <string name="local_uia_open_profile_changed">Das lokale Profil hat sich geändert. Es wurde nichts geöffnet. Versuche es erneut.</string>
+    <string name="local_uia_open_vault_busy">Der lokale Tresor wird gerade zurückgesetzt. Versuche es erneut, wenn das abgeschlossen ist.</string>
+</resources>

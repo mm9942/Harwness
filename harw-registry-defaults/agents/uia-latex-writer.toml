@@ -128,6 +128,14 @@ forbidden = [
   "lens.ask",
 ]
 
+[selection]
+task_kinds = ["latex"]
+keywords = [
+  "latex", "tex", "bib", "pdf", "paper", "bericht", "report", "handbuch", "manual",
+  "beamer", "folien", "slides", "business-paper",
+]
+requires = ["fs.write"]
+
 [spawn]
 max_depth = 0
 

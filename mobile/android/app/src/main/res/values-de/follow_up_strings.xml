@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="follow_up_title">Wartende Nachrichten (%1$d)</string>
+    <string name="follow_up_waiting">Wird nach der Antwort gesendet</string>
+    <string name="follow_up_paused">Angehalten</string>
+    <string name="follow_up_sending">Wird gesendet</string>
+    <string name="follow_up_uncertain">Zustellung ungewiss</string>
+    <string name="follow_up_images">Bilder: %1$d</string>
+    <string name="follow_up_continue">Weiter senden</string>
+    <string name="follow_up_edit">Nachricht bearbeiten</string>
+    <string name="follow_up_save">Speichern</string>
+    <string name="follow_up_remove">Entfernen</string>
+    <string name="follow_up_check">Zustellung prüfen</string>
+    <string name="follow_up_check_hint">Fragt den Server noch einmal. Hat er die Nachricht nie erhalten und ist der Chat nicht weitergegangen, wird sie jetzt zugestellt.</string>
+    <string name="follow_up_discard">Verwerfen</string>
+    <string name="follow_up_dismiss">Ausblenden</string>
+    <string name="follow_up_edit_too_late">Diese Nachricht ist schon unterwegs oder nicht mehr da. Deine Änderung wurde nicht gespeichert.</string>
+    <string name="follow_up_not_saved">Das Handy konnte diese Nachricht nicht speichern. Sie wurde nicht gesendet.</string>
+    <string name="follow_up_queue_not_saved">Die wartenden Nachrichten konnten nicht gespeichert werden. Sie gehen verloren, wenn die App endet.</string>
+    <string name="follow_up_unreadable">Gespeicherte wartende Nachrichten konnten nicht gelesen werden. Sie wurden nicht gesendet.</string>
+    <string name="follow_up_previous_rejected">Die vorige Nachricht wurde mit ihren Bildern abgelehnt. Die wartenden Nachrichten sind angehalten.</string>
+    <string name="follow_up_check_stale">Der Server hat keine Bestätigung für diese Nachricht, und der Chat ist weitergegangen. Prüfe den Verlauf, bevor du sie noch einmal schreibst.</string>
+    <string name="follow_up_check_open">Die Zustellung ist weiterhin unbestätigt.</string>
+    <string name="follow_up_needs_text">Schreibe einen Text zu den Bildern. Bilder allein kannst du nach der Antwort senden.</string>
+    <string name="follow_up_full">Hier können keine weiteren Nachrichten oder Bilder warten. Sende diese nach der Antwort.</string>
+    <string name="follow_up_files_wait">Dateien kannst du senden, wenn die Antwort beendet ist und keine Nachricht wartet.</string>
+    <string name="follow_up_library_wait">Bilder aus der Bibliothek kannst du senden, wenn die Antwort beendet ist und keine Nachricht wartet.</string>
+    <string name="follow_up_rewrite_wait">Diese Nachricht kannst du ändern, wenn die Antwort beendet ist und keine Nachricht wartet.</string>
+    <string name="follow_up_stopping">Antwort wird gestoppt</string>
+    <string name="follow_up_stop_not_active">Der Server führt diese Antwort nicht aus. Der Chat wird aktualisiert.</string>
+    <string name="follow_up_stop_refused">Der Server hat das Stoppen dieser Antwort abgelehnt.</string>
+    <string name="follow_up_stop_unconfirmed">Das Stoppen ist nicht bestätigt. Die Antwort läuft vielleicht noch.</string>
+</resources>

@@ -66,14 +66,18 @@ impl EscConfirm {
 
 /// Turn-Beginn: Nachfrage und gemerkter Abbruchgrund gelten nur je Turn.
 pub(crate) fn begin_turn(app: &mut ChatApp) {
-    app.esc_confirm.reset();
-    app.esc_confirm.last_cancel = None;
+    app.turn_ui.esc_confirm.reset();
+    app.turn_ui.esc_confirm.last_cancel = None;
 }
 
 /// Turn-Ende (vor `active_cancel = None`): merkt den Abbruchgrund.
 pub(crate) fn end_turn(app: &mut ChatApp) {
-    app.esc_confirm.reset();
-    app.esc_confirm.last_cancel = app.active_cancel.as_ref().and_then(|token| token.reason());
+    app.turn_ui.esc_confirm.reset();
+    app.turn_ui.esc_confirm.last_cancel = app
+        .turn_ui
+        .active_cancel
+        .as_ref()
+        .and_then(|token| token.reason());
 }
 
 /// Die Nachfrage-Zeile für `children` laufende Agenten.
@@ -96,15 +100,15 @@ pub(crate) fn esc_confirm_hint(children: usize) -> String {
 pub(crate) fn esc_should_interrupt(app: &mut ChatApp) -> bool {
     let children = cancellable_children(app);
     if children == 0 {
-        app.esc_confirm.reset();
+        app.turn_ui.esc_confirm.reset();
         return true;
     }
-    if app.esc_confirm.is_armed() {
-        app.esc_confirm.reset();
+    if app.turn_ui.esc_confirm.is_armed() {
+        app.turn_ui.esc_confirm.reset();
         tracing::info!(children, "tui.turn.esc_confirmed");
         return true;
     }
-    app.esc_confirm.armed_at = Some(Instant::now());
+    app.turn_ui.esc_confirm.armed_at = Some(Instant::now());
     tracing::info!(children, "tui.turn.esc_armed");
     app.push_line(Role::System, esc_confirm_hint(children));
     false
@@ -117,7 +121,7 @@ pub(crate) fn esc_should_interrupt(app: &mut ChatApp) -> bool {
 /// abgekoppelten Hintergrund-Kindern und deren Nachkommen (eigener Token).
 fn cancellable_children(app: &ChatApp) -> usize {
     #[cfg(test)]
-    if let Some(count) = app.esc_confirm.children_override {
+    if let Some(count) = app.turn_ui.esc_confirm.children_override {
         return count;
     }
     let Some(spawner) = app.managed_spawner() else {
@@ -175,10 +179,11 @@ pub(crate) fn count_cancellable(
 #[must_use]
 pub(crate) fn aborted_label(app: &ChatApp) -> String {
     let reason = app
+        .turn_ui
         .active_cancel
         .as_ref()
         .and_then(|token| token.reason())
-        .or(app.esc_confirm.last_cancel);
+        .or(app.turn_ui.esc_confirm.last_cancel);
     aborted_label_for(reason)
 }
 

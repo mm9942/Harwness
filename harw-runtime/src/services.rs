@@ -27,7 +27,8 @@
 //! # Wissensfläche (L6)
 //! `Arc<harw_knowledge::KnowledgeStore>` wird aus
 //! `harw_home::knowledge_dir(profile_dir)` des gebundenen
-//! [`harw_home::ResolvedHomeContext`] gebaut ([`RuntimeServices::with_home_context`])
+//! [`harw_home::ResolvedHomeContext`] gebaut ([`RuntimeServices::with_home_context`];
+//! bei einem isolierten Projekt aus dem Verzeichnis seines Teils)
 //! und — dritte deklarierte Differenz, [`ServiceSurface::allows_knowledge_store`]
 //! — nur auf Slash und Modell-Werkzeug gelegt. Damit finden `/workbench`,
 //! `/kanban`, `/diary`, `/palace`, `/dream` und `/context-proposal` ihren Speicher.
@@ -111,7 +112,7 @@
 //! Spawner-Differenz dieser Fabrik.
 
 use std::any::{Any, type_name};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harw_config::ResolvedConfig;
 use harw_core::{AgentEventHub, JobExecutionRegistry, ManagedAgentSpawner, StateStore};
@@ -125,6 +126,7 @@ use harw_memory::Memory;
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{ServiceMap, SharedSessionController};
 use harw_ops::job_authority::JobMutationScope;
+use harw_ops::work_driver::WorkDriverLaunchScope;
 use harw_plan::{GoalStore, PlanStore, PlanToolConfig};
 use harw_plan_bridge::{FindingStore, register_plan_services};
 use harw_protocol::GatewayPort;
@@ -496,6 +498,9 @@ pub struct RuntimeServices {
     knowledge: Option<Arc<KnowledgeStore>>,
     agent_events: Option<Arc<AgentEventHub>>,
     dream_launcher: Option<Arc<dyn harw_ops::dream_run::DreamLauncher>>,
+    /// Vor der ersten Ausgabe eines freigegebenen Projektteils durch
+    /// `/memory recall`. Ohne ihn bleiben diese Teile dort ungelesen.
+    released_delivery: Option<Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>>,
     /// Runde 5, Teil E: Protokoll des Auto-Modus für `/permissions log`.
     auto_decision_log: Option<harw_extension_api::auto_mode::AutoDecisionLog>,
     /// Runde 5, Teil P: Bestätigungskanal der `plan`-Operation zum
@@ -513,6 +518,12 @@ pub struct RuntimeServices {
     /// Modell-Werkzeug-Fläche der Wurzel-Sitzung selbst (siehe
     /// [`Self::with_work_driver_caller`]).
     work_driver_caller: Option<Arc<harw_ops::work_driver::WorkDriverCaller>>,
+    // The local host supplies its LIVE filter after runtime assembly. No
+    // other host or resumed session can replace it on this instance.
+    work_driver_launch_scope: OnceLock<Option<Arc<WorkDriverLaunchScope>>>,
+    /// Ablage für einen angenommenen Faden aus `/dream review` (nur Slash,
+    /// siehe [`Self::bind_follow_up_sink`]).
+    follow_ups: OnceLock<Arc<dyn harw_ops::dream::FollowUpSink>>,
 }
 
 /// Legt `service` in `map` ab und merkt sich seinen Typnamen in `names`.
@@ -555,13 +566,49 @@ impl RuntimeServices {
             knowledge: None,
             agent_events: None,
             dream_launcher: None,
+            released_delivery: None,
             auto_decision_log: None,
             plan_confirm: None,
             live_model_control: None,
             live_config: None,
             job_manager: None,
             work_driver_caller: None,
+            work_driver_launch_scope: OnceLock::new(),
+            follow_ups: OnceLock::new(),
         }
+    }
+
+    /// Bind the local host's launch scope before serving TUI model calls.
+    /// Repeating the same binding is harmless. A different host must use
+    /// its own runtime, even if it shares the profile's durable job store.
+    #[must_use]
+    pub fn bind_work_driver_launch_scope(
+        &self,
+        scope: Option<&Arc<WorkDriverLaunchScope>>,
+    ) -> bool {
+        let bound = self.work_driver_launch_scope.get_or_init(|| scope.cloned());
+        match (bound.as_ref(), scope) {
+            (Some(current), Some(requested)) => Arc::ptr_eq(current, requested),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Bindet die Ablage, die aus einem angenommenen Faden in `/dream review`
+    /// einen Vorschlag für den Eigentümer macht.
+    ///
+    /// # Beschreibung
+    /// Die Umsetzung liegt beim Einstieg und kommt erst nach der Montage. Sie
+    /// liegt nur auf der Slash-Fläche und nie bei einem isolierten Projekt,
+    /// weil die Vorschläge zum Profil gehören. Ohne Aufruf wird ein Faden nur
+    /// vermerkt.
+    ///
+    /// # Rückgabe
+    /// `true`, wenn `sink` jetzt gebunden ist, auch bei einer Wiederholung mit
+    /// derselben Instanz. Eine andere ersetzt die erste nie.
+    #[must_use]
+    pub fn bind_follow_up_sink(&self, sink: Arc<dyn harw_ops::dream::FollowUpSink>) -> bool {
+        Arc::ptr_eq(self.follow_ups.get_or_init(|| Arc::clone(&sink)), &sink)
     }
 
     /// Binds the explicitly routed auxiliary vision service to model tools.
@@ -686,6 +733,16 @@ impl RuntimeServices {
         self
     }
 
+    /// Bindet die Ausgabe freigegebener Projektteile für `/memory recall`.
+    #[must_use]
+    pub fn with_released_delivery(
+        mut self,
+        delivery: Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>,
+    ) -> Self {
+        self.released_delivery = Some(delivery);
+        self
+    }
+
     /// Bindet den Agenten-Event-Bus der Montage.
     ///
     /// # Beschreibung
@@ -717,18 +774,19 @@ impl RuntimeServices {
     /// Der Kontext liegt danach auf jeder Fläche; Operationen lesen den
     /// Root-Space von dort (Ausnahmen: Moduldoku, Abschnitt Root-Space), und
     /// der Verbindungstest löst `file:`-Referenzen gegen `context.home` auf.
-    /// Baut zugleich den Wissensspeicher unter
-    /// `harw_home::knowledge_dir(&context.profile_dir)`, sofern nicht schon
-    /// über [`Self::with_knowledge_store`] einer gesetzt ist. Der Speicher
-    /// legt nichts an; Verzeichnisse entstehen erst beim ersten Schreiben.
+    /// Baut zugleich den Wissensspeicher des Kontexts
+    /// ([`crate::project_memory::knowledge_store`]: der des Profils, bei einem
+    /// isolierten Projekt der seines Teils), sofern nicht schon über
+    /// [`Self::with_knowledge_store`] einer gesetzt ist, der zum Kontext passt.
+    /// Der Speicher legt nichts an; Verzeichnisse entstehen erst beim ersten
+    /// Schreiben.
+    ///
+    /// Bei einem isolierten Projekt fehlt danach auch ein `JobStore`, der nicht
+    /// das Ledger seines Teils ist.
     #[must_use]
     pub fn with_home_context(mut self, context: Arc<harw_home::ResolvedHomeContext>) -> Self {
-        if self.knowledge.is_none() {
-            self.knowledge = Some(Arc::new(KnowledgeStore::new(&harw_home::knowledge_dir(
-                &context.profile_dir,
-            ))));
-        }
         self.home_context = Some(context);
+        self.bind_knowledge_to_context();
         self
     }
 
@@ -737,10 +795,38 @@ impl RuntimeServices {
     /// # Beschreibung
     /// Überschreibt einen aus [`Self::with_home_context`] abgeleiteten
     /// Speicher; ein späteres `with_home_context` ersetzt ihn nicht mehr.
+    /// Ausnahme ist ein Speicher, der nicht zum Kontext gehört: ein isoliertes
+    /// Projekt behält in jeder Reihenfolge den Speicher seines Teils.
     #[must_use]
     pub fn with_knowledge_store(mut self, store: Arc<KnowledgeStore>) -> Self {
         self.knowledge = Some(store);
+        self.bind_knowledge_to_context();
         self
+    }
+
+    /// Ersetzt einen fehlenden oder zum gebundenen Kontext unpassenden
+    /// Wissensspeicher durch den des Kontexts. Ohne Schreibwurzel gibt es
+    /// keinen; ohne Kontext ändert sich nichts.
+    fn bind_knowledge_to_context(&mut self) {
+        let Some(context) = &self.home_context else {
+            return;
+        };
+        match &self.knowledge {
+            Some(store) if crate::project_memory::knowledge_matches(context, store) => return,
+            Some(_) => tracing::warn!("runtime.services.foreign_knowledge_store"),
+            None => {}
+        }
+        self.knowledge = crate::project_memory::knowledge_store(context).map(Arc::new);
+    }
+
+    /// Der `JobStore` der Komposition, außer er gehört nicht zum gebundenen
+    /// Kontext: ein isoliertes Projekt sieht nur das Ledger seines Teils.
+    fn job_store_for_context(&self) -> Option<&Arc<JobStore>> {
+        self.parts.job_store.as_ref().filter(|jobs| {
+            self.home_context
+                .as_ref()
+                .is_none_or(|context| crate::project_memory::ledger_matches(context, jobs))
+        })
     }
 
     /// Der Wissensspeicher dieser Komposition.
@@ -871,6 +957,7 @@ impl RuntimeServices {
     /// | `Arc<dyn JobTransitions>` (Speicher + `JobStore` + Freigabe-Akteur) | ✓ | ✓ | — | — |
     /// | `Arc<AgentEventHub>` (falls gebunden, `/matrix`) | ✓ | ✓ | — | — |
     /// | `Arc<dyn DreamLauncher>` (falls gebunden, `/dream run`, Plan D5) | ✓ | — | — | — |
+    /// | `Arc<dyn FollowUpSink>` (falls gebunden, `/dream review`, nie im isolierten Projekt) | ✓ | — | — | — |
     /// | `Arc<dyn LiveModelControl>` (falls gebunden, Live-Modellwechsel) | ✓ | — | — | — |
     /// | `Arc<LiveConfig>` (falls gebunden; `Arc<ResolvedConfig>` ist dann überall der Live-Stand) | ✓ | — | — | — |
     /// | `Arc<InfrastructureAvailability>` (falls vorhanden, `[infrastructure]`) | ✓ | — | ✓ | — |
@@ -990,7 +1077,7 @@ impl RuntimeServices {
         if let Some(memory) = &self.parts.memory {
             insert_service(&mut map, &mut names, Arc::clone(memory));
         }
-        if let Some(job_store) = &self.parts.job_store {
+        if let Some(job_store) = self.job_store_for_context() {
             insert_service(&mut map, &mut names, Arc::clone(job_store));
         }
         if matches!(surface, ServiceSurface::Slash | ServiceSurface::ModelTool)
@@ -1048,6 +1135,11 @@ impl RuntimeServices {
         {
             insert_service(&mut map, &mut names, Arc::clone(caller));
         }
+        if surface == ServiceSurface::ModelTool
+            && let Some(Some(scope)) = self.work_driver_launch_scope.get()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(scope));
+        }
         // Die vier deklarierten Differenzen — und nur sie.
         if let Some(spawner) = self
             .parts
@@ -1081,6 +1173,23 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::Slash)
         {
             insert_service(&mut map, &mut names, Arc::clone(launcher));
+        }
+        if let Some(delivery) = self
+            .released_delivery
+            .as_ref()
+            .filter(|_| surface == ServiceSurface::Slash)
+        {
+            insert_service(&mut map, &mut names, Arc::clone(delivery));
+        }
+        // Die Vorschläge gehören zum Profil. `/dream review` prüft das selbst
+        // noch einmal.
+        if surface == ServiceSurface::Slash
+            && self.home_context.as_ref().is_none_or(|context| {
+                context.memory.state() == harw_home::ProjectMemoryState::Ordinary
+            })
+            && let Some(sink) = self.follow_ups.get()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(sink));
         }
         if let Some(control) = self
             .live_model_control
@@ -1168,7 +1277,7 @@ impl RuntimeServices {
         if !surface.allows_knowledge_store() || self.knowledge.is_none() {
             return None;
         }
-        kanban_transitions(self.parts.job_store.as_ref(), &self.parts.principal)
+        kanban_transitions(self.job_store_for_context(), &self.parts.principal)
     }
 }
 
@@ -1204,6 +1313,7 @@ mod tests {
     use super::{
         PlanServices, RuntimeServices, RuntimeServicesParts, ServiceSurface, insert_service,
     };
+    use crate::project_memory::fixture::{Reads, World, part_root};
     use crate::test_support::{TestError, TestResult};
     use harw_config::ResolvedConfig;
     use harw_core::{
@@ -1891,6 +2001,62 @@ mod tests {
         }
     }
 
+    /// Die Ablage für angenommene Fäden liegt nur auf der Slash-Fläche, wird
+    /// nie ersetzt und fehlt in einem isolierten Projekt.
+    #[test]
+    fn the_follow_up_sink_reaches_the_slash_surface_of_an_ordinary_project_only() -> TestResult {
+        use harw_ops::dream::FollowUpSink;
+
+        struct Named(&'static str);
+        impl FollowUpSink for Named {
+            fn propose(
+                &self,
+                _source: &str,
+                _text: &str,
+            ) -> Result<String, harw_operations::OpError> {
+                Ok(self.0.to_owned())
+            }
+        }
+        let sink = |name| -> Arc<dyn FollowUpSink> { Arc::new(Named(name)) };
+        let bound = |services: &RuntimeServices, surface| {
+            services
+                .service_map(surface)
+                .get::<Arc<dyn FollowUpSink>>()
+                .cloned()
+        };
+        let world = World::new()?;
+        let plain = world.folder("plain")?;
+        let (_, isolated) = world.isolated("garden", Reads::default())?;
+        for (context, allowed) in [
+            (None, true),
+            (Some(world.open(&plain)?), true),
+            (Some(isolated), false),
+        ] {
+            let mut services = RuntimeServices::new(full_parts());
+            if let Some(context) = context {
+                services = services.with_home_context(context);
+            }
+            for surface in ServiceSurface::ALL {
+                assert!(bound(&services, surface).is_none());
+            }
+            let first = sink("first");
+            assert!(services.bind_follow_up_sink(Arc::clone(&first)));
+            assert!(services.bind_follow_up_sink(Arc::clone(&first)));
+            assert!(!services.bind_follow_up_sink(sink("second")));
+            for surface in ServiceSurface::ALL {
+                let found = bound(&services, surface);
+                assert_eq!(
+                    found.is_some(),
+                    allowed && surface == ServiceSurface::Slash,
+                    "{}",
+                    surface.as_str()
+                );
+                assert!(found.is_none_or(|found| Arc::ptr_eq(&found, &first)));
+            }
+        }
+        Ok(())
+    }
+
     /// L6 umgedreht: ein gebundener Speicher liegt auf Slash und
     /// Modell-Werkzeug — dieselbe `Arc`-Instanz —, nicht auf Web und Job.
     #[test]
@@ -2129,6 +2295,77 @@ mod tests {
         Ok(())
     }
 
+    /// Ein isoliertes Projekt behält in jeder Reihenfolge den Speicher seines
+    /// Teils; ein fremdes Ledger erreicht weder Map noch Kanban.
+    #[test]
+    fn an_isolated_context_accepts_only_the_stores_of_its_part() -> TestResult {
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let part = part_root(&context)?;
+        let foreign = || {
+            Arc::new(KnowledgeStore::new(&harw_home::knowledge_dir(
+                &world.profile_dir(),
+            )))
+        };
+        let composed = |jobs: &Path| {
+            let mut parts = full_parts();
+            parts.job_store = Some(Arc::new(JobStore::new(jobs)));
+            RuntimeServices::new(parts)
+        };
+        let orders = [
+            composed(&part).with_home_context(Arc::clone(&context)),
+            composed(&part)
+                .with_knowledge_store(foreign())
+                .with_home_context(Arc::clone(&context)),
+            composed(&part)
+                .with_home_context(Arc::clone(&context))
+                .with_knowledge_store(foreign()),
+        ];
+        for services in &orders {
+            let store = services
+                .knowledge_store()
+                .ok_or(TestError::Missing("Speicher des Teils"))?;
+            assert_eq!(store.root(), part.join("knowledge"));
+            let map = services.service_map(ServiceSurface::Slash);
+            assert!(map.get::<Arc<JobStore>>().is_some());
+            assert!(map.get::<Arc<dyn JobTransitions>>().is_some());
+        }
+
+        let own = Arc::new(KnowledgeStore::new(&part.join("knowledge")));
+        let services = composed(&world.profile_dir())
+            .with_knowledge_store(Arc::clone(&own))
+            .with_home_context(context);
+        assert!(
+            services
+                .knowledge_store()
+                .is_some_and(|kept| Arc::ptr_eq(kept, &own))
+        );
+        for surface in ServiceSurface::ALL {
+            let map = services.service_map(surface);
+            assert!(map.get::<Arc<JobStore>>().is_none());
+            assert!(map.get::<Arc<dyn JobTransitions>>().is_none());
+            assert!(services.kanban_ledger(surface).is_none());
+        }
+        Ok(())
+    }
+
+    /// Mit beschädigter Registry gibt es keinen Wissensspeicher, das Ledger des
+    /// Profils aber weiterhin.
+    #[test]
+    fn without_a_write_root_no_knowledge_store_is_bound() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        world.damage_registry()?;
+        let store = Arc::new(KnowledgeStore::new(Path::new("/nonexistent/explicit")));
+        let services = RuntimeServices::new(full_parts())
+            .with_knowledge_store(store)
+            .with_home_context(world.open(&folder)?);
+        assert!(services.knowledge_store().is_none());
+        let map = services.service_map(ServiceSurface::Slash);
+        assert!(map.get::<Arc<JobStore>>().is_some());
+        Ok(())
+    }
+
     /// Ein gebundener Home-Kontext unter `home` (Profil `default`, Projekt
     /// `home/project`).
     fn test_home_context(home: &Path) -> TestResult<Arc<harw_home::ResolvedHomeContext>> {
@@ -2348,6 +2585,34 @@ mod tests {
                 surface == ServiceSurface::Slash,
                 "{}",
                 surface.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_driver_launch_scope_is_host_bound_and_model_tool_only() -> TestResult {
+        use harw_ops::work_driver::WorkDriverLaunchScope;
+        let dir = tempfile::tempdir()?;
+        let sandbox = crate::root_sandbox(crate::EntryKind::Tui, dir.path())?;
+        let scope = || {
+            Arc::new(WorkDriverLaunchScope::new(
+                sandbox.workspace().clone(),
+                Arc::new(|_, _| false),
+            ))
+        };
+        let services = RuntimeServices::new(full_parts());
+        let approved = scope();
+        assert!(services.bind_work_driver_launch_scope(Some(&approved)));
+        assert!(services.bind_work_driver_launch_scope(Some(&approved)));
+        assert!(!services.bind_work_driver_launch_scope(Some(&scope())));
+        assert!(!services.bind_work_driver_launch_scope(None));
+        for surface in ServiceSurface::ALL {
+            let map = services.service_map(surface);
+            assert_eq!(
+                map.get::<Arc<WorkDriverLaunchScope>>()
+                    .is_some_and(|value| Arc::ptr_eq(value, &approved)),
+                surface == ServiceSurface::ModelTool
             );
         }
         Ok(())

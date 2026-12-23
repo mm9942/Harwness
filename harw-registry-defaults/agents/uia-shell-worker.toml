@@ -110,6 +110,13 @@ forbidden = [
   "browser.close",
 ]
 
+[selection]
+task_kinds = ["host-command"]
+keywords = [
+  "sudo", "host", "root", "befehl", "command", "shell", "systemctl", "dienst",
+  "service", "installieren", "install", "prozess", "process",
+]
+
 [spawn]
 max_depth = 0
 

@@ -980,6 +980,7 @@ pub async fn search(
 #[harw_macros::tool(
     name = "web.search",
     description = "Searches the web and returns a short list of results (title, url, snippet). Use web.fetch to read a result.",
+    model_description = "Web search returning title, url, snippet; read hits with web.fetch. query 1-400 chars, max_results default 8 unless configured (max 20), site a plain domain. Read-only, needs network access.",
     permission = "network_access",
     parallel_safe
 )]

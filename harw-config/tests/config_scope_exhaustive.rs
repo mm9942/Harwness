@@ -354,7 +354,7 @@ fn test_field_table_exhaustive_tools_section() {
 }
 
 // [tools.doc] (Abschnitt 1.8a, 1 Feld)
-// [session_listener] (16 Felder, alle global-only)
+// [session_listener] (19 Felder, alle global-only)
 #[test]
 fn test_field_table_exhaustive_session_listener_section() {
     let harw_config::SessionListenerSection {
@@ -367,6 +367,7 @@ fn test_field_table_exhaustive_session_listener_section() {
         provider_link_device,
         shared_socket_tenant,
         onion,
+        onion_only,
         onion_dir,
         share_profile_sessions,
         share_tenant,
@@ -374,6 +375,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         share_since,
         share_roots,
         share_new_project_root,
+        required_transport,
+        required_client_transport,
     } = harw_config::SessionListenerSection::default();
     let _ = (
         enabled,
@@ -385,6 +388,7 @@ fn test_field_table_exhaustive_session_listener_section() {
         provider_link_device,
         shared_socket_tenant,
         onion,
+        onion_only,
         onion_dir,
         share_profile_sessions,
         share_tenant,
@@ -392,6 +396,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         share_since,
         share_roots,
         share_new_project_root,
+        required_transport,
+        required_client_transport,
     );
     for field in [
         "enabled",
@@ -410,6 +416,8 @@ fn test_field_table_exhaustive_session_listener_section() {
         "share_since",
         "share_roots",
         "share_new_project_root",
+        "required_transport",
+        "required_client_transport",
     ] {
         assert_path_in_field_table_exactly_once(&format!("session_listener.{field}"));
     }
@@ -946,7 +954,7 @@ fn test_jobs_cgroup_root_and_trampoline_are_profile_scoped_and_security_critical
 }
 
 // ---------------------------------------------------------------------
-// [memory] (11 Felder) — Projektgedächtnis
+// [memory] (14 Felder) — Projektgedächtnis
 // ---------------------------------------------------------------------
 
 #[test]
@@ -965,6 +973,7 @@ fn test_field_table_exhaustive_memory_section() {
         context_ledger,
         security_signals,
         llm_extraction,
+        isolated_project,
     } = harw_config::MemorySection::default();
     let _ = (
         enabled,
@@ -980,6 +989,7 @@ fn test_field_table_exhaustive_memory_section() {
         context_ledger,
         security_signals,
         llm_extraction,
+        isolated_project,
     );
     for path in [
         "memory.enabled",
@@ -995,9 +1005,24 @@ fn test_field_table_exhaustive_memory_section() {
         "memory.context_ledger",
         "memory.security_signals",
         "memory.llm_extraction",
+        "memory.isolated_project",
     ] {
         assert_path_in_field_table_exactly_once(path);
     }
+}
+
+// `memory.isolated_project` ist ein Schutz-Eintrag: Profil-Ebene und
+// sicherheitsrelevant.
+#[test]
+fn test_memory_isolated_project_is_profile_scoped_and_security_critical() -> TestResult {
+    let entry = FIELD_TABLE
+        .iter()
+        .find(|f| f.path == "memory.isolated_project")
+        .ok_or(common::TestError::Missing("memory.isolated_project path"))?;
+    assert_eq!(entry.scope, harw_config::Scope::Profile);
+    assert_eq!(entry.merge, harw_config::MergeRule::ProfileReplaces);
+    assert!(entry.security_critical);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -1144,6 +1169,8 @@ fn test_dod_section_fields_are_exhaustively_classified() {
         approve,
         // Vertraute Ebenen ja; Repo-Layer: nie übernommen (mit Diagnose).
         watch,
+        // Nur Home-Ebene und aktives Profil dürfen diese Rechte vergeben.
+        dispatch,
     } = harw_config::DodSection::default();
     assert!(kill_requires_human);
     assert!(auto_freeze);
@@ -1172,11 +1199,19 @@ fn test_dod_section_fields_are_exhaustively_classified() {
     let harw_config::DodWatchSection { mode, autoconnect } = watch;
     assert_eq!(mode, harw_config::DodWatchMode::Triage);
     assert!(autoconnect);
+    let harw_config::DodDispatchSection {
+        owner,
+        local_read,
+        local_answer,
+    } = dispatch;
+    assert!(!owner);
+    assert!(!local_read);
+    assert!(!local_answer);
 }
 
 /// PL-100 B15: weder ein nicht vertrauter Repo-Layer noch ein vertrauter
-/// Projekt-Layer setzt `[dod.triage]` oder schaltet `[dod.approve] tui_tty`
-/// ein; Home und Profil schon.
+/// Projekt-Layer setzt `[dod.triage]` oder `[dod.dispatch]` oder schaltet
+/// `[dod.approve] tui_tty` ein.
 #[test]
 fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
     let home = tempfile::tempdir().map_err(ctx("Home-Layer anlegen"))?;
@@ -1186,15 +1221,16 @@ fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
     let repo = tempfile::tempdir().map_err(ctx("Repo-Layer anlegen"))?;
     std::fs::write(
         home.path().join("config.toml"),
-        "[dod.triage]\nmodel = \"local/qwen2.5\"\n",
+        "[dod.triage]\nmodel = \"local/qwen2.5\"\n\n[dod.dispatch]\nowner = true\n",
     )
     .map_err(ctx("Home-config schreiben"))?;
     std::fs::write(
         profile.join("config.toml"),
-        "[dod.approve]\ntui_tty = false\n",
+        "[dod.approve]\ntui_tty = false\n\n[dod.dispatch]\nlocal_read = true\n",
     )
     .map_err(ctx("Profil-config schreiben"))?;
-    let hostile = "[dod.triage]\nmodel = \"evil/exfil\"\n\n[dod.approve]\ntui_tty = true\n";
+    let hostile = "[dod.triage]\nmodel = \"evil/exfil\"\n\n[dod.approve]\ntui_tty = true\n\n\
+                   [dod.dispatch]\nowner = false\nlocal_read = false\nlocal_answer = true\n";
     std::fs::write(project.path().join("config.toml"), hostile)
         .map_err(ctx("Projekt-config schreiben"))?;
     std::fs::write(repo.path().join("config.toml"), hostile)
@@ -1209,7 +1245,10 @@ fn test_dod_triage_and_approve_are_home_or_profile_only() -> TestResult {
         .map_err(ctx("Discovery"))?;
     assert_eq!(resolved.dod.triage.model.as_deref(), Some("local/qwen2.5"));
     assert!(!resolved.dod.approve.tui_tty);
-    for field in ["dod.triage", "dod.approve"] {
+    assert!(resolved.dod.dispatch.owner);
+    assert!(resolved.dod.dispatch.local_read);
+    assert!(!resolved.dod.dispatch.local_answer);
+    for field in ["dod.triage", "dod.approve", "dod.dispatch"] {
         assert_eq!(
             resolved
                 .scope_warnings
@@ -1345,7 +1384,14 @@ fn test_field_table_exhaustive_admin_section() {
         restart_gateway,
         gateway_unit,
     } = harw_config::AdminSection::default();
-    let _ = (listen, public_url, public_endpoint, tenant, restart_gateway, gateway_unit);
+    let _ = (
+        listen,
+        public_url,
+        public_endpoint,
+        tenant,
+        restart_gateway,
+        gateway_unit,
+    );
     for field in [
         "listen",
         "public_url",

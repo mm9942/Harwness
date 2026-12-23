@@ -4,9 +4,10 @@
 # Die Basis besitzt `[work]`, `[lifecycle]`, `[context]`, `[tools]`,
 # `[spawn]` (`max_depth = 1`, `child_orchestrators = []`, Budget) und
 # `[return]`; eigene Sektionen gleichen Namens würden verworfen und stehen
-# deshalb hier nicht. Diese Datei trägt nur Identität, feste Skills und die
+# deshalb hier nicht. Diese Datei trägt nur Identität, feste Skills, die
 # namentliche Liste ihrer Delegationsziele (`[delegation].targets`), die
-# die sichtbaren Ziele auf die Familie verengt.
+# die sichtbaren Ziele auf die Familie verengt, sowie Auswahldaten und
+# Weitergabewerkzeuge.
 # Die Arbeitsanweisung steht in `system.md` neben dieser Datei
 # (`instructions_file`).
 
@@ -29,4 +30,17 @@ targets = [
   "systems-modeller",
   "evidence-critic",
   "synthesis-writer",
+]
+# Nur zur Weitergabe an Kinder: der Orchestrator selbst kann diese Werkzeuge nie
+# aufrufen (für seine eigenen Aufrufe gelten nur `admitted` und `forbidden`).
+pass_on_tools = [
+  "fs.write", "fs.edit",
+]
+
+[selection]
+task_kinds = ["wargaming"]
+keywords = [
+  "wargaming", "planspiel", "szenarien", "scenarios", "welten", "worlds", "schock",
+  "schocks", "shocks", "gegenspieler", "opponent", "opponents", "rollen", "roles",
+  "züge", "moves", "strategie", "strategy",
 ]

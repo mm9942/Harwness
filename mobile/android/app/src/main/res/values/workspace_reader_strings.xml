@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_reader_title">Remote workspace</string>
+    <string name="workspace_reader_summary">Review an enrolled agent and read a file or directory over Onion.</string>
+    <string name="workspace_reader_changed">The source changed. Reopen this view.</string>
+    <string name="workspace_reader_invalid">Invalid or conflicting workspace target. Verify the gateway key and address.</string>
+    <string name="workspace_reader_agent">This grant belongs to another workspace agent.</string>
+    <string name="workspace_reader_denied">The workspace denied or withdrew access.</string>
+    <string name="workspace_reader_invalid_path">Enter a relative path without parent steps.</string>
+    <string name="workspace_reader_failed">The workspace could not read this path.</string>
+    <string name="workspace_reader_unavailable">The workspace is unavailable. No automatic retry.</string>
+    <string name="workspace_reader_storage">Could not open the protected identity or selected file.</string>
+    <string name="workspace_reader_close">Close</string>
+    <string name="workspace_reader_onion">Connect to a pinned Onion profile first.</string>
+    <string name="workspace_reader_enrollment">Register this separate read-only agent with the workspace owner over a trusted channel.</string>
+    <string name="workspace_reader_pin">Agent %1$s\nFingerprint %2$s</string>
+    <string name="workspace_reader_export">Save public agent key</string>
+    <string name="workspace_reader_select">Select target TOML file</string>
+    <string name="workspace_reader_saved">Public key saved.</string>
+    <string name="workspace_reader_source">Gateway %1$s\nFingerprint %2$s\nSession %3$s</string>
+    <string name="workspace_reader_check">Verify this key and session with the owner before connecting.</string>
+    <string name="workspace_reader_connect">Connect and check permissions</string>
+    <string name="workspace_reader_once">Choose one permitted read. Each attempt closes this connection.</string>
+    <string name="workspace_reader_path">Relative path</string>
+    <string name="workspace_reader_read">Read file</string>
+    <string name="workspace_reader_list">List directory</string>
+    <string name="workspace_reader_wait">Working…</string>
+    <string name="workspace_reader_untrusted">Untrusted workspace data. This view is private and will close when you leave.</string>
+    <string name="workspace_reader_truncated">Only the first 64 KiB are displayed.</string>
+    <string name="workspace_reader_agent_use">Use for the on-device assistant</string>
+    <string name="workspace_reader_agent_hint">The on-device assistant can then read this folder in every on-device chat, starting with the next message. What it reads goes to the model of that chat. The access ends when the Onion connection ends.</string>
+    <string name="workspace_reader_agent_active">The on-device assistant can read this folder:\nGateway %1$s\nFingerprint %2$s\nSession %3$s</string>
+    <string name="workspace_reader_agent_ended">The connection to this folder has ended. The on-device assistant can no longer read it.</string>
+    <string name="workspace_reader_agent_stop">Stop using this folder</string>
+</resources>

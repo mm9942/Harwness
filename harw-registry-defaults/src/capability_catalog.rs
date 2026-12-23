@@ -235,6 +235,14 @@ pub mod providers {
     // PL-97 D3: the read-only Harw-DoD tools are `harw-ops` operations; the
     // agent core serves them (no provider crate, no runner feature of its own).
     provider!(DOD, "dod", "harw-ops", "core");
+    // The platform (phone app, CLI) registers these tools; no runner feature exists.
+    provider!(HOSTS, "hosts", "harw-tool-hosts", "core");
+    provider!(
+        REMOTE_WORKSPACE,
+        "remote_workspace",
+        "harw-local-host",
+        "core"
+    );
     // PL-97 B2: `tool.index` is a `harw-ops` operation as well.
     provider!(TOOL, "tool", "harw-ops", "core");
     provider!(SKILLS, "skills", "harw-registry-defaults", "core");
@@ -444,6 +452,19 @@ pub const CATALOG: &[CapabilityEntry] = &[
     // starts a container and always asks)
     row!("container.images", CONTAINER, Meta),
     row!("container.run", CONTAINER, Shell),
+    // files and commands on the owner's other hosts
+    row!("hosts.list", HOSTS, Network),
+    row!("hosts.find", HOSTS, Network),
+    row!("hosts.read", HOSTS, Network),
+    row!("hosts.status", HOSTS, Network),
+    row!("hosts.edit", HOSTS, Host),
+    row!("hosts.write", HOSTS, Host),
+    row!("hosts.manage", HOSTS, Host),
+    row!("hosts.purge", HOSTS, Host),
+    row!("hosts.copy", HOSTS, Host),
+    row!("hosts.run", HOSTS, Host),
+    row!("remote_workspace.read", REMOTE_WORKSPACE, Network),
+    row!("remote_workspace.list", REMOTE_WORKSPACE, Network),
     // fsread (PL-93, PL-97 B4): read-only file system commands beneath the
     // workspace root (`ReadWorkspace`).
     row!("fsread.ls", FSREAD, Read),
@@ -554,6 +575,8 @@ pub const CATALOG: &[CapabilityEntry] = &[
     // Tool index (PL-97 B2): static data of this binary (catalog, profiles,
     // tool specs, bundled skill manifests); read-only, auto-approved.
     row!("tool.index", TOOL, Meta),
+    row!("tool.describe", TOOL, Meta),
+    row!("tool.discover", TOOL, Meta),
     // skill catalog (always there)
     row!("skills.search", SKILLS, Meta, always),
     row!("skills.load", SKILLS, Meta, always),
@@ -565,6 +588,11 @@ pub const CATALOG: &[CapabilityEntry] = &[
     row!("agent.result", AGENTS, Agent, always),
     row!("agent.message", AGENTS, Agent, always),
     row!("agent.cancel", AGENTS, Agent, always),
+    // Temporary rights: only the root assistant gets them, mounted by the
+    // composition root (`crate::profile::AGENT_GRANT_TOOLS`). Not `always`:
+    // that would claim every compiled runner serves them.
+    row!("agent.grant", AGENTS, Agent),
+    row!("agent.revoke_grant", AGENTS, Agent),
     row!("parent.message", AGENTS, Agent, always),
     CapabilityEntry {
         pattern: ToolPattern::Prefix("transfer_to_"),
@@ -583,6 +611,8 @@ pub const SPAWN_TOOLS: &[&str] = &[
     "agent.result",
     "agent.message",
     "agent.cancel",
+    "agent.grant",
+    "agent.revoke_grant",
 ];
 
 /// Looks up a tool: exact rows first, then prefix rows.
@@ -642,6 +672,7 @@ mod tests {
             SKILL_CATALOG_TOOLS,
             CHILD_MESSAGE_TOOLS,
             PARENT_MESSAGE_TOOLS,
+            crate::profile::AGENT_GRANT_TOOLS,
             SUDO_TOOLS,
             MATRIX_GAME_MASTER_TOOLS,
             crate::profile::DOD_READ_TOOLS,
@@ -1040,6 +1071,23 @@ mod tests {
             );
             assert!(crate::AUTO_APPROVED_TOOLS.contains(tool), "{tool}");
             assert!(!ALWAYS_ASK_TOOLS.contains(tool), "{tool}");
+        }
+    }
+
+    /// The tools for temporary rights belong to the root assistant: agent
+    /// tools that only matter with children, and no runner serves them on its
+    /// own.
+    #[test]
+    fn test_grant_tools_are_spawn_tools_and_not_always_available() {
+        for tool in crate::profile::AGENT_GRANT_TOOLS {
+            let entry = lookup(tool);
+            assert_eq!(
+                entry.map(|entry| entry.class),
+                Some(CapabilityClass::Agent),
+                "{tool}"
+            );
+            assert!(entry.is_some_and(|entry| !entry.always_available), "{tool}");
+            assert!(SPAWN_TOOLS.contains(tool), "{tool}");
         }
     }
 

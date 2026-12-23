@@ -54,6 +54,11 @@ use crate::items::{ResultTrust, ToolCallResult, ToolPlacement};
 /// - 5: optional durable archive checkpoint and exact inclusive fork (no edit).
 pub const SESSION_WIRE_MINOR: u32 = 5;
 
+/// Maximum frames in the initial approval and readiness controls of one attach.
+pub const INITIAL_ATTACH_CONTROL_MAX_FRAMES: usize = 1024;
+/// Maximum total serialized envelope bytes of the initial attach controls.
+pub const INITIAL_ATTACH_CONTROL_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// First wire minor with feature `archive_checkpoint_v1`.
 pub const ARCHIVE_CHECKPOINT_WIRE_MINOR: u32 = 5;
 
@@ -101,10 +106,14 @@ pub const SESSION_WS_PATH: &str = "/v1/session-ws";
 
 /// Feature names a host may grant in [`HelloAck::features`].
 pub mod features {
+    /// Optional two-phase observation on a live, owner-authorized attachment.
+    pub const PLAN_STATUS_V1: &str = "plan_status_v1";
     /// The host honours [`super::StreamProfile::Compact`].
     pub const COMPACT: &str = "compact";
     /// The host serves `session.history` paging.
     pub const HISTORY: &str = "history";
+    /// The client understands typed background result items in live and historical frames.
+    pub const BACKGROUND_RESULTS_V1: &str = "background_results_v1";
     /// The host emits [`super::SessionFrame::Child`] frames.
     pub const CHILD_FRAMES: &str = "child_frames";
     /// The host honours [`super::StreamProfile::CompactReasoning`]. A client sends that profile only when the host granted this feature.
@@ -122,18 +131,33 @@ pub mod features {
     /// `config.set`, `config.reset`, `secret.put`, `stepup.confirm`, `stepup.cancel` and the
     /// `stepup_request` frame. Minor >= 4, only together with `manage`.
     pub const STEPUP: &str = "stepup";
+    /// Explicit opt-in for `/models set uia` via `command.run` and its own
+    /// `stepup.confirm` / `stepup.cancel`. Requires `manage` at minor >= 4.
+    /// Grants no general `stepup`, config, provider or secret write access.
+    pub const UIA_MODELS_STEPUP_V1: &str = "uia.models.stepup.v1";
     /// `turn.submit` honours [`super::SubmitParams::images`]. A client sends images only when the host granted this feature (an older host rejects the unknown field).
     pub const IMAGES: &str = "images";
     /// The host serves `media.get`: the stored bytes of a prompt image of a session the caller may observe. A client calls it only when the host granted this feature.
     pub const MEDIA: &str = "media";
+    pub const SESSION_FILES_V1: &str = "session_files_v1";
+    /// `turn.submit` accepts images by the ID of a finished session file upload
+    /// ([`super::SubmitImage::file_id`]). Requires `images` and `session_files_v1`.
+    pub const STAGED_IMAGES_V1: &str = "staged_images_v1";
     pub const SESSION_MEDIA_PREVIEW_V1: &str = "session_media_preview_v1";
     /// Global jobs and agents views (`jobs.list`, `jobs.get`, `jobs.cancel`, `jobs.retry`,
     /// `agents.list`, `agents.stop`). Additive; needs no session.
     pub const OVERVIEW: &str = "overview";
+    /// Choose the agent of a chat (`agents.select`; `startable` and `selected` in
+    /// `agents.list`). Additive; needs `overview`.
+    pub const AGENT_SELECT_V1: &str = "agent_select_v1";
+    /// Agents and jobs of one session as one graph (`agents.graph`). Additive; needs `overview`.
+    pub const AGENT_GRAPH_V1: &str = "agent_graph_v1";
     /// Host-owned exact archive checkpoint, verified pages and inclusive fork (minor >= 5).
     pub const ARCHIVE_CHECKPOINT_V1: &str = "archive_checkpoint_v1";
     /// Explicit reassignment to a pre-existing project; never creates a directory.
     pub const EXISTING_PROJECT_ASSIGNMENT_V1: &str = "existing_project_assignment_v1";
+    /// Owner-only project creation and project memory settings. Never granted by default.
+    pub const PROJECT_MEMORY_V1: &str = "project_memory_v1";
     /// Owner-scoped title probe and compare-and-set publication.
     pub const AUTO_TITLE_CAS_V1: &str = "auto_title_cas_v1";
     pub const AUTO_TITLE_SEED_V1: &str = "auto_title_seed_v1";
@@ -144,8 +168,12 @@ pub mod features {
     pub const CLOUD_ASSISTANT_V1: &str = "cloud_assistant_v1";
     /// Explicit, bounded recall of completed pairs from the same Cloud Assistant room.
     pub const CLOUD_ASSISTANT_RECALL_V1: &str = "cloud_assistant_recall_v1";
+    /// Explicit allowlisted model routes for the authenticated device Assistant.
+    pub const CLOUD_ASSISTANT_MODELS_V1: &str = "cloud_assistant_models_v1";
     /// Explicit newly created shared room, separate from device-room v1.
     pub const CLOUD_ASSISTANT_SHARED_V1: &str = "cloud_assistant_shared_v1";
+    /// Stop of the exact running Cloud Assistant message of this connection.
+    pub const CLOUD_ASSISTANT_CANCEL_V1: &str = "cloud_assistant_cancel_v1";
     pub const ARCHIVE_RETAINED_REWRITE_V1: &str = "archive_retained_rewrite_v1";
     /// Exact retained edit/retry, atomic prompt replacement and live resync (minor >= 5).
     pub const EXACT_REWIND_V1: &str = "exact_rewind_v1";
@@ -154,6 +182,32 @@ pub mod features {
     pub const EXACT_REWIND_RECEIPT_V1: &str = "exact_rewind_receipt_v1";
     /// The host enforces the exact optional TurnId in session.interrupt.
     pub const EXACT_TURN_INTERRUPT_V1: &str = "exact_turn_interrupt_v1";
+    /// Read-only file exports on a pinned v3 Onion connection.
+    pub const CLOUD_FILES_V1: &str = "cloud_files.v1";
+    /// Independently admitted, read-only security snapshot on Onion.
+    pub const DOD_READ_V1: &str = "dod_read_v1";
+    /// Explicit local Unix DoD owner only. No remote or model channel.
+    pub const DOD_LOCAL_BINDINGS_V1: &str = "dod_local_bindings_v1";
+    /// Optional, bounded read-only model verdict history.
+    pub const DOD_VERDICTS_V1: &str = "dod_verdicts_v1";
+    /// Bounded cursor replay of the retained verified Sentinel export.
+    pub const DOD_FEED_V1: &str = "dod_feed_v1";
+    pub const DOD_INBOX_V1: &str = "dod_inbox_v1";
+    pub const DOD_ANSWER_V1: &str = "dod_answer_v1";
+    /// Read-only, actor-bound recovery of a retained exact answer receipt.
+    pub const DOD_ANSWER_RECEIPT_V1: &str = "dod_answer_receipt_v1";
+    /// Independently negotiated question pages and exact retained answer lookup.
+    pub const DOD_INBOX_PAGES_V1: &str = "dod_inbox_pages_v1";
+    /// Optional read-only incident assignment on the authenticated Owner inbox.
+    pub const DOD_ASSIGNED_V1: &str = "dod_assigned_v1";
+    /// Optional recommendation, evidence and past decisions beside an assignment.
+    pub const DOD_ASSIGNED_DETAIL_V1: &str = "dod_assigned_detail_v1";
+    /// Opaque issuer binding and closed read-only multi-source projection.
+    pub const DOD_OVERVIEW_V1: &str = "dod_overview_v1";
+    /// Dedicated registration visit. No inbox, read or answer features.
+    pub const DOD_WAKE_V1: &str = "dod_wake_v1";
+    /// Origin of findings and pages of older incidents on the ordinary DoD read visit.
+    pub const DOD_HISTORY_V1: &str = "dod_history_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.
@@ -560,6 +614,9 @@ pub struct ProjectSummary {
     pub session_count: u32,
     pub last_activity: jiff::Timestamp,
     pub active_count: u32,
+    /// Only after negotiating `project_memory_v1`. Absent = the host makes no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::project_memory::ProjectMemoryBadge>,
 }
 
 /// One row in `session.page`.
@@ -590,6 +647,9 @@ pub struct SessionRow {
     pub last_origin: Option<LastOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<String>,
+    /// Only after negotiating `project_memory_v1`. Absent = the host makes no statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<crate::project_memory::ProjectMemoryBadge>,
 }
 
 /// `session.projects`.
@@ -799,6 +859,14 @@ pub enum SessionFrame {
     },
     /// A step-up challenge (feature `stepup`). Only to the requesting connection.
     StepupRequest(StepUpChallenge),
+    /// The model call of the running turn waits for a provider rate limit.
+    /// Live-only and informational; older clients decode [`Self::Unknown`].
+    RateLimit {
+        /// Time until the next attempt, counted from when the host sent the
+        /// frame. Zero = the attempt is due. Absent = the wait is over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_ms: Option<u64>,
+    },
     /// A frame kind this client does not know (additive evolution). Must stay last.
     Unknown,
 }
@@ -822,6 +890,7 @@ const KNOWN_FRAME_KINDS: &[&str] = &[
     "heartbeat",
     "holder",
     "stepup_request",
+    "rate_limit",
     "unknown",
 ];
 
@@ -846,6 +915,7 @@ impl SessionFrame {
             Self::Heartbeat => "heartbeat",
             Self::Holder { .. } => "holder",
             Self::StepupRequest(_) => "stepup_request",
+            Self::RateLimit { .. } => "rate_limit",
             Self::Unknown => "unknown",
         }
     }
@@ -952,6 +1022,23 @@ pub struct HelloAck {
     pub granted: ClientCaps,
 }
 
+impl HelloAck {
+    /// Whether this hello grants the dedicated UIA model change. Clients must
+    /// opt in on this connection and obtain explicit confirmation of its challenge.
+    #[must_use]
+    pub fn supports_uia_models_stepup(&self) -> bool {
+        self.wire_minor >= MANAGE_WIRE_MINOR
+            && self.granted.observe
+            && self.granted.control
+            && self.granted.approve
+            && self.features.iter().any(|name| name == features::MANAGE)
+            && self
+                .features
+                .iter()
+                .any(|name| name == features::UIA_MODELS_STEPUP_V1)
+    }
+}
+
 /// Result of `session.list`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -984,7 +1071,9 @@ pub enum ManualCloudWorkCommandV1 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManualCloudWorkReplyV1 {
-    Created { session: SessionSummary },
+    Created {
+        session: SessionSummary,
+    },
     /// No durable intent in this exact scope; never implies the client should re-submit.
     Missing,
     /// Intent exists, but its original target cannot be confirmed; never create a replacement.
@@ -1009,7 +1098,10 @@ pub const DISPLAYED_FORK_MAX_ROWS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DisplayedForkRoleV1 { User, Assistant }
+pub enum DisplayedForkRoleV1 {
+    User,
+    Assistant,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1032,8 +1124,29 @@ pub struct DisplayedForkV1 {
 }
 
 /// Canonical encoding shared by the phone projection and host verifier.
-pub fn displayed_fork_body_v1(text: &str, media: &[crate::MediaRef]) -> Result<Vec<u8>, serde_json::Error> {
+pub fn displayed_fork_body_v1(
+    text: &str,
+    media: &[crate::MediaRef],
+) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&("harw/displayed-fork-body/v1", text, media))
+}
+
+/// Body proof for a displayed row with original-file attachments. Rows without
+/// files preserve their historical digest across client versions.
+pub fn displayed_fork_body_with_files_v1(
+    text: &str,
+    media: &[crate::MediaRef],
+    files: &[SessionFileRef],
+) -> Result<Vec<u8>, serde_json::Error> {
+    if files.is_empty() {
+        return displayed_fork_body_v1(text, media);
+    }
+    serde_json::to_vec(&(
+        "harw/displayed-fork-body/session-files/v1",
+        text,
+        media,
+        files,
+    ))
 }
 
 /// Default number of durable items sent on an attach without a cursor.
@@ -1218,7 +1331,9 @@ pub struct ArchivedDisplayedPrefixV1 {
     pub digest: [u8; 32],
 }
 
-pub fn archived_displayed_prefix_v1(rows: &[DisplayedForkRowV1]) -> Result<Vec<u8>, serde_json::Error> {
+pub fn archived_displayed_prefix_v1(
+    rows: &[DisplayedForkRowV1],
+) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&("harw/archived-displayed-fork-prefix/v1", rows))
 }
 
@@ -1251,15 +1366,85 @@ pub struct SubmitParams {
     /// "I have seen the newer head": skip the stale check.
     #[serde(default)]
     pub force: bool,
-    /// Images attached to the prompt (feature `images`). Empty = none.
+    /// Images attached to the prompt (feature `images`). Empty = none. Either all
+    /// inline ([`MAX_SUBMIT_IMAGES`], [`MAX_SUBMIT_IMAGE_B64_BYTES`]) or all uploaded
+    /// before (feature `staged_images_v1`): those have no count limit, only the
+    /// total the host is configured for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SubmitImage>,
+    /// Immutable, completed uploads scoped to this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Item id of an earlier user message of this session: the history is cut before it and replaced,
     /// then `text` runs as a new turn, retaining the original stored media. For
     /// negotiated `exact_rewind_v1`, empty text retries the entire old prompt,
     /// and client image payloads are not allowed when a rewind target is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_before: Option<String>,
+}
+
+pub const SESSION_FILE_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SUBMIT_FILES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub file_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileBeginParams {
+    pub session_id: SessionId,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUploadState {
+    pub file_id: String,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChunkParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+    pub offset: u64,
+    pub data_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileFinishParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadParams {
+    pub session_id: SessionId,
+    pub item_id: harw_types::ItemId,
+    pub attachment_index: u32,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadResult {
+    pub file: SessionFileRef,
+    pub offset: u64,
+    pub data_b64: String,
 }
 
 /// Largest image (stored bytes) `media.get` returns; bigger ones are refused so the answer fits the 1 MiB transport message.
@@ -1292,8 +1477,13 @@ pub const MEDIA_PREVIEW_MAX_BYTES: usize = 7 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionMediaSourceV1 {
-    Canonical { item_id: harw_types::ItemId },
-    Archive { checkpoint_id: String, row: ArchiveRowLocatorV1 },
+    Canonical {
+        item_id: harw_types::ItemId,
+    },
+    Archive {
+        checkpoint_id: String,
+        row: ArchiveRowLocatorV1,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1350,23 +1540,58 @@ pub fn exact_rewrite_item_id(
         material.extend_from_slice(&(value.len() as u64).to_be_bytes());
         material.extend_from_slice(value.as_bytes());
     }
-    harw_types::ItemId::from_str(format!("rewrite-{}", harw_types::ContentDigest::of(&material)))
+    harw_types::ItemId::from_str(format!(
+        "rewrite-{}",
+        harw_types::ContentDigest::of(&material)
+    ))
 }
 
-/// Most images one `turn.submit` may carry.
+/// Most inline images one `turn.submit` may carry. Staged images
+/// ([`SubmitImage::file_id`]) have no count limit.
 pub const MAX_SUBMIT_IMAGES: usize = 1000;
-/// Most base64 bytes over all images of one `turn.submit` (the transport message limit is 1 MiB).
+/// Most base64 bytes over all inline images of one `turn.submit` (the transport message limit is
+/// 1 MiB). Staged images count against the host's configured total instead.
 pub const MAX_SUBMIT_IMAGE_B64_BYTES: usize = 512 * 1024 * 1024;
 
-/// One image of a `turn.submit`: the bytes travel inline (base64), the host
-/// checks, sanitizes and stores them; transcripts only carry a media reference.
+/// One image of a `turn.submit`: the bytes travel inline (base64) or were
+/// uploaded before as a session file and are only named here. The host checks,
+/// sanitizes and stores them; transcripts only carry a media reference.
+///
+/// Exactly one of `data_b64` and `file_id` is set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitImage {
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
     pub mime: String,
-    /// Standard base64 (RFC 4648, with padding) of the image bytes.
+    /// Standard base64 (RFC 4648, with padding) of the image bytes. Empty for a
+    /// staged image.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data_b64: String,
+    /// ID of a finished upload of the same session (feature `staged_images_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+impl SubmitImage {
+    /// An image whose bytes travel in the message itself.
+    #[must_use]
+    pub fn inline(mime: impl Into<String>, data_b64: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            data_b64: data_b64.into(),
+            file_id: None,
+        }
+    }
+
+    /// An image that was uploaded before as the session file `file_id`.
+    #[must_use]
+    pub fn staged(mime: impl Into<String>, file_id: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            data_b64: String::new(),
+            file_id: Some(file_id.into()),
+        }
+    }
 }
 
 /// Result of `turn.submit`.
@@ -2104,6 +2329,10 @@ pub struct JobsListResult {
     /// More jobs matched than were returned.
     #[serde(default)]
     pub truncated: bool,
+    /// Whether work of a project with its own memory could not be read. Absent:
+    /// the answer says nothing about such projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_unread: Option<bool>,
 }
 
 /// `jobs.get`, `jobs.cancel`, `jobs.retry` parameters.
@@ -2182,11 +2411,24 @@ pub struct AgentDefinition {
     pub active: bool,
 }
 
+/// The agent definition chosen for one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedAgent {
+    pub session_id: SessionId,
+    pub agent: String,
+}
+
 /// `agents.list` result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsListResult {
     pub running: Vec<RunningAgent>,
     pub library: Vec<AgentDefinition>,
+    /// Names `agents.select` accepts, best first. Only with feature `agent_select_v1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startable: Vec<String>,
+    /// Sessions with a chosen agent. Only with feature `agent_select_v1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<SelectedAgent>,
 }
 
 /// `agents.stop` parameters.
@@ -2195,6 +2437,18 @@ pub struct AgentsListResult {
 pub struct AgentStopParams {
     pub session_id: SessionId,
     pub agent_id: String,
+    #[serde(default)]
+    pub client_msg_id: String,
+}
+
+/// `agents.select` parameters (feature `agent_select_v1`). Result: [`CommandRunResult`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSelectParams {
+    pub session_id: SessionId,
+    /// A name from [`AgentsListResult::startable`]; `None` = host default.
+    #[serde(default)]
+    pub agent: Option<String>,
     #[serde(default)]
     pub client_msg_id: String,
 }
@@ -2342,6 +2596,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn inline_images_keep_their_exact_old_encoding() -> TestResult {
+        let json = r#"{"mime":"image/png","data_b64":"YQ=="}"#;
+        let image = SubmitImage::inline("image/png", "YQ==");
+        assert_eq!(ctx(serde_json::to_string(&image), "encode inline")?, json);
+        // What an older peer sends has no `file_id`.
+        let old: SubmitImage = ctx(serde_json::from_str(json), "decode old payload")?;
+        assert_eq!(old, image);
+        assert_eq!(old.file_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn staged_images_name_only_their_upload() -> TestResult {
+        assert_eq!(features::STAGED_IMAGES_V1, "staged_images_v1");
+        let image = SubmitImage::staged("image/webp", "a".repeat(64));
+        let value = ctx(serde_json::to_value(&image), "encode staged")?;
+        assert!(value.get("data_b64").is_none(), "{value}");
+        assert_eq!(value["file_id"], "a".repeat(64));
+        let back: SubmitImage = ctx(serde_json::from_value(value), "decode staged")?;
+        assert_eq!(back, image);
+        let unknown = r#"{"mime":"image/png","data_b64":"YQ==","name":"x"}"#;
+        assert!(serde_json::from_str::<SubmitImage>(unknown).is_err());
+        Ok(())
+    }
+
     fn sample_challenge() -> StepUpChallenge {
         StepUpChallenge {
             stepup_id: "0".repeat(32),
@@ -2359,10 +2639,31 @@ mod tests {
         assert_eq!(MANAGE_WIRE_MINOR, 4);
         assert_eq!(features::MANAGE, "manage");
         assert_eq!(features::STEPUP, "stepup");
+        assert_eq!(features::UIA_MODELS_STEPUP_V1, "uia.models.stepup.v1");
         assert_eq!(MAX_CLIENT_MSG_ID_BYTES, 128);
         assert_eq!(MAX_COMMAND_LINE_BYTES, 512);
         assert_eq!(MAX_SECRET_VALUE_BYTES, 8194);
         assert_eq!(MAX_CONFIG_KEYS, 32);
+    }
+
+    #[test]
+    fn uia_models_stepup_requires_its_own_grant() {
+        let mut ack = HelloAck {
+            wire_minor: MANAGE_WIRE_MINOR,
+            features: vec![features::MANAGE.into(), features::STEPUP.into()],
+            host_epoch: 0,
+            granted: ClientCaps::ALL,
+        };
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features = vec![features::UIA_MODELS_STEPUP_V1.into()];
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features.push(features::MANAGE.into());
+        assert!(ack.supports_uia_models_stepup());
+        ack.granted.approve = false;
+        assert!(!ack.supports_uia_models_stepup());
+        ack.granted = ClientCaps::ALL;
+        ack.wire_minor = MANAGE_WIRE_MINOR - 1;
+        assert!(!ack.supports_uia_models_stepup());
     }
 
     #[test]
@@ -2571,8 +2872,9 @@ mod tests {
     }
 
     #[test]
-    fn minor_three_constants() {
-        assert_eq!(SESSION_WIRE_MINOR, 4);
+    fn supported_feature_versions() {
+        const { assert!(SESSION_WIRE_MINOR >= PROJECTS_WIRE_MINOR) };
+        const { assert!(SESSION_WIRE_MINOR >= crate::cloud_files::WIRE_MINOR) };
         assert_eq!(PROJECTS_WIRE_MINOR, 3);
         assert_eq!(features::PROJECTS, "projects");
         const { assert!(DEFAULT_PAGE_LIMIT <= MAX_PAGE_LIMIT) };
@@ -2636,6 +2938,7 @@ mod tests {
             holder: None,
             last_origin: None,
             first_message: None,
+            memory: None,
         };
         let value = ctx(serde_json::to_value(&row), "encode row")?;
         for absent in [
@@ -2645,6 +2948,7 @@ mod tests {
             "holder",
             "last_origin",
             "first_message",
+            "memory",
         ] {
             assert!(value.get(absent).is_none(), "{absent} must be omitted");
         }
@@ -2665,11 +2969,54 @@ mod tests {
             "opt-in page request",
         )?;
         assert!(opted.include_dreams);
-        assert!(serde_json::from_str::<PageParams>(r#"{"include_dreams":true,"tenant":"test"}"#).is_err());
-        assert_eq!(ctx(serde_json::to_value(SessionRowPurpose::Dream), "Dream purpose")?, "dream");
+        assert!(
+            serde_json::from_str::<PageParams>(r#"{"include_dreams":true,"tenant":"test"}"#)
+                .is_err()
+        );
         assert_eq!(
-            ctx(serde_json::from_str::<SessionRowPurpose>(r#""future_purpose""#), "future purpose")?,
+            ctx(
+                serde_json::to_value(SessionRowPurpose::Dream),
+                "Dream purpose"
+            )?,
+            "dream"
+        );
+        assert_eq!(
+            ctx(
+                serde_json::from_str::<SessionRowPurpose>(r#""future_purpose""#),
+                "future purpose"
+            )?,
             SessionRowPurpose::Unknown,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_choice_is_invisible_to_old_peers() -> TestResult {
+        let old = r#"{"running":[],"library":[]}"#;
+        let mut list: AgentsListResult = ctx(serde_json::from_str(old), "old agents.list")?;
+        assert!(list.startable.is_empty() && list.selected.is_empty());
+        assert_eq!(ctx(serde_json::to_string(&list), "encode empty")?, old);
+        list.startable.push("root".into());
+        list.selected.push(SelectedAgent {
+            session_id: sid("sess-a1")?,
+            agent: "root".into(),
+        });
+        let value = ctx(serde_json::to_value(&list), "encode choice")?;
+        assert_eq!(value["startable"][0], "root");
+        assert_eq!(value["selected"][0]["session_id"], "sess-a1");
+        let back: AgentsListResult = ctx(serde_json::from_value(value), "decode choice")?;
+        assert_eq!(back, list);
+
+        let default: AgentSelectParams = ctx(
+            serde_json::from_str(r#"{"session_id":"sess-a1"}"#),
+            "host default",
+        )?;
+        assert!(default.agent.is_none() && default.client_msg_id.is_empty());
+        assert!(
+            serde_json::from_str::<AgentSelectParams>(
+                r#"{"session_id":"sess-a1","agent":"root","tier":"owner"}"#
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -2678,14 +3025,23 @@ mod tests {
     fn system_page_flag_is_strict_and_wire_compatible_by_default() -> TestResult {
         let default = ctx(serde_json::to_value(PageParams::default()), "default page")?;
         assert!(default.get("include_system").is_none());
-        let system: PageParams = ctx(serde_json::from_str(r#"{"include_system":true}"#), "System page")?;
+        let system: PageParams = ctx(
+            serde_json::from_str(r#"{"include_system":true}"#),
+            "System page",
+        )?;
         assert!(system.include_system && !system.include_dreams);
-        assert!(serde_json::from_str::<PageParams>(r#"{"include_system":true,"scope":"other"}"#).is_err());
+        assert!(
+            serde_json::from_str::<PageParams>(r#"{"include_system":true,"scope":"other"}"#)
+                .is_err()
+        );
         for (purpose, tag) in [
             (SessionRowPurpose::Dream, "dream"),
             (SessionRowPurpose::Diary, "diary"),
             (SessionRowPurpose::Ledger, "ledger"),
-            (SessionRowPurpose::MemoryReconciliation, "memory_reconciliation"),
+            (
+                SessionRowPurpose::MemoryReconciliation,
+                "memory_reconciliation",
+            ),
             (SessionRowPurpose::AutomaticWorkbench, "automatic_workbench"),
         ] {
             assert_eq!(ctx(serde_json::to_value(purpose), "System tag")?, tag);
@@ -2729,6 +3085,9 @@ mod tests {
             SessionFrame::HistoryReplaced { item_count: 3 },
             SessionFrame::Presence { attached: vec![] },
             SessionFrame::StepupRequest(sample_challenge()),
+            SessionFrame::RateLimit {
+                retry_after_ms: Some(1),
+            },
             SessionFrame::Job {
                 work_id: "w".into(),
                 kind: "work".into(),
@@ -2742,6 +3101,27 @@ mod tests {
             assert!(KNOWN_FRAME_KINDS.contains(&frame.kind()));
             let back: SessionFrame = ctx(serde_json::from_value(value), "decode")?;
             assert_eq!(back.kind(), frame.kind());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rate_limit_keeps_a_due_retry_distinct_from_the_end_of_the_wait() -> TestResult {
+        for (retry_after_ms, wire) in [
+            (
+                Some(0),
+                serde_json::json!({"kind": "rate_limit", "data": {"retry_after_ms": 0}}),
+            ),
+            (None, serde_json::json!({"kind": "rate_limit", "data": {}})),
+        ] {
+            let frame = SessionFrame::RateLimit { retry_after_ms };
+            // A dropped end of the wait would leave a stale notice.
+            assert!(!frame.is_disposable());
+            assert_eq!(ctx(serde_json::to_value(&frame), "encode")?, wire);
+            let back: SessionFrame = ctx(serde_json::from_value(wire), "decode")?;
+            assert!(
+                matches!(back, SessionFrame::RateLimit { retry_after_ms: got } if got == retry_after_ms)
+            );
         }
         Ok(())
     }
@@ -2992,6 +3372,23 @@ mod tests {
     }
 
     #[test]
+    fn cloud_assistant_cancel_is_strict() -> TestResult {
+        let json = r#"{"client_message_id":"message-1","shared":true}"#;
+        let cancel: CloudAssistantCancelV1 = ctx(serde_json::from_str(json), "decode cancel")?;
+        assert_eq!(cancel.client_message_id, "message-1");
+        assert!(cancel.shared);
+        assert_eq!(ctx(serde_json::to_string(&cancel), "encode cancel")?, json);
+        for refused in [
+            r#"{"client_message_id":"message-1"}"#,
+            r#"{"shared":false}"#,
+            r#"{"client_message_id":"message-1","shared":false,"account":"other"}"#,
+        ] {
+            assert!(serde_json::from_str::<CloudAssistantCancelV1>(refused).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn submit_result_wire_shape_is_tagged() -> TestResult {
         let json = ctx(
             serde_json::to_string(&SubmitResult::Accepted { position: 0 }),
@@ -3001,7 +3398,6 @@ mod tests {
         Ok(())
     }
 }
-
 
 /// No target, source history, attachments or permissions in Assistant requests.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -3019,6 +3415,43 @@ pub struct CloudAssistantRecallSubmit {
     pub client_message_id: String,
     pub text: String,
     pub recall_message_ids: Vec<String>,
+}
+
+/// Separate versioned method, so old peers retain their exact wire schema.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudAssistantModelSubmitV1 {
+    pub client_message_id: String,
+    pub text: String,
+    pub model: String,
+    pub recall_message_ids: Vec<String>,
+}
+
+/// Stop one running reply of this same connection. The message ID only selects
+/// the running turn and grants nothing; the host applies the same ID rules as
+/// for a submit. `shared` picks the shared room instead of the device room.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudAssistantCancelV1 {
+    pub client_message_id: String,
+    pub shared: bool,
+}
+
+/// Provider/model IDs are not URLs or new authority selectors. A provider's
+/// model ID may itself contain slashes.
+#[must_use]
+pub fn valid_cloud_assistant_model_route(value: &str) -> bool {
+    let Some((provider, model)) = value.split_once('/') else {
+        return false;
+    };
+    !provider.is_empty()
+        && provider.len() <= 128
+        && !model.is_empty()
+        && value.len() <= 384
+        && provider
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && model.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -3052,10 +3485,17 @@ pub enum CloudAssistantSharedCommandV1 {
     Status,
     Provision,
     RequestJoin,
-    Approve { request_id: String },
-    WithdrawOrRemove { request_id: String },
+    Approve {
+        request_id: String,
+    },
+    WithdrawOrRemove {
+        request_id: String,
+    },
     RevokeRoom,
-    Submit { client_message_id: String, text: String },
+    Submit {
+        client_message_id: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

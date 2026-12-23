@@ -10,7 +10,7 @@ use harw_tools::executor::{
     ToolExecutor, ToolExecutorFuture,
 };
 use harw_tools::{ToolCall, ToolOutput, ToolsError};
-use harw_types::SessionId;
+use harw_types::{SessionId, ToolCallId};
 
 /// Leitet die Aufrufe **eines** Werkzeugs als `tool.call` an das Gateway.
 ///
@@ -26,6 +26,8 @@ pub struct RemoteToolExecutor {
     port: Arc<dyn ToolPort>,
     session: SessionId,
     tool: String,
+    model_name: String,
+    scoped_executor: Option<tokio::runtime::Handle>,
     node: Option<String>,
 }
 
@@ -44,12 +46,25 @@ impl RemoteToolExecutor {
         tool: impl Into<String>,
         node: Option<String>,
     ) -> Self {
+        let tool = tool.into();
         Self {
             port,
             session,
-            tool: tool.into(),
+            model_name: tool.clone(),
+            scoped_executor: None,
+            tool,
             node,
         }
+    }
+
+    pub(crate) fn for_scoped_model_name(
+        mut self,
+        name: &str,
+        executor: &tokio::runtime::Handle,
+    ) -> Self {
+        self.model_name = name.to_owned();
+        self.scoped_executor = Some(executor.clone());
+        self
     }
 
     /// Der Werkzeugname, den dieser Proxy weiterleitet.
@@ -63,7 +78,7 @@ impl RemoteToolExecutor {
     async fn forward(&self, context: &ToolExecutionContext, call: &ToolCall) -> PlacedToolOutput {
         // Ein Proxy ist an genau ein Werkzeug gebunden; ein fremder Name wäre
         // ein Verdrahtungsfehler, nie ein Grund, etwas anderes aufzurufen.
-        if call.name.as_str() != self.tool {
+        if call.name.as_str() != self.model_name {
             return unplaced(ToolOutput::error(format!(
                 "remote tool proxy for '{}' refused a call for '{}'; nothing was run",
                 self.tool, call.name
@@ -80,19 +95,25 @@ impl RemoteToolExecutor {
                 placement: None,
             };
         }
+        let wire_id = if self.scoped_executor.is_some() {
+            ToolCallId::new()
+        } else {
+            call.id.clone()
+        };
         let params = ToolCallParams {
             session_id: self.session.clone(),
             turn_id: context.turn_id().clone(),
-            call_id: call.id.clone(),
+            call_id: wire_id.clone(),
             tool_name: self.tool.clone(),
             arguments: call.arguments.clone(),
             parent_call_id: None,
         };
         let mut guard = CancelOnDrop::arm(
             Arc::clone(&self.port),
+            self.scoped_executor.as_ref(),
             ToolCancelParams {
                 session_id: self.session.clone(),
-                call_id: call.id.clone(),
+                call_id: wire_id.clone(),
             },
         );
         let answer = match context.cancel() {
@@ -106,9 +127,11 @@ impl RemoteToolExecutor {
             None => Some(self.port.call_tool(params).await),
         };
         let Some(answer) = answer else {
-            // Der Ausführer hat den Abbruch selbst gesehen: `tool.cancel`
-            // genau hier, nicht zusätzlich im `Drop` des Wächters.
-            if let Some(cancel) = guard.disarm() {
+            // The core can still drop this executor after the token wins.
+            // Transfer a scoped cancel to the connection before yielding.
+            if self.scoped_executor.is_some() {
+                drop(guard);
+            } else if let Some(cancel) = guard.disarm() {
                 send_cancel(self.port.as_ref(), cancel).await;
             }
             return PlacedToolOutput {
@@ -119,7 +142,7 @@ impl RemoteToolExecutor {
         // Der Aufruf ist beendet (Ergebnis oder Ablehnung): nichts abzubrechen.
         let _finished = guard.disarm();
         match answer {
-            Ok(frame) => frame_output(call, frame),
+            Ok(frame) => frame_output(call, &wire_id, frame),
             Err(error) => unplaced(ToolOutput::error(refusal_message(&self.tool, &error))),
         }
     }
@@ -153,8 +176,7 @@ impl ToolExecutor for RemoteToolExecutor {
 ///
 /// # Beschreibung
 /// Benennt Werkzeug, Ablehnungsart (stabiler Name plus Wire-Code) und das
-/// Detail des Gateways, und sagt ausdrücklich, dass nichts ausgeführt wurde
-/// und es keinen lokalen Rückfall gibt (Vertrag R18 §4.2).
+/// Detail des Gateways. Ohne autoritative Antwort bleibt der Ausgang offen.
 #[must_use]
 pub fn refusal_message(tool: &str, error: &PortError) -> String {
     let kind = match error {
@@ -172,18 +194,31 @@ pub fn refusal_message(tool: &str, error: &PortError) -> String {
         PortError::Transport(_) => "transport",
         PortError::Busy(_) => "busy",
     };
+    let outcome = match error {
+        PortError::Transport(_) | PortError::Protocol(_) | PortError::Revoked => {
+            "The call outcome is unknown. Do not retry automatically"
+        }
+        PortError::ToolRefused {
+            refusal: ToolRefusal::DuplicateCall,
+            ..
+        } => "An earlier call with this ID may still be running",
+        _ => "The call did not run",
+    };
     format!(
-        "gateway refused tool '{tool}' ({kind}, code {}): {error}. The call did not run; \
-         there is no local fallback.",
+        "gateway tool '{tool}' ({kind}, code {}): {error}. {outcome}. There is no local fallback.",
         error.code()
     )
 }
 
 /// Bildet eine Ergebnis-Frame auf Ausgabe und Platzierung ab.
-fn frame_output(call: &ToolCall, frame: ToolCallResultFrame) -> PlacedToolOutput {
+fn frame_output(
+    call: &ToolCall,
+    wire_id: &ToolCallId,
+    frame: ToolCallResultFrame,
+) -> PlacedToolOutput {
     // Eine Frame für einen anderen Aufruf ist eine Protokollverletzung des
     // Gateways; ihr Ergebnis gehört nicht zu diesem Aufruf.
-    if frame.call_id != call.id {
+    if &frame.call_id != wire_id {
         return unplaced(ToolOutput::error(format!(
             "gateway answered tool '{}' with a result for another call; the result was discarded",
             call.name
@@ -230,24 +265,32 @@ async fn send_cancel(port: &dyn ToolPort, params: ToolCancelParams) {
     }
 }
 
-/// Sendet `tool.cancel`, wenn ein laufender Aufruf verworfen wird.
+/// Sendet `tool.cancel`, wenn ein laufender Aufruf endet oder verworfen wird,
+/// solange der Wächter scharf ist.
 ///
 /// # Beschreibung
 /// Der Turn-Loop racet jeden Aufruf gegen seinen `CancelToken` und verwirft
 /// bei einem Treffer das Future des Ausführers, bevor dieser den Abbruch
 /// selbst sehen kann. Solange der Wächter scharf ist, schickt sein `Drop`
-/// deshalb `tool.cancel` über die aktuelle Tokio-Runtime. `disarm` macht ihn
-/// unscharf, sobald die Antwort da ist oder der Ausführer selbst abbricht —
-/// so geht `tool.cancel` höchstens einmal hinaus.
-struct CancelOnDrop {
+/// deshalb `tool.cancel` über den Executor der Verbindung oder die aktuelle
+/// Tokio-Runtime des lokalen Aufrufers. `disarm` macht ihn bei einer Antwort
+/// unscharf. Der Legacy-Ausführer übernimmt die Parameter selbst, wenn er
+/// den Abbruch sieht. So geht `tool.cancel` höchstens einmal hinaus.
+struct CancelOnDrop<'a> {
     port: Arc<dyn ToolPort>,
+    executor: Option<&'a tokio::runtime::Handle>,
     params: Option<ToolCancelParams>,
 }
 
-impl CancelOnDrop {
-    fn arm(port: Arc<dyn ToolPort>, params: ToolCancelParams) -> Self {
+impl<'a> CancelOnDrop<'a> {
+    fn arm(
+        port: Arc<dyn ToolPort>,
+        executor: Option<&'a tokio::runtime::Handle>,
+        params: ToolCancelParams,
+    ) -> Self {
         Self {
             port,
+            executor,
             params: Some(params),
         }
     }
@@ -257,12 +300,16 @@ impl CancelOnDrop {
     }
 }
 
-impl Drop for CancelOnDrop {
+impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
         let Some(params) = self.params.take() else {
             return;
         };
-        match tokio::runtime::Handle::try_current() {
+        let executor = match self.executor {
+            Some(owner) => Ok(owner.clone()),
+            None => tokio::runtime::Handle::try_current(),
+        };
+        match executor {
             Ok(handle) => {
                 let port = Arc::clone(&self.port);
                 drop(handle.spawn(async move {

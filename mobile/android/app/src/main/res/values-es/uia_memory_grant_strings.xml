@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_grant_title">Permisos sobre memorias</string>
+    <string name="uia_memory_grant_intro">Los permisos de este dispositivo duran hasta que los retires. El asistente nunca puede darse un permiso a sí mismo.</string>
+    <string name="uia_memory_grant_only_host">Los permisos nuevos se conceden en el host.</string>
+    <string name="uia_memory_grant_none">Aún no hay permisos</string>
+    <string name="uia_memory_grant_ended">Terminado porque cambió la entrada o un permiso del que depende</string>
+    <string name="uia_memory_grant_allow">Permitir %1$s</string>
+    <string name="uia_memory_grant_allow_again">Permitir %1$s de nuevo</string>
+    <string name="uia_memory_grant_this_device">Para este dispositivo</string>
+    <string name="uia_memory_grant_other_device">Proponer para otro dispositivo</string>
+    <string name="uia_memory_grant_for_device">Para el dispositivo %1$s</string>
+    <string name="uia_memory_grant_proposal">Esto es solo una propuesta. Tendrá efecto cuando la confirmes en el host en un plazo de 7 días.</string>
+    <string name="uia_memory_grant_waiting">Espera la confirmación en el host hasta %1$s</string>
+    <string name="uia_memory_grant_inference_effect">El texto se envía a %1$s / %2$s y sigue siendo legible en la conversación principal.</string>
+    <string name="uia_memory_grant_outreach_effect">También se usa en segundo plano para contactar contigo.</string>
+    <string name="uia_memory_grant_agree">Estoy de acuerdo</string>
+    <string name="uia_memory_grant_withdraw_read">También terminan los permisos y las entradas derivadas que dependen de él.</string>
+    <string name="uia_memory_grant_not_selected">Este dispositivo no ha seleccionado esta memoria. El permiso solo tendrá efecto cuando la selecciones.</string>
+    <string name="uia_memory_grant_replaces">Sustituye el permiso actual, revisión %1$s.</string>
+    <string name="uia_memory_grant_shared">Esta memoria es compartida.</string>
+</resources>

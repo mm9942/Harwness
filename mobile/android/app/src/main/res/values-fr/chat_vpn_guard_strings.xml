@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_vpn_route_required">Le chat nécessite une connexion Onion protégée. Vérifiez Harw VPN et le profil de serveur sélectionné.</string>
+</resources>

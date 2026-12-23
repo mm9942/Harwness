@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_alert_high_channel">DoD · Priorité élevée</string>
+    <string name="dod_alert_high_title">Alerte de sécurité Harw</string>
+    <string name="dod_alert_high_message">Nouveau signalement prioritaire. Ouvrez DoD pour le vérifier.</string>
+    <string name="dod_alert_health_channel">DoD · Capteurs et couverture</string>
+    <string name="dod_alert_health_title">Couverture de sécurité Harw</string>
+    <string name="dod_alert_health_message">La couverture de surveillance a changé. Vérifiez les capteurs dans DoD.</string>
+    <string name="dod_alert_questions_channel">DoD · Questions à l’opérateur</string>
+    <string name="dod_alert_questions_title">Question de Harw</string>
+    <string name="dod_alert_questions_message">Une question de sécurité est en attente. Ouvrez la boîte de réception DoD.</string>
+    <string name="dod_alert_dispatch_channel">DoD · Couverture du répartiteur</string>
+    <string name="dod_alert_dispatch_title">Couverture du répartiteur Harw</string>
+    <string name="dod_alert_dispatch_message">La couverture du répartiteur a changé. Vérifiez DoD.</string>
+    <string name="dod_alert_dispatch_lost">Source du répartiteur indisponible. Vérifiez la couverture DoD.</string>
+    <string name="dod_alert_dispatch_changed">La couverture ou la capacité de tri a changé. Vérifiez DoD.</string>
+    <string name="dod_alert_dispatch_source_gap">Historique incomplet pour une source de sécurité. Vérifiez la couverture DoD.</string>
+    <string name="dod_alert_dispatch_gap">L’historique du répartiteur est incomplet. Vérifiez la couverture DoD.</string>
+    <string name="dod_alert_dispatch_limited">Capacité de tri limitée. Vérifiez les décisions DoD.</string>
+    <string name="dod_alert_defense_channel">DoD · Historique des mesures de protection</string>
+    <string name="dod_alert_defense_title">Mesures de protection Harw</string>
+    <string name="dod_alert_defense_message">Un nouveau résultat figure dans le journal de sécurité. Consultez-le dans DoD.</string>
+    <string name="dod_alert_save_failed">Réglages de notification indisponibles. Vérifiez le stockage et réessayez.</string>
+    <string name="dod_alert_muted_os">Désactivé dans Android</string>
+    <string name="dod_alert_test">Tester</string>
+    <string name="dod_alert_test_title">Harw · Notification de test</string>
+    <string name="dod_alert_test_posted">Test envoyé à Android. Vérifiez vos notifications.</string>
+    <string name="dod_alert_test_failed">Android a refusé le test. Vérifiez les autorisations de notification.</string>
+    <string name="dod_alert_expired">Cette alerte est indisponible. Rouvrez DoD pour actualiser les données.</string>
+    <string name="dod_live_yes">Oui</string>
+    <string name="dod_live_no">Non</string>
+    <string name="dod_live_title">Observations actuelles de confinement</string>
+    <string name="dod_live_unknown">Confinement actuel inconnu</string>
+    <string name="dod_live_expired">Aucune observation actuelle. Actualisez pour vérifier à nouveau.</string>
+    <string name="dod_live_target">Empreinte de la cible · %1$s</string>
+    <string name="dod_live_freeze">Gel demandé · %1$s\nÉtat gelé dans le noyau · %2$s</string>
+    <string name="dod_live_network">Règle entrante présente · %1$s\nRègle sortante présente · %2$s</string>
+    <string name="dod_live_generation">Génération des règles %1$s · %2$s</string>
+    <string name="dod_live_network_unknown">Règles réseau actuelles inconnues</string>
+    <string name="dod_live_limit">Ces contrôles ne prouvent ni l’isolement complet ni le blocage du trafic.</string>
+    <string name="dod_total_unknown">Nombre total de signalements conservés inconnu</string>
+    <string name="dod_total_retained">Signalements conservés par cette source · %1$s</string>
+    <string name="dod_sensor_findings">Afficher les signalements de %1$s</string>
+    <string name="dod_sensor_filter">Capteur %1$s · %2$d résultats sur cette page</string>
+    <string name="dod_sensor_all">Afficher tous les capteurs</string>
+</resources>

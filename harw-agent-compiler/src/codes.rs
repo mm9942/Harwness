@@ -44,7 +44,7 @@ diagnostic_code!(
     Build,
     Error,
     "the rights manifest exceeds the base role",
-    "a definition may only narrow the rights of the built-in role it extends (tools, depth, budget, effort)",
+    "a definition may only narrow the rights of the built-in role it extends (tools, pass-on tools, child orchestrators, depth, budget, effort)",
     "extends = { id = \"harwness.agent.worker-base@1\" }   # generic worker: analyst ceiling\n\n[tools]\nadmitted = [\"fs.read\", \"shell.exec\"]",
     "drop the widening entry (`shell.exec`), or extend a built-in role whose ceiling admits it (e.g. `harwness.agent.executor@1`)"
 );
@@ -124,7 +124,8 @@ diagnostic_code!(
     Build,
     Error,
     "a delegation target or child orchestrator cannot be resolved",
-    "every agent a compiled orchestrator can start is embedded; each name must resolve to a definition",
+    "every agent a compiled orchestrator can start is embedded; each name must resolve to a definition. \
+     `child_orchestrators = [\"*\"]` is expanded at run time and never embedded",
     "[delegation]\ntargets = [\"rust-implemnter\"]",
     "fix the name, or install the definition: `targets = [\"rust-implementer\"]`"
 );
@@ -134,7 +135,9 @@ diagnostic_code!(
     Build,
     Error,
     "a child agent claims more than its parent can pass down",
-    "a child's remaining depth, budget, effort and authority must fit inside the parent's",
+    "the family below a child must fit within the parent's max_depth (a child stating a larger max_depth is no \
+     conflict); budget, effort and authority must fit inside the parent's, and the parent must hold every tool in \
+     the child's `selection.requires` or list it in `delegation.pass_on_tools`",
     "# parent: [spawn] max_depth = 1, budget max_tokens = 50000\n# child:  [spawn.budget] max_tokens = 80000",
     "lower the child's budget to at most the parent's (`max_tokens = 50000`) or raise the parent's"
 );
@@ -155,8 +158,8 @@ diagnostic_code!(
     Error,
     "no built-in base role bounds this definition",
     "a compiled agent's rights are checked against the built-in role it extends; this role has none",
-    "role = \"root-orchestrator\"\nextends = { id = \"acme.agent.custom-root@1\" }",
-    "extend a built-in role or base (`harwness.agent.worker-base@1`, `harwness.agent.child-orchestrator-base@1`)"
+    "role = \"root-orchestrator\"\nextends = { id = \"harwness.agent.explorer@1\" }",
+    "extend a built-in role of the same organizational role, or a base (`harwness.agent.worker-base@1`, `harwness.agent.child-orchestrator-base@1`)"
 );
 diagnostic_code!(
     DEPTH_WITHOUT_CHILDREN,

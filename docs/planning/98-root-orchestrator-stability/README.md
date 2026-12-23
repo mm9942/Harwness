@@ -1,6 +1,6 @@
 # PL-98 — Root-Orchestrator: Stabilität und Verdrahtung
 
-> **Status:** umgesetzt über [PR #169](https://github.com/mm9942/Harwness/pull/169) (Präfix von PR #168), gemergt auf `consolidate/2026-11`; offene Entscheidungen unten
+> **Status:** umgesetzt über [PR #169](https://github.com/mm9942/Harwness/pull/169) (Präfix von PR #168), gemergt auf `consolidate/2026-11`; E1 am 22.12.2026 entschieden, E2 und E3 unten offen
 > **Anlass:** häufige „Continuation“-Fehler und viele Werkzeugfehler im
 > Root-Orchestrator (Modelle: OpenAI, Anthropic, GLM‑5.3)
 > **Quellen:** Code bei `78b22408`, Feldbericht
@@ -60,16 +60,21 @@ gegenseitig verstärkten:
 Diagnose im Betrieb: `RUST_LOG=harw.replay=warn,harw_core::turn_loop=info` zeigt,
 welcher Pfad greift.
 
-## 4. Offene Entscheidungen (Owner nötig)
+## 4. Entscheidungen (E2 und E3 offen, Owner nötig)
 
-- **E1 — Exec-Rechte in `delegate_wave`.** Die Reducer in
-  `harw-registry-defaults/src/authority.rs` sind bewusst nur lesend; `executor`
-  bekommt über eine Welle deshalb kein `shell.exec`, und Root/Child-Orchestratoren
-  haben selbst kein `ExecuteProcess` zum Durchreichen. Optionen: (a) eigener
-  Reducer `ExecuteWorkspace` nur für `executor`, begrenzt durch die
-  Eltern-Sandbox; (b) Exec-Arbeit ausschließlich über die UIA
-  (`uia-shell-worker`) und `executor` aus den Wellen-Zielen der Orchestratoren
-  entfernen. Sicherheitsrelevant — nicht ohne Entscheidung ändern.
+- **E1 — Exec-Rechte in `delegate_wave`.** Entschieden am 22.12.2026: ja,
+  Option (a). `executor` bekommt den eigenen Reducer `ExecuteWorkspace`
+  (`harw-registry-defaults/src/authority.rs`): höchstens Workspace lesen und
+  Prozesse ausführen, begrenzt durch die Eltern-Sandbox, ohne Netz und ohne
+  Schreibrecht. Keine andere Rolle bekommt ihn. Unter einer nur lesenden
+  Sandbox und im Plan-Modus bleibt `executor` ungeeignet. Orchestratoren reichen
+  Ausführungswerkzeuge über `[delegation].pass_on_tools` an ihre Worker weiter
+  und führen sie nie selbst aus; die Freigaberegeln bleiben unverändert.
+  Reducer, Definitionen und der Schnitt eines Kindes mit der weitergebbaren
+  Menge seines Elternteils (`harw-core`) stehen im Quelltext, sind aber noch
+  nicht gebaut oder getestet. Offen ist die Verdrahtung in `harw-runtime`
+  (Paket AS-E in
+  [25-agent-selection.md](../pr180-persistent-uia/25-agent-selection.md)).
 - **E2 — 32k-Rückfallfenster** für Modelle ohne `context_window` (PL-97 §9.2, G1):
   ein Full-Root passt nicht in die erste Runde. Modelle im Katalog pflegen oder
   Rückfall anheben.

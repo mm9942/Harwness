@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_chat_home_read_only">Read only. This device cannot write here right now.</string>
+    <string name="uia_chat_home_reading">This conversation is open for reading only.</string>
+    <string name="uia_chat_home_older">These are older messages. You can write on the latest page.</string>
+    <string name="uia_chat_home_paused">Writing is paused. Open the conversation again to continue. An unsent draft is kept.</string>
+</resources>

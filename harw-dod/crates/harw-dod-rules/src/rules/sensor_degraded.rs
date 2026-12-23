@@ -225,7 +225,10 @@ mod tests {
             sensor: SensorId::from_str("listener-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: EventKind::ListenerOpened { port: 22 },
+            kind: EventKind::ListenerOpened {
+                port: 22,
+                endpoint: None,
+            },
         }];
         assert!(
             SensorDegradedRule

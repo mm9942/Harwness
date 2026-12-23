@@ -23,20 +23,22 @@
 //! (`graceful_shutdown`) and aborts what is still running after
 //! `shutdown_grace`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use harw_types::Clock;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING, UPGRADE};
+use hyper::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING, UPGRADE,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -49,15 +51,23 @@ use tokio::task::JoinSet;
 
 use crate::api::{
     self, CapabilitiesResponse, Endpoint, ErrorBody, ErrorDetail, HealthResponse,
-    NodeActionRequest, NodeList, OwnerAuthorityResponse, OwnerEpochResponse, PROTOCOL_VERSION, ResolveError, RouteList,
-    SERVICE_NAME,
-    VersionResponse, ZoneList,
+    NodeActionRequest, NodeList, OwnerAuthorityResponse, OwnerEpochResponse, PROTOCOL_VERSION,
+    ResolveError, RouteList, SERVICE_NAME, VersionResponse, ZoneList,
 };
 use crate::config::NetsecConfig;
 use crate::error::{NetsecError, NetsecResult};
 use crate::ids::parse_node_id;
 use crate::model::NodeRegistration;
 use crate::store::{DIR_FSYNC_CONTEXT, NetsecStore};
+
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-dod/crates/harw-sentinel/src/log_gate.rs"]
+mod log_gate;
+
+use log_gate::{LogGate, LogStep};
 
 /// Response type of every handler.
 pub type NetsecResponse = Response<Full<Bytes>>;
@@ -75,6 +85,41 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// Deadline of the liveness probe against an existing socket file.
 const STALE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_OWNER_EPOCH_LOOKUPS: usize = 16;
+
+/// One gate per repeating condition that is noticed while serving a request.
+/// They are process-wide because the error mapping has no service state. The
+/// keys are fixed strings, never anything a peer sent, so the map stays small.
+static LOG_GATES: Mutex<BTreeMap<&'static str, LogGate>> = Mutex::new(BTreeMap::new());
+
+/// Counts one occurrence of `condition` and tells what to log for it.
+fn log_step(condition: &'static str) -> LogStep {
+    LOG_GATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(condition)
+        .or_default()
+        .hit(Instant::now())
+}
+
+/// The log condition of an internal error. Every cause has its own gate, so a
+/// new kind of failure is not hidden by an old one.
+fn internal_cause(error: &NetsecError) -> &'static str {
+    match error {
+        NetsecError::Io { context, .. } => context,
+        NetsecError::StoreCorrupt { .. } => "store_corrupt",
+        NetsecError::StoreTooLarge { .. } => "store_too_large",
+        NetsecError::StoreLocked { .. } => "store_locked",
+        NetsecError::SymlinkRejected { .. } => "symlink_rejected",
+        NetsecError::Config { .. } => "config",
+        NetsecError::SocketPathOccupied { .. } => "socket_path_occupied",
+        NetsecError::SocketInUse { .. } => "socket_in_use",
+        NetsecError::Activation { .. } => "activation",
+        NetsecError::Poisoned => "poisoned",
+        NetsecError::TaskFailed => "task_failed",
+        // Client errors never reach the internal answer.
+        _ => "other",
+    }
+}
 
 /// Kernel-verified identity of a connected peer (`SO_PEERCRED`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +247,9 @@ impl From<NetsecError> for ApiError {
             NetsecError::InvalidTransition { .. } => {
                 Self::new(StatusCode::CONFLICT, "invalid_transition", message)
             }
+            NetsecError::ActivationEpochConflict => {
+                Self::new(StatusCode::CONFLICT, "activation_epoch_conflict", message)
+            }
             NetsecError::NodeExists { .. } => {
                 Self::new(StatusCode::CONFLICT, "node_exists", message)
             }
@@ -233,10 +281,16 @@ impl From<NetsecError> for ApiError {
                 context: DIR_FSYNC_CONTEXT,
                 source,
             } => {
-                tracing::error!(
-                    error = %source,
-                    "state mutation committed, but the directory fsync that makes it durable across a crash failed"
-                );
+                let step = log_step("durability_unconfirmed");
+                if step == LogStep::Quiet {
+                    tracing::debug!(error = %source, "directory fsync after a commit still fails");
+                } else {
+                    tracing::error!(
+                        error = %source,
+                        occurrences = step.occurrences(),
+                        "state mutation committed, but the directory fsync that makes it durable across a crash failed"
+                    );
+                }
                 Self::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "durability_unconfirmed",
@@ -246,7 +300,16 @@ impl From<NetsecError> for ApiError {
             // Store, I/O and configuration failures may carry paths: log
             // them, answer generically.
             other => {
-                tracing::error!(error = %other, "internal error while serving a request");
+                let step = log_step(internal_cause(&other));
+                if step == LogStep::Quiet {
+                    tracing::debug!(error = %other, "internal error while serving a request persists");
+                } else {
+                    tracing::error!(
+                        error = %other,
+                        occurrences = step.occurrences(),
+                        "internal error while serving a request"
+                    );
+                }
                 Self::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
@@ -321,7 +384,14 @@ impl NetsecService {
             self.is_authorized(&peer)
         };
         if !authorized {
-            tracing::warn!(uid = peer.uid, pid = ?peer.pid, "peer uid not in allowlist; request refused");
+            let step = log_step("peer_not_allowed");
+            if step != LogStep::Quiet {
+                tracing::warn!(
+                    occurrences = step.occurrences(),
+                    "peer uid not in allowlist; request refused"
+                );
+            }
+            tracing::debug!(uid = peer.uid, pid = ?peer.pid, "peer refused");
             return ApiError::new(
                 StatusCode::FORBIDDEN,
                 "peer_not_allowed",
@@ -451,7 +521,16 @@ impl NetsecService {
                 let now = self.clock.now();
                 let uid = peer.uid;
                 let record = self
-                    .run(move |store| store.apply_event(&id, event, now, Some(uid), action.reason))
+                    .run(move |store| {
+                        store.apply_event_with_epoch(
+                            &id,
+                            event,
+                            now,
+                            Some(uid),
+                            action.reason,
+                            action.activation_epoch,
+                        )
+                    })
                     .await?;
                 tracing::info!(
                     node = %record.id,
@@ -469,17 +548,20 @@ impl NetsecService {
         let id = parse_node_id(raw)?;
         let permit = Arc::clone(&self.owner_epoch_permits)
             .try_acquire_owned()
-            .map_err(|_| ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "epoch_lookup_unavailable",
-                "owner epoch lookup unavailable",
-            ))?;
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "epoch_lookup_unavailable",
+                    "owner epoch lookup unavailable",
+                )
+            })?;
         self.run(move |store| {
             // If the peer abandons the request, keep the slot until its
             // blocking worker exits. The versions share this one budget.
             let _permit = permit;
             store.active_owner_epoch(&id)
-        }).await
+        })
+        .await
     }
 
     /// Runs blocking store work off the async executor.
@@ -648,6 +730,9 @@ where
     let (stop_tx, stop_rx) = watch::channel(false);
     let permits = Arc::new(Semaphore::new(service.settings.max_connections));
     let mut connections = JoinSet::new();
+    let mut accept_log = LogGate::new();
+    let mut limit_log = LogGate::new();
+    let mut credentials_log = LogGate::new();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -657,20 +742,49 @@ where
                 let stream = match accepted {
                     Ok((stream, _address)) => stream,
                     Err(error) => {
-                        tracing::warn!(%error, "accept failed; backing off");
+                        let step = accept_log.hit(Instant::now());
+                        if step == LogStep::Quiet {
+                            tracing::debug!(%error, "accept still fails; backing off");
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                occurrences = step.occurrences(),
+                                "accept failed; backing off"
+                            );
+                        }
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
                     }
                 };
+                if let Some(unlogged) = accept_log.recovered() {
+                    tracing::info!(unlogged, "accept works again");
+                }
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    tracing::warn!("connection limit reached; closing new connection");
+                    let step = limit_log.hit(Instant::now());
+                    if step == LogStep::Quiet {
+                        tracing::debug!("connection limit still reached; closing new connection");
+                    } else {
+                        tracing::warn!(
+                            occurrences = step.occurrences(),
+                            "connection limit reached; closing new connection"
+                        );
+                    }
                     continue;
                 };
                 let peer = match peer_identity(&stream) {
                     Ok(peer) => peer,
                     Err(error) => {
                         // No kernel-verified identity, no HTTP at all.
-                        tracing::warn!(%error, "SO_PEERCRED unavailable; closing connection");
+                        let step = credentials_log.hit(Instant::now());
+                        if step == LogStep::Quiet {
+                            tracing::debug!(%error, "SO_PEERCRED still unavailable; closing connection");
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                occurrences = step.occurrences(),
+                                "SO_PEERCRED unavailable; closing connection"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -815,5 +929,28 @@ mod tests {
         });
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(error.code(), "internal");
+    }
+
+    #[test]
+    fn test_every_internal_cause_has_its_own_log_gate() {
+        let io = |context| NetsecError::Io {
+            context,
+            source: std::io::Error::other("injected for test"),
+        };
+        let causes = BTreeSet::from([
+            internal_cause(&NetsecError::TaskFailed),
+            internal_cause(&NetsecError::Poisoned),
+            internal_cause(&io("test read")),
+            internal_cause(&io("test write")),
+        ]);
+        assert_eq!(causes.len(), 4);
+    }
+
+    #[test]
+    fn test_repeated_condition_is_logged_once_and_hides_no_other() {
+        assert_eq!(log_step("test_condition_a"), LogStep::First);
+        assert_eq!(log_step("test_condition_a"), LogStep::Quiet);
+        assert_eq!(log_step("test_condition_b"), LogStep::First);
+        assert_eq!(log_step("test_condition_a"), LogStep::Quiet);
     }
 }

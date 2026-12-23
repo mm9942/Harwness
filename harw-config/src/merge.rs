@@ -215,6 +215,9 @@ enum RejectionReason {
     // Layer setzen duerfen (`ProfileReplaces`/`PerFileValidated`/
     // Sonderfaelle, Abschnitt 7c).
     UntrustedProjectLayer,
+    // Vertrauter Layer, der nicht dem Eigentümer vorbehalten ist (etwa ein
+    // freigegebenes Repo-`.harw`), setzt ein Eigentümer-Feld.
+    NotOwnerLayer,
 }
 
 impl RejectionReason {
@@ -230,6 +233,7 @@ impl RejectionReason {
             Self::PrincipalAdded => "principal_added",
             Self::PrincipalChanged => "principal_changed",
             Self::UntrustedProjectLayer => "untrusted_project_layer",
+            Self::NotOwnerLayer => "not_owner_layer",
         }
     }
 }
@@ -1384,7 +1388,7 @@ fn merge_admin(
     );
 }
 
-// `[session_listener]` — alle sechzehn Felder `GlobalOnly` und
+// `[session_listener]` — alle neunzehn Felder `GlobalOnly` und
 // sicherheitskritisch: nur die Baseline (Home) setzt sie.
 fn merge_session_listener(
     trusted: &mut HarnessConfig,
@@ -1477,6 +1481,15 @@ fn merge_session_listener(
         out,
     );
     global_only(
+        &mut trusted.session_listener.onion_only,
+        incoming.onion_only,
+        present("onion_only"),
+        role,
+        "session_listener.onion_only",
+        layer_path,
+        out,
+    );
+    global_only(
         &mut trusted.session_listener.onion_dir,
         incoming.onion_dir,
         present("onion_dir"),
@@ -1536,6 +1549,24 @@ fn merge_session_listener(
         present("share_new_project_root"),
         role,
         "session_listener.share_new_project_root",
+        layer_path,
+        out,
+    );
+    global_only(
+        &mut trusted.session_listener.required_transport,
+        incoming.required_transport,
+        present("required_transport"),
+        role,
+        "session_listener.required_transport",
+        layer_path,
+        out,
+    );
+    global_only(
+        &mut trusted.session_listener.required_client_transport,
+        incoming.required_client_transport,
+        present("required_client_transport"),
+        role,
+        "session_listener.required_client_transport",
         layer_path,
         out,
     );
@@ -1666,9 +1697,47 @@ fn merge_research(
     );
 }
 
-// `[memory]` — alle zehn Felder `ProfileReplaces`: Home und Profil ersetzen,
-// ein nicht vertrautes Projekt darf keines setzen (wird gemeldet und
-// verworfen).
+// Ob `layer_path` ein Layer des Eigentümers ist: Home (`Baseline`), Profil
+// (`<home>/profiles/<p>/config.toml`) oder Projekt-Einstellungen
+// (`<home>/profiles/<p>/projects/<key>/…`). Ein freigegebenes Repo-`.harw` ist
+// ebenfalls `Refinement`, deshalb zählt nur diese Pfadform (alles andere: nein).
+fn is_owner_layer(role: LayerRole, layer_path: &Path) -> bool {
+    match role {
+        LayerRole::Baseline => true,
+        LayerRole::UntrustedProject => false,
+        LayerRole::Refinement => {
+            let Some(dir) = layer_path.parent() else {
+                return false;
+            };
+            let plain_name = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                });
+            let parent = dir.parent();
+            let named = |path: Option<&Path>, expected: &str| {
+                path.and_then(Path::file_name)
+                    .is_some_and(|name| name == expected)
+            };
+            plain_name
+                && (named(parent, "profiles")
+                    || (named(parent, "projects")
+                        && named(
+                            parent.and_then(Path::parent).and_then(Path::parent),
+                            "profiles",
+                        )))
+        }
+    }
+}
+
+// `[memory]` — alle Felder `ProfileReplaces`: Home und Profil ersetzen, ein
+// nicht vertrautes Projekt darf keines setzen (wird gemeldet und verworfen).
+// `isolated_project` ist zusätzlich auf Eigentümer-Layer beschränkt
+// (`is_owner_layer`): nie aus einem Repository, ob freigegeben oder nicht.
 fn merge_memory(
     trusted: &mut HarnessConfig,
     incoming: MemorySection,
@@ -1781,6 +1850,22 @@ fn merge_memory(
         "memory.llm_extraction",
         layer_path,
     );
+    // Ohne `ScopeDiagnostic` und ohne Wert im Log: die ProjectId bleibt privat.
+    if present("isolated_project") {
+        if is_owner_layer(role, layer_path) {
+            trusted.memory.isolated_project = incoming.isolated_project;
+        } else if role == LayerRole::UntrustedProject {
+            warn_untrusted_ignored("memory.isolated_project", layer_path);
+        } else {
+            tracing::warn!(
+                field = "memory.isolated_project",
+                layer_role = role.label(),
+                layer_path = %layer_path.display(),
+                reason = RejectionReason::NotOwnerLayer.as_str(),
+                "config: value from non-owner layer ignored"
+            );
+        }
+    }
 }
 
 // `[skills]` (PL-97 B1) — alle vier Felder `ProfileReplaces`: Home und Profil
@@ -2775,8 +2860,8 @@ pub fn merge_layer_toml_into(
     role: LayerRole,
     layer_path: &Path,
 ) -> ConfigResult<Vec<ScopeDiagnostic>> {
-    let raw: toml::Value =
-        toml::from_str(raw_toml).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+    let raw: toml::Value = toml::from_str(raw_toml)
+        .map_err(|e| ConfigError::toml_parse(layer_path, raw_toml, e.span(), e.message()))?;
     Ok(merge_layer_into(trusted, incoming, &raw, role, layer_path))
 }
 
@@ -3130,6 +3215,62 @@ mod tests {
         Ok(())
     }
 
+    // [session_listener] required_*: nur die Baseline stellt Anforderungen an
+    // die Transportklasse; Profil und Projekt können sie weder senken noch setzen.
+    #[test]
+    fn test_session_listener_transport_class_rejects_non_baseline_override() -> TestResult {
+        use crate::session_listener_toml::RequiredTransportToml::RemoteTls;
+        const FIELDS: [&str; 2] = [
+            "session_listener.required_transport",
+            "session_listener.required_client_transport",
+        ];
+        let mut trusted = HarnessConfig::default();
+        let home = "[session_listener]\nrequired_transport = \"remote_tls\"\nrequired_client_transport = \"remote_tls\"";
+        merge_layer_into(
+            &mut trusted,
+            toml::from_str(home).map_err(ctx("parse home"))?,
+            &raw_from(home)?,
+            LayerRole::Baseline,
+            &layer_path(),
+        );
+        for role in [LayerRole::Refinement, LayerRole::UntrustedProject] {
+            let attack = "[session_listener]\nrequired_transport = \"in_process\"\nrequired_client_transport = \"in_process\"";
+            let diagnostics = merge_layer_into(
+                &mut trusted,
+                toml::from_str(attack).map_err(ctx("parse attack"))?,
+                &raw_from(attack)?,
+                role,
+                &layer_path(),
+            );
+            let section = &trusted.session_listener;
+            assert_eq!(section.required_transport, Some(RemoteTls), "{role:?}");
+            assert_eq!(
+                section.required_client_transport,
+                Some(RemoteTls),
+                "{role:?}"
+            );
+            for field in FIELDS {
+                assert!(
+                    diagnostics.iter().any(|d| d.field == field),
+                    "{role:?} {field}"
+                );
+            }
+        }
+
+        let mut unset = HarnessConfig::default();
+        let attack = "[session_listener]\nrequired_transport = \"in_process\"";
+        let diagnostics = merge_layer_into(
+            &mut unset,
+            toml::from_str(attack).map_err(ctx("parse attack"))?,
+            &raw_from(attack)?,
+            LayerRole::UntrustedProject,
+            &layer_path(),
+        );
+        assert_eq!(unset.session_listener.required_transport, None);
+        assert!(diagnostics.iter().any(|d| d.field == FIELDS[0]));
+        Ok(())
+    }
+
     // [session_listener] share_*: Profil und nicht vertrautes Projekt können
     // die Sitzungsfreigabe nicht ändern; jede Abweichung erzeugt eine Diagnose.
     #[test]
@@ -3461,6 +3602,84 @@ mod tests {
             &layer_path(),
         );
         assert_eq!(trusted.memory.max_facts, Some(100));
+        Ok(())
+    }
+
+    fn merge_memory_fixture(
+        trusted: &mut HarnessConfig,
+        src: &str,
+        role: LayerRole,
+        path: &str,
+    ) -> TestResult {
+        let diagnostics = merge_layer_into(
+            trusted,
+            toml::from_str(src).map_err(ctx("parse memory layer"))?,
+            &raw_from(src)?,
+            role,
+            Path::new(path),
+        );
+        assert!(diagnostics.is_empty(), "{path}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_memory_isolated_project_accepted_from_owner_layers() -> TestResult {
+        let id = "0123456789abcdef0123456789abcdef";
+        let src = format!("[memory]\nisolated_project = \"{id}\"");
+        let profile = layer_path();
+        for (role, path) in [
+            (LayerRole::Baseline, "/home/user/.harw/config.toml"),
+            (
+                LayerRole::Refinement,
+                "/home/user/.harw/profiles/default/config.toml",
+            ),
+            (
+                LayerRole::Refinement,
+                "/home/user/.harw/profiles/default/projects/repo-0123456789ab/settings.toml",
+            ),
+        ] {
+            let mut trusted = HarnessConfig::default();
+            merge_memory_fixture(&mut trusted, &src, role, path)?;
+            assert_eq!(
+                trusted.memory.isolated_project.as_deref(),
+                Some(id),
+                "{path}"
+            );
+
+            // Ein späterer Layer ohne den Schlüssel setzt nichts zurück.
+            let later = "[memory]\nenabled = false";
+            merge_layer_into(
+                &mut trusted,
+                toml::from_str(later).map_err(ctx("parse later"))?,
+                &raw_from(later)?,
+                LayerRole::Refinement,
+                &profile,
+            );
+            assert_eq!(
+                trusted.memory.isolated_project.as_deref(),
+                Some(id),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_memory_isolated_project_never_from_a_repository() -> TestResult {
+        let owner_id = "0123456789abcdef0123456789abcdef";
+        let repo = "[memory]\nisolated_project = \"ffffffffffffffffffffffffffffffff\"";
+        for (role, path) in [
+            (LayerRole::UntrustedProject, "/work/repo/.harw"),
+            (LayerRole::Refinement, "/work/repo/.harw/config.toml"),
+            (LayerRole::Refinement, "/work/profiles/.harw/config.toml"),
+        ] {
+            for before in [None, Some(owner_id.to_owned())] {
+                let mut trusted = HarnessConfig::default();
+                trusted.memory.isolated_project = before.clone();
+                merge_memory_fixture(&mut trusted, repo, role, path)?;
+                assert_eq!(trusted.memory.isolated_project, before, "{path}");
+            }
+        }
         Ok(())
     }
 

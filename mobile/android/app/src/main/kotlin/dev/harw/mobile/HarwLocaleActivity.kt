@@ -74,6 +74,15 @@ internal fun effectiveHarwUiLanguage(context: Context): HarwUiLanguage {
     return harwUiLanguagePreference(context).resolve(devicePrimary)
 }
 
+/** Services and notification channels follow the same explicit app locale as activities. */
+internal fun Context.harwDisplayContext(language: HarwUiLanguage = effectiveHarwUiLanguage(this)): Context {
+    val displayLanguage = Configuration().apply {
+        fontScale = 0f
+        setLocales(LocaleList(*language.resourceLocales.toTypedArray()))
+    }
+    return createConfigurationContext(displayLanguage)
+}
+
 /** Shared by the main and additional session windows, including on Android 9–12. */
 internal abstract class HarwLocaleActivity : ComponentActivity() {
     private var attachedLanguage = HarwUiLanguage.English
@@ -91,11 +100,7 @@ internal abstract class HarwLocaleActivity : ComponentActivity() {
         attachedLanguage = effectiveHarwUiLanguage(newBase)
         // A delta, not a copy of the current device configuration: do not lock font
         // scale, night mode, density, or other non-language configuration.
-        val displayLanguage = Configuration().apply {
-            fontScale = 0f
-            setLocales(LocaleList(*attachedLanguage.resourceLocales.toTypedArray()))
-        }
-        super.attachBaseContext(newBase.createConfigurationContext(displayLanguage))
+        super.attachBaseContext(newBase.harwDisplayContext(attachedLanguage))
     }
 
     override fun onStart() {

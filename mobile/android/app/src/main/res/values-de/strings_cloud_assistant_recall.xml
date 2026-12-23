@@ -6,4 +6,5 @@
     <string name="cloud_assistant_recall_include">Dieses Paar mitgeben</string>
     <string name="cloud_assistant_recall_count">%1$d von %2$d Paaren für diese Anfrage ausgewählt</string>
     <string name="cloud_assistant_recall_send">Mit Auswahl senden</string>
+    <string name="cloud_assistant_summary">Zusammenfassung früherer Nachrichten</string>
 </resources>

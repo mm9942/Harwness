@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_incidents_stored">
+        <item quantity="one">Hay %1$s entrada guardada.</item>
+        <item quantity="other">Hay %1$s entradas guardadas.</item>
+    </plurals>
+    <string name="dod_incidents_oldest">La más antigua es del %1$s.</string>
+    <plurals name="dod_incidents_log">
+        <item quantity="one">%1$s entrada en esta parte del registro del servidor</item>
+        <item quantity="other">%1$s entradas en esta parte del registro del servidor</item>
+    </plurals>
+    <string name="dod_incidents_older_page">Estás viendo entradas más antiguas.</string>
+    <string name="dod_incidents_newest">Las más recientes</string>
+    <string name="dod_incidents_older">Mostrar más antiguas</string>
+    <string name="dod_incidents_end">No hay entradas más antiguas guardadas.</string>
+
+    <string name="dod_incidents_news">Hay entradas nuevas.</string>
+    <string name="dod_incidents_news_show">Mostrar las entradas más recientes</string>
+    <string name="dod_incidents_lost">La lista ha cambiado. Ahora ves las entradas más recientes.</string>
+    <string name="dod_incidents_incomplete">La lista puede estar incompleta. El servidor aún la está completando o no la ha podido guardar.</string>
+    <plurals name="dod_incidents_unreadable">
+        <item quantity="one">No se ha podido leer %1$s línea. Es posible que contuviera un aviso.</item>
+        <item quantity="other">No se han podido leer %1$s líneas. Es posible que contuvieran avisos.</item>
+    </plurals>
+    <string name="dod_incidents_log_only">El servidor no ha enviado un historial propio. Esta lista muestra lo que aún contiene su registro. Las horas indican cuándo se procesó un aviso, y las cifras solo abarcan la parte mostrada.</string>
+    <string name="dod_incidents_unavailable">El servidor no ha enviado ninguna lista de incidentes.</string>
+    <string name="dod_incidents_empty">Sin entradas</string>
+    <string name="dod_incidents_empty_text">El servidor no ha guardado ningún aviso.</string>
+    <string name="dod_incidents_empty_unsure">Aquí no se puede mostrar nada. Eso no significa que no haya pasado nada.</string>
+    <string name="dod_incidents_open">Incidentes que aún se están evaluando: %1$s</string>
+    <string name="dod_incidents_open_unknown">No se sabe cuántos incidentes se están evaluando aún. El servidor no ha confirmado una cifra actual.</string>
+
+    <string name="dod_incidents_kind_group">Incidente</string>
+    <string name="dod_incidents_kind_repeated">Aviso repetido</string>
+    <string name="dod_incidents_kind_single">Aviso único</string>
+    <string name="dod_incidents_kind_other">Entrada</string>
+    <string name="dod_incidents_gone">Los detalles ya no están guardados</string>
+    <string name="dod_incidents_gone_text">El servidor aún conoce la hora y cómo se trató el aviso, pero no su contenido.</string>
+    <string name="dod_incidents_not_loaded">Detalles no cargados</string>
+    <string name="dod_incidents_not_loaded_text">El registro del servidor menciona este aviso, pero su contenido no está entre los datos cargados.</string>
+    <plurals name="dod_incidents_reports_last">
+        <item quantity="one">%1$s aviso, el último: %2$s</item>
+        <item quantity="other">%1$s avisos, el último: %2$s</item>
+    </plurals>
+    <string name="dod_incidents_result_none">Todavía no se ha registrado ningún resultado.</string>
+    <string name="dod_incidents_result_unfamiliar">El servidor informa de un resultado que esta aplicación no conoce.</string>
+
+    <string name="dod_incidents_when_title">¿Cuándo ocurrió?</string>
+    <string name="dod_incidents_reported">Avisado</string>
+    <string name="dod_incidents_first">Primer aviso</string>
+    <string name="dod_incidents_last">Último aviso</string>
+    <string name="dod_incidents_reports">Número de avisos</string>
+    <string name="dod_incidents_source_note">Esto corresponde al aviso más grave de esta entrada.</string>
+
+    <string name="dod_incidents_answer_title">¿Qué se respondió?</string>
+    <string name="dod_incidents_answer_given">Respuesta: %1$s</string>
+    <string name="dod_incidents_answer_waiting">Hay una pregunta sobre esto pendiente en la bandeja de entrada.</string>
+    <string name="dod_incidents_answer_open">Abrir la bandeja de entrada</string>
+    <string name="dod_incidents_answer_elsewhere">Se ha guardado una respuesta. Su contenido no está entre los datos cargados.</string>
+    <string name="dod_incidents_answer_none">No hay ninguna respuesta entre los datos cargados.</string>
+
+    <string name="dod_incidents_result_title">¿Cuál fue el resultado?</string>
+    <string name="dod_incidents_assessment">Evaluación automática: %1$s</string>
+    <string name="dod_incidents_protection">Medida de protección: %1$s. Resultado: %2$s</string>
+    <string name="dod_incidents_result_note">Esto indica cómo se trató el aviso. No demuestra que el peligro haya pasado.</string>
+
+    <string name="dod_incidents_steps_title">¿Qué pasó paso a paso?</string>
+    <string name="dod_incidents_step_seen">Avisado por un sensor: %1$s</string>
+    <string name="dod_incidents_step_running">La evaluación está en curso.</string>
+    <string name="dod_incidents_step_after_answer">Tras la respuesta, el aviso se trata de la forma habitual.</string>
+    <string name="dod_incidents_steps_partial">Solo se muestran los pasos que pertenecen claramente a esta entrada y están entre los datos cargados. Puede haber más.</string>
+    <string name="dod_incidents_steps_none">No hay pasos concretos entre los datos cargados.</string>
+
+    <string name="dod_incidents_linked_title">Avisos relacionados</string>
+    <string name="dod_incidents_linked_open">Abrir aviso</string>
+    <plurals name="dod_incidents_linked_missing">
+        <item quantity="one">%1$s aviso más no está entre los datos cargados.</item>
+        <item quantity="other">%1$s avisos más no están entre los datos cargados.</item>
+    </plurals>
+    <string name="dod_incidents_linked_more">El servidor ha contado más avisos de los que nombra aquí.</string>
+    <string name="dod_incidents_id">ID de la entrada: %1$s</string>
+</resources>

@@ -90,8 +90,9 @@ use harw_operations::adapter::CommandAdapter;
 use harw_operations::session_control::UiaSelection;
 use harw_protocol::events::{SessionEvent, TurnEvent};
 use harw_runtime::{RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, ServiceSurface};
+use harw_session_store::SessionStoreError;
 use harw_session_store::meta::{self, SessionMeta};
-use harw_types::{Clock, SessionId, SystemClock};
+use harw_types::{Clock, SessionId, SystemClock, WorkId};
 
 use crate::app::{
     ChatApp, ResumeSessionSelector, TerminalGuard, TuiError, TuiPlanServices, TuiRunOutcome,
@@ -101,10 +102,11 @@ use crate::approval::{ApprovalDriver, ApprovalPromptReceiver, TuiApprovalHandler
 use crate::events::harw_event_channel;
 use crate::frame_requester::frame_channel;
 use crate::host_permit_dialog::HostPermitPromptReceiver;
+use crate::i18n::tr;
 use crate::input_reader::spawn_input_reader;
 use crate::session_controller::TuiSessionController;
 use crate::session_picker::SessionEntry;
-use crate::tui_event::TuiEvent;
+use crate::tui_event::QueuedTuiEvent;
 
 /// Erzeugt die einmalige Begrüßung einer TUI-Sitzung aus lokalem Kontext.
 ///
@@ -265,6 +267,7 @@ pub struct TuiSessionWiring {
     events_tx: UnboundedSender<SessionEvent>,
     /// Empfängerseite, gelesen von der Ereignisschleife.
     events_rx: UnboundedReceiver<SessionEvent>,
+    remote_workspace: Option<crate::RemoteWorkspaceRunner>,
 }
 
 impl TuiSessionWiring {
@@ -288,6 +291,7 @@ impl TuiSessionWiring {
             controller: Arc::new(TuiSessionController::new()),
             events_tx,
             events_rx,
+            remote_workspace: None,
         }
     }
 
@@ -324,6 +328,13 @@ impl TuiSessionWiring {
         builder
             .session_controller(controller)
             .session_events(self.events_tx.clone())
+    }
+
+    /// Adds the local operator's read-only workspace client to this TUI.
+    #[must_use]
+    pub fn with_remote_workspace(mut self, runner: crate::RemoteWorkspaceRunner) -> Self {
+        self.remote_workspace = Some(runner);
+        self
     }
 }
 
@@ -603,6 +614,178 @@ impl std::fmt::Debug for TuiRunOptions {
 /// # }
 /// ```
 pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result<(), TuiError> {
+    run_tui_with_sources(assembly, options, TuiClientSources::default())
+}
+
+/// The two steps of starting the operator's exact WorkDriver proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkDriverLaunchPhase {
+    /// Bind the approved location before publishing the durable job.
+    Prepare,
+    /// Start the exact worker once the job is admitted.
+    Launch,
+}
+
+/// Binds and starts a detached worker for an exact, approved WorkDriver job.
+pub type WorkDriverLauncher =
+    Arc<dyn Fn(&WorkId, WorkDriverLaunchPhase) -> Result<(), String> + Send + Sync>;
+
+/// Restricts WorkDriver activity to rows belonging to the composed local work
+/// lane. The callback runs off the UI thread after principal/workspace checks.
+pub type WorkDriverActivityFilter = harw_ops::work_driver::WorkDriverLaunchFilter;
+
+/// Runs the local TUI with an optional process launcher supplied by its CLI.
+///
+/// The launcher binds the workspace after approval and starts the worker
+/// after durable admission. Both calls run off the UI thread.
+///
+/// # Errors
+/// Returns the same runtime and terminal errors as [`run_tui`].
+pub fn run_tui_with_work_driver(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    launcher: WorkDriverLauncher,
+) -> Result<(), TuiError> {
+    run_tui_with_sources(
+        assembly,
+        options,
+        TuiClientSources::default().with_work_driver(launcher),
+    )
+}
+
+/// Optional human client capabilities composed by the application.
+#[derive(Default)]
+pub struct TuiClientSources {
+    work_driver: Option<WorkDriverLauncher>,
+    work_driver_activity_filter: Option<WorkDriverActivityFilter>,
+    pub(crate) assistant: Option<Arc<dyn crate::hosted::personal::AssistantConnector>>,
+    pub(crate) access: Option<Arc<dyn crate::AccessSource>>,
+    pub(crate) projects: Option<Arc<dyn crate::ProjectSource>>,
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    pub(crate) commands: Option<Arc<dyn crate::app::pinned_command::CommandSourceFactory>>,
+}
+
+impl TuiClientSources {
+    /// Installs the launcher for approved detached WorkDriver jobs.
+    #[must_use]
+    pub fn with_work_driver(mut self, launcher: WorkDriverLauncher) -> Self {
+        self.work_driver = Some(launcher);
+        self
+    }
+
+    /// Installs the local host's WorkDriver activity scope for LIVE and
+    /// prepared job status and stop operations.
+    #[must_use]
+    pub fn with_work_driver_activity_filter(mut self, filter: WorkDriverActivityFilter) -> Self {
+        self.work_driver_activity_filter = Some(filter);
+        self
+    }
+
+    /// Installs the driver source of the Assistant pane.
+    #[must_use]
+    pub fn with_assistant(
+        mut self,
+        connector: Arc<dyn crate::hosted::personal::AssistantConnector>,
+    ) -> Self {
+        self.assistant = Some(connector);
+        self
+    }
+
+    /// Installs the local host's requests for device access. A connection
+    /// that offers them itself goes first.
+    #[must_use]
+    pub fn with_access_requests(mut self, source: Arc<dyn crate::AccessSource>) -> Self {
+        self.access = Some(source);
+        self
+    }
+
+    /// Installs the projects on this machine for `/project`. Never offered in
+    /// a run with a fixed agent.
+    #[must_use]
+    pub fn with_projects(mut self, source: Arc<dyn crate::ProjectSource>) -> Self {
+        self.projects = Some(source);
+        self
+    }
+
+    /// Installs the independently pinned terminal source.
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    #[must_use]
+    pub fn with_terminals(
+        mut self,
+        factory: Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>,
+    ) -> Self {
+        self.terminal = Some(factory);
+        self
+    }
+
+    /// Installs the independently pinned human command source.
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[must_use]
+    pub fn with_operator_commands(
+        mut self,
+        factory: Arc<dyn crate::app::pinned_command::CommandSourceFactory>,
+    ) -> Self {
+        self.commands = Some(factory);
+        self
+    }
+}
+
+/// Runs the ordinary chat TUI with independent, source-bound remote terminals.
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub fn run_tui_with_terminals(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    factory: Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>,
+) -> Result<(), TuiError> {
+    run_tui_with_sources(
+        assembly,
+        options,
+        TuiClientSources::default().with_terminals(factory),
+    )
+}
+
+/// Runs the chat TUI with application-owned sources for optional capabilities.
+pub fn run_tui_with_sources(
+    assembly: Arc<RuntimeAssembly>,
+    options: TuiRunOptions,
+    sources: TuiClientSources,
+) -> Result<(), TuiError> {
+    let mut work_driver_start = crate::app::WorkDriverStart::new(sources.work_driver.clone());
+    let mut access_prompt = crate::app::AccessPrompt::new(sources.access.clone());
+    let mut local_projects = crate::app::LocalProjects::new(
+        sources
+            .projects
+            .clone()
+            .filter(|_| options.fixed_agent.is_none()),
+    );
+    let work_driver_activity_filter = sources.work_driver_activity_filter.clone().or_else(|| {
+        // A launcher without a custom visibility filter must still bind
+        // exactly one ordinary local workspace. It can never inherit a
+        // Personal UIA route or authorize direct enqueue on sidecar loss.
+        sources.work_driver.as_ref()?;
+        let root = assembly.sandbox().workspace().canonical_root().to_owned();
+        let local: WorkDriverActivityFilter =
+            Arc::new(move |jobs, id| jobs.prepared_local_work_driver(id, &root).unwrap_or(false));
+        Some(local)
+    });
+    // Keep the original root paired with this host's filter on /new and
+    // /resume too. Service maps are created for each model call.
+    let launch_scope = work_driver_activity_filter.as_ref().map(|filter| {
+        Arc::new(harw_ops::work_driver::WorkDriverLaunchScope::new(
+            assembly.sandbox().workspace().clone(),
+            Arc::clone(filter),
+        ))
+    });
+    if !assembly
+        .services()
+        .bind_work_driver_launch_scope(launch_scope.as_ref())
+    {
+        return Err(TuiError::Core(
+            "WorkDriver launch scope already bound".into(),
+        ));
+    }
     let TuiRunOptions {
         wiring,
         resume,
@@ -614,6 +797,32 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
         .enable_all()
         .build()
         .map_err(TuiError::from)?;
+
+    #[cfg(all(
+        unix,
+        any(feature = "onion-terminal", feature = "onion-operator-command")
+    ))]
+    let network = {
+        let enabled = false;
+        #[cfg(feature = "onion-terminal")]
+        let enabled = enabled || sources.terminal.is_some();
+        #[cfg(feature = "onion-operator-command")]
+        let enabled = enabled || sources.commands.is_some();
+        enabled
+            .then(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+            })
+            .transpose()
+            .map_err(TuiError::from)?
+    };
+    #[cfg(not(all(
+        unix,
+        any(feature = "onion-terminal", feature = "onion-operator-command")
+    )))]
+    let _ = sources;
 
     let RootRuntime {
         mut session,
@@ -629,6 +838,9 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
         resume.as_ref().map(|r| r.session_store_root.as_path()),
         verbose_tools,
     )?;
+    app.monitoring
+        .work_driver_activity_filter
+        .clone_from(&work_driver_activity_filter);
     // R10 Welle 3B: fixed-agent-Beschränkungen auf den frisch gebauten
     // Renderer-Zustand anwenden. `resume` ist für einen kompilierten Agenten
     // immer `None` (siehe `crate::fixed_agent::run_fixed_agent`), daher ist
@@ -748,11 +960,42 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
     }
 
     let result = runtime.block_on(async {
-        let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<TuiEvent>();
+        let (tui_tx, mut tui_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedTuiEvent>();
         let (harw_tx, mut harw_rx) = harw_event_channel();
         let (frame_req, frame_rx) = frame_channel();
         tokio::spawn(frame_scheduler(frame_rx, tui_tx.clone()));
-        let _reader = spawn_input_reader(tui_tx, hard_kill.clone());
+        #[cfg(all(unix, feature = "onion-terminal"))]
+        let terminal_capture = sources.terminal
+            .zip(network.as_ref())
+            .map(|(factory, network)| {
+                let workspace = crate::app::remote_terminal::Workspace::new(
+                    factory,
+                    network.handle().clone(),
+                    frame_req.clone(),
+                );
+                let capture = workspace.capture();
+                app.terminal_workspace = Some(std::cell::RefCell::new(workspace));
+                push_system_text(&mut app, "Alt+T opens remote terminal windows.");
+                capture
+            });
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if let Some((factory, network)) = sources.commands.zip(network.as_ref()) {
+            app.command_workspace = Some(crate::app::pinned_command::Workspace::new(
+                factory,
+                network.handle().clone(),
+                Some(frame_req.clone()),
+            ));
+            push_system_text(&mut app, "/command lists the available operator command actions.");
+        }
+        if let Some(connector) = sources.assistant {
+            app.assistant.mount(connector);
+        }
+        let _reader = spawn_input_reader(
+            tui_tx,
+            hard_kill.clone(),
+            #[cfg(all(unix, feature = "onion-terminal"))]
+            terminal_capture,
+        );
         frame_req.schedule_frame();
 
         loop {
@@ -778,6 +1021,9 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
                     &approval_driver,
                     &mut approvals,
                     &mut host_permit_prompts,
+                    &mut work_driver_start,
+                    &mut access_prompt,
+                    &mut local_projects,
                 ) => step,
             };
             match step? {
@@ -825,6 +1071,15 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
                                 assembly: next_assembly,
                                 runtime: next_runtime,
                             } = next;
+                            if !next_assembly
+                                .services()
+                                .bind_work_driver_launch_scope(launch_scope.as_ref())
+                            {
+                                next_assembly.close_session(next_assembly.root_session_id());
+                                push_system_text(&mut app, "WorkDriver launch scope already bound");
+                                frame_req.schedule_frame();
+                                continue;
+                            }
                             // Ein Wechsel verwirft die bisherige Session aus
                             // dem Gateway. Ihren Modus, ihre Aktivierung und
                             // aggregierte Nutzung deshalb vor dem Austausch
@@ -851,7 +1106,29 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
                                 Arc::clone(next_assembly.state_store()),
                                 Arc::clone(next_assembly.model()),
                             );
+                            #[cfg(all(unix, feature = "onion-terminal"))]
+                            let workspace = app.terminal_workspace.take();
+                            #[cfg(all(unix, feature = "onion-operator-command"))]
+                            let commands = app.command_workspace.take().map(|mut workspace| {
+                                workspace.hide();
+                                workspace
+                            });
+                            // The open question belongs to the screen that ends here.
+                            access_prompt.step_aside(&mut app);
+                            local_projects.step_aside(&mut app);
+                            let assistant = std::mem::take(&mut app.assistant);
                             app = next_runtime.app;
+                            app.assistant = assistant;
+                            work_driver_start.switched_session();
+                            app.monitoring.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
+                            #[cfg(all(unix, feature = "onion-operator-command"))]
+                            {
+                                app.command_workspace = commands;
+                            }
+                            #[cfg(all(unix, feature = "onion-terminal"))]
+                            {
+                                app.terminal_workspace = workspace;
+                            }
                             // Die neue App startet mit der Standardbelegung;
                             // die geladene Belegung gilt sitzungsübergreifend.
                             app.set_key_bindings(key_bindings.clone());
@@ -908,6 +1185,17 @@ pub fn run_tui(assembly: Arc<RuntimeAssembly>, options: TuiRunOptions) -> Result
             }
         }
     });
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = app.terminal_workspace.take() {
+        if workspace.borrow().visible() {
+            crate::app::remote_terminal::flush_local_input();
+        }
+        drop(workspace);
+    }
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    drop(app.command_workspace.take());
+    // Ends the connection and wipes the private text, also after an error.
+    app.assistant.close();
     // `guard` stellt das Terminal zurück, auch im Fehlerfall.
     drop(guard);
     // Runde 5, Teil K: laufende Hintergrund-Agenten enden mit der TUI.
@@ -1041,6 +1329,7 @@ fn build_root_runtime(
         controller,
         events_tx,
         events_rx,
+        remote_workspace,
     } = wiring;
     // Die Verdrahtung muss aus derselben Montage stammen: `install` legte den
     // Controller als `SharedSessionController` in die Slash-`ServiceMap`, ehe
@@ -1112,11 +1401,12 @@ fn build_root_runtime(
         assembly.memory().cloned(),
     )
     .with_runtime(Arc::clone(assembly))
-    .with_home(&assembly.spec().home)
+    .with_home_context(assembly.home_context(), assembly.learned_in().as_deref())
     .with_verbose_tools(verbose_tools)
     .with_session_controller(controller)
     .with_project_root(assembly.project().project_root.display().to_string())
     .with_managed_spawner(assembly.spawner().cloned());
+    app.install_remote_workspace(remote_workspace);
     // Runde 5, Teil B: sudo-Fragekanal (`host.sudo_exec`) — nur eine
     // TUI-Montage hat ihn. Die App hält ihn samt Sitzungs-Merken des
     // Passworts; `/new`, `/resume` und Beenden verwerfen die alte App und
@@ -1247,9 +1537,14 @@ async fn resume_session(
         .selector
         .resolve_session(raw_selector)
         .map_err(|error| format!("Could not resolve session: {error}"))?;
-    // Schritt 7: `last_opened_at` beim Fortsetzen aktualisieren. Ein Fehler
-    // hier darf das Fortsetzen selbst nicht verhindern (best effort, nur
-    // gemeldet) — die Sitzung bleibt auch ohne aktualisierten Sidecar nutzbar.
+    let (assembly, wiring) = resume
+        .factory
+        .assemble(Some(selected.clone()))
+        .map_err(|error| format!("Could not assemble session: {error}"))?;
+    // Schritt 7: `last_opened_at` beim Fortsetzen aktualisieren, erst nach der
+    // Montage: eine abgelehnte Sitzung bleibt unverändert. Ein Fehler hier darf
+    // das Fortsetzen selbst nicht verhindern (best effort, nur gemeldet) — die
+    // Sitzung bleibt auch ohne aktualisierten Sidecar nutzbar.
     if let Err(error) = meta::touch_opened(&resume.session_store_root, &selected, SystemClock.now())
     {
         tracing::warn!(
@@ -1258,10 +1553,6 @@ async fn resume_session(
             "tui.resume.touch_opened_failed"
         );
     }
-    let (assembly, wiring) = resume
-        .factory
-        .assemble(Some(selected))
-        .map_err(|error| format!("Could not assemble session: {error}"))?;
     let mut runtime = build_root_runtime(
         &assembly,
         wiring,
@@ -1326,10 +1617,12 @@ async fn resume_session(
 // (siehe `TuiResume`-Dokumentation) nicht um Anzeigefelder erweitern zu
 // müssen — dieser Slice besitzt `crate::app` nicht.
 //
-// Eine Sitzung, deren Sidecar weder geladen noch aus dem Transcript
-// abgeleitet werden kann (z. B. defektes Transcript), wird übersprungen und
-// nur mit `tracing::warn!` gemeldet: ein einzelner kaputter Eintrag darf den
-// gesamten Picker nicht leeren. Eine leere `ids`-Liste ergibt eine leere
+// Ein unlesbarer Sidecar lässt die Sitzung nicht verschwinden: sie erscheint
+// mit den aus dem Transcript abgeleiteten Daten und einem Hinweis an Stelle
+// des Projekts, die Datei bleibt unverändert. Nur wenn auch das Transcript
+// nichts hergibt, wird die Sitzung übersprungen und nur mit `tracing::warn!`
+// gemeldet: ein einzelner kaputter Eintrag darf den gesamten Picker nicht
+// leeren. Eine leere `ids`-Liste ergibt eine leere
 // Ergebnisliste — der Picker selbst zeigt dafür seinen Leerzustand
 // ("Keine Sessions gefunden", `session_picker.rs`).
 fn session_entries(session_store_root: &Path, ids: Vec<SessionId>) -> Vec<SessionEntry> {
@@ -1342,7 +1635,14 @@ fn session_entries(session_store_root: &Path, ids: Vec<SessionId>) -> Vec<Sessio
                     error = %error,
                     "tui.resume.session_meta_failed"
                 );
-                None
+                let shown = meta::peek(session_store_root, &id).ok()?;
+                let mut entry = session_entry_from_meta(id, &shown);
+                if matches!(error, SessionStoreError::CorruptRecord { .. }) {
+                    entry.project_label = Some(
+                        tr("pickers.session_meta_unreadable", "metadata unreadable").to_owned(),
+                    );
+                }
+                Some(entry)
             }
         })
         .collect()
@@ -1745,7 +2045,10 @@ pub(crate) mod tests {
                 runtime.app.interface_language(),
                 Some(&assembly),
                 runtime.app.adapters(),
-                runtime.app.sandbox(),
+                runtime
+                    .app
+                    .sandbox()
+                    .map_err(ctx("fixture workspace authority"))?,
                 runtime.app.session_id(),
                 "/settings set tui.language ja",
             )
@@ -1850,6 +2153,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    use crate::i18n::with_language;
+    use harw_config::UiLanguage;
     use harw_session_store::TitleSource;
 
     fn meta_with(
@@ -1882,6 +2187,59 @@ pub(crate) mod tests {
             last_origin: None,
             last_activity_at: None,
         }
+    }
+
+    /// Wählt immer dieselbe Sitzung.
+    struct FixedSelector(SessionId);
+
+    impl ResumeSessionSelector for FixedSelector {
+        fn available_sessions(&self) -> Result<Vec<SessionId>, String> {
+            Ok(vec![self.0.clone()])
+        }
+
+        fn resolve_session(&self, _selector: &str) -> Result<SessionId, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Lehnt jede Montage ab.
+    struct RefusingFactory;
+
+    impl TuiAssemblyFactory for RefusingFactory {
+        fn assemble(
+            &self,
+            _root_session_id: Option<SessionId>,
+        ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+            Err("refused".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_resume_leaves_the_session_unchanged() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let stored = meta_with("session-a", Some("Alpha"), 1, None, None);
+        meta::save(temp.path(), &stored).map_err(ctx("save meta"))?;
+        let opened = || {
+            meta::peek(temp.path(), &stored.session_id)
+                .map(|meta| meta.last_opened_at)
+                .map_err(ctx("peek meta"))
+        };
+        let before = opened()?;
+        let resume = TuiResume {
+            selector: Box::new(FixedSelector(stored.session_id.clone())),
+            factory: Box::new(RefusingFactory),
+            session_store_root: temp.path().to_path_buf(),
+            open_picker_at_start: false,
+        };
+
+        let error = resume_session(&resume, "session-a", false)
+            .await
+            .err()
+            .ok_or(TestError::Missing("refusal"))?;
+
+        assert!(error.contains("refused"), "{error}");
+        assert_eq!(opened()?, before);
+        Ok(())
     }
 
     /// [`session_entry_from_meta`] übernimmt Titel und `last_opened_at`,
@@ -1966,6 +2324,47 @@ pub(crate) mod tests {
         let entries = session_entries(temp.path(), Vec::new());
 
         assert!(entries.is_empty());
+        Ok(())
+    }
+
+    /// Eine Sitzung mit unlesbarem Sidecar bleibt in der Liste, sagt in der
+    /// eingestellten Sprache warum, und ihre Datei bleibt unverändert.
+    #[test]
+    fn test_session_entries_keeps_a_session_with_unreadable_sidecar() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let healthy = meta_with("session-a", Some("Alpha"), 1, Some("/tmp/project"), None);
+        let broken = meta_with("session-b", Some("Beta"), 1, Some("/tmp/project"), None);
+        meta::save(temp.path(), &healthy).map_err(ctx("save a"))?;
+        meta::save(temp.path(), &broken).map_err(ctx("save b"))?;
+        let sidecar = meta::meta_path(temp.path(), &broken.session_id);
+        std::fs::write(&sidecar, b"{ not json").map_err(ctx("break sidecar"))?;
+
+        for (language, label) in [
+            (UiLanguage::English, "metadata unreadable"),
+            (UiLanguage::German, "Metadaten unlesbar"),
+        ] {
+            let entries = with_language(language, || {
+                session_entries(
+                    temp.path(),
+                    vec![healthy.session_id.clone(), broken.session_id.clone()],
+                )
+            });
+            let labels: Vec<_> = entries
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.project_label.as_deref()))
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    ("session-a", Some("/tmp/project")),
+                    ("session-b", Some(label)),
+                ]
+            );
+        }
+        assert_eq!(
+            std::fs::read(&sidecar).map_err(ctx("read sidecar"))?,
+            b"{ not json"
+        );
         Ok(())
     }
 

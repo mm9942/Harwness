@@ -117,7 +117,9 @@
 //! der diese `uid` serverseitig auf einen `ApprovalActor` abbildet. Es gibt
 //! **keinen** zweiten Weg, aus dem ein `ApprovalActor` entstehen könnte:
 //! weder `ApprovalResolveArgs` noch diese Datei lesen ihn aus dem
-//! Anfragerumpf.
+//! Anfragerumpf. Das gilt für den Speicherweg. Anfragen laufender Chats hält
+//! der Sitzungs-Host; dort entsteht der Actor aus der Verbindung dieses
+//! Servers zum Host ([`host_link`]), und beide Namen gelten nie als gleich.
 //!
 //! # Die Genehmiger-Tabelle — ohne Vorgabewert, wie [`StaticUidTierMap`]
 //! [`StaticUidApprovalActorMap`] wird hier — genau wie [`StaticUidTierMap`]
@@ -132,7 +134,10 @@
 //! [`ApprovalStore::new`] ist infallibel und öffnet keine Datei sofort. Diese
 //! Datei baut ihn aus dem (Pflicht-)Home und übergibt ihn der Montage
 //! ([`harw_runtime::RuntimeStores::approval_store`]); je Verbindung landet
-//! derselbe `Arc<ApprovalStore>` in der `ServiceMap`.
+//! derselbe `Arc<ApprovalStore>` in der `ServiceMap`. Er ist nur für
+//! Anfragen zuständig, die kein Sitzungs-Host hält; für laufende Chats legt
+//! diese Datei einen [`SessionHostLink`] daneben. Ohne ihn verhält sich
+//! `approval.*` wie ohne Host.
 //!
 //! # `harw-dod`: kein Konsument hier
 //! `harw-cli` braucht `harw-dod` nicht. Die Fassade bündelt Host-Sicherheits-
@@ -140,8 +145,8 @@
 //! Aufgabe, nicht die eines CLI-Kontrollflächen-Servers.
 //!
 //! # Nebenläufigkeit
-//! [`serve_web`] baut eine einthreadige `tokio`-Runtime (wie
-//! `main::serve_mcp`) und läuft darin bis `BoundWebServer::serve` endet.
+//! Die Web-Runtime hat zwei Worker für unabhängige Onion-SDK-Verbindungen.
+//! Sie läuft, bis `BoundWebServer::serve` endet.
 //! Die `RuntimeAssembly` liegt in einem `Arc` und wird per `Arc::clone` in
 //! die Kontext-Fabrik gereicht; jede Verbindung bedient `harw-web` in einer
 //! eigenen Task.
@@ -150,6 +155,11 @@
 //! Ein `String` bei fehlendem Home, Config-/Trust-Fehlern
 //! ([`harw_runtime::RuntimeError`]), Montage- oder Sandbox-Fehlern,
 //! Routenfehlern ([`harw_web::error::WebError`]) oder Bindefehlern.
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod assistant;
+mod host_link;
+mod projects;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,7 +174,7 @@ use harw_types::{SessionId, TurnId};
 use harw_web::events::WebEventBus;
 use harw_web::identity::{IdentityMode, WebIdentityConfig};
 use harw_web::router::WebRouteTable;
-use harw_web::security::{ApprovalActorResolver, StaticUidApprovalActorMap};
+use harw_web::security::{ApprovalActorResolver, SessionHostLink, StaticUidApprovalActorMap};
 use harw_web::server::{BoundWebServer, WebServerConfig};
 use harw_web::{PeerCredentials, StaticUidTierMap};
 
@@ -256,13 +266,14 @@ const EVENT_BUS_CAPACITY: usize = 64;
 /// Ein `String`, wenn `home` fehlt, der Listener-Plan ungültig ist (z. B.
 /// `--system` ohne `/run/harw/infra`, ungültige Socket-Aktivierung,
 /// unbekannte `--socket-group`), das Arbeitsverzeichnis nicht lesbar ist,
+/// sein Projekt ein eigenes Gedächtnis hat oder nicht benutzbar ist,
 /// die Konfiguration nicht vertrauensbewusst geladen werden kann, die
 /// Planungsfläche nicht öffnet, die Montage oder die Web-Wurzel-Sandbox
 /// scheitert, die Routentabelle einen Fehler meldet oder der Server nicht
 /// binden kann.
 ///
 /// # Concurrency
-/// Baut eine eigene einthreadige `tokio`-Runtime, siehe Moduldoc.
+/// Baut eine eigene `tokio`-Runtime, siehe Moduldoc.
 pub(crate) fn serve_web(
     home: Option<PathBuf>,
     listen: WebListenOptions,
@@ -280,6 +291,8 @@ pub(crate) fn serve_web(
         Path::new(SYSTEM_RUNTIME_DIR),
     )?)?;
     let cwd = std::env::current_dir().map_err(|error| format!("cwd: {error}"))?;
+    // Vor jedem Speicher; `web_assembly` prüft es erst nach den Plan-Diensten.
+    crate::runtime_entry::refuse_isolated(&home, &cwd, "harw web")?;
     let uid = rustix::process::getuid().as_raw();
 
     // Dieselbe Spec, aus der `web_assembly` montiert: die Plan-Dienste sind
@@ -294,16 +307,19 @@ pub(crate) fn serve_web(
     );
 
     let plan_config = crate::plan_tool_config_from_section(&config.harness.tools.plan)?;
-    let project =
-        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
-    let plan = crate::build_plan_services(
-        &project_home,
-        &plan_config,
-        crate::DEFAULT_PLAN_SPACE,
-        crate::DEFAULT_GOAL_SPACE,
-    )?
-    .to_runtime();
+    let context = crate::runtime_entry::profile_memory_context(&home, &cwd)?;
+    // Ohne Schreibwurzel (beschädigte Registry) gibt es keine Pläne.
+    let plan = if context.memory.write_root().is_some() {
+        crate::build_plan_services(
+            &context.project_home,
+            &plan_config,
+            crate::DEFAULT_PLAN_SPACE,
+            crate::DEFAULT_GOAL_SPACE,
+        )?
+        .to_runtime()
+    } else {
+        None
+    };
 
     // `ApprovalStore::new` hängt sein eigenes `approvals`-Unterverzeichnis an
     // (siehe Moduldoc, Abschnitt „Der Genehmigungsspeicher").
@@ -366,13 +382,35 @@ pub(crate) fn serve_web(
         None => None,
     };
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> =
+        Some(Arc::new(assistant::Bridge::new(home.clone())));
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>> = None;
+    let link = host_link::HostLink::for_home(&home, &cwd);
+    let projects = link
+        .clone()
+        .map(|link| -> Arc<dyn harw_web::projects::BrowserProjects> {
+            Arc::new(projects::Projects::new(link))
+        });
+    let host_link = link.map(|link| -> Arc<dyn SessionHostLink> { Arc::new(link) });
     let factory_assembly = Arc::clone(&assembly);
     let context_factory: Arc<harw_web::server::WebContextFactory> =
         Arc::new(move |peer: &PeerCredentials, tier: PermissionTier| {
-            web_context_for(&factory_assembly, &root_sandbox, &approver, *peer, tier)
+            web_context_for(
+                &factory_assembly,
+                &root_sandbox,
+                &approver,
+                *peer,
+                tier,
+                bridge.clone(),
+                host_link.clone(),
+                projects.clone(),
+            )
         });
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|error| format!("could not start web runtime: {error}"))?;
@@ -767,6 +805,10 @@ fn apply_system_socket_permissions(path: &Path, gid: Option<u32>) -> Result<(), 
 ///   Genehmiger-Tabelle ohne Rückfallwert.
 /// - `peer` (`PeerCredentials`): Kernel-verbürgte Identität dieser Verbindung.
 /// - `tier` ([`PermissionTier`]): vom `PeerAuthorizer` zugeteilte Stufe.
+/// - `bridge`: Brücke zum persönlichen Assistenten, falls eingebaut.
+/// - `host_link`: Verbindung zum Sitzungs-Host. Jeder Peer bekommt sie; wer
+///   sie benutzen darf, entscheiden die Operationen.
+/// - `projects`: Projekte des Sitzungs-Hosts; nur der Besitzer erreicht sie.
 ///
 /// # Returns
 /// Einen frischen [`OpContext`] mit neuer [`SessionId`]/[`TurnId`].
@@ -779,9 +821,28 @@ fn web_context_for(
     approver: &Arc<dyn ApprovalActorResolver>,
     peer: PeerCredentials,
     tier: PermissionTier,
+    bridge: Option<Arc<dyn harw_web::assistant::BrowserAssistant>>,
+    host_link: Option<Arc<dyn SessionHostLink>>,
+    projects: Option<Arc<dyn harw_web::projects::BrowserProjects>>,
 ) -> OpContext {
+    let mut services = assembly.services().service_map(ServiceSurface::Web);
+    if let Some(bridge) = bridge {
+        services.insert(harw_web::assistant::AssistantHttp::new(bridge));
+    }
+    if let Some(host_link) = host_link {
+        services.insert(host_link);
+    }
+    if let Some(projects) = projects {
+        services.insert(harw_web::projects::ProjectsHttp::new(projects));
+    }
+    // Only the packaged service's own history; never a store in the harw home.
+    #[cfg(target_os = "linux")]
+    services.insert(harw_web::security::SecurityHistory::new(
+        harw_runtime::dod_watch::DodWatch::system_verdict_store(),
+        harw_runtime::dod_watch::checked_defense_audit,
+    ));
     web_op_context(
-        assembly.services().service_map(ServiceSurface::Web),
+        services,
         assembly.approval_store(),
         root_sandbox,
         approver,
@@ -884,8 +945,18 @@ mod tests {
             Arc::new(StaticUidApprovalActorMap::new(vec![]));
         let peer = PeerCredentials::new(1, 1, 1);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Owner);
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            peer,
+            PermissionTier::Owner,
+            None,
+            None,
+            None,
+        );
 
+        assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_none());
         assert!(ctx.service::<OperationRegistry>().is_some());
         assert_eq!(ctx.service::<PeerCredentials>(), Some(&peer));
         assert!(ctx.service::<Arc<dyn ApprovalActorResolver>>().is_some());
@@ -909,7 +980,16 @@ mod tests {
         ));
         let peer = PeerCredentials::new(1, 1000, 1000);
 
-        let ctx = web_context_for(&assembly, &root, &approver, peer, PermissionTier::Observer);
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            peer,
+            PermissionTier::Observer,
+            None,
+            None,
+            None,
+        );
 
         let permissions = ctx.sandbox().permissions();
         assert!(permissions.contains(Permission::ReadWorkspace));
@@ -921,6 +1001,32 @@ mod tests {
             .service::<Principal>()
             .ok_or(TestError::Missing("principal is registered"))?;
         assert_eq!(principal.tier(), PermissionTier::Observer);
+        Ok(())
+    }
+
+    /// Die Verbindung zum Sitzungs-Host erreicht die Operationen.
+    #[test]
+    fn test_web_context_for_passes_the_session_host_link_on() -> TestResult {
+        let (_home, _cwd, assembly) = test_assembly(false)?;
+        let (_root_dir, root) = test_root_sandbox()?;
+        let approver: Arc<dyn ApprovalActorResolver> =
+            Arc::new(StaticUidApprovalActorMap::new(vec![]));
+        let link: Arc<dyn SessionHostLink> = Arc::new(host_link::HostLink::with_socket(
+            PathBuf::from("/nonexistent/session.sock"),
+        ));
+
+        let ctx = web_context_for(
+            &assembly,
+            &root,
+            &approver,
+            PeerCredentials::new(1, 1000, 1000),
+            PermissionTier::Owner,
+            None,
+            Some(link),
+            None,
+        );
+
+        assert!(ctx.service::<Arc<dyn SessionHostLink>>().is_some());
         Ok(())
     }
 

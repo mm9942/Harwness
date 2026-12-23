@@ -22,10 +22,14 @@ internal const val ChatgptLinkFailedMessage =
 
 private const val MaxDetailLength = 200
 
-internal fun chatgptUnavailableMessage(availability: ChatgptLinkAvailability): String? = when (availability) {
+/** [text] resolves a resource in the app's language; its default is the English constant. */
+internal fun chatgptUnavailableMessage(
+    availability: ChatgptLinkAvailability,
+    text: (Int, String) -> String = { _, english -> english },
+): String? = when (availability) {
     ChatgptLinkAvailability.AVAILABLE -> null
-    ChatgptLinkAvailability.NOT_CONFIGURED -> ChatgptNotConfiguredMessage
-    ChatgptLinkAvailability.NOT_LINK_DEVICE -> ChatgptNotLinkDeviceMessage
+    ChatgptLinkAvailability.NOT_CONFIGURED -> text(R.string.l10n_connection_chatgpt_not_configured, ChatgptNotConfiguredMessage)
+    ChatgptLinkAvailability.NOT_LINK_DEVICE -> text(R.string.l10n_connection_chatgpt_not_link_device, ChatgptNotLinkDeviceMessage)
 }
 
 /**
@@ -33,12 +37,20 @@ internal fun chatgptUnavailableMessage(availability: ChatgptLinkAvailability): S
  * (SiwcFailure, MobileException details) are shown; the message of any other throwable
  * may embed OpenAI response bodies or tokens, so those map to fixed texts.
  */
-internal fun chatgptFailureMessage(operation: ChatgptOperation, error: Throwable): String {
+internal fun chatgptFailureMessage(
+    operation: ChatgptOperation,
+    error: Throwable,
+    text: (Int, String) -> String = { _, english -> english },
+): String {
     if (error is SiwcFailure) {
-        return error.message?.takeIf { it.isNotBlank() } ?: generic(operation)
+        return error.message?.takeIf { it.isNotBlank() } ?: generic(operation, text)
     }
-    if (error is MobileException.Disconnected) return "The connection was lost."
-    if (error is MobileException.Revoked) return "The server stopped authorizing this connection."
+    if (error is MobileException.Disconnected) {
+        return text(R.string.connection_status_connection_lost, "The connection was lost.")
+    }
+    if (error is MobileException.Revoked) {
+        return text(R.string.connection_status_authorization_stopped, "The server stopped authorizing this connection.")
+    }
     if (error is MobileException) {
         val detail = when (error) {
             is MobileException.InvalidIdentity -> error.detail
@@ -51,21 +63,21 @@ internal fun chatgptFailureMessage(operation: ChatgptOperation, error: Throwable
             is MobileException.Internal -> error.detail
             else -> null
         }
-        return detail?.trim()?.take(MaxDetailLength)?.takeIf { it.isNotBlank() } ?: generic(operation)
+        return detail?.trim()?.take(MaxDetailLength)?.takeIf { it.isNotBlank() } ?: generic(operation, text)
     }
     val network = operation == ChatgptOperation.Browser ||
         operation == ChatgptOperation.Validating ||
         operation == ChatgptOperation.Linking
-    if (network && error is IOException) return ChatgptReachOpenAiMessage
+    if (network && error is IOException) return text(R.string.l10n_connection_chatgpt_reach_openai, ChatgptReachOpenAiMessage)
     val parsing = operation == ChatgptOperation.Browser || operation == ChatgptOperation.Validating
     if (parsing && (error is JsonParseException || error is IllegalStateException || error is IllegalArgumentException)) {
-        return ChatgptUnreadableResponseMessage
+        return text(R.string.l10n_connection_chatgpt_unreadable, ChatgptUnreadableResponseMessage)
     }
-    return generic(operation)
+    return generic(operation, text)
 }
 
-private fun generic(operation: ChatgptOperation): String = when (operation) {
-    ChatgptOperation.Checking -> ChatgptCheckFailedMessage
-    ChatgptOperation.Unlinking -> ChatgptUnlinkFailedMessage
-    else -> ChatgptLinkFailedMessage
+private fun generic(operation: ChatgptOperation, text: (Int, String) -> String): String = when (operation) {
+    ChatgptOperation.Checking -> text(R.string.l10n_connection_chatgpt_check_failed, ChatgptCheckFailedMessage)
+    ChatgptOperation.Unlinking -> text(R.string.l10n_connection_chatgpt_unlink_failed, ChatgptUnlinkFailedMessage)
+    else -> text(R.string.l10n_connection_chatgpt_link_failed, ChatgptLinkFailedMessage)
 }

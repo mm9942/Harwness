@@ -1,0 +1,33 @@
+[package]
+name = "harw-sealed-files"
+description = "Sealing, client, transfer store and resumable transfer engine of Cloud Files v2"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harw-fsutil = { path = "../harw-fsutil" }
+harw-protocol = { path = "../harw-protocol" }
+harw-types = { path = "../harw-types" }
+harw-session-remote = { path = "../harw-session-remote", features = ["endpoint-credentials"] }
+blake3 = { workspace = true }
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# `zeroize`: the ciphers wipe their keys when dropped.
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4.3"
+rustix = { workspace = true, features = ["fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1.9.0"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

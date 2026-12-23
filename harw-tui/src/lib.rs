@@ -7,6 +7,8 @@
 //! runtime crates wired in by a future TUI renderer.
 
 #![forbid(unsafe_code)]
+// The futures of the onion client are deeply nested.
+#![recursion_limit = "256"]
 
 pub(crate) mod agent_monitor;
 pub(crate) mod agent_tree;
@@ -15,7 +17,13 @@ pub(crate) mod agent_tree_live;
 pub mod app;
 pub mod approval;
 pub mod approval_dialog;
+pub mod assistant_instruction;
 pub mod attach;
+#[cfg(feature = "onion-dod")]
+pub mod hosted_dod {
+    pub use crate::app::hosted_dod::detail_lines;
+    pub use crate::hosted::{DodFuture, HostedDodConnector, HostedDodSource};
+}
 // Runde 5, Teil F: Auswahlfenster für `ask_user`.
 pub(crate) mod ask_user_dialog;
 pub(crate) mod chat_scroll;
@@ -40,6 +48,7 @@ pub(crate) mod operation_feedback;
 pub(crate) mod dialog_frame;
 // PL-97 D5: Harw-DoD-Ansicht (`/dod view`) und DoD-Marke der Statuszeile.
 pub(crate) mod dod_view;
+pub mod endpoint;
 mod error;
 pub(crate) mod events;
 pub(crate) mod explorer_panel;
@@ -49,6 +58,7 @@ pub mod export;
 pub mod fixed_agent;
 pub(crate) mod frame_requester;
 pub mod gateway;
+pub mod hosted;
 // PL-97 C4b: fester Not-Aus (2× Ctrl+C) und seine Prozessbaum-Rückfallebene.
 pub(crate) mod hard_kill;
 pub(crate) mod help_overlay;
@@ -83,6 +93,7 @@ pub mod permissions_view;
 // Runde 5, Teil F: Plan-Freigabe (`plan.exit`), Plan-Vorschlag (`plan.enter`), `/plan …`.
 pub(crate) mod plan_dialog;
 pub(crate) mod process_tree;
+pub(crate) mod project_memory_view;
 // Runde 5, Teil P: Goal-Marke der Statuszeile und Goal-/Schritt-Verlaufszeilen.
 pub(crate) mod goal_marker;
 // PL-97 R1: Renderer der Reasoning-Zellen (Kopfzeile + Markdown-Körper).
@@ -101,10 +112,15 @@ pub(crate) mod spinner;
 pub(crate) mod status_line;
 pub(crate) mod style;
 pub(crate) mod sudo_dialog;
+pub mod terminal_choice;
 pub mod tools_command;
 pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;
 
+pub use app::access_prompt::AccessSource;
+pub use app::remote_workspace::{
+    RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner,
+};
 pub use app::{ChatApp, TuiError};
 pub use approval::{
     ApprovalDriver, ApprovalDriverError, ApprovalPrompt, ApprovalScope, ChildTurnDriver,
@@ -126,17 +142,25 @@ pub use input::{Invocation, classify_input};
 pub use model_picker::{
     ModelPickerOutcome, ModelPickerProvider, run_model_picker, run_model_picker_for,
 };
+pub use project_memory_view::{
+    Answer, LocalPlace, NotDone, ProjectSource, ReadFault, SourceFuture,
+};
 pub use registry::{
     CapabilitySet, CommandAction, CommandRegistry, DispatchContext, InvocationSurface,
     ShellCapability,
 };
 pub use relative_time::relative_time;
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub use runtime_root::run_tui_with_terminals;
 pub use runtime_root::{
-    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring,
-    run_tui,
+    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiClientSources, TuiResume, TuiRunOptions,
+    TuiSessionWiring, WorkDriverActivityFilter, WorkDriverLaunchPhase, WorkDriverLauncher, run_tui,
+    run_tui_with_sources, run_tui_with_work_driver,
 };
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
-pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
+pub use setup::{
+    SetupApp, SetupChoice, SetupOutcome, SetupStage, run_first_setup_for, run_setup, run_setup_for,
+};
 
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]

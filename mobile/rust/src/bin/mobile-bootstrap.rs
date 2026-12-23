@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,13 @@ use harw_mobile_ffi::{
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_types::{DeviceId, NodeId, PermissionTier, SessionId, TenantId};
 use rustix::fs::{Mode, OFlags};
-use rustix::process::{Pid, Signal, geteuid, kill_process};
+use rustix::process::geteuid;
 use tempfile::{Builder, NamedTempFile};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child as AsyncChild, Command as AsyncCommand};
+use tokio::process::Child as AsyncChild;
+
+#[path = "mobile-bootstrap/process.rs"]
+mod process;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SERVER_NODE: &str = "gateway-mobile";
@@ -233,43 +236,15 @@ async fn serve(args: Serve) -> Result<()> {
         ),
     )?;
 
-    let command = |bin: &Path| {
-        let mut command = AsyncCommand::new(bin);
-        command
-            .kill_on_drop(true)
-            .env_clear()
-            .env(
-                "PATH",
-                env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            )
-            .env("HOME", &user_home)
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .current_dir(&cwd)
-            .stdin(Stdio::null());
-        command
-    };
-    let mut hub = command(&auth_hub)
-        .arg("--config")
-        .arg(&hub_config)
-        .arg("--socket")
-        .arg(&socket)
-        .spawn()?;
+    let processes = process::FixtureProcesses::new(&user_home, &runtime_dir, &cwd);
+    let mut hub = processes.auth_hub(&auth_hub, &hub_config, &socket)?;
     let public_key = provision_identity(&socket, &mut hub, persistent.is_some()).await?;
 
     let (provider, mut fixture) = match real_provider {
         Some(provider) => (provider, None),
         None => {
             eprintln!("SMOKE MODE — using a deterministic local model fixture.");
-            let mut child = command(Path::new("python3"))
-                .args([
-                    "-u",
-                    "-c",
-                    include_str!("../../../scripts/smoke-provider.py"),
-                    SMOKE_MODEL,
-                    SMOKE_RESPONSE,
-                ])
-                .stdout(Stdio::piped())
-                .spawn()?;
+            let mut child = processes.smoke_provider()?;
             let stdout = child
                 .stdout
                 .take()
@@ -347,20 +322,12 @@ async fn serve(args: Serve) -> Result<()> {
     };
     let profile_path = args.state.join(PROFILE_FILE);
 
-    let mut gateway_command = command(&harw);
-    gateway_command
-        .arg("--home")
-        .arg(&home)
-        .args(["--profile", "default", "gateway"])
-        .arg(format!(
-            "--session-socket={}",
-            args.state.join("session.sock").display()
-        ))
-        .stderr(Stdio::piped());
-    if let Some(token) = provider.token {
-        gateway_command.env(PROVIDER_ENV, token);
-    }
-    let mut gateway = gateway_command.spawn()?;
+    let mut gateway = processes.gateway(
+        &harw,
+        &home,
+        &args.state.join("session.sock"),
+        provider.token,
+    )?;
     let stderr = gateway
         .stderr
         .take()
@@ -867,23 +834,10 @@ fn smoke_test(binaries: &Binaries) -> Result<()> {
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
-    let mut server = SmokeServer(
-        Command::new(env::current_exe()?)
-            .args(["serve", "--smoke", "--state"])
-            .arg(&state)
-            .arg("--enrollment")
-            .arg(&enrollment)
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--harw")
-            .arg(&binaries.harw)
-            .arg("--auth-hub")
-            .arg(&binaries.auth_hub)
-            .spawn()?,
-    );
+    let mut server = process::SmokeServer::start(&state, &enrollment, port, binaries)?;
     let profile_path = state.join(PROFILE_FILE);
     let profile = wait_for("gateway readiness", Duration::from_secs(60), || {
-        if let Some(exit) = server.0.try_wait()? {
+        if let Some(exit) = server.try_wait()? {
             return Err(format!("smoke gateway exited before readiness ({exit})").into());
         }
         if !profile_path.exists() {
@@ -1025,27 +979,6 @@ fn wait_for<T>(
             return Err(format!("timed out waiting for {description}").into());
         }
         thread::sleep(Duration::from_millis(100));
-    }
-}
-
-struct SmokeServer(Child);
-
-impl Drop for SmokeServer {
-    fn drop(&mut self) {
-        if let Ok(Some(_)) = self.0.try_wait() {
-            return;
-        }
-        if let Some(pid) = Pid::from_raw(self.0.id() as i32) {
-            let _ = kill_process(pid, Signal::TERM);
-        }
-        for _ in 0..30 {
-            if let Ok(Some(_)) = self.0.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 

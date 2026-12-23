@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="small_screen_file_fallback_name">Fichier</string>
+    <string name="small_screen_file_no_data">Le fournisseur de documents n\'a renvoyé aucune donnée.</string>
+    <string name="small_screen_file_over_limit">Le fichier dépasse la limite de taille.</string>
+    <string name="small_screen_file_cleanup_failed">Impossible de nettoyer le stockage privé des fichiers.</string>
+    <string name="small_screen_file_storage_unavailable">Le stockage privé des fichiers est indisponible.</string>
+    <string name="small_screen_file_name_too_long">Raccourcissez le nom du fichier à %1$d octets UTF-8 au maximum.</string>
+    <string name="small_screen_file_max_size">%1$d Mio maximum par fichier.</string>
+    <string name="small_screen_file_unreadable">Fichier illisible.</string>
+    <string name="small_screen_file_size_changed">La taille du fichier a changé.</string>
+    <string name="small_screen_media_no_reference">Image sans référence enregistrée</string>
+    <string name="small_screen_archive_images_checking">Vérification des images archivées …</string>
+    <string name="small_screen_archive_images_unconfirmed">Images archivées non confirmées · réessayer</string>
+    <string name="small_screen_archive_images_load">Charger les images de cette version</string>
+    <string name="small_screen_session_fallback">Session %1$s</string>
+    <string name="small_screen_select_session">Sélectionnez une session pour ouvrir le chat.</string>
+    <string name="small_screen_download_no_space">Espace libre insuffisant</string>
+    <string name="small_screen_download_unknown_model">Modèle inconnu</string>
+    <string name="small_screen_download_failed">Échec du téléchargement</string>
+    <string name="small_screen_download_service_failed">Impossible de démarrer le service de téléchargement.</string>
+    <string name="small_screen_fleet_hub">Fleet Hub</string>
+    <string name="small_screen_fleet_start_denied">Android a refusé le démarrage du service Fleet au premier plan.</string>
+    <string name="small_screen_fleet_publication_required">Démarrez la publication Fleet épinglée pour vérifier l\'autorisation du Worker.</string>
+    <string name="small_screen_fleet_role_changed">Le rôle Fleet a changé. Vérifiez à nouveau le Worker.</string>
+    <string name="small_screen_fleet_request_unavailable">Requête Fleet indisponible.</string>
+    <string name="small_screen_fleet_service_unavailable">Le service Fleet protégé est indisponible.</string>
+    <string name="small_screen_fleet_checking_authority">Vérification de l\'autorisation Fleet actuelle</string>
+</resources>

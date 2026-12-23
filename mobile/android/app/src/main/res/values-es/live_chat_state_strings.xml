@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_not_active">La sesión está desconectada.</string>
+    <string name="live_chat_no_manage">El servidor no permite gestionar sesiones.</string>
+    <string name="live_chat_no_control">Cambiar de modelo requiere el perfil completo.</string>
+    <string name="live_chat_reloading">Recargando la respuesta…</string>
+    <string name="live_chat_sync">Consultando el estado de la respuesta…</string>
+    <string name="live_chat_pending">Esperando autorización.</string>
+    <string name="live_chat_streaming">Recibiendo la respuesta…</string>
+    <string name="live_chat_generating">Preparando la respuesta. Aún no se ha recibido texto.</string>
+    <string name="live_chat_after_reply">Escribe ahora y envía al recibir la respuesta</string>
+    <string name="live_chat_compose">Mensaje para Harw</string>
+    <string name="live_chat_offline">Solo lectura hasta que se recupere la conexión</string>
+    <string name="live_chat_held">Escribe ahora y envía cuando la sesión quede libre</string>
+    <string name="live_chat_readonly">Solo lectura. El servidor no admite mensajes aquí.</string>
+    <string name="live_chat_on_device">En ejecución en este dispositivo</string>
+    <string name="live_chat_on_gateway">En ejecución en la pasarela</string>
+    <string name="live_chat_in_terminal">Abierta en la terminal</string>
+    <string name="live_chat_in_job">En uso por una tarea</string>
+    <string name="live_chat_busy">En uso</string>
+    <string name="live_chat_terminal_lock">Esta sesión está abierta en la terminal. No podrás enviar mensajes hasta que se libere allí.</string>
+    <string name="live_chat_job_lock">Una tarea está escribiendo en esta sesión. El envío está en pausa.</string>
+    <string name="live_chat_unknown_lock">La sesión está ocupada. El envío está en pausa.</string>
+    <string name="live_chat_local_running">Hay una respuesta en curso en este dispositivo.</string>
+    <string name="live_chat_gateway_running">Hay una respuesta en curso en la pasarela. Puedes seguirla.</string>
+    <string name="live_chat_readonly_banner">Esta sesión es de solo lectura.</string>
+</resources>

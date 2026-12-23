@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_edit_failed">Der Vorgang ist fehlgeschlagen.</string>
+    <string name="uia_edit_intro">Der UI-Agent ist dein Einstieg: Er nimmt deine Aufträge an und arbeitet im Arbeitsordner dieses Geräts. Hier kannst du Definitionen anlegen, bearbeiten und löschen. Die UIA für dieses Gerät wählst du unter Einstellungen &gt; Persönliche UIA &gt; Lokal. Eine neue Auswahl gilt ab der nächsten Antwort.</string>
+    <string name="uia_edit_existing">Vorhandene UI-Agenten</string>
+    <string name="uia_edit_empty">Noch keine UI-Agenten.</string>
+    <string name="uia_edit_active">Aktiv</string>
+    <string name="uia_edit_available">Vorhanden</string>
+    <string name="uia_edit_edit">Bearbeiten</string>
+    <string name="uia_edit_delete">Löschen</string>
+    <string name="uia_edit_new_title">Neuen UI-Agenten anlegen</string>
+    <string name="uia_edit_name">Name des UI-Agents (erforderlich)</string>
+    <string name="uia_edit_identity">Selbstbeschreibung (optional)</string>
+    <string name="uia_edit_identity_hint">Ohne Eingabe nennt die UIA ihren Namen und beschreibt ihre lokale Rolle.</string>
+    <string name="uia_edit_personality">Persönlichkeit</string>
+    <string name="uia_edit_personality_hint">Neutral ist die Standardpersönlichkeit.</string>
+    <string name="uia_edit_user_name">Wie soll dich der Agent ansprechen? (optional)</string>
+    <string name="uia_edit_context">Kontext für den Agenten (optional)</string>
+    <string name="uia_edit_secrets">Keine Passwörter, API-Schlüssel oder anderen Geheimnisse eintragen.</string>
+    <string name="uia_edit_preview">Vorschau anzeigen</string>
+    <string name="uia_edit_preview_title">Vorschau</string>
+    <string name="uia_edit_preview_create">Der Agent wird erstellt. Die für dieses Gerät gewählte UIA bleibt; ändern kannst du sie unter Einstellungen &gt; Persönliche UIA &gt; Lokal. Trage in den Kontext keine Geheimnisse ein.</string>
+    <string name="uia_edit_preview_save">Das ersetzt die gespeicherte Einrichtung. Chats und aktive Auswahl bleiben. Trage in den Kontext keine Geheimnisse ein.</string>
+    <string name="uia_edit_confirm_create">Vorschau bestätigen und UI-Agent erstellen</string>
+    <string name="uia_edit_confirm_save">Vorschau bestätigen und Änderungen speichern</string>
+    <string name="uia_edit_preview_close">Vorschau schließen</string>
+    <string name="uia_edit_created">„%1$s“ wurde erstellt. Auswählen kannst du sie unter Einstellungen &gt; Persönliche UIA &gt; Lokal.</string>
+    <string name="uia_edit_saved">„%1$s“ wurde gespeichert.</string>
+    <string name="uia_edit_deleted">„%1$s“ wurde gelöscht.</string>
+    <string name="uia_edit_title">UI-Agent bearbeiten</string>
+    <string name="uia_edit_hint">Änderungen gelten ab der nächsten Antwort. Chats und aktive Auswahl bleiben.</string>
+    <string name="uia_edit_reload">Aktuelle Fassung laden</string>
+    <string name="uia_edit_reload_hint">Das Laden ersetzt die Eingaben in diesem Formular.</string>
+    <string name="uia_edit_delete_title">UI-Agent löschen?</string>
+    <string name="uia_edit_delete_text">„%1$s“ wird von diesem Gerät entfernt.</string>
+    <string name="uia_edit_cancel">Abbrechen</string>
+    <string name="uia_edit_error_missing">Diesen UI-Agenten gibt es nicht mehr oder er ist nicht eindeutig.</string>
+    <string name="uia_edit_error_not_editable">Dieser UI-Agent lässt sich hier nicht bearbeiten, weil sein Text nicht mit diesem Formular erstellt wurde.</string>
+    <string name="uia_edit_error_changed">Dieser UI-Agent wurde inzwischen geändert. Es wurde nichts gespeichert.</string>
+    <string name="uia_edit_error_invalid">Eine Eingabe ist zu lang oder enthält ungültige Zeichen. Der Name darf höchstens 60 Zeichen haben.</string>
+    <string name="uia_edit_error_storage">Der UI-Agent konnte nicht gelesen oder gespeichert werden.</string>
+</resources>

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="l10n_connection_chatgpt_not_configured">This server is not set up for ChatGPT plan linking: its provider_link_device is not configured.</string>
+    <string name="l10n_connection_chatgpt_not_link_device">This phone is not this server’s ChatGPT link device (provider_link_device).</string>
+    <string name="l10n_connection_chatgpt_reach_openai">Harw could not reach OpenAI. Check this phone’s connection and try again.</string>
+    <string name="l10n_connection_chatgpt_unreadable">OpenAI returned a sign-in response Harw could not read. Start again from Harw.</string>
+    <string name="l10n_connection_chatgpt_check_failed">Harw could not check the ChatGPT account on this server.</string>
+    <string name="l10n_connection_chatgpt_unlink_failed">Harw could not confirm that the account was unlinked. Check the server’s account status.</string>
+    <string name="l10n_connection_chatgpt_link_failed">Harw could not finish linking ChatGPT. Check your browser and the server’s account status.</string>
+    <string name="l10n_connection_siwc_declined">ChatGPT sign-in or plan permission was declined.</string>
+    <string name="l10n_connection_siwc_scope_unconfirmed">OpenAI did not confirm the granted permissions.</string>
+    <string name="l10n_connection_siwc_plan_not_granted">ChatGPT plan permission was not granted.</string>
+    <string name="l10n_connection_siwc_bad_expiry">OpenAI returned an invalid credential expiry.</string>
+    <string name="l10n_connection_siwc_bad_credential_type">OpenAI returned an unsupported credential type.</string>
+    <string name="l10n_connection_siwc_other_account">OpenAI returned a different ChatGPT account than the one registered here.</string>
+    <string name="l10n_connection_siwc_timed_out">ChatGPT sign-in timed out. Start again from Harw.</string>
+    <string name="l10n_connection_siwc_exchange_failed">OpenAI could not complete the sign-in. Start again from Harw.</string>
+    <string name="l10n_connection_siwc_oversized">OpenAI returned an oversized response.</string>
+    <string name="l10n_connection_siwc_incomplete">OpenAI returned incomplete or invalid credentials.</string>
+    <string name="l10n_connection_siwc_id_token">OpenAI’s ID token could not be verified for this sign-in.</string>
+    <string name="l10n_connection_siwc_client_mismatch">OpenAI returned a different client registration than the one selected here.</string>
+    <string name="l10n_connection_siwc_registration_mismatch">OpenAI returned a different ChatGPT account registration than the one selected here.</string>
+    <string name="l10n_connection_siwc_saved_changed">The saved ChatGPT gateway sign-in changed. Start sign-in again.</string>
+    <string name="l10n_connection_siwc_callback_return">Return to Harw to finish linking your ChatGPT account.</string>
+    <string name="l10n_connection_siwc_callback_canceled">Sign-in was canceled. You can return to Harw.</string>
+    <string name="l10n_connection_siwc_callback_rejected">This request could not complete Harw sign-in.</string>
+    <string name="l10n_connection_onion_invalid_role">Invalid public Onion rollover role.</string>
+    <string name="l10n_connection_onion_role_unverifiable">The saved Onion rollover role cannot be verified.</string>
+    <string name="l10n_connection_onion_selection_changed">The selected server or device enrollment changed.</string>
+    <string name="l10n_connection_onion_other_role">This profile already has a different enrolled Onion rollover role.</string>
+    <string name="l10n_connection_onion_needs_recovery">An earlier Onion rollover enrollment requires recovery.</string>
+    <string name="l10n_connection_onion_recovery_service_changed">The saved recovery service changed.</string>
+    <string name="l10n_connection_onion_reviewed_service_changed">The reviewed recovery service changed.</string>
+    <string name="l10n_connection_onion_role_changed">The enrolled Onion rollover role changed.</string>
+    <string name="l10n_connection_onion_checkpoint_unavailable">The saved Onion rollover checkpoint is unavailable.</string>
+    <string name="l10n_connection_onion_role_ambiguous">The saved Onion rollover role is ambiguous.</string>
+    <string name="l10n_connection_onion_key_unavailable">The device checkpoint key is unavailable.</string>
+    <string name="l10n_connection_vpn_source_policy">The VPN keeps its selected app and DNS policy when the session source changes.</string>
+    <string name="l10n_connection_cloud_session">Cloud session</string>
+</resources>

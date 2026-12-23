@@ -32,8 +32,8 @@ use std::future::Future;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::UnixListener;
@@ -44,6 +44,15 @@ use crate::auth::PeerCred;
 use crate::error::HubError;
 use crate::service::HubService;
 use crate::systemd;
+
+#[allow(
+    dead_code,
+    reason = "shared with harw-sentinel; not every binary uses every method"
+)]
+#[path = "../../harw-dod/crates/harw-sentinel/src/log_gate.rs"]
+pub(crate) mod log_gate;
+
+use log_gate::{LogGate, LogStep};
 
 /// Mode of a socket the hub binds itself.
 pub const SOCKET_MODE: u32 = 0o660;
@@ -82,11 +91,6 @@ const CONNECTION_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// connections rather than queuing them, so the accept loop never wedges
 /// behind a burst of slow or stalled peers.
 const MAX_CONNECTIONS: usize = 256;
-
-/// Minimum gap between "connection limit reached" warnings, so a sustained
-/// flood of connections above [`MAX_CONNECTIONS`] logs at a bounded rate
-/// instead of once per rejected connection.
-const CONNECTION_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A bound `AF_UNIX` stream listener.
 #[derive(Debug)]
@@ -198,7 +202,12 @@ where
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut last_limit_log: Option<tokio::time::Instant> = None;
+    let mut accept_log = LogGate::new();
+    let mut credentials_log = LogGate::new();
+    let mut limit_log = LogGate::new();
+    // Shared by all connection tasks: one gate per connection would log every
+    // forced close.
+    let lifetime_log = Arc::new(Mutex::new(LogGate::new()));
     tokio::pin!(shutdown);
 
     loop {
@@ -206,6 +215,9 @@ where
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _addr)) => {
+                    if let Some(unlogged) = accept_log.recovered() {
+                        tracing::info!(unlogged, "accept works again");
+                    }
                     let peer = match stream.peer_cred() {
                         Ok(cred) => PeerCred {
                             uid: cred.uid(),
@@ -213,7 +225,16 @@ where
                             pid: cred.pid(),
                         },
                         Err(error) => {
-                            tracing::warn!(%error, "SO_PEERCRED unavailable; dropping connection");
+                            let step = credentials_log.hit(Instant::now());
+                            if step == LogStep::Quiet {
+                                tracing::debug!(%error, "SO_PEERCRED still unavailable; dropping connection");
+                            } else {
+                                tracing::warn!(
+                                    %error,
+                                    occurrences = step.occurrences(),
+                                    "SO_PEERCRED unavailable; dropping connection",
+                                );
+                            }
                             continue;
                         }
                     };
@@ -223,16 +244,19 @@ where
                     let permit = match Arc::clone(&connection_slots).try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
-                            let now = tokio::time::Instant::now();
-                            let should_log = last_limit_log
-                                .is_none_or(|previous| now.duration_since(previous) >= CONNECTION_LIMIT_LOG_INTERVAL);
-                            if should_log {
-                                last_limit_log = Some(now);
+                            let step = limit_log.hit(Instant::now());
+                            if step != LogStep::Quiet {
                                 tracing::warn!(
                                     max_connections = MAX_CONNECTIONS,
+                                    occurrences = step.occurrences(),
                                     "connection limit reached; dropping new connection",
                                 );
                             }
+                            tracing::debug!(
+                                uid = peer.uid,
+                                pid = peer.pid,
+                                "connection dropped at the connection limit",
+                            );
                             drop(stream);
                             continue;
                         }
@@ -240,6 +264,7 @@ where
                     tracing::debug!(uid = peer.uid, pid = peer.pid, "connection accepted");
                     let service = hub.for_connection(Some(peer));
                     let mut stop = stop_rx.clone();
+                    let lifetime_log = Arc::clone(&lifetime_log);
                     connections.spawn(async move {
                         let _permit = permit;
                         let connection = hyper::server::conn::http1::Builder::new()
@@ -267,19 +292,30 @@ where
                             }
                             Ok(Ok(())) => {}
                             Err(()) => {
-                                tracing::warn!(
-                                    uid = peer.uid,
-                                    pid = peer.pid,
-                                    max_lifetime_secs = CONNECTION_MAX_LIFETIME.as_secs(),
-                                    grace_secs = CONNECTION_CLOSE_GRACE.as_secs(),
-                                    "connection exceeded max lifetime; forced close after grace",
-                                );
+                                let step = lifetime_log
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .hit(Instant::now());
+                                if step != LogStep::Quiet {
+                                    tracing::warn!(
+                                        max_lifetime_secs = CONNECTION_MAX_LIFETIME.as_secs(),
+                                        grace_secs = CONNECTION_CLOSE_GRACE.as_secs(),
+                                        occurrences = step.occurrences(),
+                                        "connection exceeded max lifetime; forced close after grace",
+                                    );
+                                }
+                                tracing::debug!(uid = peer.uid, pid = peer.pid, "connection closed by force");
                             }
                         }
                     });
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "accept failed");
+                    let step = accept_log.hit(Instant::now());
+                    if step == LogStep::Quiet {
+                        tracing::debug!(%error, "accept still fails");
+                    } else {
+                        tracing::warn!(%error, occurrences = step.occurrences(), "accept failed");
+                    }
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
             },

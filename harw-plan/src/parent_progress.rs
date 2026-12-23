@@ -242,14 +242,15 @@ fn check_revision_capacity(revision: RevisionId, count: usize) -> PlanResult<()>
         .ok_or_else(|| invalid("Parent progress revision overflow"))?;
     Ok(())
 }
-pub(crate) fn reconcile(
+// Only the deterministic prefix is shared. Worker reconciliation below still
+// verifies all later receipts and the digest of the current, active plan.
+fn replay_admission(
     bootstrap: Option<&Plan>,
     history: &[PlanEvent],
-    receipts: &[ParentProgressReceipt],
     current: &Plan,
     admission: &ParentAdmission,
-    config: &PlanToolConfig,
-) -> PlanResult<ParentProgressView> {
+    mut before_event: impl FnMut(&Plan, &PlanEvent) -> PlanResult<()>,
+) -> PlanResult<Plan> {
     let mut replay = bootstrap
         .cloned()
         .ok_or_else(|| invalid("Parent progress requires complete bootstrap history"))?;
@@ -266,6 +267,7 @@ pub(crate) fn reconcile(
         if Some(event.revision.value()) != replay.revision.value().checked_add(1) {
             return Err(invalid("Missing admitted history"));
         }
+        before_event(&replay, event)?;
         crate::mutation::apply_mutation(&mut replay, &event.action, &event.actor, event.applied_at);
         replay.revision = event.revision;
         replay.updated_at = event.applied_at;
@@ -275,6 +277,99 @@ pub(crate) fn reconcile(
     {
         return Err(invalid("Admitted snapshot does not match history"));
     }
+    Ok(replay)
+}
+
+// Bound both the serialized prefix and mutations that replicate input (such
+// as one invalidation condition copied to many nodes). Never log plan text.
+struct ReviewBudget(usize);
+
+impl std::io::Write for ReviewBudget {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(data.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Plan review limit exceeded",
+            )
+        })?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn historical_plan(
+    bootstrap: Option<&Plan>,
+    history: &[PlanEvent],
+    committed: &[RevisionId],
+    current: &Plan,
+    admission: &ParentAdmission,
+    config: &PlanToolConfig,
+) -> PlanResult<Plan> {
+    const MAX_EVENTS: usize = 4096;
+    let initial = bootstrap.ok_or_else(|| invalid("Missing plan bootstrap"))?;
+    let prefix = usize::try_from(admission.revision.value())
+        .ok()
+        .filter(|len| *len > 0 && *len <= MAX_EVENTS)
+        .and_then(|len| history.get(..len))
+        .ok_or_else(|| invalid("Plan review history unavailable"))?;
+    if admission.parent_work_id.trim().is_empty()
+        || initial.revision != RevisionId::new(1)
+        || initial.tenant != current.tenant
+        || current.revision < admission.revision
+        || committed.binary_search(&admission.revision).is_err()
+        || history.last().map(|event| event.revision) != Some(current.revision)
+        || prefix.first().map(|event| event.revision) != Some(initial.revision)
+    {
+        return Err(invalid("Uncommitted or inconsistent plan review history"));
+    }
+    let first = prefix
+        .first()
+        .ok_or_else(|| invalid("Missing plan creation"))?;
+    crate::file_wal::validate_create(initial, first, &admission.plan_id, 1)?;
+    config.validate_plan(initial).map_err(PlanError::Config)?;
+    let mut budget = ReviewBudget(crate::file_wal::MAX_RECORD_BYTES);
+    serde_json::to_writer(&mut budget, &(initial, prefix))?;
+    let plan = replay_admission(bootstrap, prefix, current, admission, |plan, event| {
+        config.validate_plan(plan).map_err(PlanError::Config)?;
+        match &event.action {
+            PlanAction::Invalidate { ids, condition } => {
+                for _ in ids {
+                    serde_json::to_writer(&mut budget, condition)?;
+                }
+            }
+            PlanAction::Expand { parent, children } => {
+                for _ in children {
+                    serde_json::to_writer(&mut budget, parent)?;
+                }
+            }
+            PlanAction::Condense { superseded, .. } => {
+                for id in superseded {
+                    if let Some(node) = plan.nodes.iter().find(|node| &node.id == id) {
+                        serde_json::to_writer(&mut budget, &node.evidence)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    config.validate_plan(&plan).map_err(PlanError::Config)?;
+    serde_json::to_writer(ReviewBudget(crate::file_wal::MAX_RECORD_BYTES), &plan)?;
+    Ok(plan)
+}
+
+pub(crate) fn reconcile(
+    bootstrap: Option<&Plan>,
+    history: &[PlanEvent],
+    receipts: &[ParentProgressReceipt],
+    current: &Plan,
+    admission: &ParentAdmission,
+    config: &PlanToolConfig,
+) -> PlanResult<ParentProgressView> {
+    let mut replay = replay_admission(bootstrap, history, current, admission, |_, _| Ok(()))?;
     let admitted = replay.clone();
     let mut chain = None;
     let mut seen = BTreeSet::new();
@@ -494,6 +589,80 @@ mod tests {
         success(&store)
     }
     #[test]
+    fn archived_review_restores_exact_graph_without_accepting_later_edits() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = FilePlanStore::new(dir.path())?;
+        let request = fixture(&store)?;
+        let mut writer = crate::testing::base_node("writer");
+        writer.dependencies.push(request.node_id);
+        writer
+            .forbidden_scope
+            .push(PathOrSymbol::Path("private".into()));
+        writer.acceptance_criteria.push(Criterion {
+            description: "Deliver writer".into(),
+            verification: vec![VerificationStep::Artifact {
+                path: "src/writer.rs".into(),
+            }],
+        });
+        store.apply(PlanAction::AddNode { node: writer }, "runtime")?;
+        let approved = store.current()?;
+        let mut admission = ParentAdmission {
+            revision: approved.revision,
+            snapshot_digest: snapshot_digest(&approved)?,
+            ..request.admission
+        };
+        store.apply(
+            PlanAction::UpdateNode {
+                id: TaskId::new("writer"),
+                patch: NodePatch {
+                    objective: Some("changed".into()),
+                    ..NodePatch::default()
+                },
+            },
+            "runtime",
+        )?;
+        assert!(store.reconcile_parent_progress(&admission).is_err());
+        assert_eq!(
+            serde_json::to_vec(&store.admission_snapshot(&admission)?)?,
+            serde_json::to_vec(&approved)?
+        );
+        store.archive_plan(&approved.id, "runtime")?;
+        drop(store);
+        let reopened = FilePlanStore::new(dir.path())?;
+        assert!(reopened.current().is_err());
+        assert_eq!(
+            serde_json::to_vec(&reopened.admission_snapshot(&admission)?)?,
+            serde_json::to_vec(&approved)?
+        );
+        assert!(reopened.current().is_err());
+        admission.snapshot_digest = ContentDigest::of(b"wrong");
+        assert!(reopened.admission_snapshot(&admission).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn review_rejects_intermediate_batch_revision_even_with_its_digest() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = FilePlanStore::new(dir.path())?;
+        let mut admission = fixture(&store)?.admission;
+        let mut intermediate = store.current()?;
+        store.apply_batch(
+            &intermediate.id,
+            vec![PlanAction::Inspect, PlanAction::Inspect],
+            "runtime",
+            intermediate.revision,
+        )?;
+        let events = store.history(Some(intermediate.revision.next()))?;
+        let first = events.first().ok_or_else(|| invalid("Missing batch"))?;
+        intermediate.revision = first.revision;
+        intermediate.updated_at = first.applied_at;
+        admission.revision = intermediate.revision;
+        admission.snapshot_digest = snapshot_digest(&intermediate)?;
+        assert!(store.admission_snapshot(&admission).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn restart_replays_receipt_and_rejects_foreign_parent() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = FilePlanStore::new(dir.path())?;
@@ -612,6 +781,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn frozen_review_requires_durable_history_and_same_tenant() -> TestResult {
+        use crate::tenant_scope::ScopedPlanStore;
+        let temporary = InMemoryPlanStore::new();
+        let ephemeral = fixture(&temporary)?.admission;
+        assert!(temporary.admission_snapshot(&ephemeral).is_err());
+        let dir = tempfile::tempdir()?;
+        let store = FilePlanStore::new(dir.path())?;
+        let a = ScopedPlanStore::new(&store, Some(harw_types::TenantId::from_str("a")));
+        let b = ScopedPlanStore::new(&store, Some(harw_types::TenantId::from_str("b")));
+        let admission = fixture(&a)?.admission;
+        assert!(a.admission_snapshot(&admission).is_ok());
+        assert!(b.admission_snapshot(&admission).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn second_store_refreshes_receipts_and_missing_wal_blocks_replay() -> TestResult {
         let dir = tempfile::tempdir()?;
         let first = FilePlanStore::new(dir.path())?;
@@ -629,6 +814,7 @@ mod tests {
         drop(second);
         std::fs::remove_file(dir.path().join("plans/collection/history.jsonl"))?;
         let legacy = FilePlanStore::new(dir.path())?;
+        assert!(legacy.admission_snapshot(&request.admission).is_err());
         assert!(
             legacy
                 .reconcile_parent_progress(&request.admission)

@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use harw_authority::{AuthorityContext, Permission};
@@ -42,8 +43,8 @@ use crate::cycle_explorer::{
 };
 use crate::cycle_runtime::{CycleStepExecutor, InFlightStep, StepFailure, StepReconciliation};
 use crate::intent_cycle::{
-    CycleAdmission, CycleCheckpoint, CycleObservations, CycleProposal, EvidenceRecord,
-    EvidenceSourceKind, EvidenceTrust,
+    CYCLE_CHECKPOINT_SCHEMA, CycleAdmission, CycleCheckpoint, CycleObservations, CycleProposal,
+    CycleTerminal, EvidenceRecord, EvidenceSourceKind, EvidenceTrust,
 };
 
 /// Upper bound of acceptance checks per intent.
@@ -279,9 +280,9 @@ impl ExplorerCycleExecutor {
             .evidence
             .get(evidence_id)
             .ok_or_else(|| StepFailure::new("verify names unknown evidence"))?;
-        if record.source != EvidenceSourceKind::Repository {
+        if !is_repository_observation(evidence_id, record) {
             return Err(StepFailure::new(
-                "only repository evidence can be verified by the content verifier",
+                "the content verifier requires trusted repository observations",
             ));
         }
         // Only checks whose target resolves to exactly the evidence's file
@@ -406,18 +407,11 @@ fn judge(plan: &VerifyPlan, current: ContentDigest, text: &str) -> CycleObservat
     for (index, criterion, check) in &plan.checks {
         match check.evaluate(text) {
             Ok(()) => {
-                let id = format!("check:{index}:{current}");
-                let digest = ContentDigest::of(
-                    format!("harw-cycle-check\0{criterion}\0{current}").as_bytes(),
-                );
-                observations.evidence.push(EvidenceRecord {
-                    id: id.clone(),
-                    source: EvidenceSourceKind::Verification,
-                    locator: format!("check:{index}@{}", plan.locator),
-                    digest,
-                    trust: EvidenceTrust::Verified,
-                });
-                observations.criteria.insert(criterion.clone(), id);
+                let evidence = verified_check(*index, criterion, &plan.locator, current);
+                observations
+                    .criteria
+                    .insert(criterion.clone(), evidence.id.clone());
+                observations.evidence.push(evidence);
             }
             Err(reason) => {
                 observations.claims.insert(format!("unmet:{index}"), reason);
@@ -425,6 +419,77 @@ fn judge(plan: &VerifyPlan, current: ContentDigest, text: &str) -> CycleObservat
         }
     }
     observations
+}
+
+fn is_repository_observation(id: &str, record: &EvidenceRecord) -> bool {
+    record.id == id
+        && record.source == EvidenceSourceKind::Repository
+        && record.trust == EvidenceTrust::Observed
+}
+
+fn verified_check(
+    index: usize,
+    criterion: &str,
+    locator: &str,
+    observed: ContentDigest,
+) -> EvidenceRecord {
+    EvidenceRecord {
+        id: format!("check:{index}:{observed}"),
+        source: EvidenceSourceKind::Verification,
+        locator: format!("check:{index}@{locator}"),
+        digest: ContentDigest::of(format!("harw-cycle-check\0{criterion}\0{observed}").as_bytes()),
+        trust: EvidenceTrust::Verified,
+    }
+}
+
+impl crate::ReadOnlyCyclePlan {
+    /// Counts all approved criteria only when the trusted completion checkpoint
+    /// preserves their exact deterministic verification records and repository
+    /// observations. The caller authenticates the checkpoint's job and attempt.
+    #[must_use]
+    pub fn verified_criteria_at_completion(
+        &self,
+        checkpoint: &CycleCheckpoint,
+    ) -> Option<NonZeroU32> {
+        let intent = self.admission.intent();
+        if checkpoint.schema_version != CYCLE_CHECKPOINT_SCHEMA
+            || checkpoint.intent_id != intent.id
+            || checkpoint.intent_revision != intent.revision
+            || checkpoint.intent_digest != intent.digest
+            || !matches!(
+                checkpoint.last_decision.as_ref(),
+                Some(CycleProposal::Complete {})
+            )
+            || checkpoint.terminal != Some(CycleTerminal::CompletionProposed)
+            || checkpoint.criteria_met.len() != intent.acceptance.len()
+        {
+            return None;
+        }
+        self.checks.ensure_covers(&intent.acceptance).ok()?;
+        for (index, (criterion, check)) in self.checks.checks.iter().enumerate() {
+            if !self
+                .admission
+                .allowed_read_targets()
+                .contains(&check.target)
+            {
+                return None;
+            }
+            let locator = normalized(self.targets.path(&check.target)?);
+            let id = checkpoint.criteria_met.get(criterion)?;
+            let verified = checkpoint.evidence.get(id)?;
+            if id != &verified.id
+                || !checkpoint.evidence.iter().any(|(key, observation)| {
+                    is_repository_observation(key, observation)
+                        && observation.locator == locator
+                        && verified_check(index, criterion, &locator, observation.digest)
+                            == *verified
+                })
+            {
+                return None;
+            }
+        }
+        NonZeroU32::new(u32::try_from(self.checks.len()).ok()?)
+    }
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -579,6 +644,133 @@ mod tests {
         Ok((ws, executor, adm, state))
     }
 
+    fn completed_checkpoint() -> TestResult<(crate::ReadOnlyCyclePlan, CycleCheckpoint)> {
+        use crate::intent_cycle::{admit_cycle, apply_observations};
+
+        let spec = crate::ReadOnlyCycleSpec::new(
+            "Verify marker and absence of a placeholder".to_owned(),
+            BTreeMap::from([("lib".to_owned(), "src/lib.rs".to_owned())]),
+            BTreeMap::from([
+                ("has-marker".to_owned(), check("lib", &["marker"], &[])),
+                ("no-placeholder".to_owned(), check("lib", &[], &["todo!"])),
+            ]),
+            None,
+        );
+        let plan = spec.plan("intent-complete").map_err(ctx("fixture plan"))?;
+        let ws = Workspace::new()?;
+        let authority = ws.authority(&[Permission::ReadWorkspace])?;
+        let mut checkpoint = CycleCheckpoint::initial(&plan.admission, &authority, 1);
+        let text = "pub fn marker() {}";
+        observed(&mut checkpoint, text.as_bytes());
+        let target = "lib";
+        let observations = judge(
+            &VerifyPlan {
+                evidence_id: "cycle-v-0:lib".to_owned(),
+                locator: "src/lib.rs".to_owned(),
+                observed: ContentDigest::of(text.as_bytes()),
+                checks: plan
+                    .checks
+                    .for_target(target)
+                    .map(|(index, name, check)| (index, name.clone(), check.clone()))
+                    .collect(),
+            },
+            ContentDigest::of(text.as_bytes()),
+            text,
+        );
+        let admit = |state: &CycleCheckpoint, proposal| {
+            admit_cycle(&plan.admission, state, proposal)
+                .map_err(|error| TestError::Unexpected(format!("{error:?}")))
+        };
+        let apply = |state: &CycleCheckpoint,
+                     decision: &crate::intent_cycle::AdmittedCycle,
+                     observations| {
+            apply_observations(plan.admission.intent(), state, decision, observations)
+                .map_err(|error| TestError::Unexpected(format!("{error:?}")))
+        };
+        let verified = apply(&checkpoint, &admit(&checkpoint, verify())?, observations)?;
+        let completed = apply(
+            &verified,
+            &admit(&verified, CycleProposal::Complete {})?,
+            CycleObservations::default(),
+        )?;
+        Ok((plan, completed))
+    }
+
+    #[test]
+    fn completion_counts_exact_deterministic_evidence_without_rereading_files() -> TestResult {
+        let (plan, checkpoint) = completed_checkpoint()?;
+        assert_eq!(
+            plan.verified_criteria_at_completion(&checkpoint),
+            NonZeroU32::new(2)
+        );
+        let changes: [fn(&mut CycleCheckpoint); 6] = [
+            |state| state.schema_version += 1,
+            |state: &mut CycleCheckpoint| state.intent_id.push('x'),
+            |state: &mut CycleCheckpoint| state.intent_revision += 1,
+            |state: &mut CycleCheckpoint| state.intent_digest = ContentDigest::of(b"wrong intent"),
+            |state: &mut CycleCheckpoint| state.last_decision = Some(verify()),
+            |state: &mut CycleCheckpoint| state.terminal = None,
+        ];
+        for change in changes {
+            let mut changed = checkpoint.clone();
+            change(&mut changed);
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        }
+        let mut changed = checkpoint.clone();
+        let other_id = checkpoint
+            .criteria_met
+            .get("no-placeholder")
+            .ok_or(TestError::Missing("second criterion evidence"))?;
+        changed
+            .criteria_met
+            .insert("has-marker".to_owned(), other_id.clone());
+        assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_refuses_missing_or_misattributed_verification() -> TestResult {
+        let (plan, checkpoint) = completed_checkpoint()?;
+        let verified_id = checkpoint
+            .criteria_met
+            .get("has-marker")
+            .ok_or(TestError::Missing("first criterion evidence"))?;
+        let observation_id = "cycle-v-0:lib";
+        for id in [verified_id.as_str(), observation_id] {
+            let mut changed = checkpoint.clone();
+            changed.evidence.remove(id);
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+
+            let mut changed = checkpoint.clone();
+            let evidence = changed
+                .evidence
+                .get_mut(id)
+                .ok_or(TestError::Missing("evidence"))?;
+            evidence.trust = EvidenceTrust::Reported;
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+
+            let mut changed = checkpoint.clone();
+            let evidence = changed
+                .evidence
+                .get_mut(id)
+                .ok_or(TestError::Missing("evidence"))?;
+            evidence.locator.push_str(".other");
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+
+            let mut changed = checkpoint.clone();
+            let evidence = changed
+                .evidence
+                .get_mut(id)
+                .ok_or(TestError::Missing("evidence"))?;
+            evidence.digest = ContentDigest::of(b"different evidence");
+            assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        }
+        let mut changed = checkpoint;
+        changed.criteria_met.remove("no-placeholder");
+        assert!(plan.verified_criteria_at_completion(&changed).is_none());
+        Ok(())
+    }
+
     #[test]
     fn checks_are_validated_against_targets_and_intent() -> TestResult {
         let targets = ReadTargetMap::new([("lib", "src/lib.rs")]).map_err(ctx("map"))?;
@@ -726,13 +918,27 @@ mod tests {
                 .await
                 .is_err()
         );
-        if let Some(record) = state.evidence.get_mut("cycle-v-0:lib") {
-            record.source = EvidenceSourceKind::Tool;
-        }
         let (_ws2, mut executor, _, _) = fixture(
             content,
             BTreeMap::from([("has-marker".to_owned(), check("lib", &["marker"], &[]))]),
         )?;
+        let record = state
+            .evidence
+            .get_mut("cycle-v-0:lib")
+            .ok_or(TestError::Missing("repository observation"))?;
+        record.trust = EvidenceTrust::Reported;
+        assert!(
+            executor
+                .execute(&step(verify()), &adm, &state, &CancelToken::new())
+                .await
+                .is_err()
+        );
+        let record = state
+            .evidence
+            .get_mut("cycle-v-0:lib")
+            .ok_or(TestError::Missing("repository observation"))?;
+        record.trust = EvidenceTrust::Observed;
+        record.source = EvidenceSourceKind::Tool;
         assert!(
             executor
                 .execute(&step(verify()), &adm, &state, &CancelToken::new())

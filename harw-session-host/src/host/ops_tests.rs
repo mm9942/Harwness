@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harw_protocol::session_wire::{
@@ -13,14 +13,14 @@ use harw_protocol::session_wire::{
     ConfigSetParams, HelloAck, HelloParams, MANAGE_WIRE_MINOR, PageParams, ProjectsParams,
     SecretPutParams, SecretPutResult, StepUpCancelParams, StepUpConfirmParams, features,
 };
-use harw_protocol::{PortError, SessionPort};
+use harw_protocol::{ClientCaps, PortError, SessionPort};
 use harw_types::{PermissionTier, SessionId, TenantId};
 
 use super::{HostConfig, HostConnection, SessionHost};
 use crate::approvals::MemoryApprovals;
 use crate::driver::{
-    CancelSignal, DriverFuture, EventSink, ExecutionAdmission, Setting, TurnDriver, TurnInput,
-    TurnOutcome,
+    CancelSignal, DriverFuture, EventSink, ExecutionAdmission, SessionLimitsPatch, Setting,
+    TurnDriver, TurnInput, TurnOutcome,
 };
 use crate::error::HostError;
 use crate::identity::ClientIdentity;
@@ -145,6 +145,7 @@ fn unused<T: 'static>() -> DriverFuture<'static, T> {
 /// are scripted; every other method answers an error and counts the call.
 struct FakeOps {
     stepup: bool,
+    uia_enabled: AtomicBool,
     run: Mutex<OpsRun>,
     calls: AtomicUsize,
     runs: Mutex<Vec<(OpsCaller, Option<OpsSession>)>>,
@@ -155,6 +156,7 @@ impl FakeOps {
     fn new(stepup: bool, run: OpsRun) -> Arc<Self> {
         Arc::new(Self {
             stepup,
+            uia_enabled: AtomicBool::new(false),
             run: Mutex::new(run),
             calls: AtomicUsize::new(0),
             runs: Mutex::new(Vec::new()),
@@ -174,6 +176,16 @@ impl FakeOps {
 impl OpsPort for FakeOps {
     fn stepup_enabled(&self) -> bool {
         self.stepup
+    }
+
+    fn uia_stepup_enabled(&self, caller: &OpsCaller) -> bool {
+        assert!(!caller.uia_stepup);
+        self.uia_enabled.load(Ordering::SeqCst)
+            && caller
+                .identity
+                .device
+                .as_ref()
+                .is_some_and(|id| id.as_str() == "uia-phone")
     }
 
     fn commands_list(
@@ -272,6 +284,10 @@ fn tenant() -> TestResult<TenantId> {
 }
 
 fn fixture() -> TestResult<Fixture> {
+    fixture_with_share(ShareMode::Continue, PermissionTier::Operator)
+}
+
+fn fixture_with_share(mode: ShareMode, listener_tier: PermissionTier) -> TestResult<Fixture> {
     let state = tempfile::tempdir()?;
     let profile = tempfile::tempdir()?;
     let tenant = tenant()?;
@@ -288,10 +304,10 @@ fn fixture() -> TestResult<Fixture> {
         crate::tool_host::ToolHost::disabled(),
         ProfileShare {
             settings: ShareSettings {
-                mode: ShareMode::Continue,
+                mode,
                 tenant: tenant.clone(),
                 legacy_rows: 100,
-                listener_tier: PermissionTier::Operator,
+                listener_tier,
             },
             index: Arc::clone(&index) as Arc<dyn ProfileIndex>,
         },
@@ -352,8 +368,12 @@ fn done(text: &str) -> OpsRun {
 }
 
 fn stop_run() -> OpsRun {
+    session_run(SessionAction::Interrupt)
+}
+
+fn session_run(action: SessionAction) -> OpsRun {
     OpsRun::Session {
-        action: SessionAction::Interrupt,
+        action,
         result: CommandRunResult {
             ok: true,
             text: "stopped".into(),
@@ -542,6 +562,229 @@ async fn stepup_feature_requires_stepup_enabled() -> TestResult {
     Ok(())
 }
 
+fn remote_peer(
+    tenant: &TenantId,
+    device: &str,
+    tier: PermissionTier,
+) -> TestResult<ClientIdentity> {
+    use harw_types::{
+        ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, Principal, PrincipalKind,
+        TrustZone,
+    };
+    let mut peer = scoped(1, tier, tenant);
+    let id = format!("device:{device}");
+    peer.principal = Principal::trusted_ingress(
+        PrincipalKind::Human,
+        id.clone(),
+        IngressSurface::Gateway,
+        tier,
+    );
+    peer.actor = ApprovalActor::Operator { id };
+    peer.device = Some(DeviceId::try_from_str(device)?);
+    peer.zone = TrustZone::Remote;
+    peer.strength = AuthStrength::MutualTls;
+    peer.authenticated_node = Some(NodeId::try_from_str("uia-node")?);
+    peer.authenticated_key_fingerprint = Some([7; 32]);
+    Ok(peer)
+}
+
+fn uia_hello() -> HelloParams {
+    HelloParams {
+        client_label: "uia-phone".into(),
+        wire_minor: MANAGE_WIRE_MINOR,
+        features: vec![
+            features::MANAGE.into(),
+            features::STEPUP.into(),
+            features::UIA_MODELS_STEPUP_V1.into(),
+        ],
+        requested_caps: Some(ClientCaps::ALL),
+    }
+}
+
+#[tokio::test]
+async fn uia_stepup_is_separate_from_global_writes_and_rechecked() -> TestResult {
+    use harw_protocol::session_wire::WireSecret;
+
+    let fx = fixture_with_share(ShareMode::Continue, PermissionTier::Maintainer)?;
+    let ops = FakeOps::new(false, done("ok"));
+    ops.uia_enabled.store(true, Ordering::SeqCst);
+    fx.install(&ops)?;
+    let owner = || remote_peer(&fx.tenant, "uia-phone", PermissionTier::Owner);
+    let request = || CommandRunParams {
+        line: "/models set uia p/m".into(),
+        ..run_params(None)
+    };
+    let confirm = || StepUpConfirmParams {
+        stepup_id: "id".into(),
+        hash: "00".repeat(32),
+    };
+
+    // An older app on the allowed device never gets implicit access.
+    let (legacy, ack) = hello(&fx.host, owner()?, MANAGE_WIRE_MINOR).await?;
+    assert!(!has(&ack, features::STEPUP));
+    assert!(!has(&ack, features::UIA_MODELS_STEPUP_V1));
+    legacy.command_run(request()).await?;
+    assert!(matches!(
+        legacy.stepup_confirm(confirm()).await,
+        Err(PortError::Denied(_))
+    ));
+    assert_eq!(ops.count(), 1);
+    assert!(
+        !ops.runs.lock().map_err(|_| "runs poisoned")?[0]
+            .0
+            .uia_stepup
+    );
+
+    let conn = fx.host.connect(owner()?)?;
+    let ack = conn.hello(uia_hello()).await?;
+    assert!(ack.supports_uia_models_stepup());
+    assert!(!has(&ack, features::STEPUP));
+    assert!(!ack.granted.gateway_admin);
+    conn.command_run(request()).await?;
+    assert!(
+        ops.runs.lock().map_err(|_| "runs poisoned")?[1]
+            .0
+            .uia_stepup
+    );
+
+    let set = conn
+        .config_set(ConfigSetParams {
+            key: "ui.theme".into(),
+            value: "dark".into(),
+            client_msg_id: "set".into(),
+        })
+        .await;
+    let reset = conn
+        .config_reset(ConfigResetParams {
+            key: "ui.theme".into(),
+            client_msg_id: "reset".into(),
+        })
+        .await;
+    let secret = conn
+        .secret_put(SecretPutParams {
+            name: "test".into(),
+            for_provider: "test".into(),
+            value: WireSecret::new("test".into()),
+        })
+        .await;
+    assert!(matches!(set, Err(PortError::Denied(_))));
+    assert!(matches!(reset, Err(PortError::Denied(_))));
+    assert!(matches!(secret, Err(PortError::Denied(_))));
+    assert_eq!(ops.count(), 2, "no general write reached the backend");
+
+    // The counting fake rejects unknown challenges, but both decisions reach it.
+    assert!(conn.stepup_confirm(confirm()).await.is_err());
+    assert!(
+        conn.stepup_cancel(StepUpCancelParams {
+            stepup_id: "id".into()
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(ops.count(), 4);
+    ops.uia_enabled.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        conn.stepup_confirm(confirm()).await,
+        Err(PortError::Denied(_))
+    ));
+    assert_eq!(
+        ops.count(),
+        4,
+        "revocation must stop confirmation at admission"
+    );
+    conn.command_run(request()).await?;
+    assert!(
+        !ops.runs.lock().map_err(|_| "runs poisoned")?[2]
+            .0
+            .uia_stepup
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn uia_stepup_requires_current_peer_share_and_requested_caps() -> TestResult {
+    let fx = fixture_with_share(ShareMode::Continue, PermissionTier::Maintainer)?;
+    let ops = FakeOps::new(false, done("ok"));
+    fx.install(&ops)?;
+    let owner = || remote_peer(&fx.tenant, "uia-phone", PermissionTier::Owner);
+
+    // A grant enabled after hello must wait for a new connection.
+    let disabled = fx.host.connect(owner()?)?;
+    assert!(!has(
+        &disabled.hello(uia_hello()).await?,
+        features::UIA_MODELS_STEPUP_V1
+    ));
+    ops.uia_enabled.store(true, Ordering::SeqCst);
+    disabled.command_run(run_params(None)).await?;
+    assert!(
+        !ops.runs.lock().map_err(|_| "runs poisoned")?[0]
+            .0
+            .uia_stepup
+    );
+
+    let mut unpinned = owner()?;
+    unpinned.authenticated_key_fingerprint = None;
+    for peer in [
+        remote_peer(&fx.tenant, "other-phone", PermissionTier::Owner)?,
+        remote_peer(&fx.tenant, "uia-phone", PermissionTier::Maintainer)?,
+        remote_peer(
+            &TenantId::try_from_str("other")?,
+            "uia-phone",
+            PermissionTier::Owner,
+        )?,
+        scoped(1, PermissionTier::Owner, &fx.tenant),
+        unpinned,
+    ] {
+        let ack = fx.host.connect(peer)?.hello(uia_hello()).await?;
+        assert!(!has(&ack, features::UIA_MODELS_STEPUP_V1));
+        assert!(!has(&ack, features::STEPUP));
+    }
+    for params in [
+        HelloParams {
+            wire_minor: MANAGE_WIRE_MINOR - 1,
+            ..uia_hello()
+        },
+        HelloParams {
+            features: vec![features::UIA_MODELS_STEPUP_V1.into()],
+            ..uia_hello()
+        },
+        HelloParams {
+            requested_caps: Some(ClientCaps::OPERATE),
+            ..uia_hello()
+        },
+        HelloParams {
+            requested_caps: Some(ClientCaps {
+                approve: false,
+                ..ClientCaps::ALL
+            }),
+            ..uia_hello()
+        },
+        HelloParams {
+            requested_caps: Some(ClientCaps {
+                observe: false,
+                ..ClientCaps::ALL
+            }),
+            ..uia_hello()
+        },
+    ] {
+        let ack = fx.host.connect(owner()?)?.hello(params).await?;
+        assert!(!has(&ack, features::UIA_MODELS_STEPUP_V1));
+    }
+    for restricted in [
+        fixture()?,
+        fixture_with_share(ShareMode::Read, PermissionTier::Maintainer)?,
+    ] {
+        restricted.install(&ops)?;
+        let ack = restricted
+            .host
+            .connect(owner()?)?
+            .hello(uia_hello())
+            .await?;
+        assert!(!has(&ack, features::UIA_MODELS_STEPUP_V1));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn install_ops_twice_is_refused() -> TestResult {
     let fx = fixture()?;
@@ -577,5 +820,72 @@ async fn drop_calls_connection_closed() -> TestResult {
     drop(connection);
     let closed = ops.closed.lock().map_err(|_| "closed poisoned")?;
     assert_eq!(closed.as_slice(), [label]);
+    Ok(())
+}
+
+/// Compaction and limits answer for themselves, check their own capability
+/// and leave no lease behind (the driver of this fixture knows neither).
+#[tokio::test]
+async fn compaction_and_limits_check_their_own_capability() -> TestResult {
+    let actions = [
+        (SessionAction::Compact, PermissionTier::Operator),
+        (SessionAction::ShowBudget, PermissionTier::Observer),
+        (
+            SessionAction::SetBudget(SessionLimitsPatch::default()),
+            PermissionTier::Maintainer,
+        ),
+        (SessionAction::ResetBudget, PermissionTier::Maintainer),
+    ];
+    for (action, needed) in actions {
+        let fx = fixture_with_share(ShareMode::Continue, PermissionTier::Maintainer)?;
+        let ops = FakeOps::new(true, session_run(action.clone()));
+        fx.install(&ops)?;
+        let id = fx.add_row("titel")?;
+        let (owner, _ack) = hello(
+            &fx.host,
+            scoped(1, PermissionTier::Maintainer, &fx.tenant),
+            MANAGE_WIRE_MINOR,
+        )
+        .await?;
+        let refused = owner.command_run(run_params(Some(&id))).await?;
+        assert_eq!(
+            refused.reason_code.as_deref(),
+            Some(harw_protocol::session_wire::refusal_codes::SESSION_NOT_HOSTED)
+        );
+        owner.adopt(id.clone()).await?;
+
+        for tier in [
+            PermissionTier::Observer,
+            PermissionTier::Operator,
+            PermissionTier::Maintainer,
+        ] {
+            let (caller, _ack) = hello(
+                &fx.host,
+                scoped(2, tier, &fx.tenant),
+                MANAGE_WIRE_MINOR,
+            )
+            .await?;
+            let result = caller.command_run(run_params(Some(&id))).await;
+            if tier >= needed {
+                let result = result?;
+                assert_ne!(result.text, "stopped", "{action:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(PortError::Denied(_))),
+                    "{action:?} at {tier:?}: {result:?}"
+                );
+            }
+        }
+
+        let slot = fx.host.inner.loaded_slot(&id).ok_or("no slot")?;
+        for _ in 0..200 {
+            if !slot.lock()?.arbiter.is_running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = slot.lock()?;
+        assert!(!state.arbiter.is_running() && state.lease.is_none());
+    }
     Ok(())
 }

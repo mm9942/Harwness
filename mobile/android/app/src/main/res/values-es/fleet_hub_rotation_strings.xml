@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fleet_rotation_title">Dirección del hub</string>
+    <string name="fleet_rotation_explain_key">Para que este hub pueda cambiar de dirección sin volver a vincular sus Workers, hay que introducir la clave de dirección una vez en cada Worker y en el hub anterior. Se copia junto con los datos de registro.</string>
+    <string name="fleet_rotation_set_up_key">Configurar la clave de dirección</string>
+    <string name="fleet_rotation_key_ready">La clave de dirección está configurada en este dispositivo</string>
+    <string name="fleet_rotation_error_key">No se ha podido configurar la clave de dirección</string>
+    <string name="fleet_rotation_generation">Generación de dirección %1$s</string>
+    <string name="fleet_rotation_phase_current">No hay ningún cambio de dirección en curso</string>
+    <string name="fleet_rotation_phase_preparing">Los Workers están comprobando la nueva dirección</string>
+    <string name="fleet_rotation_phase_ready">La nueva dirección está lista para usarse</string>
+    <string name="fleet_rotation_phase_committed">El cambio está guardado. La nueva dirección está tomando el relevo</string>
+    <string name="fleet_rotation_phase_draining">La nueva dirección está en uso. La anterior se está cerrando</string>
+    <string name="fleet_rotation_peers">%1$s de %2$s equipos listos</string>
+    <string name="fleet_rotation_peers_unknown">Equipos listos: aún no se sabe</string>
+    <string name="fleet_rotation_expires">Cambio posible hasta el %1$s</string>
+    <string name="fleet_rotation_drain">La dirección anterior se cerrará como muy tarde: %1$s</string>
+    <string name="fleet_rotation_candidate">Nueva generación de dirección %1$s</string>
+    <string name="fleet_rotation_change_id">ID del cambio: %1$s</string>
+    <string name="fleet_rotation_prepare">Preparar nueva dirección</string>
+    <string name="fleet_rotation_commit">Cambiar</string>
+    <string name="fleet_rotation_abort">Descartar</string>
+    <string name="fleet_rotation_prepare_details">Este hub crea una segunda dirección y la ofrece a cada Worker, al hub anterior y a los demás hubs. La dirección actual sigue en uso.</string>
+    <string name="fleet_rotation_commit_details">Este hub cambia a la nueva dirección. La anterior se cierra tras unos 10 minutos y no se puede volver a usar.</string>
+    <string name="fleet_rotation_abort_details">La nueva dirección se cierra y no se vuelve a usar nunca. La dirección actual sigue en uso.</string>
+</resources>

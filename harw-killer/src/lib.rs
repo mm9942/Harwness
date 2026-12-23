@@ -90,6 +90,8 @@ struct Report<'a> {
     targets: Vec<&'a Process>,
     // Empty for previews, otherwise one result per selected process.
     results: Vec<Outcome>,
+    // Requested selectors without a target, each with its reason.
+    skipped: &'a [types::Skipped],
 }
 // Escape terminal controls while borrowing ordinary strings unchanged.
 fn visible(text: &str) -> Cow<'_, str> {
@@ -174,7 +176,12 @@ fn execute(plan: &Plan<Approved>, cli: &Cli, helper: &HelperInvocation) -> Vec<O
     outcomes
 }
 // Serialize CLI data separately from structured diagnostic stderr.
-fn report(plan: &[types::Target], cli: &Cli, outcomes: Vec<Outcome>) -> Result<()> {
+fn report(
+    plan: &[types::Target],
+    skipped: &[types::Skipped],
+    cli: &Cli,
+    outcomes: Vec<Outcome>,
+) -> Result<()> {
     let mut out = io::stdout().lock();
     if cli.json {
         serde_json::to_writer_pretty(
@@ -184,6 +191,7 @@ fn report(plan: &[types::Target], cli: &Cli, outcomes: Vec<Outcome>) -> Result<(
                 dry_run: cli.dry_run,
                 targets: plan.iter().map(|t| &t.process).collect(),
                 results: outcomes,
+                skipped,
             },
         )?;
         writeln!(out)?;
@@ -201,9 +209,30 @@ fn report(plan: &[types::Target], cli: &Cli, outcomes: Vec<Outcome>) -> Result<(
                     .unwrap_or_default()
             )?;
         }
+        for entry in skipped {
+            let selector = match (entry.pid, entry.name.as_deref()) {
+                (Some(pid), Some(name)) => format!("{pid} ({})", visible(name)),
+                (Some(pid), None) => pid.to_string(),
+                (None, name) => visible(name.unwrap_or_default()).into_owned(),
+            };
+            writeln!(out, "{selector}: skipped, {:?}", entry.reason)?;
+        }
     }
     out.flush()?;
     Ok(())
+}
+// A requested process that was left alone; an idle name or a prior exit is no failure.
+fn unhandled(cli: &Cli, entry: &types::Skipped) -> bool {
+    match entry.reason {
+        types::SkipReason::NotFound | types::SkipReason::UidMismatch => {
+            entry.pid.is_some_and(|pid| cli.pid.contains(&pid))
+        }
+        types::SkipReason::AlreadyExited => false,
+        types::SkipReason::Protected
+        | types::SkipReason::IdentityChanged
+        | types::SkipReason::UnreadableName
+        | types::SkipReason::NotExpected => true,
+    }
 }
 // Manage regular CLI and the narrowly scoped privileged helper protocol.
 fn run(cli: &Cli, helper: &HelperInvocation) -> Result<u8> {
@@ -215,21 +244,22 @@ fn run(cli: &Cli, helper: &HelperInvocation) -> Result<u8> {
         writeln!(out)?;
         return Ok(code);
     }
-    let plan = Plan::new(process::select(cli)?);
+    let process::Candidates { targets, skipped } = process::select_reported(cli)?;
+    let plan = Plan::new(targets);
     tracing::info!(
         count = plan.targets().len(),
         dry_run = cli.dry_run,
         "selection complete"
     );
     if plan.targets().is_empty() {
-        report(plan.targets(), cli, Vec::new())?;
+        report(plan.targets(), &skipped, cli, Vec::new())?;
         return Ok(2);
     }
     if !cli.json {
         preview(plan.targets())?;
     }
     if cli.dry_run {
-        report(plan.targets(), cli, Vec::new())?;
+        report(plan.targets(), &skipped, cli, Vec::new())?;
         return Ok(0);
     }
     // JSON termination needs explicit intent so the selected targets never stay hidden behind a prompt.
@@ -244,8 +274,10 @@ fn run(cli: &Cli, helper: &HelperInvocation) -> Result<u8> {
     }
     let plan = plan.approve();
     let outcomes = execute(&plan, cli, helper);
-    let code = u8::from(!outcomes.iter().all(Outcome::success));
-    report(plan.targets(), cli, outcomes)?;
+    let code = u8::from(
+        !outcomes.iter().all(Outcome::success) || skipped.iter().any(|entry| unhandled(cli, entry)),
+    );
+    report(plan.targets(), &skipped, cli, outcomes)?;
     Ok(code)
 }
 /// Parse `args`, initialize diagnostics and run the complete `killer` CLI.
@@ -256,7 +288,8 @@ fn run(cli: &Cli, helper: &HelperInvocation) -> Result<u8> {
 ///
 /// # Returns
 /// The documented exit semantics: 0 success (or dry-run preview, `--help`,
-/// `--version`), 1 failure or unsuccessful target, 2 no target selected or
+/// `--version`), 1 failure, unsuccessful target or unhandled requested process,
+/// 2 no target selected or
 /// invalid arguments (clap usage error), 3 cancelled by the user.
 ///
 /// # Diagnostics

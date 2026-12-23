@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_inbox_unread">Sin leer · %1$s</string>
+    <string name="uia_inbox_unconfirmed">Estado de lectura sin confirmar. Actualiza para comprobarlo.</string>
+    <string name="uia_inbox_denied">Este dispositivo no puede consultar el estado de lectura.</string>
+    <string name="uia_inbox_unsupported">Este servidor no admite el estado de lectura.</string>
+    <string name="uia_inbox_unknown">Estado de lectura no disponible o desactualizado.</string>
+    <string name="uia_inbox_refresh">Actualizar estado de lectura</string>
+    <string name="uia_inbox_loading">Comprobando estado de lectura…</string>
+    <string name="uia_inbox_mark">Marcar como leído</string>
+    <string name="uia_inbox_confirm">¿Marcar como leídos los mensajes de %1$s en %2$s hasta el último de esta página, incluidos los anteriores y los mostrados parcialmente?</string>
+</resources>

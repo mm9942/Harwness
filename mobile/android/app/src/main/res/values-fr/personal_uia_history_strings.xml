@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_history_partial">Seul le début du message est disponible. Vous ne pouvez pas charger la suite dans cet historique.</string>
+    <string name="personal_uia_history_partial_with_older">Seul le début du message est disponible ici. Lire les messages précédents ne permet pas de voir la suite.</string>
+    <string name="personal_uia_history_more_available">Voici le début du message. Vous pouvez lire la suite plus bas.</string>
+    <string name="personal_uia_history_read_more">Lire la suite</string>
+    <string name="personal_uia_history_reopen_part">Revoir la dernière section</string>
+    <string name="personal_uia_history_continuation">%1$s · Suite</string>
+    <string name="personal_uia_history_section">Section %1$d</string>
+    <string name="personal_uia_history_part_loading">Chargement de la section suivante…</string>
+    <string name="personal_uia_history_part_failed">Impossible de vérifier la section suivante. Rouvrez la conversation pour reprendre depuis le début.</string>
+    <string name="personal_uia_history_part_unavailable">La suite du message n’est pas disponible ici.</string>
+    <string name="personal_uia_history_end">Fin du message</string>
+    <string name="personal_uia_history_return">Retour à la conversation</string>
+    <string name="personal_uia_history_expired">Cette page a expiré. Rouvrez la conversation pour charger la suite ou les messages précédents.</string>
+</resources>

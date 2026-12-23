@@ -45,10 +45,156 @@ Semantic Versioning within the 0.x pre-release range.
 - An explicit orchestrator root (`--agent root-orchestrator`) mounts
   `delegate_wave`.
 
-## [0.10.0] — Upcoming
+## [0.11.0] — Upcoming
 
-PRs #154–#157 have merged into `dev`; these notes describe upcoming changes
-since published v0.9.1, not a published 0.10.0 release.
+The PR #180 development version includes the changes from the unreleased
+0.10.0 milestone. [Integrated acceptance](docs/planning/pr180-persistent-uia/20a-acceptance.md)
+and release approval are pending.
+
+### Added
+
+- Persistent personal assistants with a shared conversation across clients,
+  device-specific grants, pause and handover controls, and independent
+  background work.
+- Further named conversations with the same assistant, next to the main one,
+  in the terminal, the web page and the Android app.
+- Suggestions under a message, for example for a note, a reminder or a plan.
+  They do nothing until you confirm them.
+- Reviewed notebook, memory, learning and outreach controls in the CLI,
+  Android app and web client.
+- Reminders, page checks, research over several sources, watches and a daily
+  look back. The look back and decisions after a watched event are off by
+  default.
+- Tools in the assistant's conversation, such as web pages, other chats and
+  approved files or commands on your hosts. Each class is off until you
+  [switch it on](docs/setup/personal-uia-chat.md#werkzeuge-im-gespräch) (guide
+  in German).
+- `harw uia local` for conversations that are kept on this device or not
+  stored at all, and an optional encrypted offline copy of the newest
+  messages. The mode `private` needs a build with the local model engine.
+- `harw uia team` for shared plans, comparisons and bounded requests between
+  assistants, `harw uia budget` for a shared daily limit on background work
+  and `harw uia policy` for the limits of one assistant.
+- `harw uia lifecycle backup` and `restore` for one encrypted backup file of
+  a paused assistant.
+- Projects with their own memory, in the terminal and the Android app. You
+  choose this when you create a project; existing projects are not converted.
+- `harw device add` and `join` connect a new phone or computer, and
+  `harw device approve` answers access requests. A device role can have an
+  end. See [Devices](docs/cli.md#devices-harw-device).
+- `harw diagnose` shows where a hanging chat is stuck, after you allow access
+  to the endpoint.
+- Temporary rights for a running agent: `/agent grants` lists them and
+  `/agent revoke` takes them back.
+- `harw features` lists the optional capabilities of the installed build.
+- Server files in the Android app: read, edit, upload, copy, delete and
+  restore from the trash, with encrypted transfers that can be resumed.
+  Sharing gives reading only; writing is a separate right. See
+  [Cloud Files](mobile/CLOUD-FILES.md).
+- Android app: a terminal with tabs, a temporary chat without history, an
+  optional VPN with rules per app (Android 10 or later) and a notice when the
+  server is older than the app.
+- An assistant page in `harw web`. The security page there now lists open
+  permission requests, and the local owner can decide them.
+- Supervised Onion endpoint changes with signed recipient confirmations
+  and separate recovery procedures for client and internal traffic.
+- Encrypted [backups of fixed Onion addresses](docs/guides/fixed-onion-backups.md)
+  with separately kept local keys.
+- DoD incident and question views with independent answer authority and
+  optional, per-device Firebase wake notifications.
+- `harw dod assistant` assigns security findings to a personal assistant. It
+  can explain and recommend, but it cannot approve or carry out containment.
+  See [Assignments](docs/setup/dod-assistant.md).
+
+### Changed
+
+- Linux binary archives require a [release layout](docs/setup/install.md)
+  identifying the included launchers, job trampoline and Cloud Files helper.
+  Android APKs retain their independent version sequence.
+- Source installs on Linux build the `linux-product` feature profile by
+  default instead of `onion`. `HARW_FEATURES` still selects another set.
+- `harw update` has the channels `stable` and `beta` and asks the Harwness
+  update service first. `stable` falls back to the latest GitHub release. All
+  installed executables are replaced together, and `--rollback` puts the
+  previous set back.
+- Telemetry and the logs of a detached gateway and of background workers now
+  have [size limits](docs/setup/logs.md). Older files that are too large are
+  shortened and keep their newest part.
+- The limit of ten images per message in the terminal and per round of tool
+  calls is gone. Size limits remain.
+- `[admin] restart_gateway` no longer has an effect. The gateway is not
+  restarted automatically after a device approval.
+
+### Fixed
+
+- Reconnecting to a chat right after a reply finished no longer shows that
+  reply as still running.
+- A permission request that is too large for the connection no longer closes
+  the chat. A notice appears instead.
+- Images opened by tools and refused by the provider are not sent again with
+  later messages.
+- Choosing an assistant model in the terminal keeps the chosen provider when
+  several providers offer the same model.
+- Replies of a local GGUF model no longer lose their last characters when
+  they end like the beginning of a stop marker.
+- If a new API key cannot be saved in the Android app, the previous key stays
+  in use.
+- Stopping the gateway now also ends a waiting Telegram request.
+
+### Upgrading
+
+- Before the first start, stop harw and copy the Harw home (`~/.harw` by
+  default) if you may want to go back. Keep the old executables as well.
+- For the first update from a version before 0.11.0, use the current binary
+  installer or `make install`. The old `harw update` does not install the new
+  launchers. See [Installation](docs/setup/install.md#installing).
+- Update the server and the app together. An older server lacks services that
+  the app asks for.
+- A gateway with a fixed Onion address from an earlier version does not
+  publish it until you run `harw admin onion-client-identity migrate` once on
+  the stopped gateway. Keep the new `.onion-identity-custody` directory in
+  the Harw home and never replace it with an older copy. See
+  [Fixed Onion identity recovery](docs/guides/fixed-onion-backups.md).
+- If you used an earlier 0.11.0 preview, confirm these again where you need
+  them: the daily look back for named conversations, `share --access manage`
+  of a team for creating grants, `--new-plans` for goals, and an older right
+  to create assistants from a device. Withdraw a standing permission between
+  assistants and allow it again so that it works without separate grants.
+- Some switches of earlier previews now cover more. The web tool also sends
+  search words to the service in `[web.search]`, DuckDuckGo by default.
+  `manage` for contact also covers topics and the look back, and `manage` for
+  security assignments also covers automatic checks and learned preferences.
+  Switch them off if you do not want that.
+
+### Going back to an older version
+
+- `harw update --rollback` swaps the executables, not the data. It cannot undo
+  an update made by an older `harw` or from source.
+- Versions before 0.11.0 ignore the end of a device role. Before you go back,
+  revoke devices whose role has an end if they must not keep access.
+- Older versions refuse to start in projects with their own memory. Do not
+  remove the protection entry in the project settings to get around this.
+- A cloud room with a stored summary, a recall or a chosen model cannot be
+  opened by an older gateway. See
+  [Downgrading the gateway](docs/setup/cloud-assistant.md#downgrading-the-gateway).
+- An older gateway writes an unencrypted copy of a fixed Onion key again. Run
+  the migration once more after the next update.
+- Earlier 0.11.0 previews refuse files with newer entries, such as pinned
+  memory profiles, notebooks with goals or a watched server, new kinds of
+  suggestions, security incidents with a model answer or a containment plan,
+  and the chat state of a device whose terminal has opened an assistant on a
+  server. Nothing is converted, so use the copy you made before the update,
+  but keep the current `.onion-identity-custody` directory.
+- Before you go back to an earlier preview, switch off the host files and host
+  commands of the conversation. A gateway that does not know them cannot read
+  the chat settings.
+- An older gateway does not start with terminal sessions that were opened in
+  a chosen folder or with records of shell expressions. See
+  [Terminal and operator command setup](harw-terminal/README.md).
+
+## [0.10.0] — Unreleased milestone
+
+PRs #154–#157 merged into `dev` after the published v0.9.1 release.
 
 ### Added
 

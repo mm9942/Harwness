@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// Rolle auswählen, aber keine neue erfinden.
 ///
 /// # Varianten
-/// - `UserInterface` — sichtbare Benutzeroberfläche; darf nur Root-Orchestratoren spawnen.
+/// - `UserInterface` — sichtbare Benutzeroberfläche; darf Root-Orchestratoren, `UiaWorker` und `AgentSteward` spawnen. Child-Orchestratoren benötigen zusätzlich eine exakte Freigabe aus der Agentendefinition.
 /// - `RootOrchestrator` — Wurzel eines Agenten-Baums; darf Child-Orchestratoren und Worker spawnen.
 /// - `ChildOrchestrator` — Untergeordneter Orchestrator; darf Worker spawnen. Weitere Child-Orchestratoren benötigen zusätzlich eine exakte Freigabe aus der Agentendefinition.
 /// - `Worker` — Ausführungsworker; darf keine dauerhaften Agenten spawnen.
@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum AgentRoleId {
     /// Benutzeroberflächen-Agent; einziger Eintrittspunkt für Root-Admissions.
+    /// Child-Orchestratoren startet er nur mit exakter Freigabe.
     UserInterface,
     /// Wurzel-Orchestrator; besitzt den Agenten-Baum.
     RootOrchestrator,
@@ -96,6 +97,10 @@ pub fn can_spawn(caller: AgentRoleId, target: AgentRoleId) -> bool {
         (AgentRoleId::UserInterface, AgentRoleId::RootOrchestrator) => true,
         (AgentRoleId::UserInterface, AgentRoleId::UiaWorker) => true,
         (AgentRoleId::UserInterface, AgentRoleId::AgentSteward) => true,
+        // UserInterface → ChildOrchestrator is only the sealed role upper bound,
+        // as for ChildOrchestrator → ChildOrchestrator below: the runtime
+        // additionally requires an exact definition-level grant.
+        (AgentRoleId::UserInterface, AgentRoleId::ChildOrchestrator) => true,
         (AgentRoleId::UserInterface, _) => false,
 
         // RootOrchestrator → ChildOrchestrator und Worker; nicht sich selbst (Root),
@@ -149,7 +154,7 @@ mod tests {
             AgentRoleId::UserInterface,
             AgentRoleId::UserInterface
         ));
-        assert!(!can_spawn(
+        assert!(can_spawn(
             AgentRoleId::UserInterface,
             AgentRoleId::ChildOrchestrator
         ));

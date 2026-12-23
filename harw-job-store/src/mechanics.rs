@@ -11,7 +11,9 @@
 //! from an earlier holder can never match the record's current epoch. A
 //! mutation carrying a stale token is rejected with
 //! [`StoreError::StaleLease`] and writes nothing (Job-Runtime-Doc §7, §21.4
-//! "stale lease attempts mutation").
+//! "stale lease attempts mutation"). Expiry alone moves no ownership: until a
+//! takeover drops the lease, its holder may still revive it with
+//! [`renew_lapsed`].
 
 use harw_job_core::{
     BudgetUsage, FencingToken, JobCancellation, JobClaim, JobCompletion, JobOutcome,
@@ -46,14 +48,8 @@ pub fn verify_lease<'a>(
     token: &LeaseToken,
     now: Timestamp,
 ) -> StoreResult<&'a mut Lease> {
-    let current = current_fencing(record);
     let id = record.job.id.clone();
-    let Some(lease) = record.lease.as_mut() else {
-        return Err(StoreError::stale(id.as_str(), StaleLease::Missing));
-    };
-    if !lease.matches_token(token) || !token_fencing(token).admits(current) {
-        return Err(StoreError::stale(id.as_str(), StaleLease::TokenMismatch));
-    }
+    let lease = fenced_lease(record, token)?;
     if lease.is_expired(now) {
         return Err(StoreError::stale(
             id.as_str(),
@@ -61,6 +57,20 @@ pub fn verify_lease<'a>(
                 expired_at: lease.expires_at,
             },
         ));
+    }
+    Ok(lease)
+}
+
+/// The record's current lease if `token` names exactly this lease and its
+/// fencing epoch is current; says nothing about the expiry.
+fn fenced_lease<'a>(record: &'a mut StoredJob, token: &LeaseToken) -> StoreResult<&'a mut Lease> {
+    let current = current_fencing(record);
+    let id = record.job.id.clone();
+    let Some(lease) = record.lease.as_mut() else {
+        return Err(StoreError::stale(id.as_str(), StaleLease::Missing));
+    };
+    if !lease.matches_token(token) || !token_fencing(token).admits(current) {
+        return Err(StoreError::stale(id.as_str(), StaleLease::TokenMismatch));
     }
     Ok(lease)
 }
@@ -172,6 +182,45 @@ pub fn renew(record: &mut StoredJob, token: &LeaseToken, now: Timestamp) -> Stor
     Ok(renewed)
 }
 
+/// Extends the current lease by its TTL from `now` even if it has already
+/// expired, for an owner that was paused together with the machine (standby).
+///
+/// Expiry alone does not move ownership. A takeover does: it drops the lease
+/// and advances the fencing epoch under the record lock. A `Running` record
+/// that still carries exactly this lease therefore proves that nobody took
+/// over. The proof only holds while that lock is held, so this must run
+/// inside [`crate::RecordStore::update_locked`]. Holder, epoch and nonce stay
+/// unchanged.
+///
+/// # Errors
+/// [`StaleLease::Missing`] if the job is not running or carries no lease,
+/// [`StaleLease::TokenMismatch`] for a superseded token, or a mapped time
+/// error ([`job_error`]).
+pub fn renew_lapsed(
+    record: &mut StoredJob,
+    token: &LeaseToken,
+    now: Timestamp,
+) -> StoreResult<Lease> {
+    let id = record.job.id.clone();
+    if record.job.state != JobState::Running
+        || record.completion.is_some()
+        || record.cancellation.is_some()
+    {
+        return Err(StoreError::stale(id.as_str(), StaleLease::Missing));
+    }
+    let renewed = {
+        let lease = fenced_lease(record, token)?;
+        let expires_at = now
+            .checked_add(lease.ttl)
+            .map_err(|error| job_error(id.as_str(), JobRuntimeError::Time(error)))?;
+        lease.expires_at = expires_at;
+        lease.heartbeat_at = now;
+        lease.clone()
+    };
+    record.revision = record.revision.saturating_add(1);
+    Ok(renewed)
+}
+
 /// Records the cumulative budget `usage` of a running job under its current,
 /// unexpired lease. Usage is monotonic: no field may fall below the stored
 /// value. An unchanged `usage` is a no-op (no revision bump). The lease expiry
@@ -238,7 +287,8 @@ pub fn record_usage(
 }
 
 /// Completes a non-terminal job exactly once with the current, unexpired
-/// lease; the lease is dropped and the outcome recorded.
+/// lease. Consumes the lease and records the outcome. A worker failure
+/// quoting the store's exact expiry marker is identified as a worker report.
 ///
 /// # Errors
 /// [`StaleLease::TokenMismatch`] if the token names another job,
@@ -247,7 +297,7 @@ pub fn complete(
     record: &mut StoredJob,
     token: &LeaseToken,
     completed_at: Timestamp,
-    outcome: JobOutcome,
+    mut outcome: JobOutcome,
 ) -> StoreResult<JobCompletion> {
     if token.work_id != record.job.id {
         return Err(StoreError::stale(
@@ -264,6 +314,14 @@ pub fn complete(
         ));
     }
     verify_lease(record, token, completed_at)?;
+    // Reserve the exact marker for lease reconciliation. A retry can have
+    // the same timestamp and fence as an exhausted first lease. Older
+    // records with identical fields cannot be disambiguated on read.
+    if let JobOutcome::Failed { reason } = &mut outcome
+        && reason.as_str() == crate::LEASE_EXPIRED_EXHAUSTED_REASON
+    {
+        reason.insert_str(0, "[worker] ");
+    }
     let completion = JobCompletion {
         completed_at,
         outcome,
@@ -445,4 +503,175 @@ pub fn expire_if_due(
         expired_lease: lease,
         retry_scheduled_for,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cancel, claim, complete, expire_if_due, reclaim, renew, renew_lapsed};
+    use crate::error::{StaleLease, StoreError, StoreResult};
+    use crate::test_support::{TestResult, ctx};
+    use harw_job_core::{
+        Budget, Job, JobCancellation, JobKind, JobOutcome, JobScope, JobState, Lease, LeaseToken,
+        RetryPolicy, StoredJob, WorkId,
+    };
+    use harw_types::{ApprovalActor, TenantId, WorkspaceId};
+    use jiff::{SignedDuration, Timestamp};
+
+    const TTL: SignedDuration = SignedDuration::from_secs(30);
+
+    fn operator() -> ApprovalActor {
+        ApprovalActor::Operator {
+            id: "test-operator".to_owned(),
+        }
+    }
+
+    fn ready_job(now: Timestamp) -> TestResult<StoredJob> {
+        let mut job = Job::new(
+            WorkId::from_str("job-lapsed"),
+            JobKind::Worker,
+            Budget::unbounded(),
+            RetryPolicy {
+                max_attempts: 2,
+                base_delay: SignedDuration::from_secs(1),
+                factor: 2.0,
+                max_delay: SignedDuration::from_secs(10),
+                jitter: 0.0,
+            },
+            now,
+        );
+        job.mark_ready(now)
+            .map_err(ctx("mark_ready on a fresh job"))?;
+        Ok(StoredJob {
+            job,
+            scope: JobScope::new(
+                TenantId::from_str("test-tenant"),
+                WorkspaceId::from_str("test-workspace"),
+                operator(),
+            ),
+            input: serde_json::json!({}),
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+    }
+
+    /// A job claimed at the epoch, and an instant one hour later: the lease
+    /// has lapsed but nobody touched the record.
+    fn lapsed() -> TestResult<(StoredJob, LeaseToken, Timestamp)> {
+        let start = Timestamp::UNIX_EPOCH;
+        let mut record = ready_job(start)?;
+        let claimed = claim(&mut record, "runner-a", TTL, start, "nonce-a".to_owned())?;
+        let woken = start
+            .checked_add(SignedDuration::from_hours(1))
+            .map_err(ctx("wake instant"))?;
+        Ok((record, claimed.token, woken))
+    }
+
+    fn succeeded() -> JobOutcome {
+        JobOutcome::Succeeded {
+            result: serde_json::json!({}),
+        }
+    }
+
+    fn refusal(result: StoreResult<Lease>) -> Option<StaleLease> {
+        match result {
+            Err(StoreError::StaleLease { reason, .. }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_untouched_owner_renews_a_lapsed_lease_and_completes() -> TestResult {
+        let (mut record, token, woken) = lapsed()?;
+        let before = record.clone();
+        assert!(matches!(
+            refusal(renew(&mut record, &token, woken)),
+            Some(StaleLease::Expired { .. })
+        ));
+        assert_eq!(record, before);
+
+        let lease = renew_lapsed(&mut record, &token, woken)?;
+        assert_eq!(lease.token(), token);
+        assert_eq!(lease.holder, "runner-a");
+        assert_eq!(lease.acquired_at, Timestamp::UNIX_EPOCH);
+        assert_eq!(lease.heartbeat_at, woken);
+        assert_eq!(
+            lease.expires_at,
+            woken.checked_add(TTL).map_err(ctx("new expiry"))?
+        );
+        assert_eq!(record.lease, Some(lease));
+        assert_eq!(record.lease_epoch, before.lease_epoch);
+        assert_eq!(record.revision, before.revision + 1);
+
+        complete(&mut record, &token, woken, succeeded())?;
+        assert_eq!(record.job.state, JobState::Completed);
+        assert_eq!(
+            refusal(renew_lapsed(&mut record, &token, woken)),
+            Some(StaleLease::Missing)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_takeover_refuses_the_old_owner() -> TestResult {
+        let (mut record, token, woken) = lapsed()?;
+        let expired = expire_if_due(&mut record, woken, "exhausted")?;
+        assert!(expired.is_some());
+        assert_eq!(
+            refusal(renew_lapsed(&mut record, &token, woken)),
+            Some(StaleLease::Missing)
+        );
+        let eligible = record.not_before;
+        claim(&mut record, "runner-b", TTL, eligible, "nonce-b".to_owned())?;
+        let taken = record.clone();
+        assert_eq!(
+            refusal(renew_lapsed(&mut record, &token, eligible)),
+            Some(StaleLease::TokenMismatch)
+        );
+        assert_eq!(record, taken);
+        Ok(())
+    }
+
+    #[test]
+    fn a_revoked_lease_is_never_revived() -> TestResult {
+        let (mut reclaimed, token, woken) = lapsed()?;
+        reclaim(&mut reclaimed, woken, "exhausted")?;
+        assert_eq!(
+            refusal(renew_lapsed(&mut reclaimed, &token, woken)),
+            Some(StaleLease::Missing)
+        );
+
+        let (mut cancelled, token, woken) = lapsed()?;
+        cancel(
+            &mut cancelled,
+            JobCancellation {
+                cancelled_at: woken,
+                cancelled_by: operator(),
+                reason: "operator stopped the task".to_owned(),
+            },
+        )?;
+        assert_eq!(
+            refusal(renew_lapsed(&mut cancelled, &token, woken)),
+            Some(StaleLease::Missing)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrong_nonce_under_the_same_epoch_is_refused() -> TestResult {
+        let (mut record, mut token, woken) = lapsed()?;
+        token.nonce = "nonce-x".to_owned();
+        let before = record.clone();
+        assert_eq!(
+            refusal(renew_lapsed(&mut record, &token, woken)),
+            Some(StaleLease::TokenMismatch)
+        );
+        assert_eq!(record, before);
+        Ok(())
+    }
 }

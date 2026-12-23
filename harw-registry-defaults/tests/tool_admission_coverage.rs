@@ -64,6 +64,8 @@ use harw_registry_defaults::profile::{
     CHILD_MESSAGE_TOOLS, PARENT_MESSAGE_TOOLS, child_message_tools_for_role,
     parent_message_tools_for_role,
 };
+// Befristete Rechte: nur für die Hauptassistentin, nie für eine Rolle.
+use harw_registry_defaults::profile::AGENT_GRANT_TOOLS;
 // Runde 7, Teil M: die Matrix-Werkzeuge des Game Masters ebenso.
 use harw_registry_defaults::profile::{MATRIX_GAME_MASTER_TOOLS, matrix_tools_for_role};
 // PL-97 D3/D4: die lesenden `dod.*` der Triage-Rollen steuert ebenfalls die
@@ -784,6 +786,43 @@ fn no_builtin_role_admits_or_advertises_the_root_only_plan_tools() -> TestResult
             assert!(
                 !ir.tool_surface().admitted().iter().any(|name| name == tool),
                 "{role} darf {tool} nicht admittieren (nur Wurzel)"
+            );
+            assert!(
+                !composition_tools_for_role(role).contains(tool)
+                    && !knowledge_tools_for_role(role).contains(tool)
+                    && !sudo_tools_for_role(role).contains(tool),
+                "{role} darf {tool} nicht über die Composition-Root bekommen"
+            );
+            if let Some(profile) = profile_for_role(role) {
+                assert!(
+                    !profile.tool_names().contains(tool),
+                    "{profile:?} ({role}) darf {tool} nicht registrieren"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `agent.grant` und `agent.revoke_grant` gehören ausschließlich der
+/// Hauptassistentin (Composition-Root in `harw-runtime`). Keine eingebaute
+/// Rolle admittiert, bewirbt oder reicht sie weiter — ein Orchestrator kann
+/// sich oder anderen nie selbst ein Recht geben.
+#[test]
+fn no_builtin_role_admits_advertises_or_passes_on_the_grant_tools() -> TestResult {
+    let roles = resolved_roles()?;
+    for (role, ir) in &roles {
+        for tool in AGENT_GRANT_TOOLS {
+            assert!(
+                !ir.tool_surface().admitted().iter().any(|name| name == tool),
+                "{role} darf {tool} nicht admittieren (nur Wurzel)"
+            );
+            assert!(
+                !ir.spawn_contract()
+                    .pass_on_tools()
+                    .iter()
+                    .any(|name| name == tool),
+                "{role} darf {tool} nicht weitergeben"
             );
             assert!(
                 !composition_tools_for_role(role).contains(tool)

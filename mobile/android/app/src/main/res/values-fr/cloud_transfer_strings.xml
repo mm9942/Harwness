@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_transfer_channel">Transferts de fichiers</string>
+    <string name="cloud_transfer_files">%1$d fichiers sur %2$d</string>
+    <string name="cloud_transfer_speed">%1$s/s</string>
+    <string name="cloud_transfer_remaining">%1$s restants</string>
+    <string name="cloud_transfer_checking">Vérification du fichier</string>
+    <string name="cloud_transfer_saving">Enregistrement</string>
+    <string name="cloud_transfer_pause">Mettre en pause</string>
+    <string name="cloud_transfer_continue">Continuer</string>
+    <string name="cloud_transfer_cancel">Annuler</string>
+    <string name="cloud_transfer_paused">En pause</string>
+    <string name="cloud_transfer_wait_network">En attente d’un réseau</string>
+    <string name="cloud_transfer_wait_wifi">En attente du Wi-Fi</string>
+    <string name="cloud_transfer_wait_unlock">Déverrouillez pour continuer</string>
+    <string name="cloud_transfer_wait_background">Ouvrez l’application pour continuer</string>
+    <string name="cloud_transfer_hosts">Les appareils enregistrés sont illisibles, aucun transfert n’est donc en cours. Rien n’a été supprimé.</string>
+    <string name="cloud_transfer_storage">Les transferts ne peuvent pas être lus ou enregistrés pour le moment.</string>
+    <string name="cloud_transfer_place_gone">Le fichier ou le dossier choisi n’est plus disponible. Choisissez-en un autre.</string>
+    <string name="cloud_transfer_failed">Non terminé. Ouvrez l’application pour voir les détails.</string>
+    <string name="cloud_transfer_wifi_only">Uniquement en Wi-Fi</string>
+    <string name="cloud_transfer_wifi_only_summary">Suspendre les transferts sur les données mobiles et les autres réseaux limités</string>
+    <plurals name="cloud_transfer_active">
+        <item quantity="one">Transfert de %1$d élément</item>
+        <item quantity="other">Transfert de %1$d éléments</item>
+    </plurals>
+    <plurals name="cloud_transfer_public_title">
+        <item quantity="one">%1$d transfert de fichiers</item>
+        <item quantity="other">%1$d transferts de fichiers</item>
+    </plurals>
+    <plurals name="cloud_transfer_done">
+        <item quantity="one">%1$d transfert terminé</item>
+        <item quantity="other">%1$d transferts terminés</item>
+    </plurals>
+    <plurals name="cloud_transfer_key_lost">
+        <item quantity="one">%1$d transfert inachevé a été supprimé, car sa clé n’existe plus</item>
+        <item quantity="other">%1$d transferts inachevés ont été supprimés, car leur clé n’existe plus</item>
+    </plurals>
+    <plurals name="cloud_transfer_may_exist">
+        <item quantity="one">%1$d fichier est peut-être déjà à destination. Vérifiez sur place.</item>
+        <item quantity="other">%1$d fichiers sont peut-être déjà à destination. Vérifiez sur place.</item>
+    </plurals>
+</resources>

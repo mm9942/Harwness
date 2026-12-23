@@ -803,6 +803,18 @@ impl JobMeta {
             .filter(|path| is_proven_job_cgroup(path, proof))
     }
 
+    /// Equality key from launch for observational DoD correlation. Old
+    /// metadata or a displaced launch proof supplies no identity.
+    #[must_use]
+    pub fn job_cgroup_observation(&self) -> Option<harw_types::ContentDigest> {
+        self.job_cgroup_path()?;
+        self.identity
+            .as_ref()?
+            .dedicated_cgroup
+            .as_ref()?
+            .observation
+    }
+
     /// Die persistierte Identität des Gruppenführers: `identity` (v2), sonst
     /// aus `proc_start_ticks` (v1, ohne Programm und cgroup). `None`, wenn
     /// keine Startzeit bekannt ist — eine PID allein beweist nichts
@@ -888,6 +900,9 @@ pub struct JobProcessIdentity {
 /// of the attempt id beyond the job binding rests on that single writer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DedicatedCgroupProof {
+    /// Boot, scope and kernel-id equality key for audit observations only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<harw_types::ContentDigest>,
     /// The job this proof was attested for; must equal [`JobMeta::job_id`]
     /// of the record that stores it. `None` (an unbound proof) is never
     /// accepted.
@@ -1264,6 +1279,7 @@ mod tests {
     fn proof(attempt_id: &str, delegated_root: &str) -> DedicatedCgroupProof {
         DedicatedCgroupProof {
             job_id: Some(JobId("job-1".to_owned())),
+            observation: None,
             attempt_id: attempt_id.to_owned(),
             delegated_root: delegated_root.to_owned(),
         }

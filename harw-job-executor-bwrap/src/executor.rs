@@ -137,6 +137,9 @@ pub struct BwrapExecutor {
     host_path: Option<HostPathBinding>,
     /// Size of the sandbox's `/tmp` tmpfs (`--size`).
     tmpfs_size: Option<NonZeroU64>,
+    read_only_workspace_program: bool,
+    offline_analysis_program: Option<PathBuf>,
+    pinned_platform_files: Option<Vec<PathBuf>>,
 }
 
 impl BwrapExecutor {
@@ -166,6 +169,9 @@ impl BwrapExecutor {
             modules: SandboxProfile::Strict,
             host_path: None,
             tmpfs_size: None,
+            read_only_workspace_program: false,
+            offline_analysis_program: None,
+            pinned_platform_files: None,
         }
     }
 
@@ -240,6 +246,52 @@ impl BwrapExecutor {
     pub fn with_tmpfs_size(mut self, bytes: NonZeroU64) -> Self {
         self.tmpfs_size = Some(bytes);
         self
+    }
+
+    /// Requests the strict trampoline launch for one private executable on a
+    /// read-only workspace. The coordinator validates the exact program and
+    /// supplies its file-level Landlock rule.
+    #[must_use]
+    pub const fn with_read_only_workspace_program(mut self) -> Self {
+        self.read_only_workspace_program = true;
+        self
+    }
+
+    /// Whether this executor requires the private read-only program path.
+    #[must_use]
+    pub const fn read_only_workspace_program(&self) -> bool {
+        self.read_only_workspace_program
+    }
+
+    /// Restrict a read-only analysis to one trusted system parser. The host
+    /// pins the executable and arguments. Only the composed trampoline with
+    /// a bounded scratch tmpfs may launch it.
+    #[must_use]
+    pub fn with_offline_analysis_program(mut self, program: PathBuf) -> Self {
+        self.offline_analysis_program = Some(program);
+        self
+    }
+
+    /// Exact parser requested by the trusted analysis host.
+    #[must_use]
+    pub fn offline_analysis_program(&self) -> Option<&Path> {
+        self.offline_analysis_program.as_deref()
+    }
+
+    /// Confines an offline compiler to its scoped workspace and the named
+    /// platform loader/library files. The trusted owner verifies each file
+    /// and its binary digest before launching. The trampoline applies the
+    /// actual Landlock rules and requires a bounded scratch tmpfs.
+    #[must_use]
+    pub fn with_pinned_platform_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.pinned_platform_files = Some(files);
+        self
+    }
+
+    /// Explicit platform files for an offline compile workspace.
+    #[must_use]
+    pub fn pinned_platform_files(&self) -> Option<&[PathBuf]> {
+        self.pinned_platform_files.as_deref()
     }
 
     /// The profile modules bound into every plan
@@ -436,6 +488,84 @@ impl BwrapExecutor {
         if !self.executable.is_absolute() {
             return Err(BwrapExecutorError::RelativeExecutable {
                 path: self.executable.clone(),
+            });
+        }
+        if self.read_only_workspace_program && mount.is_none() {
+            return Err(BwrapExecutorError::Unsupported {
+                dimension: Dimension::Filesystem,
+                reason: "the private worker program requires the trampoline".to_owned(),
+            });
+        }
+        if let Some(program) = self.offline_analysis_program()
+            && (mount.is_none()
+                || !matches!(self.modules, SandboxProfile::Strict)
+                || self.read_only_workspace_program
+                || self.pinned_platform_files.is_some()
+                || self.host_path.is_some()
+                || self.relay.is_some()
+                || self.tmpfs_size.is_none()
+                || spec.sandbox_profile != harw_job_core::SandboxProfileName::ReadOnlyAnalysis
+                || spec.sandbox != harw_job_core::SandboxRequirement::Required
+                || !spec.env.is_empty()
+                || Path::new(&spec.program) != program
+                || program.parent() != Some(Path::new("/usr/bin"))
+                || !is_absolute_normal(program)
+                || !matches!(policy.network, NetworkPolicy::Deny)
+                || policy.filesystem.read_only.len() != 1
+                || policy.filesystem.read_only.first().map(PathBuf::as_path)
+                    != Some(workspace_root)
+                || !policy.filesystem.exec.iter().any(|path| path == program)
+                || policy.filesystem.exec.iter().any(|path| {
+                    path != program
+                        && !matches!(
+                            path.to_str(),
+                            Some("/lib" | "/lib64" | "/usr/lib" | "/usr/lib64")
+                        )
+                })
+                || policy
+                    .filesystem
+                    .read_write
+                    .iter()
+                    .any(|path| !matches!(path.to_str(), Some("/tmp" | "/dev/null" | "/dev/zero"))))
+        {
+            return Err(BwrapExecutorError::Unsupported {
+                dimension: Dimension::Filesystem,
+                reason: "offline analysis requires a single system parser, read-only evidence and the strict trampoline".to_owned(),
+            });
+        }
+        if let Some(files) = &self.pinned_platform_files
+            && (mount.is_none()
+                || !matches!(self.modules, SandboxProfile::Strict)
+                || self.read_only_workspace_program
+                || self.host_path.is_some()
+                || self.relay.is_some()
+                || self.tmpfs_size.is_none()
+                || !matches!(policy.network, NetworkPolicy::Deny)
+                || !policy
+                    .filesystem
+                    .exec
+                    .iter()
+                    .all(|path| path.starts_with(workspace_root) || files.contains(path))
+                || !policy.filesystem.read_only.iter().all(|path| {
+                    path.starts_with(workspace_root) || path == Path::new("/dev/urandom")
+                })
+                || !policy.filesystem.read_write.iter().all(|path| {
+                    path.starts_with(workspace_root)
+                        || ["/tmp", "/dev/null", "/dev/zero"]
+                            .iter()
+                            .any(|allowed| path == Path::new(allowed))
+                })
+                || spec.env.iter().any(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "PATH" | "HOME" | "CARGO_HOME" | "CARGO_TARGET_DIR" | "RUSTC" | "RUSTDOC"
+                    )
+                }))
+        {
+            return Err(BwrapExecutorError::Unsupported {
+                dimension: Dimension::Filesystem,
+                reason: "an offline compiler requires the strict trampoline and a bounded tmpfs"
+                    .to_owned(),
             });
         }
         spec.validate()?;

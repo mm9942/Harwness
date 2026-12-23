@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_work_agents_title">Agenten</string>
+    <string name="session_work_jobs_title">Jobs</string>
+    <string name="session_work_disconnected">Nicht mit dieser Session verbunden.</string>
+    <string name="session_work_agents_empty">Keine Agenten in dieser Session.</string>
+    <string name="session_work_jobs_empty">Keine Jobs in dieser Session.</string>
+    <string name="session_work_default_model">Standard</string>
+    <string name="session_work_agent_thinking">denkt nach</string>
+    <string name="session_work_agent_waiting">wartet</string>
+    <string name="session_work_agent_done">fertig</string>
+    <string name="session_work_agent_failed">fehlgeschlagen</string>
+    <string name="session_work_agent_stop">Agent stoppen</string>
+    <string name="session_work_agent_stopping">Wird gestoppt…</string>
+    <string name="session_work_agent_stop_title">Agent stoppen?</string>
+    <string name="session_work_agent_stop_text">Der Agent \"%1$s\" und seine Unteragenten werden beendet. Bereits getane Arbeit bleibt erhalten.</string>
+    <string name="session_work_agent_stop_confirm">Stoppen</string>
+    <string name="session_work_agent_stop_failed">Agent stoppen: %1$s</string>
+    <string name="session_work_job_queued">in Warteschlange</string>
+    <string name="session_work_job_running">läuft</string>
+    <string name="session_work_job_suspended">angehalten</string>
+    <string name="session_work_job_blocked">wartet auf Freigabe</string>
+    <string name="session_work_job_done">fertig</string>
+    <string name="session_work_job_failed">fehlgeschlagen</string>
+    <string name="session_work_job_timed_out">Zeitüberschreitung</string>
+    <string name="session_work_job_cancelled">abgebrochen</string>
+    <string name="session_work_updated_ago">vor %1$s</string>
+    <string name="session_work_job_cancel">Job abbrechen</string>
+    <string name="session_work_job_cancelling">Wird abgebrochen…</string>
+    <string name="session_work_job_cancel_title">Job abbrechen?</string>
+    <string name="session_work_job_cancel_text">Der Job \"%1$s\" wird beendet.</string>
+    <string name="session_work_job_cancel_dismiss">Zurück</string>
+    <string name="session_work_job_cancel_failed">Job abbrechen: %1$s</string>
+    <string name="session_work_idle">Leerlauf</string>
+    <string name="session_work_expand">Ausklappen</string>
+    <string name="session_work_collapse">Einklappen</string>
+    <string name="session_work_agents_card">Agenten · %1$d aktiv</string>
+    <string name="session_work_jobs_card">Jobs · %1$d aktiv</string>
+    <string name="session_work_agents_card_empty">Noch keine Agenten</string>
+    <string name="session_work_jobs_card_empty">Noch keine Jobs</string>
+    <string name="session_work_reasoning">Denkprozess · %1$d aktiv</string>
+    <string name="session_work_reasoning_empty">Noch keine Aktivität</string>
+    <string name="session_work_reasoning_done">fertig</string>
+    <string name="session_work_reasoning_failed">fehlgeschlagen</string>
+    <string name="session_work_finished">BEENDET / FEHLGESCHLAGEN</string>
+    <plurals name="session_work_agents">
+        <item quantity="one">%1$d Agent</item>
+        <item quantity="other">%1$d Agenten</item>
+    </plurals>
+    <plurals name="session_work_jobs">
+        <item quantity="one">%1$d Job</item>
+        <item quantity="other">%1$d Jobs</item>
+    </plurals>
+    <plurals name="session_work_tool_calls">
+        <item quantity="one">%1$d Werkzeugaufruf</item>
+        <item quantity="other">%1$d Werkzeugaufrufe</item>
+    </plurals>
+</resources>

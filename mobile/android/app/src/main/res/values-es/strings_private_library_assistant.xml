@@ -7,9 +7,11 @@
     <string name="private_library_assistant_description_missing">El elemento ya no tiene una descripción guardada. No se ha añadido nada.</string>
     <string name="private_library_assistant_draft_unavailable">El borrador del asistente no está disponible o es demasiado largo. No se ha añadido nada.</string>
     <string name="private_library_assistant_draft_heading">Descripción de mi biblioteca privada (solo texto, sin imagen):</string>
-    <string name="private_library_assistant_photo_intro">Puedes adjuntar una foto al asistente privado de este dispositivo o añadir una descripción guardada como texto.</string>
+    <string name="private_library_assistant_photo_intro">Puedes adjuntar una foto al asistente privado o añadir una descripción guardada como texto.</string>
     <string name="private_library_assistant_attach_photo">Adjuntar foto al asistente privado</string>
     <string name="private_library_assistant_photo_consent">¿Adjuntar «%1$s» a este borrador? Al pulsar Enviar, solo tu modelo de visión local verá la foto. No se subirá nada.</string>
+    <string name="private_library_assistant_photo_consent_provider">¿Adjuntar «%1$s» a este borrador? Esta UIA del teléfono responde a través de %2$s. Al enviar, la foto sale de tu dispositivo y va a %2$s junto con tu mensaje. Antes, Harw te lo preguntará otra vez.</string>
+    <string name="private_library_assistant_photo_consent_open">¿Adjuntar «%1$s» a este borrador? Aún no se sabe qué modelo responderá. Si es de un proveedor, la foto solo irá allí cuando lo permitas al enviar.</string>
     <string name="private_library_assistant_stage_photo">Adjuntar al borrador</string>
     <string name="private_library_assistant_photo_draft">Foto adjunta: %1$s</string>
     <string name="private_library_assistant_remove_photo">Quitar foto</string>

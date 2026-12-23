@@ -20,15 +20,21 @@
 //! - [`approval`]: [`describe`], an approval request as tool and arguments.
 //! - [`tally`]: [`TurnTally`], what one turn amounted to.
 //! - [`state`]: [`hosted_state_word`], a stable word for a hosted state.
+//! - [`attachments`]: [`FileUpload`] and [`FileDownload`], resumable uploads
+//!   and verified reads of files and images.
 //!
 //! # What is not in it
-//! No transport, no async, no runtime, no I/O. A client brings those (see
+//! No transport, no runtime, no I/O of its own. A client brings those (see
 //! `harw-session-remote`) and calls into this crate with what it received.
+//! [`attachments`] is the one place that reads and awaits: only from a source
+//! the client already opened and only the port it is given. It opens no path.
 
 #![forbid(unsafe_code)]
 
 pub mod approval;
+pub mod attachments;
 pub mod keys;
+mod pending_approvals;
 pub mod respond;
 pub mod state;
 pub mod stream;
@@ -38,7 +44,16 @@ pub mod tally;
 mod test_support;
 
 pub use approval::{ApprovalSummary, describe};
+pub use attachments::{
+    AttachmentError, AttachmentGrants, AttachmentKind, AttachmentSource, FileDownload, FileUpload,
+    LocalAttachment, UploadFailure, UploadReply, UploadStep, attachment_features, perform,
+    submit_attachments, verify_media,
+};
 pub use keys::IdempotencyKeys;
+pub use pending_approvals::PendingApprovalsV1 as ApprovalRoster;
+pub use pending_approvals::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, PendingApprovalsV1, allows_response,
+};
 pub use respond::{AnsweredSet, RespondStep, interpret_respond, review};
 pub use state::hosted_state_word;
 pub use stream::StreamTracker;

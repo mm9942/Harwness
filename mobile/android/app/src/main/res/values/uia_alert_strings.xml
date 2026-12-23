@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_alert_channel">Personal assistant messages and notices</string>
+    <string name="uia_alert_title">New message</string>
+    <string name="uia_alert_text">Unlock Harw to check the message.</string>
+    <string name="uia_alert_stop">Switch off notices</string>
+    <string name="uia_alert_disabled">Android notifications are off. Unread messages remain available here.</string>
+    <string name="uia_alert_android">Android notifications</string>
+    <string name="uia_alert_enable">Notify me of new messages and notices</string>
+    <string name="uia_alert_confirm">Harw checks %1$s at %2$s for new messages, reminders and results over Onion, about once a minute while connected. Without a connection it looks about every 30 minutes. Android can delay this, sometimes for hours. After you disconnect yourself, it does not check. This stays on after a restart until you switch it off or the access ends. Notices hide names and text. Opening one does not mark the message as read.</string>
+    <string name="uia_alert_stale">This alert is no longer available. Review the current conversation.</string>
+    <string name="uia_alert_linked">Message from your notification</string>
+    <string name="uia_alert_on">Notices are on for this assistant until you switch them off.</string>
+    <string name="uia_alert_on_connected">Notices are on, but only while Harw is connected. Without a connection Harw checks only if Connect automatically is on.</string>
+    <string name="uia_alert_blocked">Android blocks the notifications, so nothing is shown.</string>
+    <string name="uia_alert_not_saved">This could not be saved. Try again.</string>
+    <string name="uia_alert_unknown">Harw could not read whether notices are on.</string>
+</resources>

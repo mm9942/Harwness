@@ -19,6 +19,14 @@
 //! Überschriften, deren Rest ein gültiger Zeitstempel ist, trennen Notizen;
 //! eine Zeile dieser Form im Notiztext wird darum abgelehnt.
 //!
+//! # Projekt-Scopes
+//! Ein aus einem Verzeichnis abgeleiteter Projekt-Scope trägt neben dem Namen
+//! einen Schlüssel des vollen Pfads ([`WorkbenchScope::project_for_path`]),
+//! damit gleichnamige Projekte getrennt bleiben. Bestände unter dem früheren
+//! Scope ohne Schlüssel liest [`load`] nur mit ([`Workbench::legacy`]); sie
+//! werden weder verschoben noch umbenannt und bleiben über
+//! `project:<slug>` bearbeitbar.
+//!
 //! # Aufbewahrung
 //! [`prune_expired`] räumt abgelaufene Scopes ab (Standard: Sitzungs-Scopes
 //! nach [`DEFAULT_SESSION_RETENTION_DAYS`] Tagen ohne Änderung, Projekte nie);
@@ -55,8 +63,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::artifact::{ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact};
 use crate::error::{KnowledgeError, KnowledgeResult};
 use crate::lock::KnowledgeLock;
-use crate::store::KnowledgeStore;
+use crate::store::{KnowledgeStore, parse_frontmatter};
 use crate::visibility::{AgentId, VisibilityScope};
+use harw_types::ContentDigest;
+
+/// Private, encrypted instance notebooks use a separate typed owner scope.
+pub mod assistant;
+/// Research topics kept inside the same private notebook.
+pub mod topic;
 
 /// Serialisiert die Read-Modify-Write-Zyklen dieses Moduls prozessweit.
 static WORKBENCH_LOCK: Mutex<()> = Mutex::new(());
@@ -102,12 +116,25 @@ const STATUS_MARKER: &str = " — status: ";
 /// Frontmatter-`extra`-Schlüssel, unter dem der Scope jeder Datei steht.
 const SCOPE_KEY: &str = "scope";
 
+/// Trenner zwischen Projektname und Pfadschlüssel eines Projekt-Scopes. Kommt
+/// in einem abgeleiteten Projektnamen nie vor.
+const PROJECT_KEY_SEPARATOR: char = '~';
+
+/// Länge des Pfadschlüssels in Hex-Zeichen.
+const PROJECT_KEY_HEX_LEN: usize = 12;
+
+/// Obergrenze des Projektnamens im Scope in Bytes; der Verzeichnisname muss
+/// samt Präfix und Schlüssel in eine Pfadkomponente passen.
+const MAX_PROJECT_SLUG_BYTES: usize = 200;
+
 /// Scope eines Workbench-Verzeichnisses (§5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WorkbenchScope {
     /// Sitzungsgebunden: `workbench/session:<session-id>/`.
     Session(String),
-    /// Projektgebunden: `workbench/project:<slug>/`.
+    /// Projektgebunden: `workbench/project:<slug>~<schlüssel>/` für einen aus
+    /// dem Pfad abgeleiteten Scope, `workbench/project:<slug>/` für einen
+    /// ausdrücklich genannten oder früheren.
     Project(String),
 }
 
@@ -179,8 +206,15 @@ impl WorkbenchScope {
         scope.validate().ok().map(|()| scope)
     }
 
-    /// Leitet den Projekt-Scope aus einem Projektverzeichnis ab (letzte
-    /// Pfadkomponente, klein geschrieben, alles außer `[a-z0-9._-]` wird `-`).
+    /// Leitet den Projekt-Scope aus einem Projektverzeichnis ab:
+    /// `<slug>~<schlüssel>`.
+    ///
+    /// # Beschreibung
+    /// `slug` ist die letzte Pfadkomponente, klein geschrieben, alles außer
+    /// `[a-z0-9._-]` wird `-`. `schlüssel` sind die ersten zwölf Hex-Zeichen
+    /// des Digests über den kanonischen Pfad; dadurch bekommen zwei
+    /// gleichnamige Projekte verschiedene Scopes. Lässt sich der Pfad nicht
+    /// kanonisieren, zählt der absolute.
     ///
     /// # Rückgabe
     /// `None`, wenn der Pfad keinen brauchbaren Namen trägt (z. B. `/`).
@@ -198,9 +232,32 @@ impl WorkbenchScope {
                 }
             })
             .collect();
-        let slug = slug.trim_matches('-').to_owned();
-        let scope = Self::Project(slug);
+        let mut slug = slug.trim_matches('-').to_owned();
+        // Nur ASCII, jede Bytegrenze ist eine Zeichengrenze.
+        slug.truncate(MAX_PROJECT_SLUG_BYTES);
+        Self::Project(slug.clone()).validate().ok()?;
+        let key = project_path_key(path);
+        let scope = Self::Project(format!("{slug}{PROJECT_KEY_SEPARATOR}{key}"));
         scope.validate().ok().map(|()| scope)
+    }
+
+    /// Der frühere Scope desselben Projektnamens, ohne Pfadschlüssel.
+    ///
+    /// # Rückgabe
+    /// `Project(<slug>)` für `Project(<slug>~<zwölf Hex-Zeichen>)`, sonst
+    /// `None`. Einträge dort können von einem gleichnamigen Projekt stammen.
+    #[must_use]
+    pub fn legacy_scope(&self) -> Option<Self> {
+        let Self::Project(id) = self else {
+            return None;
+        };
+        let (slug, key) = id.split_once(PROJECT_KEY_SEPARATOR)?;
+        let is_key = key.len() == PROJECT_KEY_HEX_LEN
+            && key
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        let scope = Self::Project(slug.to_owned());
+        (is_key && scope.validate().is_ok()).then_some(scope)
     }
 
     /// `true` für einen Sitzungs-Scope.
@@ -208,6 +265,20 @@ impl WorkbenchScope {
     pub const fn is_session(&self) -> bool {
         matches!(self, Self::Session(_))
     }
+}
+
+/// Schlüssel eines Projektpfads: Anfang des Digests über den kanonischen Pfad.
+fn project_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let digest = ContentDigest::of(resolved.as_os_str().as_encoded_bytes());
+    digest
+        .as_bytes()
+        .iter()
+        .take(PROJECT_KEY_HEX_LEN / 2)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Eine angeheftete Datei: absoluter Pfad plus Begründung.
@@ -276,6 +347,10 @@ pub struct Workbench {
     pub notes: String,
     /// Hypothesen in Listenreihenfolge.
     pub hypotheses: Vec<Hypothesis>,
+    /// Nicht leerer Bestand unter dem früheren Scope desselben Projektnamens
+    /// ([`WorkbenchScope::legacy_scope`]). Nur gelesen; Nummern (`#<n>`)
+    /// beziehen sich nie darauf.
+    pub legacy: Option<Box<Workbench>>,
 }
 
 impl Workbench {
@@ -302,10 +377,14 @@ impl Workbench {
         lines[start..].to_vec()
     }
 
-    /// `true`, wenn nichts angeheftet, notiert oder vermutet ist.
+    /// `true`, wenn nichts angeheftet, notiert oder vermutet ist, auch nicht
+    /// im früheren Bestand ([`Self::legacy`]).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pinned.is_empty() && self.notes.trim().is_empty() && self.hypotheses.is_empty()
+        self.pinned.is_empty()
+            && self.notes.trim().is_empty()
+            && self.hypotheses.is_empty()
+            && self.legacy.iter().all(|bench| bench.is_empty())
     }
 
     /// Die Notizen als adressierbare Einträge in Dateireihenfolge.
@@ -341,12 +420,38 @@ pub struct DigestOptions {
 ///
 /// # Beschreibung
 /// Reihenfolge: Pins, offene Hypothesen (mit `#<n>`), optional entschiedene,
-/// optional Notiz-Tail. Überschreitet der Text `max_bytes`, wird an einer
-/// Zeichengrenze gekürzt und `…(gekürzt)` angehängt; das Ergebnis ist nie
-/// länger als `max_bytes`. Ein leerer Scope ergibt einen leeren String.
+/// optional Notiz-Tail. Danach folgt der frühere Bestand
+/// ([`Workbench::legacy`]) unter eigener Überschrift und ohne Nummern.
+/// Überschreitet der Text `max_bytes`, wird an einer Zeichengrenze gekürzt und
+/// `…(gekürzt)` angehängt; das Ergebnis ist nie länger als `max_bytes`. Ein
+/// leerer Scope ergibt einen leeren String.
 #[must_use]
 pub fn digest(bench: &Workbench, options: DigestOptions) -> String {
     let mut out = String::new();
+    push_digest(&mut out, bench, options, true);
+    if let Some(legacy) = &bench.legacy {
+        let mut earlier = String::new();
+        push_digest(&mut earlier, legacy, options, false);
+        if !earlier.is_empty() {
+            out.push_str(&format!(
+                "Frühere Einträge ({}, evtl. von einem gleichnamigen Projekt):\n{earlier}",
+                legacy.scope.path_component()
+            ));
+        }
+    }
+    cap_bytes(out, options.max_bytes)
+}
+
+/// Hängt den Überblick eines einzelnen Scopes an; `numbered` steuert, ob
+/// Hypothesen ihre Nummer tragen.
+fn push_digest(out: &mut String, bench: &Workbench, options: DigestOptions, numbered: bool) {
+    let label = |number: usize| {
+        if numbered {
+            format!("#{number} ")
+        } else {
+            String::new()
+        }
+    };
     if !bench.pinned.is_empty() {
         out.push_str("Angeheftet:\n");
         for entry in &bench.pinned {
@@ -363,7 +468,7 @@ pub fn digest(bench: &Workbench, options: DigestOptions) -> String {
     if !open.is_empty() {
         out.push_str("Offene Hypothesen:\n");
         for (number, hypothesis) in &open {
-            out.push_str(&format!("- #{number} {}\n", hypothesis.text));
+            out.push_str(&format!("- {}{}\n", label(*number), hypothesis.text));
         }
     }
     if options.include_decided {
@@ -378,7 +483,8 @@ pub fn digest(bench: &Workbench, options: DigestOptions) -> String {
             out.push_str("Entschiedene Hypothesen:\n");
             for (number, hypothesis) in decided {
                 out.push_str(&format!(
-                    "- #{number} [{}] {}\n",
+                    "- {}[{}] {}\n",
+                    label(number),
                     hypothesis.status.label(),
                     hypothesis.text
                 ));
@@ -396,7 +502,6 @@ pub fn digest(bench: &Workbench, options: DigestOptions) -> String {
             }
         }
     }
-    cap_bytes(out, options.max_bytes)
 }
 
 /// Höchstzahl Bytes, die [`inspect_pin`] für die Vorschau liest.
@@ -510,13 +615,30 @@ fn cap_bytes(mut text: String, max_bytes: usize) -> String {
 
 /// Liest den vollständigen Zustand eines Scopes; fehlende Dateien sind leer.
 ///
+/// # Beschreibung
+/// Trägt der Scope einen Pfadschlüssel, wird auch der frühere Scope ohne
+/// Schlüssel gelesen und, falls nicht leer, als [`Workbench::legacy`]
+/// geliefert. Dabei wird nichts angelegt, kopiert oder verschoben.
+///
 /// # Fehler
 /// [`KnowledgeError::Io`] bei unsicherem Scope oder Lesefehlern,
-/// Frontmatter-Fehler bei beschädigten Dateien.
+/// Frontmatter-Fehler bei beschädigten Dateien, auch im früheren Scope.
 ///
 /// # Nebenläufigkeit
 /// Reiner Lesezugriff; liest jede Datei einzeln (kein Schnappschuss über alle drei).
 pub fn load(store: &KnowledgeStore, scope: &WorkbenchScope) -> KnowledgeResult<Workbench> {
+    let mut bench = load_scope(store, scope)?;
+    if let Some(earlier) = scope.legacy_scope() {
+        let earlier = load_scope(store, &earlier)?;
+        if !earlier.is_empty() {
+            bench.legacy = Some(Box::new(earlier));
+        }
+    }
+    Ok(bench)
+}
+
+/// Liest die drei Dateien genau eines Scopes.
+fn load_scope(store: &KnowledgeStore, scope: &WorkbenchScope) -> KnowledgeResult<Workbench> {
     scope.validate()?;
     let pinned = read_file(store, scope, WorkbenchFile::Manifest)?
         .map(|artifact| {
@@ -536,6 +658,99 @@ pub fn load(store: &KnowledgeStore, scope: &WorkbenchScope) -> KnowledgeResult<W
         pinned,
         notes,
         hypotheses,
+        legacy: None,
+    })
+}
+
+/// Bytes used by the automatic workbench projection. Notes are loaded only
+/// by explicit workbench reads. Keeping both inputs in this value binds the
+/// rendered projection to the exact bytes that were checked.
+pub struct WorkbenchContextSnapshot {
+    manifest: Option<String>,
+    hypotheses: Option<String>,
+}
+
+impl WorkbenchContextSnapshot {
+    /// Content revision over both files, distinguishing missing and empty.
+    #[must_use]
+    pub fn revision(&self) -> ContentDigest {
+        let mut digests = [0; 66];
+        for (entry, field) in [self.manifest.as_deref(), self.hypotheses.as_deref()]
+            .into_iter()
+            .zip(
+                digests
+                    .chunks_exact_mut(33)
+                    .map(|field| field.split_at_mut(1)),
+            )
+        {
+            if let Some(entry) = entry {
+                field.0[0] = 1;
+                field
+                    .1
+                    .copy_from_slice(ContentDigest::of(entry.as_bytes()).as_bytes());
+            }
+        }
+        ContentDigest::of(&digests)
+    }
+
+    /// Parse only data consumed by the automatic projection.
+    pub fn into_workbench(self, scope: WorkbenchScope) -> KnowledgeResult<Workbench> {
+        let pinned = self
+            .manifest
+            .map(|manifest| {
+                let (frontmatter, body) = parse_frontmatter(&manifest)?;
+                let mut pins = parse_manifest(&body);
+                attach_pin_times(&mut pins, &frontmatter);
+                Ok::<_, KnowledgeError>(pins)
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let hypotheses = self
+            .hypotheses
+            .map(|hypotheses| {
+                let (_, body) = parse_frontmatter(&hypotheses)?;
+                Ok::<_, KnowledgeError>(parse_hypotheses(&body))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Workbench {
+            scope,
+            pinned,
+            notes: String::new(),
+            hypotheses,
+            legacy: None,
+        })
+    }
+}
+
+/// Read the exact inputs used by automatic context. Each normal workbench
+/// write atomically replaces its file. Readers verify the combined revision
+/// again around assembly and immediately before dispatch.
+pub fn read_context_snapshot(
+    store: &KnowledgeStore,
+    scope: &WorkbenchScope,
+) -> KnowledgeResult<WorkbenchContextSnapshot> {
+    scope.validate()?;
+    let read = |file: WorkbenchFile| -> KnowledgeResult<Option<String>> {
+        let path = file.path(store, scope);
+        let result = std::fs::metadata(&path).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "workbench context input is not a regular file",
+                ));
+            }
+            std::fs::read_to_string(path)
+        });
+        match result {
+            Ok(content) => Ok(Some(content)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    Ok(WorkbenchContextSnapshot {
+        manifest: read(WorkbenchFile::Manifest)?,
+        hypotheses: read(WorkbenchFile::Hypotheses)?,
     })
 }
 
@@ -1812,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_helpers_round_trip_and_derive_project_slugs() {
+    fn scope_helpers_round_trip_and_derive_project_slugs() -> TestResult {
         let scope = WorkbenchScope::Session("abc".to_owned());
         assert_eq!(
             WorkbenchScope::from_path_component(&scope.path_component()),
@@ -1820,11 +2035,102 @@ mod tests {
         );
         assert_eq!(WorkbenchScope::from_path_component("other"), None);
         assert_eq!(WorkbenchScope::from_path_component("session:"), None);
+        let project = WorkbenchScope::project_for_path(Path::new("/home/u/My Repo"))
+            .ok_or(TestError::Missing("project scope"))?;
+        assert!(project.path_component().starts_with("project:my-repo~"));
         assert_eq!(
-            WorkbenchScope::project_for_path(Path::new("/home/u/My Repo")),
-            Some(WorkbenchScope::Project("my-repo".to_owned()))
+            WorkbenchScope::from_path_component(&project.path_component()),
+            Some(project.clone())
         );
+        let earlier = WorkbenchScope::Project("my-repo".to_owned());
+        assert_eq!(project.legacy_scope(), Some(earlier.clone()));
+        assert_eq!(earlier.legacy_scope(), None);
+        for id in ["my-repo~kurz", "my-repo~ABCDEF012345", "~abcdef012345"] {
+            assert_eq!(WorkbenchScope::Project(id.to_owned()).legacy_scope(), None);
+        }
         assert_eq!(WorkbenchScope::project_for_path(Path::new("/")), None);
+        let long = format!("/home/u/{}", "a".repeat(250));
+        let long = WorkbenchScope::project_for_path(Path::new(&long))
+            .ok_or(TestError::Missing("long project scope"))?;
+        assert!(long.path_component().len() <= 255);
+        Ok(())
+    }
+
+    #[test]
+    fn same_named_projects_get_different_scopes() -> TestResult {
+        let store = temporary_store("project-scope")?;
+        let first = store.root().join("a/my-repo");
+        let second = store.root().join("b/my-repo");
+        std::fs::create_dir_all(&first).map_err(ctx("first project"))?;
+        std::fs::create_dir_all(&second).map_err(ctx("second project"))?;
+        let scope = WorkbenchScope::project_for_path(&first);
+        assert!(scope.is_some());
+        assert_eq!(scope, WorkbenchScope::project_for_path(&first));
+        assert_eq!(
+            scope,
+            WorkbenchScope::project_for_path(&store.root().join("b/../a/my-repo"))
+        );
+        assert_ne!(scope, WorkbenchScope::project_for_path(&second));
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_project_entries_are_shown_but_never_changed() -> TestResult {
+        let store = temporary_store("project-legacy")?;
+        let earlier = WorkbenchScope::Project("my-repo".to_owned());
+        append_note(&store, &earlier, &author(), "alte Notiz", at(1)?)?;
+        add_hypothesis(&store, &earlier, &author(), "alte Vermutung", at(2)?)?;
+        let notes_path = WorkbenchFile::Notes.path(&store, &earlier);
+        let before = std::fs::read(&notes_path).map_err(ctx("read earlier notes"))?;
+
+        let scope = WorkbenchScope::project_for_path(Path::new("/home/u/my-repo"))
+            .ok_or(TestError::Missing("project scope"))?;
+        let bench = load(&store, &scope)?;
+        assert!(!bench.is_empty());
+        assert!(bench.note_entries().is_empty());
+        assert!(bench.open_hypotheses().is_empty());
+        let legacy = bench
+            .legacy
+            .as_deref()
+            .ok_or(TestError::Missing("earlier entries"))?;
+        assert_eq!(legacy.scope, earlier);
+        assert_eq!(legacy.note_entries().len(), 1);
+        assert!(
+            !store.workbench_dir(&scope.path_component()).exists(),
+            "reading creates nothing"
+        );
+
+        let options = DigestOptions {
+            max_bytes: 4096,
+            notes_lines: 10,
+            include_decided: true,
+        };
+        let text = digest(&bench, options);
+        assert!(text.contains("project:my-repo"), "{text}");
+        assert!(text.contains("- alte Vermutung"), "{text}");
+        assert!(!text.contains("#1"), "{text}");
+        assert!(
+            digest(
+                &bench,
+                DigestOptions {
+                    max_bytes: 40,
+                    ..options
+                }
+            )
+            .len()
+                <= 40
+        );
+
+        append_note(&store, &scope, &author(), "neue Notiz", at(3)?)?;
+        assert_eq!(
+            std::fs::read(&notes_path).map_err(ctx("read earlier notes again"))?,
+            before
+        );
+        assert!(load(&store, &scope)?.notes.contains("neue Notiz"));
+        assert!(!load(&store, &earlier)?.notes.contains("neue Notiz"));
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
     }
 
     #[test]

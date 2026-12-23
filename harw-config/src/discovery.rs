@@ -788,8 +788,9 @@ fn discover_config_inner(
             };
             // A repository config must not erase profile setup merely by
             // omitting these fields. Explicit values still override the profile.
-            let fields: toml::Value =
-                toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+            let fields: toml::Value = toml::from_str(&content).map_err(|e| {
+                ConfigError::toml_parse(&config_path, &content, e.span(), e.message())
+            })?;
 
             // [network]/[browser]/[dod]/[web]: parsed independently of
             // `HarnessConfig` (see `extract_section`/`strip_new_sections`)
@@ -829,9 +830,10 @@ fn discover_config_inner(
 
             let mut harness_fields = fields.clone();
             strip_new_sections(&mut harness_fields);
-            let mut cfg: HarnessConfig = harness_fields
-                .try_into()
-                .map_err(|e: toml::de::Error| ConfigError::TomlParse(e.to_string()))?;
+            let mut cfg: HarnessConfig =
+                harness_fields.try_into().map_err(|e: toml::de::Error| {
+                    ConfigError::toml_parse(&config_path, "", None, e.message())
+                })?;
             cfg.base_dir = Some(base.clone());
             // Erster vertrauter Layer (`~/.harw`) ist die Baseline, jeder
             // weitere vertraute Layer (aktives Profil) eine Refinement —
@@ -868,7 +870,14 @@ fn discover_config_inner(
         } else {
             AgentSourceLayer::UserGlobal
         };
-        discover_layer_agent_sources(base, definition_layer, &mut resolved.agent_sources)?;
+        // Trust is separate from that label: without a repo layer the profile
+        // is labelled project, but it still belongs to the owner.
+        discover_layer_agent_sources(
+            base,
+            definition_layer,
+            is_dod_policy_layer(layers, base),
+            &mut resolved.agent_sources,
+        )?;
 
         // providers/*.toml
         discover_flat_dir::<ProviderToml>(base, "providers", &mut resolved.providers)?;
@@ -888,8 +897,9 @@ fn discover_config_inner(
         let auth_path = base.join("auth.toml");
         if auth_path.exists() {
             let content = read_file(&auth_path)?;
-            let auth: AuthConfig =
-                toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+            let auth: AuthConfig = toml::from_str(&content).map_err(|e| {
+                ConfigError::toml_parse(&auth_path, &content, e.span(), e.message())
+            })?;
             resolved.auth = auth;
         }
 
@@ -943,13 +953,14 @@ fn apply_restricted_layer(base: &Path, resolved: &mut ResolvedConfig) -> ConfigR
     };
     // Typprüfung (deny_unknown_fields) plus Präsenzprüfung: nur ausdrücklich
     // gesetzte Schlüssel wirken, Serde-Defaults des Repo-Layers nie.
-    let fields: toml::Value =
-        toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+    let fields: toml::Value = toml::from_str(&content).map_err(|e| {
+        ConfigError::toml_parse(&base.join("config.toml"), &content, e.span(), e.message())
+    })?;
     let mut harness_fields = fields.clone();
     strip_new_sections(&mut harness_fields);
-    let restricted: HarnessConfig = harness_fields
-        .try_into()
-        .map_err(|e: toml::de::Error| ConfigError::TomlParse(e.to_string()))?;
+    let restricted: HarnessConfig = harness_fields.try_into().map_err(|e: toml::de::Error| {
+        ConfigError::toml_parse(&base.join("config.toml"), "", None, e.message())
+    })?;
     let scope_diagnostics = merge_layer_into(
         &mut resolved.harness,
         restricted,
@@ -1024,11 +1035,9 @@ fn extract_section<T: serde::de::DeserializeOwned>(
 ) -> ConfigResult<Option<T>> {
     match fields.get(key) {
         None => Ok(None),
-        Some(value) => value
-            .clone()
-            .try_into::<T>()
-            .map(Some)
-            .map_err(|e| ConfigError::TomlParse(format!("[{key}]: {e}"))),
+        Some(value) => value.clone().try_into::<T>().map(Some).map_err(|e| {
+            ConfigError::toml_parse(Path::new(&format!("[{key}]")), "", None, e.message())
+        }),
     }
 }
 
@@ -1116,17 +1125,21 @@ fn merge_restricted_dod(trusted: &mut DodSection, restricted: &DodSection, field
 /// Untertabellen von `[dod]` (PL-100 WP 1.9). Jeder andere Schlüssel von
 /// `[dod]` ist ein Grundschlüssel (`kill_requires_human` …
 /// `findings_window_hours`).
-const DOD_SUB_TABLES: [&str; 3] = ["triage", "approve", "watch"];
+const DOD_SUB_TABLES: [&str; 4] = ["triage", "approve", "watch", "dispatch"];
 
 /// Untertabellen von `[dod]`, die nur die Home-Ebene und das aktive Profil
 /// setzen dürfen (Bedrohung B15, O12): ein Projekt kann weder das
 /// Triage-Modell noch die Same-TTY-Freigabe ändern. Einzige Ausnahme ist die
 /// Verengung `[dod.approve] tui_tty = false` (siehe
 /// [`narrow_approve_from_project`]).
-const DOD_HOME_ONLY_TABLES: [&str; 2] = ["triage", "approve"];
+const DOD_HOME_ONLY_TABLES: [&str; 3] = ["triage", "approve", "dispatch"];
 
 /// Ob `base` die Home-Ebene oder das aktive Profil ist, also eine Ebene, aus
 /// der `[dod.triage]`/`[dod.approve]` gelten.
+///
+/// Dieselbe Antwort entscheidet über die Herkunft von Agentendefinitionen und
+/// Kontextprogrammen (`owner_base` in [`crate::agent_sources`]): nur diese
+/// beiden Ebenen gehören der Nutzerin.
 ///
 /// Die Home-Ebene ist `layers[0]` (`harw_home::LayerReport::layers`,
 /// [`default_config_layers`]). Die Position ist ein Vertrag mit dem
@@ -1187,7 +1200,7 @@ fn parse_dod_section(table: &toml::Value) -> ConfigResult<DodSection> {
     table
         .clone()
         .try_into::<DodSection>()
-        .map_err(|e| ConfigError::TomlParse(format!("[dod]: {e}")))
+        .map_err(|e| ConfigError::toml_parse(Path::new("[dod]"), "", None, e.message()))
 }
 
 /// Übernimmt `[dod]` aus einer vertrauten Ebene.
@@ -1299,6 +1312,7 @@ fn merge_trusted_dod(trusted: &mut DodSection, layer: DodSection, table: &toml::
         triage,
         approve,
         watch,
+        dispatch,
     } = layer;
     let sets_base_key = table.as_table().is_some_and(|keys| {
         keys.keys()
@@ -1343,6 +1357,15 @@ fn merge_trusted_dod(trusted: &mut DodSection, layer: DodSection, table: &toml::
     }
     if field_present(table, &["watch", "autoconnect"]) {
         trusted.watch.autoconnect = autoconnect;
+    }
+    if field_present(table, &["dispatch", "owner"]) {
+        trusted.dispatch.owner = dispatch.owner;
+    }
+    if field_present(table, &["dispatch", "local_read"]) {
+        trusted.dispatch.local_read = dispatch.local_read;
+    }
+    if field_present(table, &["dispatch", "local_answer"]) {
+        trusted.dispatch.local_answer = dispatch.local_answer;
     }
 }
 
@@ -1604,6 +1627,8 @@ fn discover_legacy_agents(
                 target.insert(item.name().to_owned(), item);
             }
             Err(error) => {
+                let error =
+                    ConfigError::toml_parse(&toml_path, &content, error.span(), error.message());
                 let has_definition = entry_path.join("definition.toml").exists();
                 let is_dsl = toml::from_str::<toml::Table>(&content)
                     .is_ok_and(|table| table.contains_key("schema"));
@@ -1615,7 +1640,7 @@ fn discover_legacy_agents(
                     );
                     continue;
                 }
-                return Err(ConfigError::TomlParse(error.to_string()));
+                return Err(error);
             }
         }
     }
@@ -1637,8 +1662,8 @@ fn discover_channels(base: &Path, target: &mut HashMap<String, ChannelToml>) -> 
         }
 
         let content = read_file(&path)?;
-        let file: ChannelFileToml =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let file: ChannelFileToml = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&path, &content, e.span(), e.message()))?;
         for (id, channel) in flatten_channel_file(file) {
             target.insert(id, channel);
         }
@@ -1710,8 +1735,8 @@ fn discover_dir<T: serde::de::DeserializeOwned + HasName>(
         }
 
         let content = read_file(&toml_path)?;
-        let item: T =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let item: T = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&toml_path, &content, e.span(), e.message()))?;
         target.insert(item.name().to_owned(), item);
     }
     Ok(())
@@ -1736,8 +1761,8 @@ fn discover_flat_dir<T: serde::de::DeserializeOwned + HasName>(
         }
 
         let content = read_file(&path)?;
-        let item: T =
-            toml::from_str(&content).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let item: T = toml::from_str(&content)
+            .map_err(|e| ConfigError::toml_parse(&path, &content, e.span(), e.message()))?;
         target.insert(item.name().to_owned(), item);
     }
     Ok(())
@@ -3486,6 +3511,74 @@ allowed_cgroup_prefixes = ["/sys/fs/cgroup/evil.slice/"]
             &home.join("profiles").join(".harw")
         ));
         assert!(!is_dod_policy_layer(&[], &home));
+        Ok(())
+    }
+
+    /// Das Etikett eines Layers hängt von seiner Position ab, `owner_base`
+    /// nicht: Home und Profil gehören der Nutzerin, Repo und die
+    /// Projekteinstellungen unter dem Profil nicht.
+    #[test]
+    fn agent_sources_carry_owner_base_independent_of_the_layer_label() -> TestResult {
+        let (home, profile) = home_and_profile("owner-base")?;
+        let repo = test_directory("owner-base-repo")?;
+        let settings = profile.join("projects").join("beispiel-0123456789ab");
+        for (base, name) in [
+            (&home, "home-worker"),
+            (&profile, "profile-worker"),
+            (&repo, "repo-worker"),
+            (&settings, "settings-worker"),
+        ] {
+            write_definition(
+                base,
+                name,
+                &worker_definition(
+                    &format!("user.agent.{name}@1"),
+                    name,
+                    "admitted = [\"fs.read\"]",
+                ),
+            )?;
+            let programs = base.join("agents").join("context-programs");
+            std::fs::create_dir_all(&programs).map_err(ctx("Programmordner"))?;
+            std::fs::write(programs.join("digest.toml"), "schema = \"x\"\n")
+                .map_err(ctx("digest.toml"))?;
+        }
+
+        let owned = |config: &ResolvedConfig| -> Vec<(AgentSourceLayer, bool)> {
+            config
+                .agent_sources
+                .definitions
+                .iter()
+                .map(|source| (source.layer, source.owner_base))
+                .collect()
+        };
+        let personal = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Home und Profil entdecken"))?;
+        assert_eq!(
+            owned(&personal),
+            [
+                (AgentSourceLayer::UserGlobal, true),
+                (AgentSourceLayer::Project, true),
+            ]
+        );
+        let full = discover_config(&[
+            home.clone(),
+            profile.clone(),
+            repo.clone(),
+            settings.clone(),
+        ])
+        .map_err(ctx("Alle Ebenen entdecken"))?;
+        let flags: Vec<bool> = owned(&full).into_iter().map(|(_, owner)| owner).collect();
+        assert_eq!(flags, [true, true, false, false]);
+        let programs: Vec<bool> = full
+            .agent_sources
+            .context_programs
+            .iter()
+            .map(|source| source.owner_base)
+            .collect();
+        assert_eq!(programs, [true, true, false, false]);
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        std::fs::remove_dir_all(repo).map_err(ctx("Repo-Verzeichnis entfernen"))?;
         Ok(())
     }
 

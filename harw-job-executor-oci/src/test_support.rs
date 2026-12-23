@@ -27,6 +27,12 @@ pub(crate) struct Behavior {
     pub(crate) spoof_owner: bool,
     /// Report a different image id than the pinned image's.
     pub(crate) wrong_image: bool,
+    /// Refuse to attach to a container.
+    pub(crate) attach_fails: bool,
+    /// Refuse to list containers.
+    pub(crate) list_fails: bool,
+    /// Report this attached network instead of the requested one.
+    pub(crate) other_network: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +49,10 @@ struct State {
     containers: HashMap<String, Container>,
     log: Vec<(String, String)>,
     behavior: Behavior,
+    /// Body of the latest create request.
+    created: serde_json::Value,
+    /// Everything that arrived on attached stdin streams.
+    stdin: Vec<u8>,
 }
 
 /// A fake engine listening on a temp-dir socket.
@@ -108,6 +118,22 @@ impl FakeEngine {
             .next()
             .map(|c| c.host.clone())
             .ok_or(TestError::Missing("container"))
+    }
+
+    /// Body of the latest create request.
+    pub(crate) fn created(&self) -> serde_json::Value {
+        self.state
+            .lock()
+            .map(|s| s.created.clone())
+            .unwrap_or_default()
+    }
+
+    /// Bytes that arrived on attached stdin streams that have ended.
+    pub(crate) fn stdin(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .map(|s| s.stdin.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn container_count(&self) -> usize {
@@ -198,6 +224,7 @@ fn serve(mut conn: UnixStream, state: &Arc<Mutex<State>>) {
         st.seq += 1;
         let id = format!("{:064x}", st.seq);
         let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        st.created = req.clone();
         st.containers.insert(
             id.clone(),
             Container {
@@ -214,6 +241,9 @@ fn serve(mut conn: UnixStream, state: &Arc<Mutex<State>>) {
         );
     }
     if path.contains("/containers/json") {
+        if behavior.list_fails {
+            return respond(&mut conn, 500, b"{}");
+        }
         let ids: Vec<_> = st
             .containers
             .keys()
@@ -253,6 +283,11 @@ fn serve(mut conn: UnixStream, state: &Arc<Mutex<State>>) {
                         .collect()
                 })
                 .unwrap_or_default();
+            let network = behavior
+                .other_network
+                .clone()
+                .or_else(|| host["NetworkMode"].as_str().map(str::to_owned))
+                .unwrap_or_default();
             let doc = serde_json::json!({
                 "Id": id,
                 "Created": "2026-10-03T10:00:00.123456789Z",
@@ -262,8 +297,22 @@ fn serve(mut conn: UnixStream, state: &Arc<Mutex<State>>) {
                 "HostConfig": host,
                 "State": {"Running": c.running, "ExitCode": c.exit_code.unwrap_or(0)},
                 "Mounts": mounts,
+                "NetworkSettings": {"Networks": {network: {"NetworkID": "n"}}},
             });
             respond(&mut conn, 200, doc.to_string().as_bytes());
+        }
+        ("POST", "attach") => {
+            if behavior.attach_fails {
+                return respond(&mut conn, 500, b"{}");
+            }
+            drop(st);
+            let head = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n";
+            let _ = conn.write_all(head.as_bytes());
+            let mut bytes = Vec::new();
+            let _ = conn.read_to_end(&mut bytes);
+            if let Ok(mut s) = state.lock() {
+                s.stdin.extend(bytes);
+            }
         }
         ("POST", "start") => {
             if let Some(c) = st.containers.get_mut(&id) {

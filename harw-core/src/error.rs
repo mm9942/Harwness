@@ -50,6 +50,9 @@ pub enum CoreError {
     #[msg("tool catalog contains duplicate tool name '{name}'")]
     DuplicateTool { name: String },
 
+    #[msg("authored model projection changes the callable contract of tool '{name}'")]
+    InvalidToolProjection { name: String },
+
     #[msg("session {session_id} attempted tool execution without a trusted sandbox context")]
     MissingToolExecutionContext { session_id: String },
 

@@ -105,6 +105,8 @@ pub struct WorkspaceSandbox {
     pub host_path: Option<HostPathBinding>,
     /// Size of the sandbox's `/tmp`.
     pub tmpfs_size: Option<NonZeroU64>,
+    /// A delegated per-attempt cgroup is a prerequisite for this launch.
+    pub requires_job_cgroup: bool,
 }
 
 impl WorkspaceSandbox {
@@ -124,6 +126,7 @@ impl WorkspaceSandbox {
             modules: SandboxProfile::Strict,
             host_path: None,
             tmpfs_size: None,
+            requires_job_cgroup: false,
         }
     }
 }
@@ -419,6 +422,8 @@ pub struct AttemptCgroup {
     /// The delegated cgroup root, hierarchy-relative (e.g. `/harw.slice`),
     /// the direct parent of the attempt cgroup.
     pub delegated_root: String,
+    /// Optional boot, scope and kernel-id equality key captured at launch.
+    pub observation: Option<harw_types::ContentDigest>,
 }
 
 /// Most attested attempt cgroups the host port holds at once (attempts
@@ -445,16 +450,35 @@ struct AttemptCgroups {
 #[derive(Debug, Default)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct AttestedLedger {
-    roots: HashMap<String, String>,
+    roots: HashMap<String, (String, Option<harw_types::ContentDigest>)>,
     order: VecDeque<String>,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl AttemptCgroups {
+    /// A foreground observation must not consume the launch attestation.
+    fn observation(&self, attempt: &harw_job::AttemptId) -> Option<harw_types::ContentDigest> {
+        self.attested
+            .try_lock()
+            .ok()?
+            .roots
+            .get(attempt.as_str())?
+            .1
+    }
+
     /// Records that `attempt_id` runs in its own cgroup below `root`.
-    fn record(&self, attempt_id: &str, root: String) {
+    fn record(
+        &self,
+        attempt_id: &str,
+        root: String,
+        observation: Option<harw_types::ContentDigest>,
+    ) {
         let mut ledger = self.attested.lock().unwrap_or_else(PoisonError::into_inner);
-        if ledger.roots.insert(attempt_id.to_owned(), root).is_some() {
+        if ledger
+            .roots
+            .insert(attempt_id.to_owned(), (root, observation))
+            .is_some()
+        {
             return;
         }
         ledger.order.push_back(attempt_id.to_owned());
@@ -474,11 +498,12 @@ impl AttemptCgroups {
     /// Takes the attestation of `attempt_id`, if any.
     fn take(&self, attempt_id: &str) -> Option<AttemptCgroup> {
         let mut ledger = self.attested.lock().unwrap_or_else(PoisonError::into_inner);
-        let delegated_root = ledger.roots.remove(attempt_id)?;
+        let (delegated_root, observation) = ledger.roots.remove(attempt_id)?;
         ledger.order.retain(|id| id != attempt_id);
         Some(AttemptCgroup {
             attempt_id: attempt_id.to_owned(),
             delegated_root,
+            observation,
         })
     }
 
@@ -614,6 +639,16 @@ pub trait CommandPort: std::fmt::Debug + Send + Sync {
         let _ = profile;
         None
     }
+
+    /// The workspace backend of this exact port when it is configured to
+    /// create a dedicated cgroup before starting every attempt.
+    fn workspace_backend_with_job_cgroup(
+        &self,
+        profile: SandboxProfileName,
+    ) -> Option<BackendKind> {
+        let _ = profile;
+        None
+    }
 }
 
 /// [`CommandPort`] over a [`JobRuntime`].
@@ -624,6 +659,7 @@ pub struct JobCommandPort<S, E> {
     /// Attempts the host executor started in their own cgroup (host port
     /// on Linux only; PL-97 E4).
     cgroups: Option<Arc<AttemptCgroups>>,
+    job_cgroups_enabled: bool,
 }
 
 /// What a workspace request's attempt needs besides its spec (module docs).
@@ -639,6 +675,7 @@ struct WorkspaceLaunch {
     host_path: Option<HostPathBinding>,
     /// Size of `/tmp`.
     tmpfs_size: Option<NonZeroU64>,
+    read_only_workspace_program: bool,
 }
 
 /// The registrations of workspace requests between submission and attempt
@@ -1051,6 +1088,7 @@ impl JobCommandPort<harw_job::FsJobRecordStore, HostCommandExecutor> {
             }
             Err(error) => return Err(format!("job executor: {error}")),
         };
+        let job_cgroups_enabled = executor.host_executor().options().cgroup_root.is_some();
         let runtime = JobRuntime::builder()
             .store(store)
             .executor(executor)
@@ -1061,6 +1099,7 @@ impl JobCommandPort<harw_job::FsJobRecordStore, HostCommandExecutor> {
             runtime,
             router: Some(router),
             cgroups: Some(cgroups),
+            job_cgroups_enabled,
         })
     }
 }
@@ -1155,6 +1194,9 @@ impl HostCommandExecutor {
             if let Some(size) = launch.tmpfs_size {
                 bwrap = bwrap.with_tmpfs_size(size);
             }
+            if launch.read_only_workspace_program {
+                bwrap = bwrap.with_read_only_workspace_program();
+            }
             bwrap
         };
         // Only the Bubblewrap backends mount modules; the others share one
@@ -1181,6 +1223,7 @@ impl HostCommandExecutor {
                     modules: SandboxProfile::Strict,
                     host_path: None,
                     tmpfs_size: None,
+                    read_only_workspace_program: false,
                 },
             ),
         };
@@ -1235,7 +1278,12 @@ impl HostCommandExecutor {
             ctx.attempt_id.as_str(),
             observed,
         ) {
-            self.cgroups.record(ctx.attempt_id.as_str(), root);
+            let observation = started
+                .identity
+                .as_ref()
+                .and_then(|identity| executor.observed_cgroup(ctx, identity));
+            self.cgroups
+                .record(ctx.attempt_id.as_str(), root, observation);
         }
     }
 
@@ -1367,6 +1415,7 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
             runtime,
             router: None,
             cgroups: None,
+            job_cgroups_enabled: false,
         }
     }
 
@@ -1378,6 +1427,7 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
             runtime,
             router: None,
             cgroups: Some(cgroups),
+            job_cgroups_enabled: false,
         }
     }
 
@@ -1400,12 +1450,16 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
                     .to_owned(),
             );
         };
+        if workspace.requires_job_cgroup && !self.job_cgroups_enabled {
+            return Err("workspace requires a delegated job cgroup".to_owned());
+        }
         let guard = router.register(WorkspaceLaunch {
             root: workspace.root.clone(),
             networked: needs_network(workspace.profile),
             modules: workspace.modules.clone(),
             host_path: workspace.host_path.clone(),
             tmpfs_size: workspace.tmpfs_size,
+            read_only_workspace_program: workspace.requires_job_cgroup,
         });
         spec.idempotency_key =
             Some(IdempotencyKey::new(guard.key.clone()).map_err(|error| error.to_string())?);
@@ -1516,6 +1570,16 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
         self.router.as_ref().map(|router| router.backend(profile))
     }
 
+    fn workspace_backend_with_job_cgroup(
+        &self,
+        profile: SandboxProfileName,
+    ) -> Option<BackendKind> {
+        self.router
+            .as_ref()
+            .filter(|_| self.job_cgroups_enabled)
+            .map(|router| router.backend(profile))
+    }
+
     fn start(&self, request: CommandRequest) -> StartFuture<'_> {
         Box::pin(async move {
             let started = Instant::now();
@@ -1541,6 +1605,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 .await
                 .map_err(|error| error.to_string())?;
             let job_id = handle.id().clone();
+            let expected = handle.attempt_id().clone();
             let runtime = self.runtime.clone();
             let Some(mut frames) = frames else {
                 return Err("the runtime returned no frame stream".to_owned());
@@ -1623,6 +1688,11 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                     Err(error) => CommandOutcome::failed(error.to_string(), started),
                 }
             });
+            if attempt.as_ref() == Some(&expected)
+                && let Some(observer) = crate::work_audit::current()
+            {
+                observer(&job_id, cgroup.as_ref().and_then(|group| group.observation));
+            }
             Ok(StartedCommand {
                 stdin,
                 stdout,
@@ -1659,6 +1729,20 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 return CommandOutcome::failed("the runtime returned no frame stream", started);
             };
             let id = handle.id().clone();
+            let expected = handle.attempt_id().clone();
+            let mut observer = crate::work_audit::current();
+            let mut observe_start = |event: &FrameEvent| {
+                if let FrameEvent::Frame(JobFrame::AttemptStarted { attempt_id, .. }) = event
+                    && *attempt_id == expected
+                    && let Some(notify) = observer.take()
+                {
+                    let proof = self
+                        .cgroups
+                        .as_ref()
+                        .and_then(|groups| groups.observation(attempt_id));
+                    notify(&id, proof);
+                }
+            };
             let mut collector = Collector {
                 budget: request.max_output_bytes,
                 used: 0,
@@ -1678,6 +1762,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                     event = frames.next(), if frames_open => match event {
                         None => frames_open = false,
                         Some(event) => {
+                            observe_start(&event);
                             if collector.event(event) {
                                 over_budget = true;
                                 if !stop_sent {
@@ -1695,6 +1780,7 @@ impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
                 }
             };
             while let Ok(Some(event)) = tokio::time::timeout(DRAIN, frames.next()).await {
+                observe_start(&event);
                 if collector.event(event) {
                     over_budget = true;
                 }
@@ -2246,13 +2332,15 @@ mod cgroup_attestation_tests {
     #[test]
     fn an_attestation_is_collected_once_and_only_for_its_attempt() {
         let ledger = AttemptCgroups::default();
-        ledger.record("a-e1", "/harw.slice".to_owned());
+        let observation = Some(harw_types::ContentDigest::of(b"launch"));
+        ledger.record("a-e1", "/harw.slice".to_owned(), observation);
         assert_eq!(ledger.take("b-e1"), None);
         assert_eq!(
             ledger.take("a-e1"),
             Some(AttemptCgroup {
                 attempt_id: "a-e1".to_owned(),
                 delegated_root: "/harw.slice".to_owned(),
+                observation,
             })
         );
         assert_eq!(ledger.take("a-e1"), None, "never handed out twice");
@@ -2262,7 +2350,7 @@ mod cgroup_attestation_tests {
     fn a_full_ledger_evicts_the_oldest_attestation() {
         let ledger = AttemptCgroups::default();
         for index in 0..=MAX_ATTESTED_CGROUPS {
-            ledger.record(&format!("a{index}-e1"), "/harw.slice".to_owned());
+            ledger.record(&format!("a{index}-e1"), "/harw.slice".to_owned(), None);
         }
         assert_eq!(ledger.len(), MAX_ATTESTED_CGROUPS);
         assert_eq!(ledger.take("a0-e1"), None, "the oldest went first");

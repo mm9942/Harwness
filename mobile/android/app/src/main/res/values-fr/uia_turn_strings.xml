@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_turn_purpose">Objectif : %1$s</string>
+    <string name="uia_turn_restriction">Restriction : %1$s</string>
+    <string name="uia_turn_applied">Appliqué : %1$s</string>
+    <string name="uia_turn_unsupported">Cette connexion n’applique ni objectif ni restriction. Réinitialisez les deux pour envoyer.</string>
+    <string name="uia_turn_purpose_research">Rechercher</string>
+    <string name="uia_turn_purpose_recall">Retrouver des éléments passés</string>
+    <string name="uia_turn_purpose_execute">Faire réaliser quelque chose</string>
+    <string name="uia_turn_purpose_follow_up">Poursuivre un sujet</string>
+</resources>

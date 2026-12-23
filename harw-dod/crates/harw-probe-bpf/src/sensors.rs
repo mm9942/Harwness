@@ -218,9 +218,9 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 /// Eines der vier Objekte, die `make build-bpf` erzeugt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BpfObjectKind {
-    /// `exec.bpf.o` — `sched:sched_process_exec`.
+    /// `exec.bpf.o` — `tp_btf/sched_process_exec`.
     Exec,
-    /// `exit.bpf.o` — `sched:sched_process_exit`.
+    /// `exit.bpf.o` — `tp_btf/sched_process_exit`.
     Exit,
     /// `tcp_v4_connect.bpf.o` — `fentry/tcp_v4_connect`.
     TcpV4Connect,

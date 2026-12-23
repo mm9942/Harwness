@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_permanent_on">Activados hasta que los desactives. La entrega puede fallar.</string>
+    <string name="dod_wake_permanent_consent">Nodo %1$s\n\nLos avisos siguen activados hasta que los desactives aquí, el nodo retire el permiso o este teléfono pierda su rol de propietario. Harw renueva el registro por sí solo y no vuelve a preguntar. Comparte el token de Firebase de este teléfono con el nodo y su servicio de retransmisión de DoD. Google recibe metadatos de entrega y un identificador aleatorio fuera de Tor. Los hallazgos y las preguntas permanecen en el nodo.\n\nLos avisos pueden retrasarse o perderse. La bandeja de entrada solo se abre tras desbloquear y comprobar la conexión autorizada. Mientras estés desconectado manualmente, este teléfono no muestra avisos. Si seleccionas otro nodo, los avisos terminan.</string>
+    <string name="dod_wake_permanent_once">Este consentimiento procede de una versión anterior y termina a las 24 horas. Confírmalo una vez más y los avisos seguirán activados hasta que los desactives.</string>
+    <string name="dod_wake_permanent_keep">Mantener siempre activados</string>
+    <string name="dod_wake_permanent_pending">Desactivados en este teléfono. El nodo aún no ha confirmado la baja. Harw la repite en la próxima conexión.</string>
+    <string name="dod_wake_permanent_refused">En pausa. El nodo no permite avisos en este momento. Harw vuelve a comprobarlo por sí solo.</string>
+    <string name="dod_wake_permanent_ended">El nodo ha terminado los avisos. Vuelve a activarlos si aún los quieres.</string>
+</resources>

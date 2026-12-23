@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_alert_high_channel">DoD · Prioridad alta</string>
+    <string name="dod_alert_high_title">Alerta de seguridad de Harw</string>
+    <string name="dod_alert_high_message">Nuevo hallazgo de alta prioridad. Abre DoD para revisarlo.</string>
+    <string name="dod_alert_health_channel">DoD · Sensores y cobertura</string>
+    <string name="dod_alert_health_title">Cobertura de seguridad de Harw</string>
+    <string name="dod_alert_health_message">Ha cambiado la cobertura de supervisión. Revisa los sensores en DoD.</string>
+    <string name="dod_alert_questions_channel">DoD · Preguntas al operador</string>
+    <string name="dod_alert_questions_title">Pregunta de Harw</string>
+    <string name="dod_alert_questions_message">Hay una pregunta de seguridad pendiente. Abre la bandeja de DoD.</string>
+    <string name="dod_alert_dispatch_channel">DoD · Cobertura del distribuidor</string>
+    <string name="dod_alert_dispatch_title">Cobertura del distribuidor de Harw</string>
+    <string name="dod_alert_dispatch_message">Ha cambiado la cobertura del distribuidor. Revisa DoD.</string>
+    <string name="dod_alert_dispatch_lost">Fuente del distribuidor no disponible. Revisa la cobertura de DoD.</string>
+    <string name="dod_alert_dispatch_changed">Ha cambiado la cobertura o la capacidad de clasificación. Revisa DoD.</string>
+    <string name="dod_alert_dispatch_source_gap">Faltan datos del historial de una fuente de seguridad. Revisa la cobertura de DoD.</string>
+    <string name="dod_alert_dispatch_gap">Faltan datos del historial del distribuidor. Revisa la cobertura de DoD.</string>
+    <string name="dod_alert_dispatch_limited">La capacidad de clasificación es limitada. Revisa las decisiones de DoD.</string>
+    <string name="dod_alert_defense_channel">DoD · Historial de medidas de protección</string>
+    <string name="dod_alert_defense_title">Medidas de protección de Harw</string>
+    <string name="dod_alert_defense_message">El registro de seguridad tiene un nuevo resultado. Revísalo en DoD.</string>
+    <string name="dod_alert_save_failed">Ajustes de notificaciones no disponibles. Revisa el almacenamiento y vuelve a intentarlo.</string>
+    <string name="dod_alert_muted_os">Silenciado en Android</string>
+    <string name="dod_alert_test">Probar</string>
+    <string name="dod_alert_test_title">Harw · Notificación de prueba</string>
+    <string name="dod_alert_test_posted">Prueba enviada a Android. Revisa tus notificaciones.</string>
+    <string name="dod_alert_test_failed">Android no aceptó la prueba. Revisa los permisos de notificación.</string>
+    <string name="dod_alert_expired">Esta alerta ya no está disponible. Vuelve a DoD para actualizar.</string>
+    <string name="dod_live_yes">Sí</string>
+    <string name="dod_live_no">No</string>
+    <string name="dod_live_title">Observaciones actuales de contención</string>
+    <string name="dod_live_unknown">Contención actual desconocida</string>
+    <string name="dod_live_expired">Sin observación actual. Actualiza para volver a comprobarlo.</string>
+    <string name="dod_live_target">Huella del objetivo · %1$s</string>
+    <string name="dod_live_freeze">Congelación solicitada · %1$s\nCongelado en el núcleo · %2$s</string>
+    <string name="dod_live_network">Regla de entrada presente · %1$s\nRegla de salida presente · %2$s</string>
+    <string name="dod_live_generation">Generación de reglas %1$s · %2$s</string>
+    <string name="dod_live_network_unknown">Reglas de red actuales desconocidas</string>
+    <string name="dod_live_limit">Estas comprobaciones no demuestran el aislamiento total ni el bloqueo del tráfico.</string>
+    <string name="dod_total_unknown">Total de hallazgos conservados desconocido</string>
+    <string name="dod_total_retained">Hallazgos conservados en esta fuente · %1$s</string>
+    <string name="dod_sensor_findings">Ver hallazgos de %1$s</string>
+    <string name="dod_sensor_filter">Sensor %1$s · %2$d coincidencias en esta página</string>
+    <string name="dod_sensor_all">Mostrar todos los sensores</string>
+</resources>

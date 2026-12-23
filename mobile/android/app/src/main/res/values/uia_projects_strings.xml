@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_projects_title">Projects</string>
+    <string name="uia_projects_unnamed">Project</string>
+    <string name="uia_projects_empty">Projects with their own memory appear here: what the assistant learns in one stays in it.</string>
+    <string name="uia_projects_own">Own memory</string>
+    <string name="uia_projects_locked">Locked</string>
+    <string name="uia_projects_deleting">Being deleted</string>
+    <string name="uia_projects_deleted">Memory deleted</string>
+    <string name="uia_projects_unavailable">Memory cannot be checked now</string>
+    <string name="uia_projects_unknown">State unknown</string>
+    <string name="uia_projects_reads_general">Reads: general knowledge</string>
+    <string name="uia_projects_reads_projects">Reads: other projects</string>
+    <string name="uia_projects_open">Open</string>
+    <string name="uia_projects_new">New project</string>
+    <string name="uia_projects_leave">Leave project</string>
+    <string name="uia_projects_settings">Memory settings</string>
+    <string name="uia_projects_start_empty">Start with empty memory</string>
+    <string name="uia_projects_limits">Files, reminders, notes and research are not available in a project with its own memory yet. Use the general conversation.</string>
+    <string name="uia_projects_deleted_read">You can read this chat. To write again, start with an empty memory.</string>
+    <string name="uia_projects_locked_here">This project is locked until you decide about its folder.</string>
+    <string name="uia_projects_state_unknown">The state of this project is not known. You cannot write until it is checked.</string>
+    <string name="uia_projects_gone">This project is no longer available here.</string>
+    <string name="uia_projects_changed">The project was changed meanwhile. Nothing was changed here. This is the current list.</string>
+    <string name="uia_projects_unconfirmed">It is not clear whether the empty memory was started. Load the list again.</string>
+    <string name="uia_projects_open_unclear">It is not clear whether the project was opened. You can open it again.</string>
+    <string name="uia_projects_open_failed">This project conversation could not be opened. You return to your other conversation.</string>
+    <string name="uia_projects_read_only">This device can see the projects but cannot open or change them.</string>
+    <string name="uia_projects_refused_locked">This project is locked. Decide about its folder first.</string>
+    <string name="uia_projects_refused_deleting">The memory of this project is being deleted.</string>
+    <string name="uia_projects_refused_deleted">The memory of this project was deleted.</string>
+    <string name="uia_projects_refused_unavailable">This cannot be checked now. Nothing was changed.</string>
+    <string name="uia_projects_refused_too_many">There are too many projects with their own memory.</string>
+    <string name="uia_projects_created_normal">This project uses the normal memory. Talk about it in the general conversation.</string>
+    <string name="uia_projects_scope">These settings apply only to this assistant.</string>
+    <string name="uia_projects_general_recall">General knowledge is read only if this assistant uses automatic recall.</string>
+    <string name="uia_projects_switch_off">Turning a switch off stops new reads. What is already in the chat stays there.</string>
+    <string name="uia_projects_delete_chat">The chat stays readable. The model starts fresh.</string>
+    <string name="uia_projects_relink_all">This decision applies to the whole project and to the memories of all assistants in it.</string>
+</resources>

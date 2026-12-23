@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -41,13 +42,22 @@ internal fun normalizeAdminUrl(input: String): String? {
     return text
 }
 
+/** A failure of the admin call; [textRes] is resolved in the app's language where it is shown. */
+internal class AdminServiceException(
+    @StringRes val textRes: Int,
+    message: String,
+    vararg val args: Any,
+) : IllegalStateException(message)
+
 private fun readLimited(stream: InputStream): String {
     val out = ByteArrayOutputStream()
     val buffer = ByteArray(2048)
     while (true) {
         val n = stream.read(buffer)
         if (n < 0) break
-        check(out.size() + n <= MaxAdminResponseBytes) { "Die Antwort des Admin-Dienstes ist zu groß." }
+        if (out.size() + n > MaxAdminResponseBytes) {
+            throw AdminServiceException(R.string.chat_screen_admin_response_too_large, "The admin service response is too large.")
+        }
         out.write(buffer, 0, n)
     }
     return out.toString(Charsets.UTF_8.name())
@@ -68,8 +78,14 @@ internal fun adminJsonCall(url: String, body: String?): JSONObject {
             connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
         }
         val code = connection.responseCode
-        check(code in 200..299) {
-            if (code == 429) "Zu viele Anfragen; bitte später erneut versuchen." else "Der Admin-Dienst hat die Anfrage abgelehnt (HTTP $code)."
+        if (code !in 200..299) {
+            throw if (code == 429) {
+                AdminServiceException(R.string.chat_screen_admin_too_many_requests, "Too many requests; please try again later.")
+            } else {
+                AdminServiceException(
+                    R.string.chat_screen_admin_rejected, "The admin service rejected the request (HTTP $code).", code,
+                )
+            }
         }
         val text = connection.inputStream.use(::readLimited)
         return JSONObject(text)

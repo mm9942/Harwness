@@ -14,6 +14,127 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ("agents", include_str!("locales/agents.json")),
     ("mission", include_str!("locales/mission.json")),
     ("history", include_str!("locales/history.json")),
+    ("personal", include_str!("locales/personal.json")),
+    ("outreach", include_str!("locales/outreach.json")),
+    ("uia_live", include_str!("locales/assistant/uia_live.json")),
+    (
+        "uia_notices",
+        include_str!("locales/assistant/uia_notices.json"),
+    ),
+    (
+        "uia_approvals",
+        include_str!("locales/assistant/uia_approvals.json"),
+    ),
+    (
+        "uia_work_list",
+        include_str!("locales/assistant/uia_work_list.json"),
+    ),
+    (
+        "uia_work_control",
+        include_str!("locales/assistant/uia_work_control.json"),
+    ),
+    ("uia_sessions", include_str!("locales/uia_sessions.json")),
+    (
+        "uia_policy",
+        include_str!("locales/assistant/uia_policy.json"),
+    ),
+    (
+        "uia_chat_settings",
+        include_str!("locales/assistant/uia_chat_settings.json"),
+    ),
+    (
+        "uia_chat_confirm",
+        include_str!("locales/assistant/uia_chat_confirm.json"),
+    ),
+    (
+        "uia_persona_editor",
+        include_str!("locales/assistant/uia_persona_editor.json"),
+    ),
+    (
+        "uia_learning_control",
+        include_str!("locales/assistant/uia_learning_control.json"),
+    ),
+    ("uia_proposals", include_str!("locales/uia_proposals.json")),
+    ("uia_threads", include_str!("locales/uia_threads.json")),
+    ("uia_projects", include_str!("locales/uia_projects.json")),
+    (
+        "uia_capabilities_view",
+        include_str!("locales/uia_capabilities_view.json"),
+    ),
+    ("uia_local", include_str!("locales/uia_local.json")),
+    (
+        "uia_transcript",
+        include_str!("locales/uia_transcript.json"),
+    ),
+    (
+        "uia_attachments",
+        include_str!("locales/uia_attachments.json"),
+    ),
+    (
+        "uia_topics",
+        include_str!("locales/assistant/uia_topics.json"),
+    ),
+    (
+        "uia_watches",
+        include_str!("locales/assistant/uia_watches.json"),
+    ),
+    (
+        "uia_wakes",
+        include_str!("locales/assistant/uia_wakes.json"),
+    ),
+    (
+        "uia_research",
+        include_str!("locales/assistant/uia_research.json"),
+    ),
+    (
+        "uia_contact",
+        include_str!("locales/assistant/uia_contact.json"),
+    ),
+    (
+        "uia_devices",
+        include_str!("locales/assistant/uia_devices.json"),
+    ),
+    (
+        "uia_memory_grants",
+        include_str!("locales/assistant/uia_memory_grants.json"),
+    ),
+    (
+        "project_memory",
+        include_str!("locales/project_memory.json"),
+    ),
+    (
+        "uia_memory_settings",
+        include_str!("locales/assistant/uia_memory_settings.json"),
+    ),
+    (
+        "uia_memory_profile",
+        include_str!("locales/assistant/uia_memory_profile.json"),
+    ),
+    ("uia_remember", include_str!("locales/uia_remember.json")),
+    (
+        "uia_result_decision",
+        include_str!("locales/assistant/uia_result_decision.json"),
+    ),
+    (
+        "uia_goals",
+        include_str!("locales/assistant/uia_goals.json"),
+    ),
+    (
+        "uia_provisioning",
+        include_str!("locales/assistant/uia_provisioning.json"),
+    ),
+    (
+        "uia_teams",
+        include_str!("locales/assistant/uia_teams.json"),
+    ),
+    (
+        "uia_defense",
+        include_str!("locales/assistant/uia_defense.json"),
+    ),
+    (
+        "uia_setup_steps",
+        include_str!("locales/assistant/uia_setup_steps.json"),
+    ),
     ("tool_chrome", include_str!("locales/tool_chrome.json")),
     (
         "activity_chrome",
@@ -35,7 +156,10 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ("help", include_str!("locales/help.json")),
     ("pickers", include_str!("locales/pickers.json")),
     ("dialogs", include_str!("locales/dialogs.json")),
+    ("device_access", include_str!("locales/device_access.json")),
     ("dispatch", include_str!("locales/dispatch.json")),
+    ("hosted_rights", include_str!("locales/hosted_rights.json")),
+    ("remote_folder", include_str!("locales/remote_folder.json")),
     ("common", include_str!("locales/common.json")),
     ("settings", include_str!("locales/settings.json")),
 ];

@@ -55,8 +55,9 @@ use crate::consolidation::{
 };
 use crate::error::MemoryError;
 use crate::extraction::{ExtractionError, IncomingStore};
-use crate::facts::{Fact, FactScope, FactStore, FactType, redact, slugify};
+use crate::facts::{Fact, FactScope, FactStore, FactTerms, FactType, redact, slugify};
 use crate::file_index::{FileKnowledgeIndex, extract_file_knowledge};
+use crate::project_part::{Origin, OriginLabel, is_origin_label, is_reserved_source};
 
 /// Marker im `fs.read`-Ausgabetext für gekürzte Ausgaben (siehe
 /// `harw-tool-fs/src/read.rs`). Solche Ausgaben enthalten nicht den vollen
@@ -629,6 +630,8 @@ fn finding_to_fact(
             arr.iter()
                 .filter_map(|e| e.get("locator").and_then(|v| v.as_str()))
                 .map(redact)
+                // Belege stammen vom Modell und dürfen keine Herkunft behaupten.
+                .filter(|locator| !is_reserved_source(locator))
                 .collect()
         })
         .unwrap_or_default();
@@ -870,6 +873,22 @@ pub fn consolidate_memories_with_options(
     deadline: Deadline,
     max_unused_days: i64,
 ) -> Result<ConsolidationReport, ConsolidationError> {
+    consolidate_memories_with_origin(memories_root, scope, deadline, max_unused_days, None)
+}
+
+/// Wie [`consolidate_memories_with_options`], aber neue Fakten erhalten die
+/// Herkunft `origin` (siehe [`FactStore::with_origin`]). Nur für
+/// vertrauenswürdigen Laufzeitcode; `None` heißt unbekannt.
+///
+/// # Errors
+/// Siehe [`consolidate_memories_with_deadline`].
+pub fn consolidate_memories_with_origin(
+    memories_root: &Path,
+    scope: FactScope,
+    deadline: Deadline,
+    max_unused_days: i64,
+    origin: Option<OriginLabel>,
+) -> Result<ConsolidationReport, ConsolidationError> {
     let lock = match ConsolidationLock::try_acquire(memories_root) {
         Ok(lock) => lock,
         Err(MemoryError::LockContention { .. }) => {
@@ -878,7 +897,7 @@ pub fn consolidate_memories_with_options(
         }
         Err(e) => return Err(e.into()),
     };
-    let result = run_consolidation(memories_root, scope, deadline, max_unused_days);
+    let result = run_consolidation(memories_root, scope, deadline, max_unused_days, origin);
     let _ = lock.release();
     result
 }
@@ -887,6 +906,11 @@ pub fn consolidate_memories_with_options(
 /// untereinander, vermerkt Widersprüche. Plant vollständig im Speicher,
 /// prüft die Frist, wendet dann an (erst Merge-Ergebnisse schreiben, dann
 /// Duplikate löschen — ein Abbruch dazwischen verliert nie Inhalt).
+///
+/// Geplant wird ohne Herkunftslabel, sonst gälten alle Fakten gleicher
+/// Herkunft als Fakten mit gemeinsamem Beleg. Die Herkunft eines
+/// Merge-Ergebnisses folgt aus den gespeicherten Fakten, nicht aus den
+/// vereinigten `sources`.
 fn dedupe_existing(
     store: &FactStore,
     memories_root: &Path,
@@ -896,6 +920,21 @@ fn dedupe_existing(
     deadline.check("dedupe-read")?;
     let mut facts = store.list()?;
     facts.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut origins: HashMap<String, Origin> = HashMap::new();
+    let mut terms: HashMap<String, FactTerms> = HashMap::new();
+    for fact in &mut facts {
+        let own = store.terms(&fact.name)?.unwrap_or_default();
+        terms.insert(fact.name.clone(), own);
+        let origin = store.origin_of(fact, |_| false);
+        origins
+            .entry(fact.name.clone())
+            .and_modify(|known| *known = known.combine(&origin))
+            .or_insert(origin);
+        fact.sources.retain(|source| !is_origin_label(source));
+    }
+    let origin_of = |origins: &HashMap<String, Origin>, name: &str| {
+        origins.get(name).cloned().unwrap_or(Origin::Unknown)
+    };
     let mut kept: Vec<Fact> = Vec::new();
     let mut changed: HashSet<String> = HashSet::new();
     let mut removed: Vec<String> = Vec::new();
@@ -907,6 +946,14 @@ fn dedupe_existing(
             (Some(merge), Some(merged)) => {
                 if let Some(slot) = kept.iter_mut().find(|k| k.name == merge.target) {
                     *slot = merged.clone();
+                    let other = origin_of(&origins, &fact.name);
+                    let origin = origin_of(&origins, &merge.target).combine(&other);
+                    origins.insert(merge.target.clone(), origin);
+                    let other = terms.get(&fact.name).copied().unwrap_or_default();
+                    terms
+                        .entry(merge.target.clone())
+                        .and_modify(|known| *known = known.strictest(other))
+                        .or_insert(other);
                     changed.insert(merge.target.clone());
                     removed.push(fact.name.clone());
                 }
@@ -929,7 +976,11 @@ fn dedupe_existing(
     }
     let mut written = 0usize;
     for fact in kept.iter().filter(|k| changed.contains(&k.name)) {
-        store.write(fact)?;
+        store.write_with_provenance_and_terms(
+            fact,
+            &origin_of(&origins, &fact.name),
+            terms.get(&fact.name).copied(),
+        )?;
         written += 1;
     }
     let mut deleted = 0usize;
@@ -954,10 +1005,14 @@ fn run_consolidation(
     scope: FactScope,
     deadline: Deadline,
     max_unused_days: i64,
+    origin: Option<OriginLabel>,
 ) -> Result<ConsolidationReport, ConsolidationError> {
     let incoming_store =
         IncomingStore::open(memories_root).map_err(|e| extraction_to_memory(e, memories_root))?;
-    let fact_store = FactStore::open(memories_root, scope)?;
+    let mut fact_store = FactStore::open(memories_root, scope)?;
+    if let Some(origin) = origin {
+        fact_store = fact_store.with_origin(origin);
+    }
     let now = OffsetDateTime::now_utc();
 
     let dedupe = if scope == FactScope::Global {
@@ -987,11 +1042,36 @@ fn run_consolidation(
         .map_err(|e| extraction_to_memory(e, memories_root))?;
     for fact in &mut taken {
         fact.scope = scope;
+        // Kandidaten stammen vom Modell oder aus dem Repository; die Herkunft
+        // setzt erst der Store beim Schreiben.
+        fact.sources.retain(|source| !is_reserved_source(source));
     }
     // L3-Gate: Injection/Größe/leer verwerfen, Geheimnisse schwärzen. Die
     // Wurzel selbst ist der Scope; Vorschläge bleiben hier zugelassen.
     let (accepted, review, _stats) = crate::learning_gate::apply(taken);
-    let taken: Vec<Fact> = accepted.into_iter().chain(review).collect();
+    let mut taken: Vec<Fact> = accepted.into_iter().chain(review).collect();
+    // Ein abgelaufener Fakt bleibt unsichtbar. Ein neuer mit demselben Namen
+    // bekommt deshalb einen eigenen und überschreibt ihn nicht.
+    let mut names: HashSet<String> = taken.iter().map(|fact| fact.name.clone()).collect();
+    for fact in &mut taken {
+        let ended = fact_store
+            .terms(&fact.name)
+            .ok()
+            .flatten()
+            .is_some_and(|terms| terms.expired(now));
+        if !ended {
+            continue;
+        }
+        let base: String = fact.name.chars().take(55).collect();
+        let base = base.trim_end_matches('-');
+        let free = (2u32..=50)
+            .map(|suffix| format!("{base}-{suffix}"))
+            .find(|name| !names.contains(name) && matches!(fact_store.read(name), Ok(None)));
+        if let Some(free) = free {
+            names.insert(free.clone());
+            fact.name = free;
+        }
+    }
     let existing = fact_store.list()?;
     let plan = plan_consolidation(&existing, &taken);
 
@@ -1342,6 +1422,126 @@ mod tests {
         let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
         assert!(store.list().map_err(ctx("facts"))?.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // -- Herkunft --------------------------------------------------------
+
+    fn consolidate_global(root: &Path, origin: Option<OriginLabel>) -> TestResult {
+        consolidate_memories_with_origin(
+            root,
+            FactScope::Global,
+            Deadline::after(std::time::Duration::from_secs(30)),
+            DECAY_MAX_UNUSED_DAYS,
+            origin,
+        )
+        .map(|_| ())
+        .map_err(ctx("consolidate"))
+    }
+
+    #[test]
+    fn findings_cannot_claim_an_origin() {
+        let finding = |locators: &[&str]| {
+            let evidence: Vec<_> = locators
+                .iter()
+                .map(|locator| serde_json::json!({ "locator": locator }))
+                .collect();
+            let value = serde_json::json!({
+                "conclusion": "Ein Fund",
+                "evidence": evidence,
+                "confidence": "high"
+            });
+            value
+                .as_object()
+                .and_then(|object| finding_to_fact(object, "sess"))
+        };
+        assert!(finding(&["project:none", "promoted_from:p/f"]).is_none());
+        assert_eq!(
+            finding(&["project:none", "file:x"]).map(|fact| fact.sources),
+            Some(vec!["file:x".to_owned()])
+        );
+    }
+
+    #[test]
+    fn candidates_get_their_origin_only_from_the_caller() -> TestResult {
+        for (tag, origin, expected) in [
+            ("origin-none", None, vec!["session:s1"]),
+            (
+                "origin-general",
+                Some(OriginLabel::General),
+                vec!["session:s1", "project:none"],
+            ),
+        ] {
+            let root = tmp_root(tag);
+            let mut candidate = plain_fact("kandidat", FactScope::Global, 0.6);
+            candidate.sources = [
+                "project:none",
+                "project:0123456789abcdef0123456789abcdef",
+                "promoted_from:p/f",
+                "session:s1",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            IncomingStore::open(&root)
+                .map_err(ctx("incoming"))?
+                .write_candidates(&[candidate])
+                .map_err(ctx("candidates"))?;
+            consolidate_global(&root, origin)?;
+            let store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+            let facts = store.list().map_err(ctx("list"))?;
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].sources, expected);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_label_does_not_merge_unrelated_facts() -> TestResult {
+        let root = tmp_root("origin-unrelated");
+        let store = FactStore::open(&root, FactScope::Global)
+            .map_err(ctx("open"))?
+            .with_origin(OriginLabel::General);
+        for (name, description) in [("eins", "Kaffee am Morgen"), ("zwei", "Dunkles Farbschema")] {
+            let mut fact = plain_fact(name, FactScope::Global, 0.8);
+            fact.description = description.to_owned();
+            store.write(&fact).map_err(ctx("write"))?;
+        }
+        let report = consolidate_global_memories(&root).map_err(ctx("consolidate"))?;
+        assert_eq!((report.merged, report.deleted), (0, 0));
+        let facts = store.list().map_err(ctx("list"))?;
+        assert_eq!(facts.len(), 2);
+        for fact in &facts {
+            assert_eq!(store.origin_of(fact, |_| false), Origin::General);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_duplicates_keep_only_a_common_origin() -> TestResult {
+        for (tag, second, expected) in [
+            ("origin-mixed", None, Origin::Unknown),
+            ("origin-same", Some(OriginLabel::General), Origin::General),
+        ] {
+            let root = tmp_root(tag);
+            for (name, origin) in [("a-eins", Some(OriginLabel::General)), ("b-zwei", second)] {
+                let mut store = FactStore::open(&root, FactScope::Global).map_err(ctx("open"))?;
+                if let Some(origin) = origin {
+                    store = store.with_origin(origin);
+                }
+                store
+                    .write(&plain_fact(name, FactScope::Global, 0.8))
+                    .map_err(ctx("write"))?;
+            }
+            let report = consolidate_global_memories(&root).map_err(ctx("consolidate"))?;
+            assert_eq!(report.merged, 1);
+            let store = FactStore::open(&root, FactScope::Global).map_err(ctx("reopen"))?;
+            let facts = store.list().map_err(ctx("list"))?;
+            assert_eq!(facts.len(), 1);
+            assert_eq!(store.origin_of(&facts[0], |_| false), expected, "{tag}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
         Ok(())
     }
 }

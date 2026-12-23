@@ -271,7 +271,7 @@ pub struct FieldScope {
 /// `HarnessConfig`-Blattfeld (`docs/design/config-scopes.md` Abschnitt 6.3),
 /// in derselben Reihenfolge wie Abschnitt 1/6.3 der Spezifikation, damit die
 /// Tabelle 1:1 dagegen geprüft werden kann. Exakt 223 Einträge (Kontrollsumme
-/// wie in `merge_rule_tests` geprüft: `ProfileReplaces` 114 · `GlobalOnly` 25 ·
+/// wie in `merge_rule_tests` geprüft: `ProfileReplaces` 115 · `GlobalOnly` 25 ·
 /// `MinBound` 58 · `CompositeMember` 11 · `Intersection` 4 · `OrBool` 3 ·
 /// `Union` 2 · `AndBool` 2 · `StricterOf` 3 · `PerFileValidated` 1).
 /// Die Abschnitt-6.3-Tabelle der Spezifikation deckt nur die Felder bis zur
@@ -381,6 +381,7 @@ pub static FIELD_TABLE: &[FieldScope] = &[
     FieldScope { path: "session_listener.provider_link_device", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.shared_socket_tenant", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.onion", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
+    FieldScope { path: "session_listener.onion_only", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.onion_dir", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_profile_sessions", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_tenant", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
@@ -388,6 +389,8 @@ pub static FIELD_TABLE: &[FieldScope] = &[
     FieldScope { path: "session_listener.share_since", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_roots", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_new_project_root", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
+    FieldScope { path: "session_listener.required_transport", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
+    FieldScope { path: "session_listener.required_client_transport", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     // [admin] (6, alle global-only)
     FieldScope { path: "admin.listen", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "admin.public_url", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
@@ -511,9 +514,10 @@ pub static FIELD_TABLE: &[FieldScope] = &[
     FieldScope { path: "agent_compiler.cache_max_bytes", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "agent_compiler.keep_versions", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "agent_compiler.auto_build_uia", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
-    // [memory] (10) — Projektgedächtnis. Keine Rechtewirkung, aber ein nicht
-    // vertrautes Projekt darf Kontextbudget, Fakt-Obergrenzen und Fristen nicht
-    // setzen (`merge_memory`); Home und Profil ersetzen.
+    // [memory] (14) — Projektgedächtnis. Keine Rechtewirkung (außer dem
+    // Schutz-Eintrag `isolated_project`), aber ein nicht vertrautes Projekt darf
+    // Kontextbudget, Fakt-Obergrenzen und Fristen nicht setzen
+    // (`merge_memory`); Home und Profil ersetzen.
     FieldScope { path: "memory.enabled", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "memory.global_enabled", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "memory.token_budget", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
@@ -527,6 +531,9 @@ pub static FIELD_TABLE: &[FieldScope] = &[
     FieldScope { path: "memory.context_ledger", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "memory.security_signals", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
     FieldScope { path: "memory.llm_extraction", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: false },
+    // Schutz-Eintrag: nur Layer des Eigentümers, nie ein Repository, auch kein
+    // freigegebenes (`merge_memory`).
+    FieldScope { path: "memory.isolated_project", scope: Scope::Profile, merge: MergeRule::ProfileReplaces, ordering: None, intersection_key: None, security_critical: true },
     // [skills] (4) — PL-95 S3 / PL-97 B1: triggered skill injection. Home and
     // profile replace, an untrusted project sets none of them (`merge_skills`).
     // `inject_imported` decides whether imported skill text reaches the model.
@@ -642,7 +649,9 @@ mod merge_rule_tests {
         // Sessions teilen (Plan §3.4): +5 für session_listener.share_*.
         // Neue Projekte vom Handy: +1 (`session_listener.share_new_project_root`).
         // Admin-Enrollment: +6 (`admin.*`).
-        assert_eq!(FIELD_TABLE.len(), 235);
+        // [memory]: +1 für `memory.isolated_project`.
+        // Transportklasse: +2 (`session_listener.required_{,client_}transport`).
+        assert_eq!(FIELD_TABLE.len(), 239);
     }
 
     #[test]
@@ -678,12 +687,14 @@ mod merge_rule_tests {
         // PL-97 E3: +2 (`jobs.cgroup_root`, `jobs.trampoline`).
         // Interface localization: +1 for `tui.language`.
         // PL-100 Phase 4: +1 (`sandbox.host_lease_ttl_secs`).
-        assert_eq!(count(MergeRule::ProfileReplaces), 114);
+        // [memory]: +1 für `memory.isolated_project`.
+        assert_eq!(count(MergeRule::ProfileReplaces), 115);
         // +2 (`session_listener.provider_link_device`, `session_listener.shared_socket_tenant`).
         // +2 (`session_listener.onion`, `session_listener.onion_dir`).
         // Sessions teilen (Plan §3.4): +5 für session_listener.share_*.
         // Admin-Enrollment: +6 (`admin.*`).
-        assert_eq!(count(MergeRule::GlobalOnly), 37);
+        // Transportklasse: +2 (`session_listener.required_{,client_}transport`).
+        assert_eq!(count(MergeRule::GlobalOnly), 40);
         // Runde 5, Teil K: +4 (`agents.*`); Teil N: +1 (`shell.max_timeout_secs`).
         // Runde 7: Teil A2 +2 (`guards.orchestrator_read_*`), Teil L4 +1
         // (`permissions.auto_classifier_timeout_secs`).

@@ -34,8 +34,15 @@
 //! - [`WorkbenchContextProvider`] — Kontextbeitrag „Werkbank" (Pins + offene
 //!   Hypothesen der Sitzung, gedeckelt auf [`WORKBENCH_CONTEXT_MAX_BYTES`]).
 //!
+//! # Projektgedächtnis (Plan 24)
+//! Mit [`ToolMemory`] (`with_project_memory` aller drei Typen) benutzt ein
+//! isoliertes Projekt nur die Workbench seines Anteils. Notizen und Hypothesen
+//! werden abgelehnt, sobald die Sitzung aus einem freigegebenen Anteil eines
+//! anderen Projekts gelesen hat. Die lesende Fläche zeigt nie fremde
+//! Workbenches; ohne nutzbares Projektgedächtnis bleibt der Kontextbeitrag weg.
+//!
 //! # Nebenläufigkeit
-//! `Send + Sync`; hält nur ein `Arc<KnowledgeStore>`. Die Read-Modify-Write-
+//! `Send + Sync`; hält nur geteilte Speicher. Die Read-Modify-Write-
 //! Zyklen serialisiert `harw_knowledge::workbench` prozessweit.
 //!
 //! # Fehler
@@ -45,18 +52,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use harw_extension_api::contributors::{ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{
+    ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
+    ExtFuture,
+};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_extension_api::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
     ToolSpec,
 };
-use harw_knowledge::workbench::{self, DigestOptions, WorkbenchScope};
+use harw_knowledge::workbench::{self, DigestOptions, Workbench, WorkbenchScope};
 use harw_knowledge::{AgentId, KnowledgeStore};
 use harw_tools::args::parse_args;
 use harw_tools::schema_helpers::{object_schema_all_required, string_property};
 use harw_tools::{FunctionToolSpec, Permission};
 use serde::Deserialize;
+
+use crate::memory_tools::{ToolMemory, guarded};
 
 /// Name des Notiz-Werkzeugs.
 pub const WORKBENCH_NOTE: &str = "workbench.note";
@@ -95,6 +107,7 @@ pub type WorkbenchChangeNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub struct WorkbenchToolProvider {
     store: Arc<KnowledgeStore>,
     notifier: Option<WorkbenchChangeNotifier>,
+    memory: Option<ToolMemory>,
 }
 
 impl std::fmt::Debug for WorkbenchToolProvider {
@@ -102,6 +115,7 @@ impl std::fmt::Debug for WorkbenchToolProvider {
         f.debug_struct("WorkbenchToolProvider")
             .field("store", &self.store.root())
             .field("notifier", &self.notifier.is_some())
+            .field("memory", &self.memory)
             .finish()
     }
 }
@@ -117,7 +131,16 @@ impl WorkbenchToolProvider {
         Self {
             store,
             notifier: None,
+            memory: None,
         }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Hängt den Live-Update-Rückruf an (Runde 5, Teil C): nach jedem
@@ -143,6 +166,7 @@ harw_tools::tool_provider! {
                 store: Arc::clone(&provider.store),
                 tool: WorkbenchTool::Note,
                 notifier: provider.notifier.clone(),
+                memory: provider.memory.clone(),
             },
         },
         WORKBENCH_HYPOTHESIS => {
@@ -152,6 +176,7 @@ harw_tools::tool_provider! {
                 store: Arc::clone(&provider.store),
                 tool: WorkbenchTool::Hypothesis,
                 notifier: provider.notifier.clone(),
+                memory: provider.memory.clone(),
             },
         },
     }
@@ -214,6 +239,31 @@ struct WorkbenchExecutor {
     store: Arc<KnowledgeStore>,
     tool: WorkbenchTool,
     notifier: Option<WorkbenchChangeNotifier>,
+    memory: Option<ToolMemory>,
+}
+
+impl WorkbenchExecutor {
+    fn run(&self, session_id: &str, arguments: serde_json::Value) -> ToolOutput {
+        let now = jiff::Timestamp::now();
+        let name = match self.tool {
+            WorkbenchTool::Note => WORKBENCH_NOTE,
+            WorkbenchTool::Hypothesis => WORKBENCH_HYPOTHESIS,
+        };
+        let output = guarded(
+            self.memory.as_ref(),
+            name,
+            |memory| memory.check_knowledge_write(&self.store, session_id),
+            || match self.tool {
+                WorkbenchTool::Note => execute_note(&self.store, session_id, arguments, now),
+                WorkbenchTool::Hypothesis => {
+                    execute_hypothesis(&self.store, session_id, arguments, now)
+                }
+            },
+        );
+        // Runde 5, Teil C: Live-Update nur nach erfolgreichem Schreiben.
+        notify_change(self.notifier.as_ref(), session_id, &output);
+        output
+    }
 }
 
 impl ToolExecutor for WorkbenchExecutor {
@@ -224,18 +274,7 @@ impl ToolExecutor for WorkbenchExecutor {
     ) -> ToolExecutorFuture<'a> {
         let session_id = context.session_id().as_str().to_owned();
         let arguments = call.arguments.clone();
-        Box::pin(async move {
-            let now = jiff::Timestamp::now();
-            let output = match self.tool {
-                WorkbenchTool::Note => execute_note(&self.store, &session_id, arguments, now),
-                WorkbenchTool::Hypothesis => {
-                    execute_hypothesis(&self.store, &session_id, arguments, now)
-                }
-            };
-            // Runde 5, Teil C: Live-Update nur nach erfolgreichem Schreiben.
-            notify_change(self.notifier.as_ref(), &session_id, &output);
-            Ok(output)
-        })
+        Box::pin(async move { Ok(self.run(&session_id, arguments)) })
     }
 }
 
@@ -350,6 +389,7 @@ fn execute_hypothesis(
 pub struct WorkbenchReadToolProvider {
     store: Arc<KnowledgeStore>,
     project: Option<WorkbenchScope>,
+    memory: Option<ToolMemory>,
 }
 
 impl WorkbenchReadToolProvider {
@@ -359,7 +399,16 @@ impl WorkbenchReadToolProvider {
         Self {
             store,
             project: None,
+            memory: None,
         }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Legt das Projekt der Sitzung fest (z. B.
@@ -381,6 +430,7 @@ harw_tools::tool_provider! {
             executor: WorkbenchShowExecutor {
                 store: Arc::clone(&provider.store),
                 project: provider.project.clone(),
+                memory: provider.memory.clone(),
             },
         },
     }
@@ -411,6 +461,18 @@ fn show_spec() -> ToolSpec {
 struct WorkbenchShowExecutor {
     store: Arc<KnowledgeStore>,
     project: Option<WorkbenchScope>,
+    memory: Option<ToolMemory>,
+}
+
+impl WorkbenchShowExecutor {
+    fn run(&self, session_id: &str, arguments: serde_json::Value) -> ToolOutput {
+        guarded(
+            self.memory.as_ref(),
+            WORKBENCH_SHOW,
+            |memory| memory.check_knowledge_read(&self.store),
+            || execute_show(&self.store, session_id, self.project.as_ref(), arguments),
+        )
+    }
 }
 
 impl ToolExecutor for WorkbenchShowExecutor {
@@ -421,14 +483,7 @@ impl ToolExecutor for WorkbenchShowExecutor {
     ) -> ToolExecutorFuture<'a> {
         let session_id = context.session_id().as_str().to_owned();
         let arguments = call.arguments.clone();
-        Box::pin(async move {
-            Ok(execute_show(
-                &self.store,
-                &session_id,
-                self.project.as_ref(),
-                arguments,
-            ))
-        })
+        Box::pin(async move { Ok(self.run(&session_id, arguments)) })
     }
 }
 
@@ -499,23 +554,112 @@ fn execute_show(
 #[derive(Debug, Clone)]
 pub struct WorkbenchContextProvider {
     store: Arc<KnowledgeStore>,
+    memory: Option<ToolMemory>,
 }
 
 impl WorkbenchContextProvider {
     /// Baut den Provider über dem Speicher der Montage.
     #[must_use]
     pub fn new(store: Arc<KnowledgeStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            memory: None,
+        }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// Ob die Workbench der Sitzung jetzt gelesen werden darf.
+    fn readable(&self) -> bool {
+        let readable = self
+            .memory
+            .as_ref()
+            .is_none_or(|memory| memory.check_knowledge_read(&self.store).is_ok());
+        if !readable {
+            tracing::debug!("workbench.context.project_memory_refused");
+        }
+        readable
     }
 }
 
 impl ContextProvider for WorkbenchContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&[WORKBENCH_CONTEXT_NAMESPACE])
+    }
+
     fn contribute<'a>(&'a self, ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         let session_id = ctx.session_id.as_str().to_owned();
         Box::pin(async move {
+            if !self.readable() {
+                return Vec::new();
+            }
             workbench_context_fragment(&self.store, &session_id)
                 .into_iter()
                 .collect()
+        })
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(WORKBENCH_CONTEXT_NAMESPACE)];
+        Some(OUTPUTS)
+    }
+
+    fn context_revision(&self, request: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        if !self.readable() {
+            return ContextSourceRevision::Unavailable;
+        }
+        let scope = WorkbenchScope::Session(request.input.session_id.as_str().to_owned());
+        match workbench::read_context_snapshot(&self.store, &scope) {
+            Ok(snapshot) => ContextSourceRevision::Current(snapshot.revision()),
+            Err(error) => {
+                tracing::debug!(%error, "workbench.context.load_failed");
+                ContextSourceRevision::Unavailable
+            }
+        }
+    }
+
+    fn context_reusable_across_turns(&self) -> bool {
+        true
+    }
+
+    fn independent_context_read(&self) -> bool {
+        true
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            if !self.readable() {
+                return ContextRead::from_v1(None, ContextSourceRevision::Unavailable);
+            }
+            let scope = WorkbenchScope::Session(request.input.session_id.as_str().to_owned());
+            let projection =
+                workbench::read_context_snapshot(&self.store, &scope).and_then(|snapshot| {
+                    let revision = ContextSourceRevision::Current(snapshot.revision());
+                    let bench = snapshot.into_workbench(scope)?;
+                    Ok((revision, bench))
+                });
+            match projection {
+                Ok((revision, bench)) => {
+                    let fragment = request
+                        .wants(WORKBENCH_CONTEXT_NAMESPACE)
+                        .then(|| render_workbench_context(&bench))
+                        .flatten();
+                    ContextRead::from_v1(fragment, revision)
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "workbench.context.load_failed");
+                    ContextRead::from_v1(None, ContextSourceRevision::Unavailable)
+                }
+            }
         })
     }
 
@@ -534,9 +678,13 @@ fn workbench_context_fragment(store: &KnowledgeStore, session_id: &str) -> Optio
             return None;
         }
     };
+    render_workbench_context(&bench)
+}
+
+fn render_workbench_context(bench: &Workbench) -> Option<ContextFragment> {
     const HEADER: &str = "Werkbank dieser Sitzung (workbench.show für Details):\n";
     let body = workbench::digest(
-        &bench,
+        bench,
         DigestOptions {
             max_bytes: WORKBENCH_CONTEXT_MAX_BYTES.saturating_sub(HEADER.len()),
             notes_lines: 0,
@@ -843,6 +991,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn versioned_context_detects_same_size_same_mtime_edits() -> TestResult {
+        let store = temporary_store("context-revision")?;
+        let input = TurnInputContext::default();
+        let own = WorkbenchScope::Session(input.session_id.as_str().to_owned());
+        let provider = WorkbenchContextProvider::new(Arc::clone(&store));
+        let request = ContextReadRequest {
+            input: &input,
+            outputs: None,
+            user_query: None,
+        };
+        let empty = provider.context_revision(&request);
+        let author = AgentId::new("operator");
+        let time = jiff::Timestamp::now();
+        workbench::pin(&store, &own, &author, "/abs/one.rs", "", time).map_err(ctx("pin"))?;
+        let base = store.workbench_dir(&own.path_component());
+        let path = base.join("pinned/MANIFEST.md");
+
+        let before = provider.read_context(&request).await;
+        assert_ne!(before.revision, empty);
+        assert!(
+            before
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/one.rs"))
+        );
+        assert_eq!(before.revision, provider.context_revision(&request));
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .map_err(ctx("manifest mtime"))?;
+        let raw = std::fs::read_to_string(&path).map_err(ctx("manifest bytes"))?;
+        let edited = raw.replace("/abs/one.rs", "/abs/two.rs");
+        assert_eq!(raw.len(), edited.len());
+        std::fs::write(&path, &edited).map_err(ctx("edit manifest"))?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_times(std::fs::FileTimes::new().set_modified(modified)))
+            .map_err(ctx("restore manifest mtime"))?;
+        assert_eq!(
+            std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(ctx("new mtime"))?,
+            modified
+        );
+
+        let after = provider.read_context(&request).await;
+        assert_eq!(after.revision, provider.context_revision(&request));
+        assert_ne!(before.revision, after.revision);
+        assert!(
+            after
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/two.rs"))
+        );
+        assert!(
+            !after
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("/abs/one.rs"))
+        );
+
+        // Notes are an on-demand dependency and cannot change this projection.
+        workbench::append_note(&store, &own, &author, "private note", time).map_err(ctx("note"))?;
+        assert_eq!(after.revision, provider.context_revision(&request));
+        std::fs::remove_file(&path).map_err(ctx("remove manifest"))?;
+        assert_eq!(empty, provider.context_revision(&request));
+        assert!(provider.read_context(&request).await.fragments.is_empty());
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn context_provider_reads_the_turns_session() -> TestResult {
         let store = temporary_store("context-provider")?;
         let session = harw_types::SessionId::new();
@@ -913,6 +1133,73 @@ mod tests {
             now,
         );
         assert!(is_error(&unknown));
+        Ok(())
+    }
+
+    #[test]
+    fn project_memory_refuses_foreign_stores_and_released_knowledge() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World, error_of, json_of, write_fact};
+        let world = World::new()?;
+        let source = world.isolate("garden", Reads::default(), true)?;
+        let part = world.part_dir(&source)?;
+        let own = Arc::new(KnowledgeStore::new(
+            &harw_home::PartLayout::at(part.clone()).knowledge,
+        ));
+        let shared = Arc::new(world.shared_knowledge());
+        let calls: Arc<std::sync::Mutex<usize>> = Arc::default();
+        let note = |store: &Arc<KnowledgeStore>, memory: ToolMemory| {
+            let calls = Arc::clone(&calls);
+            WorkbenchExecutor {
+                store: Arc::clone(store),
+                tool: WorkbenchTool::Note,
+                notifier: Some(Arc::new(move |_: &str, _: &str| {
+                    if let Ok(mut calls) = calls.lock() {
+                        *calls += 1;
+                    }
+                })),
+                memory: Some(memory),
+            }
+            .run("s", serde_json::json!({"text": "Zwischenstand"}))
+        };
+        let count = || calls.lock().map(|calls| *calls).unwrap_or(usize::MAX);
+
+        let garden = world.memory("garden")?;
+        let wrong = error_of(note(&shared, garden.clone()))?;
+        assert!(wrong.contains("gehört nicht"), "{wrong}");
+        assert_eq!(count(), 0);
+        assert!(!is_error(&note(&own, garden.clone())));
+        assert_eq!(count(), 1);
+        for (store, refused) in [(&shared, true), (&own, false)] {
+            let show = WorkbenchShowExecutor {
+                store: Arc::clone(store),
+                project: None,
+                memory: Some(garden.clone()),
+            };
+            let shown = show.run("s", serde_json::json!({"scope": "session"}));
+            assert_eq!(is_error(&shown), refused);
+            let provider = WorkbenchContextProvider::new(Arc::clone(store))
+                .with_project_memory(Some(garden.clone()));
+            assert_eq!(provider.readable(), !refused);
+        }
+
+        write_fact(
+            &part.join("memories"),
+            harw_memory::FactScope::Project,
+            None,
+            "beet",
+            "Apfel im Beet",
+        )?;
+        world.reader_of("shop", &source)?;
+        let shop = world.memory("shop")?;
+        assert!(!is_error(&note(&shared, shop.clone())));
+        json_of(world.recall(
+            "shop",
+            shop.call("s", "t"),
+            serde_json::json!({"query": "apfel"}),
+        )?)?;
+        let refused = error_of(note(&shared, shop))?;
+        assert!(refused.contains("freigegebenen"), "{refused}");
+        assert_eq!(count(), 2);
         Ok(())
     }
 }

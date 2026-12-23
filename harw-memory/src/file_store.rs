@@ -16,6 +16,8 @@
 //!   signals/{corrections,reflections,patterns}.jsonl
 //!   state.json
 //!   workflow.json
+//!   origins.v1.json   ← Herkunft der Zeilen, nur mit gesetzter Herkunft
+//!   origins.v1.lock   ← Sperre dazu
 //! ```
 
 #[cfg(not(unix))]
@@ -25,11 +27,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use harw_fsutil::OpenMode;
+use harw_fsutil::{AtomicWriteOptions, OpenMode, write_atomic};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::{MemoryError, MemoryResult};
+use crate::project_part::{OriginLabel, TierOrigins, read_tier_origins, record_tier_origin};
 use crate::store::Memory;
 use crate::types::{Entry, MaintenanceReport, RecallQuery, Signal, Stats, Tier};
 use crate::workflow::{WorkflowMarker, WorkflowStep};
@@ -54,6 +57,9 @@ const SIGNAL_FILE_PATTERN: &str = "patterns.jsonl";
 /// legt ohne `.mode(...)` mit `0o666` (abzüglich `umask`) an.
 const DEFAULT_CREATE_MODE: u32 = 0o666;
 
+/// Obergrenze je gelesener Verwaltungsdatei (HOT, Zustand, Workflow).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Datei-basiertes Memory-Backend.
 ///
 /// # Beschreibung
@@ -69,6 +75,8 @@ const DEFAULT_CREATE_MODE: u32 = 0o666;
 pub struct FileMemoryStore {
     root: PathBuf,
     lock: Mutex<()>,
+    /// Herkunft neuer Signale; `None` heißt unbekannt.
+    origin: Option<OriginLabel>,
 }
 
 impl FileMemoryStore {
@@ -90,7 +98,27 @@ impl FileMemoryStore {
         Ok(Self {
             root,
             lock: Mutex::new(()),
+            origin: None,
         })
+    }
+
+    /// Setzt die Herkunft, die `record()` für neue Zeilen vermerkt (Builder).
+    ///
+    /// Nur vertrauenswürdiger Laufzeitcode darf das aufrufen, nie mit einem
+    /// Wert aus Nutzer-, Modell- oder Repository-Eingaben.
+    #[must_use]
+    pub fn with_origin(mut self, origin: OriginLabel) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Herkunft der Tier-Zeilen dieser Wurzel.
+    ///
+    /// # Errors
+    /// [`MemoryError::Io`] oder [`MemoryError::Serde`], wenn die Beidatei nicht
+    /// lesbar oder beschädigt ist; sie gilt dann nie als leer.
+    pub fn tier_origins(&self) -> MemoryResult<TierOrigins> {
+        read_tier_origins(&self.root)
     }
 
     fn hot_path(&self) -> PathBuf {
@@ -366,35 +394,15 @@ fn walk_dir(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) -> Me
     Ok(())
 }
 
+/// Ersetzt `path` atomar; ein Symlink am Ziel ist ein Fehler. Scheitert erst
+/// der abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar.
 fn atomic_write(path: &Path, bytes: &[u8]) -> MemoryResult<()> {
-    let tmp = path.with_extension("tmp");
-    reject_symlink(path).map_err(|e| MemoryError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    reject_symlink(&tmp).map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    let mut file =
-        open_without_following_symlinks(OpenMode::write_truncate(DEFAULT_CREATE_MODE), &tmp)
-            .map_err(|e| MemoryError::Io {
-                path: tmp.clone(),
-                source: e,
-            })?;
-    file.write_all(bytes).map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    file.sync_all().map_err(|e| MemoryError::Io {
-        path: tmp.clone(),
-        source: e,
-    })?;
-    fs::rename(&tmp, path).map_err(|e| MemoryError::Io {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    Ok(())
+    reject_symlink(path)
+        .and_then(|()| write_atomic(path, bytes, AtomicWriteOptions::private()))
+        .map_err(|e| MemoryError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })
 }
 
 fn open_optional_file_without_following_symlinks(path: &Path) -> io::Result<Option<File>> {
@@ -406,11 +414,18 @@ fn open_optional_file_without_following_symlinks(path: &Path) -> io::Result<Opti
 }
 
 fn read_optional_file_without_following_symlinks(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_optional_file_without_following_symlinks(path)? else {
+    let Some(file) = open_optional_file_without_following_symlinks(path)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    // Nie still kürzen: ein abgeschnittener Stand würde zurückgeschrieben.
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "memory file exceeds the size limit",
+        ));
+    }
     Ok(Some(bytes))
 }
 
@@ -547,6 +562,13 @@ impl Memory for FileMemoryStore {
         let _guard = self.lock.lock().map_err(|_| MemoryError::LockContention {
             attempted: "record",
         })?;
+        // Erst die Herkunft: nach einem Absturz dazwischen bleibt höchstens ein
+        // Vermerk ohne Zeile.
+        record_tier_origin(
+            &self.root,
+            crate::promote::detail(&signal),
+            self.origin.as_ref(),
+        )?;
         let line = serde_json::to_string(&signal).map_err(|e| MemoryError::Serde {
             context: "record_serialize",
             source: e,
@@ -701,6 +723,7 @@ impl Memory for FileMemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_part::Origin;
     use crate::test_support::{TestResult, ctx};
 
     fn tmp_root(tag: &str) -> PathBuf {
@@ -952,6 +975,168 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_authority_file_is_an_error() -> TestResult {
+        let root = tmp_root("oversized-hot");
+        let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+        File::create(root.join("HOT.md"))
+            .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
+            .map_err(ctx("oversized file"))?;
+        assert!(matches!(
+            store.hot(),
+            Err(MemoryError::Io { source, .. }) if source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_needs_no_fixed_temporary_name() -> TestResult {
+        let root = tmp_root("atomic-name");
+        fs::create_dir_all(root.join("HOT.tmp")).map_err(ctx("occupy old name"))?;
+        let hot = root.join("HOT.md");
+        atomic_write(&hot, b"content\n").map_err(ctx("atomic_write"))?;
+        assert_eq!(
+            fs::read_to_string(&hot).map_err(ctx("read_to_string"))?,
+            "content\n"
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_no_temporary_file() -> TestResult {
+        let root = tmp_root("atomic-cleanup");
+        let hot = root.join("HOT.md");
+        fs::create_dir_all(&hot).map_err(ctx("directory as target"))?;
+        assert!(atomic_write(&hot, b"content\n").is_err());
+        for entry in fs::read_dir(&root).map_err(ctx("read_dir"))? {
+            let name = entry.map_err(ctx("entry"))?.file_name();
+            assert!(!name.to_string_lossy().ends_with(".tmp"), "{name:?}");
+        }
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    // -- Herkunft der Zeilen ---------------------------------------------
+
+    const ORIGIN_FILES: [&str; 2] = ["origins.v1.json", "origins.v1.lock"];
+
+    fn correction(text: &str) -> Signal {
+        Signal::Correction {
+            text: text.to_owned(),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn without_an_origin_no_extra_files_appear() -> TestResult {
+        let root = tmp_root("origin-none");
+        let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+        store.record(correction("kurz")).map_err(ctx("record"))?;
+        for file in ORIGIN_FILES {
+            assert!(!root.join(file).exists(), "{file}");
+        }
+        let origins = store.tier_origins().map_err(ctx("origins"))?;
+        assert_eq!(origins.of_line("kurz"), Origin::Unknown);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn line_origins_survive_promotion_and_demotion() -> TestResult {
+        let root = tmp_root("origin-tiers");
+        let store = FileMemoryStore::open(&root)
+            .map_err(ctx("open"))?
+            .with_origin(OriginLabel::General);
+        // Ein `\r` am Ende verschwindet beim zeilenweisen Lesen der Datei.
+        for note in ["first", "second", "third\r"] {
+            store
+                .record(Signal::PatternHint {
+                    key: "greeting".to_owned(),
+                    note: note.to_owned(),
+                })
+                .map_err(ctx("record hint"))?;
+        }
+        store
+            .record(correction("line-0"))
+            .map_err(ctx("record line"))?;
+        let hot = (0..101).fold(String::new(), |hot, line| format!("{hot}line-{line}\n"));
+        fs::write(root.join("HOT.md"), hot).map_err(ctx("write hot"))?;
+        store.maintain().map_err(ctx("maintain"))?;
+
+        let origins = store.tier_origins().map_err(ctx("origins"))?;
+        for file in ["warm/domain/greeting.md", "warm/inactive.md"] {
+            let text = fs::read_to_string(root.join(file)).map_err(ctx("read warm"))?;
+            assert_eq!(text.lines().count(), 1, "{file}");
+            for line in text.lines() {
+                assert_eq!(origins.of_line(line), Origin::General, "{file}");
+            }
+        }
+        assert_eq!(origins.of_line("line-1"), Origin::Unknown);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_from_two_origins_stays_unknown() -> TestResult {
+        let root = tmp_root("origin-conflict");
+        let id = crate::project_part::ProjectId::parse(&"a".repeat(32)).map_err(ctx("id"))?;
+        let open = |origin: Option<OriginLabel>| -> TestResult<FileMemoryStore> {
+            let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+            Ok(match origin {
+                Some(origin) => store.with_origin(origin),
+                None => store,
+            })
+        };
+        let general = open(Some(OriginLabel::General))?;
+        for text in ["zwei Herkünfte", "ohne Label", "eindeutig"] {
+            general.record(correction(text)).map_err(ctx("general"))?;
+        }
+        open(Some(OriginLabel::Project(id)))?
+            .record(correction("zwei Herkünfte"))
+            .map_err(ctx("project"))?;
+        open(None)?
+            .record(correction("ohne Label"))
+            .map_err(ctx("unlabelled"))?;
+        for text in ["zwei Herkünfte", "ohne Label", "eindeutig"] {
+            general.record(correction(text)).map_err(ctx("again"))?;
+        }
+        let origins = general.tier_origins().map_err(ctx("origins"))?;
+        assert_eq!(origins.of_line("zwei Herkünfte"), Origin::Unknown);
+        assert_eq!(origins.of_line("ohne Label"), Origin::Unknown);
+        assert_eq!(origins.of_line("eindeutig"), Origin::General);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_origin_file_is_an_error() -> TestResult {
+        let root = tmp_root("origin-damaged");
+        let store = FileMemoryStore::open(&root)
+            .map_err(ctx("open"))?
+            .with_origin(OriginLabel::General);
+        store.record(correction("kurz")).map_err(ctx("record"))?;
+        let signals = root.join("signals").join(SIGNAL_FILE_CORRECTION);
+        let before = fs::read(&signals).map_err(ctx("signals"))?;
+        let key = "0".repeat(64);
+        for content in [
+            String::new(),
+            "{".to_owned(),
+            r#"{"version":2,"lines":{}}"#.to_owned(),
+            r#"{"version":1,"lines":{},"extra":1}"#.to_owned(),
+            r#"{"version":1,"lines":{"kurz":"unknown"}}"#.to_owned(),
+            format!(r#"{{"version":1,"lines":{{"{key}":"general"}}}}"#),
+        ] {
+            fs::write(root.join(ORIGIN_FILES[0]), &content).map_err(ctx("damage"))?;
+            assert!(store.tier_origins().is_err(), "{content}");
+            assert!(store.record(correction("mehr")).is_err(), "{content}");
+        }
+        assert_eq!(fs::read(&signals).map_err(ctx("signals"))?, before);
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 }

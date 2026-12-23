@@ -160,8 +160,13 @@ pub fn runtime_label(status: &JobStatus) -> String {
 /// Eine Listenzeile: `job-… · läuft · 1m15s · ninja 120/900 · Name`.
 #[must_use]
 pub fn job_line(status: &JobStatus) -> String {
+    let phase = match status.meta.suspension_phase() {
+        Some(harw_tool_job::SuspendPhase::Intent) => " · ungeklärt (intent)",
+        Some(harw_tool_job::SuspendPhase::Applied) => " · angefordert (applied)",
+        None => "",
+    };
     format!(
-        "{} · {} · {} · {} · {}",
+        "{} · {}{phase} · {} · {} · {}",
         status.meta.job_id,
         meta_state_label(&status.meta),
         runtime_label(status),
@@ -323,6 +328,24 @@ async fn wait_text(ctx: &OpContext, tokens: &[String]) -> Result<OpOutput, OpErr
 
 /// `/jobs permits [lane] [n]`.
 fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
+    let principal = crate::plan::require_principal(ctx)?;
+    if principal.kind() != harw_types::PrincipalKind::Human
+        || principal.tier() < harw_types::PermissionTier::Operator
+        || !matches!(
+            principal.surface(),
+            harw_types::IngressSurface::Tui | harw_types::IngressSurface::Cli
+        )
+        || ctx.service::<RemoteInvocation>().is_some()
+    {
+        return Err(OpError::NotAvailable(
+            "Nur lokale Bediener dürfen die Job-Limits verwalten.".into(),
+        ));
+    }
+    if !matches!(args.len(), 0 | 2) {
+        return Err(OpError::InvalidArguments(
+            "/jobs permits [<lane> <n>]".into(),
+        ));
+    }
     let manager = ctx.service::<Arc<JobManager>>();
     let store = ctx.service::<Arc<JobStore>>();
     if manager.is_none() && store.is_none() {
@@ -349,28 +372,42 @@ fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
         })?;
         let applied = harw_job_runtime::lanes::write_limit(store.root(), lane, wanted)
             .map_err(|error| OpError::InvalidArguments(error.to_string()))?;
-        return Ok(OpOutput::from(format!(
-            "{lane}: Limit {applied} vermerkt; der Job-Worker übernimmt es beim nächsten Poll \
-             (laufende Jobs bleiben, Erhöhen startet wartende sofort)"
-        )));
+        return Ok(OpOutput {
+            text: format!(
+                "{lane} hat jetzt profilweit ein Limit von {applied}. Laufende Jobs bleiben aktiv."
+            ),
+            data: Some(serde_json::json!({"lane":lane,"limit":applied})),
+        });
     }
     let mut lines = Vec::new();
+    let mut profile = None;
     if let Some(store) = store {
-        let published = harw_job_runtime::lanes::read_status(store.root());
-        let overrides = harw_job_runtime::lanes::read_limits(store.root());
+        let published = harw_job_runtime::lanes::profile::read_status_checked(store.root())
+            .map_err(|error| OpError::Execution(error.to_string()))?;
+        let overrides = harw_job_runtime::lanes::profile::read_limits_checked(store.root())
+            .map_err(|error| OpError::Execution(error.to_string()))?;
         if published.is_empty() {
             lines.push("work_driver, memory: kein laufender Job-Worker gemeldet".to_owned());
+            for (lane, wanted) in &overrides {
+                lines.push(format!("{lane} hat ein konfiguriertes Limit von {wanted}."));
+            }
         }
         for status in &published {
             let pending = overrides
                 .get(&status.lane)
                 .filter(|wanted| **wanted != status.limit)
                 .map_or(String::new(), |wanted| format!(" (angefordert {wanted})"));
+            let draining = if status.in_use > status.limit {
+                " (keine neuen Starts bis Plätze frei sind)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}: Limit {}{pending}, belegt {}, frei {}",
+                "{}: Limit {}{pending}, belegt {}, frei {}{draining}",
                 status.lane, status.limit, status.in_use, status.available
             ));
         }
+        profile = Some(serde_json::json!({"lanes":published,"overrides":overrides}));
     }
     if let Some(manager) = manager {
         lines.push(format!(
@@ -379,7 +416,10 @@ fn permits_text(ctx: &OpContext, args: &[String]) -> Result<OpOutput, OpError> {
             manager.running_count()
         ));
     }
-    Ok(OpOutput::from(lines.join("\n")))
+    Ok(OpOutput {
+        text: lines.join("\n"),
+        data: profile,
+    })
 }
 
 fn job_id_arg(tokens: &[String], sub: &str) -> Result<JobId, OpError> {
@@ -438,6 +478,7 @@ fn list_data(manager: &JobManager) -> serde_json::Value {
                 "name": status.meta.name,
                 "state": state_code(&status.meta),
                 "state_label": meta_state_label(&status.meta),
+                "suspend_phase": status.meta.suspension_phase(),
                 "runtime_secs": status.runtime_secs,
                 "progress": progress_value(status),
                 "terminal": status.meta.state.is_terminal(),
@@ -448,7 +489,9 @@ fn list_data(manager: &JobManager) -> serde_json::Value {
 }
 
 /// Strukturierte Detailansicht (`data` von show): ohne Befehl, PID, Logpfad
-/// und Ausgabezeilen.
+/// und Ausgabezeilen. Die Phase stammt aus dem Jobvermerk. Selbst `applied`
+/// belegt nur den früheren Schreibzugriff. Für das aktuelle Freeze-Bit,
+/// den Kernelzustand und den Warden-Marker fehlen hier unabhängige Messwerte.
 fn show_data(status: &JobStatus) -> serde_json::Value {
     let meta = &status.meta;
     serde_json::json!({
@@ -457,6 +500,10 @@ fn show_data(status: &JobStatus) -> serde_json::Value {
             "name": meta.name,
             "state": state_code(meta),
             "state_label": meta_state_label(meta),
+            "suspend_phase": meta.suspension_phase(),
+            "freeze_requested": null,
+            "kernel_frozen": null,
+            "containment_held": null,
             "runtime_secs": status.runtime_secs,
             "progress": progress_value(status),
             "exit_code": meta.exit_code,
@@ -527,9 +574,15 @@ fn show_text_with(status: &JobStatus, remote: bool) -> String {
     if !remote {
         lines.push(format!("Logs: {}", status.log_dir.display()));
     }
-    // PL-100 WP 3.5: nur die Absicht vermerkt, harws Freeze nicht belegt.
-    if meta.is_suspension_unresolved() {
-        lines.push(UNRESOLVED_SUSPENSION.to_owned());
+    if let Some(phase) = meta.suspension_phase() {
+        let note = match phase {
+            harw_tool_job::SuspendPhase::Intent => UNRESOLVED_SUSPENSION,
+            harw_tool_job::SuspendPhase::Applied => {
+                "harw hat das Anhalten angefordert. Ein Warden-Hold kann job.resume blockieren."
+            }
+        };
+        lines.push(note.to_owned());
+        lines.push("Aktueller Kernelzustand und Warden-Hold sind hier ungeprüft.".to_owned());
     }
     if let Some(error) = meta.launch_error.as_ref().filter(|_| !remote) {
         lines.push(format!("Startfehler: {error}"));
@@ -610,6 +663,12 @@ mod tests {
             .resolve(&TenantId::from_str("t"), &WorkspaceId::from_str("ws"))
             .map_err(ctx("resolve"))?;
         let mut services = ServiceMap::new();
+        services.insert(harw_types::Principal::trusted_ingress(
+            harw_types::PrincipalKind::Human,
+            "uid:1000",
+            harw_types::IngressSurface::Tui,
+            harw_types::PermissionTier::Operator,
+        ));
         if let Some(manager) = manager {
             services.insert(manager);
         }
@@ -728,8 +787,7 @@ mod tests {
         let suspended_show = show_text(&suspended);
         assert!(suspended_show.contains("Zustand: angehalten ·"));
         // Ohne vermerkte Phase ist das Anhalten ungeklärt (fail closed), auch
-        // bei einem abgelösten Job; ein belegtes (`applied`) bekommt keinen
-        // Hinweis.
+        // bei einem abgelösten Job. Die Phase belegt keine aktuelle Wirkung.
         assert!(
             suspended_show.contains(UNRESOLVED_SUSPENSION),
             "{suspended_show}"
@@ -737,12 +795,47 @@ mod tests {
         assert!(show.contains(UNRESOLVED_SUSPENSION), "{show}");
         let mut applied = status("suspended", frozen_at)?;
         applied.meta.suspend_phase = Some(harw_tool_job::SuspendPhase::Applied);
-        assert!(!show_text(&applied).contains(UNRESOLVED_SUSPENSION));
+        let mut reloaded = status("detached", frozen_at)?;
+        reloaded.meta.suspend_phase = Some(harw_tool_job::SuspendPhase::Applied);
+        for (job, phase) in [
+            (&frozen, "intent"),
+            (&applied, "applied"),
+            (&reloaded, "applied"),
+        ] {
+            let data = show_data(job);
+            assert_eq!(data["job"]["state"], "suspended");
+            assert_eq!(data["job"]["suspend_phase"], phase);
+            assert!(job_line(job).contains(&format!("({phase})")));
+            assert!(data["job"]["progress"].is_null());
+            assert_eq!(progress_label(job), "—");
+            for field in ["freeze_requested", "kernel_frozen", "containment_held"] {
+                assert_eq!(data["job"].get(field), Some(&serde_json::Value::Null));
+            }
+            let remote = show_text_remote(job);
+            assert!(!remote.contains(&job.meta.command));
+            assert!(!data.to_string().contains(&job.meta.command));
+            for text in [show_text(job), remote] {
+                assert!(text.contains("Warden-Hold sind hier ungeprüft"), "{text}");
+                assert_eq!(text.contains(UNRESOLVED_SUSPENSION), phase == "intent");
+                assert_eq!(text.contains("kann job.resume"), phase == "applied");
+            }
+        }
 
         let detached = status("detached", None)?;
         assert_eq!(meta_state_label(&detached.meta), "abgelöst");
-        let stopped = status("stopped", frozen_at)?;
+        let mut stopped = status("stopped", frozen_at)?;
+        stopped.meta.suspend_phase = Some(harw_tool_job::SuspendPhase::Applied);
         assert_eq!(meta_state_label(&stopped.meta), "gestoppt");
+        for job in [&detached, &stopped] {
+            let data = show_data(job);
+            assert_eq!(
+                data["job"].get("suspend_phase"),
+                Some(&serde_json::Value::Null)
+            );
+            assert!(!show_text_remote(job).contains("Warden-Hold"));
+            assert!(!job_line(job).contains("(applied)"));
+            assert!(!job_line(job).contains("(intent)"));
+        }
         Ok(())
     }
 
@@ -941,6 +1034,24 @@ mod tests {
             Some(Arc::clone(&store)),
         )?;
 
+        let remote = op_context_full(
+            dir.path(),
+            Some(Arc::clone(&manager)),
+            Some(Arc::clone(&store)),
+            true,
+        )?;
+        for args in [
+            &["permits"][..],
+            &["permits", "process", "9"][..],
+            &["permits", "memory", "9"][..],
+        ] {
+            assert!(matches!(
+                run(&remote, args).await,
+                Err(OpError::NotAvailable(_))
+            ));
+        }
+        assert_eq!(manager.max_running(), 4);
+        assert!(!store.root().join("lane-limits.json").exists());
         let shown = run(&op_ctx, &["permits"]).await.map_err(ctx("permits"))?;
         assert!(
             shown.text.contains("kein laufender Job-Worker"),

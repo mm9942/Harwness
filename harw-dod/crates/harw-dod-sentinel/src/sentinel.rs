@@ -105,6 +105,7 @@
 
 use std::sync::Arc;
 
+use harw_dod_cap::{Capability, SensorError};
 use harw_dod_signals::{EventKind, SecurityEvent, SecurityEvidence, Sensor, SensorReading};
 use harw_observe::TelemetrySink;
 use harw_types::SensorId;
@@ -187,6 +188,21 @@ impl Default for SentinelConfig {
 struct SensorSlot {
     sensor: Arc<dyn Sensor>,
     health: SensorHealth,
+    /// Ob die Quelle in diesem Lauf schon einmal da war (Messung oder ein
+    /// anderer Fehler als [`SensorError::NotPresent`]). Verschwindet sie
+    /// danach, ist das ein Fehler und keine fehlende Hardware.
+    source_seen: bool,
+}
+
+/// Ob ein Sensor mit dieser Fähigkeit fehlende Hardware melden darf.
+///
+/// Nur reine Hardware-Quellen. Bei jedem anderen Sensor, besonders bei den
+/// sicherheitsrelevanten, bleibt eine fehlende Quelle ein Fehler.
+const fn may_be_not_present(capability: Capability) -> bool {
+    matches!(
+        capability,
+        Capability::ReadSysfsThermal | Capability::ReadSysfsDrm
+    )
 }
 
 /// Die Sammelstelle: hält Sensoren, ruft `poll`, führt den
@@ -247,6 +263,7 @@ impl Sentinel {
             .map(|sensor| SensorSlot {
                 sensor,
                 health: SensorHealth::Bound,
+                source_seen: false,
             })
             .collect();
         Self {
@@ -314,15 +331,21 @@ impl Sentinel {
     ///
     /// # Description
     /// Für jeden Sensor, dessen [`SensorHealth::is_due`] bei `now` `true`
-    /// liefert (also jeden `Bound`-Sensor und jeden `Retrying`-Sensor, dessen
-    /// `next_attempt` erreicht ist — nie einen `Degraded`-Sensor):
+    /// liefert (also jeden `Bound`-Sensor, jeden `Retrying`-Sensor, dessen
+    /// `next_attempt` erreicht ist, und jeden `NotPresent`-Sensor, dessen
+    /// `next_check` erreicht ist — nie einen `Degraded`-Sensor):
     ///
     /// 1. [`harw_dod_signals::Sensor::poll`] wird aufgerufen;
     ///    [`crate::metrics::record_poll`] wird emittiert.
     /// 2. Bei `Ok(reading)`: der Zustand geht über [`SensorHealth::advance`]
     ///    zu `Bound`; `reading.samples`/`reading.events` werden dem
     ///    Rückgabewert dieses Aufrufs angehängt.
-    /// 3. Bei `Err(err)`: [`crate::metrics::record_error`] wird mit
+    /// 3. Bei `Err(SensorError::NotPresent)` eines Hardware-Sensors
+    ///    (Thermalzonen, GPU), dessen Quelle in diesem Lauf noch nie zu sehen
+    ///    war: der Zustand geht über [`SensorHealth::advance_not_present`] zu
+    ///    `NotPresent` — weder Fehlerzähler noch Ereignis. In jedem anderen
+    ///    Fall gilt `NotPresent` als Fehler nach Punkt 4.
+    /// 4. Bei `Err(err)`: [`crate::metrics::record_error`] wird mit
     ///    `err.permanence()` emittiert; der Zustand geht über
     ///    [`SensorHealth::advance`] weiter. Führt dieser Übergang zu
     ///    `Degraded` (egal ob wegen `Permanent` oder ausgeschöpfter
@@ -369,11 +392,19 @@ impl Sentinel {
 
             match slot.sensor.poll(now) {
                 Ok(reading) => {
+                    slot.source_seen = true;
                     slot.health = slot.health.advance(Ok(()), now, retry_policy);
                     aggregate.samples.extend(reading.samples);
                     aggregate.events.extend(reading.events);
                 }
+                Err(SensorError::NotPresent)
+                    if !slot.source_seen
+                        && may_be_not_present(slot.sensor.handle().capability()) =>
+                {
+                    slot.health = slot.health.advance_not_present(now);
+                }
                 Err(err) => {
+                    slot.source_seen = true;
                     let permanence = err.permanence();
                     metrics::record_error(sink.as_ref(), &id, permanence);
                     slot.health = slot.health.advance(Err(permanence), now, retry_policy);
@@ -646,7 +677,15 @@ mod tests {
         /// bereits zu `Arc<dyn Sensor>` entsizigtes Trait-Objekt ließe sich
         /// nicht mehr zurück auf `ScriptedSensor` abbilden.
         fn new(id: &str, script: Vec<Result<SensorReading, SensorError>>) -> Arc<Self> {
-            let handle = SensorHandle::new(SensorId::from_str(id), Capability::ReadProcStat)
+            Self::with_capability(id, Capability::ReadProcStat, script)
+        }
+
+        fn with_capability(
+            id: &str,
+            capability: Capability,
+            script: Vec<Result<SensorReading, SensorError>>,
+        ) -> Arc<Self> {
+            let handle = SensorHandle::new(SensorId::from_str(id), capability)
                 .bind(ReadScope::from_roots([PathBuf::from("/proc")]));
             Arc::new(Self {
                 handle,
@@ -888,6 +927,111 @@ mod tests {
         assert_eq!(mock.calls(), 2);
         assert_eq!(sentinel.health_snapshot()[0].1, SensorHealth::Bound);
         Ok(())
+    }
+
+    fn after(secs: i64) -> TestResult<Timestamp> {
+        Timestamp::UNIX_EPOCH
+            .checked_add(SignedDuration::from_secs(secs))
+            .map_err(ctx("timestamp in range"))
+    }
+
+    #[test]
+    fn test_absent_hardware_is_neutral_and_rechecked_only_hourly() -> TestResult {
+        for capability in [Capability::ReadSysfsThermal, Capability::ReadSysfsDrm] {
+            let mock = ScriptedSensor::with_capability(
+                "mock-0",
+                capability,
+                vec![
+                    Err(SensorError::NotPresent),
+                    Err(SensorError::NotPresent),
+                    Ok(SensorReading::default()),
+                ],
+            );
+            let mut sentinel = Sentinel::new(
+                vec![as_sensor(&mock)],
+                Arc::new(NullSink),
+                config_with(5, 0),
+            );
+
+            for (secs, calls) in [(0, 1), (3599, 1), (3600, 2)] {
+                let reading = sentinel.poll_all(after(secs)?);
+                assert!(reading.events.is_empty());
+                assert_eq!(mock.calls(), calls, "after {secs}s");
+                assert_eq!(sentinel.degraded_count(), 0);
+                assert!(matches!(
+                    sentinel.health_snapshot()[0].1,
+                    SensorHealth::NotPresent { .. }
+                ));
+            }
+
+            // Hardware added later is found at the next check.
+            sentinel.poll_all(after(7200)?);
+            assert_eq!(sentinel.health_snapshot()[0].1, SensorHealth::Bound);
+        }
+        Ok(())
+    }
+
+    /// Eine Quelle, die in diesem Lauf schon einmal da war, ist
+    /// verschwunden — kein fehlendes Gerät.
+    #[test]
+    fn test_a_source_seen_before_and_gone_is_a_fault() -> TestResult {
+        let scripts = [
+            vec![Ok(SensorReading::default()), Err(SensorError::NotPresent)],
+            vec![
+                Err(SensorError::Io(std::io::Error::other("boom"))),
+                Err(SensorError::NotPresent),
+            ],
+            vec![
+                Err(SensorError::NotPresent),
+                Ok(SensorReading::default()),
+                Err(SensorError::NotPresent),
+            ],
+        ];
+        for script in scripts {
+            let polls = i64::try_from(script.len()).map_err(ctx("script length"))?;
+            let mock =
+                ScriptedSensor::with_capability("mock-0", Capability::ReadSysfsThermal, script);
+            let mut sentinel = Sentinel::new(
+                vec![as_sensor(&mock)],
+                Arc::new(NullSink),
+                config_with(5, 0),
+            );
+            let mut events = 0;
+            for poll in 0..polls {
+                events += sentinel.poll_all(after(poll * 3600)?).events.len();
+            }
+            assert_eq!(events, 1);
+            assert_eq!(
+                sentinel.health_snapshot()[0].1,
+                SensorHealth::Degraded {
+                    reason: DegradeReason::Permanent
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_security_sensor_can_never_be_not_present() {
+        for capability in [
+            Capability::ReadProcNet,
+            Capability::ReadJournal,
+            Capability::ReadContainerScopes,
+        ] {
+            let mock = ScriptedSensor::with_capability(
+                "mock-0",
+                capability,
+                vec![Err(SensorError::NotPresent)],
+            );
+            let mut sentinel = Sentinel::new(
+                vec![as_sensor(&mock)],
+                Arc::new(NullSink),
+                config_with(5, 0),
+            );
+            let reading = sentinel.poll_all(Timestamp::UNIX_EPOCH);
+            assert_eq!(reading.events.len(), 1, "{capability:?}");
+            assert_eq!(sentinel.degraded_count(), 1, "{capability:?}");
+        }
     }
 
     #[test]

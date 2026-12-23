@@ -42,6 +42,85 @@ fn walk(root: &std::path::Path) -> TestResult<Vec<std::path::PathBuf>> {
 }
 
 #[tokio::test]
+async fn work_observer_only_sees_started_attempts_inside_its_scope() -> TestResult {
+    let root = dir("work-observer")?;
+    let port = port(&root)?;
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::clone(&receipts);
+    let observer: crate::WorkObserver = Arc::new(move |work, observation| {
+        if let Ok(mut rows) = events.lock() {
+            rows.push((work.clone(), observation));
+        }
+    });
+    let command = || sh("true", Duration::from_secs(20));
+    let done = crate::with_work_observation(
+        Some(Arc::clone(&observer)),
+        port.run(command(), CancelToken::new()),
+    )
+    .await;
+    assert!(done.is_success());
+    let started = crate::with_work_observation(Some(Arc::clone(&observer)), port.start(command()))
+        .await
+        .map_err(TestError::Unexpected)?;
+    assert!(started.done.await.is_success());
+    let mut invalid = command();
+    invalid.cwd = "relative".into();
+    assert!(
+        crate::with_work_observation(Some(observer), port.start(invalid))
+            .await
+            .is_err()
+    );
+    assert!(port.run(command(), CancelToken::new()).await.is_success());
+    let rows = receipts
+        .lock()
+        .map_err(|_| TestError::Missing("observer"))?;
+    let [(first, _), (second, _)] = rows.as_slice() else {
+        return Err(TestError::Missing("one observation per confirmed start"));
+    };
+    assert_ne!(first, second);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_and_detached_commands_cannot_inherit_an_outer_observer() {
+    let observer: crate::WorkObserver = Arc::new(|_, _| {});
+    crate::with_work_observation(Some(observer), async {
+        assert!(crate::work_audit::current().is_some());
+        crate::with_work_observation(None, async {
+            assert!(crate::work_audit::current().is_none());
+        })
+        .await;
+        assert!(matches!(
+            tokio::spawn(async { crate::work_audit::current().is_none() }).await,
+            Ok(true)
+        ));
+        assert!(crate::work_audit::current().is_some());
+    })
+    .await;
+    assert!(crate::work_audit::current().is_none());
+}
+
+#[test]
+fn reading_an_attempt_observation_does_not_consume_its_attestation() -> TestResult {
+    let attested = AttemptCgroups::default();
+    let attempt = harw_job::AttemptId::new("one-e1").map_err(ctx("attempt"))?;
+    let other = harw_job::AttemptId::new("other-e1").map_err(ctx("other attempt"))?;
+    let key = Some(harw_types::ContentDigest::of(b"observation"));
+    attested.record(attempt.as_str(), "/harw.slice".into(), key);
+    assert_eq!(attested.observation(&other), None);
+    assert_eq!(attested.observation(&attempt), key);
+    assert_eq!(
+        attested
+            .take(attempt.as_str())
+            .and_then(|item| item.observation),
+        key
+    );
+    assert_eq!(attested.observation(&attempt), None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn output_and_exit_code_come_through_the_runtime() -> TestResult {
     let root = dir("ok")?;
     let outcome = port(&root)?
@@ -377,8 +456,15 @@ impl Executor for AttestingExecutor {
     ) -> Result<harw_job_runtime::coordinator::StartedAttempt<Self::Identity>, harw_job::RuntimeError>
     {
         let started = self.inner.start(spec, ctx)?;
-        self.ledger
-            .record(ctx.attempt_id.as_str(), "/harw.slice".to_owned());
+        let observation = started
+            .identity
+            .as_ref()
+            .and_then(|identity| self.inner.observed_cgroup(ctx, identity));
+        self.ledger.record(
+            ctx.attempt_id.as_str(),
+            "/harw.slice".to_owned(),
+            observation,
+        );
         Ok(started)
     }
 
@@ -416,7 +502,7 @@ impl Executor for AttestingExecutor {
 async fn start_hands_over_the_attestation_of_its_own_attempt() -> TestResult {
     let root = dir("attestation-chain")?;
     let ledger = Arc::new(AttemptCgroups::default());
-    ledger.record("other-e1", "/other.slice".to_owned());
+    ledger.record("other-e1", "/other.slice".to_owned(), None);
     let inner = harw_job::LinuxExecutor::new(harw_job::LinuxExecutorOptions {
         new_session: true,
         ..harw_job::LinuxExecutorOptions::default()

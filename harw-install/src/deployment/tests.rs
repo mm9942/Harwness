@@ -242,8 +242,17 @@ fn test_every_deploy_file_is_embedded_byte_identically() -> TestResult {
     walk(&root, &root.join("deploy"), &mut on_disk)?;
     // deploy/site/ holds website-gateway reference files (nginx, service unit,
     // policy), not installer assets: AssetKind and the systemd/ placement
-    // rules would reject them, so they are intentionally not embedded.
-    on_disk.retain(|p| !p.starts_with("deploy/site/"));
+    // rules would reject them, so they are intentionally not embedded. The
+    // owner-profile and isolated-launchers templates are rendered and installed
+    // only by their own scripts/provision-*.py, and deploy/embedded/ holds the
+    // install files harw-agent-compiler generates per transport profile.
+    let separate = [
+        "deploy/site/",
+        "deploy/owner-profile/",
+        "deploy/isolated-launchers/",
+        "deploy/embedded/",
+    ];
+    on_disk.retain(|p| !separate.iter().any(|dir| p.starts_with(dir)));
 
     let embedded: BTreeSet<String> = DEPLOYMENT_ASSETS
         .iter()
@@ -284,6 +293,8 @@ fn test_assets_are_sorted_unique_and_kinded_by_extension() {
             AssetKind::Sysusers
         } else if asset.path.starts_with("deploy/tmpfiles.d/") {
             AssetKind::Tmpfiles
+        } else if asset.path.starts_with("deploy/polkit/") {
+            AssetKind::Polkit
         } else if asset.path.ends_with(".service") {
             AssetKind::SystemdService
         } else if asset.path.ends_with(".socket") {
@@ -314,6 +325,8 @@ fn test_dod_manifest_matches_the_dod_package_assets() -> TestResult {
             format!("deploy/sysusers.d/{name}")
         } else if let Some(name) = line.strip_prefix("tmpfiles/") {
             format!("deploy/tmpfiles.d/{name}")
+        } else if let Some(name) = line.strip_prefix("polkit/") {
+            format!("deploy/polkit/{name}")
         } else {
             continue;
         };
@@ -455,7 +468,7 @@ fn test_every_unit_is_well_formed_ini_with_its_expected_sections() -> TestResult
             AssetKind::SystemdService => &["Unit", "Service", "Install"],
             AssetKind::SystemdSocket => &["Unit", "Socket", "Install"],
             AssetKind::SystemdTarget => &["Unit", "Install"],
-            AssetKind::Sysusers | AssetKind::Tmpfiles => {
+            AssetKind::Sysusers | AssetKind::Tmpfiles | AssetKind::Polkit => {
                 return Err(TestError::Unexpected(format!(
                     "{} is not a unit",
                     asset.path
@@ -935,15 +948,19 @@ fn test_netlink_probe_unit_is_embedded_printable_and_opt_in() -> TestResult {
 fn test_dod_target_pulls_in_observation_only() -> TestResult {
     let target = parsed(embedded_unit("harw-dod.target")?);
     let wants = words(&target.values("Unit", "Wants"));
-    // PL-100 WP1.6: the fanotify probe belongs to the target since its scope
-    // comes from `[probe_fs]` in config.toml (or its built-in defaults).
     assert_eq!(
         wants,
         vec![
             "harw-sentinel.service".to_owned(),
-            "harw-probe-bpf.service".to_owned(),
-            "harw-probe-fs.service".to_owned()
+            "harw-probe-bpf.service".to_owned()
         ]
+    );
+    let filesystem_unit = parsed(embedded_unit("harw-probe-fs.service")?);
+    assert!(!filesystem_unit.has_section("Install"));
+    assert_eq!(
+        filesystem_unit.last_value("Unit", "ConditionPathExists"),
+        Some("!/"),
+        "the unit must be skipped even if an old target.wants link remains"
     );
     for asset in systemd_units() {
         if asset.file_name().starts_with("harw-warden") {
@@ -1255,19 +1272,13 @@ fn test_control_plane_delegates_its_cgroup_for_job_cgroups() -> TestResult {
 fn test_every_dod_and_infra_service_sets_the_common_hardening() -> TestResult {
     for asset in systemd_units().filter(|a| a.kind == AssetKind::SystemdService) {
         let unit = parsed(asset);
-        // harw-probe-fs alone keeps the home roots visible, read-only: fanotify
-        // must mark /home, /root and /run/user and the kernel must open event
-        // descriptors below them (see the unit's ProtectHome comment).
-        let protect_home = if asset.file_name() == "harw-probe-fs.service" {
-            "read-only"
-        } else {
-            "yes"
-        };
         for (key, value) in [
             ("NoNewPrivileges", "yes"),
             ("ProtectSystem", "strict"),
             ("PrivateTmp", "yes"),
-            ("ProtectHome", protect_home),
+            ("ProtectHome", "yes"),
+            ("LogRateLimitIntervalSec", "600"),
+            ("LogRateLimitBurst", "300"),
         ] {
             assert_eq!(
                 unit.last_value("Service", key),
@@ -1288,6 +1299,41 @@ fn test_every_dod_and_infra_service_sets_the_common_hardening() -> TestResult {
             "{}: must state its bounding set explicitly",
             asset.path
         );
+    }
+    Ok(())
+}
+
+/// The units outside `deploy/systemd/` are not embedded here, so the hardening
+/// test above does not see them.
+#[test]
+fn test_every_separate_service_limits_its_journal_lines() -> TestResult {
+    let root = repo_root();
+    let mut files = BTreeSet::new();
+    for dir in [
+        "deploy/site",
+        "deploy/owner-profile",
+        "deploy/isolated-launchers",
+        "deploy/embedded",
+        ".dev/systemd",
+        "mobile/dod-relay",
+    ] {
+        walk(&root, &root.join(dir), &mut files)?;
+    }
+    files.retain(|path| path.ends_with(".service"));
+    assert!(!files.is_empty(), "no separate service units found");
+    for path in files {
+        let text = fs::read_to_string(root.join(&path)).map_err(ctx("read service unit"))?;
+        let unit = parse_unit(&text);
+        for (key, value) in [
+            ("LogRateLimitIntervalSec", "30s"),
+            ("LogRateLimitBurst", "500"),
+        ] {
+            assert_eq!(
+                unit.last_value("Service", key),
+                Some(value),
+                "{path}: {key}"
+            );
+        }
     }
     Ok(())
 }

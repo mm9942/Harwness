@@ -56,7 +56,7 @@ pub enum DiaryAction {
     /// Zeigt sichtbare Einträge an einem UTC-Tag oder in einem Datumsbereich.
     Show {
         /// Agent-ID; ohne Angabe das eigene Tagebuch.
-        #[arg(long, value_name = "ID")]
+        #[arg(id = "session_agent", long = "agent", value_name = "ID")]
         agent: Option<String>,
         /// Ein einzelner UTC-Tag.
         #[arg(long, value_name = "YYYY-MM-DD", conflicts_with_all = ["from", "to"])]
@@ -74,7 +74,7 @@ pub enum DiaryAction {
         #[arg(value_name = "TEXT")]
         text: String,
         /// Beschränkt die Suche auf eine genaue Agent-ID.
-        #[arg(long, value_name = "ID")]
+        #[arg(id = "session_agent", long = "agent", value_name = "ID")]
         agent: Option<String>,
         /// Erster Tag des Bereichs (inklusive).
         #[arg(long, value_name = "YYYY-MM-DD")]

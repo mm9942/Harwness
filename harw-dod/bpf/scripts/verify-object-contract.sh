@@ -18,7 +18,7 @@ check_object() {
     done
 }
 
-check_object "$out/exec.bpf.o" "tracepoint/sched/sched_process_exec" dod_sched_process_exec
-check_object "$out/exit.bpf.o" "tracepoint/sched/sched_process_exit" dod_sched_process_exit
+check_object "$out/exec.bpf.o" "tp_btf/sched_process_exec" dod_sched_process_exec
+check_object "$out/exit.bpf.o" "tp_btf/sched_process_exit" dod_sched_process_exit
 check_object "$out/tcp_v4_connect.bpf.o" "fentry/tcp_v4_connect" dod_tcp_v4_connect
 check_object "$out/tcp_v6_connect.bpf.o" "fentry/tcp_v6_connect" dod_tcp_v6_connect

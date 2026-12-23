@@ -304,6 +304,22 @@ impl PlanJobBridge {
         work_id: &str,
         assignment_attempt: u32,
     ) -> Result<(), PlanBridgeError> {
+        Self::execution_binding_revision(plan, plan_id, task, work_id, assignment_attempt)
+            .map(|_| ())
+    }
+
+    /// Pins the exact plan revision whose running assignment passed admission.
+    /// A later edit must not add dependencies to this worker's context.
+    ///
+    /// # Errors
+    /// Rejects missing or stale assignments just like [`Self::validate_execution_binding`].
+    pub fn execution_binding_revision(
+        plan: &dyn PlanStore,
+        plan_id: &str,
+        task: &TaskId,
+        work_id: &str,
+        assignment_attempt: u32,
+    ) -> Result<RevisionId, PlanBridgeError> {
         let snapshot = plan.current()?;
         if snapshot.id.as_str() != plan_id {
             return Err(callback_rejected(task, work_id, "current plan differs"));
@@ -312,7 +328,64 @@ impl PlanJobBridge {
         if node.status != PlanNodeStatus::InProgress {
             return Err(callback_rejected(task, work_id, "node is not in progress"));
         }
-        Ok(())
+        Ok(snapshot.revision)
+    }
+
+    /// Only resolve IDs in the plan bridge's admission namespace. An assignment
+    /// string alone must not select an arbitrary record in another job family.
+    /// Use [`Self::matches_admission`] on the loaded record before use.
+    #[must_use]
+    pub fn assigned_admission_id(node: &PlanNode) -> Option<WorkId> {
+        let id = node.assignment.as_ref()?.job.as_deref()?;
+        let digest = id
+            .strip_prefix(ADMISSION_WORK_ID_PREFIX)?
+            .parse::<ContentDigest>()
+            .ok()?;
+        (id == format!("{ADMISSION_WORK_ID_PREFIX}{digest}")).then(|| WorkId::from_str(id))
+    }
+
+    /// Checks the original deterministic ID, assignment and immutable admission
+    /// payload. The caller must separately check scope, state and the live lease.
+    #[must_use]
+    pub fn matches_admission(snapshot: &Plan, node: &PlanNode, record: &StoredJob) -> bool {
+        let Some(assignment) = &node.assignment else {
+            return false;
+        };
+        let Some(revision) = record
+            .input
+            .get("plan_revision")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            return false;
+        };
+        let revision = RevisionId::new(revision);
+        if revision >= snapshot.revision
+            || !JOB_KINDS.contains(&node.kind)
+            || assignment.job.as_deref() != Some(record.job.id.as_str())
+            || record.job.kind != JobKind::Custom(PLAN_NODE_JOB_KIND.to_owned())
+            || admission_work_id(&snapshot.id, &node.id, revision)
+                .as_ref()
+                .ok()
+                != Some(&record.job.id)
+        {
+            return false;
+        }
+        let Some(contract) = record
+            .input
+            .get("contract")
+            .and_then(|value| serde_json::from_value::<MutationContract>(value.clone()).ok())
+        else {
+            return false;
+        };
+        let expected = contract_from_node(node, contract.base_revision, revision);
+        node_payload(
+            snapshot.id.as_str(),
+            node,
+            revision,
+            assignment.attempt,
+            &expected,
+        )
+        .is_ok_and(|input| legacy_payload_matches(&record.input, &input))
     }
 
     /// Admittiert alle ausführbaren Arbeitsknoten als Jobs.

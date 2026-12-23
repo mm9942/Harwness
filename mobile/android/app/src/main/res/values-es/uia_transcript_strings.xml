@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_transcript_title">Leer sin conexión</string>
+    <string name="uia_transcript_explain">Guarda los mensajes más recientes cifrados en este teléfono. Se pueden leer durante 7 días como máximo.</string>
+    <string name="uia_transcript_failed">No se pudo guardar el ajuste.</string>
+    <string name="uia_transcript_stale">Copia guardada, no actual</string>
+    <string name="uia_transcript_confirmed">Última confirmación: %1$s</string>
+    <string name="uia_transcript_note">No hay conexión con el asistente. Aquí solo puedes leer. No se guardan archivos ni datos de herramientas.</string>
+    <string name="uia_transcript_delete">Desactivar y borrar la copia</string>
+</resources>

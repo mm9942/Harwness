@@ -7,15 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    GGUF_MAGIC, LocalModel, MODEL_SUFFIX, ModelFileState, VisionAddon, catalog_entries, checked_dir,
-    ends_with_model_suffix, exists, file_len, find_local, internal, remove_if_present, remove_staging,
-    rename_error, sanitize_model_name, sidecar_name, staging_path, strip_model_suffix, sync_dir,
-    valid_model_name, vision_entries, vision_path_in,
+    GGUF_MAGIC, LocalModel, MODEL_SUFFIX, ModelFileState, VisionAddon, catalog_entries,
+    checked_dir, ends_with_model_suffix, exists, file_len, find_local, internal, remove_if_present,
+    remove_staging, rename_error, sanitize_model_name, sidecar_name, staging_path,
+    strip_model_suffix, sync_dir, valid_model_name, vision_entries, vision_path_in,
 };
 use crate::MobileError;
 
@@ -111,7 +111,11 @@ fn skip_value(r: &mut (impl Read + Seek), kind: u32) -> std::io::Result<()> {
             let elem = read_u32(r)?;
             let len = read_u64(r)?;
             if let Some(size) = fixed_size(elem) {
-                return skip_bytes(r, size.checked_mul(len).ok_or_else(|| bad("array too large"))?);
+                return skip_bytes(
+                    r,
+                    size.checked_mul(len)
+                        .ok_or_else(|| bad("array too large"))?,
+                );
             }
             for _ in 0..len {
                 skip_value(r, elem)?;
@@ -211,24 +215,28 @@ pub(crate) fn compatibility(model: &GgufInfo, projector: &GgufInfo) -> Result<()
 
 // ------------------------------------------------------------ mapping
 
-fn read_map(dir: &Path) -> BTreeMap<String, String> {
-    let Ok(file) = File::open(dir.join(MAP_FILE)) else {
-        return BTreeMap::new();
+fn read_map(dir: &Path) -> Result<BTreeMap<String, String>, MobileError> {
+    let file = match File::open(dir.join(MAP_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(internal(error)),
     };
     let mut bytes = Vec::new();
-    if file
-        .take(MAP_MAX_BYTES)
+    file.take(MAP_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return BTreeMap::new();
+        .map_err(internal)?;
+    if bytes.len() as u64 > MAP_MAX_BYTES {
+        return Err(internal("Die Projektor-Zuordnungsdatei ist zu groß."));
     }
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).map_err(internal)
 }
 
 fn write_map(dir: &Path, map: &BTreeMap<String, String>) -> Result<(), MobileError> {
     let tmp = dir.join(MAP_TMP_FILE);
     let bytes = serde_json::to_vec_pretty(map).map_err(internal)?;
+    if bytes.len() as u64 > MAP_MAX_BYTES {
+        return Err(internal("Die Projektor-Zuordnungsdatei ist zu groß."));
+    }
     let written = OpenOptions::new()
         .write(true)
         .create(true)
@@ -251,7 +259,7 @@ fn write_map(dir: &Path, map: &BTreeMap<String, String>) -> Result<(), MobileErr
 
 /// Complete mapped projector file of `model_id`, if mapped and on disk.
 pub(crate) fn mapped_projector_in(dir: &Path, model_id: &str) -> Option<PathBuf> {
-    let name = read_map(dir).remove(model_id)?;
+    let name = read_map(dir).ok()?.remove(model_id)?;
     if !valid_model_name(&name) {
         return None;
     }
@@ -263,7 +271,7 @@ pub(crate) fn mapped_projector_in(dir: &Path, model_id: &str) -> Option<PathBuf>
 
 /// Drops the mapping of a deleted model (and its projector file when unused).
 pub(crate) fn forget_in(dir: &Path, model_id: &str) -> Result<(), MobileError> {
-    let mut map = read_map(dir);
+    let mut map = read_map(dir)?;
     let Some(name) = map.remove(model_id) else {
         return Ok(());
     };
@@ -357,7 +365,10 @@ fn projector_info(dir: &Path, name: &str, model: &GgufInfo) -> Option<ProjectorI
 /// Projector in use for `model_id`: the mapped one, else (catalog models) the
 /// catalog add-on. `None` when the model reads text only.
 #[uniffi::export]
-pub fn model_projector(models_dir: String, model_id: String) -> Result<Option<ProjectorInfo>, MobileError> {
+pub fn model_projector(
+    models_dir: String,
+    model_id: String,
+) -> Result<Option<ProjectorInfo>, MobileError> {
     let dir = checked_dir(&models_dir)?;
     let Some(path) = effective_projector_in(&dir, &model_id) else {
         return Ok(None);
@@ -379,13 +390,18 @@ pub(crate) fn effective_projector_in(dir: &Path, model_id: &str) -> Option<PathB
 
 /// Compatible projector files already in the models folder, best name match first.
 #[uniffi::export]
-pub fn suggest_projectors(models_dir: String, model_id: String) -> Result<Vec<ProjectorInfo>, MobileError> {
+pub fn suggest_projectors(
+    models_dir: String,
+    model_id: String,
+) -> Result<Vec<ProjectorInfo>, MobileError> {
     let dir = checked_dir(&models_dir)?;
     let Ok((local, model)) = local_model_info(&dir, &model_id) else {
         return Ok(Vec::new());
     };
     let stem = strip_model_suffix(&local.file_name).to_lowercase();
-    let mapped = read_map(&dir).remove(&model_id);
+    let mapped = read_map(&dir)
+        .ok()
+        .and_then(|mut map| map.remove(&model_id));
     let mut found: Vec<(bool, ProjectorInfo)> = fs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -439,7 +455,10 @@ fn attach_existing(dir: &Path, model_id: &str, file_name: &str) -> ProjectorAtta
     if !info.compatible {
         return failure(info.detail);
     }
-    let mut map = read_map(dir);
+    let mut map = match read_map(dir) {
+        Ok(map) => map,
+        Err(error) => return failure(format!("Projektor-Zuordnungen nicht lesbar: {error}")),
+    };
     let previous = map.insert(model_id.to_owned(), file_name.to_owned());
     if let Err(error) = write_map(dir, &map) {
         return failure(format!("Zuordnung nicht gespeichert: {error}"));
@@ -470,9 +489,12 @@ pub fn attach_projector_import(
             let target = dir.join(&final_name);
             fs::rename(&staged, &target).map_err(rename_error)?;
             sync_dir(&dir);
-            let attached = attach_existing(&dir, &model_id, &final_name);
+            let mut attached = attach_existing(&dir, &model_id, &final_name);
             if attached.info.is_none() {
-                remove_if_present(&target)?;
+                attached.message = format!(
+                    "{} Die Datei bleibt als {final_name} im Modellordner.",
+                    attached.message
+                );
             }
             Ok(attached)
         }
@@ -484,11 +506,15 @@ pub fn attach_projector_import(
 }
 
 /// Validates the staged file; returns the free final name or a German error.
-fn stage_check(dir: &Path, model_id: &str, staged: &Path, original: &str) -> Result<String, String> {
+fn stage_check(
+    dir: &Path,
+    model_id: &str,
+    staged: &Path,
+    original: &str,
+) -> Result<String, String> {
     let (_, model) = local_model_info(dir, model_id)?;
-    let info = read_gguf_info(staged).map_err(|_| {
-        "Die gew\u{e4}hlte Datei ist keine g\u{fc}ltige GGUF-Datei.".to_owned()
-    })?;
+    let info = read_gguf_info(staged)
+        .map_err(|_| "Die gew\u{e4}hlte Datei ist keine g\u{fc}ltige GGUF-Datei.".to_owned())?;
     compatibility(&model, &info)?;
     let base = sanitize_model_name(original);
     let stem = strip_model_suffix(&base).to_owned();
@@ -514,7 +540,10 @@ pub fn detach_projector(models_dir: String, model_id: String) -> Result<(), Mobi
 
 /// Catalog add-on that fits the model's family and size class, if any.
 #[uniffi::export]
-pub fn default_projector_for(models_dir: String, model_id: String) -> Result<Option<VisionAddon>, MobileError> {
+pub fn default_projector_for(
+    models_dir: String,
+    model_id: String,
+) -> Result<Option<VisionAddon>, MobileError> {
     let dir = checked_dir(&models_dir)?;
     let Ok((local, info)) = local_model_info(&dir, &model_id) else {
         return Ok(None);
@@ -534,7 +563,15 @@ pub fn default_projector_for(models_dir: String, model_id: String) -> Result<Opt
         _ => false,
     };
     let addons = vision_entries();
-    let size_of = |addon: &VisionAddon| addon.file.id.split('-').nth(1).unwrap_or_default().to_owned();
+    let size_of = |addon: &VisionAddon| {
+        addon
+            .file
+            .id
+            .split('-')
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned()
+    };
     let hit = addons
         .iter()
         .find(|a| by_name(&size_of(a)))
@@ -548,6 +585,7 @@ fn has_token(text: &str, token: &str) -> bool {
     text.match_indices(token).any(|(start, _)| {
         let before = start.checked_sub(1).and_then(|i| bytes.get(i));
         let after = bytes.get(start + token.len());
-        !before.is_some_and(u8::is_ascii_alphanumeric) && !after.is_some_and(u8::is_ascii_alphanumeric)
+        !before.is_some_and(u8::is_ascii_alphanumeric)
+            && !after.is_some_and(u8::is_ascii_alphanumeric)
     })
 }

@@ -70,7 +70,6 @@ impl fmt::Debug for NetworkControlClient {
     }
 }
 
-
 /// Read-only client for the opt-in NetSec owner epoch operation on Linux.
 /// This is not a general NetSec operations client and never opens another
 /// socket or reads the persisted state as a fallback.
@@ -122,7 +121,9 @@ enum OwnerAuthorityResponse {
         epoch: NonZeroU64,
         authority_instance: [u8; 32],
     },
-    Unavailable { node: String },
+    Unavailable {
+        node: String,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -136,10 +137,15 @@ impl OwnerEpochClient {
     ///
     /// # Errors
     /// Returns a protocol error for a relative path.
-    pub fn new(socket: impl Into<PathBuf>, expected_peer_uid: u32) -> Result<Self, InfraClientError> {
+    pub fn new(
+        socket: impl Into<PathBuf>,
+        expected_peer_uid: u32,
+    ) -> Result<Self, InfraClientError> {
         let socket = socket.into();
         if !socket.is_absolute() {
-            return Err(InfraClientError::Protocol("owner epoch socket must be absolute"));
+            return Err(InfraClientError::Protocol(
+                "owner epoch socket must be absolute",
+            ));
         }
         let options = ClientOptions {
             timeout: Duration::from_millis(750),
@@ -162,14 +168,22 @@ impl OwnerEpochClient {
     pub async fn active_epoch(&self, node: &str) -> Result<Option<NonZeroU64>, InfraClientError> {
         validate_owner_node(node)?;
         let path = format!("/v1/owner-epochs/{node}");
-        let response = self.transport.call(Method::GET, &path, RequestBody::Empty, None).await?;
+        let response = self
+            .transport
+            .call(Method::GET, &path, RequestBody::Empty, None)
+            .await?;
         response.expect_content_type("application/json")?;
         let answer = serde_json::from_slice::<OwnerEpochResponse>(&response.body)
             .map_err(|_| InfraClientError::Protocol("invalid owner epoch response"))?;
         match answer {
-            OwnerEpochResponse::Active { node: echoed, epoch } if echoed == node => Ok(Some(epoch)),
+            OwnerEpochResponse::Active {
+                node: echoed,
+                epoch,
+            } if echoed == node => Ok(Some(epoch)),
             OwnerEpochResponse::Unavailable { node: echoed } if echoed == node => Ok(None),
-            _ => Err(InfraClientError::Protocol("owner epoch response names another node")),
+            _ => Err(InfraClientError::Protocol(
+                "owner epoch response names another node",
+            )),
         }
     }
 
@@ -185,18 +199,28 @@ impl OwnerEpochClient {
     ) -> Result<Option<OwnerActivationObservation>, InfraClientError> {
         validate_owner_node(node)?;
         let path = format!("/v2/owner-epochs/{node}");
-        let response = self.transport.call(Method::GET, &path, RequestBody::Empty, None).await?;
+        let response = self
+            .transport
+            .call(Method::GET, &path, RequestBody::Empty, None)
+            .await?;
         response.expect_content_type("application/json")?;
         let answer = serde_json::from_slice::<OwnerAuthorityResponse>(&response.body)
             .map_err(|_| InfraClientError::Protocol("invalid owner authority response"))?;
         match answer {
-            OwnerAuthorityResponse::Active { node: echoed, epoch, authority_instance }
-                if echoed == node && authority_instance != [0; 32] =>
-            {
-                Ok(Some(OwnerActivationObservation { epoch, authority_instance }))
+            OwnerAuthorityResponse::Active {
+                node: echoed,
+                epoch,
+                authority_instance,
+            } if echoed == node && authority_instance != [0; 32] => {
+                Ok(Some(OwnerActivationObservation {
+                    epoch,
+                    authority_instance,
+                }))
             }
             OwnerAuthorityResponse::Unavailable { node: echoed } if echoed == node => Ok(None),
-            _ => Err(InfraClientError::Protocol("invalid owner authority identity")),
+            _ => Err(InfraClientError::Protocol(
+                "invalid owner authority identity",
+            )),
         }
     }
 }
@@ -206,9 +230,9 @@ fn validate_owner_node(node: &str) -> Result<(), InfraClientError> {
     if node.is_empty()
         || node.len() > 128
         || node.starts_with('.')
-        || !node.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-        })
+        || !node
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(InfraClientError::Protocol("invalid owner epoch node token"));
     }

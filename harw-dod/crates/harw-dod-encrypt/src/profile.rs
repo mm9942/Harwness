@@ -97,8 +97,12 @@ impl HarwCryptoProfile {
             | HarwKeyPurpose::ServiceIdentity
             | HarwKeyPurpose::DeviceIdentity
             | HarwKeyPurpose::UserIdentity
-            | HarwKeyPurpose::RequestAuthentication => Some(Self::MlDsa65),
-            HarwKeyPurpose::SecretsKek | HarwKeyPurpose::ChannelBinding => {
+            | HarwKeyPurpose::RequestAuthentication
+            | HarwKeyPurpose::EndpointCredentialIssuer
+            | HarwKeyPurpose::SealedMessageSigning => Some(Self::MlDsa65),
+            HarwKeyPurpose::SecretsKek
+            | HarwKeyPurpose::ChannelBinding
+            | HarwKeyPurpose::SealedMessageRecipient => {
                 Some(Self::HpkeMlKem1024P384Shake256ChaCha20Poly1305)
             }
             HarwKeyPurpose::Pseudonymization => None,

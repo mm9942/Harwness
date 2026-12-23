@@ -106,6 +106,17 @@
 //! `harw-provider-http` hindurch. Siehe den Abschlussbericht dieses Knotens
 //! für die vollständige Einordnung.
 //!
+//! # Transportregel: HTTPS oder Loopback
+//! Anfragen tragen den API-Key und Klartext aus dem Index. `http://` ist
+//! deshalb nur zu `localhost` oder einer Loopback-IP-Adresse erlaubt, sonst ist
+//! `https://` Pflicht -- dieselbe Regel wie bei den Provider- und
+//! Kubernetes-Clients (deren Prüfungen liegen in Crates, von denen diese
+//! nicht abhängt). Ein unzulässiger Endpunkt scheitert, **bevor** ein Client
+//! gebaut oder etwas gesendet wird. Redirects folgt der Client nie: eine
+//! `3xx`-Antwort ist ein Fehler, API-Key und Texte erreichen kein zweites Ziel.
+//! Loopback-Anfragen umgehen einen konfigurierten HTTP-Proxy, weil dieser den
+//! Klartext sonst doch vom Host tragen würde.
+//!
 //! # Nebenläufigkeit
 //! [`HttpEmbedBackend`] ist `Send + Sync` (der `reqwest::blocking::Client`
 //! ist intern geteilt und klont günstig) -- erfüllt damit den
@@ -113,9 +124,11 @@
 //!
 //! # Fehler
 //! [`crate::error::EmbedError::RemoteBackendFailed`] für jede Störung:
-//! Transportfehler, Nicht-2xx-Status, unlesbarer oder unvollständiger
-//! JSON-Antwortkörper. Die Fehlermeldung enthält nie den API-Key (er wird
-//! nur über [`secrecy::ExposeSecret`] beim Setzen des Headers offengelegt).
+//! unzulässiger Endpunkt, Transportfehler, Nicht-2xx-Status (auch jeder
+//! Redirect), unlesbarer oder unvollständiger JSON-Antwortkörper. Die
+//! Fehlermeldung enthält nie den API-Key (er wird nur über
+//! [`secrecy::ExposeSecret`] beim Setzen des Headers offengelegt) und nie die
+//! Endpunkt-URL, weil diese Zugangsdaten tragen kann.
 //!
 //! # Examples
 //! ```rust,no_run
@@ -132,6 +145,9 @@
 //! assert!(vectors.is_ok() || vectors.is_err());
 //! ```
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use reqwest::Url;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
@@ -144,11 +160,16 @@ use crate::remote::RemoteEmbedBackend;
 /// [`EmbedError`]-Meldung landet.
 const ERROR_BODY_SNIPPET_LEN: usize = 200;
 
+/// Ablehnungsgrund für einen Klartext-Endpunkt außerhalb von Loopback. Nennt
+/// die URL bewusst nicht, weil sie Zugangsdaten enthalten kann.
+const INSECURE_ENDPOINT_REASON: &str = "embedding endpoint must use https:// (http:// is only \
+     allowed for localhost or a loopback IP address)";
+
 /// Ein [`RemoteEmbedBackend`], das Texte über eine OpenAI-kompatible
 /// HTTP-Einbettungs-API verschickt.
 ///
 /// # Description
-/// Hält den geteilten `reqwest::blocking::Client`, die Basis-URL, den
+/// Hält das geprüfte Ziel samt geteiltem `reqwest::blocking::Client`, den
 /// Modellnamen (für das `model`-Feld des Requests) und den geheimen API-Key.
 /// Siehe die Moduldokumentation für die Wire-Form, die Entscheidung für
 /// diesen Weg statt eines lokalen Modells, und die Pflicht des Aufrufers,
@@ -159,10 +180,70 @@ const ERROR_BODY_SNIPPET_LEN: usize = 200;
 /// `Send + Sync`; kann hinter einem `Arc` von mehreren Threads genutzt
 /// werden, wie es [`RemoteEmbedBackend`] verlangt.
 pub struct HttpEmbedBackend {
-    client: reqwest::blocking::Client,
-    base_url: String,
+    /// `Err`, wenn der Endpunkt abgelehnt wurde; jede Anfrage meldet dann
+    /// diesen Fehler, ohne etwas zu senden.
+    target: Result<EmbedTarget, EmbedError>,
     model: String,
     api_key: SecretString,
+}
+
+/// Ein nach der Transportregel zugelassener Endpunkt mit passendem Client.
+struct EmbedTarget {
+    client: reqwest::blocking::Client,
+    url: Url,
+}
+
+impl EmbedTarget {
+    /// Prüft `{base_url}/embeddings` und baut erst danach den Client.
+    fn new(base_url: &str) -> Result<Self, EmbedError> {
+        let url = Url::parse(&format!("{}/embeddings", base_url.trim_end_matches('/'))).map_err(
+            |error| EmbedError::RemoteBackendFailed {
+                reason: format!("invalid embedding endpoint: {error}"),
+            },
+        )?;
+        if !is_secure_or_loopback(&url) {
+            return Err(EmbedError::RemoteBackendFailed {
+                reason: INSECURE_ENDPOINT_REASON.to_owned(),
+            });
+        }
+
+        // `localhost` bleibt auf diesem Host, gleich was der Resolver sagt.
+        // Port 0: es gilt der Port der jeweiligen URL.
+        let mut builder = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(
+                "localhost",
+                &[
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ],
+            );
+        if url.scheme() == "http" {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|error| EmbedError::RemoteBackendFailed {
+                reason: format!("failed to build the HTTP client: {error}"),
+            })?;
+        Ok(Self { client, url })
+    }
+}
+
+/// `true` für `https://` sowie für `http://` zu `localhost` oder einer
+/// Loopback-IP-Adresse; jedes andere Schema und jeder andere Host ist unzulässig.
+fn is_secure_or_loopback(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
 }
 
 impl HttpEmbedBackend {
@@ -171,7 +252,8 @@ impl HttpEmbedBackend {
     /// # Arguments
     /// - `base_url` (`impl Into<String>`): Basis-URL ohne `/embeddings`-Suffix
     ///   (z. B. `"https://api.openai.com/v1"`); ein abschließender `/` wird
-    ///   beim Aufbau der Anfrage-URL toleriert.
+    ///   beim Aufbau der Anfrage-URL toleriert. Muss `https://` verwenden;
+    ///   `http://` ist nur für `localhost` oder eine Loopback-IP-Adresse erlaubt.
     /// - `model` (`impl Into<String>`): Modellname für das `model`-Feld des
     ///   Requests -- **muss** exakt dem Namen entsprechen, den der Aufrufer
     ///   auch in `QueryProvenance::model` (`harw-lens-query`) einträgt (siehe
@@ -182,7 +264,9 @@ impl HttpEmbedBackend {
     ///   offengelegt.
     ///
     /// # Returns
-    /// Ein einsatzbereites `HttpEmbedBackend`.
+    /// Ein `HttpEmbedBackend`. Ist `base_url` unzulässig, sendet es nie etwas:
+    /// jeder `embed_remote`-Aufruf meldet dann
+    /// [`EmbedError::RemoteBackendFailed`] mit dem Ablehnungsgrund.
     ///
     /// # Examples
     /// ```rust
@@ -202,17 +286,12 @@ impl HttpEmbedBackend {
         model: impl Into<String>,
         api_key: SecretString,
     ) -> Self {
+        let base_url: String = base_url.into();
         Self {
-            client: reqwest::blocking::Client::new(),
-            base_url: base_url.into(),
+            target: EmbedTarget::new(&base_url),
             model: model.into(),
             api_key,
         }
-    }
-
-    /// Baut die vollständige `/embeddings`-URL aus `base_url`.
-    fn embeddings_url(&self) -> String {
-        format!("{}/embeddings", self.base_url.trim_end_matches('/'))
     }
 }
 
@@ -247,31 +326,33 @@ impl RemoteEmbedBackend for HttpEmbedBackend {
     /// über `data[].index`.
     ///
     /// # Errors
-    /// - [`EmbedError::RemoteBackendFailed`]: bei Transportfehler,
-    ///   Nicht-2xx-Status, unlesbarem/ungültigem JSON-Antwortkörper, einem
+    /// - [`EmbedError::RemoteBackendFailed`]: bei unzulässigem Endpunkt
+    ///   (siehe Moduldokumentation), Transportfehler, Nicht-2xx-Status (auch
+    ///   jedem Redirect), unlesbarem/ungültigem JSON-Antwortkörper, einem
     ///   `index`-Wert außerhalb von `texts`, oder einer Antwort, die für
     ///   einen Eingabetext keinen Eintrag liefert.
     fn embed_remote(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let target = self.target.as_ref().map_err(Clone::clone)?;
         let body = serde_json::json!({
             "model": self.model,
             "input": texts,
         });
 
-        let response = self
+        let response = target
             .client
-            .post(self.embeddings_url())
+            .post(target.url.clone())
             .bearer_auth(self.api_key.expose_secret())
             .json(&body)
             .send()
             .map_err(|error| EmbedError::RemoteBackendFailed {
-                reason: format!("request failed: {error}"),
+                reason: format!("request failed: {}", error.without_url()),
             })?;
 
         let status = response.status();
         let response_text = response
             .text()
             .map_err(|error| EmbedError::RemoteBackendFailed {
-                reason: format!("failed to read response body: {error}"),
+                reason: format!("failed to read response body: {}", error.without_url()),
             })?;
 
         if !status.is_success() {
@@ -474,6 +555,83 @@ mod tests {
         };
 
         assert!(matches!(error, EmbedError::RemoteBackendFailed { .. }));
+        join_mock_server(server)
+    }
+
+    fn parse_url(value: &str) -> TestResult<Url> {
+        Url::parse(value).map_err(ctx("test URL parses"))
+    }
+
+    /// Schickt einen Text und liefert den Grund des erwarteten Fehlschlags.
+    fn failure_reason(base_url: &str) -> TestResult<String> {
+        let backend = HttpEmbedBackend::new(
+            base_url,
+            "test-model",
+            SecretString::new("top-secret-key".into()),
+        );
+        match backend.embed_remote(&["private text".to_owned()]) {
+            Err(EmbedError::RemoteBackendFailed { reason }) => Ok(reason),
+            other => Err(TestError::Unexpected(format!(
+                "expected RemoteBackendFailed, got {other:?}"
+            ))),
+        }
+    }
+
+    #[test]
+    fn test_plaintext_is_only_allowed_for_loopback_hosts() -> TestResult {
+        for allowed in [
+            "https://api.example/v1",
+            "http://localhost:8080/v1",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1/v1",
+            "http://127.8.9.10:1/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(is_secure_or_loopback(&parse_url(allowed)?), "{allowed}");
+        }
+        for refused in [
+            "http://api.example/v1",
+            "http://localhost.example/v1",
+            "http://localhost@api.example/v1",
+            "http://127.0.0.1.example/v1",
+            "http://192.168.1.10/v1",
+            "http://10.0.0.1/v1",
+            "http://0.0.0.0/v1",
+            "http://[2001:db8::1]/v1",
+            "ftp://localhost/v1",
+        ] {
+            assert!(!is_secure_or_loopback(&parse_url(refused)?), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_embed_backend_refuses_remote_plaintext_before_sending() -> TestResult {
+        let backend = HttpEmbedBackend::new(
+            "http://192.0.2.1/v1",
+            "test-model",
+            SecretString::new("k".into()),
+        );
+        // Ohne zugelassenes Ziel existiert kein Client, der senden könnte.
+        assert!(backend.target.is_err());
+
+        let reason = failure_reason("http://user:hunter2@192.0.2.1/v1")?;
+        assert_eq!(reason, INSECURE_ENDPOINT_REASON);
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_embed_backend_never_follows_a_redirect() -> TestResult {
+        // 307 würde Rumpf und Methode unverändert an das neue Ziel schicken.
+        let (base_url, server) = mock_server(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://192.0.2.1/embeddings",
+            "",
+        )?;
+
+        let reason = failure_reason(&base_url)?;
+
+        // Der gemeldete Status ist der des ersten Ziels: kein zweiter Versuch.
+        assert!(reason.contains("307"), "{reason}");
         join_mock_server(server)
     }
 

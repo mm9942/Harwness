@@ -188,9 +188,21 @@ async fn per_image_failure_does_not_abort_other_approved_images() {
 #[test]
 fn android_worker_cap_distinguishes_known_headroom_from_preference() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    assert_eq!(android_vision_worker_cap(Some(3 * GIB), Some(9 * GIB), 8), 5);
-    assert_eq!(android_vision_worker_cap(Some(3 * GIB), Some(8 * GIB), 8), 4);
-    assert_eq!(android_vision_worker_cap(Some(3 * GIB), Some(8 * GIB), 5), 2);
-    assert_eq!(android_vision_worker_cap(Some(4 * GIB), Some(4 * GIB), 8), 1);
+    assert_eq!(
+        android_vision_worker_cap(Some(3 * GIB), Some(9 * GIB), 8),
+        5
+    );
+    assert_eq!(
+        android_vision_worker_cap(Some(3 * GIB), Some(8 * GIB), 8),
+        4
+    );
+    assert_eq!(
+        android_vision_worker_cap(Some(3 * GIB), Some(8 * GIB), 5),
+        2
+    );
+    assert_eq!(
+        android_vision_worker_cap(Some(4 * GIB), Some(4 * GIB), 8),
+        1
+    );
     assert_eq!(android_vision_worker_cap(Some(3 * GIB), None, 8), 1);
 }

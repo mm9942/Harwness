@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_settings_title">Ajustes de las memorias</string>
+    <string name="uia_memory_settings_change">Cambiar los ajustes</string>
+    <string name="uia_memory_settings_learning_off">No aprende nada</string>
+    <string name="uia_memory_settings_learning_manual">Las propuestas te esperan</string>
+    <string name="uia_memory_settings_learning_automatic">Guarda las propuestas sin preguntar</string>
+    <string name="uia_memory_settings_kept">Las entradas se conservan hasta que las borres</string>
+    <string name="uia_memory_settings_retain">Días hasta la eliminación tras el último cambio: %1$s</string>
+    <string name="uia_memory_settings_no_reminder">Sin recordatorio de revisión</string>
+    <string name="uia_memory_settings_reminder">Días hasta el recordatorio de revisión: %1$s</string>
+    <string name="uia_memory_settings_retain_label">Días hasta la eliminación</string>
+    <string name="uia_memory_settings_retain_hint">Déjalo vacío para conservar las entradas hasta que las borres.</string>
+    <string name="uia_memory_settings_review_label">Días hasta el recordatorio</string>
+    <string name="uia_memory_settings_review_hint">Déjalo vacío para no recibir recordatorios.</string>
+    <string name="uia_memory_settings_days_rule">Indica días enteros de 1 a %1$s o deja el campo vacío.</string>
+    <string name="uia_memory_settings_needs_forget">Eliminar entradas antes también requiere el permiso para borrar.</string>
+    <string name="uia_memory_settings_due">Por revisar: %1$s</string>
+    <string name="uia_memory_settings_removes">Entradas que se eliminan ahora: %1$s</string>
+    <string name="uia_memory_settings_removes_derived">Incluye todo lo derivado de ellas, también en otras memorias.</string>
+</resources>

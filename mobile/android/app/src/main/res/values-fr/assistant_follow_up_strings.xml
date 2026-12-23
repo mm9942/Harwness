@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_follow_up_stop">Arrêter</string>
+    <string name="assistant_follow_up_stopping">Arrêt en cours…</string>
+    <string name="assistant_follow_up_stop_refused">L’arrêt n’a pas pris effet. La réponse est encore en cours de finalisation.</string>
+    <string name="assistant_follow_up_stop_unconfirmed">L’arrêt n’a pas été confirmé. Harw attend le résultat.</string>
+    <string name="assistant_follow_up_stop_unsupported">Ce serveur ne peut pas encore arrêter une réponse en cours. Mettez à jour Harwness sur le serveur.</string>
+    <string name="assistant_follow_up_stopped">Réponse arrêtée.</string>
+    <string name="assistant_follow_up_stopped_text">Si votre message ne figure pas dans l’historique, vous pouvez réutiliser son texte.</string>
+    <string name="assistant_follow_up_use_again">Réutiliser le texte</string>
+    <string name="assistant_follow_up_close">Fermer</string>
+    <string name="assistant_follow_up_title">Prochains messages</string>
+    <string name="assistant_follow_up_add">Ajouter comme prochain message</string>
+    <string name="assistant_follow_up_waiting">En attente</string>
+    <string name="assistant_follow_up_paused">En pause</string>
+    <string name="assistant_follow_up_sending">Envoi en cours…</string>
+    <string name="assistant_follow_up_uncertain">Livraison incertaine</string>
+    <string name="assistant_follow_up_uncertain_note">On ne sait pas si ce message est arrivé. Harw ne le renvoie pas de lui-même. En tant que nouveau message, il pourrait arriver deux fois.</string>
+    <string name="assistant_follow_up_edit">Modifier</string>
+    <string name="assistant_follow_up_edit_title">Modifier le prochain message</string>
+    <string name="assistant_follow_up_save">Enregistrer</string>
+    <string name="assistant_follow_up_remove">Supprimer</string>
+    <string name="assistant_follow_up_resume">Envoyer les messages en pause</string>
+    <string name="assistant_follow_up_check">Vérifier la livraison</string>
+    <string name="assistant_follow_up_as_new">Utiliser comme nouveau message</string>
+    <string name="assistant_follow_up_refused_busy">L’assistant était occupé trois fois de suite. Ce message n’a pas été envoyé.</string>
+    <string name="assistant_follow_up_refused">Ce message n’a pas été envoyé.</string>
+    <string name="assistant_follow_up_not_saved">Ce message n’a pas pu être enregistré sur ce téléphone et n’a pas été envoyé.</string>
+    <string name="assistant_follow_up_invalid">Ce message est trop long ou contient des caractères qui ne peuvent pas être envoyés.</string>
+    <string name="assistant_follow_up_restored">Conservé d’avant. Il est envoyé avec le modèle et la sélection choisis maintenant.</string>
+    <string name="assistant_follow_up_model">Modèle : %1$s</string>
+    <string name="assistant_follow_up_recall">Messages sélectionnés : %1$d</string>
+    <string name="assistant_follow_up_choice_invalid">Le modèle ou la sélection de ce message n’est plus disponible. Réutilisez son texte avec un nouveau choix.</string>
+    <string name="assistant_follow_up_private_note">Ces messages sont conservés uniquement jusqu’au verrouillage de cette discussion.</string>
+    <string name="assistant_follow_up_ram_only">Ces messages sont conservés uniquement tant que cette conversation est ouverte.</string>
+    <string name="assistant_follow_up_photo_wait">Une photo ne peut être envoyée qu’une fois la réponse en cours terminée.</string>
+    <string name="assistant_follow_up_full">%1$d messages sont en attente. Vous pourrez en ajouter d’autres quand l’un d’eux aura été envoyé ou supprimé.</string>
+</resources>

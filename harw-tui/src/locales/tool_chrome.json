@@ -107,6 +107,18 @@
     "vi": "Tác nhân({role})",
     "hi": "एजेंट({role})"
   },
+  "tool_chrome.agent_automatic": {
+    "en": "Agent(automatic choice)",
+    "de": "Agent(automatische Wahl)",
+    "es": "Agente(elección automática)",
+    "fr": "Agent(choix automatique)",
+    "pt": "Agente(escolha automática)",
+    "ja": "エージェント(自動選択)",
+    "zh-CN": "智能体(自动选择)",
+    "ko": "에이전트(자동 선택)",
+    "vi": "Tác nhân(tự động chọn)",
+    "hi": "एजेंट(स्वचालित चयन)"
+  },
   "tool_chrome.pdf": {
     "en": "ReadPdf({path})",
     "de": "PDF lesen({path})",

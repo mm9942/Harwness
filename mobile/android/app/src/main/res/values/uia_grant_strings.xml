@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_grant_expired">This access check has expired. Check again to review current permissions.</string>
+    <string name="uia_grant_until">Grant expires by %1$s. Access can end earlier if withdrawn.</string>
+</resources>

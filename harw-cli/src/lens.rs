@@ -80,14 +80,21 @@
 //! `crate::gateway::run`s Knowledge-Store-Montage) — das ist keine neue
 //! Konvention, sondern dieselbe, die der Gateway-Prozess bereits für denselben
 //! Zweck verwendet.
+//!
+//! # Projekte mit eigenem Gedächtnis
+//! Die Indizes gehören dem ganzen Root-Space. [`cmd_build`] lehnt deshalb in
+//! einem isolierten Projekt ab, und ebenso, solange die Zuordnung des Ordners
+//! nicht feststeht ([`shared_index_context`]).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use harw_knowledge::{KnowledgeIndex, KnowledgeStore};
+use harw_home::{ProjectMemoryState, ResolvedHomeContext};
+use harw_knowledge::KnowledgeIndex;
 use harw_lens::{Embedder, Metric};
 
 use crate::cli::LensAction;
+use crate::runtime_entry::profile_memory_context;
 
 /// Schwelle, ab der [`cmd_status`] einen Index als möglicherweise veraltet
 /// kennzeichnet — ein grobes Signal (siehe `harw_lens_source::index_status`s
@@ -153,6 +160,9 @@ fn cmd_build(
     let home = crate::home::resolve_home(home_override)?;
     crate::home::ensure_home(&home).map_err(|error| error.to_string())?;
     let requested = parse_source(source.as_deref())?;
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("Arbeitsverzeichnis nicht lesbar: {error}"))?;
+    let context = shared_index_context(&home, &cwd)?;
 
     // Dieselbe Auswahl wie `lens.ask` -- siehe den `//!`-Block dieses
     // Moduls, Abschnitt „Warum derselbe Embedder wie `lens.ask`".
@@ -171,6 +181,7 @@ fn cmd_build(
     if requested.is_none() || requested == Some(Source::Docs) {
         built_any |= build_docs_source(
             &home,
+            &cwd,
             embedder.as_ref(),
             &descriptor,
             &provenance.model,
@@ -182,6 +193,7 @@ fn cmd_build(
     if requested.is_none() || requested == Some(Source::Knowledge) {
         built_any |= build_knowledge_source(
             &home,
+            &context,
             embedder.as_ref(),
             &descriptor,
             &provenance.model,
@@ -196,20 +208,40 @@ fn cmd_build(
     Ok(())
 }
 
-/// Baut `docs.design` aus `docs/` im aktuellen Arbeitsverzeichnis.
+/// Löst das Projekt von `cwd` auf, bevor ein geteilter Index gelesen oder
+/// geschrieben wird.
+///
+/// # Errors
+/// Isoliertes oder gesperrtes Projekt, oder eine unlesbare Projekt-Registry:
+/// dann steht nicht fest, ob Inhalte in einen geteilten Index dürfen.
+fn shared_index_context(home: &Path, cwd: &Path) -> Result<ResolvedHomeContext, String> {
+    let context = profile_memory_context(home, cwd)?;
+    match context.memory.state() {
+        ProjectMemoryState::Ordinary => Ok(context),
+        ProjectMemoryState::Isolated => Err(
+            "harw lens build ist in einem Projekt mit eigenem Gedächtnis noch nicht verfügbar"
+                .to_owned(),
+        ),
+        ProjectMemoryState::Locked(_) | ProjectMemoryState::Unavailable(_) => Err(
+            "harw lens build ist nicht verfügbar, solange die Projekt-Registry nicht lesbar ist"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Baut `docs.design` aus `docs/` im Arbeitsverzeichnis `cwd`.
 ///
 /// # Returns
 /// `true`, wenn mindestens ein Dokument gefunden (und gebaut) wurde.
 fn build_docs_source(
     home: &Path,
+    cwd: &Path,
     embedder: &dyn Embedder,
     descriptor: &harw_lens::EmbeddingDescriptor,
     model: &str,
     locality: harw_lens::Locality,
     force: bool,
 ) -> Result<bool, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|error| format!("Arbeitsverzeichnis nicht lesbar: {error}"))?;
     let docs_root = cwd.join("docs");
     let documents = harw_lens::collect_design_docs(&docs_root).map_err(|error| {
         format!(
@@ -261,13 +293,14 @@ fn build_docs_source(
 /// `true`, wenn mindestens ein Palace-Artefakt gefunden (und gebaut) wurde.
 fn build_knowledge_source(
     home: &Path,
+    context: &ResolvedHomeContext,
     embedder: &dyn Embedder,
     descriptor: &harw_lens::EmbeddingDescriptor,
     model: &str,
     locality: harw_lens::Locality,
     force: bool,
 ) -> Result<bool, String> {
-    let index = load_knowledge_index(home)?;
+    let index = load_knowledge_index(context)?;
     let documents = harw_lens::collect_palace_documents(&index);
 
     if documents.is_empty() {
@@ -313,11 +346,9 @@ fn build_knowledge_source(
 
 /// Lädt den `KnowledgeIndex` des aktiven Profils -- dieselbe Montage wie
 /// `crate::gateway::run` (`<home>/profiles/<profil>/knowledge`).
-fn load_knowledge_index(home: &Path) -> Result<KnowledgeIndex, String> {
-    let profile_name = harw_home::active_profile_name(home);
-    let profile = harw_home::profile_dir(home, &profile_name).map_err(|error| error.to_string())?;
-    let knowledge_root = harw_home::knowledge_dir(&profile);
-    let store = KnowledgeStore::new(&knowledge_root);
+fn load_knowledge_index(context: &ResolvedHomeContext) -> Result<KnowledgeIndex, String> {
+    let store = harw_runtime::knowledge_store(context)
+        .ok_or("Memory Palace einlesen: kein Wissensspeicher für dieses Projekt")?;
     KnowledgeIndex::rebuild(&store).map_err(|error| format!("Memory Palace einlesen: {error}"))
 }
 
@@ -598,6 +629,29 @@ mod tests {
             .map_err(ctx("liest"))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn build_needs_an_ordinary_project_with_a_readable_registry() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, tree};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let before = tree(&world.home)?;
+        let context = shared_index_context(&world.home, &shop).map_err(TestError::Unexpected)?;
+        assert!(load_knowledge_index(&context).is_ok());
+        let refused = |folder: &Path| {
+            shared_index_context(&world.home, folder)
+                .err()
+                .ok_or(TestError::Missing("refusal"))
+        };
+        assert!(refused(&garden)?.starts_with("harw lens build ist in einem Projekt"));
+        assert_eq!(tree(&world.home)?, before);
+
+        world.damage_registry()?;
+        assert!(refused(&shop)?.contains("Projekt-Registry"));
         Ok(())
     }
 }

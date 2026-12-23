@@ -401,7 +401,9 @@ impl ResponseDecoder {
                     None => crate::sse::responses_event(&event, sink)?,
                 };
                 if let Some(body) = terminal {
-                    return Ok(Some(std::mem::take(&mut self.partial).retain_visible_text(body)));
+                    return Ok(Some(
+                        std::mem::take(&mut self.partial).retain_visible_text(body),
+                    ));
                 }
             } else if let Some(data) = self.line.strip_prefix(b"data:") {
                 let data = data.strip_prefix(b" ").unwrap_or(data);

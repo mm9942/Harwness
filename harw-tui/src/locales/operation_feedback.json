@@ -334,5 +334,17 @@
     "ko": "(지정되지 않음)",
     "vi": "(chưa xác định)",
     "hi": "(अनिर्दिष्ट)"
+  },
+  "operation_feedback.sealed": {
+    "en": "sealed",
+    "de": "versiegelt",
+    "es": "sellado",
+    "fr": "scellé",
+    "pt": "selado",
+    "ja": "封緘済み",
+    "zh-CN": "已密封",
+    "ko": "봉인됨",
+    "vi": "đã niêm phong",
+    "hi": "सीलबंद"
   }
 }

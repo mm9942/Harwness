@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_not_active">Session nicht live</string>
+    <string name="live_chat_no_manage">Dieser Server kennt die Verwaltung noch nicht.</string>
+    <string name="live_chat_no_control">Modellwechsel braucht Profil Voll</string>
+    <string name="live_chat_reloading">Antwort wird nachgeladen …</string>
+    <string name="live_chat_sync">Antwortstatus wird abgeglichen …</string>
+    <string name="live_chat_pending">Wartet auf Freigabe.</string>
+    <string name="live_chat_streaming">Antwort wird gestreamt …</string>
+    <string name="live_chat_generating">Antwort wird erstellt … Noch kein Antworttext empfangen.</string>
+    <string name="live_chat_after_reply">Nachricht schreiben, Senden nach der Antwort</string>
+    <string name="live_chat_compose">Nachricht an Harw</string>
+    <string name="live_chat_offline">Nur lesen, bis die Verbindung wieder steht</string>
+    <string name="live_chat_held">Nachricht schreiben, Senden sobald die Session frei ist</string>
+    <string name="live_chat_readonly">Nur lesen, der Server nimmt hier keine Eingaben an</string>
+    <string name="live_chat_on_device">Läuft auf diesem Gerät</string>
+    <string name="live_chat_on_gateway">Läuft auf Gateway</string>
+    <string name="live_chat_in_terminal">Belegt im Terminal</string>
+    <string name="live_chat_in_job">Belegt durch Job</string>
+    <string name="live_chat_busy">Belegt</string>
+    <string name="live_chat_terminal_lock">Die Session ist im Terminal geöffnet. Senden ist pausiert, bis sie dort frei wird.</string>
+    <string name="live_chat_job_lock">Ein Job schreibt gerade in diese Session. Senden ist pausiert.</string>
+    <string name="live_chat_unknown_lock">Die Session ist gerade belegt. Senden ist pausiert.</string>
+    <string name="live_chat_local_running">Auf diesem Gerät läuft gerade eine Antwort.</string>
+    <string name="live_chat_gateway_running">Auf dem Gateway läuft gerade ein Turn. Du kannst mitlesen.</string>
+    <string name="live_chat_readonly_banner">Diese Session nimmt keine Eingaben an.</string>
+</resources>

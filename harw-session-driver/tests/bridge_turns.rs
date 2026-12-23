@@ -203,6 +203,8 @@ impl RecordingSink {
 
 fn input(session: &SessionId, text: &str) -> TurnInput {
     TurnInput {
+        files: Vec::new(),
+        file_context: String::new(),
         session_id: session.clone(),
         text: text.to_owned(),
         images: Vec::new(),

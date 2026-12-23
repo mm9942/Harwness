@@ -6,11 +6,15 @@
 //! **component by component** — `R/harw-job-1` never matches
 //! `R/harw-job-10`. A leading cgroup-v2 mount point (`/sys/fs/cgroup`) is
 //! ignored on both sides, so absolute and mount-relative spellings agree.
-//! When job cgroups nest, a finding is attributed to the most specific job
-//! only.
+//! Only a unique job at the deepest matching path gets the finding. If
+//! different jobs claim that path, the association stays unknown, even when
+//! a parent job also matches. Paths alone cannot prove freshness across
+//! reuse of an identical cgroup name. Callers must supply current job paths.
 //!
 //! [`correlate_counts`] applies the same rules to per-scope counts (the
 //! high/critical scopes of `dod.status`), which the TUI job badge uses.
+
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +30,11 @@ pub trait JobCgroup {
     fn job_id(&self) -> &str;
     /// The job's cgroup path, if the runtime placed it in one.
     fn cgroup_path(&self) -> Option<&str>;
+    /// Exact observation taken under the executor's delegated root at launch.
+    /// Legacy rows cannot acquire matches for versioned kernel observations.
+    fn cgroup_observation(&self) -> Option<harw_types::ContentDigest> {
+        None
+    }
 }
 
 /// A minimal owned job description.
@@ -58,7 +67,8 @@ pub struct JobFindings {
     pub high_or_critical: u32,
 }
 
-/// Attributes findings to jobs by path-component prefix of the job cgroup.
+/// Attributes legacy findings to jobs by path-component prefix. For records
+/// with kernel identity both the exact cgroup and launch observation must match.
 ///
 /// Returns one entry per job with at least one finding, in job order.
 /// Findings without `scope` and jobs without a cgroup path are ignored.
@@ -77,7 +87,12 @@ pub fn correlate<J: JobCgroup>(findings: &[FindingLine], jobs: &[J]) -> Vec<JobF
         let Some(scope) = finding.scope.as_deref() else {
             continue;
         };
-        let best = most_specific_job(&job_components, scope);
+        let best = most_specific_job(&job_components, scope).filter(|index| {
+            !finding.requires_scope_identity()
+                || finding
+                    .scope_identity()
+                    .is_some_and(|id| exact_observation(jobs.get(*index), scope, id))
+        });
         if let Some(entry) = best.and_then(|job| hits.get_mut(job)) {
             entry.findings.push(index);
             if finding.is_high_or_critical() {
@@ -95,6 +110,9 @@ pub fn correlate<J: JobCgroup>(findings: &[FindingLine], jobs: &[J]) -> Vec<JobF
 pub struct ScopeCount {
     /// The cgroup path the findings were attributed to.
     pub scope: String,
+    /// Absent only for legacy path-only findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<harw_types::ContentDigest>,
     /// How many findings carry that scope.
     pub count: u32,
 }
@@ -109,8 +127,13 @@ pub fn correlate_counts<J: JobCgroup>(scopes: &[ScopeCount], jobs: &[J]) -> Vec<
     let job_components = job_components(jobs);
     let mut sums = vec![0_u32; jobs.len()];
     for entry in scopes {
-        if let Some(sum) =
-            most_specific_job(&job_components, &entry.scope).and_then(|job| sums.get_mut(job))
+        if let Some(sum) = most_specific_job(&job_components, &entry.scope)
+            .filter(|index| {
+                entry
+                    .observation
+                    .is_none_or(|id| exact_observation(jobs.get(*index), &entry.scope, id))
+            })
+            .and_then(|job| sums.get_mut(job))
         {
             *sum = sum.saturating_add(entry.count);
         }
@@ -122,28 +145,75 @@ pub fn correlate_counts<J: JobCgroup>(scopes: &[ScopeCount], jobs: &[J]) -> Vec<
         .collect()
 }
 
-/// The cgroup components of every job (`None`: no usable cgroup path).
-fn job_components<J: JobCgroup>(jobs: &[J]) -> Vec<Option<Vec<&str>>> {
-    jobs.iter()
-        .map(|job| {
-            job.cgroup_path()
+fn exact_observation<J: JobCgroup>(
+    job: Option<&J>,
+    scope: &str,
+    id: harw_types::ContentDigest,
+) -> bool {
+    job.is_some_and(|job| {
+        job.cgroup_observation() == Some(id)
+            && job
+                .cgroup_path()
                 .and_then(components)
-                .filter(|parts| !parts.is_empty())
-        })
-        .collect()
+                .zip(components(scope))
+                .is_some_and(|(path, observed)| !path.is_empty() && path == observed)
+    })
 }
 
-/// Index of the job whose cgroup is the longest component prefix of
-/// `scope`, if any.
-fn most_specific_job(job_components: &[Option<Vec<&str>>], scope: &str) -> Option<usize> {
+/// Each normalized path maps to its job's first row, or to `None` if
+/// different jobs claim it or a job supplies conflicting launch evidence.
+fn job_components<J: JobCgroup>(jobs: &[J]) -> HashMap<Vec<&str>, Option<usize>> {
+    let mut rows = HashMap::new();
+    let mut paths = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let row = *rows.entry(job.job_id()).or_insert(index);
+        let parts = job.cgroup_path().and_then(components);
+        if row != index
+            && jobs.get(row).is_some_and(|first| {
+                first.cgroup_observation() != job.cgroup_observation()
+                    || (job.cgroup_observation().is_some()
+                        && first.cgroup_path().and_then(components) != parts)
+            })
+        {
+            ambiguous.insert(row);
+        }
+        let Some(parts) = parts else {
+            continue;
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        paths
+            .entry(parts)
+            .and_modify(|owner| {
+                if *owner != Some(row) {
+                    *owner = None;
+                }
+            })
+            .or_insert(Some(row));
+    }
+    // Keep disputed paths in the map so a parent cannot inherit them.
+    for owner in paths.values_mut() {
+        if owner.is_some_and(|row| ambiguous.contains(&row)) {
+            *owner = None;
+        }
+    }
+    paths
+}
+
+/// A scope has at most one prefix at each depth. Resolve ownership only
+/// after choosing the deepest prefix, so a tie cannot fall back to a parent.
+fn most_specific_job(
+    job_components: &HashMap<Vec<&str>, Option<usize>>,
+    scope: &str,
+) -> Option<usize> {
     let scope = components(scope)?;
     job_components
         .iter()
-        .enumerate()
-        .filter_map(|(job, parts)| parts.as_ref().map(|parts| (job, parts)))
-        .filter(|(_, parts)| scope.starts_with(parts))
-        .max_by_key(|(_, parts)| parts.len())
-        .map(|(job, _)| job)
+        .filter(|(parts, _)| scope.starts_with(parts))
+        .max_by_key(|(parts, _)| parts.len())
+        .and_then(|(_, job)| *job)
 }
 
 /// `true` when `scope` is `job_cgroup` or one of its descendants
@@ -276,12 +346,196 @@ mod tests {
         Ok(())
     }
 
+    fn count(scope: &str, count: u32) -> ScopeCount {
+        ScopeCount {
+            scope: scope.to_owned(),
+            observation: None,
+            count,
+        }
+    }
+
+    #[test]
+    fn a_reused_scope_or_unknown_boot_never_falls_back_to_the_path_or_parent() -> TestResult {
+        struct RuntimeJob(
+            &'static str,
+            &'static str,
+            Option<harw_types::ContentDigest>,
+        );
+        impl JobCgroup for RuntimeJob {
+            fn job_id(&self) -> &str {
+                self.0
+            }
+            fn cgroup_path(&self) -> Option<&str> {
+                Some(self.1)
+            }
+            fn cgroup_observation(&self) -> Option<harw_types::ContentDigest> {
+                self.2
+            }
+        }
+        const SCOPE: &str = "/sys/fs/cgroup/harw.slice/harw-job-e1";
+        const BOOT: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        let mut line = finding("a", "critical", Some(SCOPE))?;
+        line.schema_version = Some(4);
+        line.cgroup_kid = Some(123);
+        line.scope_boot = Some(BOOT.to_owned());
+        line.first_seen = Some(line.observed_at);
+        line.record_digest = Some("ab".repeat(32));
+        line.dispatch = Some(crate::findings::DispatchOrigin {
+            sensor: "probe-bpf-0".to_owned(),
+            uid: Some(12),
+            loopback: false,
+        });
+        let observation = line.scope_identity().ok_or("scope")?;
+        let jobs = [
+            RuntimeJob("parent", "/harw.slice", Some(observation)),
+            RuntimeJob("job", "/harw.slice/harw-job-e1", Some(observation)),
+        ];
+        let hits = correlate(std::slice::from_ref(&line), &jobs);
+        assert_eq!(hits.first().map(|hit| hit.job_id.as_str()), Some("job"));
+        let mut counts = count(SCOPE, 2);
+        counts.observation = Some(observation);
+        let parent = std::slice::from_ref(jobs.first().ok_or("parent")?);
+        assert!(correlate(std::slice::from_ref(&line), parent).is_empty());
+        assert!(correlate_counts(std::slice::from_ref(&counts), parent).is_empty());
+        assert_eq!(
+            correlate_counts(std::slice::from_ref(&counts), &jobs),
+            [("job".to_owned(), 2)]
+        );
+        for conflict in [
+            RuntimeJob("job", SCOPE, None),
+            RuntimeJob("job", SCOPE, Some(harw_types::ContentDigest::of(b"other"))),
+            RuntimeJob("job", "/other", Some(observation)),
+        ] {
+            let mut rows = [RuntimeJob("job", SCOPE, Some(observation)), conflict];
+            for _ in 0..2 {
+                assert!(correlate(std::slice::from_ref(&line), &rows).is_empty());
+                assert!(correlate_counts(std::slice::from_ref(&counts), &rows).is_empty());
+                rows.reverse();
+            }
+        }
+        line.cgroup_kid = Some(124);
+        counts.observation = line.scope_identity();
+        assert!(counts.observation.is_some());
+        assert!(correlate_counts(&[counts], &jobs).is_empty());
+        assert!(correlate(std::slice::from_ref(&line), &jobs).is_empty());
+        line.scope_boot = None;
+        assert!(correlate(&[line], &jobs).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn contested_scope_stays_unknown_in_both_orders_without_parent_fallback() -> TestResult {
+        let scope = "/harw.slice/harw-job-1";
+        let child = "/sys/fs/cgroup/harw.slice//harw-job-1/./child/";
+        let findings = [
+            finding("exact", "high", Some(scope))?,
+            finding("child", "critical", Some(child))?,
+        ];
+        let counts = [count(scope, 2), count(child, 3)];
+        let mut jobs = [
+            job("parent", Some("/harw.slice")),
+            job("old", Some(scope)),
+            job("new", Some("/sys/fs/cgroup/harw.slice//./harw-job-1/")),
+            job("new", Some(scope)),
+        ];
+        for _ in 0..2 {
+            assert!(correlate(&findings, &jobs).is_empty());
+            assert!(correlate_counts(&counts, &jobs).is_empty());
+            jobs.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unique_child_wins_over_contested_parent_and_repeated_rows_count_once() -> TestResult {
+        let scope = "/harw.slice/harw-job-1";
+        let child = "/harw.slice/harw-job-1/child";
+        let findings = [
+            finding("first", "high", Some(scope))?,
+            finding("second", "critical", Some(scope))?,
+            finding("third", "low", Some(child))?,
+        ];
+        let counts = [count(scope, 2), count(scope, 3), count(child, 1)];
+        let mut jobs = [
+            job("outer-a", Some("/harw.slice")),
+            job("outer-b", Some("/sys/fs/cgroup/harw.slice/")),
+            job("inner", Some(scope)),
+            job("inner", Some("/sys/fs/cgroup/harw.slice//harw-job-1/.")),
+            job("inner", Some(child)),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                correlate(&findings, &jobs),
+                vec![JobFindings {
+                    job_id: "inner".into(),
+                    findings: vec![0, 1, 2],
+                    high_or_critical: 2,
+                }]
+            );
+            assert_eq!(
+                correlate_counts(&counts, &jobs),
+                vec![("inner".to_owned(), 6)]
+            );
+            jobs.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_attempt_and_invalid_paths_do_not_match_current_job() -> TestResult {
+        let jobs = [
+            job("current", Some("/sys/fs/cgroup/harw.slice/harw-job-j-e1")),
+            job("root", Some("/sys/fs/cgroup/.")),
+            job("unknown", None),
+        ];
+        let scopes = [
+            "/harw.slice/harw-job-j-e10",
+            "/sys/fs/cgroup/harw.slice/harw-job-j-e10/child",
+            "/harw.slice/harw-job-j-e1/../harw-job-j-e10",
+            "/harw.slice/harw-job-j-e0",
+            "/sys/fs/cgroup-other/harw.slice/harw-job-j-e1",
+            "/harw.slice/harw-job-j-e1",
+        ];
+        // A reused kernel id cannot link a different attempt to this job.
+        let mut findings = Vec::new();
+        for (index, scope) in scopes.iter().enumerate() {
+            let line = serde_json::json!({
+                "schema_version": 3,
+                "finding_id": format!("00000000-0000-4000-8000-{index:012}"),
+                "host": "h",
+                "rule_id": "r",
+                "severity": "high",
+                "summary": "s",
+                "observed_at": "2026-10-28T10:00:00Z",
+                "scope": scope,
+                "cgroup_kid": 42,
+            });
+            findings.push(serde_json::from_value(line)?);
+        }
+        // A v3 kernel number without a boot identity cannot prove even
+        // the exact path. Only the legacy path-only case can match it.
+        assert!(correlate(&findings, &jobs).is_empty());
+        for line in &mut findings {
+            line.cgroup_kid = None;
+        }
+        assert_eq!(
+            correlate(&findings, &jobs),
+            vec![JobFindings {
+                job_id: "current".into(),
+                findings: vec![5],
+                high_or_critical: 1,
+            }]
+        );
+        let counts = scopes.map(|scope| count(scope, 1));
+        assert_eq!(
+            correlate_counts(&counts, &jobs),
+            vec![("current".to_owned(), 1)]
+        );
+        Ok(())
+    }
+
     #[test]
     fn scope_counts_follow_the_same_prefix_rules() {
-        let count = |scope: &str, count: u32| ScopeCount {
-            scope: scope.to_owned(),
-            count,
-        };
         let scopes = vec![
             count("/harw.slice/harw-job-1", 2),
             count("/sys/fs/cgroup/harw.slice/harw-job-1/child", 1),

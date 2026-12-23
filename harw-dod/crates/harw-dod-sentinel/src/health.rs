@@ -1,10 +1,12 @@
 //! Der Degradationsautomat: ein `SensorHealth` je Sensor (Knoten AW2-18).
 //!
 //! # Der Automat als Zustandsdiagramm (Prosa)
-//! Drei Zustände: [`SensorHealth::Bound`] (liefert), [`SensorHealth::Retrying`]
-//! (vorübergehender Fehler, ein weiterer Versuch ist vorgesehen) und
-//! [`SensorHealth::Degraded`] (aufgegeben, wird nicht mehr abgerufen). Die
-//! Übergänge, alle über [`SensorHealth::advance`]:
+//! Vier Zustände: [`SensorHealth::Bound`] (liefert), [`SensorHealth::Retrying`]
+//! (vorübergehender Fehler, ein weiterer Versuch ist vorgesehen),
+//! [`SensorHealth::NotPresent`] (die Hardware gibt es auf diesem Gerät nicht,
+//! seltene Nachprüfung) und [`SensorHealth::Degraded`] (aufgegeben, wird
+//! nicht mehr abgerufen). Die Übergänge, alle über [`SensorHealth::advance`]
+//! außer dem nach `NotPresent`:
 //!
 //! - `Bound` **+ Erfolg →** `Bound`.
 //! - `Bound` **+ Fehler mit [`Permanence::Transient`] →** `Retrying { failures: 1, .. }`.
@@ -21,6 +23,14 @@
 //! - `Retrying` **+ Fehler mit `Permanent` →** `Degraded { reason:
 //!   DegradeReason::Permanent }` — sofort, unabhängig vom bisherigen
 //!   Fehlerzähler.
+//! - `Bound`, `Retrying` oder `NotPresent` **+ belegte Abwesenheit →**
+//!   `NotPresent { next_check }` über [`SensorHealth::advance_not_present`].
+//!   Kein Fehler und kein Ereignis. Ob ein Abruf als belegte Abwesenheit
+//!   zählt, entscheidet [`crate::Sentinel::poll_all`]: nur für
+//!   Hardware-Sensoren und nur, solange die Quelle in diesem Lauf noch nie
+//!   zu sehen war.
+//! - `NotPresent` **+ Erfolg →** `Bound` (später ergänzte Hardware).
+//! - `NotPresent` **+ Fehler →** wie aus `Bound`.
 //! - `Degraded` **+ irgendein Ergebnis →** `Degraded` (unverändert). Terminal
 //!   innerhalb eines Prozesslaufs — siehe Abschnitt "Der Rückweg aus
 //!   `Degraded`" unten. In der Praxis ruft [`crate::Sentinel::poll_all`]
@@ -209,6 +219,12 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Wartezeit, bis ein Sensor ohne Hardware erneut geprüft wird.
+///
+/// Selten, weil Hardware im laufenden Betrieb kaum hinzukommt, aber nicht
+/// nie: später ergänzte Hardware soll ohne Neustart gefunden werden.
+pub const NOT_PRESENT_RECHECK: SignedDuration = SignedDuration::from_secs(3600);
+
 /// Der Gesundheitszustand eines einzelnen Sensors.
 ///
 /// # Description
@@ -226,6 +242,14 @@ pub enum SensorHealth {
         /// [`crate::Sentinel::poll_all`] ruft den Sensor vor diesem
         /// Zeitpunkt nicht erneut auf (siehe [`Self::is_due`]).
         next_attempt: Timestamp,
+    },
+    /// Die Hardware dieses Sensors gibt es auf diesem Gerät nicht (belegt
+    /// durch [`harw_dod_cap::error::SensorError::NotPresent`]). Weder Fehler
+    /// noch Degradation.
+    NotPresent {
+        /// Injizierter Zeitpunkt der nächsten Nachprüfung
+        /// ([`NOT_PRESENT_RECHECK`]).
+        next_check: Timestamp,
     },
     /// Aufgegeben. Der Sensor wird nicht mehr abgerufen.
     Degraded {
@@ -258,6 +282,7 @@ impl SensorHealth {
     /// Moduldoku); `Retrying` ist erst ab seinem `next_attempt` fällig — das
     /// setzt die in [`RetryPolicy::backoff`] konfigurierte Wartezeit
     /// tatsächlich durch, statt sie nur als unbenutztes Feld mitzuführen.
+    /// `NotPresent` ist ebenso erst ab seinem `next_check` fällig.
     ///
     /// # Arguments
     /// - `now` (`jiff::Timestamp`): injizierte Zeit.
@@ -284,6 +309,7 @@ impl SensorHealth {
         match self {
             Self::Bound => true,
             Self::Retrying { next_attempt, .. } => now >= *next_attempt,
+            Self::NotPresent { next_check } => now >= *next_check,
             Self::Degraded { .. } => false,
         }
     }
@@ -344,7 +370,7 @@ impl SensorHealth {
             Err(harw_dod_cap::Permanence::Transient) => {
                 let failures = match self {
                     Self::Retrying { failures, .. } => failures.saturating_add(1),
-                    Self::Bound | Self::Degraded { .. } => 1,
+                    Self::Bound | Self::NotPresent { .. } | Self::Degraded { .. } => 1,
                 };
 
                 if failures >= policy.max_retries {
@@ -366,11 +392,49 @@ impl SensorHealth {
             }
         }
     }
+
+    /// Folgezustand nach einem Abruf, der die Hardware belegt nicht fand.
+    ///
+    /// # Description
+    /// Reine Zustandsübergangsfunktion wie [`Self::advance`]. Ob der Abruf als
+    /// belegte Abwesenheit zählt, entscheidet der Aufrufer
+    /// ([`crate::Sentinel::poll_all`]); [`Self::Degraded`] bleibt auch hier
+    /// terminal.
+    ///
+    /// # Arguments
+    /// - `now` (`jiff::Timestamp`): injizierte Zeit; die nächste Prüfung ist
+    ///   nach [`NOT_PRESENT_RECHECK`] fällig.
+    ///
+    /// # Returns
+    /// [`Self::NotPresent`] mit neuem `next_check`, oder unverändert
+    /// `Degraded`.
+    ///
+    /// # Examples
+    /// ```rust
+    /// use harw_dod_sentinel::health::SensorHealth;
+    /// use jiff::Timestamp;
+    ///
+    /// let absent = SensorHealth::Bound.advance_not_present(Timestamp::UNIX_EPOCH);
+    /// assert!(!absent.is_degraded());
+    /// assert!(!absent.is_due(Timestamp::UNIX_EPOCH));
+    /// ```
+    #[must_use]
+    pub fn advance_not_present(&self, now: Timestamp) -> Self {
+        if self.is_degraded() {
+            return self.clone();
+        }
+        Self::NotPresent {
+            // Saturiert aus demselben Grund wie `next_attempt` in `advance`.
+            next_check: now
+                .checked_add(NOT_PRESENT_RECHECK)
+                .unwrap_or(Timestamp::MAX),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DegradeReason, RetryPolicy, SensorHealth};
+    use super::{DegradeReason, NOT_PRESENT_RECHECK, RetryPolicy, SensorHealth};
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_dod_cap::Permanence;
     use jiff::{SignedDuration, Timestamp};
@@ -517,6 +581,56 @@ mod tests {
         assert!(!retrying.is_due(Timestamp::UNIX_EPOCH));
         assert!(retrying.is_due(next_attempt));
         Ok(())
+    }
+
+    #[test]
+    fn test_not_present_is_neutral_and_due_again_after_the_recheck_interval() -> TestResult {
+        let absent = SensorHealth::Bound.advance_not_present(Timestamp::UNIX_EPOCH);
+        assert!(!absent.is_degraded());
+        let next_check = Timestamp::UNIX_EPOCH
+            .checked_add(NOT_PRESENT_RECHECK)
+            .map_err(ctx("timestamp in range"))?;
+        assert_eq!(absent, SensorHealth::NotPresent { next_check });
+        let early = Timestamp::UNIX_EPOCH
+            .checked_add(SignedDuration::from_secs(3599))
+            .map_err(ctx("timestamp in range"))?;
+        assert!(!absent.is_due(early));
+        assert!(absent.is_due(next_check));
+        Ok(())
+    }
+
+    #[test]
+    fn test_not_present_advances_like_bound() {
+        let absent = SensorHealth::Bound.advance_not_present(Timestamp::UNIX_EPOCH);
+        let advance = |outcome| absent.advance(outcome, Timestamp::UNIX_EPOCH, policy(5));
+        assert_eq!(advance(Ok(())), SensorHealth::Bound);
+        assert!(matches!(
+            advance(Err(Permanence::Transient)),
+            SensorHealth::Retrying { failures: 1, .. }
+        ));
+        assert_eq!(
+            advance(Err(Permanence::Permanent)),
+            SensorHealth::Degraded {
+                reason: DegradeReason::Permanent
+            }
+        );
+    }
+
+    #[test]
+    fn test_advance_not_present_keeps_degraded_and_saturates_at_the_end_of_time() {
+        let degraded = SensorHealth::Degraded {
+            reason: DegradeReason::Permanent,
+        };
+        assert_eq!(
+            degraded.advance_not_present(Timestamp::UNIX_EPOCH),
+            degraded
+        );
+        assert_eq!(
+            SensorHealth::Bound.advance_not_present(Timestamp::MAX),
+            SensorHealth::NotPresent {
+                next_check: Timestamp::MAX
+            }
+        );
     }
 
     #[test]

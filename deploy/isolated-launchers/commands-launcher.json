@@ -1,0 +1,17 @@
+{
+  "execution_scope": "isolated",
+  "uid": null,
+  "gateway_uid": null,
+  "profile": {
+    "id": "isolated-command",
+    "account": "harw-isolated-commands",
+    "cwd": "scratch",
+    "argv": null
+  },
+  "workspace": "/srv/harw-isolated/commands",
+  "cgroup_root": "/sys/fs/cgroup/harw.slice/harw-isolated.slice/harw-isolated-commands.slice/harw-isolated-commands-cgroup.service",
+  "state_dir": "/var/lib/harw-isolated-launchers/commands-launcher",
+  "state_dir_identity": null,
+  "socket": "/run/harw-isolated-commands/launcher.sock",
+  "trampoline": null
+}

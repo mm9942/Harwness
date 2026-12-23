@@ -4,7 +4,9 @@
 //! submission runs, waits or is refused:
 //!
 //! - **Single runner** (SES-03): at most one turn runs; [`Arbiter::next`]
-//!   hands out nothing while a turn is running.
+//!   hands out nothing while a turn is running. Maintenance of the session
+//!   (a manual compaction) and a background turn (results of child agents)
+//!   occupy the runner the same way, without a message of their own.
 //! - **FIFO queue** with a cap ([`ArbiterLimits::queue_cap`]); a full queue
 //!   answers `QueueFull` instead of growing.
 //! - **Compare-and-swap on the head** (SES-02): every submit carries the
@@ -48,6 +50,10 @@ pub struct Arbiter {
     /// `client_msg_id` of the running turn, if any.
     running: Option<String>,
     rewrite_running: bool,
+    /// A turn without a user message runs.
+    background: bool,
+    /// The host itself works on the idle session; no turn may start.
+    maintenance: bool,
     /// Recently accepted ids and payload identities, oldest first.
     seen: VecDeque<(String, blake3::Hash)>,
 }
@@ -60,6 +66,8 @@ impl Arbiter {
             queue: VecDeque::new(),
             running: None,
             rewrite_running: false,
+            background: false,
+            maintenance: false,
             seen: VecDeque::new(),
         }
     }
@@ -79,7 +87,9 @@ impl Arbiter {
         head: Cursor,
     ) -> SubmitResult {
         self.submit_reserved(input, expect_head, force, head, |_, _| Ok(()))
-            .unwrap_or_else(|error| SubmitResult::Denied { reason: error.to_string() })
+            .unwrap_or_else(|error| SubmitResult::Denied {
+                reason: error.to_string(),
+            })
     }
 
     pub(crate) fn submit_reserved(
@@ -95,22 +105,37 @@ impl Arbiter {
         }
         let fingerprint = fingerprint(&input, expect_head, force);
         if let Some(position) = self.duplicate_position(&input.client_msg_id) {
-            if self.seen.iter().find(|(id, _)| id == &input.client_msg_id)
+            if self
+                .seen
+                .iter()
+                .find(|(id, _)| id == &input.client_msg_id)
                 .is_none_or(|(_, known)| *known != fingerprint)
             {
-                return Ok(SubmitResult::Denied { reason: "submission ID is bound to another prompt".into() });
+                return Ok(SubmitResult::Denied {
+                    reason: "submission ID is bound to another prompt".into(),
+                });
             }
             self.touch(&input.client_msg_id, fingerprint);
             return Ok(SubmitResult::Accepted { position });
         }
         let rewrite = input.rewind_before.is_some();
-        if rewrite && (force || expect_head.generation != head.generation || expect_head.durable != head.durable) {
+        if rewrite
+            && (force
+                || expect_head.generation != head.generation
+                || expect_head.durable != head.durable)
+        {
             return Ok(SubmitResult::Stale { head });
         }
-        if (rewrite && (self.running.is_some() || !self.queue.is_empty()))
-            || self.rewrite_running || self.queue.iter().any(|queued| queued.rewind_before.is_some())
+        if (rewrite && (self.is_running() || !self.queue.is_empty()))
+            || self.rewrite_running
+            || self
+                .queue
+                .iter()
+                .any(|queued| queued.rewind_before.is_some())
         {
-            return Ok(SubmitResult::Denied { reason: "an exact edit needs an idle, unqueued session".into() });
+            return Ok(SubmitResult::Denied {
+                reason: "an exact edit needs an idle, unqueued session".into(),
+            });
         }
         if !force && head.is_durably_ahead_of(&expect_head) {
             return Ok(SubmitResult::Stale { head });
@@ -129,7 +154,7 @@ impl Arbiter {
 
     /// Pop the next input if no turn is running; marks running.
     pub fn next_input(&mut self) -> Option<TurnInput> {
-        if self.running.is_some() {
+        if self.is_running() {
             return None;
         }
         let input = self.queue.pop_front()?;
@@ -142,11 +167,45 @@ impl Arbiter {
     pub fn finish(&mut self) {
         self.running = None;
         self.rewrite_running = false;
+        self.background = false;
     }
 
+    /// Occupy the runner for a turn without a user message; [`Self::finish`]
+    /// ends it. `false`: the runner is taken or input waits; nothing changed.
+    pub(crate) fn begin_background(&mut self) -> bool {
+        if self.is_running() || !self.queue.is_empty() {
+            return false;
+        }
+        self.background = true;
+        true
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        self.background
+    }
+
+    /// Occupy the runner for maintenance. `false`: a turn runs, input waits
+    /// or maintenance is on already; nothing changed.
+    pub(crate) fn begin_maintenance(&mut self) -> bool {
+        if self.is_running() || !self.queue.is_empty() {
+            return false;
+        }
+        self.maintenance = true;
+        true
+    }
+
+    pub(crate) fn end_maintenance(&mut self) {
+        self.maintenance = false;
+    }
+
+    pub(crate) fn is_maintaining(&self) -> bool {
+        self.maintenance
+    }
+
+    /// A turn (also a background turn) runs or maintenance occupies the runner.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.background || self.maintenance
     }
 
     /// Queued (not running) inputs.
@@ -175,7 +234,9 @@ impl Arbiter {
         if self.running.as_deref() == Some(id) {
             return Some(0);
         }
-        self.queue.iter().position(|input| input.client_msg_id == id)
+        self.queue
+            .iter()
+            .position(|input| input.client_msg_id == id)
             .map(|index| self.position_of(index))
     }
 
@@ -196,7 +257,7 @@ impl Arbiter {
     }
 
     fn position_of(&self, index: usize) -> u32 {
-        let offset = usize::from(self.running.is_some());
+        let offset = usize::from(self.is_running());
         u32::try_from(index.saturating_add(offset)).unwrap_or(u32::MAX)
     }
 
@@ -249,19 +310,34 @@ pub(crate) fn fingerprint(input: &TurnInput, expect_head: Cursor, force: bool) -
     hash.update(&[u8::from(force)]);
     field(&mut hash, input.text.as_bytes());
     for image in &input.images {
-        field(&mut hash, image.mime.as_bytes());
-        field(&mut hash, image.data_b64.as_bytes());
+        // The digest of the stored bytes: a retry of the same image matches,
+        // however often it was uploaded.
+        field(&mut hash, image.mime().as_bytes());
+        field(&mut hash, image.digest().as_bytes());
+    }
+    if !input.files.is_empty() {
+        field(&mut hash, b"session files v1");
+        for file in &input.files {
+            field(&mut hash, file.file_id.as_bytes());
+        }
     }
     hash.finalize()
 }
 
 fn validate(input: &TurnInput) -> Result<(), String> {
     if let Some(target) = &input.rewind_before
-        && (target.is_empty() || target.len() > 128 || !target.bytes().all(|b| b.is_ascii_graphic()) || !input.images.is_empty())
+        && (target.is_empty()
+            || target.len() > 128
+            || !target.bytes().all(|b| b.is_ascii_graphic())
+            || !input.images.is_empty()
+            || !input.files.is_empty())
     {
         return Err("invalid exact edit target or client image payload".into());
     }
-    if input.text.trim().is_empty() && !(input.rewind_before.is_some() && input.text.is_empty()) {
+    if input.text.trim().is_empty()
+        && input.files.is_empty()
+        && !(input.rewind_before.is_some() && input.text.is_empty())
+    {
         return Err("empty submission".into());
     }
     if input.text.len() > MAX_TEXT_BYTES {
@@ -288,6 +364,8 @@ mod tests {
 
     fn input(id: &str, origin: ConnectionId) -> Result<TurnInput, InvalidId> {
         Ok(TurnInput {
+            files: Vec::new(),
+            file_context: String::new(),
             session_id: SessionId::try_from_str("s1")?,
             text: "hello".into(),
             images: Vec::new(),
@@ -319,21 +397,48 @@ mod tests {
         let mut request = input("retry", ConnectionId(1))?;
         request.text.clear();
         request.rewind_before = Some("target".into());
-        assert_eq!(arbiter.submit(request.clone(), at(9), false, at(8)), SubmitResult::Stale { head: at(8) });
-        assert_eq!(arbiter.submit(request.clone(), at(8), false, at(8)), SubmitResult::Accepted { position: 0 });
+        assert_eq!(
+            arbiter.submit(request.clone(), at(9), false, at(8)),
+            SubmitResult::Stale { head: at(8) }
+        );
+        assert_eq!(
+            arbiter.submit(request.clone(), at(8), false, at(8)),
+            SubmitResult::Accepted { position: 0 }
+        );
         assert!(arbiter.next_input().is_some());
-        assert_eq!(arbiter.submit(request.clone(), at(8), false, at(12)), SubmitResult::Accepted { position: 0 });
+        assert_eq!(
+            arbiter.submit(request.clone(), at(8), false, at(12)),
+            SubmitResult::Accepted { position: 0 }
+        );
         request.origin = ConnectionId(2);
         let same_durable = Cursor { live: 4, ..at(8) };
-        assert_eq!(arbiter.submit(request.clone(), same_durable, false, at(12)), SubmitResult::Accepted { position: 0 });
-        assert!(matches!(arbiter.submit(request.clone(), at(9), false, at(12)), SubmitResult::Denied { .. }));
-        assert!(matches!(arbiter.submit(request.clone(), at(8), true, at(12)), SubmitResult::Denied { .. }));
+        assert_eq!(
+            arbiter.submit(request.clone(), same_durable, false, at(12)),
+            SubmitResult::Accepted { position: 0 }
+        );
+        assert!(matches!(
+            arbiter.submit(request.clone(), at(9), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
+        assert!(matches!(
+            arbiter.submit(request.clone(), at(8), true, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         let mut other_actor = request.clone();
         other_actor.actor = ApprovalActor::Operator { id: "uid:2".into() };
-        assert!(matches!(arbiter.submit(other_actor, at(8), false, at(12)), SubmitResult::Denied { .. }));
+        assert!(matches!(
+            arbiter.submit(other_actor, at(8), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         request.rewind_before = Some("other".into());
-        assert!(matches!(arbiter.submit(request, at(8), false, at(12)), SubmitResult::Denied { .. }));
-        assert!(matches!(arbiter.submit(input("append", ConnectionId(1))?, at(12), false, at(12)), SubmitResult::Denied { .. }));
+        assert!(matches!(
+            arbiter.submit(request, at(8), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
+        assert!(matches!(
+            arbiter.submit(input("append", ConnectionId(1))?, at(12), false, at(12)),
+            SubmitResult::Denied { .. }
+        ));
         arbiter.finish();
         assert!(arbiter.next_input().is_none());
         Ok(())
@@ -385,6 +490,31 @@ mod tests {
             SubmitResult::Accepted { position: 1 }
         );
         assert_eq!(arbiter.depth(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_is_bound_to_the_stored_images() -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::{ImageFormat, MediaRef};
+        use harw_types::ContentDigest;
+        let picture =
+            |bytes: &[u8]| MediaRef::new(ContentDigest::of(bytes), ImageFormat::Png, 10, 1, 1);
+        let mut arbiter = Arbiter::default();
+        let mut request = input("picture", ConnectionId(1))?;
+        request.images = vec![picture(b"one")?, picture(b"two")?];
+        for _ in 0..2 {
+            assert_eq!(
+                arbiter.submit(request.clone(), at(0), false, at(0)),
+                SubmitResult::Accepted { position: 0 }
+            );
+            assert_eq!(arbiter.depth(), 1);
+        }
+        request.images = vec![picture(b"one")?, picture(b"three")?];
+        assert!(matches!(
+            arbiter.submit(request, at(0), false, at(0)),
+            SubmitResult::Denied { .. }
+        ));
+        assert_eq!(arbiter.depth(), 1);
         Ok(())
     }
 
@@ -540,6 +670,101 @@ mod tests {
         assert!(arbiter.next_input().is_none());
         arbiter.finish();
         assert!(arbiter.next_input().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_holds_input_back_and_hands_it_out_once() -> TestResult {
+        let mut arbiter = Arbiter::default();
+        assert!(arbiter.begin_maintenance());
+        assert!(!arbiter.begin_maintenance());
+        assert!(arbiter.is_running() && arbiter.is_maintaining());
+        // A retry of the same id does not wait twice.
+        for _ in 0..2 {
+            assert_eq!(
+                submit(&mut arbiter, "a")?,
+                SubmitResult::Accepted { position: 1 }
+            );
+            assert_eq!(arbiter.depth(), 1);
+        }
+        assert_eq!(arbiter.active_position("a"), Some(1));
+        assert!(arbiter.next_input().is_none());
+        // The end of a turn is not the end of maintenance.
+        arbiter.finish();
+        assert!(arbiter.next_input().is_none());
+
+        arbiter.end_maintenance();
+        assert!(!arbiter.is_running());
+        assert_eq!(
+            arbiter.next_input().map(|i| i.client_msg_id),
+            Some("a".to_owned())
+        );
+        arbiter.finish();
+        assert!(arbiter.next_input().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_background_turn_holds_input_back_until_it_finishes() -> TestResult {
+        let mut arbiter = Arbiter::default();
+        assert!(arbiter.begin_background());
+        assert!(!arbiter.begin_background());
+        assert!(!arbiter.begin_maintenance());
+        assert!(arbiter.is_running() && arbiter.is_background());
+        let mut edit = input("edit", ConnectionId(1))?;
+        edit.rewind_before = Some("target".into());
+        assert!(matches!(
+            arbiter.submit(edit, at(0), false, at(0)),
+            SubmitResult::Denied { .. }
+        ));
+        assert_eq!(
+            submit(&mut arbiter, "a")?,
+            SubmitResult::Accepted { position: 1 }
+        );
+        assert!(arbiter.next_input().is_none());
+
+        arbiter.finish();
+        assert!(!arbiter.is_running() && !arbiter.is_background());
+        // Input waits: it goes first.
+        assert!(!arbiter.begin_background());
+        assert_eq!(
+            arbiter.next_input().map(|i| i.client_msg_id),
+            Some("a".to_owned())
+        );
+        assert!(!arbiter.begin_background());
+        arbiter.finish();
+        assert!(arbiter.begin_background());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_needs_an_idle_unqueued_session() -> TestResult {
+        let mut arbiter = Arbiter::default();
+        submit(&mut arbiter, "a")?;
+        assert!(!arbiter.begin_maintenance());
+        assert!(arbiter.next_input().is_some());
+        assert!(!arbiter.begin_maintenance());
+        assert!(!arbiter.is_maintaining());
+        arbiter.finish();
+        assert!(arbiter.begin_maintenance());
+        Ok(())
+    }
+
+    #[test]
+    fn an_exact_edit_is_denied_during_maintenance() -> TestResult {
+        let mut arbiter = Arbiter::default();
+        assert!(arbiter.begin_maintenance());
+        let mut edit = input("edit", ConnectionId(1))?;
+        edit.rewind_before = Some("target".into());
+        assert!(matches!(
+            arbiter.submit(edit.clone(), at(0), false, at(0)),
+            SubmitResult::Denied { .. }
+        ));
+        arbiter.end_maintenance();
+        assert_eq!(
+            arbiter.submit(edit, at(0), false, at(0)),
+            SubmitResult::Accepted { position: 0 }
+        );
         Ok(())
     }
 }

@@ -1240,7 +1240,7 @@ mod tests {
 
     fn seeded() -> TestResult<(
         tempfile::TempDir,
-        harw_home::ResolvedHomeContext,
+        std::sync::Arc<harw_home::ResolvedHomeContext>,
         OpContext,
         SharedLiveConfig,
     )> {
@@ -1409,7 +1409,13 @@ mod tests {
             "config.reset tui.theme: light -> (default)"
         );
         apply_config_change(&context, &reset).map_err(ctx("apply reset"))?;
-        assert_eq!(live.current().harness.tui.theme, "dark");
+        // The live config preserves its canonical theme name. The command
+        // presents the short name accepted by the settings surface.
+        assert_eq!(
+            live.current().harness.tui.theme,
+            harw_config::TuiSection::default().theme
+        );
+        assert_eq!(super::Setting::Theme.value(&live.current()), "dark");
         let profile = std::fs::read_to_string(home.profile_dir.join("config.toml"))
             .map_err(ctx("profile"))?;
         assert!(!profile.contains("theme"));

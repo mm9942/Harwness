@@ -65,3 +65,32 @@ pre {
   font-family:
     ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
 }
+
+.harw-data-block-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.harw-agent-tree ul {
+  margin: 0;
+  padding-left: 0;
+  list-style: none;
+}
+
+.harw-agent-tree li {
+  margin: 0.5rem 0;
+}
+
+.harw-agent-tree li > ul {
+  margin-left: 0.5rem;
+  padding-left: 1rem;
+  border-left: 1px solid var(--harw-border);
+}
+
+.harw-agent-tree .harw-data-block-label {
+  color: var(--harw-muted);
+}
+
+.harw-agent-tree .harw-data-block-text {
+  margin: 0;
+}

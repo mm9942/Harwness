@@ -110,6 +110,8 @@ fn chat_passes_a_detail_preference() -> TestResult {
     let mut history = harw_core::ConversationHistory::new();
     history.push(harw_protocol::TurnItem::UserMessage(
         harw_protocol::UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: harw_types::ItemId::new(),
             content: vec![
                 harw_protocol::ContentPart::Media {
@@ -325,12 +327,12 @@ async fn a_local_vision_model_receives_the_image_over_http() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_model_without_image_input_is_sent_the_notice_over_http() -> TestResult {
-    let (media, _) = stored(b"http-gate-marker")?;
-    let (base_url, requests, server) =
-        fake_server(vec![Script::json(&chat_reply("I cannot see images"))])?;
-    let provider = local_provider("vllm", &format!("{base_url}/v1"), serde_json::json!({}))?;
+/// A backend whose only model, `local-model`, has `image_input = false`.
+fn imageless_backend(
+    base_url: &str,
+    extra: serde_json::Value,
+) -> TestResult<Box<dyn ModelProvider>> {
+    let provider = local_provider("vllm", &format!("{base_url}/v1"), extra)?;
     let mut config = config_with(provider);
     let model: harw_config::ModelToml = serde_json::from_value(serde_json::json!({
         "id": "local-model",
@@ -339,21 +341,57 @@ async fn a_model_without_image_input_is_sent_the_notice_over_http() -> TestResul
     }))
     .map_err(ctx("model toml aus JSON"))?;
     config.models.insert(model.id.clone(), model);
-    let backend = build_provider(&config).map_err(ctx("build provider"))?;
-    backend
-        .respond(request_with("what do you see?", vec![media]))
-        .await
-        .map_err(ctx("respond"))?;
+    build_provider(&config).map_err(ctx("build provider"))
+}
+
+#[tokio::test]
+async fn new_images_for_a_model_without_image_input_fail_before_any_request() -> TestResult {
+    for api in ["openai-chat", "openai-responses"] {
+        let (media, _) = stored(b"http-gate-marker")?;
+        let (base_url, requests, server) = fake_server(vec![])?;
+        let backend = imageless_backend(&base_url, serde_json::json!({"api": api}))?;
+        let Err(error) = backend
+            .respond(request_with("what do you see?", vec![media]))
+            .await
+        else {
+            return Err(TestError::Unexpected(format!(
+                "{api}: new images must be refused"
+            )));
+        };
+        let ModelError::RequestFailed(message) = error else {
+            return Err(TestError::Unexpected(format!("{api}: {error}")));
+        };
+        assert_eq!(
+            message,
+            "Model local-model does not accept images (image_input = false in its model file). Nothing was sent to the provider. Choose a model with image input or remove the images."
+        );
+        server.join().map_err(join_error)??;
+        assert!(requests.recv().is_err(), "{api}: no request may be sent");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_image_is_replaced_by_the_notice_for_a_model_without_image_input() -> TestResult {
+    let (media, _) = stored(b"http-old-marker")?;
+    let (base_url, requests, server) = fake_server(vec![Script::json(&chat_reply("text answer"))])?;
+    let backend = imageless_backend(&base_url, serde_json::json!({}))?;
+    let mut request = request_with("what do you see?", vec![media]);
+    request
+        .history
+        .push_assistant_text("a small red square", None);
+    request.history.push_user_text("now without the picture");
+    backend.respond(request).await.map_err(ctx("respond"))?;
     let body = requests
         .recv()
         .map_err(ctx("fake server saw a request"))?
         .body
-        .ok_or(TestError::Missing("chat body"))?;
-    assert!(!body.to_string().contains("image_url"), "{body}");
-    let text = body["messages"][0]["content"].as_str().unwrap_or_default();
-    assert!(text.contains("image 40x30"), "{text}");
-    assert!(text.contains("this model does not accept images"), "{text}");
-    assert!(text.contains("what do you see?"), "{text}");
+        .ok_or(TestError::Missing("chat body"))?
+        .to_string();
+    assert!(!body.contains("image_url"), "{body}");
+    assert!(body.contains("image 40x30"), "{body}");
+    assert!(body.contains("this model does not accept images"), "{body}");
+    assert!(body.contains("now without the picture"), "{body}");
     server.join().map_err(join_error)??;
     Ok(())
 }

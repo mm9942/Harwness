@@ -7,6 +7,10 @@
 //! Markdown-Dokument aus strengem YAML-ähnlichem Frontmatter plus Freitext.
 //! Es implementiert:
 //! - [`FactType`], [`FactScope`], [`Fact`] — die Datentypen aus §3.
+//! - [`Sensitivity`], [`FactTerms`] — wie vertraulich ein Fakt ist und bis
+//!   wann er gilt. Ein abgelaufener Fakt fehlt in Liste, Suche, Index und
+//!   Abruf. Nur [`FactStore::read`], [`FactStore::terms`] und
+//!   [`FactStore::delete`] erreichen ihn noch über seinen Namen.
 //! - [`slugify`] — stabile Dateinamen aus Titeln.
 //! - [`redact`] — Muster-basierte Schwärzung von Geheimnissen vor jedem
 //!   Schreiben (§3: „Kein Geheimnis im Fakt").
@@ -16,8 +20,10 @@
 //! Kein Modellaufruf, keine `serde_yaml`-Abhängigkeit: das Frontmatter kennt
 //! nur die in §3 gezeigten Schlüssel (`name`, `description`, `type`, `scope`,
 //! `created`, `updated`, `confidence`, `sources`, `tags`) und wird von Hand
-//! geparst/serialisiert. Unbekannte Schlüssel werden beim Lesen ignoriert und
-//! beim Schreiben verworfen — ein Fakt trägt nur, was dieses Modul kennt.
+//! geparst/serialisiert. `sensitivity` und `valid_until` kommen nur dazu, wenn
+//! sie gesetzt sind; ältere Dateien behalten so ihre Bytes. Unbekannte
+//! Schlüssel werden beim Lesen ignoriert und beim Schreiben verworfen — ein
+//! Fakt trägt nur, was dieses Modul kennt.
 //!
 //! # Nebenläufigkeit
 //! Alle Schreibvorgänge laufen über [`harw_fsutil::write_atomic`] (Tempdatei
@@ -42,6 +48,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::{MemoryError, MemoryResult};
+use crate::project_part::{
+    Origin, OriginLabel, is_origin_label, is_reserved_source, labelled_sources,
+};
 
 /// Rechte-Bits für neu angelegte Fakt-Dateien und `MEMORY.md`/`usage.json`.
 const FACT_FILE_MODE: u32 = 0o600;
@@ -183,6 +192,109 @@ impl FromStr for FactScope {
     }
 }
 
+/// Wie vertraulich ein Fakt ist. `Unspecified` ist nicht `Normal`: niemand hat
+/// den Fakt bisher eingestuft.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    /// Keine Einstufung vorhanden.
+    #[default]
+    Unspecified,
+    /// Unbedenklich, darf automatisch abgerufen werden.
+    Normal,
+    /// Vertraulich, nie automatisch abrufen.
+    Sensitive,
+}
+
+impl Sensitivity {
+    /// Kanonischer Frontmatter-Wert (`sensitivity: <as_str>`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Normal => "normal",
+            Self::Sensitive => "sensitive",
+        }
+    }
+}
+
+impl fmt::Display for Sensitivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Sensitivity {
+    type Err = MemoryError;
+
+    /// Parst den Frontmatter-Wert von `sensitivity`.
+    ///
+    /// # Errors
+    /// [`MemoryError::InvalidEnumValue`], wenn `s` keiner Variante entspricht.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unspecified" => Ok(Self::Unspecified),
+            "normal" => Ok(Self::Normal),
+            "sensitive" => Ok(Self::Sensitive),
+            other => Err(MemoryError::InvalidEnumValue {
+                field: "sensitivity",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Einstufung und Gültigkeit eines Fakts. Sie stehen neben [`Fact`] in
+/// derselben Datei, siehe [`FactStore::terms`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactTerms {
+    /// Vertraulichkeit; ohne Angabe [`Sensitivity::Unspecified`].
+    pub sensitivity: Sensitivity,
+    /// Ende der Gültigkeit; `None` heißt kein bekanntes Ende.
+    pub valid_until: Option<OffsetDateTime>,
+}
+
+impl FactTerms {
+    /// Ob nichts gesetzt ist.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Ob die Gültigkeit zu `now` schon zu Ende ist.
+    #[must_use]
+    pub fn expired(&self, now: OffsetDateTime) -> bool {
+        self.valid_until.is_some_and(|until| until <= now)
+    }
+
+    /// Ob der Fakt ohne ausdrückliche Wahl abgerufen werden darf. Das gilt
+    /// nur für [`Sensitivity::Normal`], nie für eine fehlende Einstufung.
+    #[must_use]
+    pub fn auto_recall(&self, now: OffsetDateTime) -> bool {
+        self.sensitivity == Sensitivity::Normal && !self.expired(now)
+    }
+
+    /// Die engeren Angaben zweier zusammengeführter Fakten: `Sensitive` geht
+    /// vor, `Normal` gilt nur, wenn beide so eingestuft sind, und das frühere
+    /// Ende zählt.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        let sensitivity = match (self.sensitivity, other.sensitivity) {
+            (Sensitivity::Sensitive, _) | (_, Sensitivity::Sensitive) => Sensitivity::Sensitive,
+            (Sensitivity::Normal, Sensitivity::Normal) => Sensitivity::Normal,
+            _ => Sensitivity::Unspecified,
+        };
+        let valid_until = match (self.valid_until, other.valid_until) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        Self {
+            sensitivity,
+            valid_until,
+        }
+    }
+}
+
 /// Ein Fakt: Frontmatter-Metadaten plus Freitext-`body`, siehe Design §3.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fact {
@@ -200,7 +312,9 @@ pub struct Fact {
     pub updated: OffsetDateTime,
     /// Vertrauenswert `0.0..=1.0`, siehe §5.4 (Verdrängung).
     pub confidence: f32,
-    /// Belege (`session:…`, `file:…#L…`), optional.
+    /// Belege (`session:…`, `file:…#L…`), optional. Einträge mit `project:`
+    /// (Herkunftslabel) und `promoted_from:` sind reserviert:
+    /// [`FactStore::write`] verwirft sie aus der Eingabe des Aufrufers.
     pub sources: Vec<String>,
     /// Freie Schlagworte.
     pub tags: Vec<String>,
@@ -863,20 +977,47 @@ fn fact_from_fields(
     })
 }
 
+/// Baut die [`FactTerms`] aus geparsten Frontmatter-Feldern; fehlende
+/// Schlüssel heißen nicht eingestuft und ohne Ende.
+///
+/// # Errors
+/// Textbeschreibung bei einem unlesbaren Wert, auch bei einem leeren oder
+/// einer Liste. Er darf nicht als unbegrenzte Gültigkeit durchgehen.
+fn terms_from_fields(fields: &HashMap<String, RawValue>) -> Result<FactTerms, String> {
+    let scalar = |key: &str| match fields.get(key) {
+        None => Ok(None),
+        Some(RawValue::Scalar(raw)) if !raw.is_empty() => Ok(Some(raw)),
+        Some(_) => Err(format!("ungültiger Wert für {key:?}")),
+    };
+    Ok(FactTerms {
+        sensitivity: match scalar("sensitivity")? {
+            Some(raw) => raw
+                .parse::<Sensitivity>()
+                .map_err(|_| format!("unbekannte sensitivity: {raw:?}"))?,
+            None => Sensitivity::default(),
+        },
+        valid_until: scalar("valid_until")?
+            .map(|raw| parse_rfc3339(raw))
+            .transpose()?,
+    })
+}
+
 /// Parst ein vollständiges `facts/<name>.md`-Dokument.
 ///
 /// # Errors
 /// Textbeschreibung bei fehlerhaftem Frontmatter (siehe
 /// [`split_frontmatter`], [`parse_frontmatter_fields`],
-/// [`fact_from_fields`]) — nie ein Panic.
+/// [`fact_from_fields`], [`terms_from_fields`]) — nie ein Panic.
 fn fact_from_markdown(
     raw: &str,
     fallback_name: &str,
     default_scope: FactScope,
-) -> Result<Fact, String> {
+) -> Result<(Fact, FactTerms), String> {
     let (frontmatter, body) = split_frontmatter(raw)?;
     let fields = parse_frontmatter_fields(&frontmatter)?;
-    fact_from_fields(&fields, body, fallback_name, default_scope)
+    let terms = terms_from_fields(&fields)?;
+    let fact = fact_from_fields(&fields, body, fallback_name, default_scope)?;
+    Ok((fact, terms))
 }
 
 // ---------------------------------------------------------------------
@@ -884,19 +1025,23 @@ fn fact_from_markdown(
 // ---------------------------------------------------------------------
 
 /// Quotet einen Skalarwert, falls er Zeichen enthält, die das strenge
-/// Parsing sonst falsch verstehen würde (`:`, `#`, `"`, Zeilenumbruch, oder
-/// ein Listen-/Kommentar-einleitendes Zeichen am Anfang).
+/// Parsing sonst falsch verstehen würde (`:`, `#`, `"`, oder ein
+/// Listen-/Kommentar-einleitendes Zeichen am Anfang).
+///
+/// Zeilenumbrüche werden zu Leerzeichen: der Parser liest zeilenweise, ein
+/// Umbruch im Wert könnte sonst einen eigenen Schlüssel (z. B. `sources`)
+/// einschleusen.
 fn escape_scalar(s: &str) -> String {
+    let s = s.replace(['\n', '\r'], " ");
     let needs_quote = s.is_empty()
         || s.contains(':')
         || s.contains('#')
         || s.contains('"')
-        || s.contains('\n')
         || s.starts_with([' ', '-', '[', '\'']);
     if needs_quote {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_owned()
+        s
     }
 }
 
@@ -906,13 +1051,14 @@ fn format_rfc3339(ts: OffsetDateTime) -> String {
         .unwrap_or_else(|_| ts.unix_timestamp().to_string())
 }
 
-/// Serialisiert einen [`Fact`] als vollständiges Markdown-Dokument
-/// (`---\n<frontmatter>\n---\n\n<body>`).
+/// Serialisiert einen [`Fact`] mit seinen [`FactTerms`] als vollständiges
+/// Markdown-Dokument (`---\n<frontmatter>\n---\n\n<body>`).
 ///
-/// Schreibt ausschließlich die in Design §3 gezeigten Schlüssel — jedes
+/// Schreibt ausschließlich die in Design §3 gezeigten Schlüssel, dazu
+/// `sensitivity` und `valid_until`, wenn sie gesetzt sind — jedes
 /// unbekannte Feld eines zuvor gelesenen Dokuments ist damit beim Schreiben
 /// verloren (siehe Modul-Doku).
-fn to_markdown(fact: &Fact) -> String {
+fn to_markdown(fact: &Fact, terms: FactTerms) -> String {
     let mut fm = String::new();
     fm.push_str(&format!("name: {}\n", fact.name));
     fm.push_str(&format!(
@@ -939,6 +1085,12 @@ fn to_markdown(fact: &Fact) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     fm.push_str(&format!("tags: [{tags}]\n"));
+    if terms.sensitivity != Sensitivity::Unspecified {
+        fm.push_str(&format!("sensitivity: {}\n", terms.sensitivity));
+    }
+    if let Some(until) = terms.valid_until {
+        fm.push_str(&format!("valid_until: {}\n", format_rfc3339(until)));
+    }
 
     let body = if fact.body.ends_with('\n') || fact.body.is_empty() {
         fact.body.clone()
@@ -1002,15 +1154,57 @@ impl Feedback {
     }
 }
 
+enum FactRead {
+    Ordinary,
+    Mounted { max_bytes: usize },
+}
+
 /// Liest eine Datei symlink-sicher; `Ok(None)` wenn sie nicht existiert.
-fn read_optional_no_symlink(path: &Path) -> MemoryResult<Option<Vec<u8>>> {
+fn read_optional_no_symlink(path: &Path, mode: FactRead) -> MemoryResult<Option<Vec<u8>>> {
     match harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_only()) {
         Ok(mut file) => {
+            let max_bytes = match mode {
+                FactRead::Ordinary => None,
+                FactRead::Mounted { max_bytes } => {
+                    // Separate mount directories can still share a hard-linked
+                    // fact. Check the opened descriptor before reading any bytes.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let metadata = file.metadata().map_err(|source| MemoryError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                        if !metadata.is_file() || metadata.nlink() != 1 {
+                            return Err(MemoryError::Io {
+                                path: path.to_path_buf(),
+                                source: io::ErrorKind::PermissionDenied.into(),
+                            });
+                        }
+                    }
+                    Some(max_bytes)
+                }
+            };
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf).map_err(|e| MemoryError::Io {
+            let result = if let Some(max) = max_bytes {
+                let probe = u64::try_from(max.saturating_add(1)).unwrap_or(u64::MAX);
+                file.take(probe).read_to_end(&mut buf)
+            } else {
+                file.read_to_end(&mut buf)
+            };
+            result.map_err(|e| MemoryError::Io {
                 path: path.to_path_buf(),
                 source: e,
             })?;
+            if let Some(max) = max_bytes
+                && buf.len() > max
+            {
+                return Err(MemoryError::LimitExceeded {
+                    limit: "max_fact_file_bytes",
+                    max,
+                    actual: buf.len(),
+                });
+            }
             Ok(Some(buf))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1043,6 +1237,8 @@ pub struct FactStore {
     scope: FactScope,
     /// Obergrenzen für [`Self::write`]; Vorgabe: unbegrenzt.
     limits: FactLimits,
+    /// Herkunft neuer Einträge; `None` heißt unbekannt.
+    origin: Option<OriginLabel>,
 }
 
 /// Optionale Obergrenzen für [`FactStore::write`] (`[memory] max_facts` und
@@ -1089,7 +1285,49 @@ impl FactStore {
             root,
             scope,
             limits: FactLimits::default(),
+            origin: None,
         })
+    }
+
+    /// Open an existing store without creating or changing any directory.
+    /// The caller still owns authorization and control of the storage ancestry.
+    ///
+    /// # Errors
+    /// Fails if the root or its facts directory is missing or is not a directory.
+    pub fn open_existing(root: impl AsRef<Path>, scope: FactScope) -> MemoryResult<Self> {
+        let root = root.as_ref().to_path_buf();
+        let facts_dir = root.join("facts");
+        for path in [&root, &facts_dir] {
+            let metadata = fs::symlink_metadata(path).map_err(|source| MemoryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !metadata.is_dir() {
+                return Err(MemoryError::Io {
+                    path: path.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "fact store directory required",
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            root,
+            scope,
+            limits: FactLimits::default(),
+            origin: None,
+        })
+    }
+
+    /// Whether this name can select a single fact in a store.
+    #[must_use]
+    pub fn is_valid_name(name: &str) -> bool {
+        validate_name(name).is_ok()
+    }
+
+    pub(crate) const fn scope(&self) -> FactScope {
+        self.scope
     }
 
     /// Setzt die Obergrenzen, die [`Self::write`] durchsetzt (Builder).
@@ -1097,6 +1335,52 @@ impl FactStore {
     pub fn with_limits(mut self, limits: FactLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Setzt die Herkunft, die [`Self::write`] neuen Fakten gibt (Builder).
+    ///
+    /// Nur vertrauenswürdiger Laufzeitcode darf das aufrufen, und nur mit einer
+    /// selbst aufgelösten Herkunft, nie mit einem Wert aus Nutzer-, Modell-
+    /// oder Repository-Eingaben.
+    #[must_use]
+    pub fn with_origin(mut self, origin: OriginLabel) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub(crate) const fn origin_label(&self) -> Option<&OriginLabel> {
+        self.origin.as_ref()
+    }
+
+    /// Herkunft eines hier neu geschriebenen Texts. Ein Projektordner enthält
+    /// nie belegtes allgemeines Wissen.
+    fn write_origin(&self) -> Origin {
+        match &self.origin {
+            None => Origin::Unknown,
+            Some(OriginLabel::General) if self.scope == FactScope::Project => Origin::Unknown,
+            Some(label) => Origin::from(label),
+        }
+    }
+
+    /// Herkunft von `fact`, wie dieser Store sie belegen kann.
+    ///
+    /// # Beschreibung
+    /// Im globalen Scope gilt [`Origin::from_sources`]. Dateien im
+    /// Projekt-Scope können aus einem Repository stammen: dort zählt ein Label
+    /// nur, wenn es dem über [`Self::with_origin`] gesetzten Projekt
+    /// entspricht, alles andere ist [`Origin::Unknown`]. Maßgeblich ist der
+    /// Scope des Stores, nicht der im Fakt.
+    #[must_use]
+    pub fn origin_of(&self, fact: &Fact, session_in_project: impl Fn(&str) -> bool) -> Origin {
+        let origin = Origin::from_sources(&fact.sources, session_in_project);
+        let trusted = match self.scope {
+            FactScope::Global => true,
+            FactScope::Project => matches!(
+                (&self.origin, &origin),
+                (Some(OriginLabel::Project(own)), Origin::Project(Some(found))) if own == found
+            ),
+        };
+        if trusted { origin } else { Origin::Unknown }
     }
 
     /// Anzahl der Fakt-Dateien (`facts/*.md`), ohne sie zu parsen.
@@ -1146,6 +1430,13 @@ impl FactStore {
     /// laufen vor dem Schreiben durch [`redact`]. Regeneriert danach
     /// `MEMORY.md` über [`Self::write_index`].
     ///
+    /// Reservierte Einträge in `fact.sources` (`project:`, `promoted_from:`)
+    /// werden verworfen. Die Herkunft kommt aus [`Self::with_origin`]; bleibt
+    /// der Inhalt eines vorhandenen Fakts gleich, bleibt auch dessen Herkunft
+    /// samt Vermerk, sonst werden beide Herkünfte zusammengeführt. Einstufung
+    /// und Gültigkeit einer vorhandenen Datei bleiben unverändert, siehe
+    /// [`Self::write_with_terms`].
+    ///
     /// # Errors
     /// [`MemoryError::InvalidFactName`] bei ungültigem `fact.name`;
     /// [`MemoryError::LimitExceeded`], wenn eine über [`Self::with_limits`]
@@ -1153,9 +1444,99 @@ impl FactStore {
     /// [`MemoryError::Io`] bei Schreibfehlern; Fehler von
     /// [`Self::read`]/[`Self::write_index`] werden durchgereicht.
     pub fn write(&self, fact: &Fact) -> MemoryResult<()> {
+        self.write_with_sources(fact, None, |existing, to_write| {
+            self.sources_for_write(existing, to_write)
+        })
+    }
+
+    /// Wie [`Self::write`], setzt aber zugleich Einstufung und Gültigkeit.
+    ///
+    /// # Errors
+    /// Wie [`Self::write`]; [`MemoryError::InvalidEnumValue`], wenn sich
+    /// `terms.valid_until` nicht als RFC 3339 ausdrücken lässt (nichts wird
+    /// geschrieben).
+    pub fn write_with_terms(&self, fact: &Fact, terms: FactTerms) -> MemoryResult<()> {
+        if let Some(until) = terms.valid_until {
+            let value = format_rfc3339(until);
+            if parse_rfc3339(&value).is_err() {
+                return Err(MemoryError::InvalidEnumValue {
+                    field: "valid_until",
+                    value,
+                });
+            }
+        }
+        self.write_with_sources(fact, Some(terms), |existing, to_write| {
+            self.sources_for_write(existing, to_write)
+        })
+    }
+
+    /// Wie [`Self::write`], aber mit ausdrücklich bestimmter Herkunft: die
+    /// `sources` von `fact` gelten als vertrauenswürdig, die Herkunft einer
+    /// vorhandenen Datei zählt nicht. Nur für Promotion und Dedupe.
+    ///
+    /// `terms` setzt im selben Schreibvorgang Einstufung und Gültigkeit. Sie
+    /// stammen aus gespeicherten Fakten, siehe [`Self::terms`].
+    ///
+    /// # Errors
+    /// Wie [`Self::write`].
+    pub(crate) fn write_with_provenance_and_terms(
+        &self,
+        fact: &Fact,
+        origin: &Origin,
+        terms: Option<FactTerms>,
+    ) -> MemoryResult<()> {
+        self.write_with_sources(fact, terms, |_, to_write| {
+            labelled_sources(&to_write.sources, origin)
+        })
+    }
+
+    /// `sources` eines gewöhnlichen Schreibvorgangs. `to_write` ist bereits
+    /// geschwärzt.
+    fn sources_for_write(&self, existing: Option<&Fact>, to_write: &Fact) -> Vec<String> {
+        let mut sources: Vec<String> = to_write
+            .sources
+            .iter()
+            .filter(|source| !is_reserved_source(source))
+            .cloned()
+            .collect();
+        let Some(existing) = existing else {
+            return labelled_sources(&sources, &self.write_origin());
+        };
+        let reserved = existing
+            .sources
+            .iter()
+            .filter(|source| is_reserved_source(source));
+        if existing.description == to_write.description
+            && existing.body.trim_end_matches('\n') == to_write.body.trim_end_matches('\n')
+            && existing.tags == to_write.tags
+        {
+            sources.extend(reserved.cloned());
+            return sources;
+        }
+        let origin = self
+            .origin_of(existing, |_| false)
+            .combine(&self.write_origin());
+        sources.extend(reserved.filter(|source| !is_origin_label(source)).cloned());
+        labelled_sources(&sources, &origin)
+    }
+
+    /// Gemeinsamer Ablauf von [`Self::write`], [`Self::write_with_terms`] und
+    /// [`Self::write_with_provenance_and_terms`]; `sources` bestimmt die Belege aus der
+    /// vorhandenen Datei und dem geschwärzten neuen Fakt. Ohne `terms` gelten
+    /// die der vorhandenen Datei weiter.
+    fn write_with_sources(
+        &self,
+        fact: &Fact,
+        terms: Option<FactTerms>,
+        sources: impl FnOnce(Option<&Fact>, &Fact) -> Vec<String>,
+    ) -> MemoryResult<()> {
         validate_name(&fact.name)?;
         let path = self.path_for(&fact.name)?;
-        let existing = self.read(&fact.name)?;
+        let (existing, stored) = self
+            .read_record(&fact.name, FactRead::Ordinary)?
+            .map_or((None, FactTerms::default()), |(fact, terms)| {
+                (Some(fact), terms)
+            });
         let created = match &existing {
             Some(existing) => existing.created,
             None => fact.created,
@@ -1167,6 +1548,7 @@ impl FactStore {
         to_write.description = redact(&to_write.description);
         to_write.body = redact(&to_write.body);
         to_write.tags = to_write.tags.iter().map(|t| redact(t)).collect();
+        to_write.sources = sources(existing.as_ref(), &to_write);
 
         if let Some(max) = self.limits.max_body_bytes
             && to_write.body.len() > max
@@ -1190,7 +1572,7 @@ impl FactStore {
             }
         }
 
-        let markdown = to_markdown(&to_write);
+        let markdown = to_markdown(&to_write, terms.unwrap_or(stored));
         harw_fsutil::write_atomic(
             &path,
             markdown.as_bytes(),
@@ -1205,9 +1587,11 @@ impl FactStore {
 
     /// Schreibt `fact` ohne `created`/`updated`-Pflege und ohne erneute
     /// Redaction — genutzt von [`Self::decay`], das nur `confidence` ändert
-    /// und keine „Nutzung" des Inhalts darstellt.
+    /// und keine „Nutzung" des Inhalts darstellt. Die [`FactTerms`] der
+    /// vorhandenen Datei bleiben; ist sie nicht lesbar, wird nichts geschrieben.
     fn write_raw(&self, fact: &Fact) -> MemoryResult<()> {
         let path = self.path_for(&fact.name)?;
+        let terms = self.terms(&fact.name)?.unwrap_or_default();
         // Auch der Rohpfad redigiert: ein bereits (vor dem Härten von
         // `redact`) abgelegtes Geheimnis wird beim Verfall nicht
         // weitergeschrieben.
@@ -1215,7 +1599,7 @@ impl FactStore {
         safe.description = redact(&safe.description);
         safe.body = redact(&safe.body);
         safe.tags = safe.tags.iter().map(|t| redact(t)).collect();
-        let markdown = to_markdown(&safe);
+        let markdown = to_markdown(&safe, terms);
         harw_fsutil::write_atomic(
             &path,
             markdown.as_bytes(),
@@ -1224,7 +1608,8 @@ impl FactStore {
         .map_err(|e| MemoryError::Io { path, source: e })
     }
 
-    /// Liest `facts/<name>.md`, `Ok(None)` wenn die Datei fehlt.
+    /// Liest `facts/<name>.md`, `Ok(None)` wenn die Datei fehlt. Auch ein
+    /// abgelaufener Fakt kommt zurück, damit ihn der Eigentümer verwalten kann.
     ///
     /// # Errors
     /// [`MemoryError::InvalidFactName`] bei ungültigem `name`;
@@ -1232,8 +1617,47 @@ impl FactStore {
     /// [`MemoryError::Io`] bei sonstigen Lesefehlern (auch: `name` zeigt auf
     /// einen Symlink — das letzte Pfadglied wird nie verfolgt).
     pub fn read(&self, name: &str) -> MemoryResult<Option<Fact>> {
+        Ok(self
+            .read_record(name, FactRead::Ordinary)?
+            .map(|(fact, _)| fact))
+    }
+
+    /// Einstufung und Gültigkeit von `facts/<name>.md`, `Ok(None)` wenn die
+    /// Datei fehlt. Ein abgelaufener Fakt ist hier noch lesbar.
+    ///
+    /// # Errors
+    /// Wie [`Self::read`].
+    pub fn terms(&self, name: &str) -> MemoryResult<Option<FactTerms>> {
+        Ok(self
+            .read_record(name, FactRead::Ordinary)?
+            .map(|(_, terms)| terms))
+    }
+
+    /// Decode one bounded, already-authorized record opened through a
+    /// caller-held directory descriptor. Neither the file name nor its
+    /// embedded scope may redirect an existing mount. An expired record is None.
+    #[must_use]
+    pub fn decode_mounted(scope: FactScope, name: &str, bytes: &[u8]) -> Option<Fact> {
+        if !Self::is_valid_name(name) || bytes.len() > 16 * 1024 {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (fact, terms) = fact_from_markdown(text, name, scope).ok()?;
+        (fact.name == name && fact.scope == scope && !terms.expired(OffsetDateTime::now_utc()))
+            .then_some(fact)
+    }
+
+    /// An expired record reads like a missing one.
+    pub(crate) fn read_mounted(&self, name: &str, max_bytes: usize) -> MemoryResult<Option<Fact>> {
+        Ok(self
+            .read_record(name, FactRead::Mounted { max_bytes })?
+            .filter(|(_, terms)| !terms.expired(OffsetDateTime::now_utc()))
+            .map(|(fact, _)| fact))
+    }
+
+    fn read_record(&self, name: &str, mode: FactRead) -> MemoryResult<Option<(Fact, FactTerms)>> {
         let path = self.path_for(name)?;
-        let Some(bytes) = read_optional_no_symlink(&path)? else {
+        let Some(bytes) = read_optional_no_symlink(&path, mode)? else {
             return Ok(None);
         };
         let raw = String::from_utf8(bytes).map_err(|e| MemoryError::FrontmatterInvalid {
@@ -1245,7 +1669,8 @@ impl FactStore {
             .map_err(|reason| MemoryError::FrontmatterInvalid { path, reason })
     }
 
-    /// Listet alle Fakten, sortiert nach `updated` absteigend.
+    /// Listet alle gültigen Fakten, sortiert nach `updated` absteigend.
+    /// Abgelaufene fehlen, und damit auch in Suche, Index und Verfall.
     ///
     /// Beschädigte oder ungültig benannte Dateien werden übersprungen und
     /// per `tracing::warn!` gemeldet, statt den gesamten Aufruf scheitern zu
@@ -1255,6 +1680,7 @@ impl FactStore {
     /// [`MemoryError::Io`], wenn `facts/` selbst nicht gelesen werden kann.
     pub fn list(&self) -> MemoryResult<Vec<Fact>> {
         let dir = self.root.join("facts");
+        let now = OffsetDateTime::now_utc();
         let mut out = Vec::new();
         let entries = fs::read_dir(&dir).map_err(|e| MemoryError::Io {
             path: dir.clone(),
@@ -1272,16 +1698,12 @@ impl FactStore {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            match self.read(stem) {
-                Ok(Some(fact)) => out.push(fact),
+            match self.read_record(stem, FactRead::Ordinary) {
+                Ok(Some((_, terms))) if terms.expired(now) => {}
+                Ok(Some((fact, _))) => out.push(fact),
                 Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "facts: überspringe defekten Fakt"
-                    );
-                }
+                // The path would name the part of an isolated project.
+                Err(_) => tracing::warn!("facts: überspringe defekten Fakt"),
             }
         }
         out.sort_by_key(|fact| std::cmp::Reverse(fact.updated));
@@ -1389,7 +1811,7 @@ impl FactStore {
 
     fn read_usage_map(&self) -> MemoryResult<HashMap<String, UsageEntry>> {
         let path = self.usage_path();
-        match read_optional_no_symlink(&path)? {
+        match read_optional_no_symlink(&path, FactRead::Ordinary)? {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| MemoryError::Serde {
                 context: "usage.json lesen",
                 source: e,
@@ -1632,7 +2054,7 @@ impl FactStore {
                 continue;
             }
             let path = self.path_for(&fact.name)?;
-            let Some(original) = read_optional_no_symlink(&path)? else {
+            let Some(original) = read_optional_no_symlink(&path, FactRead::Ordinary)? else {
                 continue;
             };
             fact.confidence *= 0.5;
@@ -2473,7 +2895,7 @@ mod tests {
             .map_err(ctx("read"))?
             .ok_or(TestError::Missing("legacy"))?;
         stored.body = "DSN postgres://u:topsecret@h/db".to_owned();
-        fs::write(&path, to_markdown(&stored)).map_err(ctx("plant"))?;
+        fs::write(&path, to_markdown(&stored, FactTerms::default())).map_err(ctx("plant"))?;
         store
             .decay(90, OffsetDateTime::now_utc() + Duration::days(200))
             .map_err(ctx("decay"))?;
@@ -2623,5 +3045,372 @@ mod tests {
         assert_eq!(store.list().map_err(ctx("list"))?.len(), 2);
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    // -- Herkunft ----------------------------------------------------------
+
+    fn project_origin(digit: char) -> TestResult<OriginLabel> {
+        crate::project_part::ProjectId::parse(&digit.to_string().repeat(32))
+            .map(OriginLabel::Project)
+            .map_err(ctx("project id"))
+    }
+
+    fn open_global(root: &Path, origin: Option<OriginLabel>) -> TestResult<FactStore> {
+        let store = FactStore::open(root, FactScope::Global).map_err(ctx("open"))?;
+        Ok(match origin {
+            Some(origin) => store.with_origin(origin),
+            None => store,
+        })
+    }
+
+    fn read_fact(store: &FactStore, name: &str) -> TestResult<Fact> {
+        store
+            .read(name)
+            .map_err(ctx("read"))?
+            .ok_or(TestError::Missing("fact"))
+    }
+
+    #[test]
+    fn reserved_sources_of_the_caller_are_stripped() -> TestResult {
+        let root = tmp_root("origin-strip");
+        let store = open_global(&root, None)?;
+        let mut fact = sample_fact("forged");
+        fact.sources = [
+            "project:none",
+            "session:01H",
+            " project:none",
+            "promoted_from:p/f",
+            "\nproject:none",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        store.write(&fact).map_err(ctx("write"))?;
+        let read = read_fact(&store, "forged")?;
+        assert_eq!(read.sources, ["session:01H"]);
+        assert_eq!(store.origin_of(&read, |_| false), Origin::Unknown);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_round_trip_and_an_unlabelled_store_adds_none() -> TestResult {
+        let root = tmp_root("origin-label");
+        let project = project_origin('a')?;
+        for (name, origin) in [
+            ("general", Some(OriginLabel::General)),
+            ("project", Some(project.clone())),
+            ("plain", None),
+        ] {
+            open_global(&root, origin)?
+                .write(&sample_fact(name))
+                .map_err(ctx("write"))?;
+        }
+        let store = open_global(&root, None)?;
+        let general = read_fact(&store, "general")?;
+        assert_eq!(general.sources, ["session:01H", "project:none"]);
+        assert_eq!(store.origin_of(&general, |_| false), Origin::General);
+        let known = read_fact(&store, "project")?;
+        assert_eq!(store.origin_of(&known, |_| false), Origin::from(&project));
+        let plain = read_fact(&store, "plain")?;
+        assert_eq!(plain.sources, ["session:01H"]);
+        assert_eq!(store.origin_of(&plain, |_| false), Origin::Unknown);
+        assert_eq!(store.origin_of(&plain, |_| true), Origin::Project(None));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_unlabelled_fact_never_gains_a_label() -> TestResult {
+        let root = tmp_root("origin-old");
+        let mut fact = sample_fact("old");
+        open_global(&root, None)?
+            .write(&fact)
+            .map_err(ctx("old write"))?;
+        let store = open_global(&root, Some(OriginLabel::General))?;
+        store.write(&fact).map_err(ctx("same content"))?;
+        assert_eq!(read_fact(&store, "old")?.sources, ["session:01H"]);
+        fact.body = "neuer Inhalt".to_owned();
+        store.write(&fact).map_err(ctx("new content"))?;
+        assert_eq!(read_fact(&store, "old")?.sources, ["session:01H"]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_survive_confidence_changes_and_decay() -> TestResult {
+        let root = tmp_root("origin-confidence");
+        open_global(&root, Some(OriginLabel::General))?
+            .write(&sample_fact("kept"))
+            .map_err(ctx("write"))?;
+        // Rückmeldung und Verfall laufen über Stores ohne Herkunft.
+        let store = open_global(&root, None)?;
+        let mut fact = read_fact(&store, "kept")?;
+        fact.confidence = 0.9;
+        store.write(&fact).map_err(ctx("bump"))?;
+        let bumped = read_fact(&store, "kept")?;
+        assert_eq!(bumped.sources, ["session:01H", "project:none"]);
+        assert!((bumped.confidence - 0.9).abs() < 0.01);
+        store
+            .decay(0, OffsetDateTime::now_utc() + Duration::days(1))
+            .map_err(ctx("decay"))?;
+        let decayed = read_fact(&store, "kept")?;
+        assert!((decayed.confidence - 0.45).abs() < 0.01);
+        assert_eq!(store.origin_of(&decayed, |_| false), Origin::General);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn content_from_another_origin_loses_label_and_promotion_note() -> TestResult {
+        let root = tmp_root("origin-mixed");
+        let project = project_origin('a')?;
+        let mut fact = sample_fact("mixed");
+        fact.sources.push("promoted_from:p/mixed".to_owned());
+        let labelled = open_global(&root, Some(project.clone()))?;
+        labelled
+            .write_with_provenance_and_terms(&fact, &Origin::from(&project), None)
+            .map_err(ctx("promote"))?;
+        fact.body = "gleiche Herkunft".to_owned();
+        labelled.write(&fact).map_err(ctx("same origin"))?;
+        let read = read_fact(&labelled, "mixed")?;
+        assert!(read.sources.contains(&"promoted_from:p/mixed".to_owned()));
+        assert_eq!(labelled.origin_of(&read, |_| false), Origin::from(&project));
+
+        fact.body = "andere Herkunft".to_owned();
+        let general = open_global(&root, Some(OriginLabel::General))?;
+        general.write(&fact).map_err(ctx("other origin"))?;
+        let read = read_fact(&general, "mixed")?;
+        assert_eq!(read.sources, ["session:01H"]);
+        assert_eq!(general.origin_of(&read, |_| false), Origin::Unknown);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn project_folders_prove_only_their_own_project() -> TestResult {
+        let root = tmp_root("origin-project");
+        let own = project_origin('a')?;
+        let plain = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let labelled = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open labelled"))?
+            .with_origin(own.clone());
+        let mut fact = sample_fact("repo");
+        for (source, expected) in [
+            ("project:none".to_owned(), Origin::Unknown),
+            (project_origin('b')?.as_source(), Origin::Unknown),
+            ("promoted_from:p/f".to_owned(), Origin::Unknown),
+            (own.as_source(), Origin::from(&own)),
+        ] {
+            // Wie eine Datei aus dem Repository, am Store vorbei.
+            fact.sources = vec![source];
+            let markdown = to_markdown(&fact, FactTerms::default());
+            fs::write(root.join("facts/repo.md"), markdown).map_err(ctx("repo file"))?;
+            let read = read_fact(&labelled, "repo")?;
+            assert_eq!(labelled.origin_of(&read, |_| true), expected);
+            assert_eq!(plain.origin_of(&read, |_| true), Origin::Unknown);
+        }
+        // Ein Projektordner bekommt nie das Label für allgemeines Wissen.
+        let general = FactStore::open(&root, FactScope::Project)
+            .map_err(ctx("open general"))?
+            .with_origin(OriginLabel::General);
+        general
+            .write(&sample_fact("new"))
+            .map_err(ctx("write new"))?;
+        assert_eq!(read_fact(&general, "new")?.sources, ["session:01H"]);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn line_breaks_in_values_cannot_forge_a_label() -> TestResult {
+        let root = tmp_root("origin-newline");
+        let store = open_global(&root, None)?;
+        for line_break in ["\n", "\r\n", "\r"] {
+            let injected = format!("a]{line_break}sources:{line_break}  - project:none");
+            let mut fact = sample_fact("inject");
+            fact.description = injected.clone();
+            fact.sources = vec![format!("session:01{line_break}  - project:none")];
+            fact.tags = vec![format!("{injected}{line_break}x: [b")];
+            store.write(&fact).map_err(ctx("write"))?;
+            let read = read_fact(&store, "inject")?;
+            assert_eq!(read.sources.len(), 1, "{:?}", read.sources);
+            assert!(!read.sources.iter().any(|source| is_origin_label(source)));
+            assert_eq!(store.origin_of(&read, |_| false), Origin::Unknown);
+            assert_eq!(read.body, fact.body);
+        }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // -- sensitivity / valid_until ----------------------------------------
+
+    #[test]
+    fn a_file_without_terms_is_unspecified_and_keeps_its_keys() -> TestResult {
+        let root = tmp_root("terms-old");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        assert_eq!(store.terms("old").map_err(ctx("missing"))?, None);
+        let fact = sample_fact("old");
+        let path = store.path_for("old").map_err(ctx("path"))?;
+        let old = to_markdown(&fact, FactTerms::default());
+        assert!(!old.contains("sensitivity") && !old.contains("valid_until"));
+        fs::write(&path, &old).map_err(ctx("plant"))?;
+        let terms = store
+            .terms("old")
+            .map_err(ctx("terms"))?
+            .ok_or(TestError::Missing("old"))?;
+        assert!(terms.is_default());
+        store.write(&fact).map_err(ctx("write"))?;
+        let rewritten = fs::read_to_string(&path).map_err(ctx("read file"))?;
+        assert!(!rewritten.contains("sensitivity") && !rewritten.contains("valid_until"));
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn terms_survive_ordinary_writes_and_decay() -> TestResult {
+        let root = tmp_root("terms-kept");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let terms = FactTerms {
+            sensitivity: Sensitivity::Sensitive,
+            valid_until: Some(OffsetDateTime::now_utc() + Duration::days(400)),
+        };
+        let mut fact = sample_fact("kept");
+        store
+            .write_with_terms(&fact, terms)
+            .map_err(ctx("write terms"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        fact.body = "Neuer Text.\n".to_owned();
+        store.write(&fact).map_err(ctx("write"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        store
+            .write_with_provenance_and_terms(&fact, &Origin::Unknown, None)
+            .map_err(ctx("provenance"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        store
+            .decay(90, OffsetDateTime::now_utc() + Duration::days(200))
+            .map_err(ctx("decay"))?;
+        assert_eq!(store.terms("kept").map_err(ctx("terms"))?, Some(terms));
+        assert!(read_fact(&store, "kept")?.confidence < 0.8);
+        store
+            .write_with_provenance_and_terms(&sample_fact("copied"), &Origin::Unknown, Some(terms))
+            .map_err(ctx("copy"))?;
+        assert_eq!(store.terms("copied").map_err(ctx("terms"))?, Some(terms));
+        // Nur der ausdrückliche Weg setzt sie zurück.
+        store
+            .write_with_terms(&fact, FactTerms::default())
+            .map_err(ctx("reset"))?;
+        assert_eq!(
+            store.terms("kept").map_err(ctx("terms"))?,
+            Some(FactTerms::default())
+        );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_expired_fact_is_reachable_only_by_its_name() -> TestResult {
+        let root = tmp_root("terms-expired");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        store.write(&sample_fact("valid")).map_err(ctx("valid"))?;
+        let ended = FactTerms {
+            sensitivity: Sensitivity::Normal,
+            valid_until: Some(OffsetDateTime::now_utc() - Duration::seconds(1)),
+        };
+        store
+            .write_with_terms(&sample_fact("ended"), ended)
+            .map_err(ctx("ended"))?;
+        let names = |facts: Vec<Fact>| facts.into_iter().map(|fact| fact.name).collect::<Vec<_>>();
+        assert_eq!(names(store.list().map_err(ctx("list"))?), ["valid"]);
+        assert_eq!(
+            names(store.search(&["freigabe"], 10).map_err(ctx("search"))?),
+            ["valid"]
+        );
+        let index = fs::read_to_string(root.join("MEMORY.md")).map_err(ctx("index"))?;
+        assert!(index.contains("facts/valid.md") && !index.contains("facts/ended.md"));
+        let mounted = |name| store.read_mounted(name, 16 * 1024).map_err(ctx("mounted"));
+        assert!(mounted("valid")?.is_some() && mounted("ended")?.is_none());
+        for (name, shown) in [("valid", true), ("ended", false)] {
+            let path = store.path_for(name).map_err(ctx("path"))?;
+            let bytes = fs::read(path).map_err(ctx("bytes"))?;
+            let decoded = FactStore::decode_mounted(FactScope::Project, name, &bytes);
+            assert_eq!(decoded.is_some(), shown);
+        }
+        assert_eq!(read_fact(&store, "ended")?.name, "ended");
+        assert_eq!(store.terms("ended").map_err(ctx("terms"))?, Some(ended));
+        assert!(store.delete("ended").map_err(ctx("delete"))?);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_terms_are_refused_and_never_reset() -> TestResult {
+        let root = tmp_root("terms-malformed");
+        let store = FactStore::open(&root, FactScope::Project).map_err(ctx("open"))?;
+        let fact = sample_fact("broken");
+        let path = store.path_for("broken").map_err(ctx("path"))?;
+        for line in [
+            "sensitivity: secret",
+            "sensitivity: [normal]",
+            "valid_until: tomorrow",
+            "valid_until:",
+        ] {
+            let text = to_markdown(&fact, FactTerms::default())
+                .replace("\ntags:", &format!("\n{line}\ntags:"));
+            fs::write(&path, &text).map_err(ctx("plant"))?;
+            assert!(matches!(
+                store.read("broken"),
+                Err(MemoryError::FrontmatterInvalid { .. })
+            ));
+            assert!(store.terms("broken").is_err() && store.write(&fact).is_err());
+            assert!(store.list().map_err(ctx("list"))?.is_empty());
+            assert_eq!(fs::read_to_string(&path).map_err(ctx("read file"))?, text);
+        }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_terms_keep_the_stricter_side() {
+        use Sensitivity::{Normal, Sensitive, Unspecified};
+        let now = OffsetDateTime::now_utc();
+        let terms = |sensitivity, valid_until| FactTerms {
+            sensitivity,
+            valid_until,
+        };
+        for (left, right, merged) in [
+            (Normal, Normal, Normal),
+            (Normal, Unspecified, Unspecified),
+            (Normal, Sensitive, Sensitive),
+            (Unspecified, Sensitive, Sensitive),
+        ] {
+            let (left, right) = (terms(left, Some(now)), terms(right, None));
+            assert_eq!(left.strictest(right), terms(merged, Some(now)));
+            assert_eq!(right.strictest(left), terms(merged, Some(now)));
+        }
+        let later = terms(Normal, Some(now + Duration::days(1)));
+        assert_eq!(
+            later.strictest(terms(Normal, Some(now))),
+            terms(Normal, Some(now))
+        );
+    }
+
+    #[test]
+    fn only_a_normal_and_valid_fact_is_recalled_automatically() {
+        let now = OffsetDateTime::now_utc();
+        for (sensitivity, recalled) in [
+            (Sensitivity::Unspecified, false),
+            (Sensitivity::Normal, true),
+            (Sensitivity::Sensitive, false),
+        ] {
+            let mut terms = FactTerms {
+                sensitivity,
+                valid_until: None,
+            };
+            assert_eq!(terms.auto_recall(now), recalled);
+            let parsed = sensitivity.as_str().parse::<Sensitivity>();
+            assert_eq!(parsed.ok(), Some(sensitivity));
+            terms.valid_until = Some(now);
+            assert!(terms.expired(now) && !terms.auto_recall(now));
+        }
     }
 }

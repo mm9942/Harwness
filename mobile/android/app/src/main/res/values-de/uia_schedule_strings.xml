@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_schedule_reminder">Erinnerung</string>
+    <string name="uia_schedule_research">Recherche</string>
+    <string name="uia_schedule_setup">Einrichtungsprüfung</string>
+    <string name="uia_schedule_anniversary">Jahrestag der Assistenz</string>
+    <string name="uia_schedule_planned">Geplant</string>
+    <string name="uia_schedule_paused">Pausiert</string>
+    <string name="uia_schedule_cancelled">Abgebrochen</string>
+    <string name="uia_schedule_finished">Abgeschlossen</string>
+    <string name="uia_schedule_expired">Abgelaufen</string>
+    <string name="uia_schedule_source_changed">Quelle geändert</string>
+    <string name="uia_schedule_revoked">Freigabe entzogen</string>
+    <string name="uia_schedule_zone">Zeitzone des Plans %1$s · Ausführungen %2$s</string>
+    <string name="uia_schedule_until">Läuft ab am %1$s</string>
+    <string name="uia_schedule_next">Nächster Termin %1$s</string>
+    <string name="uia_schedule_previous">Zuletzt ausgeführt am %1$s</string>
+    <string name="uia_schedule_unknown">Kein Vergleich verfügbar</string>
+    <string name="uia_schedule_changed">Letzter Vergleich mit Änderung</string>
+    <string name="uia_schedule_unchanged">Letzter Vergleich ohne Änderung</string>
+    <string name="uia_schedule_fetch">Zeitpläne abrufen</string>
+    <string name="uia_schedule_empty">Keine Zeitpläne geteilt.</string>
+    <string name="uia_schedule_read_only">Zeitpläne sind schreibgeschützt. Zeiten werden in der Zeitzone dieses Geräts angezeigt.</string>
+    <string name="uia_schedule_run_now">Jetzt ausführen</string>
+    <string name="uia_schedule_run_confirm">%1$s in Version %2$s jetzt einmal zusätzlich ausführen</string>
+    <string name="uia_schedule_run_counts">Diese Ausführung zählt zu den genehmigten Ausführungen.</string>
+    <string name="uia_schedule_run_regular">Der reguläre Termin bleibt: %1$s</string>
+    <string name="uia_schedule_run_websites">Sie nutzt die von dir genehmigten Websites und fragt vor einer neuen nach.</string>
+    <string name="uia_schedule_run_website">Über eine wartende Website kannst du trotzdem entscheiden.</string>
+    <string name="uia_schedule_run_open">Eine Ausführung ist angefordert oder läuft. Sie zählt zu den genehmigten Ausführungen, und der reguläre Termin bleibt.</string>
+    <string name="uia_schedule_run_unavailable">%1$s kann jetzt nicht ausgeführt werden. Der Server bietet keine zusätzlichen Ausführungen an, oder diesem Gerät fehlt ein Recht. Es wurde nichts geändert.</string>
+    <string name="uia_schedule_run_protected">Der Server hat die zusätzliche Ausführung von %1$s abgelehnt und nennt keinen Grund.</string>
+    <string name="uia_schedule_run_unconfirmed">Die zusätzliche Ausführung von %1$s ist unbestätigt. Vielleicht ist sie schon angefordert. Dieselbe Anfrage erneut zu senden, startet nie eine zweite Ausführung.</string>
+    <string name="uia_schedule_run_again">Dieselbe Anfrage erneut senden</string>
+</resources>

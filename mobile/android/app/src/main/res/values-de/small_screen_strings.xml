@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="small_screen_file_fallback_name">Datei</string>
+    <string name="small_screen_file_no_data">Der Dokumentanbieter hat keine Daten geliefert.</string>
+    <string name="small_screen_file_over_limit">Die Datei überschreitet die Größenbegrenzung.</string>
+    <string name="small_screen_file_cleanup_failed">Der private Dateispeicher konnte nicht bereinigt werden.</string>
+    <string name="small_screen_file_storage_unavailable">Der private Dateispeicher ist nicht verfügbar.</string>
+    <string name="small_screen_file_name_too_long">Bitte den Dateinamen auf höchstens %1$d UTF-8-Bytes kürzen.</string>
+    <string name="small_screen_file_max_size">Maximal %1$d MiB pro Datei.</string>
+    <string name="small_screen_file_unreadable">Datei nicht lesbar.</string>
+    <string name="small_screen_file_size_changed">Die Dateigröße hat sich geändert.</string>
+    <string name="small_screen_media_no_reference">Bild ohne gespeicherten Verweis</string>
+    <string name="small_screen_archive_images_checking">Archivbilder werden geprüft …</string>
+    <string name="small_screen_archive_images_unconfirmed">Archivbilder nicht bestätigt · erneut versuchen</string>
+    <string name="small_screen_archive_images_load">Bilder dieser Fassung laden</string>
+    <string name="small_screen_session_fallback">Session %1$s</string>
+    <string name="small_screen_select_session">Wähle eine Session, um den Chat zu öffnen.</string>
+    <string name="small_screen_download_no_space">Nicht genug freier Speicher</string>
+    <string name="small_screen_download_unknown_model">Unbekanntes Modell</string>
+    <string name="small_screen_download_failed">Download fehlgeschlagen</string>
+    <string name="small_screen_download_service_failed">Der Download-Dienst konnte nicht gestartet werden.</string>
+    <string name="small_screen_fleet_hub">Fleet Hub</string>
+    <string name="small_screen_fleet_start_denied">Android hat den Start des Fleet-Vordergrunddienstes abgelehnt.</string>
+    <string name="small_screen_fleet_publication_required">Starte die angeheftete Fleet-Veröffentlichung, um die Worker-Berechtigung zu prüfen.</string>
+    <string name="small_screen_fleet_role_changed">Die Fleet-Rolle hat sich geändert. Prüfe den Worker erneut.</string>
+    <string name="small_screen_fleet_request_unavailable">Fleet-Anfrage nicht verfügbar.</string>
+    <string name="small_screen_fleet_service_unavailable">Der geschützte Fleet-Dienst ist nicht verfügbar.</string>
+    <string name="small_screen_fleet_checking_authority">Aktuelle Fleet-Berechtigung wird geprüft</string>
+</resources>

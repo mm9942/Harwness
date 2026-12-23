@@ -1,14 +1,12 @@
 //! Fehlertyp der fanotify-Sonde `harw-probe-fs`.
 //!
 //! # Verantwortungsbereich
-//! [`ProbeError`] ist der eine Fehlertyp dieses Binaries. Er deckt sieben
-//! Quellen ab: die Landlock-Durchsetzung ([`crate::landlock`]), die
-//! fanotify-Quelle ([`crate::source`]), den Sendeweg
-//! zum Sentinel ([`crate::sink`]), Sensorfehler aus der Sammelschleife
-//! ([`crate::collect`], über `harw_dod_cap::SensorError`), die
-//! DoD-Konfiguration und den daraus aufgelösten Beobachtungsbereich
-//! ([`crate::watch`], PL-100 WP1.6) und den
-//! `completions`-Unterbefehl (über `harw_completions::CompletionError`). Kommandozeilen-
+//! [`ProbeError`] erfasst Fehler im Metadatenmodus der Linux-Test-VM,
+//! bei der Landlock-Durchsetzung ([`crate::landlock`]), der
+//! fanotify-Quelle ([`crate::source`]), beim Senden zum Sentinel
+//! ([`crate::sink`]), in der Sammelschleife ([`crate::collect`]), bei der
+//! DoD-Konfiguration, im Beobachtungsbereich ([`crate::watch`], PL-100 WP1.6)
+//! und beim `completions`-Unterbefehl. Kommandozeilen-
 //! fehler gehören **nicht** hierher — `clap::Error` behandelt `main`
 //! direkt, ohne Umweg über diesen Typ (Muster: `harw-sentinel/src/main.rs`).
 //!
@@ -54,32 +52,39 @@ use std::fmt;
 /// # Description
 /// Siehe Moduldoku für die Einteilung der Varianten und die
 /// Inhaltsfreiheits-Ausnahme.
+#[cfg_attr(test, allow(dead_code, reason = "wire fixture error coverage"))]
 pub enum ProbeError {
     /// Landlock hat den konfigurierten Lesebereich nicht vollständig
     /// durchgesetzt (jeder Ausgang außer `RulesetStatus::FullyEnforced`).
     ///
     /// Für dieses Binary immer ein harter Startfehler — siehe
     /// [`crate::landlock`]-Moduldoku, Abschnitt „Die harte Entscheidung".
+    #[cfg(test)]
     LandlockUnavailable,
     /// Die reale fanotify-Ereignisquelle ist nicht verfügbar (siehe
     /// [`crate::source`]).
     FanotifySourceUnavailable,
+    /// Metadatenmodus nicht verfügbar. Keine Pfade oder Systemfehler ausgeben.
+    MetadataUnavailable,
     /// Der Verbindungsaufbau zum Sentinel-Socket ist gescheitert.
     ///
     /// # Arguments
     /// - `path`: der konfigurierte Socket-Pfad, so wie der Betreiber ihn
     ///   über `--sentinel-socket` angegeben hat (kein Hostgeheimnis).
+    #[cfg(test)]
     SentinelConnectFailed {
         /// Der Pfad, unter dem der Verbindungsaufbau fehlschlug.
         path: String,
     },
     /// Das Senden eines Ereignisses an den Sentinel ist gescheitert.
+    #[cfg(test)]
     SentinelSendFailed,
     /// Ein geformtes Ereignis ließ sich nicht als JSON kodieren.
     ///
     /// # Arguments
     /// - `source` (`serde_json::Error`): die zugrunde liegende Serde-Ursache.
     ///   Über `std::error::Error::source()` verlinkt.
+    #[cfg(test)]
     EventEncodeFailed(serde_json::Error),
     /// Ein Sensorfehler aus der Sammelschleife.
     ///
@@ -87,6 +92,7 @@ pub enum ProbeError {
     /// - `source` (`harw_dod_cap::SensorError`): der zugrunde liegende,
     ///   inhaltsfreie Sensorfehler. Über `std::error::Error::source()`
     ///   verlinkt.
+    #[cfg(test)]
     Sensor(harw_dod_cap::SensorError),
     /// Der `completions`-Unterbefehl ist gescheitert (Skriptausgabe,
     /// Installation oder Deinstallation).
@@ -102,33 +108,43 @@ pub enum ProbeError {
     /// - `source` (`harw_dod_config::ConfigError`): die Ursache; nennt
     ///   höchstens den administrativ konfigurierten Pfad und escapt einen
     ///   abgelehnten Eintrag. Über `std::error::Error::source()` verlinkt.
+    #[cfg(test)]
     Config(harw_dod_config::ConfigError),
     /// Nach Flag, Konfiguration und Vorgabe bleibt keine einzige Wurzel —
     /// die Sonde wäre still blind (PL-100 WP1.6).
+    #[cfg(test)]
     EmptyWatchScope,
 }
 
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(test)]
             Self::LandlockUnavailable => write!(
                 f,
                 "Landlock did not fully enforce the configured read scope; refusing to start"
             ),
             Self::FanotifySourceUnavailable => write!(
                 f,
-                "fanotify event source is not available; see the harw-probe-fs source module documentation"
+                "fanotify event source is unavailable pending descriptor-free collection and Linux VM verification"
             ),
+            Self::MetadataUnavailable => f.write_str("filesystem metadata collection unavailable"),
+            #[cfg(test)]
             Self::SentinelConnectFailed { path } => {
                 write!(f, "failed to connect to sentinel socket at '{path}'")
             }
+            #[cfg(test)]
             Self::SentinelSendFailed => write!(f, "failed to send an event to the sentinel"),
+            #[cfg(test)]
             Self::EventEncodeFailed(source) => {
                 write!(f, "failed to encode a security event as JSON: {source}")
             }
+            #[cfg(test)]
             Self::Sensor(source) => write!(f, "sensor error: {source}"),
             Self::Completions(source) => write!(f, "shell completions failed: {source}"),
+            #[cfg(test)]
             Self::Config(source) => write!(f, "DoD configuration unusable: {source}"),
+            #[cfg(test)]
             Self::EmptyWatchScope => write!(
                 f,
                 "no scope root and no home root to watch; refusing to start blind"
@@ -146,21 +162,26 @@ impl fmt::Debug for ProbeError {
 impl std::error::Error for ProbeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            #[cfg(test)]
             Self::EventEncodeFailed(source) => Some(source),
+            #[cfg(test)]
             Self::Sensor(source) => Some(source),
             Self::Completions(source) => Some(source),
+            #[cfg(test)]
             Self::Config(source) => Some(source),
             _ => None,
         }
     }
 }
 
+#[cfg(test)]
 impl From<harw_dod_cap::SensorError> for ProbeError {
     fn from(err: harw_dod_cap::SensorError) -> Self {
         Self::Sensor(err)
     }
 }
 
+#[cfg(test)]
 impl From<serde_json::Error> for ProbeError {
     fn from(err: serde_json::Error) -> Self {
         Self::EventEncodeFailed(err)
@@ -173,6 +194,7 @@ impl From<harw_completions::CompletionError> for ProbeError {
     }
 }
 
+#[cfg(test)]
 impl From<harw_dod_config::ConfigError> for ProbeError {
     fn from(err: harw_dod_config::ConfigError) -> Self {
         Self::Config(err)
@@ -212,8 +234,19 @@ mod tests {
     fn test_fanotify_source_unavailable_display_is_exact() {
         assert_eq!(
             ProbeError::FanotifySourceUnavailable.to_string(),
-            "fanotify event source is not available; see the harw-probe-fs source module documentation"
+            "fanotify event source is unavailable pending descriptor-free collection and Linux VM verification"
         );
+    }
+
+    #[test]
+    fn test_metadata_unavailable_is_content_free() {
+        let err = ProbeError::MetadataUnavailable;
+        assert_eq!(
+            err.to_string(),
+            "filesystem metadata collection unavailable"
+        );
+        assert_eq!(format!("{err:?}"), err.to_string());
+        assert!(std::error::Error::source(&err).is_none());
     }
 
     #[test]

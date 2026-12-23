@@ -96,7 +96,7 @@ bpftool_version=$(lock_value bpftool_version)
 
 {
     echo "schema_version = 1"
-    echo "wire_abi_version = 1"
+    echo "wire_abi_version = 2"
     echo "bpf_target = \"bpfel\""
     echo "host_arch = \"$host_arch\""
     echo "clang_version = \"$clang_version\""

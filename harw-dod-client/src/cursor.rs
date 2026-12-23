@@ -96,8 +96,9 @@ pub struct FindingsSince {
     /// New lines in file order, oldest first.
     pub lines: Vec<FindingLine>,
     /// `true` when lines between the cursor and [`lines`](Self::lines) may
-    /// have been lost (rotation, unobserved restart); `lines` then holds the
-    /// whole tail, already processed lines included.
+    /// have been lost. Rotation and unobserved restart can return the whole
+    /// tail. An unstable verified capture holds the supplied cursor for retry.
+    /// A verified read also sets it for a damaged line behind the cursor.
     pub gap: bool,
     /// Where to continue: the position of the last v3 line read, else the
     /// cursor that was given.
@@ -170,6 +171,122 @@ pub fn lines_after(tail: FindingsTail, cursor: Option<&FindingsCursor>) -> Findi
             cursor: next,
             truncated,
         },
+    }
+}
+
+/// A bounded cursor page. Unlike FindingsSince, its cursor never advances
+/// past a row omitted by the page limit. Legacy rows cannot be replayed
+/// reliably; they are represented by a gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsReplayPage {
+    pub lines: Vec<FindingLine>,
+    pub cursor: Option<FindingsCursor>,
+    pub gap: bool,
+    pub more: bool,
+}
+
+/// Page the retained export with explicit continuity checks. Consumers must
+/// treat a gap as loss of coverage, not as a clean empty result. A cursor
+/// does not authenticate the export; the caller checks provenance.
+#[must_use]
+pub fn replay_page(
+    tail: FindingsTail,
+    after: Option<&FindingsCursor>,
+    limit: usize,
+) -> FindingsReplayPage {
+    let since = lines_after(tail, after);
+    let regressed = after
+        .zip(since.cursor.as_ref())
+        .is_some_and(|(old, head)| old.instance == head.instance && head.seq < old.seq);
+    let mut order = ReplayOrder {
+        cursor: after.cloned(),
+        gap: since.gap || regressed || (after.is_none() && since.truncated),
+        seen: after
+            .map(|cursor| cursor.instance.clone())
+            .into_iter()
+            .collect(),
+    };
+    let mut lines = Vec::new();
+    let mut more = false;
+    let limit = limit.clamp(1, 64);
+    for line in since.lines {
+        let Some(position) = FindingsCursor::of(&line) else {
+            order.gap = true;
+            continue;
+        };
+        if order
+            .cursor
+            .as_ref()
+            .is_some_and(|old| old.instance == position.instance && position.seq <= old.seq)
+        {
+            order.gap = true;
+            continue;
+        }
+        if lines.len() == limit {
+            more = true;
+            break;
+        }
+        order.observe(position);
+        lines.push(line);
+    }
+    FindingsReplayPage {
+        lines,
+        cursor: order.cursor,
+        gap: order.gap,
+        more,
+    }
+}
+
+/// [`replay_page`] of a verified capture. `damaged` is
+/// [`VerifiedExportTail::damaged`](crate::findings::VerifiedExportTail::damaged):
+/// a skipped line inside this page, or behind its last row when no page
+/// follows, is a gap.
+#[must_use]
+pub fn replay_checked(
+    tail: FindingsTail,
+    damaged: &[usize],
+    after: Option<&FindingsCursor>,
+    limit: usize,
+) -> FindingsReplayPage {
+    if damaged.is_empty() {
+        return replay_page(tail, after, limit);
+    }
+    let start = tail
+        .lines
+        .len()
+        .saturating_sub(lines_after(tail.clone(), after).lines.len());
+    let mut page = replay_page(tail.clone(), after, limit);
+    // Damage directly behind the last row belongs to the page that follows.
+    let end = page
+        .more
+        .then(|| {
+            tail.lines
+                .iter()
+                .rposition(|line| FindingsCursor::of(line) == page.cursor)
+        })
+        .flatten();
+    page.gap |= damaged
+        .iter()
+        .any(|at| *at >= start && end.is_none_or(|end| *at <= end));
+    page
+}
+
+struct ReplayOrder {
+    cursor: Option<FindingsCursor>,
+    gap: bool,
+    seen: std::collections::BTreeSet<String>,
+}
+
+impl ReplayOrder {
+    fn observe(&mut self, position: FindingsCursor) {
+        let continuous = match &self.cursor {
+            Some(old) if old.instance == position.instance => {
+                old.seq.checked_add(1) == Some(position.seq)
+            }
+            _ => self.seen.insert(position.instance.clone()) && position.seq == 1,
+        };
+        self.gap |= !continuous;
+        self.cursor = Some(position);
     }
 }
 
@@ -341,6 +458,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replay_page_does_not_skip_the_next_page() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 2)?, v3(OLD, 3)?, v3(NEW, 1)?];
+        let first = replay_page(tail(rows.clone()), None, 2);
+        assert_eq!(first.cursor, Some(cursor(OLD, 2)));
+        assert!(first.more && !first.gap);
+        let second = replay_page(tail(rows), first.cursor.as_ref(), 2);
+        assert_eq!(second.cursor, Some(cursor(NEW, 1)));
+        assert_eq!(second.lines.len(), 2);
+        assert!(!second.more && !second.gap);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_page_flags_missing_sequences_and_legacy_rows() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 3)?, v1("f-1")?];
+        let page = replay_page(tail(rows), Some(&cursor(OLD, 1)), 4);
+        assert!(page.gap);
+        assert_eq!(page.cursor, Some(cursor(OLD, 3)));
+        assert_eq!(page.lines.len(), 1);
+        Ok(())
+    }
+
     fn write_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {
         let mut content = String::new();
         for line in lines {
@@ -382,6 +522,240 @@ mod tests {
 
         let missing = read_findings_since(&dir.path().join("absent"), None, MAX_TAIL_BYTES, now);
         assert!(missing.is_err_and(|error| error.is_not_found()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod trusted_export_tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use time::OffsetDateTime;
+
+    use super::replay_checked;
+    use crate::FindingsCursor;
+    use crate::findings::{MAX_LINE_BYTES, MAX_TAIL_BYTES, VerifiedFindingsExport};
+
+    const INSTANCE: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+
+    fn row(seq: u64) -> String {
+        format!(
+            r#"{{"schema_version":3,"finding_id":"5e1f0c2a-7b3d-4c9e-8f10-{seq:012x}","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z","instance":"{INSTANCE}","seq":{seq}}}"#
+        )
+    }
+
+    fn cursor(seq: u64) -> FindingsCursor {
+        FindingsCursor {
+            instance: INSTANCE.into(),
+            seq,
+        }
+    }
+
+    fn sequences(lines: &[crate::FindingLine]) -> Vec<u64> {
+        lines.iter().filter_map(|line| line.seq).collect()
+    }
+
+    #[test]
+    fn automatic_export_surfaces_torn_records_without_admitting_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let line = r#"{"finding_id":"legacy-1","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z"}"#;
+        fs::write(&path, line)?;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        let torn = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(torn.truncated && torn.lines.is_empty());
+        fs::write(&path, format!("{line}\n"))?;
+        let sealed = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(!sealed.truncated);
+        assert_eq!(sealed.lines.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cursor_holds_on_invalid_newest_row_but_survives_retained_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let instance = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+        let line = format!(
+            r#"{{"schema_version":3,"finding_id":"5e1f0c2a-7b3d-4c9e-8f10-000100000001","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z","instance":"{instance}","seq":1}}"#
+        );
+        let cursor = crate::FindingsCursor {
+            instance: instance.into(),
+            seq: 1,
+        };
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        fs::write(&path, format!("{line}\n{{invalid}}\n"))?;
+        let damaged = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!damaged.unstable && !damaged.unsealed && damaged.tail.truncated);
+        assert_eq!(damaged.damaged, [1]);
+        assert_eq!(damaged.tail.lines.len(), 1);
+        let retry = export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?;
+        assert!(retry.gap && retry.lines.is_empty());
+        assert_eq!(retry.cursor, Some(cursor.clone()));
+
+        fs::write(&path, format!("{line}\n"))?;
+        fs::write(path.with_extension("jsonl.1"), "")?;
+        fs::write(path.with_extension("jsonl.2"), "")?;
+        let retained = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!retained.unstable && retained.tail.truncated);
+        assert!(!export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?.gap);
+        fs::remove_file(path.with_extension("jsonl.1"))?;
+        assert!(export.read_checked(MAX_TAIL_BYTES, now)?.unstable);
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_end_is_waited_for_and_not_damaged() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        let (first, second) = (row(1), row(2));
+        fs::write(&path, format!("{first}\n{}", &second[..9]))?;
+        let torn = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(torn.unsealed && !torn.unstable && torn.tail.truncated);
+        assert!(torn.damaged.is_empty());
+        assert_eq!(sequences(&torn.tail.lines), [1]);
+        assert!(
+            !export
+                .read_since(Some(&cursor(1)), MAX_TAIL_BYTES, now)?
+                .gap
+        );
+
+        fs::write(&path, format!("{first}\n{second}\n"))?;
+        let whole = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!whole.unsealed && !whole.unstable && !whole.tail.truncated);
+        assert!(whole.damaged.is_empty());
+        assert_eq!(sequences(&whole.tail.lines), [1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_line_keeps_the_rows_around_it_and_is_a_gap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        // No sequence number is missing, so only the line itself shows the loss.
+        fs::write(&path, format!("{}\ngarbage\n{}\n", row(1), row(2)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!capture.unstable && !capture.unsealed && capture.tail.truncated);
+        assert_eq!(capture.damaged, [1]);
+        assert_eq!(sequences(&capture.tail.lines), [1, 2]);
+
+        let next = export.read_since(Some(&cursor(1)), MAX_TAIL_BYTES, now)?;
+        assert!(next.gap);
+        assert_eq!(sequences(&next.lines), [2]);
+        // Damage before the cursor was already reported.
+        let done = export.read_since(Some(&cursor(2)), MAX_TAIL_BYTES, now)?;
+        assert!(!done.gap && done.lines.is_empty());
+
+        let huge = row(2).replace("fixture", &"x".repeat(MAX_LINE_BYTES));
+        let future = row(2).replace("T00:00:00Z", "T00:05:01Z");
+        fs::write(&path, format!("{}\n{huge}\n{future}\n", row(1)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!capture.unstable && capture.tail.truncated);
+        assert_eq!(capture.damaged, [1, 1]);
+        assert_eq!(sequences(&capture.tail.lines), [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn damage_keeps_its_place_across_the_rotated_file() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let rotated = path.with_extension("jsonl.1");
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        // A whole last row without a newline in the rotated file is admitted.
+        fs::write(&rotated, format!("{}\n{{bad}}\n{}", row(1), row(2)))?;
+        fs::write(&path, format!("{{bad}}\n{}\n", row(3)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!capture.unstable && !capture.unsealed && capture.tail.truncated);
+        assert_eq!(sequences(&capture.tail.lines), [1, 2, 3]);
+        assert_eq!(capture.damaged, [1, 2]);
+
+        // Nobody completes a fragment there, so it is not waited for.
+        fs::write(&rotated, format!("{}\n{{\"schema", row(1)))?;
+        fs::write(&path, format!("{}\n", row(2)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!capture.unstable && !capture.unsealed && capture.tail.truncated);
+        assert_eq!(sequences(&capture.tail.lines), [1, 2]);
+        assert_eq!(capture.damaged, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_shows_damage_once_and_at_the_end_of_the_export()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        fs::write(&path, format!("{}\n{{bad}}\n", row(1)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        let last = replay_checked(capture.tail, &capture.damaged, Some(&cursor(1)), 4);
+        assert!(last.gap && last.lines.is_empty() && !last.more);
+        assert_eq!(last.cursor, Some(cursor(1)));
+
+        fs::write(&path, format!("{}\n{{bad}}\n{}\n", row(2), row(3)))?;
+        let capture = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert_eq!(capture.damaged, [1]);
+        let (tail, damaged) = (capture.tail, capture.damaged);
+        let page = |after| replay_checked(tail.clone(), &damaged, Some(&cursor(after)), 1);
+        let first = page(1);
+        assert!(first.more && !first.gap);
+        assert_eq!(first.cursor, Some(cursor(2)));
+        let second = page(2);
+        assert!(second.gap && !second.more);
+        assert_eq!(sequences(&second.lines), [3]);
+        let done = page(3);
+        assert!(!done.gap && done.lines.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_export_rejects_writable_files_and_replaced_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("export");
+        fs::create_dir(&path)?;
+        let uid = fs::metadata(&path)?.uid();
+        let file = path.join("findings.jsonl");
+        fs::write(&file, "")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        let export = VerifiedFindingsExport::open(&path, uid)?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_ok()
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o660))?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_err()
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        fs::rename(&path, parent.path().join("old"))?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("findings.jsonl"), "")?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_err()
+        );
         Ok(())
     }
 }

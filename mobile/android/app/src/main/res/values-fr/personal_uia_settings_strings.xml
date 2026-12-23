@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_settings_title">Modèle du serveur et effort de raisonnement</string>
+    <string name="personal_uia_settings_applied">Changement de modèle confirmé. Rouvrez cette UIA pour utiliser ses nouveaux réglages.</string>
+    <string name="personal_uia_settings_unsupported">Ce coordinateur ne prend pas en charge les réglages du modèle.</string>
+    <string name="personal_uia_settings_denied">Les réglages du modèle nécessitent une autorisation distincte pour cette UIA et cet appareil. Vérifiez les autorisations et la configuration.</string>
+    <string name="personal_uia_settings_revoked">Accès révoqué. Vérifiez à nouveau l’UIA sélectionnée.</string>
+    <string name="personal_uia_settings_busy">Une autre demande est en cours. Réessayez une fois celle-ci terminée.</string>
+    <string name="personal_uia_settings_unavailable">Impossible de vérifier les réglages du modèle. Aucune modification en attente.</string>
+    <string name="personal_uia_settings_stale">Cette sélection est obsolète. Rouvrez l’UIA pour vérifier la configuration actuelle.</string>
+    <string name="personal_uia_settings_unconfirmed">Modification non confirmée. Rouvrez l’UIA et vérifiez ses réglages avant toute autre modification.</string>
+    <string name="personal_uia_settings_coordinator">Coordinateur · %1$s</string>
+    <string name="personal_uia_settings_loading">Vérification des réglages du modèle…</string>
+    <string name="personal_uia_settings_revision">Révision de la configuration %1$s</string>
+    <string name="personal_uia_settings_current">Modèle actuel</string>
+    <string name="personal_uia_settings_unset">Aucun modèle configuré</string>
+    <string name="personal_uia_settings_review">Vérifier le nouveau modèle</string>
+    <string name="personal_uia_settings_scope">Les prochains messages de cette UIA peuvent être transmis au fournisseur choisi. Le changement vaut pour tous les appareils autorisés. Les espaces privés conservent leurs réglages.</string>
+    <string name="personal_uia_settings_empty">Aucun autre modèle approuvé disponible.</string>
+    <string name="personal_uia_settings_pending">Terminez le brouillon ou vérifiez le reçu du message en attente avant de changer de modèle.</string>
+    <string name="personal_uia_settings_saving">Application…</string>
+    <string name="personal_uia_settings_apply">Appliquer à cette UIA</string>
+    <string name="personal_uia_settings_choice">Fournisseur · %1$s\nModèle · %2$s\nEffort de raisonnement · %3$s</string>
+    <string name="personal_uia_settings_default">Par défaut</string>
+    <string name="personal_uia_history_outreach">Conversation lancée par l’UIA</string>
+    <string name="personal_uia_unsent_recovery">Stockage sécurisé indisponible. Aucun envoi. Rouvrez la conversation pour vérifier votre brouillon.</string>
+    <string name="personal_uia_reopen_active">Rouvrir %1$s</string>
+</resources>

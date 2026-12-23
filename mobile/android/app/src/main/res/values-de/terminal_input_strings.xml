@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_modifier_off">Aus</string>
+    <string name="terminal_modifier_once">Aktiv für die nächste Taste</string>
+    <string name="terminal_modifier_locked">Eingerastet, bis du erneut tippst</string>
+    <string name="terminal_modifier_lock">Taste einrasten</string>
+    <string name="terminal_selection_copy">Kopieren</string>
+    <string name="terminal_selection_all">Alles auswählen</string>
+    <string name="terminal_selection_close">Auswahl beenden</string>
+    <string name="terminal_selection_alternate">Vollbildprogramm: Nur der sichtbare Bildschirm ist verfügbar.</string>
+    <string name="terminal_selection_truncated">Ältere Ausgaben sind nicht mehr verfügbar.</string>
+    <string name="terminal_selection_unavailable">Der Terminaltext konnte nicht gelesen werden. Versuche es erneut.</string>
+</resources>

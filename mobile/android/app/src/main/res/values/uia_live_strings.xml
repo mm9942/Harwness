@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_live_writing">Writing… This text can still change.</string>
+    <string name="uia_live_finished">Finished. The saved reply is in the latest messages.</string>
+    <string name="uia_live_interrupted">The live view is interrupted. The reply may still be running. Harw reconnects by itself.</string>
+    <string name="uia_live_gap">Part of the live text is missing. The saved reply is complete.</string>
+    <string name="uia_live_other_device">Reply to a message from another device</string>
+    <string name="uia_live_failed">The assistant could not write this reply.</string>
+    <string name="uia_live_unclear">It is unclear how this reply ended. Read the latest messages. Harw does not send anything again.</string>
+    <string name="uia_live_stop_scope">Stops only this reply. Jobs that are already running continue.</string>
+</resources>

@@ -22,13 +22,15 @@
 //! erlaubten Ziele; welche davon ein einzelner Agent erreicht, bestimmt sein
 //! Sandbox-`NetworkScope`.
 //!
-//! **Stand heute:** [`researcher_web_policy`] und [`researcher_web_network_scope`]
-//! beschreiben die vorgesehene rollenspezifische Beschränkung (nur
-//! `researcher_web_hosts`, `allow_private` immer `false`), werden von der
-//! Laufzeit aber nicht aufgerufen; sie sind nur re-exportiert und in diesem
-//! Modul getestet. Wirksam sind die Prozess-Policy aus [`install_web_tools`]
-//! und der Wurzel-Scope aus `harw_runtime::sandbox::root_network_scope`, in die
-//! `researcher_web_hosts` wie `allow_hosts` eingeht.
+//! **Stand heute:** [`researcher_web_policy`] (nur `researcher_web_hosts`,
+//! `allow_private` immer `false`) begrenzt die geplanten Recherchen der
+//! persönlichen Assistenz: ihre Beobachtung einer Adresse und ihre
+//! Themenrecherche prüfen jede Adresse vor dem Abruf gegen diese Policy. Die
+//! Suche der Themenrecherche erreicht nur den einen Host aus
+//! [`researcher_search`]. Für Agenten wirksam sind weiterhin die
+//! Prozess-Policy aus [`install_web_tools`] und der Wurzel-Scope aus
+//! `harw_runtime::sandbox::root_network_scope`, in die `researcher_web_hosts`
+//! wie `allow_hosts` eingeht.
 //!
 //! # Regeln
 //! - Quelle ist **nur** `researcher_web_hosts`; `allow_hosts` (die allgemeine
@@ -82,6 +84,7 @@ use harw_extension_api::approval_mode::{ApprovalMode, ApprovalModeCell};
 use harw_extension_api::contributors::ApprovalHandlerKind;
 use harw_extension_api::{ApprovalDecision, ApprovalHandler, ExtFuture, ToolCall};
 use harw_tool_web::open_web::{OpenWebAccess, OpenWebReview, OpenWebSettings};
+use harw_tool_web::search::{SearchBackend, WebSearchConfig};
 
 use crate::profile::role_names;
 
@@ -339,31 +342,8 @@ pub fn install_web_tools(
     config: &harw_config::ResolvedConfig,
     cache_root: &std::path::Path,
 ) -> RegistryDefaultsResult<()> {
-    use harw_tool_web::search::{SearchBackend, WebSearchConfig, install_search_config};
-
-    let search = &config.web.search;
-    let backend = match search.provider.as_str() {
-        "brave" => SearchBackend::Brave,
-        "tavily" => SearchBackend::Tavily,
-        "searxng" => SearchBackend::Searxng,
-        _ => SearchBackend::DuckDuckGo,
-    };
-    let search_host = match backend {
-        SearchBackend::Brave => Some("api.search.brave.com".to_owned()),
-        SearchBackend::Tavily => Some("api.tavily.com".to_owned()),
-        SearchBackend::DuckDuckGo => Some("html.duckduckgo.com".to_owned()),
-        SearchBackend::Searxng => search.endpoint.as_deref().and_then(url_host),
-    };
-    install_search_config(WebSearchConfig {
-        provider: backend,
-        endpoint: search.endpoint.clone(),
-        api_key: search
-            .api_key_env
-            .as_deref()
-            .and_then(|name| std::env::var(name).ok())
-            .filter(|key| !key.trim().is_empty()),
-        max_results: search.max_results,
-    });
+    let (search, search_host) = search_setup(config);
+    harw_tool_web::search::install_search_config(search);
 
     let mut hosts: Vec<String> = config
         .network
@@ -396,6 +376,71 @@ pub fn install_web_tools(
         tracing::debug!(%error, "web_tools.already_configured");
     }
     Ok(())
+}
+
+/// Das Such-Backend aus `[web.search]` und sein Host. `None` heißt, dass die
+/// SearXNG-Instanz fehlt oder keinen Host nennt.
+fn search_setup(config: &harw_config::ResolvedConfig) -> (WebSearchConfig, Option<String>) {
+    let search = &config.web.search;
+    let backend = match search.provider.as_str() {
+        "brave" => SearchBackend::Brave,
+        "tavily" => SearchBackend::Tavily,
+        "searxng" => SearchBackend::Searxng,
+        _ => SearchBackend::DuckDuckGo,
+    };
+    let host = match backend {
+        SearchBackend::Brave => Some("api.search.brave.com".to_owned()),
+        SearchBackend::Tavily => Some("api.tavily.com".to_owned()),
+        SearchBackend::DuckDuckGo => Some("html.duckduckgo.com".to_owned()),
+        SearchBackend::Searxng => search.endpoint.as_deref().and_then(url_host),
+    };
+    let setup = WebSearchConfig {
+        provider: backend,
+        endpoint: search.endpoint.clone(),
+        api_key: search
+            .api_key_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok())
+            .filter(|key| !key.trim().is_empty()),
+        max_results: search.max_results,
+    };
+    (setup, host)
+}
+
+/// Such-Zugang einer geplanten Recherche. Bewusst ohne `Debug`, weil die
+/// Konfiguration den API-Schlüssel hält.
+pub struct ResearcherSearch {
+    /// Lässt genau [`Self::host`] zu, nie das offene Web.
+    pub policy: Arc<EgressPolicy>,
+    pub config: WebSearchConfig,
+    /// Der eine Host, der die Suchanfragen erhält, in kanonischer Form.
+    pub host: String,
+}
+
+/// Baut den Such-Zugang einer geplanten Recherche aus `[web.search]`.
+///
+/// # Beschreibung
+/// Unabhängig von der Prozess-Policy aus [`install_web_tools`]: die Policy
+/// enthält nur den Host des Such-Backends. Private Netze sind nur mit
+/// `[network].allow_private` erreichbar, etwa für eine eigene
+/// SearXNG-Instanz.
+///
+/// # Fehler
+/// [`RegistryDefaultsError::ResearcherWebPolicy`], wenn das Backend keinen
+/// gültigen Host hat.
+pub fn researcher_search(
+    config: &harw_config::ResolvedConfig,
+) -> RegistryDefaultsResult<ResearcherSearch> {
+    let (search, host) = search_setup(config);
+    // Ein fehlender Host wird als leerer Eintrag abgelehnt.
+    let policy = EgressPolicy::new(vec![host.unwrap_or_default()], config.network.allow_private)
+        .map_err(|source| RegistryDefaultsError::ResearcherWebPolicy { source })?;
+    let host = policy.allow_hosts().first().cloned().unwrap_or_default();
+    Ok(ResearcherSearch {
+        policy: Arc::new(policy),
+        config: search,
+        host,
+    })
 }
 
 /// Host-Anteil einer `http(s)://host[:port]/…`-URL (ohne Userinfo).
@@ -617,6 +662,44 @@ mod tests {
             Some("host.test")
         );
         assert_eq!(url_host("https://"), None);
+    }
+
+    #[test]
+    fn test_researcher_search_reaches_exactly_one_host() -> TestResult {
+        let mut config = harw_config::ResolvedConfig::default();
+        config.network = open_section(&["docs.rs"]);
+        config.network.allow_private = false;
+        for (provider, host) in [
+            ("duckduckgo", "html.duckduckgo.com"),
+            ("brave", "api.search.brave.com"),
+            ("tavily", "api.tavily.com"),
+            ("searxng", "search.example.org"),
+        ] {
+            config.web.search.provider = provider.to_owned();
+            config.web.search.endpoint = Some("https://Search.Example.org/".to_owned());
+            let search = researcher_search(&config).map_err(ctx("Suche"))?;
+            assert_eq!(search.host, host);
+            assert_eq!(search.policy.allow_hosts(), [host]);
+            assert!(!search.policy.open_public());
+            assert!(search.policy.check_url(&format!("https://{host}/")).is_ok());
+            assert!(search.policy.check_url("https://docs.rs/").is_err());
+        }
+        config.web.search.endpoint = None;
+        assert!(researcher_search(&config).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_researcher_search_is_private_only_when_configured() -> TestResult {
+        let mut config = harw_config::ResolvedConfig::default();
+        config.web.search.provider = "searxng".to_owned();
+        config.web.search.endpoint = Some("https://10.0.0.2/".to_owned());
+        for allowed in [false, true] {
+            config.network.allow_private = allowed;
+            let search = researcher_search(&config).map_err(ctx("Suche"))?;
+            assert_eq!(search.policy.check_url("https://10.0.0.2/").is_ok(), allowed);
+        }
+        Ok(())
     }
 
     #[test]

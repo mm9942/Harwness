@@ -60,6 +60,13 @@
 //!   Modell-Proposer, Explorer und deterministischem Verifier; läuft in der
 //!   Lane der langen Läufe neben den Arbeitstreibern.
 //!
+//! * [`JobKind::Custom`] named `released_source_work`
+//!   (`harw_ops::memory_job::RELEASED_SOURCE_JOB_KIND`) — ein `work_driver`-
+//!   oder `intent_cycle`-Job einer Sitzung, die freigegebenes Wissen eines
+//!   isolierten Projekts gelesen hat. Er läuft wie die enthaltene Arbeit und in
+//!   derselben Lane; diese prüft vor jeder Wirkung, ob die Freigabe noch gilt.
+//!   Eine fehlerhafte Umhüllung bleibt `Ready` und wird nie zu einem Prompt.
+//!
 //! # Runtime assembly (W2d-2 J1, docs/design/runtime-contracts.md §extension)
 //! Every executed job is assembled through
 //! `crate::runtime_jobs::job_assembly` and gets its root session from
@@ -169,9 +176,12 @@ use harw_core::{
     AgentSession, DurableJobRunner, ExecutionControl, JobExecutionRegistry, ModelMessage,
     ModelProvider, StateStore, TranscriptStateStore, TurnInput, TurnOutcome, run_turn,
 };
+use harw_home::{PartId, ProjectRegistry, RegistryState, project_parts_dir};
 use harw_job_runtime::{
-    Budget, JobClaim, JobKind, JobLanes, JobOutcome, JobScope, JobState, RetryPolicy,
+    Budget, JobClaim, JobKind, JobLanes, JobOutcome, JobScope, JobState, LaneStatus, RetryPolicy,
 };
+use harw_memory::{PartState, ProjectPartStore};
+use harw_ops::memory_job::{RELEASED_SOURCE_JOB_KIND, effective_job, is_released_source_kind};
 use harw_plan::admission::{
     FileChange, MutationContract, PatchFile, PathRule, RepoRevision, ScopeViolation, UnifiedDiff,
     validate_patch,
@@ -187,9 +197,18 @@ use harw_runtime::{RuntimeAssembly, RuntimeNarrowing};
 use harw_session_store::{ClaimRequest, JobListQuery, JobStore, TranscriptStore};
 use harw_types::{SessionId, ThreadRef, WorkId};
 
-use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_principal};
+use crate::runtime_jobs::{
+    JobAssemblyInputs, JobEntry, LedgerMemory, PART_UNAVAILABLE, PartMemory, ProfilePlace,
+    is_part_ledger, job_assembly_with, job_principal, ledger_memory, part_can_assemble, part_owner,
+    resolve_part, withhold_part,
+};
 use jiff::{SignedDuration, Timestamp};
 use tokio::sync::watch;
+
+mod dependency_context;
+mod profile;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) use profile::personal_admission;
 
 #[path = "job_worker_kanban.rs"]
 mod kanban_card;
@@ -226,8 +245,18 @@ mod usage_tests;
 #[path = "job_worker_tool_call_tests.rs"]
 mod tool_call_tests;
 
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "job_worker/child_info_sender.rs"]
+mod child_info_sender;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+pub(crate) use child_info_sender::sender_journal;
+#[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+#[path = "job_worker/native_worker.rs"]
+pub(crate) mod native_worker;
+
 const WORKER_ID: &str = "harw-serve-job-worker";
-const LEASE_TTL_SECONDS: i64 = 120;
+pub(crate) const PERSONAL_CYCLE_WORKER_ID: &str = "personal-uia-cycle";
+pub(crate) const LEASE_TTL_SECONDS: i64 = 120;
 const MAX_REASON_BYTES: usize = 160;
 
 /// The [`JobKind::Custom`] discriminator carried by every job that was created
@@ -461,6 +490,31 @@ impl JobWorkerOptions {
     }
 }
 
+/// The profile whose isolated projects a worker serves besides its own ledger.
+///
+/// # Description
+/// Every isolated project keeps its jobs in its own part below the profile.
+/// The worker opens one context per active part that already has a ledger; the
+/// ledger, never a job input, decides which part a job belongs to.
+///
+/// # Concurrency
+/// Immutable after construction.
+pub(crate) struct PartSource {
+    /// Resolved HARW home.
+    pub(crate) home: PathBuf,
+    /// Same submitters as [`JobWorkerContext::configured_submitters`].
+    pub(crate) configured_submitters: Arc<BTreeSet<String>>,
+}
+
+/// How [`run_job_worker_with_options`] serves its ledgers.
+#[derive(Default)]
+pub struct JobWorkerService {
+    /// Lane sizes, for the profile and all its parts together.
+    pub(crate) options: JobWorkerOptions,
+    /// Isolated projects to serve; `None` serves only the given ledger.
+    pub(crate) parts: Option<PartSource>,
+}
+
 /// Everything one claimed job needs to run; built per claim inside the
 /// [`DurableJobRunner`] operation and handed to the [`ClaimExecutor`].
 struct ClaimTask {
@@ -472,6 +526,15 @@ struct ClaimTask {
     control: Arc<WorkerExecutionControl>,
     context: Arc<JobWorkerContext>,
     kanban: Option<kanban_card::KanbanGate>,
+    driver_model_route: WorkDriverModelRoute,
+}
+
+/// Model authority comes from the launcher, never from a job payload or
+/// from the provider's metadata alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkDriverModelRoute {
+    Configured,
+    PersonalCatalog,
 }
 
 /// The outcome future of one claimed job.
@@ -491,6 +554,7 @@ struct WorkerServices {
     plan_services: Option<Arc<PlanNodeServices>>,
     context: Arc<JobWorkerContext>,
     executor: ClaimExecutor,
+    driver_model_route: WorkDriverModelRoute,
 }
 
 impl WorkerServices {
@@ -508,7 +572,40 @@ impl WorkerServices {
             plan_services,
             context,
             executor: Arc::new(|task: ClaimTask| -> ClaimFuture { Box::pin(execute_claim(task)) }),
+            driver_model_route: WorkDriverModelRoute::Configured,
         }
+    }
+
+    fn execution(
+        self,
+        claim: JobClaim,
+        input: serde_json::Value,
+        kanban: Option<kanban_card::KanbanGate>,
+    ) -> (Arc<dyn ExecutionControl>, ClaimFuture) {
+        let control = WorkerExecutionControl::new();
+        let task = ClaimTask {
+            claim,
+            input,
+            provider: self.provider,
+            job_store: self.store,
+            plan_services: self.plan_services,
+            control: Arc::clone(&control),
+            context: self.context,
+            kanban,
+            driver_model_route: self.driver_model_route,
+        };
+        (control, (self.executor)(task))
+    }
+
+    #[cfg(test)]
+    async fn run_ready_driver(
+        &self,
+        record: harw_job_runtime::StoredJob,
+        detached: Option<crate::chat_work_driver::DetachedLaunch>,
+    ) -> bool {
+        self.run_ready_lane(record, detached, JobWorkerOptions::default())
+            .await
+            .unwrap_or(false)
     }
 
     // Claims `work_id` and drives it to its durable commit under
@@ -530,28 +627,13 @@ impl WorkerServices {
                     lease_ttl: SignedDuration::from_secs(LEASE_TTL_SECONDS),
                     now: Timestamp::now(),
                 },
-                move |claim| {
-                    let control = WorkerExecutionControl::new();
-                    let task = ClaimTask {
-                        claim,
-                        input,
-                        provider: services.provider,
-                        job_store: services.store,
-                        plan_services: services.plan_services,
-                        control: Arc::clone(&control),
-                        context: services.context,
-                        kanban,
-                    };
-                    (
-                        control as Arc<dyn ExecutionControl>,
-                        (services.executor)(task),
-                    )
-                },
+                move |claim| services.execution(claim, input, kanban),
             )
             .await;
         match result {
             Ok(_) => true,
             Err(error) => {
+                let error = withhold_part(&self.store, error);
                 tracing::warn!(work_id = %work_id.as_str(), error = %error, "durable job execution failed");
                 false
             }
@@ -584,7 +666,9 @@ impl WorkerServices {
 /// stops mid-run. No outcome is invented for an interrupted run.
 ///
 /// # Concurrency
-/// Owned by one worker loop; not shared.
+/// Owned by one worker loop; not shared. The lanes of the parts of isolated
+/// projects share the permit pools and the room of the profile's lane, never
+/// its in-flight runs: two ledgers can hold the same work ID.
 struct WorkDriverLane {
     // Resizable per-kind permit pools (`work_driver`, `memory`); operators
     // resize them at runtime through `lane-limits.json` in the store root.
@@ -593,7 +677,22 @@ struct WorkDriverLane {
     // Work IDs of spawned runs until their task ends, so a run that has not
     // claimed yet is never spawned a second time.
     in_flight: Arc<Mutex<BTreeSet<String>>>,
+    defaults: JobWorkerOptions,
+    /// A legacy owner or malformed control file blocks lane consumers
+    /// without suspending unrelated daemon work.
+    admission_available: bool,
+    ready_cursor: Option<WorkId>,
+    /// Whether jobs of this ledger can assemble a runtime. If not, only kinds
+    /// without one are claimed, every other job stays `Ready`.
+    assembles: bool,
+    /// Free room per lane name over all served ledgers; `None` while only one
+    /// ledger is served, whose own admission then bounds the lane.
+    room: Option<LaneRoom>,
 }
+
+/// Runs that may still start per lane until the next refresh, over the profile
+/// and all open parts.
+type LaneRoom = Arc<Mutex<BTreeMap<String, usize>>>;
 
 // Removes a run's work ID from the lane's in-flight set when its task ends,
 // including by abort or panic.
@@ -621,9 +720,17 @@ impl WorkDriverLane {
 
     fn with_lanes(lanes: JobLanes) -> Self {
         Self {
+            defaults: JobWorkerOptions {
+                max_work_driver_runs: lanes.work_driver().limit(),
+                max_memory_runs: lanes.memory().limit(),
+            },
             lanes,
             runs: tokio::task::JoinSet::new(),
             in_flight: Arc::new(Mutex::new(BTreeSet::new())),
+            admission_available: true,
+            ready_cursor: None,
+            assembles: true,
+            room: None,
         }
     }
 
@@ -641,6 +748,21 @@ impl WorkDriverLane {
         if in_flight.contains(&key) {
             return false;
         }
+        // Each ledger admits against its own charges only. The room also counts
+        // the runs other processes hold in the other ledgers.
+        let room = self.room.clone();
+        let mut room = match room.as_ref().map(|room| room.lock()) {
+            Some(Ok(room)) => Some(room),
+            Some(Err(_)) => return false,
+            None => None,
+        };
+        let left = room
+            .as_mut()
+            .map(|room| room.entry(lane_name.to_owned()).or_default());
+        if left.as_ref().is_some_and(|left| **left == 0) {
+            tracing::debug!(work_id = %key, lane = lane_name, "profile lane full; job stays ready");
+            return false;
+        }
         let Some(permit) = self
             .lanes
             .lane(lane_name)
@@ -649,6 +771,9 @@ impl WorkDriverLane {
             tracing::debug!(work_id = %key, lane = lane_name, "job lane full; job stays ready");
             return false;
         };
+        if let Some(left) = left {
+            *left -= 1;
+        }
         in_flight.insert(key.clone());
         drop(in_flight);
         let entry = InFlightEntry {
@@ -759,28 +884,52 @@ pub async fn run_job_worker_once(
 // its commit in list order. Returns the jobs that reached a terminal state.
 async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -> usize {
     let mut completed = lane.reap();
-    if let Some(plan) = services.plan_services.as_ref()
+    if lane.assembles
+        && let Some(plan) = services.plan_services.as_ref()
         && let Err(error) = PlanJobBridge::recover_pending_admissions(
             plan.plan(),
             &services.store,
             Timestamp::now(),
         )
     {
+        let error = withhold_part(&services.store, error);
         tracing::warn!(error = %error, "could not publish staged plan-node admissions");
     }
     let page = match services.store.list(&JobListQuery {
         states: Some(vec![JobState::Ready]),
+        cursor: lane.ready_cursor.take(),
         ..JobListQuery::default()
     }) {
         Ok(page) => page,
         Err(error) => {
+            let error = withhold_part(&services.store, error);
             tracing::warn!(error = %error, "durable job poll failed");
             return completed;
         }
     };
+    // Keep each poll bounded and wrap to the start after the last page. A
+    // page of jobs this worker cannot claim must never hide later jobs.
+    lane.ready_cursor = page.next_cursor;
 
     for record in page.jobs {
         if record.not_before > Timestamp::now() || !is_supported_kind(&record.job.kind) {
+            continue;
+        }
+        // Work with released sources is served as the work it contains.
+        let kind = match effective_job(&record) {
+            Ok((work, _)) if !harw_plan_bridge::cycle_job::needs_personal_launcher(&work) => {
+                work.job.kind.clone()
+            }
+            _ => continue,
+        };
+        if !lane.assembles && needs_assembly(&record.job.kind) {
+            continue;
+        }
+        if !profile::may_serve(
+            &services.store,
+            services.context.runtime_root.as_ref(),
+            &record,
+        ) {
             continue;
         }
         // Arbeitstreiber: eigene Lane, damit ein langer Lauf die übrigen
@@ -788,31 +937,41 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         // Gedächtnis-Wartung (`memory_maintenance`): ebenfalls in der Lane,
         // weil sie bis zu ihrer Frist (30–120 s) blockierende Dateiarbeit
         // leistet und die übrigen Arten nicht aufhalten darf.
-        if work_driver_job::is_work_driver_kind(&record.job.kind)
-            || intent_cycle_job::is_intent_cycle_kind(&record.job.kind)
-            || memory_job::is_memory_kind(&record.job.kind)
-            || retention_job::is_retention_kind(&record.job.kind)
-            || learning_job::is_learning_kind(&record.job.kind)
+        if work_driver_job::is_work_driver_kind(&kind)
+            || intent_cycle_job::is_intent_cycle_kind(&kind)
+            || memory_job::is_memory_kind(&kind)
+            || retention_job::is_retention_kind(&kind)
+            || learning_job::is_learning_kind(&kind)
         {
+            if !lane.admission_available {
+                continue;
+            }
             let run_services = services.clone();
             let work_id = record.job.id.clone();
-            let input = record.input.clone();
-            let lane_name = if memory_job::is_memory_kind(&record.job.kind)
-                || retention_job::is_retention_kind(&record.job.kind)
-                || learning_job::is_learning_kind(&record.job.kind)
+            let lane_name = if memory_job::is_memory_kind(&kind)
+                || retention_job::is_retention_kind(&kind)
+                || learning_job::is_learning_kind(&kind)
             {
                 harw_job_runtime::lanes::LANE_MEMORY
             } else {
                 harw_job_runtime::lanes::LANE_WORK_DRIVER
             };
-            lane.try_spawn(&record.job.id, lane_name, async move {
-                run_services.run_one(work_id, input, None).await
+            let defaults = lane.defaults;
+            lane.try_spawn(&work_id, lane_name, async move {
+                match run_services.run_ready_lane(record, None, defaults).await {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        let error = withhold_part(&run_services.store, error);
+                        tracing::warn!(%error, "durable profile job refused");
+                        false
+                    }
+                }
             });
             continue;
         }
         // Kanban-Karten: Freigabe vor dem Claim prüfen (gebunden an die
         // gelesene Revision); ohne Wissensspeicher bleiben sie liegen.
-        let kanban = if kanban_card::is_kanban_kind(&record.job.kind) {
+        let kanban = if kanban_card::is_kanban_kind(&kind) {
             match kanban_card::gate(&services.store, &record, &services.context) {
                 Some(gate) => Some(gate),
                 None => continue,
@@ -830,6 +989,103 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     completed + lane.reap()
 }
 
+/// Drive the exact Personal UIA lease already claimed by the local launcher.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn run_admitted_personal_cycle(
+    store: Arc<JobStore>,
+    context: Arc<JobWorkerContext>,
+    record: harw_job_runtime::StoredJob,
+    token: harw_job_runtime::LeaseToken,
+    ttl: SignedDuration,
+) -> Result<(), String> {
+    if record.job.id != token.work_id
+        || !harw_plan_bridge::cycle_job::needs_personal_launcher(&record)
+    {
+        return Err("The lease is not for the admitted Personal UIA cycle.".to_owned());
+    }
+    let control = WorkerExecutionControl::new();
+    let runner = DurableJobRunner::new(Arc::clone(&store), Arc::new(JobExecutionRegistry::new()))
+        .with_success_authority(control.personal_success.clone());
+    runner
+        .run_existing_claim(token, ttl, move |claim, _| {
+            let task = ClaimTask {
+                claim,
+                input: record.input,
+                provider: Arc::new(NoGenericCycleModel),
+                job_store: store,
+                plan_services: None,
+                control: Arc::clone(&control),
+                context,
+                kanban: None,
+                driver_model_route: WorkDriverModelRoute::Configured,
+            };
+            (control as Arc<dyn ExecutionControl>, execute_claim(task))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+// A detached Personal UIA job builds its own reviewed provider after claim.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+struct NoGenericCycleModel;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ModelProvider for NoGenericCycleModel {
+    fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async {
+            Err(harw_core::ModelError::RequestFailed(
+                "The detached Personal UIA cycle cannot use a generic model.".to_owned(),
+            ))
+        })
+    }
+}
+
+/// Executes exactly the local WorkDriver record selected by the detached
+/// launcher. The regular durable runner owns the claim, budget and fencing.
+pub(crate) async fn run_admitted_work_driver(
+    store: Arc<JobStore>,
+    provider: Arc<dyn ModelProvider>,
+    plan_services: Option<Arc<PlanNodeServices>>,
+    context: Arc<JobWorkerContext>,
+    record: harw_job_runtime::StoredJob,
+    options: JobWorkerOptions,
+    _owner: harw_job_store::RecordLock,
+    launch: crate::chat_work_driver::DetachedLaunch,
+) -> Result<(), String> {
+    if !harw_ops::work_driver::is_work_driver_job(&record) || record.job.state != JobState::Ready {
+        return Err("only an admitted Ready WorkDriver job can be launched".to_owned());
+    }
+    let work_id = record.job.id.clone();
+    let mut services = WorkerServices::new(
+        Arc::clone(&store),
+        Arc::new(JobExecutionRegistry::new()),
+        provider,
+        plan_services,
+        context,
+    );
+    services.driver_model_route = launch.model_route;
+    let committed = services
+        .run_ready_lane(record, Some(launch), options)
+        .await?;
+    if committed {
+        return Ok(());
+    }
+    // Another fenced worker (such as an already running `harw serve`) can
+    // win the same claim or the operator can stop it while we load config.
+    let current = tokio::task::spawn_blocking({
+        let work_id = work_id.clone();
+        move || store.get(&work_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if current.job.state == JobState::Ready {
+        return Err(format!("WorkDriver job {work_id} was not claimed"));
+    }
+    Ok(())
+}
+
 /// Polls for durable jobs until `shutdown` is set.
 ///
 /// # Description
@@ -839,6 +1095,10 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
 /// (see `WorkDriverLane`) and outlast a single poll; once `shutdown` is
 /// observed, in-flight driver runs are interrupted before the loop returns
 /// (their leases lapse; nothing is committed for them).
+///
+/// With `service.parts` the loop also serves the ledger of every active part
+/// of an isolated project (see `PartLanes`), after the profile and within the
+/// same lane limits.
 ///
 /// # Arguments
 /// - `store` (`Arc<JobStore>`): the durable job store.
@@ -850,8 +1110,9 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
 /// - `context` (`Arc<JobWorkerContext>`): transcript root, configured
 ///   submitters and runtime root, handed to every poll; see
 ///   `run_job_worker_once` (tests) and `drive_worker_loop`.
-/// - `options` ([`JobWorkerOptions`]): the `work_driver` lane size;
-///   `harw serve` passes [`JobWorkerOptions::from_config`].
+/// - `service` ([`JobWorkerService`]): the `work_driver` lane size, for which
+///   `harw serve` passes [`JobWorkerOptions::from_config`], and the isolated
+///   projects to serve.
 ///
 /// # Returns
 /// Nothing; returns once `shutdown` is observed as `true` or its sender is
@@ -860,7 +1121,7 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
 /// # Concurrency
 /// Intended to be driven by a dedicated `tokio` task. Driver runs are
 /// spawned onto the same runtime; dropping this future aborts them. At most
-/// `options.max_work_driver_runs` driver runs are in flight.
+/// `service.options.max_work_driver_runs` driver runs are in flight.
 pub async fn run_job_worker_with_options(
     store: Arc<JobStore>,
     executions: Arc<JobExecutionRegistry>,
@@ -868,38 +1129,66 @@ pub async fn run_job_worker_with_options(
     plan_services: Option<Arc<PlanNodeServices>>,
     shutdown: watch::Receiver<bool>,
     context: Arc<JobWorkerContext>,
-    options: JobWorkerOptions,
+    service: JobWorkerService,
 ) {
     let services = WorkerServices::new(store, executions, provider, plan_services, context);
-    drive_worker_loop(&services, shutdown, options).await;
+    drive_worker_loop(&services, shutdown, service).await;
 }
 
-// The loop behind `run_job_worker_with_options`; the driver lane lives
-// exactly as long as the loop.
+// The loop behind `run_job_worker_with_options`; the driver lane and the lanes
+// of the parts live exactly as long as the loop.
 async fn drive_worker_loop(
     services: &WorkerServices,
     mut shutdown: watch::Receiver<bool>,
-    options: JobWorkerOptions,
+    service: JobWorkerService,
 ) {
+    let JobWorkerService { options, parts } = service;
     let mut lane =
         WorkDriverLane::with_lanes(JobLanes::new(options.lane_limit(), options.memory_limit()));
-    let mut published: Vec<harw_job_runtime::LaneStatus> = Vec::new();
+    let mut parts = parts.map(PartLanes::new);
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let _child_info_receipt_recovery =
+        child_info_sender::recover_on_start(Arc::clone(&services.store), shutdown.clone());
+    let mut failed = false;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        // Operator overrides (`/jobs permits`) apply between polls: raising
-        // starts waiting jobs at once, lowering never stops a running one.
-        for changed in lane.lanes.apply_overrides(services.store.root()) {
-            tracing::info!(lane = changed, "job lane limit changed by operator");
+        // The global writer serializes limit changes with all claims.
+        // Adjust the local task pools only after a valid profile read.
+        let mut charges = Vec::new();
+        lane.admission_available =
+            match profile::refresh(Arc::clone(&services.store), options).await {
+                Ok(Some(status)) => {
+                    for lane_status in &status {
+                        if let Some(pool) = lane.lanes.lane(&lane_status.lane)
+                            && lane_status.limit != pool.limit()
+                        {
+                            pool.set_limit(lane_status.limit);
+                        }
+                    }
+                    charges = status;
+                    failed = false;
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    if !failed {
+                        tracing::warn!(%error, "profile admission unavailable, waiting for repair");
+                    }
+                    failed = true;
+                    false
+                }
+            };
+        if let Some(parts) = parts.as_mut() {
+            parts.refresh(services, &mut lane, charges).await;
+        }
+        if *shutdown.borrow() {
+            break;
         }
         let _ = poll_ready_jobs(services, &mut lane).await;
-        let status = lane.lanes.status();
-        if status != published {
-            if let Err(error) = lane.lanes.publish_status(services.store.root()) {
-                tracing::debug!(%error, "job lane status not published");
-            }
-            published = status;
+        if let Some(parts) = parts.as_mut() {
+            parts.poll(&shutdown).await;
         }
         tokio::select! {
             changed = shutdown.changed() => {
@@ -910,7 +1199,443 @@ async fn drive_worker_loop(
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
     }
+    if let Some(parts) = parts.as_mut() {
+        parts.close_all().await;
+    }
     lane.shutdown().await;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Parts of isolated projects
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Shortest time between two looks for new, locked or deleted parts.
+const PART_RESCAN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Time after which a part that could not be opened is tried again; a try can
+/// load the configuration of its project.
+const PART_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An active part with the services its jobs run on.
+struct OpenPart {
+    part: PartId,
+    // The project folder, cwd and sandbox root of every job of the part.
+    folder: PathBuf,
+    memory: PartMemory,
+    services: WorkerServices,
+}
+
+impl OpenPart {
+    // Whether the part can be used right now. Reads the filesystem. The ledger
+    // must exist: a worker never creates one.
+    fn usable(memory: &PartMemory) -> bool {
+        memory
+            .context
+            .memory
+            .part_layout()
+            .is_some_and(|layout| is_real_dir(&layout.root.join("jobs")))
+            && harw_runtime::recheck(&memory.context).is_ok()
+    }
+}
+
+struct PartLane {
+    open: OpenPart,
+    lane: WorkDriverLane,
+    // A refused refresh was logged.
+    failed: bool,
+}
+
+/// What [`scan_parts`] found.
+struct PartScan {
+    // Open parts that stay open.
+    kept: BTreeSet<PartId>,
+    opened: Vec<OpenPart>,
+    // Active parts that could not be opened.
+    refused: BTreeSet<PartId>,
+    // Registry and parts were readable.
+    readable: bool,
+}
+
+/// The open parts of the active profile, each with its own ledger, registry of
+/// running jobs and lane.
+///
+/// # Description
+/// A part is opened when it is active, belongs to an isolated project and
+/// already has a ledger. It is closed as soon as one of that no longer holds:
+/// its lane is aborted like at a worker shutdown, no outcome is committed, and
+/// its jobs stay `Ready` or are reconciled after their lease.
+///
+/// # Concurrency
+/// Owned by one worker loop.
+struct PartLanes {
+    source: Arc<PartSource>,
+    // In `PartId` order, which is also the poll order.
+    open: BTreeMap<PartId, PartLane>,
+    // Parts that could not be opened, with the last try; logged once each.
+    refused: BTreeMap<PartId, std::time::Instant>,
+    // Last scan; `None` forces the next one.
+    scanned: Option<std::time::Instant>,
+    // An unreadable registry was logged.
+    unreadable: bool,
+}
+
+impl PartLanes {
+    fn new(source: PartSource) -> Self {
+        Self {
+            source: Arc::new(source),
+            open: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            scanned: None,
+            unreadable: false,
+        }
+    }
+
+    // Opens and closes parts, then brings the capacity of every lane up to
+    // date. `charges` is the state of the profile after its own refresh.
+    async fn refresh(
+        &mut self,
+        profile: &WorkerServices,
+        lane: &mut WorkDriverLane,
+        mut charges: Vec<LaneStatus>,
+    ) {
+        if self.scanned.is_none_or(|scanned| scanned.elapsed() >= PART_RESCAN) {
+            self.rescan(profile, lane.lanes.clone()).await;
+        }
+        // Limits are those of the profile, never the ones of a part.
+        let limits = JobWorkerOptions {
+            max_work_driver_runs: lane.lanes.work_driver().limit(),
+            max_memory_runs: lane.lanes.memory().limit(),
+        };
+        for part in self.open.values_mut() {
+            part.lane.defaults = limits;
+            part.lane.admission_available = false;
+            if !still_usable(&part.open).await {
+                self.scanned = None;
+                continue;
+            }
+            match profile::refresh(Arc::clone(&part.open.services.store), limits).await {
+                Ok(Some(status)) => {
+                    charges.extend(status);
+                    part.lane.admission_available = lane.admission_available;
+                    part.failed = false;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if !part.failed {
+                        tracing::warn!("job_worker.project_part_admission_unavailable");
+                    }
+                    part.failed = true;
+                }
+            }
+        }
+        lane.room = (!self.open.is_empty()).then(|| lane_room(&lane.lanes, &charges));
+        for part in self.open.values_mut() {
+            part.lane.room = lane.room.clone();
+        }
+    }
+
+    async fn rescan(&mut self, profile: &WorkerServices, lanes: JobLanes) {
+        self.scanned = Some(std::time::Instant::now());
+        let source = Arc::clone(&self.source);
+        let base = profile.clone();
+        let open: BTreeMap<PartId, (PathBuf, PartMemory)> = self
+            .open
+            .iter()
+            .map(|(part, lane)| {
+                let kept = (lane.open.folder.clone(), lane.open.memory.clone());
+                (part.clone(), kept)
+            })
+            .collect();
+        let skip: BTreeSet<PartId> = self
+            .refused
+            .iter()
+            .filter(|(_, tried)| tried.elapsed() < PART_RETRY)
+            .map(|(part, _)| part.clone())
+            .collect();
+        // Registry, configuration and sandbox are read here, not on the
+        // single thread that also renews the leases.
+        let scan =
+            tokio::task::spawn_blocking(move || scan_parts(&source, &base, &open, &skip)).await;
+        let scan = scan.unwrap_or_else(|_| PartScan::unreadable());
+        if !scan.readable && !self.unreadable {
+            tracing::warn!("job_worker.project_parts_unreadable");
+        }
+        self.unreadable = !scan.readable;
+        let gone: Vec<PartId> = self
+            .open
+            .keys()
+            .filter(|part| !scan.kept.contains(*part))
+            .cloned()
+            .collect();
+        for part in gone {
+            self.close(&part).await;
+        }
+        for part in scan.refused {
+            let tried = std::time::Instant::now();
+            if self.refused.insert(part, tried).is_none() {
+                tracing::warn!("job_worker.project_part_not_opened");
+            }
+        }
+        for open in scan.opened {
+            let mut part_lane = WorkDriverLane::with_lanes(lanes.clone());
+            part_lane.assembles = part_can_assemble(&open.memory);
+            if !part_lane.assembles {
+                tracing::warn!("job_worker.project_part_without_runtime");
+            }
+            let part = PartLane {
+                open,
+                lane: part_lane,
+                failed: false,
+            };
+            self.refused.remove(&part.open.part);
+            self.open.insert(part.open.part.clone(), part);
+        }
+    }
+
+    // One poll of every open part, after the profile's.
+    async fn poll(&mut self, shutdown: &watch::Receiver<bool>) {
+        for part in self.open.values_mut() {
+            if *shutdown.borrow() {
+                return;
+            }
+            // Jobs before this one may have run for minutes.
+            if !still_usable(&part.open).await {
+                self.scanned = None;
+                continue;
+            }
+            let _ = poll_ready_jobs(&part.open.services, &mut part.lane).await;
+        }
+    }
+
+    async fn close(&mut self, part: &PartId) {
+        if let Some(mut closed) = self.open.remove(part) {
+            closed.lane.shutdown().await;
+            tracing::info!("job_worker.project_part_closed");
+        }
+    }
+
+    async fn close_all(&mut self) {
+        while let Some((_, mut part)) = self.open.pop_first() {
+            part.lane.shutdown().await;
+        }
+    }
+}
+
+async fn still_usable(open: &OpenPart) -> bool {
+    let memory = open.memory.clone();
+    tokio::task::spawn_blocking(move || OpenPart::usable(&memory))
+        .await
+        .unwrap_or(false)
+}
+
+// Free room of every lane: the limit minus what all ledgers have charged. A run
+// that was just spawned may not be charged yet, but holds a permit.
+fn lane_room(lanes: &JobLanes, charges: &[LaneStatus]) -> LaneRoom {
+    let room = harw_job_runtime::lanes::LANE_NAMES
+        .into_iter()
+        .filter_map(|name| {
+            let pool = lanes.lane(name)?.status();
+            let charged = charges
+                .iter()
+                .filter(|status| status.lane == name)
+                .fold(0_usize, |sum, status| sum.saturating_add(status.in_use));
+            let busy = charged.max(pool.in_use);
+            Some((name.to_owned(), pool.limit.saturating_sub(busy)))
+        })
+        .collect();
+    Arc::new(Mutex::new(room))
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+impl PartScan {
+    fn empty() -> Self {
+        Self {
+            kept: BTreeSet::new(),
+            opened: Vec::new(),
+            refused: BTreeSet::new(),
+            readable: true,
+        }
+    }
+
+    fn unreadable() -> Self {
+        Self {
+            readable: false,
+            ..Self::empty()
+        }
+    }
+}
+
+// Compares the parts of the active profile with the open ones and builds the
+// services of new ones. Creates no part and no ledger; a part without a ledger
+// is not touched. Blocking.
+fn scan_parts(
+    source: &PartSource,
+    base: &WorkerServices,
+    open: &BTreeMap<PartId, (PathBuf, PartMemory)>,
+    skip: &BTreeSet<PartId>,
+) -> PartScan {
+    let mut scan = PartScan::empty();
+    let Some(place) = ProfilePlace::active(&source.home) else {
+        return PartScan::unreadable();
+    };
+    // Another profile became active: its parts belong to another worker.
+    let serves_profile = base
+        .store
+        .root()
+        .parent()
+        .and_then(|root| std::path::absolute(root).ok())
+        .is_some_and(|root| root == place.dir);
+    if !serves_profile {
+        return scan;
+    }
+    let registry = match ProjectRegistry::load(&place.home) {
+        Ok(RegistryState::Present(registry)) => registry,
+        Ok(RegistryState::Missing) => return scan,
+        Err(_) => return PartScan::unreadable(),
+    };
+    let parts = project_parts_dir(&place.dir);
+    let keeps = |part: &PartId, folder: &Path, memory: &PartMemory| {
+        folder.is_dir()
+            && registry.records().iter().any(|record| {
+                record.is_isolated()
+                    && record.pending.is_none()
+                    && record.canonical_root == folder
+                    && record.part_id(&memory.principal) == *part
+            })
+            && OpenPart::usable(memory)
+    };
+    let Ok(records) = ProjectPartStore::new(parts.clone()).list() else {
+        // One damaged part hides all of them: open nothing new.
+        scan.readable = false;
+        for (part, (folder, memory)) in open {
+            if keeps(part, folder, memory) {
+                scan.kept.insert(part.clone());
+            }
+        }
+        return scan;
+    };
+    for record in records {
+        let Ok(part) = record.part().as_str().parse::<PartId>() else {
+            continue;
+        };
+        let ledger = parts.join(part.as_str()).join("jobs");
+        if record.state() != PartState::Active || !is_real_dir(&ledger) {
+            continue;
+        }
+        if let Some((folder, memory)) = open.get(&part) {
+            if keeps(&part, folder, memory) {
+                scan.kept.insert(part);
+            }
+            continue;
+        }
+        if skip.contains(&part) {
+            continue;
+        }
+        match open_part(source, base, &place, &registry, &part) {
+            Some(opened) => scan.opened.push(opened),
+            None => {
+                scan.refused.insert(part);
+            }
+        }
+    }
+    scan
+}
+
+// Builds the services of one part; every folder comes from the part and its
+// project. `None` leaves its jobs `Ready`.
+fn open_part(
+    source: &PartSource,
+    base: &WorkerServices,
+    place: &ProfilePlace,
+    registry: &ProjectRegistry,
+    part: &PartId,
+) -> Option<OpenPart> {
+    let (record, principal) = part_owner(place, registry, part)?;
+    let folder = record.canonical_root.clone();
+    if !folder.is_dir() {
+        return None;
+    }
+    let memory = resolve_part(place, part, principal, &folder)?;
+    if !OpenPart::usable(&memory) {
+        return None;
+    }
+    let layout = memory.context.memory.part_layout()?;
+    let spec = crate::runtime_entry::runtime_spec(
+        harw_runtime::EntryKind::McpServe,
+        &place.home,
+        &folder,
+        crate::runtime_entry::local_principal(harw_types::IngressSurface::Mcp),
+    );
+    let (config, _) = harw_runtime::load_config(&spec).ok()?;
+    let plan_config = crate::plan_tool_config_from_section(&config.harness.tools.plan).ok()?;
+    let plan_services =
+        crate::build_plan_home_services(&plan_config, &memory.context.project_home, &folder)
+            .ok()?;
+    let context = JobWorkerContext {
+        // The transcript store finds the part through the session's binding.
+        transcript_root: crate::runtime_entry::profile_sessions_root(&place.home).ok()?,
+        configured_submitters: Arc::clone(&source.configured_submitters),
+        runtime_root: Some(JobRuntimeRoot {
+            home: place.home.clone(),
+            cwd: folder.clone(),
+        }),
+        knowledge: harw_runtime::knowledge_store(&memory.context).map(Arc::new),
+        verify_runner: crate::verify_sandbox::build(&place.home, &folder),
+    };
+    Some(OpenPart {
+        part: part.clone(),
+        folder,
+        services: WorkerServices {
+            store: Arc::new(JobStore::new(&layout.root)),
+            executions: Arc::new(JobExecutionRegistry::new()),
+            plan_services,
+            context: Arc::new(context),
+            ..base.clone()
+        },
+        memory,
+    })
+}
+
+// Whether a job in a part may still run there. The worker checked the part
+// before it polled, but a job can be claimed long after. `None` for a ledger
+// outside every part, and for one without a home, which runs nothing.
+fn part_refusal(jobs: &JobStore, context: &JobWorkerContext) -> Option<String> {
+    let root = context.runtime_root.as_ref()?;
+    let refused = || Some(PART_UNAVAILABLE.to_owned());
+    let memory = match ledger_memory(&root.home, &root.cwd, jobs) {
+        Ok(LedgerMemory::Profile) => return None,
+        Ok(LedgerMemory::Part(memory)) => memory,
+        Err(reason) => return Some(reason),
+    };
+    let sessions = crate::runtime_entry::profile_sessions_root(&root.home);
+    if !sessions.is_ok_and(|sessions| sessions == context.transcript_root) {
+        return refused();
+    }
+    let knowledge = context.knowledge.as_deref();
+    if knowledge.is_some_and(|store| !harw_runtime::knowledge_matches(&memory.context, store)) {
+        return refused();
+    }
+    None
+}
+
+// The reason of an outcome leaves the machine through `harw_job_status`; it
+// must not name a part.
+fn withhold_part_in(jobs: &JobStore, outcome: JobOutcome) -> JobOutcome {
+    match outcome {
+        JobOutcome::Succeeded { result } => JobOutcome::Succeeded { result },
+        JobOutcome::Failed { reason } => JobOutcome::Failed {
+            reason: withhold_part(jobs, reason),
+        },
+        JobOutcome::Cancelled { reason } => JobOutcome::Cancelled {
+            reason: withhold_part(jobs, reason),
+        },
+        JobOutcome::Blocked { reason } => JobOutcome::Blocked {
+            reason: withhold_part(jobs, reason),
+        },
+    }
 }
 
 // Kinds this worker knows how to execute. Every other kind belongs to another
@@ -928,8 +1653,17 @@ fn is_supported_kind(kind: &JobKind) -> bool {
                 || name == harw_ops::memory_job::MEMORY_MAINTENANCE_JOB_KIND
                 || name == harw_ops::retention_job::RETENTION_SWEEP_JOB_KIND
                 || name == harw_ops::learning_job::LEARNING_EXTRACT_JOB_KIND
+                || name == RELEASED_SOURCE_JOB_KIND
         }
     }
+}
+
+// Kinds whose execution assembles a runtime; the others work on their ledger
+// and its stores alone.
+fn needs_assembly(kind: &JobKind) -> bool {
+    !(memory_job::is_memory_kind(kind)
+        || retention_job::is_retention_kind(kind)
+        || learning_job::is_learning_kind(kind))
 }
 
 // True only for the plan-node discriminator.
@@ -949,6 +1683,32 @@ fn is_telegram_work_kind(kind: &JobKind) -> bool {
 // Claim dispatch
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// Grund für Arbeit mit freigegebenen Quellen, deren Umhüllung oder Inhalt
+/// dieser Worker nicht ausführen kann. Fester Text ohne Payload-Inhalte.
+const MALFORMED_RELEASED_WORK: &str = "released source work is malformed or unreadable";
+
+// The kind a claimed job runs as. Only the two kinds that recheck their
+// released sources may come out of an envelope; anything else must not fall
+// through to the prompt path.
+fn claimed_kind(jobs: &JobStore, claim: &JobClaim) -> Result<JobKind, &'static str> {
+    if !is_released_source_kind(&claim.job.kind) {
+        return Ok(claim.job.kind.clone());
+    }
+    let stored = jobs
+        .get(&claim.job.id)
+        .map_err(|_| MALFORMED_RELEASED_WORK)?;
+    let (work, released) = effective_job(&stored).map_err(|_| MALFORMED_RELEASED_WORK)?;
+    let kind = &work.job.kind;
+    if released.is_some()
+        && (intent_cycle_job::is_intent_cycle_kind(kind)
+            || work_driver_job::is_work_driver_kind(kind))
+    {
+        Ok(kind.clone())
+    } else {
+        Err(MALFORMED_RELEASED_WORK)
+    }
+}
+
 // Der Dispatcher reicht jeden Dienst aus dem `ClaimTask` an genau einen
 // Ausführungspfad weiter.
 async fn execute_claim(task: ClaimTask) -> JobOutcome {
@@ -961,7 +1721,31 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
         control,
         context,
         kanban,
+        driver_model_route,
     } = task;
+    // Only a ledger in a part is checked: the profile's jobs keep their path.
+    if is_part_ledger(&job_store) {
+        let jobs = Arc::clone(&job_store);
+        let checked = Arc::clone(&context);
+        let refusal = tokio::task::spawn_blocking(move || part_refusal(&jobs, &checked))
+            .await
+            .unwrap_or_else(|_| Some(PART_UNAVAILABLE.to_owned()));
+        if let Some(reason) = refusal {
+            tracing::warn!("job_worker.project_part_refused");
+            control.signal_completion();
+            return JobOutcome::Blocked { reason };
+        }
+    }
+    let kind = match claimed_kind(&job_store, &claim) {
+        Ok(kind) => kind,
+        Err(reason) => {
+            control.signal_completion();
+            return JobOutcome::Failed {
+                reason: reason.to_owned(),
+            };
+        }
+    };
+    let ledger = Arc::clone(&job_store);
     let outcome = if let Some(gate) = kanban {
         kanban_card::execute_kanban_claim(
             claim,
@@ -972,13 +1756,13 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             &context,
         )
         .await
-    } else if memory_job::is_memory_kind(&claim.job.kind) {
+    } else if memory_job::is_memory_kind(&kind) {
         memory_job::execute_memory_maintenance_claim(claim, input, job_store, Arc::clone(&control))
             .await
-    } else if retention_job::is_retention_kind(&claim.job.kind) {
+    } else if retention_job::is_retention_kind(&kind) {
         retention_job::execute_retention_sweep_claim(claim, input, job_store, Arc::clone(&control))
             .await
-    } else if learning_job::is_learning_kind(&claim.job.kind) {
+    } else if learning_job::is_learning_kind(&kind) {
         learning_job::execute_learning_extract_claim(
             claim,
             input,
@@ -987,7 +1771,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             Arc::clone(&control),
         )
         .await
-    } else if intent_cycle_job::is_intent_cycle_kind(&claim.job.kind) {
+    } else if intent_cycle_job::is_intent_cycle_kind(&kind) {
         intent_cycle_job::execute_intent_cycle_claim(
             claim,
             input,
@@ -997,7 +1781,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             &context,
         )
         .await
-    } else if work_driver_job::is_work_driver_kind(&claim.job.kind) {
+    } else if work_driver_job::is_work_driver_kind(&kind) {
         work_driver_job::execute_work_driver_claim(
             claim,
             input,
@@ -1006,9 +1790,10 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             plan_services,
             Arc::clone(&control),
             &context,
+            driver_model_route,
         )
         .await
-    } else if is_plan_node_kind(&claim.job.kind) {
+    } else if is_plan_node_kind(&kind) {
         execute_plan_node_claim(
             claim,
             input,
@@ -1019,7 +1804,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             &context,
         )
         .await
-    } else if is_telegram_work_kind(&claim.job.kind) {
+    } else if is_telegram_work_kind(&kind) {
         execute_telegram_work_claim(
             claim,
             input,
@@ -1041,7 +1826,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
         .await
     };
     control.signal_completion();
-    outcome
+    withhold_part_in(&ledger, outcome)
 }
 
 // The historical path: a trusted prompt string, no tools, no permissions —
@@ -1085,6 +1870,29 @@ async fn execute_prompt_claim(
             };
         }
     };
+
+    // A native attempt is never an ordinary prompt, even on an unsupported
+    // build, malformed input, missing operator grant or lost receipt.
+    if input.get("embedded_worker").is_some() {
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        if claim.job.kind == JobKind::Worker
+            && context.runtime_root.is_some()
+            // The native worker keeps its journal and receipts in the profile.
+            && !is_part_ledger(&job_store)
+        {
+            return native_worker::execute(
+                claim,
+                &input,
+                job_store,
+                &submitter_id,
+                control.cancellation(),
+            )
+            .await;
+        }
+        return JobOutcome::Failed {
+            reason: "native worker owner unavailable".to_owned(),
+        };
+    }
 
     let prompt = match prompt_from_input(&input) {
         Ok(prompt) => prompt,
@@ -1261,6 +2069,48 @@ async fn run_prompt_turn(
         ledger: Arc::clone(&ledger),
     });
 
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let mount_started = tokio::time::Instant::now();
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let child_info = if claim.job.kind == JobKind::Worker {
+        let grant =
+            child_info_sender::mount(&claim, Arc::clone(&job_store), control.cancellation());
+        match tokio::time::timeout(wall.duration, grant).await {
+            Ok(Ok(sender)) => sender,
+            Ok(Err(())) => {
+                return ledger
+                    .finish(JobOutcome::Blocked {
+                        reason: "independent Internal worker enrollment unavailable".into(),
+                    })
+                    .await;
+            }
+            Err(_) => {
+                return ledger
+                    .finish(JobOutcome::Failed {
+                        reason: wall.reason,
+                    })
+                    .await;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let wall = PromptWallAllowance {
+        duration: wall.duration.saturating_sub(mount_started.elapsed()),
+        reason: wall.reason,
+    };
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if wall.duration.is_zero() {
+        return ledger
+            .finish(JobOutcome::Failed {
+                reason: wall.reason,
+            })
+            .await;
+    }
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    let turn_started = tokio::time::Instant::now();
+
     let assembled = assemble_job_turn(
         JobAssemblyInputs {
             entry: JobEntry::Prompt,
@@ -1319,7 +2169,17 @@ async fn run_prompt_turn(
         }
     };
     // Letzter Stand vor dem Festschreiben des Ausgangs durch den Runner.
-    ledger.finish(outcome).await
+    let outcome = ledger.finish(outcome).await;
+    #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+    if let Some(sender) = child_info {
+        sender
+            .publish_completed(
+                &outcome,
+                wall.duration.saturating_sub(turn_started.elapsed()),
+            )
+            .await;
+    }
+    outcome
 }
 
 /// Sicherheitsabstand zwischen dem Ende des Wanduhr-Fensters eines Prompt-Jobs
@@ -1377,7 +2237,11 @@ fn check_prompt_claim_scope(
 // diesem Worker und genau diesem Job, Tenant und Workspace sind gültige
 // Kennungen.
 fn check_claim_fence(claim: &JobClaim) -> Result<(), String> {
-    if claim.lease.holder != WORKER_ID {
+    check_claim_fence_for(claim, WORKER_ID)
+}
+
+fn check_claim_fence_for(claim: &JobClaim, expected_worker: &str) -> Result<(), String> {
+    if claim.lease.holder != expected_worker {
         return Err("scope: the job lease is held by another worker".to_owned());
     }
     if claim.lease.work_id != claim.job.id || claim.token.work_id != claim.job.id {
@@ -1963,16 +2827,17 @@ fn clean_up_after_record(
         return (false, false);
     }
     let cleaned = under_live_lease(store, token, &LeaseAccess::Free, || {
-        let cleared = clear && clear_reservation(markers, token);
-        let unbooked = plan.booking_marked && remove_booking(markers, token, stored);
+        let cleared = clear && clear_reservation(store, markers, token);
+        let unbooked = plan.booking_marked && remove_booking(store, markers, token, stored);
         (cleared, unbooked)
     });
     match cleaned {
         Ok(cleaned) => cleaned,
         Err(refusal) => {
+            let refusal = withhold_part(store, format!("{refusal:?}"));
             tracing::warn!(
                 work_id = %token.work_id.as_str(),
-                refusal = ?refusal,
+                refusal = %refusal,
                 "usage recorded, but the job lease could not be held to clean up the reservation"
             );
             (false, false)
@@ -1986,12 +2851,14 @@ fn clean_up_after_record(
 // Claim erkennt die Reservierung als verbucht und entfernt sie selbst.
 // Blockierend.
 fn clear_reservation(
+    store: &JobStore,
     markers: &usage_marker::UsageMarkerStore,
     token: &harw_job_runtime::LeaseToken,
 ) -> bool {
     match markers.remove_in_flight(token.work_id.as_str(), token.epoch) {
         Ok(()) => true,
         Err(error) => {
+            let error = withhold_part(store, error);
             tracing::warn!(
                 work_id = %token.work_id.as_str(),
                 error = %error,
@@ -2006,6 +2873,7 @@ fn clear_reservation(
 // abdeckt; der Aufrufer hält die Lease. `true`, wenn keiner mehr liegt.
 // Blockierend.
 fn remove_booking(
+    store: &JobStore,
     markers: &usage_marker::UsageMarkerStore,
     token: &harw_job_runtime::LeaseToken,
     stored: &harw_job_runtime::BudgetUsage,
@@ -2014,6 +2882,7 @@ fn remove_booking(
         Ok(None) => true,
         Ok(Some(_uncovered)) => false,
         Err(error) => {
+            let error = withhold_part(store, error);
             tracing::warn!(
                 work_id = %token.work_id.as_str(),
                 error = %error,
@@ -2025,8 +2894,11 @@ fn remove_booking(
 }
 
 // Grund eines `Failed`-Ausgangs wegen nicht verbuchter Usage; wie jeder
-// Ausgangsgrund auf die erste Zeile und `MAX_REASON_BYTES` begrenzt.
-fn unresolved_usage_reason(detail: &str) -> String {
+// Ausgangsgrund auf die erste Zeile und `MAX_REASON_BYTES` begrenzt. Ein Detail
+// aus dem Speicher von `store` wird vor dem Kürzen auf den Namen eines Teils
+// geprüft.
+fn unresolved_usage_reason(store: &JobStore, detail: &str) -> String {
+    let detail = withhold_part(store, detail);
     sanitize_failure(&format!("{USAGE_UNRESOLVED_PREFIX}{detail}"))
 }
 
@@ -2090,14 +2962,15 @@ pub(super) fn settle_unresolved_usage(
     let work_id = claim.job.id.as_str();
     let marked = markers
         .read(work_id)
-        .map_err(|detail| unresolved_usage_reason(&detail))?;
+        .map_err(|detail| unresolved_usage_reason(store, &detail))?;
     let settled = match &marked {
         Some(marker) => {
             let merged = usage_marker::UsageMarkerStore::merged(&marker.usage, &claim.job.usage);
             record_usage_retrying(store, &claim.token, &merged).map_err(|error| {
-                unresolved_usage_reason(&format!(
-                    "the unresolved usage could not be recorded: {error}"
-                ))
+                unresolved_usage_reason(
+                    store,
+                    &format!("the unresolved usage could not be recorded: {error}"),
+                )
             })?
         }
         None => claim.job.usage.clone(),
@@ -2106,34 +2979,59 @@ pub(super) fn settle_unresolved_usage(
     // entfernen; seit dem Claim legt kein älterer Schreiber mehr eine an.
     let reserved = markers
         .read_in_flight(work_id)
-        .map_err(|detail| unresolved_usage_reason(&detail))?
+        .map_err(|detail| unresolved_usage_reason(store, &detail))?
         .is_some();
     if marked.is_none() && !reserved {
         return Ok(settled);
     }
     let held = under_live_lease(store, &claim.token, &LeaseAccess::Free, || {
         let settled = if marked.is_some() {
-            fold_remaining_marker(&markers, work_id, settled)
+            fold_remaining_marker(store, &markers, work_id, settled)
         } else {
             settled
         };
-        settle_in_flight_reservation(&markers, claim, &settled).map(|()| settled)
+        settle_in_flight_reservation(store, &markers, claim, &settled).map(|()| settled)
     });
     match held {
         Ok(result) => result,
         Err(LeaseRefusal::Lost) => Err(unresolved_usage_reason(
+            store,
             "the job lease was lost during the settlement",
         )),
-        Err(LeaseRefusal::Unavailable(reason)) => Err(unresolved_usage_reason(&format!(
-            "the job lease could not be held for the settlement: {reason}"
-        ))),
+        Err(LeaseRefusal::Unavailable(reason)) => Err(unresolved_usage_reason(
+            store,
+            &format!("the job lease could not be held for the settlement: {reason}"),
+        )),
     }
+}
+
+/// Bewiesener Token-Stand eines Jobs über alle Versuche, nur lesend.
+///
+/// # Returns
+/// `None`, wenn Job, Marker oder Rundenreservierung nicht lesbar sind oder
+/// eine Runde nie verbucht wurde: unbekannt ist nicht null. Der Marker wird
+/// vor dem Job gelesen, weil er erst nach dessen Festschreiben verschwindet.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn measured_tokens(store: &JobStore, work: &WorkId) -> Option<u64> {
+    let markers = usage_marker::UsageMarkerStore::in_job_root(store.root());
+    let marked = markers.read(work.as_str()).ok()?;
+    let reserved = markers.read_in_flight(work.as_str()).ok()?;
+    let stored = store.get(work).ok()?.job.usage;
+    let usage = match marked {
+        Some(marker) => usage_marker::UsageMarkerStore::merged(&marker.usage, &stored),
+        None => stored,
+    };
+    if reserved.is_some_and(|round| !round.superseded_by(&usage)) {
+        return None;
+    }
+    Some(usage.tokens)
 }
 
 // Entfernt den eben verrechneten Marker, soweit `settled` ihn abdeckt; ein
 // seither (ohne Job-Sperre) gewachsener Marker bleibt liegen und geht in den
 // gelieferten Stand ein. Der Aufrufer hält die Lease. Blockierend.
 fn fold_remaining_marker(
+    store: &JobStore,
     markers: &usage_marker::UsageMarkerStore,
     work_id: &str,
     settled: harw_job_runtime::BudgetUsage,
@@ -2145,6 +3043,7 @@ fn fold_remaining_marker(
             usage_marker::UsageMarkerStore::merged(&remaining, &settled)
         }
         Err(error) => {
+            let error = withhold_part(store, error);
             tracing::warn!(work_id = %work_id, error = %error, "settled usage marker could not be removed");
             settled
         }
@@ -2155,6 +3054,7 @@ fn fold_remaining_marker(
 // Usage `settled` (siehe `settle_unresolved_usage`); der Aufrufer hält die
 // Lease des Claims. Blockierend.
 fn settle_in_flight_reservation(
+    store: &JobStore,
     markers: &usage_marker::UsageMarkerStore,
     claim: &JobClaim,
     settled: &harw_job_runtime::BudgetUsage,
@@ -2163,7 +3063,7 @@ fn settle_in_flight_reservation(
     let reservation = match markers.read_in_flight(work_id) {
         Ok(Some(reservation)) => reservation,
         Ok(None) => return Ok(()),
-        Err(detail) => return Err(unresolved_usage_reason(&detail)),
+        Err(detail) => return Err(unresolved_usage_reason(store, &detail)),
     };
     if reservation.epoch >= claim.token.epoch {
         return Ok(());
@@ -2187,9 +3087,10 @@ fn settle_in_flight_reservation(
                 reservation.epoch, reservation.usage_before.tokens
             )
         };
-        return Err(unresolved_usage_reason(&detail));
+        return Err(unresolved_usage_reason(store, &detail));
     }
     if let Err(error) = markers.remove_in_flight(work_id, reservation.epoch) {
+        let error = withhold_part(store, error);
         tracing::warn!(work_id = %work_id, error = %error, "recorded in-flight usage reservation could not be removed");
     }
     Ok(())
@@ -2206,6 +3107,7 @@ pub(super) async fn settle_claim_usage(
     store: &Arc<JobStore>,
     claim: &mut JobClaim,
 ) -> Result<(), String> {
+    let ledger = Arc::clone(store);
     let store = Arc::clone(store);
     let snapshot = claim.clone();
     let joined =
@@ -2216,9 +3118,10 @@ pub(super) async fn settle_claim_usage(
             Ok(())
         }
         Ok(Err(reason)) => Err(reason),
-        Err(error) => Err(unresolved_usage_reason(&format!(
-            "the settlement task failed: {error}"
-        ))),
+        Err(error) => Err(unresolved_usage_reason(
+            &ledger,
+            &format!("the settlement task failed: {error}"),
+        )),
     }
 }
 
@@ -2445,6 +3348,8 @@ impl PromptTokenLedger {
                 Err(UsageFlushError::LeaseLost)
             }
             UsageWrite::Failed { reason, marker } => {
+                let reason = withhold_part(&sink.store, reason);
+                let marker = marker.map_err(|error| withhold_part(&sink.store, error));
                 let reason = match marker {
                     Ok(()) => {
                         tracing::error!(
@@ -2468,6 +3373,7 @@ impl PromptTokenLedger {
                 Err(UsageFlushError::NotRecorded(reason))
             }
             UsageWrite::Unreserved { reason } => {
+                let reason = withhold_part(&sink.store, reason);
                 tracing::error!(
                     work_id = %work_id,
                     reason = %reason,
@@ -2525,6 +3431,7 @@ impl PromptTokenLedger {
             Ok(Err(LeaseRefusal::Unavailable(reason))) => reason,
             Err(join) => format!("lease hold task failed: {join}"),
         };
+        let detail = withhold_part(&sink.store, detail);
         tracing::error!(
             work_id = %sink.token.work_id.as_str(),
             error = %detail,
@@ -2674,6 +3581,7 @@ impl PromptTokenLedger {
             Ok(Ok(Err(error))) => error,
             Err(join) => format!("usage reservation task failed: {join}"),
         };
+        let detail = withhold_part(&sink.store, detail);
         tracing::error!(
             work_id = %sink.token.work_id.as_str(),
             error = %detail,
@@ -2920,6 +3828,16 @@ impl ModelProvider for BudgetedModelProvider {
                 .reserve_round()
                 .await
                 .map_err(harw_core::ModelError::RequestFailed)?;
+            // Reservation may have waited for a lease. Reject a stale projection
+            // while dropping the reservation still releases the unspent budget.
+            harw_core::model::check_model_context_freshness()?;
+            if request
+                .cancel
+                .as_ref()
+                .is_some_and(harw_core::cancel::CancelToken::is_cancelled)
+            {
+                return Err(harw_core::ModelError::Cancelled);
+            }
             // Ab dem Aufruf beweist kein Fehler und kein Abbruch mehr, dass
             // nichts ausgegeben wurde (Review P1 4394111159): wird dieses
             // Future ab jetzt verworfen (Timeout, Abbruch), bleibt die Runde
@@ -3060,20 +3978,24 @@ async fn execute_plan_node_claim(
             return JobOutcome::Blocked { reason };
         }
     };
-    if let Err(error) = PlanJobBridge::validate_execution_binding(
+    let binding_revision = match PlanJobBridge::execution_binding_revision(
         services.plan(),
         &payload.plan_id,
         &payload.task_id,
         &work_id,
         payload.assignment_attempt,
     ) {
-        return JobOutcome::Blocked {
-            reason: format!("plan-node admission binding rejected before execution: {error}"),
-        };
-    }
+        Ok(revision) => revision,
+        Err(error) => {
+            return JobOutcome::Blocked {
+                reason: format!("plan-node admission binding rejected before execution: {error}"),
+            };
+        }
+    };
     let kind = match node_kind(services.plan(), &payload.task_id) {
         Ok(kind) => kind,
         Err(reason) => {
+            let reason = withhold_part(&job_store, reason);
             tracing::error!(
                 task = %payload.task_id,
                 work_id = %work_id,
@@ -3184,7 +4106,10 @@ async fn execute_plan_node_claim(
     let (entry, narrowing) = plan_node_narrowing(&payload, kind, &sandbox);
     let profile = narrowing.registry_profile;
     let may_write = sandbox.permissions().contains(Permission::WriteWorkspace);
-    let assembled = assemble_job_turn(
+    let dependencies =
+        dependency_context::for_claim(&claim, &payload, binding_revision, &services, &job_store)
+            .map(|source| Arc::new(source) as Arc<dyn AssemblyContributor>);
+    let assembled = assemble_job_turn_with(
         JobAssemblyInputs {
             entry,
             home: &runtime_root.home,
@@ -3201,6 +4126,7 @@ async fn execute_plan_node_claim(
         // sandbox to the derived workspace root (R0-F); this check only fires
         // on a genuine deviation.
         Some(&sandbox),
+        dependencies.into_iter().collect(),
     );
     let (setup, model) = match assembled {
         Ok(assembled) => assembled,
@@ -3363,7 +4289,11 @@ struct TurnSetup {
 // The durable session id of a job: `durable-job-<work id>`. The same id is the
 // assembly's registered root and the key of the job transcript.
 fn durable_session_id(claim: &JobClaim) -> SessionId {
-    SessionId::from_str(format!("durable-job-{}", claim.job.id.as_str()))
+    durable_job_session_id(&claim.job.id)
+}
+
+fn durable_job_session_id(work_id: &harw_types::WorkId) -> SessionId {
+    SessionId::from_str(format!("durable-job-{}", work_id.as_str()))
 }
 
 // The durable transcript store of all job sessions below `transcript_root`.
@@ -3403,10 +4333,8 @@ fn assemble_job_turn(
 
 // `assemble_job_turn` plus extra `AssemblyContributor`s for exactly this
 // turn. The WorkDriver worker uses it to add `work_driver.report` (R18 D-E)
-// to its own turns only. Without contributors the assembly goes through
-// `runtime_jobs::job_assembly` unchanged; with contributors through
-// `job_assembly_with_contributors`, the same builder chain plus
-// `.contributor(..)`. A contributor adds tools, never rights
+// to its own turns only. Both go through `runtime_jobs::job_assembly_with`, the
+// one builder chain of all jobs. A contributor adds tools, never rights
 // (`harw_runtime::contributors`).
 fn assemble_job_turn_with(
     inputs: JobAssemblyInputs<'_>,
@@ -3416,16 +4344,12 @@ fn assemble_job_turn_with(
 ) -> Result<(TurnSetup, Arc<dyn ModelProvider>), String> {
     let session_id = inputs.session_id.clone();
     let state_store = Arc::clone(&inputs.state_store);
+    let ledger = Arc::clone(&inputs.job_store);
     // Jobs intentionally never read `uia_provider`/`uia_model`: those pin the
     // interactive TUI's root session only (see `chat::apply_uia_model_pin`),
-    // and `job_assembly` below reads the real `default_provider`/
+    // and `job_assembly_with` below reads the real `default_provider`/
     // `default_model` unmodified.
-    let assembled = if contributors.is_empty() {
-        job_assembly(inputs)
-    } else {
-        job_assembly_with_contributors(inputs, contributors)
-    };
-    let assembly: RuntimeAssembly = assembled.map_err(|error| {
+    let assembly: RuntimeAssembly = job_assembly_with(inputs, contributors).map_err(|error| {
         tracing::error!(
             job_id = %session_id.as_str(),
             error = %error,
@@ -3443,6 +4367,7 @@ fn assemble_job_turn_with(
     let root = assembly
         .new_root_session(session_id.clone(), event_tx, turn_tx, None)
         .map_err(|error| {
+            let error = withhold_part(&ledger, error);
             tracing::error!(
                 job_id = %session_id.as_str(),
                 error = %error,
@@ -3458,44 +4383,6 @@ fn assemble_job_turn_with(
         },
         model,
     ))
-}
-
-// Mirror of `runtime_jobs::job_assembly` with extra contributors: same spec,
-// stores, model and narrowing, then each contributor in order. Kept next to
-// its only caller; if `JobAssemblyInputs` ever carries contributors itself,
-// this collapses into `job_assembly`.
-fn job_assembly_with_contributors(
-    inputs: JobAssemblyInputs<'_>,
-    contributors: Vec<Arc<dyn AssemblyContributor>>,
-) -> Result<RuntimeAssembly, String> {
-    let JobAssemblyInputs {
-        entry,
-        home,
-        cwd,
-        principal,
-        session_id,
-        state_store,
-        job_store,
-        model,
-        narrowing,
-    } = inputs;
-    let spec = crate::runtime_entry::runtime_spec(entry.entry_kind(), home, cwd, principal);
-    let stores = harw_runtime::RuntimeStores {
-        state_store,
-        job_store: Some(job_store),
-        approval_store: None,
-    };
-    let mut builder = RuntimeAssembly::builder(spec)
-        .model(harw_runtime::ModelSource::Override(model))
-        .stores(stores)
-        .root_session_id(session_id);
-    if let Some(narrowing) = narrowing {
-        builder = builder.narrowing(narrowing);
-    }
-    for contributor in contributors {
-        builder = builder.contributor(contributor);
-    }
-    builder.build().map_err(|error| error.to_string())
 }
 
 // Führt einen Job-Turn aus. `tool_meter` (Review P1-b zu #151) sitzt am
@@ -4240,6 +5127,7 @@ fn admit_newly_ready_nodes(
         PlanNodePayload::parse(&record.input).map(|_| ())
     });
     if let Err(error) = allowed {
+        let error = withhold_part(&admission.job_store, error);
         tracing::error!(work_id = %work_id, error = %error, "legacy plan follow-up refused");
         return;
     }
@@ -4269,6 +5157,7 @@ fn admit_newly_ready_nodes(
             tracing::debug!(work_id = %work_id, "no further plan node became ready");
         }
         Err(error) => {
+            let error = withhold_part(&admission.job_store, error);
             tracing::error!(
                 work_id = %work_id,
                 error = %error,
@@ -4314,6 +5203,7 @@ fn report_plan_node_failure(
         reason,
         services.actor(),
     ) {
+        let error = withhold_part(&claim.jobs, error);
         tracing::error!(
             task = %task,
             work_id = %claim.token.work_id,
@@ -4359,6 +5249,7 @@ fn report_plan_node_outcome(
                     JobOutcome::Succeeded { result }
                 }
                 Err(error) => {
+                    let error = withhold_part(&claim.jobs, error);
                     tracing::error!(
                         task = %task,
                         work_id = %claim.token.work_id,
@@ -4367,7 +5258,7 @@ fn report_plan_node_outcome(
                     );
                     let reason = format!(
                         "job succeeded but the plan node could not be completed: {}",
-                        sanitize_failure(&error.to_string())
+                        sanitize_failure(&error)
                     );
                     report_plan_node_failure(services, task, claim, assignment_attempt, &reason);
                     JobOutcome::Failed { reason }
@@ -4560,6 +5451,8 @@ fn plan_node_summary(result: &serde_json::Value) -> String {
 
 /// Per-claim cancellation control registered under the exact fenced lease.
 struct WorkerExecutionControl {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    personal_success: Arc<crate::personal_uia_cycle::execution::SuccessGuard>,
     cancelled: watch::Sender<bool>,
     cancellation: watch::Receiver<bool>,
     completed: watch::Sender<bool>,
@@ -4572,6 +5465,8 @@ impl WorkerExecutionControl {
         let (cancelled, cancellation) = watch::channel(false);
         let (completed, completion) = watch::channel(false);
         Arc::new(Self {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            personal_success: Arc::default(),
             cancelled,
             cancellation,
             completed,
@@ -4622,6 +5517,7 @@ impl ExecutionControl for WorkerExecutionControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_jobs::job_assembly;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_authority::{WorkspaceRegistration, WorkspaceRegistry};
     use harw_core::{EchoModelProvider, JobExecutionRegistry, RecordingModelProvider};
@@ -4800,6 +5696,52 @@ mod tests {
             "etwas-anderes".to_owned()
         )));
         assert!(!is_supported_kind(&JobKind::Custom(String::new())));
+        let released = JobKind::Custom(RELEASED_SOURCE_JOB_KIND.to_owned());
+        assert!(is_supported_kind(&released));
+        assert!(needs_assembly(&released));
+        // `harw_job_runtime::lanes::profile` führt dasselbe Literal.
+        assert_eq!(RELEASED_SOURCE_JOB_KIND, "released_source_work");
+    }
+
+    /// Eine Umhüllung, die nicht gelesen werden kann, ist weder ein Prompt noch
+    /// ein gewöhnlicher Job.
+    #[tokio::test]
+    async fn malformed_released_work_stays_ready_and_fails_once_claimed() -> TestResult {
+        let temp = temp_dir()?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        let record = ready_record_of_kind(
+            "released-bad",
+            JobKind::Custom(RELEASED_SOURCE_JOB_KIND.to_owned()),
+            serde_json::json!({"prompt": "must not run as an ordinary prompt"}),
+        )?;
+        admit(&store, &record)?;
+        let provider = Arc::new(RecordingModelProvider::new());
+        let services = WorkerServices::new(
+            Arc::clone(&store),
+            Arc::new(JobExecutionRegistry::new()),
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            None,
+            job_context(temp.path())?,
+        );
+
+        let mut lane = WorkDriverLane::new(1);
+        assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+        assert_eq!(lane.drain().await, 0);
+        assert_eq!(store.get(&record.job.id).map_err(ctx("ready job"))?, record);
+
+        assert!(
+            services
+                .run_one(record.job.id.clone(), record.input.clone(), None)
+                .await
+        );
+        assert_eq!(
+            completion_of(&store, "released-bad")?,
+            JobOutcome::Failed {
+                reason: MALFORMED_RELEASED_WORK.to_owned()
+            }
+        );
+        assert!(provider.recorded().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -5877,6 +6819,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_native_selection_never_enters_the_local_prompt_path() -> TestResult {
+        let temp = temp_dir()?;
+        let store = Arc::new(JobStore::new(temp.path()));
+        admit(
+            &store,
+            &ready_record(
+                "invalid-native",
+                serde_json::json!({
+                    "embedded_worker": null,
+                    "prompt": "must not run as an ordinary prompt"
+                }),
+            )?,
+        )?;
+        let provider = Arc::new(RecordingModelProvider::new());
+        run_job_worker_once(
+            store.clone(),
+            Arc::new(JobExecutionRegistry::new()),
+            provider.clone(),
+            None,
+            job_context(temp.path())?,
+        )
+        .await;
+        assert!(provider.recorded().is_empty());
+        assert!(matches!(
+            completion_of(&store, "invalid-native")?,
+            JobOutcome::Failed { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_run_job_worker_once_blocks_malformed_input_without_calling_model() -> TestResult {
         let temp = temp_dir()?;
         let store = Arc::new(JobStore::new(temp.path()));
@@ -6401,12 +7374,21 @@ mod tests {
                     std::fs::canonicalize(workspace_root).map_err(ctx("canonical root"))?,
                 ),
                 learning_root,
+                personal_execution: None,
             };
-            ready_record_of_kind(
+            let mut row = ready_record_of_kind(
                 id,
                 JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned()),
                 serde_json::to_value(input).map_err(ctx("input json"))?,
-            )
+            )?;
+            let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, workspace_root)
+                .map_err(ctx("operator workspace"))?;
+            row.scope = JobScope::new(
+                sandbox.workspace().tenant().clone(),
+                sandbox.workspace().workspace().clone(),
+                row.scope.submitter().clone(),
+            );
+            Ok(row)
         }
 
         #[tokio::test]
@@ -6573,18 +7555,88 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn cycle_eligibility_rejects_foreign_scope_root_owner_and_partial_launches() -> TestResult {
+            let temp = temp_dir()?;
+            let root = runtime_root_under(temp.path())?;
+            let store = JobStore::new(temp.path());
+            let cycle = cycle_record("local", MARKER_OBJECTIVE, &root.cwd, None)?;
+            admit(&store, &cycle)?;
+            let eligible = |row: &StoredJob| profile::may_serve(&store, Some(&root), row);
+            assert!(eligible(&cycle));
+            let mut foreign = cycle.clone();
+            foreign.scope = JobScope::new(
+                TenantId::from_str("foreign"),
+                cycle.scope.workspace().clone(),
+                cycle.scope.submitter().clone(),
+            );
+            assert!(!eligible(&foreign));
+            foreign.scope = JobScope::new(
+                cycle.scope.tenant().clone(),
+                WorkspaceId::from_str("foreign"),
+                cycle.scope.submitter().clone(),
+            );
+            assert!(!eligible(&foreign));
+            for (name, value) in [
+                ("workspace_root", serde_json::json!(temp.path())),
+                ("requested_by", serde_json::json!("another-owner")),
+                ("tenant", serde_json::json!("foreign")),
+                ("personal_execution", serde_json::Value::Null),
+            ] {
+                let mut row = cycle.clone();
+                row.input[name] = value;
+                assert!(!eligible(&row), "{name}");
+            }
+            harw_job_store::RecordStore::<StoredJob>::create_ambient(store.root())
+                .map_err(ctx("metadata"))?
+                .write_sidecar("personal-cycle-launches", cycle.job.id.as_str(), b"partial")
+                .map_err(ctx("partial launch"))?;
+            assert!(!eligible(&cycle));
+            assert_eq!(store.get(&cycle.job.id).map_err(ctx("unchanged"))?, cycle);
+            Ok(())
+        }
+
+        /// The memory of a cycle checks the owner of the part itself; a cycle
+        /// it would refuse is not claimed.
+        #[test]
+        fn a_cycle_of_a_part_is_only_served_if_its_memory_accepts_the_ledger() -> TestResult {
+            use harw_ops::memory_job::{JobMemory, JobMemoryError};
+
+            let world = crate::runtime_entry::memory_fixture::World::new()?;
+            let garden = world.isolated("garden")?;
+            let root = JobRuntimeRoot {
+                home: world.home.clone(),
+                cwd: garden.clone(),
+            };
+            let profile = crate::runtime_entry::profile_memory_context(&world.home, &garden)
+                .map_err(ctx("resolve project"))?;
+            harw_runtime::prepare_project_home(&profile).map_err(ctx("prepare part"))?;
+            let chat = world.memory(&garden)?;
+            for (memory, known) in [(&profile, true), (chat.context().as_ref(), false)] {
+                let layout = memory
+                    .memory
+                    .part_layout()
+                    .ok_or(TestError::Missing("isolated part"))?;
+                let jobs = JobStore::new(&layout.root);
+                let cycle = cycle_record("part-cycle", MARKER_OBJECTIVE, &garden, None)?;
+                admit(&jobs, &cycle)?;
+                let accepted = !matches!(
+                    JobMemory::open(&jobs, &root.home, &root.cwd, &cycle),
+                    Err(JobMemoryError::WrongLedger)
+                );
+                assert!(accepted || !known, "the profile owns its part");
+                assert_eq!(profile::may_serve(&jobs, Some(&root), &cycle), accepted);
+            }
+            Ok(())
+        }
+
         #[tokio::test]
         async fn malformed_cycle_input_fails_without_a_model_call() -> TestResult {
             let temp = temp_dir()?;
             let store = Arc::new(JobStore::new(&temp.path().join("jobs")));
-            admit(
-                &store,
-                &ready_record_of_kind(
-                    "cycle-bad",
-                    JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned()),
-                    serde_json::json!({"objective": "x"}),
-                )?,
-            )?;
+            let mut row = cycle_record("cycle-bad", MARKER_OBJECTIVE, temp.path(), None)?;
+            row.input = serde_json::json!({"objective": "x"});
+            admit(&store, &row)?;
             let provider = Arc::new(RecordingModelProvider::new());
             run_job_worker_once(
                 Arc::clone(&store),
@@ -6611,11 +7663,17 @@ mod tests {
         const WAIT: Duration = Duration::from_secs(10);
 
         fn driver_record(id: &str) -> TestResult<StoredJob> {
-            ready_record_of_kind(
+            let mut row = ready_record_of_kind(
                 id,
                 JobKind::Custom(harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND.to_owned()),
                 serde_json::json!({}),
-            )
+            )?;
+            row.scope = JobScope::new(
+                TenantId::from_str("tui"),
+                WorkspaceId::from_str("project"),
+                row.scope.submitter().clone(),
+            );
+            Ok(row)
         }
 
         fn state_of(store: &JobStore, id: &str) -> TestResult<JobState> {
@@ -6708,6 +7766,7 @@ mod tests {
                 plan_services: None,
                 context,
                 executor,
+                driver_model_route: WorkDriverModelRoute::Configured,
             };
             (
                 services,
@@ -6717,6 +7776,104 @@ mod tests {
                     release,
                 },
             )
+        }
+
+        #[tokio::test]
+        async fn work_driver_claim_requires_the_observed_input_and_live_launch() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            drivers.release.send_replace(true);
+
+            let mut observed = driver_record("old-row")?;
+            admit(&store, &observed)?;
+            observed.input["goal_id"] = serde_json::json!("different-goal");
+            assert!(!services.run_ready_driver(observed, None).await);
+            assert_eq!(state_of(&store, "old-row")?, JobState::Ready);
+
+            let id = format!("work-driver-{}", harw_types::ContentDigest::of(b"prepared"));
+            let mut missing = driver_record(&id)?;
+            missing.input["admitted_launch_digest"] =
+                serde_json::json!(harw_types::ContentDigest::of(b"lost launch"));
+            admit(&store, &missing)?;
+            assert!(!services.run_ready_driver(missing.clone(), None).await);
+            let unchanged = store
+                .get(&missing.job.id)
+                .map_err(ctx("job after refusal"))?;
+            assert_eq!(unchanged.lease_epoch, 0);
+            assert_eq!(unchanged.job.state, JobState::Ready);
+            assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_work_driver_poll_advances_past_unsupported_ready_jobs() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            for index in 0..JobListQuery::default().limit {
+                let record = ready_record_of_kind(
+                    &format!("a-unsupported-{index:04}"),
+                    JobKind::Custom("other-worker-only".to_owned()),
+                    serde_json::json!({}),
+                )?;
+                admit(&store, &record)?;
+            }
+            admit(&store, &driver_record("b-driver")?)?;
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            let mut lane = WorkDriverLane::new(MAX_CONCURRENT_WORK_DRIVER_RUNS);
+
+            let _ = poll_ready_jobs(&services, &mut lane).await;
+            assert_eq!(state_of(&store, "b-driver")?, JobState::Ready);
+            let _ = poll_ready_jobs(&services, &mut lane).await;
+            drivers.wait_started(1).await?;
+            assert_eq!(state_of(&store, "b-driver")?, JobState::Running);
+            assert_eq!(state_of(&store, "a-unsupported-0000")?, JobState::Ready);
+
+            drivers.release.send_replace(true);
+            let drained = tokio::time::timeout(WAIT, lane.drain())
+                .await
+                .map_err(ctx("driver run did not finish"))?;
+            assert_eq!(drained, 1);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn profile_admission_outage_keeps_driver_ready_but_allows_the_prompt() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            admit(&store, &driver_record("a-driver")?)?;
+            admit(
+                &store,
+                &ready_record("b-prompt", serde_json::json!({"prompt": "hello"}))?,
+            )?;
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            let mut lane = WorkDriverLane::new(MAX_CONCURRENT_WORK_DRIVER_RUNS);
+            lane.admission_available = false;
+            assert_eq!(poll_ready_jobs(&services, &mut lane).await, 1);
+            assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
+            assert_eq!(state_of(&store, "a-driver")?, JobState::Ready);
+            assert!(matches!(
+                completion_of(&store, "b-prompt")?,
+                JobOutcome::Succeeded { .. }
+            ));
+            assert!(executions.is_empty());
+            lane.admission_available = true;
+            assert_eq!(poll_ready_jobs(&services, &mut lane).await, 0);
+            drivers.wait_started(1).await?;
+            drivers.release.send_replace(true);
+            assert_eq!(
+                tokio::time::timeout(WAIT, lane.drain())
+                    .await
+                    .map_err(ctx("driver did not recover after admission resumed"))?,
+                1
+            );
+            Ok(())
         }
 
         #[tokio::test]
@@ -6881,7 +8038,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let worker = tokio::spawn(async move {
-                drive_worker_loop(&services, shutdown_rx, JobWorkerOptions::default()).await;
+                drive_worker_loop(&services, shutdown_rx, JobWorkerService::default()).await;
             });
             drivers.wait_started(1).await?;
             assert_eq!(state_of(&store, "driver")?, JobState::Running);
@@ -6898,6 +8055,446 @@ mod tests {
                 .map_err(ctx("get job"))?;
             assert!(stored.completion.is_none());
             Ok(())
+        }
+
+        mod project_parts {
+            use super::*;
+            use crate::runtime_entry::memory_fixture::{World, tree};
+            use crate::runtime_entry::profile_memory_context;
+
+            fn source(world: &World) -> PartSource {
+                PartSource {
+                    home: world.home.clone(),
+                    configured_submitters: operator_submitters(),
+                }
+            }
+
+            // Services of the profile ledger, as `harw serve` builds them, with
+            // the gated executor.
+            fn profile_services(world: &World) -> TestResult<(WorkerServices, GatedDrivers)> {
+                let profile = world.profile_dir();
+                let context = Arc::new(JobWorkerContext {
+                    transcript_root: profile.join("jobs/transcripts"),
+                    configured_submitters: operator_submitters(),
+                    runtime_root: Some(JobRuntimeRoot {
+                        home: world.home.clone(),
+                        cwd: world.folder("service")?,
+                    }),
+                    knowledge: None,
+                    verify_runner: None,
+                });
+                let store = Arc::new(JobStore::new(&profile));
+                let executions = Arc::new(JobExecutionRegistry::new());
+                Ok(gated_services(&store, &executions, context))
+            }
+
+            fn ledger_of(memory: &harw_home::ResolvedHomeContext) -> TestResult<Arc<JobStore>> {
+                let layout = memory
+                    .memory
+                    .part_layout()
+                    .ok_or(TestError::Missing("isolated part"))?;
+                Ok(Arc::new(JobStore::new(&layout.root)))
+            }
+
+            // The part the profile itself has in `folder`; its ledger appears
+            // with the first job.
+            fn profile_part(world: &World, folder: &Path) -> TestResult<Arc<JobStore>> {
+                let context =
+                    profile_memory_context(&world.home, folder).map_err(ctx("resolve project"))?;
+                harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+                ledger_of(&context)
+            }
+
+            fn part_id_of(jobs: &JobStore) -> TestResult<String> {
+                let part = jobs.root().parent().and_then(Path::file_name);
+                part.and_then(|part| part.to_str())
+                    .map(str::to_owned)
+                    .ok_or(TestError::Missing("part directory"))
+            }
+
+            fn scan(world: &World, base: &WorkerServices) -> PartScan {
+                scan_parts(&source(world), base, &BTreeMap::new(), &BTreeSet::new())
+            }
+
+            fn charged(in_use: usize) -> Vec<LaneStatus> {
+                vec![LaneStatus {
+                    lane: harw_job_runtime::lanes::LANE_WORK_DRIVER.to_owned(),
+                    limit: 1,
+                    in_use,
+                    available: 0,
+                }]
+            }
+
+            #[tokio::test]
+            async fn a_scan_opens_only_parts_with_a_ledger_and_creates_none() -> TestResult {
+                let world = World::new()?;
+                let (base, _drivers) = profile_services(&world)?;
+                let parts = world.profile_dir().join("project-parts");
+                assert!(scan(&world, &base).opened.is_empty());
+
+                let garden = world.isolated("garden")?;
+                let before = tree(&parts)?;
+                assert!(scan(&world, &base).opened.is_empty(), "no part yet");
+                assert_eq!(tree(&parts)?, before);
+
+                let jobs = profile_part(&world, &garden)?;
+                let before = tree(&parts)?;
+                assert!(scan(&world, &base).opened.is_empty(), "no ledger yet");
+                assert_eq!(tree(&parts)?, before);
+
+                admit(&jobs, &ready_record("job", serde_json::json!({}))?)?;
+                let found = scan(&world, &base);
+                assert!(found.readable && found.refused.is_empty());
+                let [open] = found.opened.as_slice() else {
+                    return Err(TestError::Missing("one open part"));
+                };
+                assert_eq!(open.services.store.root(), jobs.root());
+                let root = open
+                    .services
+                    .context
+                    .runtime_root
+                    .as_ref()
+                    .ok_or(TestError::Missing("runtime root"))?;
+                assert_eq!(root.cwd, garden);
+                assert_eq!(open.services.context.transcript_root, world.sessions()?);
+                assert!(!Arc::ptr_eq(&open.services.executions, &base.executions));
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn a_job_of_a_part_runs_in_its_project_and_leaves_the_profile_empty() -> TestResult
+            {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                admit(&jobs, &ready_record("job", serde_json::json!({}))?)?;
+                let (mut services, _drivers) = profile_services(&world)?;
+                let profile = Arc::clone(&services.store);
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                services.executor = {
+                    let seen = Arc::clone(&seen);
+                    Arc::new(move |task: ClaimTask| -> ClaimFuture {
+                        let seen = Arc::clone(&seen);
+                        Box::pin(async move {
+                            let cwd = task
+                                .context
+                                .runtime_root
+                                .as_ref()
+                                .map(|root| root.cwd.clone());
+                            if let Ok(mut seen) = seen.lock() {
+                                seen.push((cwd, task.job_store.root().to_path_buf()));
+                            }
+                            task.control.signal_completion();
+                            JobOutcome::Succeeded {
+                                result: serde_json::json!({}),
+                            }
+                        })
+                    })
+                };
+                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                let service = JobWorkerService {
+                    parts: Some(source(&world)),
+                    ..JobWorkerService::default()
+                };
+
+                let worker = tokio::spawn(async move {
+                    drive_worker_loop(&services, shutdown_rx, service).await;
+                });
+                tokio::time::timeout(WAIT, async {
+                    while !state_of(&jobs, "job").is_ok_and(|state| state == JobState::Completed) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(ctx("the job of the part did not run"))?;
+                shutdown_tx.send_replace(true);
+                tokio::time::timeout(WAIT, worker)
+                    .await
+                    .map_err(ctx("worker loop did not stop"))?
+                    .map_err(ctx("worker loop task"))?;
+
+                assert_eq!(state_of(&jobs, "job")?, JobState::Completed);
+                let seen = seen
+                    .lock()
+                    .map_err(|_| TestError::Missing("recorded claims"))?;
+                assert_eq!(*seen, vec![(Some(garden), jobs.root().to_path_buf())]);
+                let rows = profile
+                    .list(&JobListQuery::default())
+                    .map_err(ctx("list profile jobs"))?;
+                assert!(rows.jobs.is_empty());
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn a_deleted_part_is_closed_and_its_job_stays_ready() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                admit(&jobs, &ready_record("job", serde_json::json!({}))?)?;
+                let (services, _drivers) = profile_services(&world)?;
+                let (_shutdown_tx, shutdown) = watch::channel(false);
+                let mut lane = WorkDriverLane::new(1);
+                let mut parts = PartLanes::new(source(&world));
+                parts.refresh(&services, &mut lane, Vec::new()).await;
+                assert_eq!(parts.open.len(), 1);
+
+                let store = ProjectPartStore::new(project_parts_dir(&world.profile_dir()));
+                let part =
+                    harw_memory::PartId::parse(&part_id_of(&jobs)?).map_err(ctx("part id"))?;
+                let record = store
+                    .load(&part)
+                    .map_err(ctx("load part"))?
+                    .ok_or(TestError::Missing("part record"))?;
+                store
+                    .begin_delete(&part, record.project())
+                    .map_err(ctx("begin delete"))?;
+                parts.scanned = None;
+                parts.refresh(&services, &mut lane, Vec::new()).await;
+                parts.poll(&shutdown).await;
+
+                assert!(parts.open.is_empty());
+                assert!(lane.room.is_none());
+                assert_eq!(state_of(&jobs, "job")?, JobState::Ready);
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn a_damaged_registry_closes_every_part_and_runs_nothing_there() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                admit(&jobs, &ready_record("job", serde_json::json!({}))?)?;
+                let (services, _drivers) = profile_services(&world)?;
+                let (_shutdown_tx, shutdown) = watch::channel(false);
+                let mut lane = WorkDriverLane::new(1);
+                let mut parts = PartLanes::new(source(&world));
+                parts.refresh(&services, &mut lane, Vec::new()).await;
+                assert_eq!(parts.open.len(), 1);
+
+                world.damage_registry()?;
+                // Still open, but the check before the poll refuses it.
+                parts.poll(&shutdown).await;
+                assert_eq!(state_of(&jobs, "job")?, JobState::Ready);
+                parts.refresh(&services, &mut lane, Vec::new()).await;
+
+                assert!(parts.open.is_empty());
+                assert!(parts.unreadable);
+                assert_eq!(state_of(&jobs, "job")?, JobState::Ready);
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn profile_and_parts_share_one_lane_limit() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                admit(&jobs, &driver_record("in-part")?)?;
+                let (services, drivers) = profile_services(&world)?;
+                let (_shutdown_tx, shutdown) = watch::channel(false);
+                let mut lane = WorkDriverLane::new(1);
+                let mut parts = PartLanes::new(source(&world));
+
+                // Another process holds the only place in the profile ledger.
+                parts.refresh(&services, &mut lane, charged(1)).await;
+                parts.poll(&shutdown).await;
+                assert!(parts.open.values().all(|part| part.lane.runs.is_empty()));
+
+                // This worker holds it.
+                admit(&services.store, &driver_record("in-profile")?)?;
+                parts.refresh(&services, &mut lane, charged(0)).await;
+                poll_ready_jobs(&services, &mut lane).await;
+                parts.poll(&shutdown).await;
+                drivers.wait_started(1).await?;
+                assert!(parts.open.values().all(|part| part.lane.runs.is_empty()));
+                assert_eq!(state_of(&jobs, "in-part")?, JobState::Ready);
+
+                drivers.release.send_replace(true);
+                assert_eq!(lane.drain().await, 1);
+                parts.refresh(&services, &mut lane, charged(0)).await;
+                parts.poll(&shutdown).await;
+                for part in parts.open.values_mut() {
+                    assert_eq!(part.lane.drain().await, 1);
+                }
+                assert_eq!(state_of(&jobs, "in-part")?, JobState::Completed);
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn the_part_of_an_assistant_runs_its_prompt_job() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = ledger_of(world.memory(&garden)?.context())?;
+                assert_ne!(jobs.root(), profile_part(&world, &garden)?.root());
+                admit(
+                    &jobs,
+                    &ready_record("job", serde_json::json!({"prompt": "hello"}))?,
+                )?;
+                let (base, _drivers) = profile_services(&world)?;
+                let services = WorkerServices::new(
+                    base.store,
+                    base.executions,
+                    Arc::new(EchoModelProvider::new("part done")),
+                    None,
+                    base.context,
+                );
+                let (_shutdown_tx, shutdown) = watch::channel(false);
+                let mut lane = WorkDriverLane::new(1);
+                let mut parts = PartLanes::new(source(&world));
+
+                parts.refresh(&services, &mut lane, Vec::new()).await;
+                parts.poll(&shutdown).await;
+
+                assert_eq!(parts.open.len(), 1, "the owner of the part was found");
+                let JobOutcome::Succeeded { result } = completion_of(&jobs, "job")? else {
+                    return Err(TestError::Missing("finished job of the part"));
+                };
+                assert_eq!(result["assistant"], "part done");
+                let session = durable_job_session_id(&WorkId::from_str("job"));
+                let bound = harw_session_store::session_part(&world.sessions()?, &session)
+                    .map_err(ctx("session route"))?
+                    .ok_or(TestError::Missing("bound session"))?;
+                assert_eq!(bound.as_str(), part_id_of(&jobs)?);
+                let rows = services
+                    .store
+                    .list(&JobListQuery::default())
+                    .map_err(ctx("list profile jobs"))?;
+                assert!(rows.jobs.is_empty());
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn a_part_ledger_gets_the_lane_limits_of_the_profile() -> TestResult {
+                use harw_job_runtime::lanes::{LANE_MEMORY, LANE_WORK_DRIVER, write_limit};
+
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let part = profile_part(&world, &garden)?;
+                let profile = JobStore::new(&world.profile_dir());
+                let before = JobWorkerOptions::for_profile(&world.home, &profile)
+                    .map_err(TestError::Unexpected)?;
+                assert_eq!(
+                    JobWorkerOptions::for_profile(&world.home, &part)
+                        .map_err(TestError::Unexpected)?,
+                    before
+                );
+
+                std::fs::create_dir_all(profile.root()).map_err(ctx("profile ledger"))?;
+                write_limit(profile.root(), LANE_WORK_DRIVER, 3).map_err(ctx("driver limit"))?;
+                write_limit(profile.root(), LANE_MEMORY, 2).map_err(ctx("memory limit"))?;
+                let options = JobWorkerOptions::for_profile(&world.home, &part)
+                    .map_err(TestError::Unexpected)?;
+                assert_eq!(options.max_work_driver_runs, 3);
+                assert_eq!(options.max_memory_runs, 2);
+                // The profile keeps its defaults; admission reads its overrides.
+                assert_eq!(
+                    JobWorkerOptions::for_profile(&world.home, &profile)
+                        .map_err(TestError::Unexpected)?,
+                    before
+                );
+
+                for foreign in [
+                    world.profile_dir().join("project-parts/no-part"),
+                    world.home.join("profiles/other"),
+                ] {
+                    let foreign = JobStore::new(&foreign);
+                    assert!(JobWorkerOptions::for_profile(&world.home, &foreign).is_err());
+                }
+                Ok(())
+            }
+
+            #[tokio::test]
+            async fn a_claim_whose_part_is_gone_ends_blocked_without_a_model_call() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                let record = ready_record("job", serde_json::json!({"prompt": "hello"}))?;
+                admit(&jobs, &record)?;
+                let provider = Arc::new(RecordingModelProvider::new());
+                let (base, _drivers) = profile_services(&world)?;
+                let base = WorkerServices::new(
+                    base.store,
+                    base.executions,
+                    Arc::clone(&provider) as Arc<dyn ModelProvider>,
+                    None,
+                    base.context,
+                );
+                let mut found = scan(&world, &base);
+                let open = found
+                    .opened
+                    .pop()
+                    .ok_or(TestError::Missing("open part"))?;
+
+                world.damage_registry()?;
+                assert!(
+                    open.services
+                        .run_one(record.job.id.clone(), record.input.clone(), None)
+                        .await
+                );
+
+                match completion_of(&jobs, "job")? {
+                    JobOutcome::Blocked { reason } => assert_eq!(reason, PART_UNAVAILABLE),
+                    other => return Err(TestError::Unexpected(format!("{other:?}"))),
+                }
+                assert!(provider.recorded().is_empty());
+                Ok(())
+            }
+
+            // The reason is cut to a fixed length; with a long home the cut
+            // falls into the id of the part, which must not survive as a stub.
+            #[test]
+            fn a_shortened_usage_reason_does_not_name_the_part() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                let part = part_id_of(&jobs)?;
+                let start: String = part.chars().take(8).collect();
+                let path = jobs.root().display().to_string();
+                let id_at = path
+                    .find(&part)
+                    .ok_or(TestError::Missing("part in the path"))?;
+                let room = MAX_REASON_BYTES
+                    .saturating_sub(USAGE_UNRESOLVED_PREFIX.len() + id_at + start.len());
+                let detail = format!("{}{path}", "x".repeat(room));
+
+                let reason = unresolved_usage_reason(&jobs, &detail);
+                assert!(reason.starts_with(USAGE_UNRESOLVED_PREFIX), "{reason}");
+                assert!(!reason.contains(&start), "{reason}");
+                let shortened = JobOutcome::Failed {
+                    reason: sanitize_failure(&format!("{USAGE_UNRESOLVED_PREFIX}{detail}")),
+                };
+                match withhold_part_in(&jobs, shortened) {
+                    JobOutcome::Failed { reason } => assert!(!reason.contains(&start), "{reason}"),
+                    other => return Err(TestError::Unexpected(format!("{other:?}"))),
+                }
+
+                let profile = JobStore::new(&world.profile_dir());
+                assert_eq!(
+                    unresolved_usage_reason(&profile, "marker unreadable"),
+                    format!("{USAGE_UNRESOLVED_PREFIX}marker unreadable")
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn an_outcome_does_not_name_the_part() -> TestResult {
+                let world = World::new()?;
+                let garden = world.isolated("garden")?;
+                let jobs = profile_part(&world, &garden)?;
+                let part = part_id_of(&jobs)?;
+                let failed = JobOutcome::Failed {
+                    reason: format!("cannot open {}", jobs.root().display()),
+                };
+                match withhold_part_in(&jobs, failed) {
+                    JobOutcome::Failed { reason } => assert!(!reason.contains(&part), "{reason}"),
+                    other => return Err(TestError::Unexpected(format!("{other:?}"))),
+                }
+                let profile = JobStore::new(&world.profile_dir());
+                let failed = JobOutcome::Failed {
+                    reason: "budget: exhausted".to_owned(),
+                };
+                assert_eq!(withhold_part_in(&profile, failed.clone()), failed);
+                Ok(())
+            }
         }
     }
 

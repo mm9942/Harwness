@@ -90,6 +90,30 @@
 //! next claim. Store access runs on blocking threads; a drain or recall
 //! failure is only logged and never changes the job outcome.
 //!
+//! The root in the input is not trusted by itself: it must belong to the
+//! project memory of the claim (next section). New lessons carry the label of
+//! that project.
+//!
+//! # Project memory
+//! A job may also arrive wrapped as `harw_ops::memory_job::ReleasedSourceWork`
+//! when its conversation has read the released memory of another isolated
+//! project; the worker runs the contained cycle under the same rules. Every
+//! claim resolves its project memory again ([`JobMemory::open`]): the job ledger
+//! decides which part it belongs to, never the input. That is checked before
+//! the store, a record or a model is touched, before the recall, before every
+//! model call ([`MemoryGuardedProvider`], outside the budget, so a refused call
+//! reserves nothing) and before every learned fact. If a right was withdrawn, a
+//! release ended or the part was deleted meanwhile, no further model call and
+//! no write follows, the observations stay pending and the job fails with a
+//! fixed reason.
+//!
+//! # Records released for a personal cycle
+//! The launch binding of a personal cycle may name single records which the
+//! Owner released for exactly this work. They are read again before every model
+//! call and reach only its data block, never the checkpoint, a lesson or a
+//! reason. Once one of them is withdrawn, no further call follows and the job
+//! ends with its own fixed reason.
+//!
 //! # Fenced to the live claim
 //! The cycle store is opened with a lease guard
 //! ([`CycleStore::with_lease_liveness`]) backed by
@@ -117,7 +141,7 @@
 //! a live lease look lost.
 //!
 //! Learning is delivered in two phases (see
-//! `intent_cycle_learning::drain_cycle_observations`): the drain commits its
+//! `intent_cycle_learning::drain_cycle_observations_with`): the drain commits its
 //! decision under the held lease (accepted lessons stay in the outbox), then
 //! writes the facts idempotently, and acknowledges each lesson only once its
 //! fact is durable.
@@ -129,7 +153,8 @@
 //! comparable. `intent_cycle.start` therefore records the caller's canonical
 //! workspace root in `IntentCycleJobInput::workspace_root`, and the worker
 //! refuses (`Blocked`, before any record or model call) unless it equals the
-//! canonical root of its own sandbox; a missing root is refused too.
+//! canonical root of its own sandbox; a missing root is refused too. Only then
+//! is the project memory of that folder resolved.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -137,8 +162,9 @@ use std::time::Duration;
 
 use harw_core::ModelProvider;
 use harw_core::cancel::{CancelReason, CancelToken};
-use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken};
+use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, StoredJob};
 use harw_ops::intent_cycle::IntentCycleJobInput;
+use harw_ops::memory_job::{JobMemory, JobMemoryError, effective_job};
 use harw_plan::PlanNodeKind;
 use harw_plan_bridge::{
     CeilingReissuer, CycleCheckpoint, CycleDriver, CycleRecord, CycleRunError, CycleStore,
@@ -155,7 +181,10 @@ use super::{
     BudgetedModelProvider, JobWorkerContext, PromptTokenLedger, WorkerExecutionControl,
     check_claim_fence, check_input_declared_scope, job_state_store, sanitize_failure,
 };
-use crate::runtime_jobs::{JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox};
+use crate::runtime_jobs::{
+    JobAssemblyInputs, JobEntry, job_assembly, job_principal, job_sandbox, open_job_memory,
+    withhold_part,
+};
 
 /// Output cap of one proposal (one small JSON object).
 const PROPOSAL_MAX_OUTPUT_TOKENS: u32 = 512;
@@ -191,6 +220,122 @@ pub(super) fn is_intent_cycle_kind(kind: &JobKind) -> bool {
     matches!(kind, JobKind::Custom(name) if name == INTENT_CYCLE_JOB_KIND)
 }
 
+// The durable job determines the expected holder. The generic worker and
+// the detached Personal UIA launcher cannot use each other's claims.
+fn check_cycle_claim_fence(claim: &JobClaim, record: &StoredJob) -> Result<(), String> {
+    if harw_plan_bridge::cycle_job::needs_personal_launcher(record) {
+        super::check_claim_fence_for(claim, super::PERSONAL_CYCLE_WORKER_ID)
+    } else {
+        check_claim_fence(claim)
+    }
+}
+
+/// Outermost provider of a cycle: asks the project memory before every model
+/// call.
+struct MemoryGuardedProvider {
+    inner: Arc<dyn ModelProvider>,
+    memory: Arc<JobMemory>,
+}
+
+impl ModelProvider for MemoryGuardedProvider {
+    fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            self.memory
+                .check()
+                .map_err(|error| harw_core::ModelError::RequestFailed(error.to_string()))?;
+            self.inner.respond(request).await
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &SessionId,
+    ) -> Option<harw_core::model::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
+}
+
+/// The labelled text of the released records, or None if they cannot be used
+/// now.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+type RecordSource = Arc<dyn Fn() -> Option<zeroize::Zeroizing<String>> + Send + Sync>;
+
+/// Outermost provider of a personal cycle with released records: reads them
+/// again for every model call and makes none without them.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+struct RecordsProvider {
+    inner: Arc<dyn ModelProvider>,
+    records: RecordSource,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ModelProvider for RecordsProvider {
+    fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            let records = Arc::clone(&self.records);
+            let text = tokio::task::spawn_blocking(move || records())
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    harw_core::ModelError::RequestFailed(
+                        "the records released for this work are unavailable".to_owned(),
+                    )
+                })?;
+            let mut data = request.data_block.take().unwrap_or_default();
+            if !data.is_empty() {
+                data.push_str("\n\n");
+            }
+            data.push_str(&text);
+            request.data_block = Some(data);
+            self.inner.respond(request).await
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &SessionId,
+    ) -> Option<harw_core::model::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
+}
+
+/// Outcome of a cycle whose project memory cannot be used (any more).
+fn memory_refused(claim: &JobClaim, error: JobMemoryError, personal: bool) -> JobOutcome {
+    tracing::warn!(work_id = %claim.job.id.as_str(), reason = %error, "intent-cycle project memory refused");
+    if personal {
+        personal_authority_unavailable()
+    } else {
+        JobOutcome::Failed {
+            reason: error.to_string(),
+        }
+    }
+}
+
 /// Executes one claimed intent-cycle job (see module docs).
 pub(super) async fn execute_intent_cycle_claim(
     mut claim: JobClaim,
@@ -201,21 +346,30 @@ pub(super) async fn execute_intent_cycle_claim(
     context: &JobWorkerContext,
 ) -> JobOutcome {
     let work_id = claim.job.id.clone();
-    if let Err(reason) =
-        check_claim_fence(&claim).and_then(|()| check_input_declared_scope(&claim.scope, &input))
-    {
-        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
-        return JobOutcome::Failed { reason };
-    }
-    let record = match job_store.get(&work_id) {
+    let stored = match job_store.get(&work_id) {
         Ok(record) => record,
         Err(error) => {
+            let error = withhold_part(&job_store, error);
             return JobOutcome::Failed {
                 reason: sanitize_failure(&format!("intent-cycle job unreadable: {error}")),
             };
         }
     };
-    let Ok(cycle_input) = IntentCycleJobInput::from_job(&record) else {
+    // Released-source work runs as the cycle it contains; only the project
+    // memory needs the stored record.
+    let effective = match effective_job(&stored) {
+        Ok((record, _)) => record,
+        Err(error) => return memory_refused(&claim, error, false),
+    };
+    let record: &StoredJob = &effective;
+    if let Err(reason) = check_cycle_claim_fence(&claim, record)
+        .and_then(|()| check_input_declared_scope(&claim.scope, &input))
+        .and_then(|()| check_input_declared_scope(&claim.scope, &record.input))
+    {
+        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
+        return JobOutcome::Failed { reason };
+    }
+    let Ok(cycle_input) = IntentCycleJobInput::from_job(record) else {
         return JobOutcome::Failed {
             reason: "intent-cycle input is malformed".to_owned(),
         };
@@ -263,17 +417,78 @@ pub(super) async fn execute_intent_cycle_claim(
         };
     }
     let authority = sandbox.authority().clone();
-
-    let routes = match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
-        Ok(routes) => routes,
-        Err(failure) => return route_blocked(&failure),
+    let is_personal = harw_plan_bridge::cycle_job::needs_personal_launcher(record);
+    let memory = match open_job_memory(&runtime_root.home, &runtime_root.cwd, &job_store, &stored) {
+        Ok(memory) => Arc::new(memory),
+        Err(error) => return memory_refused(&claim, error, is_personal),
     };
+    // Learning and recall only under the trusted project memories root.
+    let learning_root = match memory.learning_root(cycle_input.learning_root.as_deref()) {
+        Ok(root) => root,
+        Err(error) => return memory_refused(&claim, error, is_personal),
+    };
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let personal = if is_personal {
+        match crate::personal_uia_cycle::execution::Execution::open(
+            &runtime_root.home,
+            sandbox.workspace().canonical_root(),
+            Arc::clone(&job_store),
+            &claim,
+        )
+        .await
+        {
+            Ok(execution) => Some(Arc::new(execution)),
+            Err(error) if crate::personal_uia_cycle::execution::source_withdrawn(&error) => {
+                return source_withdrawn_outcome();
+            }
+            Err(_reason) => return personal_authority_unavailable(),
+        }
+    } else {
+        None
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    if is_personal {
+        return personal_authority_unavailable();
+    }
+
+    let exact_model: Option<ModelId> = {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        {
+            personal.as_ref().map(|execution| execution.model_id())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        {
+            None
+        }
+    };
+    let routes = if let Some(model) = exact_model {
+        exact_cycle_route(model)
+    } else {
+        match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
+            Ok(routes) => routes,
+            Err(failure) => return route_blocked(&failure),
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let provider = personal
+        .as_ref()
+        .map_or(provider, |execution| execution.model());
 
     // Fenced to the live claim, not only to its epoch (see "Fenced to the
     // live claim"): the driver and the learning drain share this store.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let liveness: Arc<dyn LeaseLivenessGuard> = match &personal {
+        Some(execution) => execution.clone(),
+        None => lease_liveness(&job_store),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let liveness = lease_liveness(&job_store);
     let store = match CycleStore::open_in_job_root(job_store.root()) {
-        Ok(store) => Arc::new(store.with_lease_liveness(lease_liveness(&job_store))),
+        Ok(store) => Arc::new(store.with_lease_liveness(liveness)),
         Err(error) => {
+            // Before the reason is cut: a shortened path still names the part.
+            let error = withhold_part(&job_store, error);
             return JobOutcome::Failed {
                 reason: sanitize_failure(&format!("intent-cycle store unavailable: {error}")),
             };
@@ -293,7 +508,29 @@ pub(super) async fn execute_intent_cycle_claim(
             reason: "budget: the wall-clock budget is already exhausted".to_owned(),
         };
     };
-    if let Err(reason) = ensure_record(&store, &cycle_input, &claim, &plan.admission, &authority) {
+    // Initial creation precedes the driver's fenced store operations.
+    let ensure = || {
+        ensure_record(
+            &job_store,
+            &store,
+            &cycle_input,
+            &claim,
+            &plan.admission,
+            &authority,
+        )
+    };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let ensured = match &personal {
+        Some(execution) => match execution.with_current_lease(ensure) {
+            Ok(result) => result,
+            Err(_) if execution.source_withdrawn() => return source_withdrawn_outcome(),
+            Err(_) => return personal_authority_unavailable(),
+        },
+        None => ensure(),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let ensured = ensure();
+    if let Err(reason) = ensured {
         return JobOutcome::Failed { reason };
     }
     // Shared by the executor (fills it on every read) and the proposer (shows
@@ -301,6 +538,7 @@ pub(super) async fn execute_intent_cycle_claim(
     // and is warmed from the recorded evidence.
     let cache = ExplorerReadCache::new(DEFAULT_CACHE_BYTES);
     if let Some(filled) = warm_after_takeover(
+        &job_store,
         Arc::clone(&store),
         cycle_input.cycle_id.clone(),
         cache.clone(),
@@ -310,8 +548,9 @@ pub(super) async fn execute_intent_cycle_claim(
     {
         tracing::info!(work_id = %work_id.as_str(), filled, "intent cycle excerpt cache warmed after takeover");
     }
-    // Learning and recall only under the trusted project memories root.
-    let learning_root = cycle_input.learning_root.as_deref();
+    if let Err(error) = memory.check() {
+        return memory_refused(&claim, error, is_personal);
+    }
     let lessons = recall_lessons(learning_root, plan.admission.objective()).await;
 
     let ledger = PromptTokenLedger::persisted(
@@ -325,7 +564,30 @@ pub(super) async fn execute_intent_cycle_claim(
         inner: Arc::clone(&provider),
         ledger: Arc::clone(&ledger),
     });
-    let proposer = ModelCycleProposer::new(budgeted, routes)
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let budgeted = if let Some(execution) = &personal {
+        execution.guard_responses(budgeted)
+    } else {
+        budgeted
+    };
+    let guarded: Arc<dyn ModelProvider> = Arc::new(MemoryGuardedProvider {
+        inner: budgeted,
+        memory: Arc::clone(&memory),
+    });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let guarded = match &personal {
+        Some(execution) if execution.has_work_records() => {
+            let execution = Arc::clone(execution);
+            let provider: Arc<dyn ModelProvider> = Arc::new(RecordsProvider {
+                inner: guarded,
+                // An unreadable store is as final for this call as a withdrawal.
+                records: Arc::new(move || execution.work_records().ok().flatten()),
+            });
+            provider
+        }
+        _ => guarded,
+    };
+    let proposer = ModelCycleProposer::new(guarded, routes)
         .with_excerpts(cache.clone())
         .with_lessons(lessons);
     let executor =
@@ -362,11 +624,24 @@ pub(super) async fn execute_intent_cycle_claim(
     let run = async {
         let mut backoff = PROPOSER_RETRY_BACKOFF.iter();
         loop {
-            let result = driver
-                .run(&cycle_id, &claim.token, admission, &cancel)
-                .await;
+            let attempt = driver.run(&cycle_id, &claim.token, admission, &cancel);
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let result = match &personal {
+                Some(execution) => execution.during(attempt).await,
+                None => attempt.await,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            let result = attempt.await;
             match result {
                 Err(CycleRunError::ProposerUnavailable(reason)) => {
+                    // No later attempt could use the withdrawn record.
+                    #[cfg(all(target_os = "linux", feature = "onion"))]
+                    if personal
+                        .as_ref()
+                        .is_some_and(|execution| execution.source_withdrawn())
+                    {
+                        return Err(CycleRunError::ProposerUnavailable(reason));
+                    }
                     let Some(wait) = backoff.next() else {
                         return Err(CycleRunError::ProposerUnavailable(reason));
                     };
@@ -384,18 +659,39 @@ pub(super) async fn execute_intent_cycle_claim(
     };
     let finished = tokio::time::timeout(remaining, run).await;
     // Learn from what the run committed, whatever its result; the drain never
-    // changes the outcome.
-    drain_learning(&store, &cycle_id, &claim.token, learning_root).await;
+    // changes the outcome. Without a usable project memory nothing is drained:
+    // the observations stay pending.
+    let memory_ended = memory.check().err();
+    if memory_ended.is_none() {
+        drain_learning(
+            &job_store,
+            &store,
+            &cycle_id,
+            &claim.token,
+            learning_root,
+            &memory,
+        )
+        .await;
+    }
     let outcome = match finished {
         Ok(result) => {
             if let Err(error) = &result {
+                let error = withhold_part(&job_store, error);
                 tracing::warn!(work_id = %work_id.as_str(), error = %error, "intent cycle run ended with an error");
             }
-            job_outcome(&cycle_id, result)
+            super::withhold_part_in(&job_store, job_outcome(&cycle_id, result))
         }
         Err(_) => JobOutcome::Failed {
             reason: "budget: the intent cycle exceeded its wall-clock budget".to_owned(),
         },
+    };
+    // What the run reached may rest on memory it may no longer read. The usage
+    // is still persisted below.
+    let outcome = match (memory_ended, outcome) {
+        (Some(error), outcome) if !matches!(outcome, JobOutcome::Cancelled { .. }) => {
+            memory_refused(&claim, error, false)
+        }
+        (_, outcome) => outcome,
     };
     cancel.cancel(CancelReason::Budget);
     // Persist the final usage first; a lost lease closes the ledger, which the
@@ -409,7 +705,78 @@ pub(super) async fn execute_intent_cycle_claim(
         }
         (other, _) => other,
     };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(execution) = &personal {
+        let verified = execution.verify_after_run().await;
+        if execution.source_withdrawn() {
+            return withdrawn_cycle_outcome(outcome);
+        }
+        if verified.is_err()
+            || (matches!(&outcome, JobOutcome::Succeeded { .. })
+                && !control.personal_success.bind(execution))
+        {
+            return personal_authority_unavailable();
+        }
+        return personal_cycle_outcome(outcome);
+    }
     sanitize_outcome(outcome)
+}
+
+// Only success is authorized again during commit. The profile-wide job
+// overview also displays reasons, which can include a model's free-form
+// proposal or a provider error. Keep those out of every other outcome.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn personal_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
+    match outcome {
+        JobOutcome::Succeeded { .. } => outcome,
+        JobOutcome::Blocked { .. } => JobOutcome::Blocked {
+            reason: "Personal UIA intent cycle blocked".into(),
+        },
+        JobOutcome::Failed { .. } if outcome.is_timed_out() => {
+            JobOutcome::timed_out("Personal UIA intent cycle")
+        }
+        JobOutcome::Failed { reason } if reason.starts_with("budget:") => JobOutcome::Failed {
+            reason: "budget: Personal UIA intent cycle exceeded its budget".into(),
+        },
+        JobOutcome::Failed { .. } => JobOutcome::Failed {
+            reason: "Personal UIA intent cycle failed".into(),
+        },
+        JobOutcome::Cancelled { .. } => JobOutcome::Cancelled {
+            reason: "Personal UIA intent cycle cancelled".into(),
+        },
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn source_withdrawn_outcome() -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: "Personal UIA intent cycle stopped: source withdrawn".to_owned(),
+    }
+}
+
+/// Whatever the run reached may rest on the withdrawn record. Only a
+/// cancellation keeps its own outcome.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn withdrawn_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
+    if matches!(outcome, JobOutcome::Cancelled { .. }) {
+        personal_cycle_outcome(outcome)
+    } else {
+        source_withdrawn_outcome()
+    }
+}
+
+fn personal_authority_unavailable() -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: "the exact Personal UIA work authority is unavailable".to_owned(),
+    }
+}
+
+fn exact_cycle_route(model: ModelId) -> RoutePolicy {
+    RoutePolicy::new(ProposerRoute {
+        model,
+        effort: None,
+        max_output_tokens: PROPOSAL_MAX_OUTPUT_TOKENS,
+    })
 }
 
 /// Lease guard of the cycle store: [`JobStore::hold_live_lease`] renews the
@@ -463,12 +830,17 @@ fn remaining_wall(
 /// Creates the cycle record on the first claim; later claims must find a
 /// record of the same job and intent.
 fn ensure_record(
+    job_store: &JobStore,
     store: &CycleStore,
     input: &IntentCycleJobInput,
     claim: &JobClaim,
     admission: &harw_plan_bridge::CycleAdmission,
     authority: &harw_authority::AuthorityContext,
 ) -> Result<(), String> {
+    let refused = |error: CycleStoreError| {
+        let error = withhold_part(job_store, error);
+        sanitize_failure(&format!("intent cycle record: {error}"))
+    };
     match store.load(&input.cycle_id) {
         Ok(existing) => {
             if existing.work_id != claim.job.id
@@ -485,17 +857,17 @@ fn ensure_record(
                 claim.job.id.clone(),
                 CycleCheckpoint::initial(admission, authority, 0),
             )
-            .map_err(|error| sanitize_failure(&format!("intent cycle record: {error}")))?;
+            .map_err(refused)?;
             match store.create(&record) {
                 Ok(()) => Ok(()),
                 // A concurrent first claim created it; the fence decides.
                 Err(CycleStoreError::Store(harw_job_store::StoreError::AlreadyExists {
                     ..
                 })) => Ok(()),
-                Err(error) => Err(sanitize_failure(&format!("intent cycle record: {error}"))),
+                Err(error) => Err(refused(error)),
             }
         }
-        Err(error) => Err(sanitize_failure(&format!("intent cycle record: {error}"))),
+        Err(error) => Err(refused(error)),
     }
 }
 
@@ -504,6 +876,7 @@ fn ensure_record(
 /// the record could not be read; the warm-up is an optimisation, never a
 /// reason to fail the claim.
 async fn warm_after_takeover(
+    job_store: &JobStore,
     store: Arc<CycleStore>,
     cycle_id: String,
     cache: ExplorerReadCache,
@@ -526,6 +899,7 @@ async fn warm_after_takeover(
     match joined {
         Ok(Ok(filled)) => filled,
         Ok(Err(error)) => {
+            let error = withhold_part(job_store, error);
             tracing::warn!(error = %error, "intent cycle excerpt cache not warmed: record unreadable");
             None
         }
@@ -537,7 +911,7 @@ async fn warm_after_takeover(
 }
 
 /// Drains the pending observations of `cycle_id` into project lessons (see
-/// `intent_cycle_learning::drain_cycle_observations`) on a blocking thread,
+/// `intent_cycle_learning::drain_cycle_observations_with`) on a blocking thread,
 /// under the claim's lease. Does nothing without a learning root and never
 /// fails the claim: the result is only logged.
 ///
@@ -555,23 +929,34 @@ async fn warm_after_takeover(
 /// `store` carries the claim's lease guard: if the job lease expired or was
 /// revoked meanwhile, the read and the decision are refused and no lesson is
 /// written, whichever way the run ended (cancellation and timeout included).
+/// `memory` labels the lessons and is asked again before each of them.
 async fn drain_learning(
+    job_store: &JobStore,
     store: &Arc<CycleStore>,
     cycle_id: &str,
     token: &LeaseToken,
     learning_root: Option<&Path>,
+    memory: &Arc<JobMemory>,
 ) {
     let Some(root) = learning_root else {
         return;
     };
-    let (store, id, lease, root) = (
+    let (store, id, lease, root, memory) = (
         Arc::clone(store),
         cycle_id.to_owned(),
         token.clone(),
         root.to_path_buf(),
+        Arc::clone(memory),
     );
     let joined = tokio::task::spawn_blocking(move || {
-        super::intent_cycle_learning::drain_cycle_observations(&store, &id, &lease, &root)
+        super::intent_cycle_learning::drain_cycle_observations_with(
+            &store,
+            &id,
+            &lease,
+            &root,
+            memory.fact_origin(),
+            &|| memory.check().map_err(|error| error.to_string()),
+        )
     })
     .await;
     match joined {
@@ -595,6 +980,7 @@ async fn drain_learning(
             }
         }
         Ok(Err(reason)) => {
+            let reason = withhold_part(job_store, reason);
             tracing::warn!(cycle_id, reason = %reason, "intent cycle observations not drained");
         }
         Err(error) => {
@@ -787,7 +1173,8 @@ fn routes_from_assembly(
         narrowing: None,
     })
     .map_err(|error| {
-        tracing::warn!(error = %error, "intent cycle could not read the configuration");
+        let shown = withhold_part(job_store, &error);
+        tracing::warn!(error = %shown, "intent cycle could not read the configuration");
         RouteFailure::Configuration(AssemblyPhase::of(&error))
     })?;
     let config = assembly.config();
@@ -977,6 +1364,70 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_model_catalog::lifecycle;
+
+    #[test]
+    fn cycle_claim_requires_the_worker_for_the_stored_job() -> TestResult {
+        use super::super::{
+            LEASE_TTL_SECONDS, PERSONAL_CYCLE_WORKER_ID, WORKER_ID,
+            prompt_claim_guard_tests::{admit, operator_scope, record, temp_dir},
+        };
+        use harw_job_runtime::Budget;
+        use harw_session_store::ClaimRequest;
+
+        for (personal, worker, accepted) in [
+            (false, WORKER_ID, true),
+            (false, PERSONAL_CYCLE_WORKER_ID, false),
+            (true, WORKER_ID, false),
+            (true, PERSONAL_CYCLE_WORKER_ID, true),
+        ] {
+            let root = temp_dir()?;
+            let store = JobStore::new(root.path());
+            let mut input = serde_json::json!({});
+            if personal {
+                input["personal_execution"] =
+                    serde_json::json!(harw_types::ContentDigest::of(b"review"));
+            }
+            let mut job = record("cycle-fence", input, Budget::unbounded(), operator_scope())?;
+            job.job.kind = JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned());
+            admit(&store, &job)?;
+            let mut claim = store
+                .claim(
+                    &job.job.id,
+                    &ClaimRequest {
+                        worker_id: worker.to_owned(),
+                        lease_ttl: jiff::SignedDuration::from_secs(LEASE_TTL_SECONDS),
+                        now: jiff::Timestamp::now(),
+                    },
+                )
+                .map_err(ctx("claim cycle"))?;
+            let stored = store.get(&job.job.id).map_err(ctx("read cycle"))?;
+            assert_eq!(check_cycle_claim_fence(&claim, &stored).is_ok(), accepted);
+            assert_eq!(check_claim_fence(&claim).is_ok(), worker == WORKER_ID);
+            claim.token.work_id = harw_types::WorkId::from_str("other-cycle");
+            assert!(check_cycle_claim_fence(&claim, &stored).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_cycle_route_cannot_escalate_to_the_workers_default() -> TestResult {
+        let expected = ModelId::from("reviewed-model");
+        let policy = exact_cycle_route(expected.clone());
+        let slot = policy.select(u32::MAX, u32::MAX);
+        assert_eq!(
+            policy
+                .route(slot)
+                .ok_or(TestError::Missing("approved route"))?
+                .model,
+            expected
+        );
+        assert!(
+            policy
+                .route(harw_plan_bridge::RouteSlot::Escalation)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn exhausted_wall_budget_is_never_refreshed() {
@@ -1491,6 +1942,147 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_cycle_keeps_model_reasons_out_of_the_job_overview() {
+        let marker = "fixture-file-excerpt-4711";
+        for original in [
+            JobOutcome::Blocked {
+                reason: format!("intent cycle blocked: {marker}"),
+            },
+            JobOutcome::Blocked {
+                reason: format!("intent cycle escalated: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("intent cycle failed: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("budget: {marker}"),
+            },
+            JobOutcome::timed_out(marker),
+            JobOutcome::Cancelled {
+                reason: marker.into(),
+            },
+        ] {
+            let disposition = original.disposition();
+            let projected = personal_cycle_outcome(original);
+            assert_eq!(projected.disposition(), disposition);
+            assert!(!format!("{projected:?}").contains(marker));
+        }
+        let success = JobOutcome::Succeeded {
+            result: serde_json::json!({"terminal": "completion_proposed"}),
+        };
+        assert_eq!(personal_cycle_outcome(success.clone()), success);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn a_withdrawn_record_ends_every_run_except_a_cancelled_one() {
+        let stopped = source_withdrawn_outcome();
+        assert_ne!(stopped, personal_authority_unavailable());
+        for reached in [
+            JobOutcome::Succeeded {
+                result: serde_json::json!({"terminal": "completion_proposed"}),
+            },
+            JobOutcome::Failed {
+                reason: "budget: used up".into(),
+            },
+            JobOutcome::Blocked {
+                reason: "intent cycle blocked".into(),
+            },
+        ] {
+            assert_eq!(withdrawn_cycle_outcome(reached), stopped);
+        }
+        let cancelled = withdrawn_cycle_outcome(JobOutcome::Cancelled {
+            reason: "stop".into(),
+        });
+        assert!(matches!(cancelled, JobOutcome::Cancelled { .. }));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[tokio::test]
+    async fn released_records_are_read_for_every_call_and_none_is_made_without_them() -> TestResult
+    {
+        use harw_core::{
+            ConversationHistory, ModelError, ModelFuture, ModelRequest, ModelResponse,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<Option<String>>>);
+
+        impl ModelProvider for Seen {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                if let Ok(mut seen) = self.0.lock() {
+                    seen.push(request.data_block);
+                }
+                Box::pin(async { Ok(ModelResponse::text("done")) })
+            }
+
+            fn pinned_model_id(&self) -> Option<String> {
+                Some("pinned-model".to_owned())
+            }
+
+            fn pinned_provider_id(&self) -> Option<String> {
+                Some("pinned-provider".to_owned())
+            }
+
+            fn pacing_wait(&self) -> Option<Duration> {
+                Some(Duration::from_secs(3))
+            }
+        }
+
+        let seen = Arc::new(Seen::default());
+        let released = Arc::new(Mutex::new(Some("first".to_owned())));
+        let source = Arc::clone(&released);
+        let provider = RecordsProvider {
+            inner: seen.clone(),
+            records: Arc::new(move || {
+                let text = source.lock().ok()?.clone()?;
+                Some(zeroize::Zeroizing::new(text))
+            }),
+        };
+        assert_eq!(provider.pinned_model_id().as_deref(), Some("pinned-model"));
+        assert_eq!(
+            provider.pinned_provider_id().as_deref(),
+            Some("pinned-provider")
+        );
+        assert_eq!(provider.pacing_wait(), Some(Duration::from_secs(3)));
+
+        let request = |data: Option<&str>| {
+            ModelRequest::new(
+                harw_extension_api::LoadedInstructions::default(),
+                Vec::new(),
+                ConversationHistory::new(),
+                Vec::new(),
+            )
+            .with_data_block(data.map(str::to_owned))
+        };
+        let release = |text: Option<&str>| {
+            if let Ok(mut released) = released.lock() {
+                *released = text.map(str::to_owned);
+            }
+        };
+        provider
+            .respond(request(None))
+            .await
+            .map_err(ctx("first call"))?;
+        release(Some("second"));
+        provider
+            .respond(request(Some("kept")))
+            .await
+            .map_err(ctx("second call"))?;
+        release(None);
+        let refused = provider.respond(request(Some("kept"))).await;
+        assert!(matches!(refused, Err(ModelError::RequestFailed(_))));
+        let calls = seen.0.lock().map_err(|_| TestError::Missing("calls"))?;
+        assert_eq!(
+            *calls,
+            [Some("first".to_owned()), Some("kept\n\nsecond".to_owned())]
+        );
+        Ok(())
+    }
+
     #[test]
     fn outcomes_are_sanitized_and_successes_pass_through() {
         let long = "x".repeat(10_000);
@@ -1503,5 +2095,359 @@ mod tests {
             result: serde_json::json!({"terminal": "completion_proposed"}),
         };
         assert_eq!(sanitize_outcome(ok.clone()), ok);
+    }
+}
+
+#[cfg(test)]
+mod project_memory_tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use harw_core::{ModelError, ModelFuture, ModelRequest, ModelResponse};
+    use harw_home::project_registry::{
+        PolicyChange, register_ordinary, select_source, update_policy,
+    };
+    use harw_home::{ProjectRegistry, RegistryState, ResolvedHomeContext, UiaPrincipal};
+    use harw_job_runtime::Budget;
+    use harw_memory::{
+        FactScope, FactStore, Origin, OriginLabel, PartId, ProjectId, ProjectPartStore,
+    };
+    use harw_ops::intent_cycle::INTENT_CYCLE_INPUT_SCHEMA_VERSION;
+    use harw_ops::memory_job::{ReleasedSourceRef, wrap_released_source};
+    use harw_plan_bridge::{CYCLE_STORE_DIR, ContentCheck, ReadOnlyCycleSpec};
+
+    use super::super::JobRuntimeRoot;
+    use super::super::prompt_claim_guard_tests::{admit, claim_as_worker, operator_scope, record};
+    use super::*;
+    use crate::runtime_entry::memory_fixture::{World, tree};
+    use crate::runtime_entry::profile_memory_context;
+    use crate::test_support::{TestError, TestResult, ctx};
+
+    /// Proposes a read, a verification that fails and then to give up; runs
+    /// `meanwhile` while the second proposal is answered.
+    struct Steps {
+        replies: Mutex<VecDeque<String>>,
+        calls: AtomicUsize,
+        meanwhile: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    }
+
+    impl Steps {
+        fn new(id: &str, meanwhile: Option<Box<dyn Fn() -> bool + Send + Sync>>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(VecDeque::from([
+                    r#"{"kind":"advance","segments":[{"kind":"read","target":"lib"}]}"#.to_owned(),
+                    format!(r#"{{"kind":"verify","evidence_id":"{id}-0:lib"}}"#),
+                    r#"{"kind":"failed","reason":"the marker is missing"}"#.to_owned(),
+                ])),
+                calls: AtomicUsize::new(0),
+                meanwhile,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ModelProvider for Steps {
+        fn respond<'a>(&'a self, _request: ModelRequest) -> ModelFuture<'a> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1
+                && let Some(meanwhile) = &self.meanwhile
+            {
+                assert!(meanwhile(), "the change during the second call");
+            }
+            let next = self
+                .replies
+                .lock()
+                .ok()
+                .and_then(|mut replies| replies.pop_front())
+                .ok_or_else(|| ModelError::RequestFailed("script exhausted".to_owned()));
+            Box::pin(async move { next.map(ModelResponse::text) })
+        }
+    }
+
+    /// A home with the default model the proposer runs on.
+    fn world() -> TestResult<World> {
+        let world = World::new()?;
+        let config = world.home.join("config.toml");
+        // Top-level keys must precede the first table.
+        let text = std::fs::read_to_string(&config).map_err(ctx("read config"))?;
+        std::fs::write(
+            &config,
+            format!("default_model = \"cycle-test-model\"\n{text}"),
+        )
+        .map_err(ctx("write config"))?;
+        Ok(world)
+    }
+
+    /// Puts the file the cycle reads into `folder`; the marker is missing.
+    fn with_source(folder: PathBuf) -> TestResult<PathBuf> {
+        std::fs::create_dir_all(folder.join("src")).map_err(ctx("mkdir src"))?;
+        std::fs::write(folder.join("src/lib.rs"), "pub fn other() {}\n")
+            .map_err(ctx("write lib"))?;
+        Ok(folder)
+    }
+
+    /// The memory of the isolated project in `folder` and its part directory.
+    fn part(world: &World, folder: &Path) -> TestResult<(ResolvedHomeContext, PathBuf)> {
+        let context = profile_memory_context(&world.home, folder).map_err(TestError::Unexpected)?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let layout = context
+            .memory
+            .part_layout()
+            .ok_or(TestError::Missing("isolated part"))?;
+        Ok((context, layout.root))
+    }
+
+    fn cycle(id: &str, folder: &Path, learning_root: PathBuf) -> TestResult<StoredJob> {
+        let input = IntentCycleJobInput {
+            schema_version: INTENT_CYCLE_INPUT_SCHEMA_VERSION,
+            cycle_id: id.to_owned(),
+            intent_id: format!("intent-{id}"),
+            spec: ReadOnlyCycleSpec::new(
+                "does lib.rs define the marker?".to_owned(),
+                BTreeMap::from([("lib".to_owned(), "src/lib.rs".to_owned())]),
+                BTreeMap::from([(
+                    "marker-defined".to_owned(),
+                    ContentCheck {
+                        target: "lib".to_owned(),
+                        must_contain: vec!["fn cycle_marker".to_owned()],
+                        must_not_contain: Vec::new(),
+                    },
+                )]),
+                None,
+            ),
+            requested_by: "operator".to_owned(),
+            tenant: None,
+            workspace_root: Some(folder.to_path_buf()),
+            learning_root: Some(learning_root),
+            personal_execution: None,
+        };
+        let input = serde_json::to_value(input).map_err(ctx("cycle input"))?;
+        let mut row = record(id, input, Budget::unbounded(), operator_scope())?;
+        row.job.kind = JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned());
+        Ok(row)
+    }
+
+    /// Admits `row`, claims it and runs the claim in `folder`.
+    async fn execute(
+        world: &World,
+        folder: &Path,
+        jobs: &Arc<JobStore>,
+        row: &StoredJob,
+        provider: &Arc<Steps>,
+    ) -> TestResult<JobOutcome> {
+        admit(jobs, row)?;
+        let claim = claim_as_worker(jobs, row.job.id.as_str())?;
+        let context = JobWorkerContext {
+            transcript_root: world.sessions()?,
+            configured_submitters: Arc::default(),
+            runtime_root: Some(JobRuntimeRoot {
+                home: world.home.clone(),
+                cwd: folder.to_path_buf(),
+            }),
+            knowledge: None,
+            verify_runner: None,
+        };
+        let provider: Arc<dyn ModelProvider> = provider.clone();
+        Ok(execute_intent_cycle_claim(
+            claim,
+            row.input.clone(),
+            provider,
+            Arc::clone(jobs),
+            WorkerExecutionControl::new(),
+            &context,
+        )
+        .await)
+    }
+
+    /// Every lesson file below the home.
+    fn lessons(world: &World) -> TestResult<Vec<PathBuf>> {
+        let mut found = tree(&world.home)?;
+        found.retain(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("pl90-"))
+        });
+        Ok(found)
+    }
+
+    #[tokio::test]
+    async fn a_cycle_of_a_part_learns_only_there_with_the_label_of_its_project() -> TestResult {
+        let world = world()?;
+        let garden = with_source(world.isolated("garden")?)?;
+        let (context, root) = part(&world, &garden)?;
+        let memories = root.join("memories");
+        let jobs = Arc::new(JobStore::new(&root));
+        let provider = Steps::new("cycle-part", None);
+        let row = cycle("cycle-part", &garden, memories.clone())?;
+
+        let outcome = execute(&world, &garden, &jobs, &row, &provider).await?;
+        assert!(
+            matches!(&outcome, JobOutcome::Failed { reason } if reason.contains("the marker is missing")),
+            "{outcome:?}"
+        );
+        assert_eq!(provider.calls(), 3);
+
+        let files = lessons(&world)?;
+        assert!(!files.is_empty(), "the failed verification is a lesson");
+        assert!(files.iter().all(|file| file.starts_with(&memories)));
+        let project = context
+            .memory
+            .project()
+            .ok_or(TestError::Missing("project id"))?;
+        let label =
+            OriginLabel::Project(ProjectId::parse(project.as_str()).map_err(ctx("project id"))?);
+        let facts = FactStore::open(&memories, FactScope::Project)
+            .map_err(ctx("open facts"))?
+            .with_origin(label.clone());
+        for fact in facts.list().map_err(ctx("list facts"))? {
+            assert_eq!(facts.origin_of(&fact, |_| false), Origin::from(&label));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_foreign_ledger_or_learning_root_fails_before_any_model_call() -> TestResult {
+        let world = world()?;
+        let garden = with_source(world.isolated("garden")?)?;
+        let meadow = with_source(world.folder("meadow")?)?;
+        let (_, root) = part(&world, &garden)?;
+        let own = root.join("memories");
+        let elsewhere = world.profile_dir().join("elsewhere/memories");
+        let part_jobs = Arc::new(JobStore::new(&root));
+        let profile_jobs = Arc::new(JobStore::new(&world.profile_dir()));
+
+        for (id, folder, jobs, learning_root) in [
+            // The part's ledger with a root outside the part.
+            ("cycle-root", &garden, &part_jobs, &elsewhere),
+            // The profile's ledger for the folder of the isolated project.
+            ("cycle-ledger", &garden, &profile_jobs, &own),
+            // The part's ledger for another folder.
+            ("cycle-folder", &meadow, &part_jobs, &own),
+            // An ordinary cycle that would learn into the part.
+            ("cycle-into-part", &meadow, &profile_jobs, &own),
+        ] {
+            let provider = Steps::new(id, None);
+            let row = cycle(id, folder, learning_root.clone())?;
+            let outcome = execute(&world, folder, jobs, &row, &provider).await?;
+            assert_eq!(
+                outcome,
+                JobOutcome::Failed {
+                    reason: JobMemoryError::WrongLedger.to_string()
+                },
+                "{id}"
+            );
+            assert_eq!(provider.calls(), 0, "{id}");
+            assert!(!jobs.root().join(CYCLE_STORE_DIR).exists(), "{id}");
+        }
+        assert!(lessons(&world)?.is_empty());
+        assert!(!elsewhere.exists());
+        Ok(())
+    }
+
+    fn revision(home: &Path, id: &harw_home::ProjectId) -> TestResult<u64> {
+        let RegistryState::Present(registry) =
+            ProjectRegistry::load(home).map_err(ctx("load registry"))?
+        else {
+            return Err(TestError::Missing("registry"));
+        };
+        registry
+            .get(id)
+            .map(|record| record.revision)
+            .ok_or(TestError::Missing("project record"))
+    }
+
+    fn set_released(home: &Path, id: &harw_home::ProjectId, released: bool) -> TestResult {
+        let principal = UiaPrincipal::profile_root("default").map_err(ctx("principal"))?;
+        let change = PolicyChange {
+            released: Some(released),
+            ..PolicyChange::default()
+        };
+        update_policy(home, id, &principal, revision(home, id)?, change)
+            .map(|_| ())
+            .map_err(ctx("change release"))
+    }
+
+    #[tokio::test]
+    async fn a_release_ended_between_two_proposals_stops_the_cycle() -> TestResult {
+        let world = world()?;
+        let garden = world.isolated("garden")?;
+        let (source, _) = part(&world, &garden)?;
+        let source = source
+            .memory
+            .project()
+            .cloned()
+            .ok_or(TestError::Missing("project id"))?;
+        set_released(&world.home, &source, true)?;
+        let meadow = with_source(world.folder("meadow")?)?;
+        let reading = register_ordinary(&world.home, &meadow, "Meadow")
+            .map_err(ctx("register ordinary"))?
+            .id;
+        let principal = UiaPrincipal::profile_root("default").map_err(ctx("principal"))?;
+        select_source(
+            &world.home,
+            &reading,
+            &principal,
+            revision(&world.home, &reading)?,
+            &source,
+        )
+        .map_err(ctx("select source"))?;
+
+        // What the conversation read, as the admission records it.
+        let context =
+            profile_memory_context(&world.home, &meadow).map_err(TestError::Unexpected)?;
+        let [selected] = context.memory.reads().sources.as_slice() else {
+            return Err(TestError::Missing("one released source"));
+        };
+        let read = ReleasedSourceRef {
+            project: ProjectId::parse(selected.project.as_str()).map_err(ctx("source id"))?,
+            part: PartId::parse(selected.part.as_str()).map_err(ctx("source part"))?,
+            epoch: selected.epoch,
+        };
+        let reader = ProjectId::parse(reading.as_str()).map_err(ctx("reader id"))?;
+        let parts = ProjectPartStore::new(harw_home::project_parts_dir(&world.profile_dir()));
+        parts
+            .record_reader(&read.part, "session", &reader)
+            .map_err(ctx("record reader"))?;
+        let learning_root = parts
+            .reader_area(&read.part, &reader)
+            .map_err(ctx("reader area"))?
+            .join("memories");
+        let row = wrap_released_source(
+            cycle("cycle-released", &meadow, learning_root)?,
+            reader,
+            vec![read],
+        )
+        .map_err(ctx("wrap"))?;
+
+        let jobs = Arc::new(JobStore::new(&world.profile_dir()));
+        let home = world.home.clone();
+        let provider = Steps::new(
+            "cycle-released",
+            Some(Box::new(move || {
+                set_released(&home, &source, false).is_ok()
+            })),
+        );
+        let outcome = execute(&world, &meadow, &jobs, &row, &provider).await?;
+
+        assert_eq!(
+            outcome,
+            JobOutcome::Failed {
+                reason: JobMemoryError::ReleaseEnded.to_string()
+            }
+        );
+        assert_eq!(provider.calls(), 2, "no call after the release ended");
+        assert!(lessons(&world)?.is_empty());
+        let status = CycleStore::open_existing_in_job_root(jobs.root())
+            .map_err(ctx("open cycle store"))?
+            .ok_or(TestError::Missing("cycle store"))?
+            .load("cycle-released")
+            .map_err(ctx("cycle"))?
+            .status();
+        assert!(status.pending_observations > 0, "the lessons stay pending");
+        Ok(())
     }
 }

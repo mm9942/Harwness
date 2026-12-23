@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_grant_title">Rights on memories</string>
+    <string name="uia_memory_grant_intro">Rights for this device last until you withdraw them. The assistant can never give itself a right.</string>
+    <string name="uia_memory_grant_only_host">New rights are granted on the host.</string>
+    <string name="uia_memory_grant_none">No rights yet</string>
+    <string name="uia_memory_grant_ended">Ended, because the entry or a right below it changed</string>
+    <string name="uia_memory_grant_allow">Allow %1$s</string>
+    <string name="uia_memory_grant_allow_again">Allow %1$s again</string>
+    <string name="uia_memory_grant_this_device">For this device</string>
+    <string name="uia_memory_grant_other_device">Propose for another device</string>
+    <string name="uia_memory_grant_for_device">For device %1$s</string>
+    <string name="uia_memory_grant_proposal">This is only a proposal. It takes effect after you confirm it on the host within 7 days.</string>
+    <string name="uia_memory_grant_waiting">Waits for confirmation on the host until %1$s</string>
+    <string name="uia_memory_grant_inference_effect">The text goes to %1$s / %2$s and stays readable in the main conversation.</string>
+    <string name="uia_memory_grant_outreach_effect">It is also used in the background for contacting you.</string>
+    <string name="uia_memory_grant_agree">I agree to this</string>
+    <string name="uia_memory_grant_withdraw_read">This also ends the rights and derived entries that depend on it.</string>
+    <string name="uia_memory_grant_not_selected">This device has not selected this memory. The right takes effect only after you select it.</string>
+    <string name="uia_memory_grant_replaces">Replaces the current right, revision %1$s.</string>
+    <string name="uia_memory_grant_shared">This memory is shared.</string>
+</resources>

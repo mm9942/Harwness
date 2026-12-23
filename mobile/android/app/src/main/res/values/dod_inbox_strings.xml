@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s open DoD request</item>
+        <item quantity="other">%s open DoD requests</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Search this page</string>
+    <string name="dod_inbox_filter_all">All</string>
+    <string name="dod_inbox_filter_open">Open</string>
+    <string name="dod_inbox_filter_unconfirmed">Unconfirmed</string>
+    <string name="dod_inbox_filter_answered">Answered</string>
+    <string name="dod_inbox_no_matches">No matching items on this page.</string>
+    <string name="dod_findings_severity_other">Other</string>
+    <string name="dod_findings_filter_shown">Loaded entries shown: %1$d of %2$d.</string>
+    <string name="dod_findings_filter_hides">The filter hides every loaded entry (%1$d). Only loaded entries are searched, so matching findings may exist on other pages.</string>
+    <string name="dod_findings_filter_reset">Reset search and severity</string>
+    <string name="dod_answer_allow">Allow this occurrence</string>
+    <string name="dod_answer_low">Treat as low</string>
+    <string name="dod_answer_normal">Check normally</string>
+    <string name="dod_answer_confirm_skip">Do not check this occurrence further?</string>
+    <string name="dod_answer_confirm_normal">Send this case to the normal automatic check?</string>
+</resources>

@@ -40,6 +40,7 @@ use harw_catalog::{
 use harw_config::{
     InternalModelPoint, ResolvedConfig, ResolvedInternalModel, SkillToml, resolve_internal_model,
 };
+use harw_core::child_controller::ChildModelRequest;
 use harw_core::{
     ChildRegistryFactory, ManagedAgentSpawner, ModelProvider, PinnedModelProvider, StateStore,
 };
@@ -55,9 +56,8 @@ use harw_operations::operation::Operation;
 use harw_project_discovery::ProjectContext;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{
-    HostPermitWiring, IdentityOverrides,
-    assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits,
-    composition_tools_for_role, profile_for_role, role_names,
+    HostPermitWiring, IdentityOverrides, InstructionSource, NamedInstruction,
+    assemble_registry_with_named_context, composition_tools_for_role, profile_for_role, role_names,
 };
 
 use crate::approval::ApprovalChain;
@@ -120,8 +120,10 @@ pub fn internal_point_for_role(role: &str) -> Option<InternalModelPoint> {
 /// [`InternalModelPoint::RootOrchestrator`], jede mit
 /// `role = "child-orchestrator"` (darunter `coding-orchestrator`,
 /// `research-orchestrator`, `analysis-orchestrator`) →
-/// [`InternalModelPoint::SubOrchestrator`]. Ohne explizite Wahl lösen beide
-/// Stellen auf das Hauptmodell auf
+/// [`InternalModelPoint::SubOrchestrator`]. Diese Zuordnung kennt die
+/// Stelle im Baum nicht: ein Child-Orchestrator direkt unter der UIA läuft auf der
+/// Root-Stelle (`RuntimeChildRegistryFactory::internal_point_for_request`).
+/// Ohne explizite Wahl lösen beide Stellen auf das Hauptmodell auf
 /// ([`InternalModelPoint::uses_openrouter_default`] ist für sie `false`) —
 /// das Verhalten bleibt dann das bisherige Eltern-Modell.
 ///
@@ -269,9 +271,9 @@ pub fn definition_write_mode_for_parent_role(
 /// [`InternalModelPoint::WorkerComplex`], Addendum D+E) und die beiden
 /// Orchestrator-Stellen ([`InternalModelPoint::RootOrchestrator`],
 /// [`InternalModelPoint::SubOrchestrator`], R1, über
-/// [`orchestrator_point_for_organizational_role`]) — die übrigen
-/// Stellen (`SessionTitle`, `CompactionSummary`, `DreamReflection`) haben
-/// eigene Aufrufstellen außerhalb dieser Fabrik.
+/// [`orchestrator_point_for_organizational_role`] und die Stelle des Kindes
+/// im Baum) — die übrigen Stellen (`SessionTitle`, `CompactionSummary`,
+/// `DreamReflection`) haben eigene Aufrufstellen außerhalb dieser Fabrik.
 ///
 /// # Arguments
 /// - `config` (`&harw_config::ResolvedConfig`): die aufgelöste Konfiguration
@@ -279,7 +281,7 @@ pub fn definition_write_mode_for_parent_role(
 ///
 /// # Returns
 /// Eine Abbildung von Stelle auf ihr aufgelöstes Ergebnis, fertig zum
-/// Nachschlagen in [`RuntimeChildRegistryFactory::model_for`].
+/// Nachschlagen in [`RuntimeChildRegistryFactory::model_for_request`].
 #[must_use]
 pub fn resolve_internal_models_for_children(
     config: &harw_config::ResolvedConfig,
@@ -343,7 +345,7 @@ pub struct RuntimeChildRegistryFactory {
     /// as the root without creating a strong registry/spawner/runtime cycle.
     agent_job_submitter_slot: Arc<OnceLock<Weak<dyn AgentJobSubmitter>>>,
     /// Die aufgelöste Config des Elternlaufs, nur für
-    /// [`ChildRegistryFactory::reasoning_effort_defaults_for_role_task`]
+    /// [`ChildRegistryFactory::reasoning_effort_defaults_for_request`]
     /// (Welle 8: Rangfolge Provider > Modell > Agent > Rolle) — liefert die
     /// `providers`-/`models`-Tabellen, in denen `default_reasoning_effort`
     /// je Provider-/Modell-ID hinterlegt ist. `None`, solange
@@ -404,6 +406,10 @@ pub struct RuntimeChildRegistryFactory {
     /// [`Self::with_knowledge`] nicht aufgerufen wurde — dann bekommt kein
     /// Kind `workbench.show`/`diary.read`/`palace.*`/`kanban.*`.
     knowledge: Option<ChildKnowledgeWiring>,
+    /// Das aufgelöste Projektgedächtnis der Sitzung, dieselbe Instanz wie in
+    /// den Werkzeugen der Wurzel ([`Self::with_project_memory`]). `None`:
+    /// kein Werkzeug eines Kindes prüft ein Projektgedächtnis.
+    tool_memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
     /// Runde 5, Teil C: automatische Diary-Einträge der Kinder (Verdichtung,
     /// Sitzungsende; Agent-Id = laufgebundene Id des Kindes, siehe
     /// [`Self::child_caller_identity`]). `None`, solange
@@ -418,6 +424,7 @@ pub struct RuntimeChildRegistryFactory {
     /// Controller-Auswahl und Rollenwahl für **neu** gestartete Kinder. Nur
     /// bei der Fabrik des Wurzel-Baums gesetzt; `None` → Stand des Starts.
     live_models: Option<Arc<crate::live_model::LiveModelRouting>>,
+    exact_model_route: bool,
     /// Plan R9, Teil B: benutzerdefinierte Agenten aus dem Roster
     /// ([`harw_registry_defaults::AgentRoster::custom_wiring`]), nach
     /// Spawn-Name. Ihre geklemmte IR liegt in [`Self::builtin_definitions`];
@@ -480,7 +487,7 @@ struct PendingSkillInjector {
 /// `::skill_label_backing`). `admit_inner` lässt ein Label nach dem
 /// Aktivierungsschnitt nur stehen, solange mindestens eines seiner
 /// deckenden Werkzeuge freigeschaltet bleibt (Review-Befund: ein Kind, dem
-/// die Eltern-Aktivierung alle Schreibwerkzeuge sperrt, bekommt keinen
+/// der Elternteil kein Schreibwerkzeug weitergeben darf, bekommt keinen
 /// Skill für `filesystem.write`).
 struct ChildSkillInjection {
     /// Der Injektor mit frischem Sitzungszustand.
@@ -605,9 +612,11 @@ impl RuntimeChildRegistryFactory {
             delegate_wave_store: None,
             home_context: None,
             knowledge: None,
+            tool_memory: None,
             diary: None,
             uia_worker_routing: None,
             live_models: None,
+            exact_model_route: false,
             custom_agents: HashMap::new(),
             pending_run_identities: Mutex::new(HashMap::new()),
             announced_child_sessions: Mutex::new(HashMap::new()),
@@ -627,6 +636,11 @@ impl RuntimeChildRegistryFactory {
     #[must_use]
     pub fn with_live_models(mut self, live: Arc<crate::live_model::LiveModelRouting>) -> Self {
         self.live_models = Some(live);
+        self
+    }
+
+    pub(crate) fn with_exact_model_route(mut self, exact: bool) -> Self {
+        self.exact_model_route = exact;
         self
     }
 
@@ -814,6 +828,9 @@ impl RuntimeChildRegistryFactory {
 
     /// Aktuelle Auflösung einer internen Modellstelle (live, sonst Start).
     fn resolved_point(&self, point: InternalModelPoint) -> Option<ResolvedInternalModel> {
+        if self.exact_model_route {
+            return None;
+        }
         match &self.live_models {
             Some(live) => live.resolved_internal_model(point),
             None => self.internal_models.get(&point).cloned(),
@@ -823,6 +840,9 @@ impl RuntimeChildRegistryFactory {
     /// Der Modellanbieter eines Kindes auf dem Hauptmodell: mit Live-Wahl
     /// ein Pin auf deren Provider/Modell, sonst das Eltern-Modell.
     fn main_model(&self) -> Arc<dyn ModelProvider> {
+        if self.exact_model_route {
+            return Arc::clone(&self.model);
+        }
         match &self.live_models {
             Some(live) => live.main_model_provider(&self.model),
             None => Arc::clone(&self.model),
@@ -835,6 +855,12 @@ impl RuntimeChildRegistryFactory {
         &self,
         config: &harw_config::ResolvedConfig,
     ) -> (Option<String>, Option<String>) {
+        if self.exact_model_route {
+            return (
+                self.model.pinned_provider_id(),
+                self.model.pinned_model_id(),
+            );
+        }
         if let Some((provider, model)) = self.live_models.as_ref().and_then(|live| live.live_main())
         {
             return (provider, Some(model));
@@ -1016,7 +1042,7 @@ impl RuntimeChildRegistryFactory {
     /// (einschließlich des Rückfalls auf das erste nutzbare Katalogmodell),
     /// für die UIA-Worker-Fabrik das Modell der UIA-Sitzung. Der Spawner
     /// budgetiert damit das Kontextfenster eines Kindes ohne Rollen-Pin
-    /// ([`ChildRegistryFactory::main_model_for_task`]) und setzt es als
+    /// ([`ChildRegistryFactory::main_model_for_request`]) und setzt es als
     /// `active_model` des Kindes. Ohne Aufruf liefert die Fabrik keine
     /// Aussage.
     ///
@@ -1040,7 +1066,7 @@ impl RuntimeChildRegistryFactory {
     /// dann bit-identisch zum Verhalten vor dieser Ergänzung.
     ///
     /// Mit Aufruf reicht [`Self::build_registry`] beide Werte an
-    /// [`assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits`]
+    /// [`assemble_registry_with_named_context`]
     /// durch; nur ein mit [`harw_sandbox::SandboxProfile::Host`] gebauter
     /// `ShellToolProvider` hängt die Verdrahtung tatsächlich an (siehe deren
     /// Dokumentation) — `uia-shell-worker` und `host-process-worker` erreicht
@@ -1174,15 +1200,36 @@ impl RuntimeChildRegistryFactory {
     }
 
     /// Die Kontextfragmente einer Kind-Rolle: fest gebundene Skills
-    /// ([`Self::skill_fragments_for_role`]) und — wenn die Rolle den
+    /// ([`Self::named_skills_for_role`]) und — wenn die Rolle den
     /// Skill-Katalog bekommt — die einzeilige Katalog-Zeile
     /// ([`harw_registry_defaults::skill_catalog_hint`]).
-    fn skill_context_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
-        let mut fragments = self.skill_fragments_for_role(role)?;
+    fn named_context_for_role(&self, role: &str) -> Result<Vec<NamedInstruction>, AgentSpawnError> {
+        let mut fragments = self.named_skills_for_role(role)?;
         if let Some(index) = self.skill_catalog_index_for(role) {
-            fragments.push(harw_registry_defaults::skill_catalog_hint(index.len()));
+            fragments.push(NamedInstruction::new(
+                InstructionSource::SkillCatalog,
+                harw_registry_defaults::skill_catalog_hint(index.len()),
+            ));
         }
         Ok(fragments)
+    }
+
+    #[cfg(test)]
+    fn skill_context_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+        Ok(self
+            .named_context_for_role(role)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect())
+    }
+
+    #[cfg(test)]
+    fn skill_fragments_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+        Ok(self
+            .named_skills_for_role(role)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect())
     }
 
     /// PL-100 WP 1.5 (PL-97 §8.1): der Skill-Injektor einer Kind-Sitzung von
@@ -1201,7 +1248,7 @@ impl RuntimeChildRegistryFactory {
     ///   (Triage, `intel-scout`, `context-steward`, Matrix-Sitze) und
     ///   benutzerdefinierte Agenten über ihnen bekommen deshalb keinen: ihr
     ///   Kontext bleibt bei ihren fest gebundenen Skills (etwa `harw-dod` der
-    ///   Triage-Rollen, [`Self::skill_fragments_for_role`]), und Sensor- oder
+    ///   Triage-Rollen, [`Self::named_skills_for_role`]), und Sensor- oder
     ///   Werkzeugtext kann ihnen keinen weiteren Skill zuspielen.
     /// - Werkzeug-Filter ([`harw_core::skill_injection::ToolAvailability`]):
     ///   registriert sind die Werkzeuge, die das Kind höchstens aufrufen kann
@@ -1225,12 +1272,14 @@ impl RuntimeChildRegistryFactory {
     ///   ([`ChildSkillInjection::label_backing`]); der Kern lässt das Label
     ///   nach dem Aktivierungsschnitt nur stehen, solange eines davon
     ///   freigeschaltet bleibt.
-    /// - Bewusst nicht hier: der Schnitt der Kind-Aktivierung mit der des
-    ///   Elternteils (`narrow_base_activation` in `admit_inner`,
-    ///   `harw-core/src/child_controller.rs`). `parent.tools` ist die
-    ///   Eltern-**Registry** geschnitten mit der Eltern-Aktivierung; ein nur
-    ///   dem Kind registriertes Werkzeug (`cargo.test_one` des
-    ///   `test-engineer`) fehlt darin, bleibt aber aufrufbar. Den exakten
+    /// - Bewusst nicht hier: der Schnitt der Kind-Aktivierung mit dem, was
+    ///   der Elternteil weitergeben darf (`narrow_base_activation` in
+    ///   `admit_inner`, `harw-core/src/child_controller.rs`): seine eigene
+    ///   Aktivierung plus `pass_on_tools`, selbst geschnitten mit der
+    ///   weitergebbaren Menge seines Elternteils. `parent.tools` nennt davon
+    ///   nur, was die Eltern-**Registry** bedient oder der Elternteil
+    ///   ausdrücklich weitergibt; ein nur dem Kind registriertes Werkzeug
+    ///   kann darin fehlen und bleibt trotzdem aufrufbar. Den exakten
     ///   Schnitt macht der Kern bei der Übergabe (`admit_inner`, nach
     ///   `narrow_base_activation`) über
     ///   [`harw_core::SkillInjector::narrowed_to_callable`].
@@ -1295,7 +1344,7 @@ impl RuntimeChildRegistryFactory {
     /// PL-100 WP 1.5: die Namen der fest gebundenen Skills von `role` — die
     /// direkt konfigurierten des Katalogs vor denen der eingebauten
     /// Definition, ohne Dubletten (dieselbe Liste, aus der
-    /// [`Self::skill_fragments_for_role`] die Instruktionsfragmente lädt).
+    /// [`Self::named_skills_for_role`] die Instruktionsfragmente lädt).
     fn fixed_skill_names(&self, role: &str) -> Vec<String> {
         let definition: &[String] = self
             .builtin_definitions
@@ -1430,6 +1479,8 @@ impl RuntimeChildRegistryFactory {
     /// (laufgebundene Agent-Id, nie der bloße Rollenname), `palace.*` auf
     /// `established`-Knoten,
     /// `kanban.*` (nur Root-Orchestrator, jeder Aufruf fragt) ohne Übergang.
+    /// Das Projektgedächtnis, das ihre Zugriffe prüft, kommt aus
+    /// [`Self::with_project_memory`].
     ///
     /// # Arguments
     /// - `store` (`Arc<KnowledgeStore>`): derselbe Speicher wie
@@ -1446,6 +1497,29 @@ impl RuntimeChildRegistryFactory {
             store,
             kanban_ledger,
         });
+        self
+    }
+
+    /// Hinterlegt das aufgelöste Projektgedächtnis der Sitzung für die
+    /// Werkzeuge der Kinder.
+    ///
+    /// # Beschreibung
+    /// Reiner Erbauer-Schritt. Gebunden werden die lesenden
+    /// Wissenswerkzeuge ([`Self::with_knowledge`]) und die Skill-Vorschläge
+    /// des `agent-steward`. In einem isolierten Projekt lehnen sie damit einen
+    /// fremden Wissensspeicher ab, prüfen die Rechte vor jedem Zugriff erneut
+    /// und legen Vorschläge im Anteil ab.
+    ///
+    /// # Arguments
+    /// - `memory`: ein Klon der Instanz, die auch die Provider der Wurzel
+    ///   tragen (die Grenzen je Turn gelten gemeinsam); `None` → keine
+    ///   Prüfung.
+    #[must_use]
+    pub fn with_project_memory(
+        mut self,
+        memory: Option<harw_registry_defaults::memory_tools::ToolMemory>,
+    ) -> Self {
+        self.tool_memory = memory;
         self
     }
 
@@ -1535,11 +1609,19 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::WorkbenchReadToolProvider::TOOL_NAMES,
             harw_registry_defaults::WorkbenchReadToolProvider::TOOL_PERMISSIONS,
         ) {
+            // Derselbe Scope wie `workbench.show` der Wurzel und `/workbench`.
+            let project_root = self
+                .home_context
+                .as_ref()
+                .map_or(self.project.project_root.as_path(), |context| {
+                    context.memory.project_root()
+                });
             builder = builder.tool_provider(Arc::new(
                 harw_registry_defaults::WorkbenchReadToolProvider::new(Arc::clone(store))
                     .with_project(harw_knowledge::workbench::WorkbenchScope::project_for_path(
-                        &self.project.project_root,
-                    )),
+                        project_root,
+                    ))
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1547,7 +1629,8 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::DiaryToolProvider::TOOL_PERMISSIONS,
         ) {
             builder = builder.tool_provider(Arc::new(
-                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), agent.clone()),
+                harw_registry_defaults::DiaryToolProvider::new(Arc::clone(store), agent.clone())
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1555,7 +1638,8 @@ impl RuntimeChildRegistryFactory {
             harw_registry_defaults::PalaceToolProvider::TOOL_PERMISSIONS,
         ) {
             builder = builder.tool_provider(Arc::new(
-                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store)),
+                harw_registry_defaults::PalaceToolProvider::new(Arc::clone(store))
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         if admits(
@@ -1564,7 +1648,8 @@ impl RuntimeChildRegistryFactory {
         ) {
             builder = builder.tool_provider(Arc::new(
                 harw_registry_defaults::KanbanReadToolProvider::new(Arc::clone(store))
-                    .with_ledger(knowledge.kanban_ledger.clone()),
+                    .with_ledger(knowledge.kanban_ledger.clone())
+                    .with_project_memory(self.tool_memory.clone()),
             ));
         }
         builder
@@ -1681,6 +1766,25 @@ impl RuntimeChildRegistryFactory {
             Some(harw_core::TaskComplexity::Simple) => InternalModelPoint::WorkerSimple,
             Some(harw_core::TaskComplexity::Complex) | None => InternalModelPoint::WorkerComplex,
         })
+    }
+
+    /// Wie [`Self::internal_point_for_task`], zusätzlich mit der Stelle des
+    /// Kindes im Baum: ein Child-Orchestrator direkt unter der UIA bekommt
+    /// [`InternalModelPoint::RootOrchestrator`], an jeder anderen Stelle (auch
+    /// bei unbekanntem Elternteil) [`InternalModelPoint::SubOrchestrator`].
+    /// Alle übrigen Rollen hängen nicht an der Stelle.
+    fn internal_point_for_request(
+        &self,
+        request: ChildModelRequest<'_>,
+    ) -> Option<InternalModelPoint> {
+        match self.internal_point_for_task(request.role, request.complexity) {
+            Some(InternalModelPoint::SubOrchestrator)
+                if request.directly_below_user_interface() =>
+            {
+                Some(InternalModelPoint::RootOrchestrator)
+            }
+            point => point,
+        }
     }
 
     /// Die interne Modellstelle einer Kind-Rolle (Addendum C + R1).
@@ -1888,7 +1992,7 @@ impl RuntimeChildRegistryFactory {
     /// Definition der Rolle Skills verlangt, aber kein Skill-Katalog
     /// hinterlegt ist ([`Self::with_skill_catalog`]): ohne Katalog lässt sich
     /// weder „aktiviert" prüfen noch der Skill laden.
-    fn skill_fragments_for_role(&self, role: &str) -> Result<Vec<String>, AgentSpawnError> {
+    fn named_skills_for_role(&self, role: &str) -> Result<Vec<NamedInstruction>, AgentSpawnError> {
         let definition_skills: &[String] = self
             .builtin_definitions
             .get(role)
@@ -1930,10 +2034,7 @@ impl RuntimeChildRegistryFactory {
                 "runtime.child_skill.injected"
             );
         }
-        Ok(snapshots
-            .iter()
-            .map(SkillRuntimeSnapshot::instruction_fragment)
-            .collect())
+        Ok(snapshots.iter().map(bound_skill).collect())
     }
 
     /// Liefert Provider-/Modell-Reasoning-Effort-Defaults für eine bereits
@@ -1999,7 +2100,7 @@ impl RuntimeChildRegistryFactory {
     ///
     /// # Description
     /// Gemeinsame Hilfsfunktion für [`ChildRegistryFactory::model_for`] und
-    /// [`ChildRegistryFactory::model_for_task`], damit beide dieselbe
+    /// [`ChildRegistryFactory::model_for_request`], damit beide dieselbe
     /// Pinning-Logik nutzen und nicht auseinanderlaufen.
     fn pinned_model_for_point(
         &self,
@@ -2135,8 +2236,58 @@ fn dod_services(
     services
 }
 
+/// Die Reducer-Kennung, mit der `delegate_wave` ein Kind der Rolle `role`
+/// startet; ein benutzerdefinierter Agent bekommt die seiner Basisrolle.
+/// `None` (Rolle ohne Reducer) macht die Rolle unerreichbar.
+fn wave_reducer_id(
+    custom_agents: &HashMap<String, harw_registry_defaults::CustomAgentWiring>,
+    role: &str,
+) -> Option<&'static str> {
+    let role = custom_agents
+        .get(role)
+        .map_or(role, |wiring| wiring.base_role.as_str());
+    harw_registry_defaults::authority_reducer_for_role(role).map(|reducer| reducer.id())
+}
+
+/// Die Urheber-Decke eines `agent-steward` aus dem Grant seines Elternteils
+/// (Nachtrag K3).
+///
+/// # Description
+/// `ParentGrant::tools` ist die weitergebbare Menge des Elternteils (eigene
+/// Werkzeuge plus `pass_on_tools`, geschnitten mit der seines Elternteils)
+/// und begrenzt deshalb auch `pass_on_tools`; `*` in `child_orchestrators`
+/// bleibt stehen.
+///
+/// # Returns
+/// `None` ohne bekannte Eltern-Rolle.
+fn definition_author_ceiling(
+    parent: &harw_core::ParentGrant,
+) -> Option<harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling> {
+    // Nachtrag K3: ohne bekannte Eltern-Rolle bleibt die Decke `None`
+    // (fail-closed) — niemand verleiht Rechte, deren Urheber sich nicht
+    // einmal einer Rolle zuordnen lässt.
+    parent.role.map(|parent_role| {
+        harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
+            role: parent_role,
+            pass_on_tools: parent.tools.clone(),
+            child_orchestrators: parent.child_orchestrators.clone(),
+            tools: parent.tools.clone(),
+            permissions: parent.permissions.clone(),
+            max_depth: parent.max_depth,
+            budget_tokens: parent.budget_tokens,
+            effort_cap: parent.reasoning_effort.clone(),
+        }
+    })
+}
+
 /// Die `delegate_wave`-Policy: Reducer und Delegationsziele je Rolle, mit
 /// benutzerdefinierten Agenten über ihre Basisrolle (Plan R9, Teile B/C).
+///
+/// Nur `executor` und benutzerdefinierte Agenten über ihm bekommen
+/// `reduce_to_read_execute` (Workspace lesen, Prozesse starten, nie
+/// schreiben); jede andere Rolle behält ihren bisherigen Reducer. Das
+/// Ergebnis wird weiter mit der Sandbox des Aufrufers geschnitten: ohne
+/// `ExecuteProcess` dort startet auch der `executor` keinen Prozess.
 fn delegate_wave_policy(
     custom_agents: &HashMap<String, harw_registry_defaults::CustomAgentWiring>,
 ) -> harw_core_bridge::DelegateWavePolicy {
@@ -2150,12 +2301,7 @@ fn delegate_wave_policy(
         Arc::new(custom_agents.keys().cloned().collect());
     let target_custom = Arc::clone(&custom);
     let policy = harw_core_bridge::DelegateWavePolicy::new(
-        move |role: &str| {
-            let role = target_custom
-                .get(role)
-                .map_or(role, |wiring| wiring.base_role.as_str());
-            harw_registry_defaults::authority_reducer_for_role(role).map(|reducer| reducer.id())
-        },
+        move |role: &str| wave_reducer_id(&target_custom, role),
         move |role: &str| match custom.get(role) {
             Some(wiring) => wiring.delegation_targets.clone().or_else(|| {
                 harw_registry_defaults::authority::delegation_targets_for_role(&wiring.base_role)
@@ -2319,37 +2465,49 @@ impl RuntimeChildRegistryFactory {
                 .builtin_definitions
                 .get(role)
                 .map(ExecutableAgentIr::role),
+            extra_context: Vec::new(),
+        };
+        let named_context = {
             // Welle 4: die direkt konfigurierten Skills der Rolle als
             // Instruktionsfragmente (leer ohne Skill-Katalog). Runde 7,
             // Teil M: rollenspezifische Regeln (Game Master) stehen davor.
-            extra_context: {
-                let mut fragments = self.skill_context_for_role(role)?;
-                if let Some(prompt) =
-                    harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
-                {
-                    fragments.insert(0, prompt.to_owned());
-                }
-                // Plan R9, Teil B: die Arbeitsanweisung eines
-                // benutzerdefinierten Agenten (aus seiner IR:
-                // `instructions_file` bzw. `system.md`, #22 Welle 1B).
-                if let Some(instructions) = self
-                    .custom_agents
-                    .get(role)
-                    .and_then(|wiring| wiring.instructions.as_deref())
-                {
-                    fragments.insert(0, format!("# Arbeitsanweisung ({role})\n{instructions}"));
-                }
-                // #22 Welle 1B: `job.goal_kind` und `spawn.workspace_hint`
-                // der IR als Auftragsrahmen des Kindes.
-                if let Some(note) = self
-                    .builtin_definitions
-                    .get(role)
-                    .and_then(|ir| spawn_metadata_note(role, ir))
-                {
-                    fragments.push(note);
-                }
-                fragments
-            },
+            let mut fragments = self.named_context_for_role(role)?;
+            if let Some(prompt) = harw_registry_defaults::embedded_agents::builtin_role_prompt(role)
+            {
+                fragments.insert(
+                    0,
+                    NamedInstruction::new(InstructionSource::BuiltinRole, prompt.to_owned()),
+                );
+            }
+            // Plan R9, Teil B: die Arbeitsanweisung eines
+            // benutzerdefinierten Agenten (aus seiner IR:
+            // `instructions_file` bzw. `system.md`, #22 Welle 1B).
+            if let Some(instructions) = self
+                .custom_agents
+                .get(role)
+                .and_then(|wiring| wiring.instructions.as_deref())
+            {
+                fragments.insert(
+                    0,
+                    NamedInstruction::new(
+                        InstructionSource::AgentInstructions,
+                        format!("# Arbeitsanweisung ({role})\n{instructions}"),
+                    ),
+                );
+            }
+            // #22 Welle 1B: `job.goal_kind` und `spawn.workspace_hint`
+            // der IR als Auftragsrahmen des Kindes.
+            if let Some(note) = self
+                .builtin_definitions
+                .get(role)
+                .and_then(|ir| spawn_metadata_note(role, ir))
+            {
+                fragments.push(NamedInstruction::new(
+                    InstructionSource::SpawnContract,
+                    note,
+                ));
+            }
+            fragments
         };
         // Eine Kette je Kind: `for_child` legt eine Folgezelle an
         // ([`ApprovalModeCell::follower`], seit 2026-09-24 ungedeckelt —
@@ -2389,21 +2547,21 @@ impl RuntimeChildRegistryFactory {
         // benutzerdefinierten Agenten — mit den Rechten seines Manifests.
         // Ein reiner Schnitt: nie mehr als das Profil.
         let granted = self.granted_for(role, profile);
-        let assembled =
-            assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits(
-                profile,
-                &self.project,
-                overrides,
-                child_chain.mode().clone(),
-                &granted,
-                None,
-                &self.sandbox_profile,
-                self.host_permit_wiring.clone(),
-            )
-            .map_err(|error| AgentSpawnError {
-                kind: Default::default(),
-                message: format!("could not assemble child registry for role '{role}': {error}"),
-            })?;
+        let assembled = assemble_registry_with_named_context(
+            profile,
+            &self.project,
+            overrides,
+            child_chain.mode().clone(),
+            &granted,
+            None,
+            &self.sandbox_profile,
+            self.host_permit_wiring.clone(),
+            named_context,
+        )
+        .map_err(|error| AgentSpawnError {
+            kind: Default::default(),
+            message: format!("could not assemble child registry for role '{role}': {error}"),
+        })?;
         // `install_over_default`, nicht `install`:
         // `assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_and_permits`
         // hat die `DefaultApprovalPolicy` über `child_chain.mode()` bereits
@@ -2725,8 +2883,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// # Beschreibung
     /// [`internal_point_for_role`] bzw. — für Orchestrator-Definitionen —
     /// [`orchestrator_point_for_organizational_role`] (R1) bildet `role` auf
-    /// eine interne Modellstelle ab (Addendum C). Ist keine Stelle zuständig, keine
-    /// aufgelöste Stelle bekannt (`self.internal_models` leer, z. B. weil
+    /// eine interne Modellstelle ab (Addendum C), ohne die Stelle des Kindes
+    /// im Baum; die kennt nur [`Self::model_for_request`]. Ist keine Stelle
+    /// zuständig, keine aufgelöste Stelle bekannt (`self.internal_models` leer, z. B. weil
     /// [`Self::with_internal_models`] nie aufgerufen wurde) oder die
     /// aufgelöste Stelle das Hauptmodell ([`ResolvedInternalModel::is_main_model`]),
     /// liefert diese Funktion unverändert den Eltern-Modellanbieter — sonst
@@ -2737,6 +2896,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// Nie: jede Auflösung fällt bei Unklarheit auf das Eltern-Modell
     /// zurück, statt zu scheitern.
     fn model_for(&self, role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        if self.exact_model_route {
+            return Ok(Arc::clone(&self.model));
+        }
         // Runde 5, Teil G: UIA-Worker-Fabrik → eigene Wahl je Rolle.
         if let Some(routing) = &self.uia_worker_routing {
             return Ok(routing.model_for_role(role));
@@ -2747,14 +2909,70 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         Ok(self.pinned_model_for_point(role, point))
     }
 
-    /// Liefert den Modellanbieter für eine Kind-Rolle unter Berücksichtigung
-    /// der Aufgabenkomplexität (Addendum D+E).
+    /// [`Self::model_for_request`] ohne bekannte Stelle im Baum.
+    fn model_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        self.model_for_request(ChildModelRequest {
+            role,
+            complexity,
+            parent_role: None,
+        })
+    }
+
+    /// [`Self::main_model_for_request`] ohne bekannte Stelle im Baum.
+    fn main_model_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.main_model_for_request(ChildModelRequest {
+            role,
+            complexity,
+            parent_role: None,
+        })
+    }
+
+    /// [`Self::pinned_provider_for_request`] ohne bekannte Stelle im Baum.
+    fn pinned_provider_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.pinned_provider_for_request(ChildModelRequest {
+            role,
+            complexity,
+            parent_role: None,
+        })
+    }
+
+    /// [`Self::main_provider_for_request`] ohne bekannte Stelle im Baum.
+    fn main_provider_for_task(
+        &self,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+    ) -> Option<String> {
+        self.main_provider_for_request(ChildModelRequest {
+            role,
+            complexity,
+            parent_role: None,
+        })
+    }
+
+    /// Liefert den Modellanbieter für ein Kind nach Rolle, Aufgabenkomplexität
+    /// (Addendum D+E) und Stelle im Baum.
     ///
     /// # Beschreibung
     /// Eine Rolle mit eigener interner Modellstelle
     /// ([`internal_point_for_role`], z. B. `explorer`, die Recherche-Rollen,
     /// `memory-steward`) hat Vorrang — `complexity` wird dann ignoriert,
-    /// unverändert wie [`Self::model_for`]. Sonst: ist die Rolle laut ihrer
+    /// unverändert wie [`Self::model_for`]. Ein Orchestrator direkt unter der
+    /// UIA nutzt [`InternalModelPoint::RootOrchestrator`], ein
+    /// Child-Orchestrator an jeder anderen Stelle
+    /// [`InternalModelPoint::SubOrchestrator`]; ein unbekannter Elternteil
+    /// zählt nicht als UIA. Sonst: ist die Rolle laut ihrer
     /// eingebauten [`ExecutableAgentIr`] eine Worker-Rolle
     /// (`role() == AgentRoleId::Worker`), wird
     /// [`InternalModelPoint::WorkerSimple`] bei
@@ -2764,38 +2982,50 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// weder eine bekannte interne Stelle noch (laut eingebauter IR) eine
     /// Worker-Rolle, bleibt es unverändert beim Eltern-Modellanbieter.
     ///
+    /// Die sechs `*_for_request`-Methoden wählen über dieselbe Stelle, damit
+    /// Modell, Provider und Effort zusammenpassen; die `*_for_task`-Fassungen
+    /// delegieren hierher, nie umgekehrt.
+    ///
     /// # Fehler
     /// Nie: jede Auflösung fällt bei Unklarheit auf das Eltern-Modell zurück.
-    fn model_for_task(
+    fn model_for_request(
         &self,
-        role: &str,
-        complexity: Option<harw_core::TaskComplexity>,
+        request: ChildModelRequest<'_>,
     ) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        if self.exact_model_route {
+            return Ok(Arc::clone(&self.model));
+        }
         // Runde 5, Teil G: UIA-Worker-Fabrik → eigene Wahl je Rolle.
         if let Some(routing) = &self.uia_worker_routing {
-            return Ok(routing.model_for_role(role));
+            return Ok(routing.model_for_role(request.role));
         }
-        match self.internal_point_for_task(role, complexity) {
-            Some(point) => Ok(self.pinned_model_for_point(role, point)),
+        match self.internal_point_for_request(request) {
+            Some(point) => Ok(self.pinned_model_for_point(request.role, point)),
             None => Ok(self.main_model()),
         }
     }
 
-    /// Das Modell, das ein ungepinntes Kind dieser Rolle ruft (Teil C).
+    /// Das Modell, das der Kind-Provider dieser Anfrage fest anspricht.
+    fn pinned_model_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.model_for_request(request)
+            .ok()
+            .and_then(|provider| provider.pinned_model_id())
+    }
+
+    /// Das Modell, das ein ungepinntes Kind dieser Anfrage ruft (Teil C).
     ///
     /// # Beschreibung
-    /// [`Self::with_effective_main_model`], solange die Rolle nicht auf eine
+    /// [`Self::with_effective_main_model`], solange die Anfrage nicht auf eine
     /// aufgelöste, vom Hauptmodell abweichende interne Modellstelle fällt —
     /// dort bestimmt der Pin das Modell (oder, bei einer Stelle ohne eigenes
     /// Modell, der gepinnte Provider), und das Hauptmodell wäre die falsche
     /// Aussage.
-    fn main_model_for_task(
-        &self,
-        role: &str,
-        complexity: Option<harw_core::TaskComplexity>,
-    ) -> Option<String> {
+    fn main_model_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        if self.exact_model_route {
+            return self.model.pinned_model_id();
+        }
         let pinned_point = self
-            .internal_point_for_task(role, complexity)
+            .internal_point_for_request(request)
             .and_then(|point| self.resolved_point(point))
             .is_some_and(|resolved| !resolved.is_main_model());
         if pinned_point {
@@ -2809,28 +3039,23 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         self.effective_main_model.clone()
     }
 
-    /// Der Provider, den der Kind-Provider dieser Rolle fest anspricht
+    /// Der Provider, den der Kind-Provider dieser Anfrage fest anspricht
     /// (Pin einer Rollenwahl, der UIA-Worker-Wahl oder des Live-Wechsels).
-    fn pinned_provider_for_task(
-        &self,
-        role: &str,
-        complexity: Option<harw_core::TaskComplexity>,
-    ) -> Option<String> {
-        self.model_for_task(role, complexity)
+    fn pinned_provider_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        self.model_for_request(request)
             .ok()
             .and_then(|provider| provider.pinned_provider_id())
     }
 
-    /// Der Provider, den ein ungepinntes Kind dieser Rolle ruft (Anzeige
+    /// Der Provider, den ein ungepinntes Kind dieser Anfrage ruft (Anzeige
     /// `<provider>/<modell>`): Live-Wahl, sonst die Hauptauswahl der Fabrik,
     /// sonst die Config-Vorgabe; `None` bei einer gepinnten Stelle.
-    fn main_provider_for_task(
-        &self,
-        role: &str,
-        complexity: Option<harw_core::TaskComplexity>,
-    ) -> Option<String> {
+    fn main_provider_for_request(&self, request: ChildModelRequest<'_>) -> Option<String> {
+        if self.exact_model_route {
+            return self.model.pinned_provider_id();
+        }
         let pinned_point = self
-            .internal_point_for_task(role, complexity)
+            .internal_point_for_request(request)
             .and_then(|point| self.resolved_point(point))
             .is_some_and(|resolved| !resolved.is_main_model());
         if pinned_point {
@@ -2854,8 +3079,10 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// # Rückgabe
     /// `Some(&ExecutableAgentIr)` für eine eingebaute Rolle, sonst `None`.
     /// Der Kern zieht daraus Tool-Aktivierung, Budget und Pause-Sperre des
-    /// Kindes; die Aktivierung wird danach zusätzlich mit der der Wurzel
-    /// geschnitten (`harw-core/src/child_controller.rs`, W2A-02).
+    /// Kindes; die Aktivierung wird danach zusätzlich mit dem geschnitten,
+    /// was der Elternteil weitergeben darf: seine eigene Aktivierung plus
+    /// `pass_on_tools`, nie mehr als die weitergebbare Menge seines
+    /// Elternteils (`harw-core/src/child_controller.rs`, W2A-02).
     fn executable_agent_ir(&self, role: &str) -> Option<&ExecutableAgentIr> {
         self.builtin_definitions.get(role)
     }
@@ -2869,7 +3096,7 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// ([`Self::reasoning_effort_defaults_for_point`]). Sonst — auch für eine
     /// Worker-Rolle ohne bekannte Komplexität — `(None, None)`, weil ohne
     /// Komplexität nicht zwischen `WorkerSimple`/`WorkerComplex`
-    /// unterschieden werden kann; [`Self::reasoning_effort_defaults_for_role_task`]
+    /// unterschieden werden kann; [`Self::reasoning_effort_defaults_for_request`]
     /// ist die vollständige Fassung.
     fn reasoning_effort_defaults_for_role(
         &self,
@@ -2884,18 +3111,8 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         self.reasoning_effort_defaults_for_point(point)
     }
 
-    /// Wie [`Self::reasoning_effort_defaults_for_role`], zusätzlich mit der
-    /// Aufgabenkomplexität (Addendum D+E) — spiegelt exakt die Auswahllogik
-    /// von [`Self::model_for_task`]: eine bekannte interne Modellstelle hat
-    /// Vorrang; sonst wird bei einer laut eingebauter [`ExecutableAgentIr`]
-    /// registrierten Worker-Rolle [`InternalModelPoint::WorkerSimple`] bzw.
-    /// [`InternalModelPoint::WorkerComplex`] verwendet; jede andere Rolle
-    /// (auch eine, die auf das Eltern-Hauptmodell zurückfällt) liefert
-    /// `(None, None)` — die Provider-/Modell-ID des aktiven Hauptmodells ist
-    /// dieser Fabrik nicht bekannt (siehe Feld-Doku
-    /// [`Self::reasoning_effort_config`]); für die UIA-Wurzelsitzung selbst
-    /// löst `crate::assembly` diese Ebene direkt gegen die Config auf, nicht
-    /// über diese Fabrik.
+    /// [`Self::reasoning_effort_defaults_for_request`] ohne bekannte Stelle im
+    /// Baum.
     fn reasoning_effort_defaults_for_role_task(
         &self,
         role: &str,
@@ -2904,21 +3121,33 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         Option<harw_types::ReasoningEffort>,
         Option<harw_types::ReasoningEffort>,
     ) {
-        if let Some(point) = self.internal_point_for_child(role) {
-            return self.reasoning_effort_defaults_for_point(point);
+        self.reasoning_effort_defaults_for_request(ChildModelRequest {
+            role,
+            complexity,
+            parent_role: None,
+        })
+    }
+
+    /// Wie [`Self::reasoning_effort_defaults_for_role`], zusätzlich mit der
+    /// Aufgabenkomplexität (Addendum D+E) und der Stelle im Baum — dieselbe
+    /// interne Modellstelle wie [`Self::model_for_request`]. Eine Rolle ohne
+    /// Stelle (auch eine, die auf das Eltern-Hauptmodell zurückfällt) liefert
+    /// `(None, None)` — die Provider-/Modell-ID des aktiven Hauptmodells ist
+    /// dieser Fabrik nicht bekannt (siehe Feld-Doku
+    /// [`Self::reasoning_effort_config`]); für die UIA-Wurzelsitzung selbst
+    /// löst `crate::assembly` diese Ebene direkt gegen die Config auf, nicht
+    /// über diese Fabrik.
+    fn reasoning_effort_defaults_for_request(
+        &self,
+        request: ChildModelRequest<'_>,
+    ) -> (
+        Option<harw_types::ReasoningEffort>,
+        Option<harw_types::ReasoningEffort>,
+    ) {
+        match self.internal_point_for_request(request) {
+            Some(point) => self.reasoning_effort_defaults_for_point(point),
+            None => (None, None),
         }
-        let is_worker = self
-            .builtin_definitions
-            .get(role)
-            .is_some_and(|ir| ir.role() == harw_agent_dsl::roles::AgentRoleId::Worker);
-        if !is_worker {
-            return (None, None);
-        }
-        let point = match complexity {
-            Some(harw_core::TaskComplexity::Simple) => InternalModelPoint::WorkerSimple,
-            Some(harw_core::TaskComplexity::Complex) | None => InternalModelPoint::WorkerComplex,
-        };
-        self.reasoning_effort_defaults_for_point(point)
     }
 
     /// Baut die Registry eines Kindes unter Kenntnis der effektiven Rechte
@@ -2941,11 +3170,15 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// - `mode` = [`definition_write_mode_for_parent_role`]`(parent.role)`.
     /// - `ceiling` = die Urheber-Decke des Elternteils
     ///   ([`harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling`]),
-    ///   aus den effektiven Rechten aus `parent` gebaut — **nur**, wenn
+    ///   aus den effektiven Rechten aus `parent` gebaut
+    ///   ([`definition_author_ceiling`]) — **nur**, wenn
     ///   `parent.role` bekannt ist (`Some`); ein unbekannter Eltern-Rollen-Wert
     ///   (`None`) lässt die Decke `None` und damit den Provider fail-closed
     ///   auf `agents.validate`/`agents.list_proposals` beschränkt, genau wie
     ///   Nachtrag K3 es fordert ("Fehlt sie → fail-closed").
+    /// - `memory` = das Projektgedächtnis aus [`Self::with_project_memory`]:
+    ///   ein isoliertes Projekt behält seine Skill-Vorschläge im Anteil und
+    ///   ändert keine Agentendefinition.
     ///
     /// # Arguments
     /// - `role` (`&str`): der registrierte Rollenname.
@@ -2996,27 +3229,15 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
                 .builtin_definitions
                 .get(role)
                 .map(ExecutableAgentIr::role),
-            extra_context: self.skill_context_for_role(role)?,
             ..IdentityOverrides::default()
         };
+        let named_context = self.named_context_for_role(role)?;
         // Runde 7, Teil A6: wie in `build_registry`.
         let child_chain = self.chain.for_child_with_mandate(
             harw_extension_api::auto_mode::ChildMandate::from_spawn_input(role, input),
         );
 
-        // Nachtrag K3: ohne bekannte Eltern-Rolle bleibt die Decke `None`
-        // (fail-closed) — niemand verleiht Rechte, deren Urheber sich nicht
-        // einmal einer Rolle zuordnen lässt.
-        let ceiling = parent.role.map(|parent_role| {
-            harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
-                role: parent_role,
-                tools: parent.tools.clone(),
-                permissions: parent.permissions.clone(),
-                max_depth: parent.max_depth,
-                budget_tokens: parent.budget_tokens,
-                effort_cap: parent.reasoning_effort.clone(),
-            }
-        });
+        let ceiling = definition_author_ceiling(parent);
         let access = harw_registry_defaults::profile::AgentDefinitionAccess {
             project_agents_dir: Some(
                 self.project
@@ -3027,20 +3248,24 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
             profile_agents_dir: self.profile_agents_dir.clone(),
             mode: definition_write_mode_for_parent_role(parent.role),
             ceiling,
+            memory: self.tool_memory.clone(),
         };
 
-        let assembled =
-            harw_registry_defaults::profile::assemble_registry_for_project_with_definition_access(
-                profile,
-                &self.project,
-                overrides,
-                child_chain.mode().clone(),
-                Some(access),
-            )
-            .map_err(|error| AgentSpawnError {
-                kind: Default::default(),
-                message: format!("could not assemble child registry for role '{role}': {error}"),
-            })?;
+        let assembled = assemble_registry_with_named_context(
+            profile,
+            &self.project,
+            overrides,
+            child_chain.mode().clone(),
+            &profile.required_permissions(),
+            Some(access),
+            &harw_sandbox::SandboxProfile::Strict,
+            None,
+            named_context,
+        )
+        .map_err(|error| AgentSpawnError {
+            kind: Default::default(),
+            message: format!("could not assemble child registry for role '{role}': {error}"),
+        })?;
         // `install_over_default`: siehe Begründung in `build_registry`.
         let registry_builder = self
             .with_deferred_job_submitter(child_chain.install_over_default(assembled.registry))
@@ -3100,10 +3325,13 @@ fn child_registry_tool_names(registry: &ExtensionRegistry) -> Vec<String> {
 /// nicht der Weg, auf dem ein direkt gestartetes Kind seine Rechte bekommt
 /// (der `test-engineer` über der Analyst-Basis hält `ExecuteProcess` für
 /// `cargo.test_one`), und der Kern schneidet die Kind-Aktivierung nur mit
-/// der Eltern-**Aktivierung** (`narrow_base_activation`), nicht mit der
-/// Eltern-Registry: ein nur dem Kind registriertes Werkzeug bleibt
-/// aufrufbar. Diesen Aktivierungsschnitt macht der Kern bei der Übergabe
-/// des Injektors (`admit_inner`, nach `narrow_base_activation`, über
+/// dem, was der Elternteil **weitergeben** darf (`narrow_base_activation`:
+/// eigene Aktivierung plus `pass_on_tools`, selbst geschnitten mit der
+/// weitergebbaren Menge seines Elternteils), nicht mit der Eltern-Registry:
+/// ein nur dem Kind registriertes Werkzeug bleibt aufrufbar, wenn der
+/// Elternteil es weitergeben darf. Diesen Aktivierungsschnitt macht der Kern
+/// bei der Übergabe des Injektors (`admit_inner`, nach
+/// `narrow_base_activation`, über
 /// [`harw_core::SkillInjector::narrowed_to_callable`]).
 ///
 /// # Arguments
@@ -3172,8 +3400,8 @@ struct CapabilityLabels {
 /// trägt ([`harw_registry_defaults::authority::tool_permission`]): ein
 /// lesendes Kind mit `fs.read` deckt `filesystem.read`, nie
 /// `filesystem.write`. Diese Werkzeuge sind die Deckung des Labels
-/// ([`CapabilityLabels::backing`]); sperrt die Eltern-Aktivierung später
-/// alle, nimmt der Kern das Label weg. Labels mit Schreib- oder
+/// ([`CapabilityLabels::backing`]); darf der Elternteil keines davon
+/// weitergeben, nimmt der Kern das Label weg. Labels mit Schreib- oder
 /// Ausführungsrecht werden all-of geprüft, damit
 /// `[filesystem.read, filesystem.write]` ein lesendes Kind nicht über das
 /// Lese-Label erreicht.
@@ -3390,6 +3618,25 @@ pub fn skill_instruction_fragments_with_index(
     index: Option<&SkillIndex>,
     skill_names: &[String],
 ) -> RuntimeResult<Vec<String>> {
+    Ok(named_skills(config, skill_roots, index, skill_names)?
+        .into_iter()
+        .map(|entry| entry.body)
+        .collect())
+}
+
+fn bound_skill(snapshot: &SkillRuntimeSnapshot) -> NamedInstruction {
+    NamedInstruction::new(
+        InstructionSource::BoundSkill(snapshot.name.clone()),
+        snapshot.instruction_fragment(),
+    )
+}
+
+fn named_skills(
+    config: &ResolvedConfig,
+    skill_roots: &[PathBuf],
+    index: Option<&SkillIndex>,
+    skill_names: &[String],
+) -> RuntimeResult<Vec<NamedInstruction>> {
     let snapshots = load_enabled_skills(
         |name| config.skills.get(name),
         skill_roots,
@@ -3399,10 +3646,7 @@ pub fn skill_instruction_fragments_with_index(
     .map_err(|detail| RuntimeError::Registry {
         detail: format!("could not load skills: {detail}"),
     })?;
-    Ok(snapshots
-        .iter()
-        .map(SkillRuntimeSnapshot::instruction_fragment)
-        .collect())
+    Ok(snapshots.iter().map(bound_skill).collect())
 }
 
 /// Die Skill-Fragmente eines benannten Agenten aus `agents/<agent>/agent.toml`
@@ -3445,6 +3689,21 @@ pub fn root_skill_fragments(
     root_ir: Option<&ExecutableAgentIr>,
     legacy_agent: Option<&str>,
 ) -> RuntimeResult<Vec<String>> {
+    Ok(
+        root_named_skills(config, skill_roots, index, root_ir, legacy_agent)?
+            .into_iter()
+            .map(|entry| entry.body)
+            .collect(),
+    )
+}
+
+pub(crate) fn root_named_skills(
+    config: &ResolvedConfig,
+    skill_roots: &[PathBuf],
+    index: &SkillIndex,
+    root_ir: Option<&ExecutableAgentIr>,
+    legacy_agent: Option<&str>,
+) -> RuntimeResult<Vec<NamedInstruction>> {
     let legacy: &[String] = legacy_agent
         .and_then(|agent| config.agents.get(agent))
         .map(|agent| agent.skills.as_slice())
@@ -3454,7 +3713,7 @@ pub fn root_skill_fragments(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    skill_instruction_fragments_with_index(config, skill_roots, Some(index), &names)
+    named_skills(config, skill_roots, Some(index), &names)
 }
 
 /// Die Fragmente **aller** aktivierten Skills der Konfiguration, nach Namen
@@ -3589,6 +3848,75 @@ impl AgentSpawner for DeferredManagedSpawner {
         }
     }
 
+    // Die Auswahlnotiz auch unterhalb der Wurzel; sonst verwürfe der
+    // Trait-Default sie für jeden Aufrufer unter der Wurzel.
+    fn note_selection(
+        &self,
+        parent: &harw_types::SessionId,
+        handoff_call_id: &harw_types::ToolCallId,
+        record: harw_extension_api::SelectionRecord,
+    ) {
+        if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
+            spawner.note_selection(parent, handoff_call_id, record);
+        }
+    }
+
+    // Befristete Rechte auch unterhalb der Wurzel; sonst sähe ein Orchestrator
+    // weder seine Rechte noch seine Bitten und könnte keine stellen. Ohne
+    // Spawner gilt das Verhalten des Trait-Defaults: ablehnen, nichts melden,
+    // nichts vermerken, nichts zeigen.
+    fn review_grant(
+        &self,
+        caller: &harw_types::SessionId,
+        call_id: &harw_types::ToolCallId,
+        arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        self.slot.get().and_then(Weak::upgrade).map_or_else(
+            || Err("temporary rights are not available in this session".to_owned()),
+            |spawner| spawner.review_grant(caller, call_id, arguments),
+        )
+    }
+
+    fn note_grant_answer(
+        &self,
+        caller: &harw_types::SessionId,
+        call_id: &harw_types::ToolCallId,
+        answer: harw_extension_api::GrantAnswer,
+    ) {
+        if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
+            spawner.note_grant_answer(caller, call_id, answer);
+        }
+    }
+
+    fn record_missing_rights(
+        &self,
+        session: &harw_types::SessionId,
+        call_id: Option<&harw_types::ToolCallId>,
+        missing: harw_extension_api::MissingRights,
+    ) -> Option<String> {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|spawner| spawner.record_missing_rights(session, call_id, missing))
+    }
+
+    fn grant_view(&self, session: &harw_types::SessionId) -> harw_extension_api::GrantView {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|spawner| spawner.grant_view(session))
+            .unwrap_or_default()
+    }
+
+    // Auch unterhalb der Wurzel: sonst gälte der Trait-Default `false`, und
+    // ein im Hintergrund weiterlaufendes Kind würde als beendet gemeldet.
+    fn child_runs_in_background(&self, child: &harw_types::SessionId) -> bool {
+        self.slot
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|spawner| spawner.child_runs_in_background(child))
+    }
+
     // Runde 9, E3: `agent.message` an ein eigenes, beendetes Kind wird auch
     // unterhalb der Wurzel zur Fortsetzung.
     fn resumable_child_role(
@@ -3618,10 +3946,10 @@ impl AgentSpawner for DeferredManagedSpawner {
     fn acknowledge_background_notices(
         &self,
         parent: &harw_types::SessionId,
-        children: &[harw_types::SessionId],
+        ids: &[harw_types::ItemId],
     ) {
         if let Some(spawner) = self.slot.get().and_then(Weak::upgrade) {
-            spawner.acknowledge_background_notices(parent, children);
+            spawner.acknowledge_background_notices(parent, ids);
         }
     }
 
@@ -4469,6 +4797,7 @@ mod tests {
             specialization: raw.specialization,
             name: raw.name,
             description: raw.description,
+            persona: None,
             reasoning_effort: raw.reasoning_effort,
             authority: harw_agent_dsl::authority::AuthorityCeiling::default(),
             trace: harw_agent_dsl::resolved::ResolutionTrace { steps: Vec::new() },
@@ -4849,6 +5178,20 @@ mod tests {
     fn factory_with_orchestrator_point(
         point: InternalModelPoint,
     ) -> TestResult<RuntimeChildRegistryFactory> {
+        let factory = RuntimeChildRegistryFactory::new(
+            test_project(),
+            Arc::new(harw_core::EchoModelProvider::new("echo")),
+            test_chain(&harw_config::ResolvedConfig::default()),
+        )
+        .map_err(ctx("factory builds"))?;
+        with_orchestrator_point(factory, point)
+    }
+
+    /// Löst an `factory` genau die Stelle `point` auf (`acme`/`acme-model`).
+    fn with_orchestrator_point(
+        factory: RuntimeChildRegistryFactory,
+        point: InternalModelPoint,
+    ) -> TestResult<RuntimeChildRegistryFactory> {
         let mut config = harw_config::ResolvedConfig::default();
         config
             .providers
@@ -4856,7 +5199,6 @@ mod tests {
         config
             .models
             .insert("acme-model".to_owned(), test_model_toml(Some("low"))?);
-        let chain = test_chain(&config);
         let mut internal_models = HashMap::new();
         internal_models.insert(
             point,
@@ -4867,14 +5209,271 @@ mod tests {
                 source: harw_config::InternalModelSource::Explicit,
             },
         );
-        Ok(RuntimeChildRegistryFactory::new(
-            test_project(),
-            Arc::new(harw_core::EchoModelProvider::new("echo")),
-            chain,
+        Ok(factory
+            .with_internal_models(internal_models)
+            .with_reasoning_effort_config(Arc::new(config)))
+    }
+
+    /// Die Antwort der Fabrik auf eine Modellanfrage: gepinntes Modell und
+    /// gepinnter Provider, Hauptmodell und -provider, Effort-Defaults.
+    type ModelAnswer = (
+        [Option<String>; 4],
+        (
+            Option<harw_types::ReasoningEffort>,
+            Option<harw_types::ReasoningEffort>,
+        ),
+    );
+
+    /// Alle Antworten der `*_for_request`-Methoden auf eine Anfrage.
+    fn answer_for_request(
+        factory: &RuntimeChildRegistryFactory,
+        role: &str,
+        complexity: Option<harw_core::TaskComplexity>,
+        parent_role: Option<harw_agent_dsl::roles::AgentRoleId>,
+    ) -> ModelAnswer {
+        let request = ChildModelRequest {
+            role,
+            complexity,
+            parent_role,
+        };
+        (
+            [
+                factory.pinned_model_for_request(request),
+                factory.pinned_provider_for_request(request),
+                factory.main_model_for_request(request),
+                factory.main_provider_for_request(request),
+            ],
+            factory.reasoning_effort_defaults_for_request(request),
         )
-        .map_err(ctx("factory builds"))?
-        .with_internal_models(internal_models)
-        .with_reasoning_effort_config(Arc::new(config)))
+    }
+
+    /// Die Antwort einer auf `acme`/`acme-model` aufgelösten Stelle.
+    fn acme_answer() -> ModelAnswer {
+        (
+            [
+                Some("acme-model".to_owned()),
+                Some("acme".to_owned()),
+                None,
+                None,
+            ],
+            (
+                Some(harw_types::ReasoningEffort::High),
+                Some(harw_types::ReasoningEffort::Low),
+            ),
+        )
+    }
+
+    /// Prüft, dass `role` an `parent_role` ungepinnt bleibt und keine
+    /// Effort-Defaults bekommt.
+    fn assert_unpinned(
+        factory: &RuntimeChildRegistryFactory,
+        role: &str,
+        parent_role: Option<harw_agent_dsl::roles::AgentRoleId>,
+    ) {
+        let ([model, provider, ..], efforts) = answer_for_request(factory, role, None, parent_role);
+        assert_eq!((model, provider), (None, None), "{role} {parent_role:?}");
+        assert_eq!(efforts, (None, None), "{role} {parent_role:?}");
+    }
+
+    /// Prüft die Stellenregel für den Child-Orchestrator `role` an zwei
+    /// Fabriken, die nur die Root- bzw. nur die Sub-Stelle auflösen.
+    fn assert_position_decides(
+        root: &RuntimeChildRegistryFactory,
+        sub: &RuntimeChildRegistryFactory,
+        role: &str,
+    ) {
+        use harw_agent_dsl::roles::AgentRoleId;
+
+        let below_uia = Some(AgentRoleId::UserInterface);
+        assert_eq!(
+            answer_for_request(root, role, None, below_uia),
+            acme_answer(),
+            "{role}"
+        );
+        assert_unpinned(sub, role, below_uia);
+        for parent_role in [
+            Some(AgentRoleId::RootOrchestrator),
+            Some(AgentRoleId::ChildOrchestrator),
+            // Unbekannt ist nicht „unter der UIA".
+            None,
+        ] {
+            assert_unpinned(root, role, parent_role);
+            assert_eq!(
+                answer_for_request(sub, role, None, parent_role),
+                acme_answer(),
+                "{role} {parent_role:?}"
+            );
+        }
+    }
+
+    /// Ein Child-Orchestrator direkt unter der UIA läuft auf der Root-Stelle,
+    /// sonst auf der Sub-Stelle; Modell, Provider und Effort stimmen überein.
+    /// Ein eigener Child-Orchestrator folgt derselben Regel.
+    #[test]
+    fn child_orchestrator_model_follows_its_position() -> TestResult {
+        const LEAD: &str = "review-lead";
+        assert_position_decides(
+            &factory_with_orchestrator_point(InternalModelPoint::RootOrchestrator)?,
+            &factory_with_orchestrator_point(InternalModelPoint::SubOrchestrator)?,
+            role_names::CODING_ORCHESTRATOR,
+        );
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let custom = || {
+            factory_with_home_agents(
+                dir.path(),
+                &[],
+                &[(
+                    LEAD,
+                    r#"schema = "harwness.agent/v1"
+id = "user.agent.review-lead@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.child-orchestrator-base@1" }
+role = "child-orchestrator"
+specialization = "review-lead"
+
+[delegation]
+targets = ["explorer"]
+"#,
+                )],
+                &[],
+            )
+        };
+        let root = with_orchestrator_point(custom()?, InternalModelPoint::RootOrchestrator)?;
+        assert!(root.custom_agents.contains_key(LEAD));
+        let sub = with_orchestrator_point(custom()?, InternalModelPoint::SubOrchestrator)?;
+        assert_position_decides(&root, &sub, LEAD);
+        Ok(())
+    }
+
+    /// Worker und namensgebundene Rollen hängen nicht an der Stelle, und die
+    /// `*_for_task`-Fassungen sind die Anfrage ohne bekannten Elternteil.
+    #[test]
+    fn position_changes_no_worker_and_task_methods_equal_an_unknown_parent() -> TestResult {
+        use harw_agent_dsl::roles::AgentRoleId;
+
+        for point in [
+            InternalModelPoint::RootOrchestrator,
+            InternalModelPoint::SubOrchestrator,
+            InternalModelPoint::Explorer,
+            InternalModelPoint::WorkerSimple,
+        ] {
+            let factory = factory_with_orchestrator_point(point)?;
+            for complexity in [None, Some(harw_core::TaskComplexity::Simple)] {
+                for role in [role_names::EXPLORER, role_names::EXECUTOR] {
+                    let unknown = answer_for_request(&factory, role, complexity, None);
+                    for parent_role in [
+                        AgentRoleId::UserInterface,
+                        AgentRoleId::RootOrchestrator,
+                        AgentRoleId::ChildOrchestrator,
+                    ] {
+                        assert_eq!(
+                            answer_for_request(&factory, role, complexity, Some(parent_role)),
+                            unknown,
+                            "{role} {point:?} {parent_role:?}"
+                        );
+                    }
+                }
+                for role in [
+                    role_names::EXPLORER,
+                    role_names::EXECUTOR,
+                    role_names::ROOT_ORCHESTRATOR,
+                    role_names::CODING_ORCHESTRATOR,
+                ] {
+                    let by_task: ModelAnswer = (
+                        [
+                            factory.pinned_model_for_task(role, complexity),
+                            factory.pinned_provider_for_task(role, complexity),
+                            factory.main_model_for_task(role, complexity),
+                            factory.main_provider_for_task(role, complexity),
+                        ],
+                        factory.reasoning_effort_defaults_for_role_task(role, complexity),
+                    );
+                    assert_eq!(
+                        by_task,
+                        answer_for_request(&factory, role, complexity, None),
+                        "{role} {point:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// In einer Welle bekommt nur `executor` (und ein eigener Agent über ihm)
+    /// den Reducer mit Prozessrecht.
+    #[test]
+    fn only_the_executor_gets_the_execute_reducer_in_a_wave() -> TestResult {
+        const EXECUTE: &str = "reduce_to_read_execute";
+        for role in role_names::ALL {
+            assert_eq!(
+                wave_reducer_id(&HashMap::new(), role) == Some(EXECUTE),
+                *role == role_names::EXECUTOR,
+                "{role}"
+            );
+        }
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let factory = factory_with_home_agents(
+            dir.path(),
+            &[],
+            &[
+                (
+                    "build-runner",
+                    r#"schema = "harwness.agent/v1"
+id = "user.agent.build-runner@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.executor@1" }
+role = "worker"
+specialization = "build-runner"
+"#,
+                ),
+                (
+                    "web-scout",
+                    r#"schema = "harwness.agent/v1"
+id = "user.agent.web-scout@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.explorer@1" }
+role = "worker"
+specialization = "web-scout"
+"#,
+                ),
+            ],
+            &[],
+        )?;
+        assert_eq!(factory.lookup_role("build-runner"), role_names::EXECUTOR);
+        assert_eq!(
+            wave_reducer_id(&factory.custom_agents, "build-runner"),
+            Some(EXECUTE)
+        );
+        assert_eq!(
+            wave_reducer_id(&factory.custom_agents, "web-scout"),
+            wave_reducer_id(&HashMap::new(), role_names::EXPLORER)
+        );
+        assert_eq!(wave_reducer_id(&factory.custom_agents, "unbekannt"), None);
+        Ok(())
+    }
+
+    /// Die Urheber-Decke übernimmt weitergebbare Werkzeuge und
+    /// Orchestrator-Freigaben samt `*`; ohne Eltern-Rolle gibt es keine.
+    #[test]
+    fn definition_author_ceiling_copies_the_parent_grant() -> TestResult {
+        let mut parent = parent_grant(["fs.read", "shell.exec"]);
+        parent.child_orchestrators = ["*", role_names::CODING_ORCHESTRATOR]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let ceiling = definition_author_ceiling(&parent)
+            .ok_or(TestError::Missing("ceiling of a known parent role"))?;
+        assert_eq!(Some(ceiling.role), parent.role);
+        assert_eq!(ceiling.tools, parent.tools);
+        assert_eq!(ceiling.pass_on_tools, parent.tools);
+        assert_eq!(ceiling.child_orchestrators, parent.child_orchestrators);
+        assert_eq!(ceiling.max_depth, parent.max_depth);
+
+        parent.role = None;
+        assert!(definition_author_ceiling(&parent).is_none());
+        Ok(())
     }
 
     #[test]
@@ -5357,6 +5956,7 @@ mod tests {
             max_depth: 2,
             budget_tokens: 0,
             reasoning_effort: None,
+            child_orchestrators: BTreeSet::new(),
         }
     }
 
@@ -5440,7 +6040,7 @@ mod tests {
     /// den Rechten des Elternteils, nicht seiner Registry. Hält der
     /// Elternteil kein `fsread.*` in `parent.tools`, bekommt das
     /// `explorer`-Kind `fsread-tools` trotzdem (der Kern schneidet nur mit
-    /// der Eltern-Aktivierung); fehlt dem Elternteil `ReadWorkspace`, fallen
+    /// dem, was der Elternteil weitergeben darf); fehlt dem Elternteil `ReadWorkspace`, fallen
     /// alle lesenden Workspace-Werkzeuge und das Label `filesystem.read`
     /// weg; ohne Rechte bleibt kein werkzeug- oder rechtegebundener Skill.
     #[test]
@@ -6146,7 +6746,7 @@ mod tests {
         assert_eq!(writer.callable, ["filesystem.write", "process.execute"]);
         // Review-Befund: die Deckung nennt jedes aufrufbare Werkzeug mit dem
         // Recht des Labels, damit der Kern das Label erst wegnimmt, wenn
-        // die Eltern-Aktivierung alle sperrt.
+        // der Elternteil keines davon weitergeben darf.
         assert_eq!(
             writer.backing,
             backing(&[
@@ -6283,16 +6883,35 @@ specialization = "web-scout"
         Ok(())
     }
 
-    /// Lässt ein `explorer`-Kind über den echten Admissionsweg zu: die
-    /// Laufzeit-Fabrik mit den mitgelieferten Skills als Rolle eines
-    /// [`ManagedAgentSpawner`], eine externe Wurzel (`root-orchestrator`,
-    /// lokale Wurzeldecke, Sandbox mit `ReadWorkspace`), deren Aktivierung
-    /// genau `disabled` sperrt, und das öffentliche
-    /// [`AgentSpawner::spawn_child`]. Liefert den Skill-Injektor, den die
-    /// Kind-Sitzung danach trägt.
-    async fn spawned_explorer_injector(
+    /// Ein echter Spawner mit dem Startauftrag für ein `explorer`-Kind
+    /// ([`explorer_spawner`]).
+    struct ExplorerSpawner {
+        spawner: ManagedAgentSpawner,
+        manager: Arc<Mutex<harw_core::SessionManager>>,
+        input: SpawnInput,
+        sandbox: harw_authority::SandboxSpec,
+    }
+
+    /// Die Laufzeit-Fabrik mit den mitgelieferten Skills als Rolle eines
+    /// [`ManagedAgentSpawner`] und eine externe Wurzel (`root-orchestrator`,
+    /// lokale Wurzeldecke, Sandbox mit `ReadWorkspace` über `dir/ws`), deren
+    /// Aktivierung genau `disabled` sperrt.
+    fn explorer_spawner(dir: &std::path::Path, disabled: &[&str]) -> TestResult<ExplorerSpawner> {
+        explorer_spawner_below(
+            dir,
+            disabled,
+            harw_agent_dsl::roles::AgentRoleId::RootOrchestrator,
+            Vec::new(),
+        )
+    }
+
+    /// Wie [`explorer_spawner`], mit Rolle und Child-Orchestratoren der Wurzel.
+    fn explorer_spawner_below(
+        dir: &std::path::Path,
         disabled: &[&str],
-    ) -> TestResult<Arc<harw_core::SkillInjector>> {
+        root_role: harw_agent_dsl::roles::AgentRoleId,
+        allowed_child_orchestrators: Vec<String>,
+    ) -> TestResult<ExplorerSpawner> {
         use harw_agent_dsl::roles::AgentRoleId;
 
         let factory = Arc::new(factory_with_bundled_skills()?);
@@ -6300,11 +6919,10 @@ specialization = "web-scout"
             .executable_agent_ir(role_names::EXPLORER)
             .map_or(AgentRoleId::Worker, ExecutableAgentIr::role);
 
-        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
-        let workspace = dir.path().join("ws");
+        let workspace = dir.join("ws");
         std::fs::create_dir_all(&workspace).map_err(ctx("workspace dir"))?;
         let registry = harw_authority::WorkspaceRegistry::build(
-            dir.path(),
+            dir,
             [harw_authority::WorkspaceRegistration {
                 tenant: harw_types::TenantId::from_str("t"),
                 workspace: harw_types::WorkspaceId::from_str("ws"),
@@ -6349,8 +6967,8 @@ specialization = "web-scout"
                         approval_actor: Some(harw_types::ApprovalActor::Operator {
                             id: "skill-injector-handover-test".to_owned(),
                         }),
-                        organizational_role: AgentRoleId::RootOrchestrator,
-                        allowed_child_orchestrators: Vec::new(),
+                        organizational_role: root_role,
+                        allowed_child_orchestrators,
                         trace: None,
                         ceiling: Some(crate::ceiling::root_ceiling(
                             crate::spec::CeilingPolicy::LocalRoot,
@@ -6367,6 +6985,28 @@ specialization = "web-scout"
             context: serde_json::Value::Null,
             ceiling: None,
         };
+        Ok(ExplorerSpawner {
+            spawner,
+            manager,
+            input,
+            sandbox,
+        })
+    }
+
+    /// Lässt ein `explorer`-Kind über den echten Admissionsweg zu
+    /// ([`explorer_spawner`] und das öffentliche
+    /// [`AgentSpawner::spawn_child`]). Liefert den Skill-Injektor, den die
+    /// Kind-Sitzung danach trägt.
+    async fn spawned_explorer_injector(
+        disabled: &[&str],
+    ) -> TestResult<Arc<harw_core::SkillInjector>> {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager,
+            input,
+            sandbox,
+        } = explorer_spawner(dir.path(), disabled)?;
         let child = AgentSpawner::spawn_child(&spawner, role_names::EXPLORER, input, sandbox, None)
             .await
             .map_err(|error| {
@@ -6384,11 +7024,260 @@ specialization = "web-scout"
         Ok(injector)
     }
 
+    /// Hält die `detail`-Texte der `Admitted`-Ereignisse fest.
+    #[derive(Default)]
+    struct AdmittedDetails(Mutex<Vec<Option<String>>>);
+
+    impl harw_core::OrchestrationObserver for AdmittedDetails {
+        fn on_orchestration_event(&self, event: harw_protocol::AgentOrchestrationEvent) {
+            if event.status == harw_protocol::AgentOrchestrationStatus::Admitted {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.detail);
+            }
+        }
+    }
+
+    /// Eine Auswahlnotiz für `explorer`.
+    fn explorer_selection() -> harw_extension_api::SelectionRecord {
+        harw_extension_api::SelectionRecord {
+            agent: role_names::EXPLORER.to_owned(),
+            origin: harw_extension_api::TargetOrigin::BuiltIn,
+            reason: harw_extension_api::SelectionReason::Ranked,
+            task_kind: None,
+            matched_words: vec!["exploration".to_owned()],
+            next: None,
+            unsuitable: Vec::new(),
+        }
+    }
+
+    /// Der Spawner-Adapter der Kind-Registries reicht die Auswahlnotiz an den
+    /// Spawner weiter: sie steht im `Admitted`-Ereignis des danach
+    /// gestarteten Kindes.
+    #[tokio::test]
+    async fn deferred_spawner_forwards_the_selection_note() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager: _manager,
+            input,
+            sandbox,
+        } = explorer_spawner(dir.path(), &[])?;
+        let details = Arc::new(AdmittedDetails::default());
+        let spawner = Arc::new(spawner.with_orchestration_observer(details.clone()));
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&spawner))
+            .map_err(|_| TestError::Unexpected("spawner slot already set".to_owned()))?;
+        let deferred = DeferredManagedSpawner { slot };
+
+        deferred.note_selection(
+            &input.parent_session_id,
+            &input.handoff_call_id,
+            explorer_selection(),
+        );
+        AgentSpawner::spawn_child(&deferred, role_names::EXPLORER, input, sandbox, None)
+            .await
+            .map_err(|error| TestError::Unexpected(error.message))?;
+
+        let details = details
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(
+            details[0]
+                .as_deref()
+                .is_some_and(|detail| detail.contains("reason=ranked matched=exploration")),
+            "{details:?}"
+        );
+        Ok(())
+    }
+
+    /// Ohne verbundenen Spawner ist die Auswahlnotiz wirkungslos.
+    #[test]
+    fn deferred_spawner_without_a_spawner_ignores_the_selection_note() {
+        let slot = Arc::new(OnceLock::new());
+        let deferred = DeferredManagedSpawner {
+            slot: Arc::clone(&slot),
+        };
+        deferred.note_selection(
+            &harw_types::SessionId::new(),
+            &harw_types::ToolCallId::new(),
+            explorer_selection(),
+        );
+        assert!(slot.get().is_none());
+    }
+
+    /// Befristete Rechte: der Spawner-Adapter der Kind-Registries vermerkt,
+    /// zeigt, prüft und meldet die Antwort wie der Spawner selbst.
+    #[tokio::test]
+    async fn deferred_spawner_forwards_temporary_rights() -> TestResult {
+        use harw_agent_dsl::roles::AgentRoleId;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager: _manager,
+            input,
+            sandbox,
+        } = explorer_spawner_below(
+            dir.path(),
+            &[],
+            AgentRoleId::UserInterface,
+            vec![role_names::RESEARCH_ORCHESTRATOR.to_owned()],
+        )?;
+        let mut spawner =
+            spawner.with_grant_policy(harw_registry_defaults::tool_permission, Vec::new());
+        for (role, organizational_role) in [
+            (
+                role_names::RESEARCH_ORCHESTRATOR,
+                AgentRoleId::ChildOrchestrator,
+            ),
+            (role_names::PLANNER, AgentRoleId::Worker),
+        ] {
+            spawner = spawner.with_role(
+                role,
+                harw_types::AgentRole::Agent {
+                    name: role.to_owned(),
+                },
+                organizational_role,
+                Arc::new(factory_with_bundled_skills()?),
+            );
+        }
+        let spawner = Arc::new(spawner);
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&spawner))
+            .map_err(|_| TestError::Unexpected("spawner slot already set".to_owned()))?;
+        let deferred = DeferredManagedSpawner { slot };
+        let root = input.parent_session_id.clone();
+        let orchestrator = AgentSpawner::spawn_child(
+            &deferred,
+            role_names::RESEARCH_ORCHESTRATOR,
+            input,
+            sandbox,
+            None,
+        )
+        .await
+        .map_err(|error| TestError::Unexpected(error.message))?;
+
+        // `planner` steht nicht in den Zielen des Orchestrators.
+        let request = deferred
+            .record_missing_rights(
+                &orchestrator,
+                Some(&harw_types::ToolCallId::new()),
+                harw_extension_api::MissingRights {
+                    target: role_names::PLANNER.to_owned(),
+                    target_not_granted: true,
+                    ..harw_extension_api::MissingRights::default()
+                },
+            )
+            .ok_or(TestError::Missing("the recorded request"))?;
+        for session in [&orchestrator, &root] {
+            let view = deferred.grant_view(session);
+            assert_eq!(view, spawner.grant_view(session));
+            assert_eq!(view.requests.len(), 1, "{view:?}");
+            assert_eq!(view.requests[0].id, request);
+        }
+
+        let call = harw_types::ToolCallId::new();
+        assert_eq!(
+            deferred.review_grant(&root, &call, &serde_json::json!({"request_id": request})),
+            Err("a reason is required".to_owned())
+        );
+        let question = deferred
+            .review_grant(
+                &root,
+                &call,
+                &serde_json::json!({"request_id": request, "reason": "a plan is needed"}),
+            )
+            .map_err(TestError::Unexpected)?;
+        assert!(question.contains(role_names::PLANNER), "{question}");
+        // Nur mit der weitergereichten Antwort gilt der Aufruf als genehmigt.
+        deferred.note_grant_answer(&root, &call, harw_extension_api::GrantAnswer::Approved);
+        let right = spawner
+            .activate_grant(&root, &call)
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert_eq!(right.receiver, orchestrator);
+        assert_eq!(deferred.grant_view(&orchestrator).rights.len(), 1);
+        Ok(())
+    }
+
+    /// Ohne verbundenen Spawner gibt es keine befristeten Rechte: ablehnen,
+    /// nichts vermerken, nichts zeigen.
+    #[test]
+    fn deferred_spawner_without_a_spawner_has_no_temporary_rights() {
+        let deferred = DeferredManagedSpawner {
+            slot: Arc::new(OnceLock::new()),
+        };
+        let session = harw_types::SessionId::new();
+        let call = harw_types::ToolCallId::new();
+        assert!(
+            deferred
+                .review_grant(&session, &call, &serde_json::json!({"reason": "r"}))
+                .is_err()
+        );
+        deferred.note_grant_answer(&session, &call, harw_extension_api::GrantAnswer::Approved);
+        assert_eq!(
+            deferred.record_missing_rights(
+                &session,
+                Some(&call),
+                harw_extension_api::MissingRights {
+                    target: role_names::EXECUTOR.to_owned(),
+                    target_not_granted: true,
+                    ..harw_extension_api::MissingRights::default()
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            deferred.grant_view(&session),
+            harw_extension_api::GrantView::default()
+        );
+    }
+
+    /// Der Spawner-Adapter der Kind-Registries meldet ein abgekoppeltes Kind
+    /// als weiterlaufend; ohne verbundenen Spawner bleibt es beim `false` des
+    /// Trait-Defaults.
+    #[tokio::test]
+    async fn deferred_spawner_reports_a_child_that_runs_in_the_background() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ExplorerSpawner {
+            spawner,
+            manager: _manager,
+            input,
+            sandbox,
+        } = explorer_spawner(dir.path(), &[])?;
+        let spawner = Arc::new(spawner);
+        let slot = Arc::new(OnceLock::new());
+        slot.set(Arc::downgrade(&spawner))
+            .map_err(|_| TestError::Unexpected("spawner slot already set".to_owned()))?;
+        let deferred = DeferredManagedSpawner { slot };
+        let child =
+            AgentSpawner::spawn_child(&deferred, role_names::EXPLORER, input, sandbox, None)
+                .await
+                .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(!deferred.child_runs_in_background(&child));
+
+        spawner
+            .detach_for_background(&child, None)
+            .map_err(|error| TestError::Unexpected(error.message))?;
+        assert!(deferred.child_runs_in_background(&child));
+
+        let unconnected = DeferredManagedSpawner {
+            slot: Arc::new(OnceLock::new()),
+        };
+        assert!(!unconnected.child_runs_in_background(&child));
+        Ok(())
+    }
+
     /// PL-100 WP 1.5 (Review-Befund): Ende-zu-Ende über den echten
     /// Admissionsweg ([`spawned_explorer_injector`]) statt über die einzeln
     /// gerufenen Fabrik-Methoden. Die Kind-Sitzung trägt den Injektor der
     /// Fabrik, geschnitten mit der Kind-Aktivierung, die der Kern mit der
-    /// der Wurzel geschnitten hat:
+    /// weitergebbaren Menge der Wurzel geschnitten hat (hier genau ihre
+    /// Aktivierung, sie nennt keine `pass_on_tools`):
     /// - sperrt die Wurzel alle `fsread.*` des Kindes, ist `fsread-tools`
     ///   nicht mehr wählbar; `git-read-tools` und `planning` (Label
     ///   `filesystem.read`, weiter von `git.*` gedeckt) bleiben;
@@ -7115,32 +8004,96 @@ specialization = "web-scout"
         Ok(())
     }
 
-    /// Die Werkzeugnamen, die [`RuntimeChildRegistryFactory::with_knowledge_readers`]
-    /// für `role` an einen leeren Builder hängt.
+    /// Eine Registry nur aus dem, was
+    /// [`RuntimeChildRegistryFactory::with_knowledge_readers`] für `role` an
+    /// einen leeren Builder hängt; `None` für eine Rolle ohne Profil.
+    fn knowledge_registry_for(
+        factory: &RuntimeChildRegistryFactory,
+        role: &str,
+    ) -> Option<ExtensionRegistry> {
+        let profile = profile_for_role(role)?;
+        let agent = factory.child_caller_identity(role).agent_id.clone();
+        Some(
+            factory
+                .with_knowledge_readers(
+                    role,
+                    &agent,
+                    profile,
+                    harw_extension_api::ExtensionRegistryBuilder::default(),
+                )
+                .build(),
+        )
+    }
+
+    /// Die sortierten Werkzeugnamen aus [`knowledge_registry_for`].
     fn knowledge_tools_mounted_for(
         factory: &RuntimeChildRegistryFactory,
         role: &str,
     ) -> Vec<String> {
-        let Some(profile) = profile_for_role(role) else {
-            return Vec::new();
-        };
-        let agent = factory.child_caller_identity(role).agent_id.clone();
-        let registry = factory
-            .with_knowledge_readers(
-                role,
-                &agent,
-                profile,
-                harw_extension_api::ExtensionRegistryBuilder::default(),
-            )
-            .build();
-        let mut names: Vec<String> = registry
-            .tool_providers()
-            .iter()
-            .flat_map(|provider| provider.tools())
-            .map(|spec| spec.name().to_owned())
-            .collect();
+        let mut names = knowledge_registry_for(factory, role)
+            .map(|registry| registry_tool_names(&registry))
+            .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// Ruft `tool` aus `registry` mit `arguments` in einer eigenen, rechtelosen
+    /// Sandbox auf.
+    async fn run_registry_tool(
+        registry: &ExtensionRegistry,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> TestResult<harw_tools::ToolOutput> {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).map_err(ctx("workspace dir"))?;
+        let tenant = harw_types::TenantId::from_str("t");
+        let workspace_id = harw_types::WorkspaceId::from_str("ws");
+        let binding = harw_authority::WorkspaceRegistry::build(
+            dir.path(),
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace_id.clone(),
+                root: workspace,
+            }],
+        )
+        .map_err(ctx("workspace registry"))?
+        .resolve(&tenant, &workspace_id)
+        .map_err(ctx("resolve"))?;
+        let execution = harw_extension_api::ToolExecutionContext::new(
+            harw_types::SessionId::new(),
+            harw_types::TurnId::new(),
+            harw_authority::SandboxSpec::from_resolved(
+                binding,
+                harw_authority::PermissionSet::from_policy(Vec::new()),
+            ),
+        );
+        let name = harw_tools::ToolName::new(tool);
+        let executor = registry
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&name))
+            .ok_or_else(|| TestError::Unexpected(format!("{tool} ohne Executor")))?;
+        let call = harw_extension_api::ToolCall {
+            id: harw_types::ToolCallId::new(),
+            name,
+            arguments,
+        };
+        executor
+            .execute(&execution, &call)
+            .await
+            .map_err(ctx("tool call"))
+    }
+
+    /// Das Projektgedächtnis von `context`, wie es die Montage bindet.
+    fn tool_memory_of(
+        context: &harw_home::ResolvedHomeContext,
+    ) -> harw_registry_defaults::memory_tools::ToolMemory {
+        harw_registry_defaults::memory_tools::ToolMemory::new(
+            context.memory.clone(),
+            &context.home,
+            &context.profile_dir,
+        )
     }
 
     /// Plan Teil D: eine Leserolle bekommt mit Wissensspeicher genau die
@@ -7198,6 +8151,143 @@ specialization = "web-scout"
                 "{role}"
             );
         }
+        Ok(())
+    }
+
+    /// In einem isolierten Projekt lehnt jedes lesende Wissenswerkzeug eines
+    /// Kindes einen fremden Wissensspeicher ab; über dem eigenen liest
+    /// `workbench.show` den Projekt-Scope des gebundenen Root-Space, nicht den
+    /// des erkannten Projektordners.
+    #[tokio::test]
+    async fn knowledge_readers_of_an_isolated_project_read_only_its_part() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let factory = |store: harw_knowledge::KnowledgeStore| {
+            RuntimeChildRegistryFactory::new(
+                test_project(),
+                Arc::new(harw_core::EchoModelProvider::new("echo")),
+                test_chain(&harw_config::ResolvedConfig::default()),
+            )
+            .map(|factory| {
+                factory
+                    .with_home_context(Arc::clone(&context))
+                    .with_project_memory(Some(tool_memory_of(&context)))
+                    .with_knowledge(Arc::new(store), None)
+            })
+            .map_err(ctx("factory builds"))
+        };
+
+        let foreign = factory(harw_knowledge::KnowledgeStore::new(
+            &harw_home::knowledge_dir(&context.profile_dir),
+        ))?;
+        let registry = knowledge_registry_for(&foreign, role_names::ROOT_ORCHESTRATOR)
+            .ok_or(TestError::Missing("profile of root-orchestrator"))?;
+        let tools = registry_tool_names(&registry);
+        assert!(tools.iter().any(|tool| tool == "kanban.list"), "{tools:?}");
+        for tool in &tools {
+            match run_registry_tool(&registry, tool, serde_json::json!({})).await? {
+                ToolOutput::Error { message } => assert!(
+                    message.contains("gehört nicht zu diesem isolierten Projekt"),
+                    "{tool}: {message}"
+                ),
+                other => {
+                    return Err(TestError::Unexpected(format!(
+                        "{tool} liest einen fremden Speicher: {other:?}"
+                    )));
+                }
+            }
+        }
+
+        let own = factory(
+            crate::project_memory::knowledge_store(&context)
+                .ok_or(TestError::Missing("knowledge store of the part"))?,
+        )?;
+        let registry = knowledge_registry_for(&own, role_names::EXPLORER)
+            .ok_or(TestError::Missing("profile of explorer"))?;
+        let scope = harw_knowledge::workbench::WorkbenchScope::project_for_path(
+            context.memory.project_root(),
+        )
+        .ok_or(TestError::Missing("workbench scope of the project"))?
+        .path_component();
+        let arguments = serde_json::json!({ "scope": "project" });
+        match run_registry_tool(&registry, "workbench.show", arguments).await? {
+            ToolOutput::Text { content } => assert!(content.contains(&scope), "{content}"),
+            other => return Err(TestError::Unexpected(format!("kein Text: {other:?}"))),
+        }
+        Ok(())
+    }
+
+    /// Der Steward eines isolierten Projekts legt keinen Definitionsvorschlag
+    /// im Profil ab.
+    #[tokio::test]
+    async fn agent_steward_of_an_isolated_project_writes_no_definition() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World, files};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let agents = context.profile_dir.join("agents");
+        std::fs::create_dir_all(&agents).map_err(ctx("agents"))?;
+        let factory = factory_with_bundled_skills()?
+            .with_home_context(Arc::clone(&context))
+            .with_project_memory(Some(tool_memory_of(&context)))
+            .with_profile_agents_dir(Some(agents.clone()));
+        let parent = parent_grant(harw_registry_defaults::tool_index::catalog_tool_names());
+        let registry = factory
+            .build_registry_from_capability_snapshot_for_parent(
+                role_names::AGENT_STEWARD,
+                &test_spawn_input(),
+                None,
+                &parent,
+            )
+            .map_err(|error| TestError::Unexpected(error.message))?;
+
+        let refused = run_registry_tool(
+            &registry,
+            "agents.write_definition",
+            serde_json::json!({ "scope": "profile", "name": "note-taker", "toml": "" }),
+        )
+        .await?;
+        assert!(
+            matches!(&refused, ToolOutput::Error { message } if message.contains("eigenem Gedächtnis")),
+            "{refused:?}"
+        );
+        assert!(files(&agents)?.is_empty());
+        Ok(())
+    }
+
+    /// Auch die Skill-Vorschläge des Stewards tragen das Projektgedächtnis:
+    /// nach dem Löschen des isolierten Projekts liest er sie nicht mehr.
+    #[tokio::test]
+    async fn agent_steward_loses_the_skill_proposals_of_a_deleted_project() -> TestResult {
+        use crate::project_memory::fixture::{Reads, World};
+        use harw_tools::ToolOutput;
+
+        let world = World::new()?;
+        let (record, context) = world.isolated("garden", Reads::default())?;
+        let factory = factory_with_bundled_skills()?
+            .with_home_context(Arc::clone(&context))
+            .with_project_memory(Some(tool_memory_of(&context)))
+            .with_profile_agents_dir(Some(context.profile_dir.join("agents")));
+        let parent = parent_grant(harw_registry_defaults::tool_index::catalog_tool_names());
+        let registry = factory
+            .build_registry_from_capability_snapshot_for_parent(
+                role_names::AGENT_STEWARD,
+                &test_spawn_input(),
+                None,
+                &parent,
+            )
+            .map_err(|error| TestError::Unexpected(error.message))?;
+
+        let tool = "skills.list_proposals";
+        let before = run_registry_tool(&registry, tool, serde_json::json!({})).await?;
+        assert!(matches!(before, ToolOutput::Json { .. }), "{before:?}");
+        world.delete(&record)?;
+        let after = run_registry_tool(&registry, tool, serde_json::json!({})).await?;
+        assert!(matches!(after, ToolOutput::Error { .. }), "{after:?}");
         Ok(())
     }
 
@@ -7459,6 +8549,7 @@ specialization = "web-scout"
             specialization: raw.specialization,
             name: raw.name,
             description: raw.description,
+            persona: None,
             reasoning_effort: raw.reasoning_effort,
             authority: harw_agent_dsl::authority::AuthorityCeiling::default(),
             trace: harw_agent_dsl::resolved::ResolutionTrace { steps: Vec::new() },

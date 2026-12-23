@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_settings_title">Einstellungen der Gedächtnisse</string>
+    <string name="uia_memory_settings_change">Einstellungen ändern</string>
+    <string name="uia_memory_settings_learning_off">Lernt nichts</string>
+    <string name="uia_memory_settings_learning_manual">Vorschläge warten auf dich</string>
+    <string name="uia_memory_settings_learning_automatic">Übernimmt Vorschläge ohne Nachfrage</string>
+    <string name="uia_memory_settings_kept">Einträge bleiben, bis du sie löschst</string>
+    <string name="uia_memory_settings_retain">Tage bis zum Entfernen nach der letzten Änderung: %1$s</string>
+    <string name="uia_memory_settings_no_reminder">Keine Erinnerung zur Prüfung</string>
+    <string name="uia_memory_settings_reminder">Tage bis zur Erinnerung an die Prüfung: %1$s</string>
+    <string name="uia_memory_settings_retain_label">Tage bis zum Entfernen</string>
+    <string name="uia_memory_settings_retain_hint">Leer lassen, damit Einträge bleiben, bis du sie löschst.</string>
+    <string name="uia_memory_settings_review_label">Tage bis zur Erinnerung</string>
+    <string name="uia_memory_settings_review_hint">Leer lassen für keine Erinnerung.</string>
+    <string name="uia_memory_settings_days_rule">Gib ganze Tage von 1 bis %1$s an oder lass das Feld leer.</string>
+    <string name="uia_memory_settings_needs_forget">Früheres Entfernen braucht auch das Recht zum Löschen.</string>
+    <string name="uia_memory_settings_due">Zu prüfen: %1$s</string>
+    <string name="uia_memory_settings_removes">Einträge, die jetzt entfernt werden: %1$s</string>
+    <string name="uia_memory_settings_removes_derived">Dazu gehört auch alles daraus Abgeleitete, auch in anderen Gedächtnissen.</string>
+</resources>

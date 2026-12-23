@@ -1472,6 +1472,7 @@ pub fn document_output(document: &FetchedDocument) -> ToolOutput {
 #[harw_macros::tool(
     name = "web.fetch",
     description = "Lädt eine HTTPS-Ressource und liefert Text oder Markdown; PDFs werden als Text extrahiert.",
+    model_description = "HTTPS fetch as text (default), markdown or raw; PDFs become text, other binary types are refused. Only allowed hosts; a new open-web domain needs user approval and a redirect to an unapproved one fails. max_bytes can only lower the limit. Read-only.",
     permission = "network_access",
     host_from = "url",
     parallel_safe

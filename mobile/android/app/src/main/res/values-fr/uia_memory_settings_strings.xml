@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_settings_title">Réglages des mémoires</string>
+    <string name="uia_memory_settings_change">Modifier les réglages</string>
+    <string name="uia_memory_settings_learning_off">N’apprend rien</string>
+    <string name="uia_memory_settings_learning_manual">Les propositions vous attendent</string>
+    <string name="uia_memory_settings_learning_automatic">Conserve les propositions sans demander</string>
+    <string name="uia_memory_settings_kept">Les entrées restent jusqu’à ce que vous les supprimiez</string>
+    <string name="uia_memory_settings_retain">Jours avant la suppression après la dernière modification : %1$s</string>
+    <string name="uia_memory_settings_no_reminder">Aucun rappel de vérification</string>
+    <string name="uia_memory_settings_reminder">Jours avant le rappel de vérification : %1$s</string>
+    <string name="uia_memory_settings_retain_label">Jours avant la suppression</string>
+    <string name="uia_memory_settings_retain_hint">Laissez vide pour garder les entrées jusqu’à ce que vous les supprimiez.</string>
+    <string name="uia_memory_settings_review_label">Jours avant le rappel</string>
+    <string name="uia_memory_settings_review_hint">Laissez vide pour ne recevoir aucun rappel.</string>
+    <string name="uia_memory_settings_days_rule">Indiquez des jours entiers de 1 à %1$s ou laissez le champ vide.</string>
+    <string name="uia_memory_settings_needs_forget">Supprimer des entrées plus tôt demande aussi le droit de suppression.</string>
+    <string name="uia_memory_settings_due">À vérifier : %1$s</string>
+    <string name="uia_memory_settings_removes">Entrées supprimées maintenant : %1$s</string>
+    <string name="uia_memory_settings_removes_derived">Cela comprend tout ce qui en est dérivé, aussi dans d’autres mémoires.</string>
+</resources>

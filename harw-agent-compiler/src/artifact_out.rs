@@ -12,13 +12,14 @@
 //! | `skills.entries[i].hash` | `skill` · `skills/<name>/instructions.md` |
 //! | UIA bundle files | `knowledge` · `knowledge/<file>` |
 //! | `spawn.delegation_targets`, `spawn.child_orchestrators` | `children[]` → `agents/<id>.json` |
+//! | `"*"` in `spawn.child_orchestrators` | none: the runtime expands it, it has no `children[]` entry |
 //!
 //! Every hash is lowercase hex BLAKE3 of the bytes. Entries carry the IR
 //! without its trace (timestamps and file labels), which keeps the artifact
 //! reproducible.
 
 use harw_agent_artifact::{AgentInput, Artifact, Bundle, BundleBuilder, ChildLink};
-use harw_agent_dsl::ir_v2::{AgentIr, Trace};
+use harw_agent_dsl::ir_v2::{AGENT_IR_SCHEMA, AgentIr, Trace};
 
 use crate::error::CompileError;
 use crate::unit::CompileUnit;
@@ -31,6 +32,14 @@ pub const INSTRUCTIONS_PAYLOAD_PATH: &str = "instructions/system.md";
 /// # Errors
 /// [`CompileError::Other`] if the IR cannot be serialized (not expected).
 pub fn header_value(ir: &AgentIr) -> Result<serde_json::Value, CompileError> {
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other("unsupported agent IR schema".into()));
+    }
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(
+            "non-UIA IR cannot carry persona metadata".into(),
+        ));
+    }
     let mut header = ir.clone();
     header.trace = Trace::default();
     serde_json::to_value(&header)
@@ -82,6 +91,9 @@ pub fn agent_input(unit: &CompileUnit) -> Result<AgentInput, CompileError> {
 /// [`CompileError::Artifact`] for a limit or path violation.
 pub fn build_artifact(unit: &CompileUnit) -> Result<Artifact, CompileError> {
     let mut builder = BundleBuilder::new(agent_input(unit)?);
+    if let Some(manifest) = unit.transport {
+        builder = builder.transport(manifest);
+    }
     for agent in &unit.agents {
         builder = builder.add_agent(agent.clone());
     }
@@ -96,6 +108,46 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
     Bundle::from_artifact(artifact).map_err(CompileError::Bundle)
 }
 
+/// A runner must understand Persona on every bundled entry, including ones
+/// that are not selected as the root of this invocation.
+pub(crate) fn requires_persona_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| {
+            ir.get("persona")
+                .is_some_and(|metadata| !metadata.is_null())
+        })
+}
+
+/// A runner must know the persona values per language and the reflection
+/// bindings if any bundled entry carries one. The key alone decides, not its
+/// value, as in [`requires_selection_ir`].
+pub(crate) fn requires_persona_fields_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| {
+            ir.get("persona").is_some_and(|persona| {
+                persona.get("by_language").is_some() || persona.get("reflection").is_some()
+            })
+        })
+}
+
+/// A runner must know the selection and pass-on fields if any bundled entry
+/// carries one. The key alone decides, not its value: a decoder without the
+/// field refuses even an empty one. `"*"` in `child_orchestrators` is an
+/// ordinary string to such a decoder and requires nothing.
+pub(crate) fn requires_selection_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| {
+            ir.get("selection").is_some()
+                || ir.get("spawn").is_some_and(|spawn| {
+                    spawn.get("pass_on_tools").is_some()
+                        || spawn.get("child_orchestrators_stated").is_some()
+                })
+        })
+}
+
 /// Reads the root IR back from an artifact.
 ///
 /// # Errors
@@ -103,9 +155,7 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
 /// no `AgentIr` v2.
 pub fn ir_from_artifact(artifact: &Artifact) -> Result<AgentIr, CompileError> {
     let bundle = bundle_of(artifact)?;
-    serde_json::from_value(bundle.header.ir).map_err(|error| {
-        CompileError::Other(format!("artifact header holds no AgentIr v2: {error}"))
-    })
+    decode_ir(bundle.header.ir, "artifact header")
 }
 
 /// The IR of one agent entry of a bundle.
@@ -117,6 +167,126 @@ pub fn entry_ir(bundle: &Bundle, id: &str) -> Result<AgentIr, CompileError> {
         .agents
         .get(id)
         .ok_or_else(|| CompileError::Other(format!("no agent entry {id}")))?;
-    serde_json::from_value(entry.ir.clone())
-        .map_err(|error| CompileError::Other(format!("agent entry {id}: {error}")))
+    decode_ir(entry.ir.clone(), &format!("agent entry {id}"))
+}
+
+fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, CompileError> {
+    let ir: AgentIr = serde_json::from_value(value)
+        .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other(format!(
+            "{context} uses an unsupported agent IR schema"
+        )));
+    }
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(format!(
+            "{context} contains persona metadata on a non-UIA role"
+        )));
+    }
+    Ok(ir)
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_agent_dsl::diagnostics::SourceFile;
+    use harw_agent_dsl::ids::DefinitionId;
+    use harw_agent_dsl::layers::DefinitionLayer;
+    use harw_agent_dsl::{LowerSources, compile_agent};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn input(name: &str, ir: Value) -> AgentInput {
+        AgentInput {
+            id: format!("test.agent.{name}@1"),
+            name: name.to_owned(),
+            ir,
+            files: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// Whether a bundle of `root` and one child needs the capability.
+    fn required(root: Value, child: Value) -> TestResult<bool> {
+        let artifact = BundleBuilder::new(input("root", root))
+            .add_agent(input("child", child))
+            .build()?;
+        Ok(requires_selection_ir(&bundle_of(&artifact)?))
+    }
+
+    #[test]
+    fn test_every_new_key_requires_the_selection_capability() -> TestResult {
+        let plain = json!({"name": "demo", "spawn": {"child_orchestrators": []}});
+        for ir in [
+            json!({"selection": {"generic": true}}),
+            json!({"selection": {}}),
+            json!({"spawn": {"pass_on_tools": ["shell.exec"]}}),
+            json!({"spawn": {"child_orchestrators_stated": true}}),
+        ] {
+            assert!(required(ir.clone(), plain.clone())?, "root: {ir}");
+            assert!(required(plain.clone(), ir.clone())?, "child: {ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_older_fields_do_not_require_the_selection_capability() -> TestResult {
+        for ir in [
+            json!({"name": "demo"}),
+            json!({"spawn": {"child_orchestrators": ["*"]}}),
+        ] {
+            assert!(!required(ir.clone(), json!({"name": "child"}))?, "{ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_only_the_later_persona_keys_require_the_persona_fields_capability() -> TestResult {
+        let plain = json!({"name": "demo"});
+        for (ir, expected) in [
+            (json!({"persona": {"by_language": {"de": {}}}}), true),
+            (json!({"persona": {"reflection": {}}}), true),
+            (json!({"persona": {"identity": {}}}), false),
+            (json!({"persona": null}), false),
+            (json!({"by_language": {}, "reflection": {}}), false),
+            (plain.clone(), false),
+        ] {
+            for (root, child) in [(&ir, &plain), (&plain, &ir)] {
+                let artifact = BundleBuilder::new(input("root", root.clone()))
+                    .add_agent(input("child", child.clone()))
+                    .build()?;
+                let bundle = bundle_of(&artifact)?;
+                assert_eq!(
+                    requires_persona_fields_ir(&bundle),
+                    expected,
+                    "root: {root}, child: {child}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_plain_header_has_none_of_the_new_keys() -> TestResult {
+        let files = [SourceFile::new(
+            DefinitionLayer::UserGlobal,
+            "agents/t/definition.toml",
+            "schema = \"harwness.agent/v1\"\nid = \"acme.agent.t@1\"\nversion = \"1.0.0\"\nrole = \"worker\"\nspecialization = \"t\"\n",
+        )];
+        let ir = compile_agent(
+            &DefinitionId::parse("acme.agent.t@1")?,
+            &LowerSources::new(&files),
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .map_err(|diagnostics| diagnostics.to_string())?;
+        let header = header_value(&ir)?;
+        assert!(header.get("selection").is_none(), "{header}");
+        let spawn = header.get("spawn").ok_or("spawn")?;
+        assert!(spawn.get("pass_on_tools").is_none(), "{spawn}");
+        assert!(spawn.get("child_orchestrators_stated").is_none(), "{spawn}");
+        assert!(!required(header, json!({"name": "child"}))?);
+        Ok(())
+    }
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_channel">DoD · Avisos en segundo plano</string>
+    <string name="dod_wake_public">Desbloquea Harw para consultar tu bandeja de entrada.</string>
+    <string name="dod_wake_disabled">Desactivados. Solo recibes avisos directos mientras tengas conexión.</string>
+    <string name="dod_wake_until">Registro válido hasta %1$s. La entrega puede fallar.</string>
+    <string name="dod_wake_expired">El registro ha caducado. Vuelve a activar los avisos para renovarlo.</string>
+    <string name="dod_wake_changed">El permiso o el registro ha cambiado. Revísalo antes de volver a activar los avisos.</string>
+    <string name="dod_wake_offline">No hay una conexión DoD autorizada. Conéctate manualmente para consultar la bandeja de entrada.</string>
+    <string name="dod_wake_unavailable">Registro no disponible. Comprueba la conexión Onion gestionada y el permiso específico de DoD.</string>
+    <string name="dod_wake_failed">No se pudo confirmar el registro. Comprueba los Servicios de Google Play y el nodo y vuelve a consultar el estado.</string>
+    <string name="dod_wake_unconfirmed">Desactivados en este teléfono. El nodo no confirmó la baja. El registro caduca en un plazo de 24 horas.</string>
+    <string name="dod_wake_check">Comprobar el registro</string>
+    <string name="dod_wake_enable">Activar en este teléfono</string>
+    <string name="dod_wake_consent">Nodo %1$s\n\nDurante un máximo de 24 horas, Harw comparte el token de Firebase de este teléfono con el nodo y su servicio de retransmisión de DoD. Google recibe metadatos de entrega y un identificador aleatorio fuera de Tor. Los hallazgos y las preguntas permanecen en el nodo.\n\nLos avisos pueden retrasarse o perderse. La bandeja de entrada solo se abre tras desbloquear y comprobar la conexión autorizada. La desconexión manual desactiva los avisos.</string>
+</resources>

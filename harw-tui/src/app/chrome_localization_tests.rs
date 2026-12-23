@@ -27,10 +27,12 @@ fn chrome_updates_next_frame_without_changing_draft_or_history() -> TestResult {
     let mut app = test_chat_app()?;
     app.push_line(Role::User, "verbatim user 漢字 नमस्ते");
     app.push_line(Role::System, "historical notice bleibt unverändert");
-    app.input.insert_str("! echo 'payload 漢字 नमस्ते'");
-    let draft = app.input.text().to_owned();
-    let cursor = app.input.cursor();
-    let history = format!("{:?}", app.export_entries);
+    app.interaction
+        .input
+        .insert_str("! echo 'payload 漢字 नमस्ते'");
+    let draft = app.interaction.input.text().to_owned();
+    let cursor = app.interaction.input.cursor();
+    let history = format!("{:?}", app.session_ui.export_entries);
     let count = app.cells_len();
     assert!(screen(&app, 120, 24)?.contains("Shell mode"));
     language(&mut app, UiLanguage::Japanese);
@@ -38,10 +40,10 @@ fn chrome_updates_next_frame_without_changing_draft_or_history() -> TestResult {
     assert!(shown.contains("シェルモード"), "{shown}");
     assert!(shown.contains("モード: chat"), "{shown}");
     assert!(shown.contains("verbatim user 漢字 नमस्ते"), "{shown}");
-    assert_eq!(app.input.text(), draft);
-    assert_eq!(app.input.cursor(), cursor);
+    assert_eq!(app.interaction.input.text(), draft);
+    assert_eq!(app.interaction.input.cursor(), cursor);
     assert_eq!(app.cells_len(), count);
-    assert_eq!(format!("{:?}", app.export_entries), history);
+    assert_eq!(format!("{:?}", app.session_ui.export_entries), history);
     // Every locale, tiny through normal terminals plus the mission placements.
     for locale in UiLanguage::ALL {
         language(&mut app, locale);
@@ -59,23 +61,23 @@ fn chrome_updates_next_frame_without_changing_draft_or_history() -> TestResult {
             screen(&app, width, height)?;
         }
     }
-    assert_eq!(app.input.text(), draft);
-    assert_eq!(format!("{:?}", app.export_entries), history);
+    assert_eq!(app.interaction.input.text(), draft);
+    assert_eq!(format!("{:?}", app.session_ui.export_entries), history);
     Ok(())
 }
 
 #[test]
 fn export_and_effort_choices_refresh_semantically_preserving_actions() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("draft to keep");
+    app.interaction.input.insert_str("draft to keep");
     app.open_export_choice();
-    if let Some(Overlay::ExportChoice(dialog)) = &mut app.overlay {
+    if let Some(Overlay::ExportChoice(dialog)) = &mut app.session_ui.overlay {
         dialog.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     language(&mut app, UiLanguage::Japanese);
     let shown = screen(&app, 100, 16)?;
     assert!(shown.contains("ファイルに保存"), "{shown}");
-    if let Some(Overlay::ExportChoice(dialog)) = &mut app.overlay {
+    if let Some(Overlay::ExportChoice(dialog)) = &mut app.session_ui.overlay {
         assert_eq!(
             dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             ChoiceAction::Chosen(1)
@@ -85,7 +87,7 @@ fn export_and_effort_choices_refresh_semantically_preserving_actions() -> TestRe
     }
     for target in [EffortTarget::Session, EffortTarget::Uia] {
         app.open_effort_choice(target);
-        if let Some(Overlay::EffortChoice { dialog, .. }) = &mut app.overlay {
+        if let Some(Overlay::EffortChoice { dialog, .. }) = &mut app.session_ui.overlay {
             for _ in 0..EFFORT_LEVELS.len() {
                 dialog.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             }
@@ -96,7 +98,7 @@ fn export_and_effort_choices_refresh_semantically_preserving_actions() -> TestRe
         if let Some(Overlay::EffortChoice {
             dialog,
             target: actual,
-        }) = &mut app.overlay
+        }) = &mut app.session_ui.overlay
         {
             assert_eq!(*actual, target);
             assert_eq!(
@@ -108,7 +110,7 @@ fn export_and_effort_choices_refresh_semantically_preserving_actions() -> TestRe
         }
         language(&mut app, UiLanguage::Japanese);
     }
-    assert_eq!(app.input.text(), "draft to keep");
+    assert_eq!(app.interaction.input.text(), "draft to keep");
     Ok(())
 }
 
@@ -137,10 +139,18 @@ async fn host_choice_refresh_keeps_prompt_selection_and_arming_time() -> TestRes
             shown.contains("echo 'payload") && shown.contains("{command} 漢字'"),
             "{shown}"
         );
-        let prompt = app.pending_host_permit.take().expect("same pending prompt");
+        let prompt = app
+            .approval
+            .pending_host_permit
+            .take()
+            .expect("same pending prompt");
         assert_eq!(prompt.worker_definition(), worker);
         assert_eq!(prompt.command(), "echo 'payload {command} 漢字'");
-        let mut dialog = app.pending_host_permit_dialog.take().expect("dialog");
+        let mut dialog = app
+            .approval
+            .pending_host_permit_dialog
+            .take()
+            .expect("dialog");
         assert_eq!(
             dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             ChoiceAction::Chosen(1)
@@ -155,11 +165,11 @@ async fn host_choice_refresh_keeps_prompt_selection_and_arming_time() -> TestRes
             answer.await.map_err(ctx("host answer"))?,
             Some(HostPermitVariant::SessionLease)
         );
-        let history = format!("{:?}", app.export_entries);
+        let history = format!("{:?}", app.session_ui.export_entries);
         let cells = app.cells_len();
         language(&mut app, UiLanguage::German);
         assert_eq!(app.cells_len(), cells);
-        assert_eq!(format!("{:?}", app.export_entries), history);
+        assert_eq!(format!("{:?}", app.session_ui.export_entries), history);
         assert!(screen(&app, 120, 24)?.contains("Phase de travail hôte autorisée"));
     }
     Ok(())
@@ -171,7 +181,7 @@ fn missing_config_notice_uses_app_locale_at_constructor_boundary() -> TestResult
     language(&mut app, UiLanguage::Japanese);
     // No separately installed TLS scope: the actual constructor owns it.
     app.open_model_switch_picker(PickerTarget::Uia);
-    assert!(app.overlay.is_none());
+    assert!(app.session_ui.overlay.is_none());
     let shown = screen(&app, 120, 24)?;
     assert!(shown.contains("設定が読み込まれていません"), "{shown}");
     assert_eq!(crate::i18n::tr("settings.title", "Settings"), "Settings");
@@ -199,19 +209,19 @@ fn host_warning_remains_visible_and_cell_bounded_at_tiny_widths() {
 #[test]
 fn paste_projection_keeps_real_composer_and_popup_byte_coordinates() -> TestResult {
     let mut app = test_chat_app()?;
-    app.input.insert_str("before ");
+    app.interaction.input.insert_str("before ");
     let payload = "original 漢字 नमस्ते 👩‍💻\n".repeat(20);
-    app.input.insert_paste(&payload);
-    app.input.insert_str(" after");
-    let raw = app.input.text().to_owned();
-    let cursor = app.input.cursor();
-    let id = app.input.pastes()[0].id;
+    app.interaction.input.insert_paste(&payload);
+    app.interaction.input.insert_str(" after");
+    let raw = app.interaction.input.text().to_owned();
+    let cursor = app.interaction.input.cursor();
+    let id = app.interaction.input.pastes()[0].id;
     for locale in UiLanguage::ALL {
         language(&mut app, locale);
         // The same actual input/render locale boundary must still yield raw
         // byte offsets for completion, including a cursor inside the marker.
         crate::i18n::with_language(locale, || {
-            let mut editor = app.input.clone();
+            let mut editor = app.interaction.input.clone();
             for _ in 0..raw.chars().count() {
                 assert_eq!(editor_cursor_byte(&editor), editor.cursor(), "{locale:?}");
                 editor.move_left();
@@ -221,11 +231,11 @@ fn paste_projection_keeps_real_composer_and_popup_byte_coordinates() -> TestResu
         if locale == UiLanguage::Japanese {
             assert!(shown.contains("貼り付けテキスト"), "{shown}");
         }
-        assert_eq!(app.input.text(), raw);
-        assert_eq!(app.input.cursor(), cursor);
-        assert_eq!(app.input.pastes()[0].id, id);
+        assert_eq!(app.interaction.input.text(), raw);
+        assert_eq!(app.interaction.input.cursor(), cursor);
+        assert_eq!(app.interaction.input.pastes()[0].id, id);
         assert_eq!(
-            app.input.submission_text(),
+            app.interaction.input.submission_text(),
             format!("before {payload} after")
         );
     }

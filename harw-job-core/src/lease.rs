@@ -4,7 +4,7 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use harw_types::WorkId;
+use harw_types::{ContentDigest, WorkId};
 
 use crate::error::{JobRuntimeError, JobRuntimeResult};
 
@@ -18,6 +18,21 @@ pub struct LeaseToken {
     pub work_id: WorkId,
     pub epoch: u64,
     pub nonce: String,
+}
+
+impl LeaseToken {
+    /// Opaque commitment for a protected endpoint grant. The lease nonce
+    /// remains with the job owner and is never a transport credential.
+    #[must_use]
+    pub fn endpoint_commitment(&self) -> ContentDigest {
+        let id = self.work_id.as_str().as_bytes();
+        let mut bytes = b"harw:job-lease:endpoint-admission:v1\0".to_vec();
+        bytes.extend_from_slice(&(id.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(id);
+        bytes.extend_from_slice(&self.epoch.to_be_bytes());
+        bytes.extend_from_slice(self.nonce.as_bytes());
+        ContentDigest::of(&bytes)
+    }
 }
 
 /// A time-bounded claim on a [`WorkId`], held by a single worker identity.

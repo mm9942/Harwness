@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="agent_tree_title">Agentes y tareas</string>
+    <string name="agent_tree_loading">Leyendo agentes y tareas…</string>
+    <string name="agent_tree_unsupported">Este host no muestra los agentes y tareas de un chat.</string>
+    <string name="agent_tree_refused">Los agentes y tareas de este chat no están disponibles.</string>
+    <string name="agent_tree_stale">Esta vista puede estar desactualizada. Se volverá a leer.</string>
+    <string name="agent_tree_truncated">Agentes no mostrados: %1$s</string>
+    <string name="agent_tree_jobs_heading">Tareas</string>
+    <string name="agent_tree_jobs_truncated">Este chat puede tener más tareas de las que se muestran.</string>
+    <string name="agent_tree_jobs_unknown">El host no puede indicar las tareas de este chat.</string>
+    <string name="agent_tree_jobs_empty">Este chat no tiene tareas.</string>
+    <string name="agent_tree_flat">Este host muestra los agentes sin sus relaciones.</string>
+    <string name="agent_tree_flat_empty">No hay ningún subagente en ejecución en este chat.</string>
+    <string name="agent_tree_orphan">agente superior desconocido</string>
+    <string name="agent_tree_state_cancelled">cancelado</string>
+    <string name="agent_tree_tokens">%1$s tokens</string>
+</resources>

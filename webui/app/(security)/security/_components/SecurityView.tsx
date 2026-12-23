@@ -1,16 +1,16 @@
 "use client";
 
-// Sicherheitszentrale — die lesende Übersicht über Befunde, Hostmesswerte,
-// Sicherheitsereignisse, Agenten-Urteile und Freeze-Datensätze (Knoten UI-05).
+// Sicherheitszentrale — die Übersicht über offene Genehmigungsanfragen,
+// DoD-Status, Befunde, Hostmesswerte, Sicherheitsereignisse,
+// Agenten-Urteile und Schutzverlauf (Knoten UI-05).
 //
-// # Lesend, ausdrücklich
-// Diese Komponente führt nichts aus: kein Knopf hier ruft eine
-// Durchsetzungsaktion auf. Der Durchsetzer ist `harw-warden`, und der Weg
+// # Lesend, ausgenommen die offenen Genehmigungsanfragen
+// Kein Element hier friert eine cgroup ein, hebt einen Freeze auf oder
+// beendet einen Prozess. Der Durchsetzer ist `harw-warden`, und der Weg
 // dorthin geht über die Eskalationsleiter (`harw_dod_escalate::authorize`,
 // `pub(crate)`) — Autorisierung entsteht an genau einer Stelle, und die ist
-// nicht diese UI (siehe Auftrag, Abschnitt 2). Ein irreversibler Vorgang
-// wird an anderer Stelle (UI-06) zu einem `ApprovalRequest`, nie zu einem
-// Knopf hier.
+// nicht diese UI (siehe Auftrag, Abschnitt 2). Eine menschliche Antwort auf
+// eine Anfrage nimmt allein `PendingApprovalsPanel` (UI-06) entgegen.
 //
 // # Live-Ereignisse
 // `EventSource` ist nicht in jeder Laufzeitumgebung vorhanden (SSR, jsdom
@@ -47,20 +47,22 @@ import type {
   SecurityGapNotice,
   SecurityVerdict,
 } from "../_lib/types";
+import { PendingApprovalsPanel } from "./ApprovalRequestPanel";
 import { SecurityGapBanner } from "./SecurityGapBanner";
 import { SecurityListPanel } from "./SecurityListPanel";
+import { SecurityStatusPanel } from "./SecurityStatusPanel";
 
 /** Fester SSE-Endpunkt von `harw-web` — kein Operationsname, siehe `lib/sse.ts`-Kopf. */
 const EVENTS_URL = "/events";
 
-/** Anfangszustand vor dem ersten Abrufversuch: „keine Route" ist der sichere Default. */
+/** Anfangszustand vor der ersten Antwort: es ist noch nichts bekannt. */
 function initialResult<T>(operation: string): SecurityFetchResult<T> {
-  return { status: "route-missing", operation };
+  return { status: "loading", operation };
 }
 
 /**
- * Die vollständige Sicherheitszentrale: fünf Datenquellen-Flächen plus
- * Lücken-Anzeige des Ereignisstroms.
+ * Die vollständige Sicherheitszentrale: offene Genehmigungsanfragen,
+ * DoD-Status, fünf Datenquellen-Flächen und Lücken-Anzeige des Ereignisstroms.
  *
  * # Description
  * Lädt jede Datenquelle unabhängig beim Mount (jede Operation kann fehlen,
@@ -136,11 +138,17 @@ export function SecurityView(): JSX.Element {
     <section className="harw-security-view" aria-label="Sicherheitszentrale">
       <h1>Sicherheitszentrale</h1>
       <p className="harw-security-readonly-notice" role="note">
-        Diese Fläche ist lesend. Kein Element hier friert eine cgroup ein,
-        hebt einen Freeze auf oder beendet einen Prozess — Durchsetzung läuft
+        Diese Fläche ist lesend, ausgenommen die offenen
+        Genehmigungsanfragen. Kein Element hier friert eine cgroup ein, hebt
+        einen Freeze auf oder beendet einen Prozess — Durchsetzung läuft
         ausschließlich über harw-warden und die Eskalationsleiter.
       </p>
       <SecurityGapBanner notices={gapNotices} />
+      <PendingApprovalsPanel />
+      <SecurityStatusPanel
+        exportResults={[findings, events, samples]}
+        historyResults={[verdicts, freezes]}
+      />
       <SecurityListPanel
         title="Befunde"
         result={findings}
@@ -152,24 +160,32 @@ export function SecurityView(): JSX.Element {
         result={verdicts}
         toLines={verdictToLines}
         itemLabel="Urteil"
+        dependsOnSensors={false}
+        emptyLabel="Keine Urteile"
       />
       <SecurityListPanel
         title="Sicherheitsereignisse"
         result={events}
         toLines={securityEventToLines}
         itemLabel="Ereignis"
+        note="Gezeigt werden nur Zustandswechsel der Sensoren. Einzelne Ereignisse exportiert der Sentinel nicht."
       />
       <SecurityListPanel
         title="Hostmesswerte"
         result={samples}
         toLines={hostSampleToLines}
         itemLabel="Messwert"
+        note="Gezeigt werden Zählerstände der Sensoren seit dem Start des Sentinels, keine Messwerte des Hosts."
+        emptyLabel="Keine Messwerte"
       />
       <SecurityListPanel
-        title="Freeze-Datensätze"
+        title="Schutzverlauf (Einfrieren und Freigabe)"
         result={freezes}
         toLines={freezeToLines}
-        itemLabel="Freeze"
+        itemLabel="Schutzaktion"
+        note="Aufgezeichneter Verlauf, nicht der aktuelle Zustand."
+        dependsOnSensors={false}
+        emptyLabel="Keine Einträge"
       />
     </section>
   );

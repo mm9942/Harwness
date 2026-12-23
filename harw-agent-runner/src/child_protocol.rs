@@ -58,6 +58,23 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentToChild {
+    /// The current native job owner's verified read-only project package.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ProjectSnapshot {
+        offer: harw_runtime::deployment::worker_project::WorkerProjectOffer,
+    },
+    /// A single explicit owner-selected file read in the mounted package.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ReadProjectFile { path: String },
+    /// The live owner has an admitted text-only model route on this mount.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    TextModelV1,
+    /// The sole pending model request with this attempt-local number finished.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ModelReply {
+        number: u32,
+        reply: harw_runtime::deployment::worker_provider::WorkerTextReply,
+    },
     /// Starts (or resumes) the child's one turn.
     Task {
         /// The child's task text (its user turn).
@@ -160,6 +177,15 @@ pub struct ChildRights {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChildToParent {
+    /// Bounded text inference on this attempt's owner-selected route.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ModelRequest {
+        number: u32,
+        prompt: harw_runtime::deployment::worker_provider::WorkerPrompt,
+    },
+    /// The worker abandoned its only pending model request.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    ModelCancel { number: u32 },
     /// Always the child's first frame.
     Hello {
         /// The child's own agent id inside the bundle.

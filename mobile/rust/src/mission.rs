@@ -82,6 +82,22 @@ impl Mission {
         }
     }
 
+    /// State of the root, if one frame or attach already named it.
+    pub fn root_state(&self) -> Option<MobileAgentState> {
+        self.agents
+            .iter()
+            .find(|rec| rec.agent.id == ROOT_ID)
+            .map(|rec| rec.agent.state)
+    }
+
+    /// The root is seen working: Done becomes Running. Waiting and Failed stay.
+    pub fn root_running(&mut self) {
+        let root = self.agent_mut(ROOT_ID, None, ROOT_ROLE);
+        if root.state == MobileAgentState::Done {
+            root.state = MobileAgentState::Running;
+        }
+    }
+
     /// Set the root state directly (creating the record if missing); no tally.
     pub fn set_root_state(&mut self, state: MobileAgentState) {
         let root = self.agent_mut(ROOT_ID, None, ROOT_ROLE);
@@ -117,6 +133,11 @@ impl Mission {
                 // A new run of a finished agent counts (and finishes) again.
                 let index = self.agent_index(id, parent, role);
                 let rec = &mut self.agents[index];
+                // Hosts can announce one root turn twice. A child restarts
+                // with the turn id of its earlier run.
+                if is_root && rec.last_started_turn.as_ref() == Some(turn_id) {
+                    return;
+                }
                 if rec.last_started_turn.as_ref() != Some(turn_id) {
                     rec.last_started_turn = Some(turn_id.clone());
                     rec.agent.started_ms = now_ms();
@@ -603,6 +624,31 @@ mod tests {
         });
         assert_ne!(mission.agents()[0].started_ms, 1);
         Ok(())
+    }
+
+    #[test]
+    fn repeated_root_start_changes_nothing_and_root_running_only_leaves_done() {
+        let mut mission = Mission::default();
+        let start = TurnEvent::TurnStarted {
+            turn_id: turn(),
+            thread_id: ThreadId::from_str("th"),
+        };
+        mission.root_event(&start);
+        mission.root_event(&requested("k1", "shell"));
+        mission.root_waiting(true);
+        mission.root_event(&start);
+        assert_eq!(mission.root_state(), Some(MobileAgentState::Waiting));
+        assert!(mission.agents()[0].current_tool.is_some());
+
+        for (before, after) in [
+            (MobileAgentState::Done, MobileAgentState::Running),
+            (MobileAgentState::Waiting, MobileAgentState::Waiting),
+            (MobileAgentState::Failed, MobileAgentState::Failed),
+        ] {
+            mission.set_root_state(before);
+            mission.root_running();
+            assert_eq!(mission.root_state(), Some(after));
+        }
     }
 
     #[test]

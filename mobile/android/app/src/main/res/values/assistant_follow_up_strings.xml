@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="assistant_follow_up_stop">Stop</string>
+    <string name="assistant_follow_up_stopping">Stopping…</string>
+    <string name="assistant_follow_up_stop_refused">The stop did not take effect. The reply is still being finished.</string>
+    <string name="assistant_follow_up_stop_unconfirmed">The stop was not confirmed. Harw waits for the result.</string>
+    <string name="assistant_follow_up_stop_unsupported">This server cannot stop a running reply yet. Update Harwness on the server.</string>
+    <string name="assistant_follow_up_stopped">Reply stopped.</string>
+    <string name="assistant_follow_up_stopped_text">If your message is not in the history, you can use its text again.</string>
+    <string name="assistant_follow_up_use_again">Use text again</string>
+    <string name="assistant_follow_up_close">Close</string>
+    <string name="assistant_follow_up_title">Next messages</string>
+    <string name="assistant_follow_up_add">Add as next message</string>
+    <string name="assistant_follow_up_waiting">Waiting</string>
+    <string name="assistant_follow_up_paused">Paused</string>
+    <string name="assistant_follow_up_sending">Sending…</string>
+    <string name="assistant_follow_up_uncertain">Delivery unclear</string>
+    <string name="assistant_follow_up_uncertain_note">It is unclear whether this message arrived. Harw does not send it again by itself. As a new message it could arrive twice.</string>
+    <string name="assistant_follow_up_edit">Edit</string>
+    <string name="assistant_follow_up_edit_title">Edit next message</string>
+    <string name="assistant_follow_up_save">Save</string>
+    <string name="assistant_follow_up_remove">Remove</string>
+    <string name="assistant_follow_up_resume">Send paused messages</string>
+    <string name="assistant_follow_up_check">Check delivery</string>
+    <string name="assistant_follow_up_as_new">Use as new message</string>
+    <string name="assistant_follow_up_refused_busy">The assistant was busy three times. This message was not sent.</string>
+    <string name="assistant_follow_up_refused">This message was not sent.</string>
+    <string name="assistant_follow_up_not_saved">This message could not be saved on this phone and was not sent.</string>
+    <string name="assistant_follow_up_invalid">This message is too long or contains characters that cannot be sent.</string>
+    <string name="assistant_follow_up_restored">Kept from before. It is sent with the model and selection chosen now.</string>
+    <string name="assistant_follow_up_model">Model: %1$s</string>
+    <string name="assistant_follow_up_recall">Selected messages: %1$d</string>
+    <string name="assistant_follow_up_choice_invalid">The model or selection of this message is no longer available. Use its text again with a new choice.</string>
+    <string name="assistant_follow_up_private_note">These messages are kept only until this chat is locked.</string>
+    <string name="assistant_follow_up_ram_only">These messages are kept only while this conversation is open.</string>
+    <string name="assistant_follow_up_photo_wait">A photo can only be sent after the running reply has finished.</string>
+    <string name="assistant_follow_up_full">%1$d messages are waiting. More can be added after one was sent or removed.</string>
+</resources>

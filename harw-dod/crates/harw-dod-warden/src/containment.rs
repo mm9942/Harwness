@@ -536,6 +536,19 @@ impl MarkerDir {
             if name == b"." || name == b".." {
                 continue;
             }
+            // The installed, setgid readback cache lives within the existing
+            // writable tree. Never descend into it or exempt a symlink.
+            if name == b"readback"
+                && rustix::fs::statat(&self.dir, "readback", AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
+                    |stat| {
+                        FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+                            && stat.st_uid == rustix::process::geteuid().as_raw()
+                            && stat.st_mode & 0o7777 == 0o2750
+                    },
+                )
+            {
+                continue;
+            }
             if seen >= MAX_INDEX_ENTRIES {
                 scan.truncated = true;
                 break;
@@ -1008,6 +1021,25 @@ impl ContainmentStore {
     pub fn get(&self, kernel_id: CgroupKernelId) -> WardenResult<Option<ContainmentEntry>> {
         Ok(self
             .lock()?
+            .current
+            .iter()
+            .find(|entry| entry.target.kernel_id == kernel_id)
+            .cloned())
+    }
+
+    /// Read a current-boot record only when the containment state is durable.
+    pub(crate) fn durable_entry(
+        &self,
+        kernel_id: CgroupKernelId,
+    ) -> WardenResult<Option<ContainmentEntry>> {
+        let state = self.lock()?;
+        if state.unsaved {
+            return Err(WardenError::LedgerUnavailable {
+                ledger: "containment",
+                reason: "current containment state has not been persisted",
+            });
+        }
+        Ok(state
             .current
             .iter()
             .find(|entry| entry.target.kernel_id == kernel_id)

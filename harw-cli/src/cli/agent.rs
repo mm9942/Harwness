@@ -1,5 +1,6 @@
-//! Grammatik von `harw agent`: Agentin, Skills und Plugins verwalten, und
-//! der Agenten-Compiler (#22 Welle 2B: `check`, `build`, `inspect`, `graph`,
+//! Grammatik von `harw agent`: Agentin, Skills und Plugins verwalten, eine
+//! UIA als Persona-Datei weitergeben (`uia-export`, `uia-import`), und der
+//! Agenten-Compiler (#22 Welle 2B: `check`, `build`, `inspect`, `graph`,
 //! `explain`, `new`, `fmt`, `diff`, `test`, `run`, `versions`, `use`,
 //! `clean`, `doctor`). Jeder Befehl kennt das globale `--json`.
 
@@ -10,8 +11,20 @@ use clap::{Subcommand, ValueHint};
 /// Aktionen des `harw agent`-Subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum AgentAction {
+    /// Verwaltet lokale Freigaben für interne Agentenwerkzeuge.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Tools {
+        #[command(subcommand)]
+        action: ToolGrantAction,
+    },
     /// Richtet interaktiv eine neue Benutzeroberflächen-Agentin ein.
     UiaNew,
+    /// Gibt Name und Persona einer UIA als TOML-Datei aus, ohne Chats,
+    /// Erinnerungen, Schlüssel, Modelle oder Rechte.
+    UiaExport(UiaExportArgs),
+    /// Zeigt eine exportierte Persona-Datei als Vorschau und legt daraus nach
+    /// Bestätigung eine neue, inaktive UIA an.
+    UiaImport(UiaImportArgs),
     /// Listet die startbaren Agenten (eingebaut und benutzerdefiniert) mit
     /// Rolle, Herkunft und Beschreibung; optional gefiltert.
     List {
@@ -67,6 +80,9 @@ pub enum AgentAction {
         /// Installationsvermerk von `make install`).
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         harw_src: Option<PathBuf>,
+        /// Auswahl des eingebetteten Transports durch den Betreiber.
+        #[arg(long, value_name = "PROFIL")]
+        transport_profile: Option<harw_agent_artifact::TransportProfile>,
     },
     /// Zeigt Manifest, Hashes, Schnittstellen, Skills, Kinder und Modelle
     /// eines Binaries, Artefakts oder installierten Agenten.
@@ -210,5 +226,93 @@ pub enum AgentAction {
             value_hint = ValueHint::Other
         )]
         args: Vec<String>,
+    },
+}
+
+/// Argumente von `harw agent uia-export`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UiaExportArgs {
+    /// Ordnername oder genaue ID der UIA-Definition.
+    #[arg(value_name = "NAME|ID", value_hint = ValueHint::Other)]
+    pub target: String,
+    /// Legt diese private Datei an, statt das TOML auszugeben. Eine
+    /// vorhandene Datei wird nie ersetzt.
+    #[arg(short = 'o', long = "output", value_name = "PFAD", value_hint = ValueHint::FilePath)]
+    pub output: Option<PathBuf>,
+}
+
+/// Argumente von `harw agent uia-import`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UiaImportArgs {
+    /// Mit `uia-export` oder in der App geschriebene Persona-Datei.
+    #[arg(value_name = "DATEI", value_hint = ValueHint::FilePath)]
+    pub file: PathBuf,
+    /// Name der neuen UIA (Vorgabe: der Name aus der Datei).
+    #[arg(long, value_name = "NAME", value_hint = ValueHint::Other)]
+    pub name: Option<String>,
+    /// Legt genau die Datei mit dieser Prüfsumme aus der Vorschau an.
+    #[arg(long, value_name = "DIGEST", value_hint = ValueHint::Other)]
+    pub confirm: Option<String>,
+}
+
+/// Wählt ein internes Onion-Ziel und die eigene Standalone-Laufzeitfreigabe.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, clap::Args)]
+pub struct AgentToolRemoteArgs {
+    /// Private JSON-Datei mit dem vom Zielbetreiber bestätigten internen Pin.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub internal_profile: PathBuf,
+    /// Name des getrennten Dienstschlüssels im lokalen AuthHub.
+    #[arg(long)]
+    pub caller_node: String,
+    /// Privat bereitgestellter Laufzeitnachweis aus der Freigabe.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub runtime_proof: PathBuf,
+    #[arg(long)]
+    pub runtime_instance: String,
+    #[arg(long)]
+    pub tenant: String,
+    #[arg(long)]
+    pub session: String,
+    #[arg(long)]
+    pub workspace: String,
+}
+
+/// Lokale Verwaltung eines exakt gebundenen Agentenlaufes.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Subcommand)]
+pub enum ToolGrantAction {
+    /// Zeigt die von der Zielverbindung bestätigten Werkzeuge und den Geltungsbereich.
+    List(AgentToolRemoteArgs),
+    /// Ruft ein freigegebenes lesendes Werkzeug im ausgewählten Export auf.
+    Run {
+        #[command(flatten)]
+        target: AgentToolRemoteArgs,
+        #[arg(long, value_parser = ["fs.read", "fs.list"])]
+        tool: String,
+        #[arg(long)]
+        path: String,
+    },
+    /// Erzeugt eine private Laufzeitberechtigung für einen vorgegebenen Agentenschlüssel.
+    Issue {
+        #[arg(long)]
+        node: String,
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        public_key: PathBuf,
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ttl_secs: u64,
+        #[arg(long, required = true, value_parser = ["fs.read", "fs.list"])]
+        tool: Vec<String>,
+    },
+    /// Widerruft die Werkzeugfreigabe eines Agentenknotens.
+    Revoke {
+        #[arg(long)]
+        node: String,
     },
 }

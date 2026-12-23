@@ -42,7 +42,7 @@ pub(super) fn handle_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
     if let Some(redraw) = handle_mention_popup_key(app, key) {
         return Some(redraw);
     }
-    app.command_popup.as_ref()?;
+    app.interaction.command_popup.as_ref()?;
     let shift_or_alt = key
         .modifiers
         .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -51,8 +51,8 @@ pub(super) fn handle_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
         // Ein direkt folgendes Escape erreicht danach den Composer (Idle:
         // leert ihn; Busy: unterbricht den Turn).
         KeyCode::Esc => {
-            app.command_popup = None;
-            app.escape_armed = true;
+            app.interaction.command_popup = None;
+            app.interaction.escape_armed = true;
             Some(true)
         }
         KeyCode::Tab if !shift_or_alt => {
@@ -72,6 +72,7 @@ pub(super) fn handle_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
         KeyCode::Char('1'..='9')
             if key.modifiers.is_empty()
                 && app
+                    .interaction
                     .command_popup
                     .as_ref()
                     .is_some_and(CommandPopup::digits_select) =>
@@ -81,9 +82,9 @@ pub(super) fn handle_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
         }
         KeyCode::Enter if !shift_or_alt => {
             let line = enter_completion(app)?;
-            app.input.clear();
-            app.input.insert_str(&line);
-            app.command_popup = None;
+            app.interaction.input.clear();
+            app.interaction.input.insert_str(&line);
+            app.interaction.command_popup = None;
             Some(true)
         }
         _ => None,
@@ -96,9 +97,9 @@ pub(super) fn handle_popup_key(app: &mut ChatApp, key: KeyEvent) -> Option<bool>
 /// `None` im Unterkommando-Modus ohne getippten Suchtext (`/kanban `) oder
 /// ohne Auswahl — dann sendet Enter die Zeile ab.
 fn enter_completion(app: &ChatApp) -> Option<String> {
-    let popup = app.command_popup.as_ref()?;
+    let popup = app.interaction.command_popup.as_ref()?;
     if matches!(popup.mode(), PopupMode::Subcommand { .. })
-        && subcommand_query_is_empty(app.input.text())
+        && subcommand_query_is_empty(app.interaction.input.text())
     {
         return None;
     }
@@ -112,6 +113,7 @@ fn enter_completion(app: &ChatApp) -> Option<String> {
 /// Auswahl gilt.
 fn accept_tab(app: &mut ChatApp) {
     let outcome = app
+        .interaction
         .command_popup
         .as_ref()
         .map(|popup| match popup.tab_outcome() {
@@ -122,13 +124,13 @@ fn accept_tab(app: &mut ChatApp) {
     match outcome.unwrap_or(TabOutcome::None) {
         TabOutcome::None => {}
         TabOutcome::Accept(line) => {
-            app.input.clear();
-            app.input.insert_str(&line);
-            app.command_popup = None;
+            app.interaction.input.clear();
+            app.interaction.input.insert_str(&line);
+            app.interaction.command_popup = None;
         }
         TabOutcome::ExtendQuery(line) => {
-            app.input.clear();
-            app.input.insert_str(&line);
+            app.interaction.input.clear();
+            app.interaction.input.insert_str(&line);
             app.sync_popup();
         }
     }
@@ -137,17 +139,17 @@ fn accept_tab(app: &mut ChatApp) {
 /// Reicht Hoch/Runter/Ziffern an [`CommandPopup::on_key`] weiter und wendet
 /// das Ergebnis an.
 fn apply_popup_action(app: &mut ChatApp, key: KeyEvent) {
-    let Some(popup) = app.command_popup.as_mut() else {
+    let Some(popup) = app.interaction.command_popup.as_mut() else {
         return;
     };
     match popup.on_key(key) {
         PopupAction::Stay => {}
-        PopupAction::Cancel => app.command_popup = None,
+        PopupAction::Cancel => app.interaction.command_popup = None,
         PopupAction::Accept(name) => {
             let line = popup.completion_line(&name);
-            app.input.clear();
-            app.input.insert_str(&line);
-            app.command_popup = None;
+            app.interaction.input.clear();
+            app.interaction.input.insert_str(&line);
+            app.interaction.command_popup = None;
         }
     }
 }
@@ -168,7 +170,8 @@ mod tests {
     }
 
     fn selected(app: &super::ChatApp) -> Option<String> {
-        app.command_popup
+        app.interaction
+            .command_popup
             .as_ref()
             .and_then(CommandPopup::selected_name)
             .map(str::to_owned)
@@ -179,8 +182,8 @@ mod tests {
     fn busy_popup_down_and_tab_complete_models() -> TestResult {
         let mut app = test_chat_app()?;
         let cancel = CancelToken::new();
-        app.active_cancel = Some(cancel.clone());
-        app.input.insert_str("/mo");
+        app.turn_ui.active_cancel = Some(cancel.clone());
+        app.interaction.input.insert_str("/mo");
         app.sync_popup();
         assert!(selected(&app).is_some(), "`/mo` muss das Popup öffnen");
 
@@ -210,12 +213,12 @@ mod tests {
             BusyKeyOutcome::Redraw
         );
         assert_eq!(app.input().trim_end(), "/models");
-        assert!(app.command_popup.is_none());
+        assert!(app.interaction.command_popup.is_none());
         assert!(
             !cancel.is_cancelled(),
             "Popup-Tasten brechen den Turn nicht ab"
         );
-        assert!(app.pending_turns.is_empty());
+        assert!(app.turn_ui.pending_turns.is_empty());
         Ok(())
     }
 
@@ -225,16 +228,19 @@ mod tests {
     fn busy_esc_closes_only_the_popup() -> TestResult {
         let mut app = test_chat_app()?;
         let cancel = CancelToken::new();
-        app.active_cancel = Some(cancel.clone());
-        app.input.insert_str("/mo");
+        app.turn_ui.active_cancel = Some(cancel.clone());
+        app.interaction.input.insert_str("/mo");
         app.sync_popup();
-        assert!(app.command_popup.is_some());
+        assert!(app.interaction.command_popup.is_some());
 
         assert_eq!(
             handle_busy_event(&mut app, key(KeyCode::Esc)),
             BusyKeyOutcome::Redraw
         );
-        assert!(app.command_popup.is_none(), "Esc muss das Popup schließen");
+        assert!(
+            app.interaction.command_popup.is_none(),
+            "Esc muss das Popup schließen"
+        );
         assert_eq!(app.input(), "/mo");
         assert!(
             !cancel.is_cancelled(),
@@ -255,8 +261,8 @@ mod tests {
     #[test]
     fn busy_up_down_move_popup_selection() -> TestResult {
         let mut app = test_chat_app()?;
-        app.active_cancel = Some(CancelToken::new());
-        app.input.insert_str("/");
+        app.turn_ui.active_cancel = Some(CancelToken::new());
+        app.interaction.input.insert_str("/");
         app.sync_popup();
         let start = selected(&app).ok_or(TestError::Missing("Popup-Auswahl"))?;
 
@@ -276,8 +282,8 @@ mod tests {
     #[test]
     fn busy_enter_accepts_selection_before_submit() -> TestResult {
         let mut app = test_chat_app()?;
-        app.active_cancel = Some(CancelToken::new());
-        app.input.insert_str("/hel");
+        app.turn_ui.active_cancel = Some(CancelToken::new());
+        app.interaction.input.insert_str("/hel");
         app.sync_popup();
         assert_eq!(selected(&app).as_deref(), Some("help"));
 
@@ -286,14 +292,14 @@ mod tests {
             BusyKeyOutcome::Redraw
         );
         assert_eq!(app.input().trim_end(), "/help");
-        assert!(app.command_popup.is_none());
-        assert!(app.pending_turns.is_empty());
-        assert!(app.deferred_input.is_empty());
+        assert!(app.interaction.command_popup.is_none());
+        assert!(app.turn_ui.pending_turns.is_empty());
+        assert!(app.turn_ui.deferred_input.is_empty());
 
         let _ = handle_busy_event(&mut app, key(KeyCode::Enter));
         assert!(app.input().is_empty(), "das zweite Enter sendet ab");
         assert!(
-            app.pending_turns.is_empty(),
+            app.turn_ui.pending_turns.is_empty(),
             "ein Befehl wird nie als Chat-Nachricht eingereiht"
         );
         Ok(())
@@ -304,8 +310,8 @@ mod tests {
     #[test]
     fn busy_shift_tab_with_popup_does_not_cycle_permission_mode() -> TestResult {
         let mut app = test_chat_app()?;
-        app.active_cancel = Some(CancelToken::new());
-        app.input.insert_str("/");
+        app.turn_ui.active_cancel = Some(CancelToken::new());
+        app.interaction.input.insert_str("/");
         app.sync_popup();
         let before = format!("{:?}", app.current_permission_stage());
 
@@ -314,7 +320,10 @@ mod tests {
             TuiEvent::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
         );
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
-        assert!(app.command_popup.is_some(), "Popup bleibt offen");
+        assert!(
+            app.interaction.command_popup.is_some(),
+            "Popup bleibt offen"
+        );
         assert_eq!(format!("{:?}", app.current_permission_stage()), before);
         Ok(())
     }
@@ -343,7 +352,7 @@ mod tests {
             press(&mut app, KeyCode::Up);
             assert_eq!(app.input(), expected);
             assert!(
-                app.command_popup.is_none(),
+                app.interaction.command_popup.is_none(),
                 "History-Eintrag {expected} darf kein Popup öffnen"
             );
         }
@@ -351,7 +360,7 @@ mod tests {
         assert_eq!(app.input(), "hallo");
         press(&mut app, KeyCode::Down);
         assert_eq!(app.input(), "/new");
-        assert!(app.command_popup.is_none());
+        assert!(app.interaction.command_popup.is_none());
 
         // Zurück zu `/models`, dann editieren: das Popup gilt wieder.
         press(&mut app, KeyCode::Up);
@@ -360,7 +369,7 @@ mod tests {
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.input(), "/model");
         assert!(
-            app.command_popup.is_some(),
+            app.interaction.command_popup.is_some(),
             "nach dem Editieren muss das Popup wieder aufgehen"
         );
         Ok(())
@@ -370,12 +379,15 @@ mod tests {
     #[test]
     fn busy_history_browsing_skips_slash_popup() -> TestResult {
         let mut app = app_with_history()?;
-        app.active_cancel = Some(CancelToken::new());
+        app.turn_ui.active_cancel = Some(CancelToken::new());
 
         for expected in ["/new", "hallo", "/models"] {
             handle_busy_event(&mut app, key(KeyCode::Up));
             assert_eq!(app.input(), expected);
-            assert!(app.command_popup.is_none(), "{expected}: kein Popup");
+            assert!(
+                app.interaction.command_popup.is_none(),
+                "{expected}: kein Popup"
+            );
         }
         handle_busy_event(&mut app, key(KeyCode::Down));
         assert_eq!(app.input(), "hallo");
@@ -385,10 +397,10 @@ mod tests {
         handle_busy_event(&mut app, key(KeyCode::Backspace));
         assert_eq!(app.input(), "/model");
         assert!(
-            app.command_popup.is_some(),
+            app.interaction.command_popup.is_some(),
             "Tippen öffnet das Popup wieder"
         );
-        assert!(app.pending_turns.is_empty());
+        assert!(app.turn_ui.pending_turns.is_empty());
         Ok(())
     }
 }

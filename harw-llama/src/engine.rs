@@ -71,9 +71,23 @@ impl SamplingParams {
     #[must_use]
     pub fn for_mode(thinking: bool, max_new_tokens: u32, seed: u32) -> Self {
         if thinking {
-            Self { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, seed, max_new_tokens }
+            Self {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                min_p: 0.0,
+                seed,
+                max_new_tokens,
+            }
         } else {
-            Self { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0, seed, max_new_tokens }
+            Self {
+                temperature: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                min_p: 0.0,
+                seed,
+                max_new_tokens,
+            }
         }
     }
 }
@@ -203,13 +217,13 @@ mod real {
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::LlamaModel;
     use llama_cpp_2::model::params::LlamaModelParams;
-    use llama_cpp_2::mtmd::{
-        MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
-    };
+    use llama_cpp_2::mtmd::{MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
     use llama_cpp_2::sampling::LlamaSampler;
     use llama_cpp_2::token::LlamaToken;
 
-    use super::{EngineConfig, FinishReason, GenerateStats, SamplingParams, StopFilter, default_threads};
+    use super::{
+        EngineConfig, FinishReason, GenerateStats, SamplingParams, StopFilter, default_threads,
+    };
     use crate::error::LlamaError;
     use crate::stream::Utf8Stream;
 
@@ -372,7 +386,11 @@ mod real {
             on_text: &mut dyn FnMut(&str),
         ) -> Result<GenerateStats, LlamaError> {
             self.generate_with_limits(
-                prompt, images, sampling, should_stop, on_text,
+                prompt,
+                images,
+                sampling,
+                should_stop,
+                on_text,
                 (self.n_ctx, self.n_batch, self.n_threads),
             )
         }
@@ -388,7 +406,11 @@ mod real {
             on_text: &mut dyn FnMut(&str),
         ) -> Result<GenerateStats, LlamaError> {
             self.generate_with_limits(
-                prompt, images, sampling, should_stop, on_text,
+                prompt,
+                images,
+                sampling,
+                should_stop,
+                on_text,
                 (self.n_ctx.min(2048), self.n_batch.min(128), 1),
             )
         }
@@ -428,7 +450,9 @@ mod real {
                     .model
                     .new_context(self.backend, ctx_params)
                     .map_err(generate_error)?;
-                let Some(next_pos) = prefill_text(&mut ctx, &mut batch, &tokens, batch_size, should_stop)? else {
+                let Some(next_pos) =
+                    prefill_text(&mut ctx, &mut batch, &tokens, batch_size, should_stop)?
+                else {
                     return Ok(GenerateStats {
                         prompt_tokens,
                         completion_tokens: 0,
@@ -451,8 +475,9 @@ mod real {
                 let bitmaps = images
                     .iter()
                     .map(|data| {
-                        MtmdBitmap::from_buffer(&vision, data, false)
-                            .map_err(|e| LlamaError::Generate(format!("could not read the image: {e}")))
+                        MtmdBitmap::from_buffer(&vision, data, false).map_err(|e| {
+                            LlamaError::Generate(format!("could not read the image: {e}"))
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
@@ -465,10 +490,15 @@ mod real {
                         },
                         &refs,
                     )
-                    .map_err(|e| LlamaError::Generate(format!("could not encode the image: {e}")))?;
+                    .map_err(|e| {
+                        LlamaError::Generate(format!("could not encode the image: {e}"))
+                    })?;
                 let needed = chunks.total_tokens() + REPLY_HEADROOM;
                 if chunks.is_empty() || needed > n_ctx {
-                    return Err(LlamaError::ContextLength { needed, available: n_ctx });
+                    return Err(LlamaError::ContextLength {
+                        needed,
+                        available: n_ctx,
+                    });
                 }
                 prompt_tokens = chunks.total_tokens() as u64;
                 if should_stop() {
@@ -525,7 +555,20 @@ mod real {
                 logits_index = 0;
                 ctx.decode(&mut batch).map_err(generate_error)?;
             };
-            Ok(GenerateStats { prompt_tokens, completion_tokens: generated, finish })
+            let finish = if should_stop() {
+                FinishReason::Cancelled
+            } else {
+                finish
+            };
+            let tail = stop_filter.finish(finish);
+            if !tail.is_empty() {
+                on_text(&tail);
+            }
+            Ok(GenerateStats {
+                prompt_tokens,
+                completion_tokens: generated,
+                finish,
+            })
         }
 
         fn sampler(&self, sampling: &SamplingParams) -> LlamaSampler {
@@ -533,7 +576,13 @@ mod real {
                 return LlamaSampler::greedy();
             }
             // Repetition penalty keeps small models from getting stuck in loops.
-            let mut chain = vec![LlamaSampler::penalties(self.model.n_vocab(), 256, 1.08, 0.0, 0.4)];
+            let mut chain = vec![LlamaSampler::penalties(
+                self.model.n_vocab(),
+                256,
+                1.08,
+                0.0,
+                0.4,
+            )];
             if sampling.top_k > 0 {
                 chain.push(LlamaSampler::top_k(sampling.top_k));
             }
@@ -588,8 +637,7 @@ mod real {
             use_gpu: false,
             print_timings: false,
             n_threads,
-            media_marker: std::ffi::CString::new(super::MEDIA_MARKER)
-                .map_err(|e| e.to_string())?,
+            media_marker: std::ffi::CString::new(super::MEDIA_MARKER).map_err(|e| e.to_string())?,
             image_min_tokens: config.image_min_tokens,
             image_max_tokens: config.image_max_tokens,
         };
@@ -598,7 +646,10 @@ mod real {
             .ok_or_else(|| "the projector path is not valid text".to_owned())?;
         match MtmdContext::init_from_file(path, model, &params) {
             Ok(context) if context.support_vision() => Ok(Mutex::new(context)),
-            Ok(_) => Err(format!("the projector {} has no vision encoder", mmproj.display())),
+            Ok(_) => Err(format!(
+                "the projector {} has no vision encoder",
+                mmproj.display()
+            )),
             Err(error) => Err(format!(
                 "could not load the projector {}: {error}",
                 mmproj.display()
@@ -608,30 +659,38 @@ mod real {
 }
 
 /// Textuelle Endmarken, die manche Modelle als normalen Text ausgeben (statt als Sondertoken).
+#[cfg(any(feature = "engine", test))]
 const STOP_STRINGS: [&str; 5] = ["<|eos|>", "<|im_end|>", "<|endoftext|>", "</s>", "<|end|>"];
 
 /// Filtert Endmarken aus dem Textstrom, auch wenn sie sich auf mehrere Token verteilen.
+#[cfg(any(feature = "engine", test))]
 #[derive(Default)]
 struct StopFilter {
     held: String,
 }
 
+#[cfg(any(feature = "engine", test))]
 impl StopFilter {
     /// Gibt (auszugebender Text, Endmarke gefunden) zurück; ein möglicher Marken-Anfang wird zurückgehalten.
     fn push(&mut self, text: &str) -> (String, bool) {
         self.held.push_str(text);
-        for stop in STOP_STRINGS {
-            if let Some(at) = self.held.find(stop) {
-                let emit = self.held[..at].to_owned();
-                self.held.clear();
-                return (emit, true);
-            }
+        if let Some(at) = STOP_STRINGS
+            .iter()
+            .filter_map(|stop| self.held.find(*stop))
+            .min()
+        {
+            let emit = self.held[..at].to_owned();
+            self.held.clear();
+            return (emit, true);
         }
         // Längstes Ende von `held`, das ein Anfang einer Endmarke sein könnte, zurückhalten.
         let mut keep = 0;
         for stop in STOP_STRINGS {
             for len in (1..stop.len()).rev() {
-                if self.held.len() >= len && self.held.is_char_boundary(self.held.len() - len) && self.held.ends_with(&stop[..len]) {
+                if self.held.len() >= len
+                    && self.held.is_char_boundary(self.held.len() - len)
+                    && self.held.ends_with(&stop[..len])
+                {
                     keep = keep.max(len);
                     break;
                 }
@@ -641,5 +700,69 @@ impl StopFilter {
         let emit = self.held[..cut].to_owned();
         self.held = self.held[cut..].to_owned();
         (emit, false)
+    }
+
+    /// A partial match is ordinary text once no more tokens will arrive.
+    fn finish(self, reason: FinishReason) -> String {
+        if reason == FinishReason::Cancelled {
+            String::new()
+        } else {
+            self.held
+        }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::{FinishReason, STOP_STRINGS, StopFilter};
+    use crate::stream::Utf8Stream;
+
+    #[test]
+    fn stop_filter_flushes_literal_incomplete_marker_at_generation_end() {
+        for finish in [
+            FinishReason::EndOfGeneration,
+            FinishReason::ContextFull,
+            FinishReason::MaxTokens,
+        ] {
+            let mut filter = StopFilter::default();
+            assert_eq!(filter.push("<"), (String::new(), false));
+            assert_eq!(filter.finish(finish), "<");
+        }
+    }
+
+    #[test]
+    fn stop_filter_removes_exact_split_markers_at_the_first_match() {
+        for marker in STOP_STRINGS {
+            for split in 1..marker.len() {
+                let mut filter = StopFilter::default();
+                let head = format!("Grüße 💬{}", &marker[..split]);
+                assert_eq!(filter.push(&head), ("Grüße 💬".to_owned(), false));
+                let tail = format!("{}ignored", &marker[split..]);
+                assert_eq!(filter.push(&tail), (String::new(), true));
+                assert!(filter.finish(FinishReason::EndOfGeneration).is_empty());
+            }
+        }
+
+        let mut filter = StopFilter::default();
+        assert_eq!(
+            filter.push("Grüße</s>ignored<|eos|>"),
+            ("Grüße".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn stop_filter_keeps_utf8_boundaries_and_discards_cancelled_tail() {
+        let mut decoder = Utf8Stream::default();
+        let mut filter = StopFilter::default();
+        let bytes = "💬<|im_en".as_bytes();
+        assert_eq!(
+            filter.push(&decoder.push(&bytes[..1])),
+            (String::new(), false)
+        );
+        assert_eq!(
+            filter.push(&decoder.push(&bytes[1..])),
+            ("💬".to_owned(), false)
+        );
+        assert!(filter.finish(FinishReason::Cancelled).is_empty());
     }
 }

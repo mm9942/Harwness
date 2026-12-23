@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="operator_expression_title">Shell expression</string>
+    <string name="operator_expression_note">The operator of this server allows free shell text for this profile. You confirm every run.</string>
+    <string name="operator_expression_profile">Profile</string>
+    <string name="operator_expression_folder">Working directory</string>
+    <string name="operator_expression_input">Shell expression</string>
+    <string name="operator_expression_review">Review shell expression</string>
+    <string name="operator_expression_invalid">Enter up to 4096 bytes of text. It must not start with - or + and must not contain control characters.</string>
+    <string name="operator_expression_profile_named">Profile: %1$s</string>
+    <string name="operator_expression_interpreter">Interpreter: %1$s</string>
+    <string name="operator_expression_full_text">Full text</string>
+    <string name="operator_expression_hidden">Hidden characters are shown as codes.</string>
+    <string name="operator_expression_warning">The shell runs this text exactly as shown with the rights of this account.</string>
+    <string name="operator_expression_root">Owner root: this text runs with administrator access on the selected server.</string>
+</resources>

@@ -92,17 +92,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use harw_config::{DodSection, DodWatchMode};
+use harw_config::{DodSection, DodWatchMode, UiLanguage};
 use harw_dod_client::evidence::{
     MAX_EVENT_KIND_CHARS, MAX_EVENT_KINDS, MAX_EVIDENCE_COMM_CHARS, MAX_EVIDENCE_PATH_CHARS,
 };
 use harw_dod_client::findings::{DEDUP_KEY_HEX_LEN, MAX_ID_BYTES, is_lower_hex};
+use harw_dod_client::health::{FindingsExportCounters, SensorFamily};
 use harw_dod_client::{
     ActiveProfile, ConfigReport, DodClientContext, DodStatus, EvidenceCard, ExportSource,
     ExportState, FindingHardness, FindingKind, FindingLine, FindingsCursor, FindingsSummary,
-    FindingsTail, HealthReport, InstallState, MAX_TAIL_BYTES, ProfileScope, SensorHealthState,
-    UnitState, UnitStatus, WardenState, is_finding_id, is_uuid_v4, lines_after, read_findings_tail,
-    scope_within,
+    FindingsTail, HealthReport, InstallState, MAX_TAIL_BYTES, ProfileScope, SensorHealthEntry,
+    SensorHealthState, UnitState, UnitStatus, WardenState, is_finding_id, is_uuid_v4, lines_after,
+    read_findings_tail, scope_within,
 };
 pub use harw_dod_client::{JobCgroup, ScopeCount, correlate_counts};
 use harw_macros::operation;
@@ -153,7 +154,8 @@ pub const MAX_FINDINGS_LIMIT: usize = 200;
 pub const MAX_FIELD_CHARS: usize = 256;
 /// A health report older than this is reported as stale (the sentinel
 /// writes it every poll cycle, by default every 5 s).
-pub const HEALTH_MAX_AGE: Duration = Duration::from_secs(120);
+pub const HEALTH_MAX_AGE: Duration =
+    Duration::from_secs(harw_types::dod_health::MAX_HEALTH_AGE_SECS);
 /// Most findings one `dod.related` call lists.
 pub const MAX_RELATED_FINDINGS: usize = 50;
 /// Default window of `dod.related`, in hours.
@@ -442,7 +444,7 @@ pub fn dod_service(ctx: &OpContext) -> Result<Arc<DodService>, OpError> {
 
 /// Reads the snapshot of `ctx` off the async worker (the read may wait up
 /// to a few seconds for `systemctl show`).
-async fn fetch(ctx: &OpContext) -> Result<Arc<DodSnapshot>, OpError> {
+pub(crate) async fn fetch(ctx: &OpContext) -> Result<Arc<DodSnapshot>, OpError> {
     let service = dod_service(ctx)?;
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle
@@ -473,7 +475,7 @@ fn bounded_path(path: &Path) -> String {
     bounded(&path.to_string_lossy())
 }
 
-fn rfc3339(at: OffsetDateTime) -> String {
+pub(crate) fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_else(|_| "?".to_owned())
 }
 
@@ -579,7 +581,7 @@ fn install_dir(install: &InstallState) -> &Path {
     }
 }
 
-fn warden_label(warden: WardenState) -> &'static str {
+pub(crate) fn warden_label(warden: WardenState) -> &'static str {
     match warden {
         WardenState::Disabled => "disabled",
         WardenState::Enabled => "enabled",
@@ -776,8 +778,9 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
             "stale": report.is_stale(snapshot.as_of, HEALTH_MAX_AGE),
             "profile": report.profile.as_deref().map(bounded),
             "sensors": report.sensors.len(),
+            "sensors_truncated": report.sensors_truncated,
             "degraded": report.degraded_sensors(),
-            "ipc_decode_errors_total": report.ipc.as_ref().map(|ipc| ipc.decode_errors_total),
+            "ipc_decode_errors_total": report.ipc.as_ref().and_then(|ipc| ipc.decode_errors_total),
             "landlock": report.landlock,
             "warnings": sentinel_health_warnings(report),
         }),
@@ -785,6 +788,9 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("verified".to_owned(), json!(source.is_verified()));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
     }
     view
 }
@@ -844,6 +850,7 @@ pub fn status_view(snapshot: &DodSnapshot) -> Value {
         "config": config_view(&status.config),
         "units": status.units.iter().map(unit_view).collect::<Vec<_>>(),
         "warden": warden_label(status.warden),
+        "warden_policy_effect": "unknown",
         "health": health_summary_view(snapshot),
         "findings": summary_view(&status.findings, &status.findings_export, source),
         "attention": attention_view(snapshot),
@@ -871,10 +878,7 @@ fn attention_view(snapshot: &DodSnapshot) -> Value {
                 "count": count,
                 "lower_bound": !status.findings.complete,
                 "verified": status.export_verified(),
-                "scopes": scopes
-                    .iter()
-                    .map(|entry| json!({ "scope": entry.scope, "count": entry.count }))
-                    .collect::<Vec<_>>(),
+                "scopes": scopes,
                 "other_scopes": other_scopes,
             })
         }
@@ -902,7 +906,7 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
     let latest = time::Duration::try_from(harw_dod_client::findings::MAX_CLOCK_SKEW)
         .ok()
         .and_then(|skew| summary.as_of.checked_add(skew));
-    let mut counts: HashMap<&str, u32> = HashMap::new();
+    let mut counts: HashMap<(&str, Option<harw_types::ContentDigest>), u32> = HashMap::new();
     for line in &tail.lines {
         if !line.is_high_or_critical()
             || earliest.is_some_and(|bound| line.observed_at < bound)
@@ -911,15 +915,25 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             continue;
         }
         if let Some(scope) = line.scope.as_deref() {
-            let count = counts.entry(scope).or_insert(0);
+            let observation = line.scope_identity();
+            if line.requires_scope_identity() && observation.is_none() {
+                continue;
+            }
+            let count = counts.entry((scope, observation)).or_insert(0);
             *count = count.saturating_add(1);
         }
     }
+    let distinct = counts.len();
     let mut scopes: Vec<ScopeCount> = counts
         .into_iter()
-        .map(|(scope, count)| ScopeCount {
-            scope: bounded(scope),
-            count,
+        .filter_map(|((scope, observation), count)| {
+            // A shortened or escaped path can name a different cgroup.
+            let display = bounded(scope);
+            (display == scope).then_some(ScopeCount {
+                scope: display,
+                observation,
+                count,
+            })
         })
         .collect();
     scopes.sort_by(|left, right| {
@@ -927,9 +941,10 @@ pub fn attention_scopes(snapshot: &DodSnapshot) -> (Vec<ScopeCount>, usize) {
             .count
             .cmp(&left.count)
             .then_with(|| left.scope.cmp(&right.scope))
+            .then_with(|| left.observation.cmp(&right.observation))
     });
-    let other = scopes.len().saturating_sub(MAX_ATTENTION_SCOPES);
     scopes.truncate(MAX_ATTENTION_SCOPES);
+    let other = distinct.saturating_sub(scopes.len());
     (scopes, other)
 }
 
@@ -981,6 +996,9 @@ fn health_summary_text(snapshot: &DodSnapshot) -> String {
                 report.degraded_sensors(),
                 rfc3339(report.written_at)
             );
+            if report.sensors_truncated {
+                summary.push_str("; sensor list incomplete");
+            }
             for warning in sentinel_health_warnings(report) {
                 summary.push_str("; ");
                 summary.push_str(&warning);
@@ -1025,7 +1043,10 @@ pub fn status_text(snapshot: &DodSnapshot) -> String {
         bounded_path(install_dir(&status.install))
     ));
     lines.push(format!("config     {}", config_text(&status.config)));
-    lines.push(format!("warden     {}", warden_label(status.warden)));
+    lines.push(format!(
+        "warden     {} (activation only, policy effect and residual holds unknown)",
+        warden_label(status.warden)
+    ));
     lines.push("units".to_owned());
     lines.extend(status.units.iter().map(unit_text));
     lines.push(format!(
@@ -1216,6 +1237,8 @@ pub fn parse_findings_cursor(raw: &str) -> Result<FindingsCursor, OpError> {
 /// The job a findings query is narrowed to (PL-97 E4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobFilter {
+    /// Exact boot, scope and kernel-id equality key from the launch proof.
+    pub observation: Option<harw_types::ContentDigest>,
     /// The job id.
     pub job_id: String,
     /// The job's **dedicated** cgroup
@@ -1230,6 +1253,7 @@ impl JobFilter {
     pub fn of(status: &harw_tool_job::JobStatus) -> Self {
         Self {
             job_id: status.meta.job_id.as_str().to_owned(),
+            observation: status.meta.job_cgroup_observation(),
             cgroup: status.job_cgroup_path().map(str::to_owned),
         }
     }
@@ -1238,8 +1262,18 @@ impl JobFilter {
     /// (path-component prefix; findings without a scope never match).
     #[must_use]
     pub fn matches(&self, line: &FindingLine) -> bool {
+        if line.requires_scope_identity()
+            && !line
+                .scope_identity()
+                .is_some_and(|id| self.observation == Some(id))
+        {
+            return false;
+        }
         match (&self.cgroup, &line.scope) {
-            (Some(cgroup), Some(scope)) => scope_within(cgroup, scope),
+            (Some(cgroup), Some(scope)) => {
+                scope_within(cgroup, scope)
+                    && (!line.requires_scope_identity() || scope_within(scope, cgroup))
+            }
             _ => false,
         }
     }
@@ -1664,6 +1698,14 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
         ),
         ("cgroup_kid", json!(line.cgroup_kid)),
         ("scope_obfuscated", json!(line.scope_obfuscated)),
+        ("scope_digest", json!(line.scope_identity())),
+        ("process_digest", json!(line.process_identity())),
+        ("config_digest", json!(line.config_digest)),
+        ("listener_baseline", json!(line.listener_baseline)),
+        (
+            "listener_history_digest",
+            json!(line.listener_history_digest),
+        ),
         ("verdict", Value::Null),
     ];
     for (key, value) in fields {
@@ -1681,7 +1723,9 @@ fn insert_v3_fields(view: &mut Value, line: &FindingLine) {
 /// verdict binds to), `dedup_key`, `occurrences`, `first_seen`, `kind`,
 /// `hardness`, `cgroup_kid`, `scope_obfuscated`, and `verdict` (always
 /// `null` until the verdict store of PL-100 phase 2 exists). Fields a v1/v2
-/// line lacks are `null`. Without the evidence card, which only
+/// line lacks are `null`. Scope, process, configuration and learned listener
+/// history digests are `null` when unknown. Their presence does not verify
+/// export custody or operator approval. Without the evidence card, which only
 /// [`finding_detail_view`] carries (a card may be 4 KiB; a list of them
 /// would flood the model context). Free text is [`bounded`].
 ///
@@ -2312,11 +2356,12 @@ pub fn labels_view(dedup_key: &str, source: &dyn DodLabelSource) -> Value {
 
 // ── Sensors ─────────────────────────────────────────────────────────────────
 
-fn sensor_state_label(state: SensorHealthState) -> &'static str {
+pub(crate) fn sensor_state_label(state: SensorHealthState) -> &'static str {
     match state {
         SensorHealthState::Bound => "bound",
         SensorHealthState::Retrying => "retrying",
         SensorHealthState::Degraded => "degraded",
+        SensorHealthState::NotPresent => "not_present",
         SensorHealthState::Unknown => "unknown",
     }
 }
@@ -2328,13 +2373,16 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
         "stale": report.is_stale(now, HEALTH_MAX_AGE),
         "profile": report.profile.as_deref().map(bounded),
         "landlock": report.landlock,
+        "coverage": report.coverage,
         "warnings": sentinel_health_warnings(report),
+        "sensors_truncated": report.sensors_truncated,
         "sensors": report
             .sensors
             .iter()
             .map(|sensor| {
                 json!({
                     "id": bounded(&sensor.id),
+                    "family": sensor.detail.as_ref().and_then(|detail| detail.family),
                     "health": sensor_state_label(sensor.health),
                     "degrade_reason": sensor.degrade_reason.as_deref().map(bounded),
                     "last_ok_at": sensor.last_ok_at.map(rfc3339),
@@ -2351,15 +2399,22 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
                 "decode_errors_total": ipc.decode_errors_total,
             })
         }),
+        "findings_export": report.findings_export.map(|export| {
+            json!({
+                "written_total": export.written_total,
+                "lost_total": export.lost_total,
+                "failures_total": export.failures_total,
+            })
+        }),
     })
 }
 
 fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
     let mut warnings = Vec::new();
-    if let Some(ipc) = &report.ipc
-        && ipc.decode_errors_total > 0
+    if let Some(errors) = report.ipc.and_then(|ipc| ipc.decode_errors_total)
+        && errors > 0
     {
-        warnings.push(format!("{} IPC decode errors", ipc.decode_errors_total));
+        warnings.push(format!("{errors} IPC decode errors"));
     }
     if let Some(landlock) = report.landlock {
         use harw_dod_client::LandlockOutcome;
@@ -2367,6 +2422,34 @@ fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
             LandlockOutcome::NotEnforced => warnings.push("Landlock not enforced".to_owned()),
             LandlockOutcome::Failed => warnings.push("Landlock setup failed".to_owned()),
             _ => {}
+        }
+    }
+    if let Some(coverage) = report.coverage {
+        use harw_dod_client::CoverageState;
+        if coverage.filesystem == CoverageState::Unsupported {
+            warnings.push("Filesystem observation unavailable".to_owned());
+        }
+        match coverage.advisory_db {
+            CoverageState::Missing => {
+                warnings.push("Advisory database update witness missing".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Advisory database update witness invalid".to_owned())
+            }
+            CoverageState::Stale => warnings.push("Advisory database stale".to_owned()),
+            _ => {}
+        }
+        match coverage.docker_cgroupfs {
+            CoverageState::Unsupported => {
+                warnings.push("Docker cgroupfs layout unsupported".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Docker cgroupfs layout check unavailable".to_owned())
+            }
+            _ => {}
+        }
+        if coverage.ipc_listener == CoverageState::Missing {
+            warnings.push("Sentinel IPC listener unavailable".to_owned());
         }
     }
     warnings
@@ -2383,21 +2466,128 @@ pub fn sensors_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("path".to_owned(), Value::String(path));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
+        if let Some((expected, missing)) = sensor_inventory(snapshot) {
+            object.insert("expected_sensors".to_owned(), json!(expected));
+            object.insert("missing_sensors".to_owned(), json!(missing));
+        }
     }
     with_source_fields(view, source)
 }
 
-/// Human-readable sensor health (`/dod sensors`, `harw dod sensors`).
+/// Human-readable sensor health (`harw dod sensors`) in English.
 #[must_use]
 pub fn sensors_text(snapshot: &DodSnapshot) -> String {
-    let body = sensors_body_text(snapshot);
+    sensors_text_for(snapshot, UiLanguage::English)
+}
+
+/// Human-readable sensor health (`/dod sensors`). The line of a sensor whose
+/// hardware does not exist here and the line about the findings file are
+/// written in `language`; the table keeps its stable English tokens.
+#[must_use]
+pub fn sensors_text_for(snapshot: &DodSnapshot, language: UiLanguage) -> String {
+    let body = sensors_body_text(snapshot, language);
     match unverified_note(snapshot.status.export_paths.source) {
         Some(note) => format!("{note}\n{body}"),
         None => body,
     }
 }
 
-fn sensors_body_text(snapshot: &DodSnapshot) -> String {
+pub(crate) fn sensor_inventory(snapshot: &DodSnapshot) -> Option<(&[String], Vec<&str>)> {
+    let report = snapshot.status.health.as_ref()?;
+    if !snapshot.status.export_verified()
+        || report.written_at > snapshot.as_of
+        || report.written_at.unix_timestamp() <= 0
+        || report.is_stale(snapshot.as_of, HEALTH_MAX_AGE)
+    {
+        return None;
+    }
+    Some((
+        report.expected_sensors.as_deref()?,
+        report.missing_sensors()?,
+    ))
+}
+
+/// The one neutral line of a sensor whose hardware does not exist here. A
+/// virtual machine is named only when the sentinel reported evidence for one;
+/// any other reason is not shown.
+fn not_present_line(sensor: &SensorHealthEntry, language: UiLanguage) -> String {
+    let virtual_machine = sensor.degrade_reason.as_deref() == Some("virtual_machine");
+    let (temperature, absent, machine) = match language {
+        UiLanguage::German => (
+            "Temperatur",
+            ": auf diesem Gerät nicht vorhanden",
+            " (virtuelle Maschine)",
+        ),
+        UiLanguage::Spanish => (
+            "Temperatura",
+            ": no existe en este equipo",
+            " (máquina virtual)",
+        ),
+        UiLanguage::French => (
+            "Température",
+            " : absent de cet appareil",
+            " (machine virtuelle)",
+        ),
+        _ => (
+            "Temperature",
+            ": not present on this machine",
+            " (virtual machine)",
+        ),
+    };
+    let family = match sensor.detail.as_ref().and_then(|detail| detail.family) {
+        Some(SensorFamily::Thermal) => temperature.to_owned(),
+        Some(SensorFamily::Gpu) => "GPU".to_owned(),
+        _ => bounded(&sensor.id),
+    };
+    let machine = if virtual_machine { machine } else { "" };
+    format!("{family}{absent}{machine}")
+}
+
+/// The one quiet line about the sentinel's findings file; `?` stands for a
+/// count the sentinel did not report.
+fn findings_export_line(export: &FindingsExportCounters, language: UiLanguage) -> String {
+    let count = |value: Option<u64>| value.map_or_else(|| "?".to_owned(), |n| n.to_string());
+    let written = count(export.written_total);
+    let lost = count(export.lost_total);
+    let failed = count(export.failures_total);
+    match language {
+        UiLanguage::English => {
+            format!("findings file: {written} rows written, {lost} lost, {failed} failed attempts")
+        }
+        UiLanguage::German => format!(
+            "Befunddatei: {written} Zeilen geschrieben, {lost} verloren, {failed} Fehlversuche"
+        ),
+        UiLanguage::Spanish => format!(
+            "archivo de hallazgos: {written} filas escritas, {lost} perdidas, {failed} intentos fallidos"
+        ),
+        UiLanguage::French => format!(
+            "fichier des constats : {written} lignes écrites, {lost} perdues, {failed} tentatives échouées"
+        ),
+        UiLanguage::Portuguese => format!(
+            "arquivo de achados: {written} linhas gravadas, {lost} perdidas, {failed} tentativas com falha"
+        ),
+        UiLanguage::Japanese => format!(
+            "検出結果ファイル: 書き込み済み {written} 行、消失 {lost} 行、失敗した試行 {failed} 回"
+        ),
+        UiLanguage::ChineseSimplified => {
+            format!("发现文件：已写入 {written} 行，丢失 {lost} 行，失败尝试 {failed} 次")
+        }
+        UiLanguage::Korean => {
+            format!("탐지 결과 파일: 기록된 행 {written}개, 손실 {lost}개, 실패한 시도 {failed}회")
+        }
+        UiLanguage::Vietnamese => format!(
+            "tệp phát hiện: đã ghi {written} dòng, mất {lost} dòng, {failed} lần thử thất bại"
+        ),
+        UiLanguage::Hindi => {
+            format!("निष्कर्ष फ़ाइल: {written} पंक्तियाँ लिखी गईं, {lost} खो गईं, {failed} असफल प्रयास")
+        }
+    }
+}
+
+fn sensors_body_text(snapshot: &DodSnapshot, language: UiLanguage) -> String {
     let Some(report) = &snapshot.status.health else {
         return format!(
             "Sentinel health export {} ({}).",
@@ -2409,7 +2599,7 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         );
     };
     let stale = if report.is_stale(snapshot.as_of, HEALTH_MAX_AGE) {
-        " — stale, the sentinel stopped writing it"
+        " — stale, outside the observation window"
     } else {
         ""
     };
@@ -2417,18 +2607,39 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         "Sentinel health written {}{stale}",
         rfc3339(report.written_at)
     )];
+    if report.sensors_truncated {
+        lines.push("Sensor list incomplete; some rows were omitted.".to_owned());
+    }
+    if let Some((expected, missing)) = sensor_inventory(snapshot) {
+        lines.push(format!(
+            "{} sensors expected, {} missing",
+            expected.len(),
+            missing.len()
+        ));
+        for id in missing {
+            lines.push(format!("Missing sensor · {id}"));
+        }
+    } else {
+        lines.push("Current configured sensor inventory unavailable.".to_owned());
+    }
     lines.extend(sentinel_health_warnings(report));
     lines.push(format!(
-        "{:<20} {:<9} {:>10} {:>8}  {:<20}  reason",
+        "{:<20} {:<11} {:>10} {:>8}  {:<20}  reason",
         "sensor", "health", "readings", "errors", "last ok"
     ));
+    let count =
+        |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
     for sensor in &report.sensors {
+        if sensor.health == SensorHealthState::NotPresent {
+            lines.push(not_present_line(sensor, language));
+            continue;
+        }
         lines.push(format!(
-            "{:<20} {:<9} {:>10} {:>8}  {:<20}  {}",
+            "{:<20} {:<11} {:>10} {:>8}  {:<20}  {}",
             bounded(&sensor.id),
             sensor_state_label(sensor.health),
-            sensor.readings_total,
-            sensor.errors_total,
+            count(sensor.readings_total),
+            count(sensor.errors_total),
             sensor
                 .last_ok_at
                 .map(rfc3339)
@@ -2443,8 +2654,13 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     if let Some(ipc) = &report.ipc {
         lines.push(format!(
             "ipc: {} probes connected, {} events, {} dropped",
-            ipc.probes_connected, ipc.events_total, ipc.dropped_total
+            count(ipc.probes_connected),
+            count(ipc.events_total),
+            count(ipc.dropped_total)
         ));
+    }
+    if let Some(export) = &report.findings_export {
+        lines.push(findings_export_line(export, language));
     }
     lines.join("\n")
 }
@@ -2609,18 +2825,6 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
         path_check(env, "cgroup-v2", "/sys/fs/cgroup/cgroup.controllers", false),
         path_check(env, "kernel-btf", "/sys/kernel/btf/vmlinux", false),
     ];
-    let tracefs = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-        .iter()
-        .any(|dir| std::fs::metadata(env.path(dir)).is_ok_and(|meta| meta.is_dir()));
-    checks.push(if tracefs {
-        check("tracefs", CheckLevel::Ok, "tracefs directory")
-    } else {
-        check(
-            "tracefs",
-            CheckLevel::Miss,
-            "/sys/kernel/tracing or /sys/kernel/debug/tracing not found",
-        )
-    });
     checks.push(landlock_check(env));
     for tool in ["systemctl", "systemd-sysusers", "systemd-tmpfiles"] {
         checks.push(tool_check(env, tool));
@@ -2742,7 +2946,7 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
             "health-export",
             CheckLevel::Warn,
             format!(
-                "{unverified}stale: written {}, the sentinel stopped writing it",
+                "{unverified}stale: written {}, outside the observation window",
                 rfc3339(report.written_at)
             ),
         ),
@@ -2753,6 +2957,9 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
                 report.sensors.len(),
                 report.degraded_sensors()
             );
+            if report.sensors_truncated {
+                detail.push_str("; sensor list incomplete");
+            }
             let level = if warnings.is_empty() {
                 readable_level
             } else {
@@ -3238,7 +3445,7 @@ fn no_command_surface(name: &str) -> OpError {
     ))
 }
 
-fn model_output(value: Value) -> Result<OpOutput, OpError> {
+pub(crate) fn model_output(value: Value) -> Result<OpOutput, OpError> {
     let text = serde_json::to_string(&value)
         .map_err(|error| OpError::Execution(format!("could not encode the result: {error}")))?;
     Ok(OpOutput {
@@ -3399,7 +3606,15 @@ async fn dod_command(ctx: &OpContext, args: DodCommandArgs) -> Result<OpOutput, 
             );
             (findings_text(&selection), findings_view(&selection))
         }
-        DodCommand::Sensors => (sensors_text(&snapshot), sensors_view(&snapshot)),
+        DodCommand::Sensors => {
+            let language = crate::config_util::load_bound_config(ctx, "dod sensors")
+                .map(|config| config.harness.tui.language)
+                .unwrap_or_default();
+            (
+                sensors_text_for(&snapshot, language),
+                sensors_view(&snapshot),
+            )
+        }
         DodCommand::Doctor => {
             let triage = doctor_triage_settings(ctx);
             let report = doctor_with_triage(&DoctorEnv::host(), &snapshot, triage.as_ref());
@@ -3584,7 +3799,7 @@ impl harw_operations::FromRawArgs for DodSensorsArgs {
 /// Read-only sentinel sensor health for the model.
 #[operation(
     name = "dod.sensors",
-    summary = "Read-only Harw-DoD sentinel health as compact JSON: per-sensor state, readings, errors, last success and the probe IPC counters; `stale: true` means the sentinel stopped writing it, `verified: false` (see `hint`) that it is not the sentinel's own export.",
+    summary = "Read-only Harw-DoD sentinel health as compact JSON: per-sensor state, readings, errors, last success and the probe IPC counters; `stale: true` means its timestamp falls outside the observation window, `verified: false` (see `hint`) that it is not the sentinel's own export.",
     domain = "security",
     permission = "observer",
     model_tool(readonly, approval = "none")
@@ -3761,9 +3976,7 @@ async fn dod_labels(ctx: &OpContext, args: DodLabelsArgs) -> Result<OpOutput, Op
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use harw_dod_client::{
-        ExportPaths, IpcCounters, SensorHealthEntry, parse_finding_line, summarize,
-    };
+    use harw_dod_client::{ExportPaths, IpcCounters, parse_finding_line, summarize};
     use harw_operations::context::ServiceMap;
     use harw_operations::{
         ApprovalPolicy, CommandVisibility, OpArgsSchema, OpInput, Operation, PermissionTier,
@@ -3833,6 +4046,7 @@ mod tests {
 
     fn fixture_status(lines: &[FindingLine]) -> DodStatus {
         DodStatus {
+            unsupported_health_schema_version: None,
             install: InstallState::Installed {
                 libexec_dir: PathBuf::from("/usr/local/libexec/harw-dod"),
             },
@@ -3863,32 +4077,38 @@ mod tests {
                 written_at: now(),
                 config_digest: None,
                 profile: Some("host".to_owned()),
+                expected_sensors: None,
                 sensors: vec![
                     SensorHealthEntry {
                         id: "exec".to_owned(),
                         health: SensorHealthState::Bound,
                         degrade_reason: None,
                         last_ok_at: Some(now()),
-                        readings_total: 42,
-                        errors_total: 0,
+                        readings_total: Some(42),
+                        errors_total: Some(0),
+                        detail: None,
                     },
                     SensorHealthEntry {
                         id: "tcp-connect".to_owned(),
                         health: SensorHealthState::Degraded,
                         degrade_reason: Some("probe gone".to_owned()),
                         last_ok_at: None,
-                        readings_total: 3,
-                        errors_total: 7,
+                        readings_total: Some(3),
+                        errors_total: Some(7),
+                        detail: None,
                     },
                 ],
+                sensors_truncated: false,
                 ipc: Some(IpcCounters {
-                    probes_connected: 1,
-                    events_total: 45,
-                    dropped_total: 0,
-                    peers_rejected_total: 0,
-                    decode_errors_total: 0,
+                    probes_connected: Some(1),
+                    events_total: Some(45),
+                    dropped_total: Some(0),
+                    peers_rejected_total: Some(0),
+                    decode_errors_total: Some(0),
                 }),
                 landlock: None,
+                coverage: None,
+                findings_export: None,
             }),
             health_export: ExportState::Readable,
             findings: summarize(lines, Duration::from_secs(24 * 3600), now()),
@@ -3911,6 +4131,30 @@ mod tests {
             as_of: now(),
             notes: Vec::new(),
         })
+    }
+
+    #[test]
+    fn dod_health_views_preserve_truncated_sensor_rows() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        assert_eq!(
+            status_view(&snapshot)["health"]["sensors_truncated"],
+            json!(false)
+        );
+        let report = snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?;
+        report.sensors_truncated = true;
+
+        assert_eq!(
+            status_view(&snapshot)["health"]["sensors_truncated"],
+            json!(true)
+        );
+        assert_eq!(sensors_view(&snapshot)["sensors_truncated"], json!(true));
+        assert!(status_text(&snapshot).contains("sensor list incomplete"));
+        assert!(sensors_text(&snapshot).contains("some rows were omitted"));
+        Ok(())
     }
 
     /// Fake backend: serves a fixed snapshot and counts the reads.
@@ -4418,6 +4662,163 @@ mod tests {
         Ok(())
     }
 
+    /// A virtual machine without a temperature sensor: one neutral line, no
+    /// numbers, no warning and nothing counted as degraded.
+    #[test]
+    fn missing_hardware_is_one_neutral_line_in_the_chosen_language() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        let row = |id: &str, family: SensorFamily, reason: Option<&str>| SensorHealthEntry {
+            id: id.to_owned(),
+            health: SensorHealthState::NotPresent,
+            degrade_reason: reason.map(str::to_owned),
+            last_ok_at: None,
+            readings_total: Some(0),
+            errors_total: Some(0),
+            detail: Some(harw_dod_client::health::SensorDetail {
+                family: Some(family),
+                ..Default::default()
+            }),
+        };
+        snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?
+            .sensors = vec![
+            row("thermal-0", SensorFamily::Thermal, Some("virtual_machine")),
+            row("gpu-0", SensorFamily::Gpu, Some("something\u{1b}[31m else")),
+        ];
+
+        for (language, thermal, gpu) in [
+            (
+                UiLanguage::English,
+                "Temperature: not present on this machine (virtual machine)",
+                "GPU: not present on this machine",
+            ),
+            (
+                UiLanguage::German,
+                "Temperatur: auf diesem Gerät nicht vorhanden (virtuelle Maschine)",
+                "GPU: auf diesem Gerät nicht vorhanden",
+            ),
+            (
+                UiLanguage::Spanish,
+                "Temperatura: no existe en este equipo (máquina virtual)",
+                "GPU: no existe en este equipo",
+            ),
+            (
+                UiLanguage::French,
+                "Température : absent de cet appareil (machine virtuelle)",
+                "GPU : absent de cet appareil",
+            ),
+            (
+                UiLanguage::Japanese,
+                "Temperature: not present on this machine (virtual machine)",
+                "GPU: not present on this machine",
+            ),
+        ] {
+            let text = sensors_text_for(&snapshot, language);
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines.contains(&thermal), "{text}");
+            assert!(lines.contains(&gpu), "{text}");
+            assert!(!text.contains("thermal-0"), "{text}");
+            assert!(!text.contains("degraded"), "{text}");
+        }
+        assert_eq!(
+            sensors_text(&snapshot),
+            sensors_text_for(&snapshot, UiLanguage::English)
+        );
+
+        let view = sensors_view(&snapshot);
+        assert_eq!(view["warnings"], json!([]));
+        assert_eq!(view["sensors"][0]["health"], json!("not_present"));
+        assert_eq!(view["sensors"][0]["family"], json!("thermal"));
+        assert_eq!(
+            view["sensors"][0]["degrade_reason"],
+            json!("virtual_machine")
+        );
+        assert_eq!(status_view(&snapshot)["health"]["degraded"], json!(0));
+        Ok(())
+    }
+
+    /// Lost finding rows are one quiet line in every language, never a
+    /// warning; an unreported count is `?`, and without an export there is no
+    /// line at all.
+    #[test]
+    fn dod_sensors_show_the_findings_file_counters_as_one_quiet_line() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        assert!(!sensors_text(&snapshot).contains("findings file"));
+        assert_eq!(sensors_view(&snapshot)["findings_export"], Value::Null);
+
+        snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?
+            .findings_export = Some(FindingsExportCounters {
+            written_total: Some(12),
+            lost_total: Some(2),
+            failures_total: None,
+        });
+        let cases = [
+            (
+                UiLanguage::English,
+                "findings file: 12 rows written, 2 lost, ? failed attempts",
+            ),
+            (
+                UiLanguage::German,
+                "Befunddatei: 12 Zeilen geschrieben, 2 verloren, ? Fehlversuche",
+            ),
+            (
+                UiLanguage::Spanish,
+                "archivo de hallazgos: 12 filas escritas, 2 perdidas, ? intentos fallidos",
+            ),
+            (
+                UiLanguage::French,
+                "fichier des constats : 12 lignes écrites, 2 perdues, ? tentatives échouées",
+            ),
+            (
+                UiLanguage::Portuguese,
+                "arquivo de achados: 12 linhas gravadas, 2 perdidas, ? tentativas com falha",
+            ),
+            (
+                UiLanguage::Japanese,
+                "検出結果ファイル: 書き込み済み 12 行、消失 2 行、失敗した試行 ? 回",
+            ),
+            (
+                UiLanguage::ChineseSimplified,
+                "发现文件：已写入 12 行，丢失 2 行，失败尝试 ? 次",
+            ),
+            (
+                UiLanguage::Korean,
+                "탐지 결과 파일: 기록된 행 12개, 손실 2개, 실패한 시도 ?회",
+            ),
+            (
+                UiLanguage::Vietnamese,
+                "tệp phát hiện: đã ghi 12 dòng, mất 2 dòng, ? lần thử thất bại",
+            ),
+            (
+                UiLanguage::Hindi,
+                "निष्कर्ष फ़ाइल: 12 पंक्तियाँ लिखी गईं, 2 खो गईं, ? असफल प्रयास",
+            ),
+        ];
+        assert_eq!(cases.map(|(language, _)| language), UiLanguage::ALL);
+        for (language, expected) in cases {
+            let text = sensors_text_for(&snapshot, language);
+            assert_eq!(
+                text.lines().filter(|line| *line == expected).count(),
+                1,
+                "{text}"
+            );
+        }
+
+        let view = sensors_view(&snapshot);
+        assert_eq!(view["findings_export"]["written_total"], json!(12));
+        assert_eq!(view["findings_export"]["lost_total"], json!(2));
+        assert_eq!(view["findings_export"]["failures_total"], Value::Null);
+        assert_eq!(view["warnings"], json!([]));
+        Ok(())
+    }
+
     #[test]
     fn sentinel_degradation_reaches_sensors_status_and_doctor() -> TestResult {
         let mut snapshot = fixture_snapshot()?;
@@ -4431,7 +4832,7 @@ mod tests {
             .ipc
             .as_mut()
             .ok_or(TestError::Missing("IPC counters"))?
-            .decode_errors_total = 1;
+            .decode_errors_total = Some(1);
         health.landlock = Some(harw_dod_client::LandlockHealth {
             outcome: harw_dod_client::LandlockOutcome::NotEnforced,
             requested_abi: Some(1),
@@ -4653,7 +5054,6 @@ mod tests {
         for dir in [
             "sys/fs/cgroup",
             "sys/kernel/btf",
-            "sys/kernel/tracing",
             "sys/kernel/security",
             "bin",
         ] {
@@ -4690,7 +5090,6 @@ mod tests {
         };
         assert_eq!(level("cgroup-v2"), Some(CheckLevel::Ok));
         assert_eq!(level("kernel-btf"), Some(CheckLevel::Miss), "no vmlinux");
-        assert_eq!(level("tracefs"), Some(CheckLevel::Ok));
         assert_eq!(level("landlock"), Some(CheckLevel::Ok));
         assert_eq!(level("systemctl"), Some(CheckLevel::Ok));
         assert_eq!(level("systemd-sysusers"), Some(CheckLevel::Miss));
@@ -4704,7 +5103,7 @@ mod tests {
         let text = doctor_text(&report);
         assert!(text.contains("MISS kernel-btf"), "{text}");
         assert!(
-            text.contains("summary: 9 ok, 0 warnings, 3 missing"),
+            text.contains("summary: 8 ok, 0 warnings, 3 missing"),
             "{text}"
         );
         Ok(())
@@ -4828,6 +5227,7 @@ mod tests {
         FindingsQuery {
             job: Some(JobFilter {
                 job_id: "job-1".to_owned(),
+                observation: None,
                 cgroup: cgroup.map(str::to_owned),
             }),
             ..FindingsQuery::default()
@@ -4872,6 +5272,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_scope_is_counted_but_never_used_for_job_matching() -> TestResult {
+        let mut snapshot = scoped_snapshot()?;
+        let scope = format!("/harw.slice/{}", "x".repeat(MAX_FIELD_CHARS));
+        let tail = snapshot
+            .findings
+            .as_mut()
+            .ok_or(TestError::Missing("tail"))?;
+        tail.lines = vec![scoped("a", "high", "2026-09-27T09:00:00Z", Some(&scope))?];
+        assert_eq!(attention_scopes(&snapshot), (Vec::new(), 1));
+        Ok(())
+    }
+
+    #[test]
     fn attention_lists_high_and_critical_scopes_of_the_window() -> TestResult {
         let snapshot = scoped_snapshot()?;
         let (scopes, other) = attention_scopes(&snapshot);
@@ -4881,14 +5294,17 @@ mod tests {
             vec![
                 ScopeCount {
                     scope: "/harw.slice/harw-job-j-1-e1".to_owned(),
+                    observation: None,
                     count: 1
                 },
                 ScopeCount {
                     scope: "/harw.slice/harw-job-j-1-e10".to_owned(),
+                    observation: None,
                     count: 1
                 },
                 ScopeCount {
                     scope: "/sys/fs/cgroup/harw.slice/harw-job-j-1-e1/sub".to_owned(),
+                    observation: None,
                     count: 1
                 },
             ]
@@ -6291,6 +6707,7 @@ mod tests {
             path: Some(format!("/srv/{}\u{202E}\n", "a".repeat(400))),
             process: Some(harw_dod_client::EvidenceProcess {
                 pid: 9,
+                start_boottime_ns: None,
                 comm: "sh\u{1b}]0;x\u{7}".to_owned(),
             }),
         };
@@ -6713,6 +7130,8 @@ mod tests {
             ("/findings/0/kind", json!("rule_triggered")),
             ("/findings/0/hardness", json!("observed")),
             ("/findings/0/cgroup_kid", json!(4242)),
+            ("/findings/0/scope_digest", Value::Null),
+            ("/findings/0/process_digest", Value::Null),
             ("/findings/0/scope_obfuscated", json!(false)),
             ("/findings/0/verdict", Value::Null),
             ("/query/id", json!(F1)),
@@ -6757,6 +7176,10 @@ mod tests {
             "kind",
             "hardness",
             "cgroup_kid",
+            "scope_digest",
+            "process_digest",
+            "config_digest",
+            "listener_history_digest",
             "verdict",
         ] {
             assert_eq!(legacy.get(key), Some(&Value::Null), "{key}: {legacy}");

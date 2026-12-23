@@ -8,8 +8,22 @@
 //! eine JSON-Zeile in eine anhängende Datei unter dem übergebenen
 //! Verzeichnis; sobald die aktive Datei `max_bytes` erreicht oder
 //! überschreitet, wird sie geschlossen, umbenannt und bekommt eine
-//! `.blake3`-Beidatei mit ihrem Digest, bevor eine neue leere aktive
-//! Datei entsteht.
+//! `.blake3`-Beidatei mit ihrem Digest; danach nimmt eine neue leere
+//! aktive Datei die nächsten Zeilen auf.
+//!
+//! # Grenzen
+//! Aktive Datei, rotierte Dateien und Beidateien bleiben zusammen unter
+//! einer Gesamtgrenze ([`DEFAULT_MAX_TOTAL_BYTES`], änderbar über
+//! [`FileSink::with_max_total_bytes`]); die ältesten rotierten Dateien
+//! weichen zuerst. Lässt sich die volle aktive Datei nicht wegrotieren
+//! (z. B. volle Platte), wird **nicht** weiter angehängt: der Messwert
+//! entfällt und zählt in [`FileSink::write_error_count`]; der nächste
+//! Rotationsversuch folgt frühestens nach 30 Sekunden. `open()` selbst
+//! rotiert und löscht nichts, damit ein Start nie auf eine große Altdatei
+//! wartet; eine übergroße aktive Datei wird beim ersten Messwert rotiert und
+//! behält dabei nur ihren neuesten Teil. Teilen sich zwei Prozesse ein
+//! Verzeichnis, kann der zweite die Gesamtgrenze um etwa eine aktive Datei
+//! überschreiten.
 //!
 //! # Nebenläufigkeit
 //! [`FileSink`] ist `Send + Sync + Debug` (Vertrag A.3). Weil
@@ -24,7 +38,8 @@
 //! `TelemetrySink::record` und `::flush` geben `()` zurück
 //! (Vertragsentscheidung, siehe [`harw_observe::TelemetrySink`]); interne
 //! I/O- oder Serialisierungsfehler während des Schreibens oder Rotierens
-//! werden verworfen und in einem eigenen Zähler
+//! werden verworfen (samt dem Messwert, wenn er nicht mehr geschrieben
+//! werden konnte) und in einem eigenen Zähler
 //! ([`FileSink::write_error_count`]) erfasst, statt die beobachtete
 //! Operation scheitern zu lassen.
 //!
@@ -47,11 +62,13 @@
 //! sink.flush();
 //! ```
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use harw_observe::{
     Cardinality, FieldName, FieldValue, MetricKey, MetricKind, MetricValue, TelemetrySink, Unit,
@@ -65,13 +82,26 @@ const ROTATED_PREFIX: &str = "rotated-";
 const ROTATED_SUFFIX: &str = ".jsonl";
 const DIGEST_SUFFIX: &str = ".blake3";
 
+/// Länge einer `.blake3`-Beidatei: der Digest als Hex-Text.
+const DIGEST_FILE_BYTES: u64 = 64;
+
+/// Vorgabe für die Gesamtgröße eines Telemetrie-Verzeichnisses: aktive
+/// Datei, rotierte Dateien und Beidateien zusammen.
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Wartezeit nach einer gescheiterten Rotation. Ohne sie löste auf einer
+/// vollen Platte jeder einzelne Messwert einen neuen Versuch aus.
+const ROTATE_RETRY: Duration = Duration::from_secs(30);
+
 /// Ein anhängender JSONL-Sink unter dem harw-Home, mit Größenrotation.
 #[derive(Debug)]
 pub struct FileSink {
     dir: PathBuf,
     max_bytes: u64,
+    /// Harte Obergrenze für alle Dateien dieses Sinks zusammen.
+    max_total_bytes: u64,
     /// Obergrenze rotierter Dateien (Retention-Klasse `telemetry_rotated`);
-    /// `None` = unbegrenzt (bisheriges Verhalten).
+    /// `None` = keine Grenze der Anzahl, nur `max_total_bytes`.
     max_rotated_files: Option<usize>,
     state: Mutex<FileSinkState>,
     write_errors: AtomicU64,
@@ -84,6 +114,8 @@ struct FileSinkState {
     file: File,
     size: u64,
     next_sequence: u64,
+    /// `Some(_)` nach einer gescheiterten Rotation: vorher kein neuer Versuch.
+    retry_at: Option<Instant>,
 }
 
 /// Eine JSONL-Zeile: ein einzelner `record()`-Aufruf.
@@ -123,14 +155,17 @@ impl FileSink {
     /// (`active.jsonl`) anhängend — vorhandener Inhalt aus einem früheren
     /// Prozess bleibt erhalten. Vorhandene rotierte Dateien im Verzeichnis
     /// bestimmen die nächste Rotationsnummer, damit ein Neustart keine
-    /// Dateien überschreibt.
+    /// Dateien überschreibt. Es gilt sofort die Gesamtgrenze
+    /// [`DEFAULT_MAX_TOTAL_BYTES`]; `open` selbst rotiert und löscht aber
+    /// nichts (siehe Moduldoku, „Grenzen").
     ///
     /// # Arguments
     /// - `dir` (`&Path`): Zielverzeichnis für aktive und rotierte Dateien.
     /// - `max_bytes` (`u64`): Größenschwelle, ab der die aktive Datei nach
     ///   einem Schreibvorgang rotiert wird. Ein Wert von `0` wird als `1`
     ///   behandelt, damit jeder Schreibvorgang sofort rotiert statt
-    ///   endlos zu wachsen.
+    ///   endlos zu wachsen; mehr als ein Viertel der Gesamtgrenze ist nicht
+    ///   möglich.
     ///
     /// # Returns
     /// Der geöffnete `FileSink`, bereit für `record()`.
@@ -173,15 +208,42 @@ impl FileSink {
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            max_bytes: max_bytes.max(1),
+            max_bytes: max_bytes.min(DEFAULT_MAX_TOTAL_BYTES / 4).max(1),
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             max_rotated_files: None,
             state: Mutex::new(FileSinkState {
                 file,
                 size,
                 next_sequence,
+                retry_at: None,
             }),
             write_errors: AtomicU64::new(0),
         })
+    }
+
+    /// Setzt die Gesamtgrenze in Bytes statt [`DEFAULT_MAX_TOTAL_BYTES`].
+    ///
+    /// # Description
+    /// Zählt aktive Datei, rotierte Dateien und Beidateien zusammen. Sofort
+    /// und nach jeder Rotation weichen die ältesten Paare, bis Platz für eine
+    /// volle aktive Datei bleibt. Die Grenze ist hart: passt selbst die
+    /// neueste rotierte Datei nicht, wird auch sie entfernt. Eine Einstellung
+    /// „unbegrenzt" gibt es bewusst nicht. Vor
+    /// [`Self::with_max_rotated_files`] aufrufen: jene Methode räumt mit der
+    /// Gesamtgrenze auf, die in dem Moment gilt.
+    ///
+    /// # Arguments
+    /// - `max` (`u64`): Gesamtgrenze; die Rotationsschwelle sinkt auf
+    ///   höchstens ein Viertel davon (mindestens `1`).
+    ///
+    /// # Returns
+    /// Der Sink mit gesetzter Gesamtgrenze.
+    #[must_use]
+    pub fn with_max_total_bytes(mut self, max: u64) -> Self {
+        self.max_total_bytes = max;
+        self.max_bytes = self.max_bytes.min(max / 4).max(1);
+        self.prune();
+        self
     }
 
     /// Begrenzt die Zahl rotierter Dateien (Retention-Hook).
@@ -197,17 +259,16 @@ impl FileSink {
     /// und nur nach einer (seltenen) Rotation aktiv.
     ///
     /// # Arguments
-    /// - `max` (`Option<usize>`): `None` schaltet das Aufräumen ab.
+    /// - `max` (`Option<usize>`): `None` hebt nur die Grenze der Anzahl auf;
+    ///   die Gesamtgrenze in Bytes gilt weiter.
     ///
     /// # Returns
     /// Der Sink mit gesetztem Limit.
     #[must_use]
     pub fn with_max_rotated_files(mut self, max: Option<usize>) -> Self {
         self.max_rotated_files = max.map(|m| m.max(1));
-        if let Some(limit) = self.max_rotated_files
-            && !prune_rotated_pairs(&self.dir, limit)
-        {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
+        if self.max_rotated_files.is_some() {
+            self.prune();
         }
         self
     }
@@ -231,72 +292,107 @@ impl FileSink {
         self.write_errors.load(Ordering::Relaxed)
     }
 
+    /// Räumt rotierte Dateien auf; für die aktive Datei bleibt immer Platz
+    /// in Höhe von `max_bytes` frei. Ein Fehlschlag wird gezählt.
+    fn prune(&self) {
+        let budget = self.max_total_bytes.saturating_sub(self.max_bytes);
+        if !prune_rotated_pairs(&self.dir, self.max_rotated_files, budget) {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Schreibt `line` an die aktive Datei an und rotiert bei Bedarf.
+    ///
+    /// Passt die Zeile nicht mehr und scheitert die Rotation, wird nichts
+    /// geschrieben: nur so bleibt die Größengrenze hart.
     fn write_record(&self, line: &[u8]) -> Result<(), ObserveFileError> {
         let mut state = self.lock_state();
-        state
-            .file
-            .write_all(line)
-            .map_err(|source| ObserveFileError::Open {
+        let len = line.len() as u64;
+        if state.size > 0 && state.size.saturating_add(len) > self.max_bytes {
+            if state.retry_at.is_some_and(|at| at > Instant::now()) {
+                return Err(rotate_error(
+                    &self.dir.join(ACTIVE_FILE_NAME),
+                    io::Error::other("rotation pending"),
+                ));
+            }
+            // Altdatei eines früheren Prozesses: nur den neuesten Teil behalten.
+            let trim = state.size > self.max_bytes.saturating_mul(2);
+            self.rotate_locked(&mut state, trim)?;
+        }
+        if let Err(source) = state.file.write_all(line) {
+            // Ein Teil der Zeile kann schon in der Datei stehen.
+            if let Ok(meta) = state.file.metadata() {
+                state.size = meta.len();
+            }
+            return Err(ObserveFileError::Open {
                 path: self.dir.join(ACTIVE_FILE_NAME).display().to_string(),
                 source,
-            })?;
-        state.size += line.len() as u64;
+            });
+        }
+        state.size = state.size.saturating_add(len);
         if state.size >= self.max_bytes {
-            self.rotate_locked(&mut state)?;
+            self.rotate_locked(&mut state, false)?;
         }
         Ok(())
     }
 
-    /// Schließt die aktive Datei, benennt sie um, schreibt Digest und
-    /// `.blake3`-Beidatei, und öffnet eine neue leere aktive Datei.
-    fn rotate_locked(&self, state: &mut FileSinkState) -> Result<(), ObserveFileError> {
+    /// Verschiebt den Inhalt der aktiven Datei in die nächste rotierte Datei,
+    /// öffnet eine neue aktive Datei, räumt auf und schreibt zuletzt die
+    /// `.blake3`-Beidatei.
+    ///
+    /// Mit `trim` kommen nur die letzten `max_bytes` in die rotierte Datei.
+    /// Die Beidatei folgt erst, wenn die neue aktive Datei offen ist: scheitert
+    /// sie, schreibt der Sink trotzdem nicht in die rotierte Datei weiter.
+    fn rotate_locked(&self, state: &mut FileSinkState, trim: bool) -> Result<(), ObserveFileError> {
         let active_path = self.dir.join(ACTIVE_FILE_NAME);
         state
             .file
             .flush()
-            .map_err(|source| ObserveFileError::Rotate {
-                path: active_path.display().to_string(),
-                source,
-            })?;
+            .map_err(|source| rotate_error(&active_path, source))?;
+        state.retry_at = Some(Instant::now() + ROTATE_RETRY);
 
-        let sequence = state.next_sequence;
-        state.next_sequence += 1;
-        let rotated_name = format!("{ROTATED_PREFIX}{sequence:010}{ROTATED_SUFFIX}");
-        let rotated_path = self.dir.join(&rotated_name);
+        // Ein anderer Prozess im selben Verzeichnis kann inzwischen rotiert
+        // haben; dessen Dateien nie überschreiben.
+        let sequence = state.next_sequence.max(next_rotation_sequence(&self.dir));
+        state.next_sequence = sequence.saturating_add(1);
+        let rotated_path = self
+            .dir
+            .join(format!("{ROTATED_PREFIX}{sequence:010}{ROTATED_SUFFIX}"));
+        if fs::symlink_metadata(&rotated_path).is_ok() {
+            return Err(rotate_error(
+                &rotated_path,
+                io::Error::from(io::ErrorKind::AlreadyExists),
+            ));
+        }
 
-        fs::rename(&active_path, &rotated_path).map_err(|source| ObserveFileError::Rotate {
-            path: active_path.display().to_string(),
-            source,
-        })?;
+        let moved = if trim {
+            move_tail(&active_path, &rotated_path, self.max_bytes)
+        } else {
+            fs::rename(&active_path, &rotated_path)
+        };
+        let rotated = match moved {
+            Ok(()) => true,
+            // Ein anderer Prozess hat die aktive Datei schon wegrotiert.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => return Err(rotate_error(&active_path, source)),
+        };
 
-        let contents = fs::read(&rotated_path).map_err(|source| ObserveFileError::Rotate {
-            path: rotated_path.display().to_string(),
-            source,
-        })?;
-        let digest = blake3::hash(&contents);
-        let digest_path = PathBuf::from(format!("{}{DIGEST_SUFFIX}", rotated_path.display()));
-        fs::write(&digest_path, digest.to_hex().as_bytes()).map_err(|source| {
-            ObserveFileError::Rotate {
-                path: digest_path.display().to_string(),
-                source,
-            }
-        })?;
-
-        let new_file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&active_path)
-            .map_err(|source| ObserveFileError::Rotate {
-                path: active_path.display().to_string(),
-                source,
-            })?;
-        state.file = new_file;
-        state.size = 0;
-        if let Some(limit) = self.max_rotated_files
-            && !prune_rotated_pairs(&self.dir, limit)
-        {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            .map_err(|source| rotate_error(&active_path, source))?;
+        let size = file
+            .metadata()
+            .map_err(|source| rotate_error(&active_path, source))?
+            .len();
+        state.file = file;
+        state.size = size;
+        state.retry_at = None;
+
+        self.prune();
+        if rotated {
+            write_digest(&rotated_path)?;
         }
         Ok(())
     }
@@ -434,50 +530,138 @@ fn next_rotation_sequence(dir: &Path) -> u64 {
             max_seen = Some(max_seen.map_or(seq, |m| m.max(seq)));
         }
     }
-    max_seen.map_or(0, |m| m + 1)
+    max_seen.map_or(0, |m| m.saturating_add(1))
+}
+
+/// Baut den Rotationsfehler mit dem betroffenen Pfad.
+fn rotate_error(path: &Path, source: io::Error) -> ObserveFileError {
+    ObserveFileError::Rotate {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+/// Schreibt die `.blake3`-Beidatei zu `rotated`. Fehlt die Datei (das
+/// Aufräumen hat sie schon entfernt), passiert nichts.
+fn write_digest(rotated: &Path) -> Result<(), ObserveFileError> {
+    let contents = match fs::read(rotated) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(rotate_error(rotated, source)),
+    };
+    let digest = blake3::hash(&contents);
+    let digest_path = PathBuf::from(format!("{}{DIGEST_SUFFIX}", rotated.display()));
+    fs::write(&digest_path, digest.to_hex().as_bytes())
+        .map_err(|source| rotate_error(&digest_path, source))
+}
+
+/// Verschiebt höchstens die letzten `max_bytes` von `active` nach `rotated`
+/// und leert `active`.
+///
+/// Übernommen werden nur ganze Zeilen; der angeschnittene Anfang entfällt.
+/// `rotated` darf noch nicht existieren. Scheitert das Schreiben oder das
+/// Leeren, wird `rotated` wieder entfernt und `active` bleibt unverändert.
+fn move_tail(active: &Path, rotated: &Path, max_bytes: u64) -> io::Result<()> {
+    let mut source = File::open(active)?;
+    let start = source.metadata()?.len().saturating_sub(max_bytes);
+    source.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    source.take(max_bytes).read_to_end(&mut tail)?;
+    let first_line = if start == 0 {
+        0
+    } else {
+        tail.iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(tail.len(), |newline| newline + 1)
+    };
+
+    let mut target = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(rotated)?;
+    let moved = target
+        .write_all(&tail[first_line..])
+        .and_then(|()| OpenOptions::new().write(true).open(active))
+        .and_then(|file| file.set_len(0));
+    if moved.is_err() {
+        drop(target);
+        // Nur die eben selbst angelegte Datei; ihr Rest wäre unvollständig
+        // oder doppelt.
+        let _ = fs::remove_file(rotated);
+    }
+    moved
 }
 
 /// Entfernt die ältesten rotierten Paare (`rotated-N.jsonl` + `.blake3`),
-/// bis höchstens `max` übrig sind, sowie verwaiste Beidateien.
+/// bis höchstens `max_files` Paare mit zusammen höchstens `max_bytes` übrig
+/// sind, sowie verwaiste Beidateien.
 ///
-/// Gibt `false` zurück, wenn ein Löschen oder das Lesen des Verzeichnisses
-/// scheiterte (ein verschwundener Eintrag ist kein Fehler). Rührt nur
-/// Namen nach dem Muster `rotated-<ziffern>.jsonl[.blake3]` an, also nie die
-/// aktive Datei.
-fn prune_rotated_pairs(dir: &Path, max: usize) -> bool {
+/// Gezählt wird von der neuesten Datei an; ab der ersten, die eine der
+/// Grenzen verletzt, weichen sie und alle älteren. Eine noch fehlende
+/// Beidatei zählt mit ihrer festen Länge, weil sie direkt nach dem Aufräumen
+/// entsteht.
+///
+/// Gibt `false` zurück, wenn ein Löschen, das Lesen des Verzeichnisses oder
+/// einer Dateigröße scheiterte (ein verschwundener Eintrag ist kein Fehler).
+/// Rührt nur Namen nach dem Muster `rotated-<ziffern>.jsonl[.blake3]` an,
+/// also nie die aktive Datei.
+fn prune_rotated_pairs(dir: &Path, max_files: Option<usize>, max_bytes: u64) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    let mut data: Vec<u64> = Vec::new();
-    let mut sidecars: Vec<u64> = Vec::new();
+    let mut ok = true;
+    let mut data: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut sidecars: BTreeMap<u64, u64> = BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(ROTATED_PREFIX))
+        else {
             continue;
         };
-        let Some(rest) = name.strip_prefix(ROTATED_PREFIX) else {
-            continue;
-        };
-        if let Some(digits) = rest.strip_suffix(ROTATED_SUFFIX) {
-            if let Ok(seq) = digits.parse::<u64>() {
-                data.push(seq);
-            }
+        let (digits, found) = if let Some(digits) = rest.strip_suffix(ROTATED_SUFFIX) {
+            (digits, &mut data)
         } else if let Some(digits) = rest
             .strip_suffix(DIGEST_SUFFIX)
             .and_then(|r| r.strip_suffix(ROTATED_SUFFIX))
-            && let Ok(seq) = digits.parse::<u64>()
         {
-            sidecars.push(seq);
+            (digits, &mut sidecars)
+        } else {
+            continue;
+        };
+        let Ok(seq) = digits.parse::<u64>() else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(meta) => {
+                found.insert(seq, meta.len());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                // Unbekannte Größe: nicht als leer verbuchen, sondern melden.
+                ok = false;
+            }
         }
     }
-    data.sort_unstable();
-    let mut ok = true;
+    let complete = ok;
     let remove = |path: PathBuf| match fs::remove_file(&path) {
         Ok(()) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
     };
-    let excess = data.len().saturating_sub(max);
-    for seq in data.iter().take(excess) {
+    let mut kept_files = 0_usize;
+    let mut kept_bytes = 0_u64;
+    let mut over_limit = false;
+    for (seq, bytes) in data.iter().rev() {
+        let sidecar_bytes = sidecars.get(seq).copied().unwrap_or(DIGEST_FILE_BYTES);
+        kept_files += 1;
+        kept_bytes = kept_bytes
+            .saturating_add(*bytes)
+            .saturating_add(sidecar_bytes);
+        over_limit |= max_files.is_some_and(|max| kept_files > max) || kept_bytes > max_bytes;
+        if !over_limit {
+            continue;
+        }
         let base = dir.join(format!("{ROTATED_PREFIX}{seq:010}{ROTATED_SUFFIX}"));
         let sidecar = PathBuf::from(format!("{}{DIGEST_SUFFIX}", base.display()));
         // Erst die Datei, dann die Beidatei: bricht es dazwischen ab, bleibt
@@ -488,8 +672,9 @@ fn prune_rotated_pairs(dir: &Path, max: usize) -> bool {
             ok = false;
         }
     }
-    for seq in sidecars {
-        if data.binary_search(&seq).is_err() {
+    // Nur bei vollständiger Liste ist eine Beidatei sicher verwaist.
+    for seq in sidecars.keys() {
+        if complete && !data.contains_key(seq) {
             let sidecar = dir.join(format!(
                 "{ROTATED_PREFIX}{seq:010}{ROTATED_SUFFIX}{DIGEST_SUFFIX}"
             ));
@@ -688,7 +873,7 @@ mod tests {
             )
             .map_err(ctx("s"))?;
         }
-        assert!(prune_rotated_pairs(dir.path(), 1));
+        assert!(prune_rotated_pairs(dir.path(), Some(1), u64::MAX));
         assert_eq!(
             rotated_names(dir.path()),
             vec![
@@ -704,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unlimited_sink_keeps_every_rotated_file() -> TestResult {
+    fn test_sink_without_file_cap_keeps_every_rotated_file_below_the_total() -> TestResult {
         let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
         let sink = FileSink::open(dir.path(), 1).map_err(ctx("FileSink öffnen"))?;
         for i in 0..3 {
@@ -723,6 +908,176 @@ mod tests {
         sink.record(&key("a"), MetricValue::Count(1), &[]);
         sink.record(&key("a"), MetricValue::Count(2), &[]);
         assert_eq!(rotated_names(dir.path()).len(), 2);
+        Ok(())
+    }
+
+    /// Name und Länge jeder Datei in `dir`, nach Namen sortiert.
+    fn file_sizes(dir: &Path) -> TestResult<Vec<(String, u64)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).map_err(ctx("Verzeichnis lesen"))? {
+            let entry = entry.map_err(ctx("Eintrag lesen"))?;
+            let len = entry.metadata().map_err(ctx("Metadaten lesen"))?.len();
+            files.push((entry.file_name().to_string_lossy().into_owned(), len));
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    #[test]
+    fn test_total_size_stays_below_the_limit_and_keeps_the_newest_record() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let sink = FileSink::open(dir.path(), 1_000)
+            .map_err(ctx("FileSink öffnen"))?
+            .with_max_total_bytes(4_000);
+        for i in 0..400 {
+            sink.record(&key("a"), MetricValue::Count(i), &[]);
+            let files = file_sizes(dir.path())?;
+            let total: u64 = files.iter().map(|(_, len)| len).sum();
+            assert!(total <= 4_000, "{total} bytes after record {i}: {files:?}");
+        }
+        let mut newest_found = false;
+        for (name, _) in file_sizes(dir.path())? {
+            let text = fs::read_to_string(dir.path().join(name)).map_err(ctx("Datei lesen"))?;
+            newest_found |= text.contains("\"value\":399,");
+        }
+        assert!(newest_found, "the newest record must survive");
+        assert!(!rotated_names(dir.path()).is_empty());
+        assert_eq!(sink.write_error_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_by_bytes_removes_even_the_newest_oversized_file() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        for n in 1..4 {
+            fs::write(dir.path().join(format!("rotated-{n:010}.jsonl")), [b'x'; 100])
+                .map_err(ctx("rotierte Datei anlegen"))?;
+        }
+        // Je Datei 100 Bytes plus die noch fehlende Beidatei (64).
+        assert!(prune_rotated_pairs(dir.path(), None, 328));
+        assert_eq!(
+            rotated_names(dir.path()),
+            vec!["rotated-0000000002.jsonl", "rotated-0000000003.jsonl"]
+        );
+        assert!(prune_rotated_pairs(dir.path(), None, 163));
+        assert!(rotated_names(dir.path()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_oversized_leftover_is_trimmed_on_the_first_record_only() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let active = dir.path().join(ACTIVE_FILE_NAME);
+        let old: String = (0..400).map(|n| format!("{{\"n\":{n}}}\n")).collect();
+        assert!(old.len() > 2_000);
+        fs::write(&active, &old).map_err(ctx("Altdatei anlegen"))?;
+
+        let sink = FileSink::open(dir.path(), 1_000).map_err(ctx("FileSink öffnen"))?;
+        assert_eq!(
+            fs::read_to_string(&active).map_err(ctx("Altdatei lesen"))?,
+            old,
+            "open must not touch the old file"
+        );
+        assert!(rotated_names(dir.path()).is_empty());
+
+        sink.record(&key("a"), MetricValue::Count(1), &[]);
+        assert_eq!(
+            rotated_names(dir.path()),
+            vec![
+                "rotated-0000000000.jsonl",
+                "rotated-0000000000.jsonl.blake3"
+            ]
+        );
+        let rotated = fs::read_to_string(dir.path().join("rotated-0000000000.jsonl"))
+            .map_err(ctx("rotierte Datei lesen"))?;
+        assert!(rotated.len() <= 1_000);
+        assert!(old.ends_with(&rotated));
+        assert!(rotated.starts_with("{\"n\":"), "{rotated}");
+        assert!(rotated.ends_with("{\"n\":399}\n"), "{rotated}");
+        let digest = fs::read_to_string(dir.path().join("rotated-0000000000.jsonl.blake3"))
+            .map_err(ctx("Digest-Datei lesen"))?;
+        assert_eq!(digest, blake3::hash(rotated.as_bytes()).to_hex().to_string());
+
+        let fresh = fs::read_to_string(&active).map_err(ctx("aktive Datei lesen"))?;
+        assert_eq!(fresh.lines().count(), 1);
+        assert_eq!(sink.write_error_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_failed_rotation_drops_records_instead_of_growing() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let sink = FileSink::open(dir.path(), 1).map_err(ctx("FileSink öffnen"))?;
+        // Die höchste Nummer ist vergeben: es gibt kein freies Ziel mehr.
+        fs::create_dir(dir.path().join(format!("rotated-{}.jsonl", u64::MAX)))
+            .map_err(ctx("Rotationsziel belegen"))?;
+        for i in 0..5 {
+            sink.record(&key("a"), MetricValue::Count(i), &[]);
+        }
+        let active = fs::read_to_string(dir.path().join(ACTIVE_FILE_NAME))
+            .map_err(ctx("aktive Datei lesen"))?;
+        assert_eq!(active.lines().count(), 1, "{active}");
+        assert_eq!(sink.write_error_count(), 5);
+        assert!(sink.lock_state().retry_at.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_move_tail_never_replaces_an_existing_target() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let active = dir.path().join(ACTIVE_FILE_NAME);
+        let target = dir.path().join("rotated-0000000000.jsonl");
+        fs::write(&active, b"one\ntwo\n").map_err(ctx("aktive Datei anlegen"))?;
+        fs::write(&target, b"other\n").map_err(ctx("Ziel anlegen"))?;
+        assert!(move_tail(&active, &target, 5).is_err());
+        assert_eq!(
+            fs::read(&active).map_err(ctx("aktive Datei lesen"))?,
+            b"one\ntwo\n"
+        );
+        assert_eq!(fs::read(&target).map_err(ctx("Ziel lesen"))?, b"other\n");
+        Ok(())
+    }
+
+    #[test]
+    fn test_rotation_skips_numbers_taken_after_open() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let sink = FileSink::open(dir.path(), 1).map_err(ctx("FileSink öffnen"))?;
+        for n in [0, 7] {
+            fs::write(dir.path().join(format!("rotated-{n:010}.jsonl")), b"other\n")
+                .map_err(ctx("fremde Rotation anlegen"))?;
+        }
+        sink.record(&key("a"), MetricValue::Count(1), &[]);
+        for n in [0, 7] {
+            assert_eq!(
+                fs::read(dir.path().join(format!("rotated-{n:010}.jsonl")))
+                    .map_err(ctx("fremde Rotation lesen"))?,
+                b"other\n"
+            );
+        }
+        assert!(dir.path().join("rotated-0000000008.jsonl").exists());
+        assert_eq!(sink.write_error_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_active_file_moved_by_another_process_is_not_an_error() -> TestResult {
+        let dir = tempdir().map_err(ctx("Temp-Verzeichnis anlegen"))?;
+        let sink = FileSink::open(dir.path(), 1).map_err(ctx("FileSink öffnen"))?;
+        let active = dir.path().join(ACTIVE_FILE_NAME);
+        fs::rename(&active, dir.path().join("rotated-0000000000.jsonl"))
+            .map_err(ctx("fremde Rotation"))?;
+        sink.record(&key("a"), MetricValue::Count(1), &[]);
+        assert!(active.exists());
+        sink.record(&key("a"), MetricValue::Count(2), &[]);
+        assert_eq!(
+            rotated_names(dir.path()),
+            vec![
+                "rotated-0000000000.jsonl",
+                "rotated-0000000002.jsonl",
+                "rotated-0000000002.jsonl.blake3"
+            ]
+        );
+        assert_eq!(sink.write_error_count(), 0);
         Ok(())
     }
 

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_projects_title">Projets</string>
+    <string name="uia_projects_unnamed">Projet</string>
+    <string name="uia_projects_empty">Les projets avec leur propre mémoire apparaissent ici : ce que l’assistant apprend dans un projet y reste.</string>
+    <string name="uia_projects_own">Mémoire propre</string>
+    <string name="uia_projects_locked">Bloqué</string>
+    <string name="uia_projects_deleting">En cours de suppression</string>
+    <string name="uia_projects_deleted">Mémoire supprimée</string>
+    <string name="uia_projects_unavailable">Mémoire impossible à vérifier pour le moment</string>
+    <string name="uia_projects_unknown">État inconnu</string>
+    <string name="uia_projects_reads_general">Lit : connaissances générales</string>
+    <string name="uia_projects_reads_projects">Lit : autres projets</string>
+    <string name="uia_projects_open">Ouvrir</string>
+    <string name="uia_projects_new">Nouveau projet</string>
+    <string name="uia_projects_leave">Quitter le projet</string>
+    <string name="uia_projects_settings">Réglages de la mémoire</string>
+    <string name="uia_projects_start_empty">Commencer avec une mémoire vide</string>
+    <string name="uia_projects_limits">Les fichiers, les rappels, les notes et la recherche ne sont pas encore disponibles dans un projet avec sa propre mémoire. Utilisez la conversation générale.</string>
+    <string name="uia_projects_deleted_read">Vous pouvez lire ce chat. Pour écrire de nouveau, commencez avec une mémoire vide.</string>
+    <string name="uia_projects_locked_here">Ce projet est bloqué jusqu’à votre décision sur son dossier.</string>
+    <string name="uia_projects_state_unknown">L’état de ce projet n’est pas connu. Vous ne pouvez pas écrire tant qu’il n’est pas vérifié.</string>
+    <string name="uia_projects_gone">Ce projet n’est plus disponible ici.</string>
+    <string name="uia_projects_changed">Le projet a été modifié entre-temps. Rien n’a été modifié ici. Voici la liste actuelle.</string>
+    <string name="uia_projects_unconfirmed">On ne sait pas si la mémoire vide a été créée. Rechargez la liste.</string>
+    <string name="uia_projects_open_unclear">On ne sait pas si le projet a été ouvert. Vous pouvez l’ouvrir à nouveau.</string>
+    <string name="uia_projects_open_failed">Cette conversation du projet n’a pas pu être ouverte. Vous revenez à votre autre conversation.</string>
+    <string name="uia_projects_read_only">Cet appareil peut voir les projets, mais ne peut ni les ouvrir ni les modifier.</string>
+    <string name="uia_projects_refused_locked">Ce projet est bloqué. Décidez d’abord pour son dossier.</string>
+    <string name="uia_projects_refused_deleting">La mémoire de ce projet est en cours de suppression.</string>
+    <string name="uia_projects_refused_deleted">La mémoire de ce projet a été supprimée.</string>
+    <string name="uia_projects_refused_unavailable">Cela ne peut pas être vérifié pour le moment. Rien n’a été modifié.</string>
+    <string name="uia_projects_refused_too_many">Il y a trop de projets avec leur propre mémoire.</string>
+    <string name="uia_projects_created_normal">Ce projet utilise la mémoire normale. Parlez-en dans la conversation générale.</string>
+    <string name="uia_projects_scope">Ces réglages ne valent que pour cet assistant.</string>
+    <string name="uia_projects_general_recall">Les connaissances générales ne sont lues que si cet assistant utilise le rappel automatique.</string>
+    <string name="uia_projects_switch_off">Désactiver une option arrête les nouvelles lectures. Ce qui est déjà dans le chat y reste.</string>
+    <string name="uia_projects_delete_chat">Le chat reste lisible. Le modèle repart de zéro.</string>
+    <string name="uia_projects_relink_all">Cette décision vaut pour tout le projet et pour les mémoires de tous les assistants qui y travaillent.</string>
+</resources>

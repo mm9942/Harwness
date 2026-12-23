@@ -51,7 +51,7 @@ internal fun evolveVisionRecommendation(
 ): ApiVisionRecommendation? {
     if (invalidates) return null
     if (qualified == null) return previous
-    if (qualified !in ApiVisionMinParallelism..ApiVisionMaxRefs) return null
+    if (qualified !in ApiVisionMinParallelism..ApiVisionMaxParallelism) return null
     val count = if (previous != null && previous.parallelism == qualified) previous.cleanBatches + 1 else 1
     return ApiVisionRecommendation(qualified, count.coerceAtMost(RequiredCleanBatches), updatedAt)
 }
@@ -65,7 +65,7 @@ internal class ApiVisionEvidenceStore(context: Context) {
     private fun decode(value: Any?): ApiVisionRecommendation? {
         val fields = (value as? String)?.takeIf { it.length <= 32 }?.split(':') ?: return null
         if (fields.size != 3) return null
-        val limit = fields[0].toIntOrNull()?.takeIf { it in ApiVisionMinParallelism..ApiVisionMaxRefs } ?: return null
+        val limit = fields[0].toIntOrNull()?.takeIf { it in ApiVisionMinParallelism..ApiVisionMaxParallelism } ?: return null
         val samples = fields[1].toIntOrNull()?.takeIf { it in 1..RequiredCleanBatches } ?: return null
         val timestamp = fields[2].toLongOrNull() ?: return null
         return ApiVisionRecommendation(limit, samples, timestamp)

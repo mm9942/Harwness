@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 
 private const val ChatVisionPreferencesName = "harw_chat_vision_policy"
 private const val MaxChatVisionOverrides = 128
@@ -73,21 +74,29 @@ internal fun ChatVisionOverrideDialog(
 ) {
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Bildbeschreibung in diesem Chat") },
+        title = { Text(stringResource(R.string.work_panel_vision_title)) },
         text = {
             Text(
-                "Standard: ${global.visionDisplayName()}. Dieser Chat nutzt " +
-                    (current?.visionDisplayName() ?: "den Standard") +
-                    ". Die Auswahl ändert nur den Dialog, nicht Anbieter, Bestätigung oder Chatmodell.",
+                if (current == null) {
+                    stringResource(R.string.work_panel_vision_body_default, global.visionDisplayName())
+                } else {
+                    stringResource(
+                        R.string.work_panel_vision_body_override,
+                        global.visionDisplayName(), current.visionDisplayName(),
+                    )
+                },
             )
         },
         confirmButton = {
-            TextButton(onClick = { onSelect(VisionDescriptionMode.Local) }) { Text("Lokal") }
-            TextButton(onClick = { onSelect(VisionDescriptionMode.Api) }) { Text("API") }
+            TextButton(onClick = { onSelect(VisionDescriptionMode.Local) }) { Text(stringResource(R.string.harw_vision_settings_mode_local)) }
+            TextButton(onClick = { onSelect(VisionDescriptionMode.Api) }) { Text(stringResource(R.string.harw_vision_settings_mode_api)) }
         },
-        dismissButton = { TextButton(onClick = { onSelect(null) }) { Text("Standard verwenden") } },
+        dismissButton = { TextButton(onClick = { onSelect(null) }) { Text(stringResource(R.string.work_panel_vision_use_default)) } },
     )
 }
 
-internal fun VisionDescriptionMode.visionDisplayName(): String =
-    if (this == VisionDescriptionMode.Local) "Lokal" else "API"
+@Composable
+internal fun VisionDescriptionMode.visionDisplayName(): String = stringResource(
+    if (this == VisionDescriptionMode.Local) R.string.harw_vision_settings_mode_local
+    else R.string.harw_vision_settings_mode_api,
+)

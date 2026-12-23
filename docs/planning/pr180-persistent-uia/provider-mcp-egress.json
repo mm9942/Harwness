@@ -1,0 +1,183 @@
+{
+  "schema": "harw.enc09.egress.v1",
+  "scope": "Source review of the selected native UIA, ordinary model, MCP and document OCR routes before acceptance.",
+  "limits": [
+    "TLS terminates at the named processor. The processor can read requests and responses. Its own retention, subprocesses and onward transfers are outside the sender's control.",
+    "Private text inference uses an in-process application path. It provides no host-wide network denial, kernel isolation, protection against a compromised runtime or remote attestation.",
+    "A loopback transport trusts the local host and the process controlling that socket. Directory custody trusts the local owner and operating system.",
+    "These entries describe the custody of selected routes. The constructor inventory of the whole repository is xtask/connection-inventory.toml, checked by the xtask gate connections. Neither one is live transport evidence or release approval."
+  ],
+  "unclassified": [
+    "Custody of the mobile, browser and SDK routes outside the native command paths. Their constructors are listed and classified in xtask/connection-inventory.toml.",
+    "Provider-controlled processing after delivery, including cloud retention and onward calls",
+    "Custody of independent account login and token enrollment flows, whose constructors are listed there as well",
+    "Traffic of arbitrary plugins and user shell commands, which no source inventory covers"
+  ],
+  "edges": [
+    {
+      "id": "provider-ordinary",
+      "constructor": "harw-provider-http/src/lib.rs#http_client_for_endpoint",
+      "producer": "Ordinary interactive or job model caller",
+      "processor": "Configured OpenAI-compatible or Anthropic model endpoint",
+      "intermediary": "System resolver and network. No environment proxy. Bounded same-origin redirects check model freshness.",
+      "credential": "Provider secret or explicitly configured headers. Alternate origins require a separate credential under credential pool validation.",
+      "policy": "Enabled provider and endpoint validation. An explicit private-LAN exception applies only to ordinary opted-in deployments. The configured HTTPS endpoint may be internal.",
+      "protocol": "HTTP over verified HTTPS, local loopback HTTP or explicit allow_insecure_lan plaintext on supported private addresses",
+      "storage": "Provider credentials in local configured stores. Ordinary transcript and job persistence follow caller policy. The model service sees submitted context."
+    },
+    {
+      "id": "provider-account",
+      "constructor": "harw-provider-http/src/codex.rs#from_provider",
+      "producer": "Ordinary configured account-backed model caller",
+      "processor": "Selected account service and its token service",
+      "intermediary": "Account adapter and configured model HTTP client",
+      "credential": "Account login document and refresh material. The ChatGPT plan adapter selects its own account route.",
+      "policy": "Account-specific route checks. No account login through the private GGUF route.",
+      "protocol": "Account HTTPS requests and streamed model results",
+      "storage": "Locally retained account login and service-controlled account history. Authorization exchange requires independent review."
+    },
+    {
+      "id": "provider-exact",
+      "constructor": "harw-provider-http/src/lib.rs#build_exact_backend_with_admission",
+      "producer": "Admitted Personal UIA work, cycles, recall and separately admitted model calls",
+      "processor": "Exact approved provider and model",
+      "intermediary": "Direct HTTP client with no ambient proxy, no redirect and no automatic transport retry",
+      "credential": "Single selected provider credential. Endpoint admission precedes credential use.",
+      "policy": "Exact provider binding and caller admission at send. No private-LAN plaintext exemption. Disclosure of memory to an API requires an independent grant.",
+      "protocol": "Verified HTTPS or a deliberately configured loopback development endpoint",
+      "storage": "Owner secret store and caller-selected transcript. Approved model endpoint receives readable context. Remote memory ask keeps no local conversation history."
+    },
+    {
+      "id": "provider-discovery",
+      "constructor": "harw-provider-http/src/discovery.rs#prepare_discovery",
+      "producer": "Model catalog discovery",
+      "processor": "Selected provider model listing endpoint",
+      "intermediary": "Guarded resolver and client for list_models_guarded. Ordinary list_models uses the ordinary configured provider client.",
+      "credential": "Selected provider credential when required",
+      "policy": "Validate provider route and catalog URL. Public-only pinned DNS for the guarded remote route. Keep local discovery separate.",
+      "protocol": "Verified HTTPS without redirects on the guarded route. Ordinary listing retains the configured provider exceptions.",
+      "storage": "Bounded catalog response and application catalog metadata. No inference prompt in the listing request."
+    },
+    {
+      "id": "uia-credential",
+      "constructor": "harw-cli/src/secret_store.rs#open_personal_uia_secret_resolver",
+      "producer": "Hosted Personal UIA secret resolver",
+      "processor": "Local protected store and any separately configured authentication authority",
+      "intermediary": "Configured secret backend",
+      "credential": "Selected keystore and local owner authentication material",
+      "policy": "Hosted authority is a trust boundary. Local private inference bypasses account and model secret resolution.",
+      "protocol": "Filesystem access or the configured authority protocol",
+      "storage": "Protected owner store and decrypted process memory. An independent authority deployment requires separate review."
+    },
+    {
+      "id": "uia-private-text",
+      "constructor": "harw-llama/src/provider.rs#with_private_text",
+      "producer": "Explicit private memory ask on an activated local instance",
+      "processor": "Local in-process GGUF backend",
+      "intermediary": "Native model runtime. No HTTP, helper program, MCP or RPC in this route.",
+      "credential": "Local owner custody and approved model file. No API key.",
+      "policy": "Feature-gated private text inference with pinned operator-selected model file, authorized records and independent inference grants. Template failure stops the request.",
+      "protocol": "In-process text calls",
+      "storage": "Owner-private model file, plaintext in process memory and encrypted local memory state. Private history remains local."
+    },
+    {
+      "id": "uia-memory-peer",
+      "constructor": "harw-cli/src/personal_uia_memory/spaces/remote/network.rs#fetch",
+      "producer": "Explicitly selected hosted source references on a receiving device",
+      "processor": "Pinned Internal source and receiving hosts",
+      "intermediary": "Authenticated Internal transport and its configured carrier",
+      "credential": "Internal endpoint pins, device membership, scoped offer and current source ticket",
+      "policy": "Bilateral enrollment and live source authorization for the selected records. Private local spaces cannot be mounted. API disclosure requires a distinct approved destination.",
+      "protocol": "Negotiated Internal memory read over authenticated transport",
+      "storage": "Source retains canonical facts. Consumer keeps approved references and processes disclosed records in memory. Queries are matched locally."
+    },
+    {
+      "id": "ocr-upload",
+      "constructor": "harw-tool-doc/src/mistral.rs#extract_pages",
+      "producer": "Admitted doc.read_pdf caller",
+      "processor": "Configured Mistral-compatible OCR endpoint",
+      "intermediary": "Restricted egress client with public destination checks. The provider may use its own signed object URL.",
+      "credential": "Credential of the explicitly admitted OCR provider",
+      "policy": "Remote OCR mode, explicit host, current tool network permission and destination check. The ask mode requires upload approval.",
+      "protocol": "Verified HTTPS inline PDF or upload, signed URL request, OCR and best-effort deletion",
+      "storage": "The processor receives PDF bytes and may receive the filename. A remote upload may persist after failure. Tool output can enter a model request and a transcript."
+    },
+    {
+      "id": "mcp-http",
+      "constructor": "harw-mcp-client/src/endpoint.rs#client",
+      "producer": "Admitted interactive root and selected MCP tools",
+      "processor": "Enabled configured remote MCP server",
+      "intermediary": "Guarded direct HTTP client with public DNS pinning, no redirect and no ambient proxy",
+      "credential": "Optional dedicated bearer reference. Session IDs remain attached to the bound client.",
+      "policy": "Explicit endpoint host in profile and sandbox, NetworkAccess and matching server configuration. Open web research alone conveys no MCP permission.",
+      "protocol": "Streamable HTTP JSON-RPC over verified HTTPS",
+      "storage": "Credential in protected source and process memory. MCP server receives selected tool arguments. Readable results may enter later model context and transcripts."
+    },
+    {
+      "id": "mcp-local",
+      "constructor": "harw-runtime/src/mcp_wiring.rs#allowed_endpoint",
+      "producer": "Admitted interactive root",
+      "processor": "Loopback development endpoint or the exact enabled local Harwness listener",
+      "intermediary": "Host loopback only. Localhost is bound to loopback addresses.",
+      "credential": "Development endpoint has no bearer. The authenticated loopback exception requires a matching local listener principal reference.",
+      "policy": "NetworkAccess, explicit host and allow_private. A listener credential is refused for remote MCP.",
+      "protocol": "Development HTTP or HTTPS on loopback. Authenticated local listener uses HTTP on its exact configured socket and path.",
+      "storage": "Process memory including local bearer. The local process sees tool inputs and controls its own persistence."
+    },
+    {
+      "id": "mcp-listen",
+      "constructor": "harw-cli/src/lib.rs#serve_mcp",
+      "producer": "Authorized local MCP caller",
+      "processor": "Local Harwness MCP listener",
+      "intermediary": "Host loopback socket. Independently deployed reverse proxies require separate review.",
+      "credential": "Configured static bearer principals with protected local references",
+      "policy": "Validated loopback binding and fixed /mcp path with principal-scoped operations",
+      "protocol": "Streamable HTTP JSON-RPC over loopback",
+      "storage": "Local principal source, process memory and the backing operations' own storage policies"
+    },
+    {
+      "id": "mcp-check",
+      "constructor": "harw-cli/src/mcp.rs#check",
+      "producer": "Explicit operator Cloudflare MCP connectivity check",
+      "processor": "Built-in Cloudflare MCP service",
+      "intermediary": "Guarded remote MCP client",
+      "credential": "Dedicated configured bearer",
+      "policy": "Explicit operator diagnostic for the fixed service URL. Outside interactive profile tool selection.",
+      "protocol": "Verified HTTPS MCP handshake and tool listing",
+      "storage": "Local credential and ephemeral session. The operator sees diagnostic results."
+    },
+    {
+      "id": "mcp-stdio",
+      "constructor": "harw-runtime/src/mcp_wiring.rs#isolated_stdio",
+      "producer": "Authorized interactive root with a local server configuration",
+      "processor": "Explicitly selected subprocess",
+      "intermediary": "Read-only Bubblewrap plan with a separate network namespace, cleared environment and suppressed child stderr",
+      "credential": "No auth reference, URL or inherited environment credentials",
+      "policy": "ExecuteProcess and ReadWorkspace. Home and workspace must be disjoint. No unisolated runtime fallback.",
+      "protocol": "Local JSON-RPC over standard pipes",
+      "storage": "The subprocess can read the exposed workspace and tool arguments. Operator-controlled arguments and workspace sockets require trust."
+    },
+    {
+      "id": "mcp-stdio-library",
+      "constructor": "harw-mcp-client/src/stdio.rs#spawn",
+      "producer": "Explicit low-level library caller",
+      "processor": "Caller-supplied executable",
+      "intermediary": "Operating system process launcher",
+      "credential": "Cleared environment with minimal explicit process settings. Arguments are caller-controlled.",
+      "policy": "Direct callers must supply process isolation. Only the runtime constructor requires the Bubblewrap plan.",
+      "protocol": "Local JSON-RPC over standard pipes",
+      "storage": "The child can access resources reachable with its operating system permissions. Direct library callers must restrict network access independently."
+    },
+    {
+      "id": "mcp-bridge",
+      "constructor": "harw-mcp-client/src/tool_bridge.rs#invoke",
+      "producer": "Admitted model tool call",
+      "processor": "Selected MCP tool and subsequent model context",
+      "intermediary": "MCP adapter and selected HTTP or stdio client",
+      "credential": "Session-bound credential held by the client",
+      "policy": "Configured tool filtering and collision detection. Server errors and raw failure bodies are excluded from tool output.",
+      "protocol": "In-process model tool arguments and bounded MCP response framing",
+      "storage": "Successful untrusted MCP text and resource metadata may enter the model and transcript. A server may persist arguments."
+    }
+  ]
+}

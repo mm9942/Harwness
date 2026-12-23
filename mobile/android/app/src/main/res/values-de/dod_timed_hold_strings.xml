@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_timed_hold">Warden plante bei der Prüfung um %1$s die Freigabe für %2$s. Die tatsächliche Freigabe ist unbestätigt.</string>
+</resources>

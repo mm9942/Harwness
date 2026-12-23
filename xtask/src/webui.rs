@@ -28,7 +28,7 @@
 //!   können, ohne den Schreibbereich zu verlassen.
 //!
 //! Die Auflage lautet ausdrücklich: **melden statt erzwingen**. Deshalb liest
-//! dieses Modul die `OperationMeta`/`Surface::Web`-Literale **textuell** aus
+//! dieses Modul `#[operation(..., web(...))]` und `OperationMeta`-Literale aus
 //! dem Rust-Quelltext aller Workspace-Crates (Crate-Liste und -Verzeichnisse
 //! kommen aus [`harw_code_graph::WorkspaceGraph`], bereits eine bestehende
 //! `xtask`-Abhängigkeit — keine neue). Das ist kein vollständiger Parser,
@@ -334,6 +334,25 @@ fn extract_routes_from_source(source: &str) -> Vec<WebRouteDescriptor> {
     let test_ranges = test_module_ranges(source);
     let mut routes = Vec::new();
 
+    // Most operations declare their Web surface on a proc-macro. Never
+    // derive its method or approval from command/model_tool attributes.
+    for (offset, _) in source.match_indices("#[operation") {
+        if test_ranges
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&offset))
+        {
+            continue;
+        }
+        let tail = source[offset + "#[operation".len()..].trim_start();
+        if tail.starts_with('(')
+            && let Some(close) = matching_delimiter(tail, 0, '(', ')')
+            && tail[close + 1..].trim_start().starts_with(']')
+            && let Some(route) = operation_attribute(&tail[1..close])
+        {
+            routes.push(route);
+        }
+    }
+
     for (open, close) in find_struct_blocks(source, "OperationMeta") {
         if test_ranges
             .iter()
@@ -379,6 +398,87 @@ fn extract_routes_from_source(source: &str) -> Vec<WebRouteDescriptor> {
     }
 
     routes
+}
+
+/// Split only top-level entries of a macro attribute. A quoted summary
+/// may contain commas and parentheses. Nested tool metadata is opaque.
+fn attribute_fields(source: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escape = false;
+    for (offset, ch) in source.char_indices() {
+        if quoted {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                fields.push(source[start..offset].trim());
+                start = offset + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(source[start..].trim());
+    fields
+}
+
+fn operation_attribute(source: &str) -> Option<WebRouteDescriptor> {
+    fn value(fields: &[&str], key: &str) -> Option<String> {
+        fields.iter().find_map(|field| {
+            let (name, literal) = field.split_once('=')?;
+            if name.trim() != key {
+                return None;
+            }
+            let text = literal.trim().strip_prefix('"')?.strip_suffix('"')?;
+            Some(text.replace("\\\"", "\"").replace("\\\\", "\\"))
+        })
+    }
+    let fields = attribute_fields(source);
+    let web = fields.iter().find_map(|field| {
+        field
+            .strip_prefix("web")?
+            .trim_start()
+            .strip_prefix('(')?
+            .strip_suffix(')')
+    })?;
+    let web = attribute_fields(web);
+    let method = match value(&web, "method")?.as_str() {
+        "post" => "POST",
+        "get" => "GET",
+        _ => return None,
+    };
+    let permission = match value(&fields, "permission")?.as_str() {
+        "observer" => "Observer",
+        "operator" => "Operator",
+        "maintainer" => "Maintainer",
+        "owner" => "Owner",
+        _ => return None,
+    };
+    let approval = match value(&web, "approval").as_deref() {
+        Some("none") | None => "None",
+        Some("always") => "Always",
+        _ => return None,
+    };
+    Some(WebRouteDescriptor {
+        operation: value(&fields, "name")?,
+        summary: value(&fields, "summary"),
+        path: value(&web, "path")?,
+        method: method.into(),
+        permission: permission.into(),
+        approval: approval.into(),
+    })
 }
 
 /// Entfernt ein `"Prefix::"`-Präfix von einem Enum-Pfad-Token, falls
@@ -1006,6 +1106,37 @@ impl Operation for SessionListOp {
     }
 
     // ── Golden-Test: Extraktion ────────────────────────────────────────────
+
+    #[test]
+    fn test_web_macro_uses_only_declared_web_fields() {
+        let routes = extract_routes_from_source(
+            r#"
+            #[operation(
+                name = "assistant.client", permission = "operator",
+                summary = "Mit (Name, Revision) verbinden.",
+                command(path = "/other"),
+                model_tool(readonly, approval = "always"),
+                web(path = "/api/assistant", method = "post", approval = "none")
+            )]
+            async fn assistant_client() {}
+
+            mod tests {
+                #[operation(name = "private", permission = "owner", web(path = "/other", method = "get"))]
+                fn test_only() {}
+            }
+        "#,
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].operation, "assistant.client");
+        assert_eq!(
+            routes[0].summary.as_deref(),
+            Some("Mit (Name, Revision) verbinden.")
+        );
+        assert_eq!(routes[0].permission, "Operator");
+        assert_eq!(routes[0].method, "POST");
+        assert_eq!(routes[0].path, "/api/assistant");
+        assert_eq!(routes[0].approval, "None");
+    }
 
     #[test]
     fn test_extract_routes_from_source_golden() {

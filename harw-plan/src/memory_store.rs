@@ -165,21 +165,23 @@ impl Default for InMemoryPlanStore {
 ///
 /// `tenant` wirkt nur auf `Create` (landet in [`Plan::tenant`]); jede
 /// andere Aktion ignoriert ihn — der Mandant eines Plans ist nach dem
-/// Anlegen unveränderlich.
+/// Anlegen unveränderlich. Auch `proposed` wirkt nur auf `Create`: der neue
+/// Plan ist dann von Anfang an vorgeschlagen, und der aktive Plan bleibt.
 impl InMemoryPlanStore {
     fn apply_with_tenant(
         &self,
         action: PlanAction,
         tenant: Option<harw_types::TenantId>,
+        proposed: bool,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
         let mut inner = self.write()?;
 
         let now = OffsetDateTime::now_utc();
 
-        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv
-        // (Runde 5, Teil P). Eine bereits vergebene ID wird abgelehnt —
-        // `Create` überschreibt nie.
+        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv, außer
+        // bei `proposed` (Runde 5, Teil P). Eine bereits vergebene ID wird
+        // abgelehnt — `Create` überschreibt nie.
         if let PlanAction::Create {
             ref plan_id,
             ref goal,
@@ -214,15 +216,21 @@ impl InMemoryPlanStore {
                 actor: actor.to_owned(),
                 applied_at: now,
             };
+            let mut meta = PlanMeta::default();
+            if proposed {
+                meta.approval = PlanApproval::Proposed;
+            }
             inner.plans.push(Slot {
                 bootstrap: plan.clone(),
                 receipts: Vec::new(),
                 plan,
                 history: vec![event.clone()],
                 next_revision: revision.next(),
-                meta: PlanMeta::default(),
+                meta,
             });
-            inner.active = Some(plan_id);
+            if !proposed {
+                inner.active = Some(plan_id);
+            }
             return Ok(event);
         }
 
@@ -310,7 +318,7 @@ impl PlanStore for InMemoryPlanStore {
     }
 
     fn apply(&self, action: PlanAction, actor: &str) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(action, None, actor)
+        self.apply_with_tenant(action, None, false, actor)
     }
 
     fn create_for_tenant(
@@ -320,7 +328,17 @@ impl PlanStore for InMemoryPlanStore {
         tenant: Option<harw_types::TenantId>,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, actor)
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, false, actor)
+    }
+
+    fn create_proposed_for_tenant(
+        &self,
+        plan_id: PlanId,
+        goal: String,
+        tenant: Option<harw_types::TenantId>,
+        actor: &str,
+    ) -> PlanResult<PlanEvent> {
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, true, actor)
     }
 
     fn apply_batch(
@@ -1061,6 +1079,63 @@ mod tests {
         );
         // Keine neue Revision: Katalogdaten sind keine Plan-Mutation.
         assert_eq!(store.revision(), RevisionId::new(1));
+        Ok(())
+    }
+
+    #[test]
+    fn test_proposed_create_never_changes_the_active_plan() -> TestResult {
+        let store = InMemoryPlanStore::new();
+        create(&store, "p-active", "aktiv")?;
+        store.apply(
+            PlanAction::AddNode {
+                node: make_node("t-1"),
+            },
+            "orchestrator",
+        )?;
+        let tenant = harw_types::TenantId::from_str("tenant-a");
+        let propose = |id: &str, goal: &str| {
+            store.create_proposed_for_tenant(
+                PlanId::new(id),
+                goal.to_owned(),
+                Some(tenant.clone()),
+                "owner",
+            )
+        };
+        assert_eq!(propose("p-new", "Vorschlag")?.revision, RevisionId::new(1));
+
+        // Eine vergebene ID ändert nichts, auch nicht die des aktiven Plans.
+        for id in ["p-new", "p-active"] {
+            assert!(matches!(
+                propose(id, "anderes Ziel"),
+                Err(PlanError::PlanExists { .. })
+            ));
+        }
+
+        let active = store.current()?;
+        assert_eq!(active.id, PlanId::new("p-active"));
+        assert_eq!(active.nodes.len(), 1);
+        assert_eq!(store.revision(), RevisionId::new(2));
+        assert_eq!(store.history(None)?.len(), 2);
+        assert_eq!(store.plan_meta(&active.id)?, PlanMeta::default());
+        let new = PlanId::new("p-new");
+        let plan = store.plan_by_id(&new)?;
+        assert_eq!(plan.goal_statement, "Vorschlag");
+        assert_eq!(plan.tenant.as_ref(), Some(&tenant));
+        let meta = store.plan_meta(&new)?;
+        assert!(meta.approval == PlanApproval::Proposed && !meta.archived);
+        assert_eq!(store.list_plans()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_proposed_create_activates_nothing_in_an_empty_store() -> TestResult {
+        let store = InMemoryPlanStore::new();
+        let id = PlanId::new("p-new");
+        store.create_proposed_for_tenant(id.clone(), "Vorschlag".to_owned(), None, "owner")?;
+        assert!(matches!(store.current(), Err(PlanError::PlanNotFound)));
+        assert_eq!(store.revision(), RevisionId::new(0));
+        assert!(store.history(None)?.is_empty());
+        assert_eq!(store.plan_meta(&id)?.approval, PlanApproval::Proposed);
         Ok(())
     }
 }

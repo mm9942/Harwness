@@ -76,4 +76,32 @@ class LocalUiaDevProfilesTest {
         assertEquals(0, digits.count)
         assertTrue(digits.take().isEmpty())
     }
+
+    @Test fun pinDigitsRejectSquareCornersAndExpandedTouchMargins() {
+        for (size in listOf(40, 48, 67, 144)) {
+            val center = size / 2f
+            assertTrue(insidePinDigit(size, size, center, center))
+            assertTrue(insidePinDigit(size, size, 0.5f, center))
+            assertTrue(insidePinDigit(size, size, center, size - 0.5f))
+            for (x in listOf(1f, size - 1f)) {
+                for (y in listOf(1f, size - 1f)) assertFalse(insidePinDigit(size, size, x, y))
+            }
+            assertFalse(insidePinDigit(size, size, -0.5f, center))
+            assertFalse(insidePinDigit(size, size, center, size + 0.5f))
+        }
+        assertFalse(insidePinDigit(0, 0, 0f, 0f))
+    }
+
+    @Test fun pinDigitsDisableAtTheKnownLengthOrCapacityAndReenableAfterDeletion() {
+        val digits = PinDigits()
+        repeat(8) { digits.add(it) }
+        assertFalse(digits.canAdd(8))
+        assertTrue(digits.canAdd(null))
+        repeat(8) { digits.add(it) }
+        assertFalse(digits.canAdd(null))
+        digits.erase()
+        assertTrue(digits.canAdd(null))
+        digits.clear()
+        assertTrue(digits.canAdd(8))
+    }
 }

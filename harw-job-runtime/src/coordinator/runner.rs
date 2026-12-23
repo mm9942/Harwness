@@ -11,9 +11,13 @@
 //! ```
 //!
 //! While an attempt runs, the coordinator renews its lease every TTL/3. A
-//! renewal that fails with a lost lease stops the process and records the
-//! attempt as `Lost` *in its own attempt sidecar only*: the job record is
-//! never written without a valid lease (fencing, Job-Runtime-Doc §7).
+//! lease that merely lapsed, because the whole machine was paused (standby),
+//! is renewed under its unchanged fence as long as nobody took the job over;
+//! the store decides that under the record lock. A missing, replaced or
+//! superseded lease is lost: the renewal fails, the process is stopped and
+//! the attempt is recorded as `Lost` *in its own attempt sidecar only*. The
+//! job record is never written without a valid lease (fencing,
+//! Job-Runtime-Doc §7).
 //!
 //! # Persistence order
 //! 1. claim (store) → 2. attempt sidecar `Starting` → 3. spawn →
@@ -27,7 +31,9 @@
 //! claim exclusive effects.
 //!
 //! A crash between any two steps leaves enough to decide deterministically
-//! in [`Coordinator::recover`]: no identity ⇒ `Lost`; identity ⇒ probe.
+//! in [`Coordinator::recover`]: no identity ⇒ `Lost`; identity ⇒ probe. A
+//! reattached attempt renews its lease at once, so a recovery that comes after
+//! the lease lapsed continues the job, or stops it at once after a takeover.
 //!
 //! # Retries (Job-Runtime-Doc §6)
 //! When an attempt ends `Failed`, `TimedOut` or `Lost` (never `Cancelled`,
@@ -92,10 +98,11 @@ use super::attempt::{AttemptRecord, attempt_id_for};
 use super::capture::{Output, OutputCapture};
 use super::error::RuntimeError;
 use super::executor::{
-    AttemptContext, AttemptEvent, AttemptRun, Executor, OutputFiles, Probe, StdioHandoff,
+    AttemptContext, AttemptEvent, AttemptPreparation, AttemptRun, Executor, OutputFiles, Probe,
+    StdioHandoff,
 };
 use super::frames::{DEFAULT_FRAME_BUFFER, FrameTap, JobFrame, JobFrames};
-use super::store::CoordinatorStore;
+use super::store::{CoordinatorStore, ExistingJobReview};
 
 /// Default lease validity.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -558,6 +565,37 @@ fn job_outcome<I>(record: &AttemptRecord<I>) -> JobOutcome {
     }
 }
 
+impl<I> AttemptRecord<I> {
+    /// Compare a persisted attempt with the original scoped job completion.
+    /// Read-only recovery can use the same checks as a live coordinator
+    /// without constructing an executor or claiming another lease.
+    #[must_use]
+    pub fn matches_completion(
+        &self,
+        stored: &StoredJob,
+        scope: &JobScope,
+        runner: &RunnerId,
+        attempt: &AttemptId,
+    ) -> bool {
+        stored.lease.is_none()
+            && &stored.scope == scope
+            && self.job_id == stored.job.id
+            && &self.attempt_id == attempt
+            && &self.runner_id == runner
+            && self.epoch == stored.lease_epoch
+            && self.is_terminal()
+            && stored.completion.as_ref().is_some_and(|completion| {
+                job_outcome(self) == completion.outcome
+                    && stored.job.state
+                        == match self.state {
+                            LifecycleState::Succeeded => JobState::Completed,
+                            LifecycleState::Cancelled => JobState::Cancelled,
+                            _ => JobState::Failed,
+                        }
+            })
+    }
+}
+
 impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     /// Creates a coordinator.
     ///
@@ -596,6 +634,45 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     #[must_use]
     pub fn executor(&self) -> &E {
         &self.inner.executor
+    }
+
+    /// Reads a terminal result when the original attempt sidecar and the
+    /// fenced job completion agree. Capture bytes are only live; this read
+    /// returns the durable lifecycle, exit and sandbox report.
+    pub fn finalized_attempt(
+        &self,
+        job: &WorkId,
+        attempt: &AttemptId,
+    ) -> Result<Option<JobResult>, RuntimeError> {
+        let stored = self
+            .inner
+            .store
+            .load_job(job)
+            .map_err(RuntimeError::from_store)?;
+        if stored.completion.is_none() || &stored.job.id != job {
+            return Ok(None);
+        }
+        if stored.scope != self.inner.config.scope || stored.lease.is_some() {
+            return Ok(None);
+        }
+        let Some(bytes) = self
+            .inner
+            .store
+            .read_attempt(attempt.as_str())
+            .map_err(RuntimeError::from_store)?
+        else {
+            return Ok(None);
+        };
+        let record = AttemptRecord::<E::Identity>::from_bytes(attempt.as_str(), &bytes)?;
+        if !record.matches_completion(
+            &stored,
+            &self.inner.config.scope,
+            &self.inner.config.runner_id,
+            attempt,
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(result_of(&record, Output::default())))
     }
 
     /// Requests cancellation of an active job of this coordinator. Returns
@@ -672,6 +749,34 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     pub async fn start_existing(&self, job_id: &WorkId) -> Result<JobHandle, RuntimeError> {
         let lookup = job_id.clone();
         let stored = blocking(&self.inner.store, move |store| store.load_job(&lookup)).await?;
+        self.start_stored_record(stored, None).await
+    }
+
+    /// Starts the exact durable process record already checked by the local
+    /// job owner. The store compares the complete snapshot under the same lock
+    /// that allocates its lease. The required authority check runs immediately
+    /// before the locked commit, with the original snapshot still current.
+    ///
+    /// This is a trusted local composition boundary. Callers must validate the
+    /// current authority that selected the snapshot and configure the executor
+    /// that owns all input materialization and launch effects.
+    ///
+    /// # Errors
+    /// Incorrect scope/kind, invalid record input, or atomic claim refusal.
+    pub async fn start_reviewed_existing(
+        &self,
+        stored: StoredJob,
+        review: ExistingJobReview,
+    ) -> Result<JobHandle, RuntimeError> {
+        self.start_stored_record(stored, Some(review)).await
+    }
+
+    async fn start_stored_record(
+        &self,
+        stored: StoredJob,
+        review: Option<ExistingJobReview>,
+    ) -> Result<JobHandle, RuntimeError> {
+        let job_id = stored.job.id.clone();
         if stored.scope != self.inner.config.scope
             || stored.job.kind != JobKind::Custom("process".to_owned())
         {
@@ -688,9 +793,14 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 }
             })?;
         let spec = envelope.into_spec()?;
-        self.start_record(job_id.clone(), spec, SubmitOptions::default(), Some(stored))
-            .await
-            .map(|(handle, _)| handle)
+        self.start_record(
+            job_id,
+            spec,
+            SubmitOptions::default(),
+            Some((stored, review)),
+        )
+        .await
+        .map(|(handle, _)| handle)
     }
 
     // Both fresh submission and durable dispatch pass through the same atomic
@@ -700,7 +810,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         job_id: WorkId,
         spec: JobSpec,
         options: SubmitOptions,
-        expected: Option<StoredJob>,
+        expected: Option<(StoredJob, Option<ExistingJobReview>)>,
     ) -> Result<(JobHandle, Option<JobFrames>), RuntimeError> {
         let runner = self.inner.config.runner_id.clone();
         let terms_ttl = self.inner.lease_ttl;
@@ -711,7 +821,10 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 now: Timestamp::now(),
             };
             match expected {
-                Some(record) => store.claim_existing_job(record, &runner, terms),
+                Some((record, Some(review))) => {
+                    store.claim_reviewed_existing_job(record, &runner, terms, review)
+                }
+                Some((record, None)) => store.claim_existing_job(record, &runner, terms),
                 None => store.claim_job(&claim_job, &runner, terms),
             }
         })
@@ -783,6 +896,43 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             }
         }
         Ok(recovered)
+    }
+
+    /// Reconcile one locally reviewed process record, without probing any of
+    /// the other jobs that happen to name the same runner. The complete
+    /// snapshot and configured process scope must still agree before probe.
+    pub async fn recover_reviewed_existing(
+        &self,
+        expected: StoredJob,
+    ) -> Result<Option<RecoveredJob>, RuntimeError> {
+        let config = &self.inner.config;
+        if expected.scope != config.scope
+            || expected.job.kind != JobKind::Custom("process".to_owned())
+        {
+            return Err(RuntimeError::InvalidConfig {
+                detail: "recovery is outside the configured process scope".to_owned(),
+            });
+        }
+        let id = expected.job.id.clone();
+        if expected.job.state != JobState::Running
+            || !expected
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.holder == config.runner_id.as_str())
+            || self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(id.as_str())
+        {
+            return Ok(None);
+        }
+        let current = blocking(&self.inner.store, move |store| store.load_job(&id)).await?;
+        if current != expected {
+            return Ok(None);
+        }
+        self.recover_one(&config.runner_id, current).await.map(Some)
     }
 
     #[cfg(test)]
@@ -1050,10 +1200,10 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         let attempt_id = ctx.attempt_id.clone();
         let mut usage = claim.job.usage.clone();
         let delay = match &spec {
-            Some(_) => retry_delay(
+            Some(spec) => retry_delay(
                 &claim,
                 record.state,
-                record.reason.as_deref(),
+                policy_refused(record.state, spec.sandbox, record.sandbox.as_ref()),
                 record.started_at,
                 number,
                 &mut usage,
@@ -1157,7 +1307,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         let attempt_id = ended.ctx.attempt_id.clone();
         let mut usage = claim.job.usage.clone();
         let delay = match &spec {
-            Some(_) => ended.retry_delay(&claim, number, &mut usage, false),
+            Some(spec) => ended.retry_delay(&claim, spec.sandbox, number, &mut usage, false),
             None => None,
         };
         let (Some(spec), Some(delay)) = (spec, delay) else {
@@ -1297,7 +1447,29 @@ where
     .await
 }
 
+/// Completes the job record. A lease that merely lapsed is renewed once under
+/// its unchanged fence first; the refused completion wrote nothing.
 async fn finalize_record<S, E>(
+    inner: &Arc<Inner<S, E>>,
+    claim: &JobClaim,
+    outcome: JobOutcome,
+) -> Result<(), RuntimeError>
+where
+    S: CoordinatorStore,
+    E: Executor,
+{
+    let refused = match complete_record(inner, claim, outcome.clone()).await {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let Some(expired_at) = lapsed_at(&refused) else {
+        return Err(refused);
+    };
+    renew_lapsed(inner, claim, expired_at).await?;
+    complete_record(inner, claim, outcome).await
+}
+
+async fn complete_record<S, E>(
     inner: &Arc<Inner<S, E>>,
     claim: &JobClaim,
     outcome: JobOutcome,
@@ -1398,7 +1570,7 @@ where
 }
 
 /// Prefix of every reason that records a policy refusal (sandbox
-/// requirement not met). Such outcomes are deterministic: never retried.
+/// requirement not met). Display text only; [`policy_refused`] decides.
 const POLICY_PREFIX: &str = "policy:";
 
 /// At most this many supervision notes of a recovered attempt are recorded
@@ -1445,6 +1617,7 @@ impl<I> AttemptEnd<I> {
     fn retry_delay(
         &self,
         claim: &JobClaim,
+        requirement: SandboxRequirement,
         attempt: u32,
         usage: &mut BudgetUsage,
         cancelled: bool,
@@ -1456,7 +1629,7 @@ impl<I> AttemptEnd<I> {
         retry_delay(
             claim,
             state,
-            self.reason.as_deref(),
+            policy_refused(state, requirement, self.record.sandbox.as_ref()),
             self.record.started_at,
             attempt,
             usage,
@@ -1488,22 +1661,33 @@ struct Recovering {
     number: u32,
 }
 
+/// Whether an attempt that ended in `state` was a policy refusal: it failed
+/// and its enforcement report does not meet the job's requirement. Such
+/// outcomes are deterministic: never retried.
+fn policy_refused(
+    state: LifecycleState,
+    requirement: SandboxRequirement,
+    sandbox: Option<&SandboxReport>,
+) -> bool {
+    state == LifecycleState::Failed && sandbox.is_some_and(|report| !report.satisfies(requirement))
+}
+
 /// Whether attempt `attempt` (1-based), which ended in the terminal
 /// `state`, is followed by another one; the backoff if so.
 ///
 /// Retried are only retryable states (`Failed`, `TimedOut`, `Lost`; never
-/// `Cancelled`) that are not policy refusals, while the job's retry policy
+/// `Cancelled`) that are not `refused` by policy, while the job's retry policy
 /// admits another attempt and the job's wall-time budget covers the
 /// attempt's run time plus the backoff (charged onto `usage`).
 fn retry_delay(
     claim: &JobClaim,
     state: LifecycleState,
-    reason: Option<&str>,
+    refused: bool,
     started_at: Option<Timestamp>,
     attempt: u32,
     usage: &mut BudgetUsage,
 ) -> Option<SignedDuration> {
-    if !state.is_retryable() || reason.is_some_and(|reason| reason.starts_with(POLICY_PREFIX)) {
+    if !state.is_retryable() || refused {
         return None;
     }
     // Jitter support: when the policy configures a non-zero jitter, scale the
@@ -1663,7 +1847,7 @@ where
     loop {
         let cancelled = *cancel.borrow();
         let delay = match spec {
-            Some(_) => ended.retry_delay(claim, attempt, &mut usage, cancelled),
+            Some(spec) => ended.retry_delay(claim, spec.sandbox, attempt, &mut usage, cancelled),
             None => None,
         };
         let (Some(spec), Some(delay)) = (spec, delay) else {
@@ -1857,14 +2041,56 @@ enum Backoff {
     LeaseLost(String),
 }
 
-/// Renews the lease of `claim` once.
+/// When the lease expired, if `error` refuses it for its expiry alone (the
+/// token still matches). Every other refusal is a real loss.
+fn lapsed_at(error: &RuntimeError) -> Option<Timestamp> {
+    match error {
+        RuntimeError::LeaseLost(StoreError::StaleLease {
+            reason: StaleLease::Expired { expired_at },
+            ..
+        }) => Some(*expired_at),
+        _ => None,
+    }
+}
+
+/// Renews the lapsed lease of `claim` under its unchanged fence. The store
+/// refuses it if anyone took the job over in the meantime.
+async fn renew_lapsed<S, E>(
+    inner: &Arc<Inner<S, E>>,
+    claim: &JobClaim,
+    expired_at: Timestamp,
+) -> Result<(), RuntimeError>
+where
+    S: CoordinatorStore,
+    E: Executor,
+{
+    tracing::info!(
+        job = %claim.job.id,
+        epoch = claim.lease.epoch,
+        %expired_at,
+        "lease lapsed; renewing it under its unchanged fence"
+    );
+    let renew_claim = claim.clone();
+    blocking(&inner.store, move |store| {
+        store.transition(
+            &renew_claim,
+            JobTransition::RenewLapsed {
+                now: Timestamp::now(),
+            },
+        )
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Renews the lease of `claim` once, also when it merely lapsed.
 async fn renew<S, E>(inner: &Arc<Inner<S, E>>, claim: &JobClaim) -> Result<(), RuntimeError>
 where
     S: CoordinatorStore,
     E: Executor,
 {
     let renew_claim = claim.clone();
-    blocking(&inner.store, move |store| {
+    let renewed = blocking(&inner.store, move |store| {
         store.transition(
             &renew_claim,
             JobTransition::Renew {
@@ -1873,7 +2099,11 @@ where
         )
     })
     .await
-    .map(|_| ())
+    .map(|_| ());
+    match renewed.as_ref().err().and_then(lapsed_at) {
+        Some(expired_at) => renew_lapsed(inner, claim, expired_at).await,
+        None => renewed,
+    }
 }
 
 /// Waits `delay` while renewing the lease every TTL/3 and watching for
@@ -1951,6 +2181,24 @@ where
     record.apply(LifecycleEvent::Start, Timestamp::now())?;
     persist(inner, &record).await?;
 
+    let preparation = if let Some(prepare) = inner.executor.prepare(spec, &ctx) {
+        let (result, lease_lost) = prepare_claimed_attempt(inner, claim, prepare).await;
+        if let Some(detail) = lease_lost {
+            record.cancellation = Some(CancellationCause::LeaseLost);
+            return Ok(AttemptEnd {
+                ctx,
+                record,
+                output: Output::default(),
+                event: LifecycleEvent::LoseLease,
+                reason: Some(format!("lease lost: {detail}")),
+                write_record: false,
+            });
+        }
+        result
+    } else {
+        Ok(())
+    };
+
     let deadline = match spec.resources.wall_timeout {
         Some(timeout) => Some(Deadline::after(Timestamp::now(), timeout).map_err(|error| {
             RuntimeError::InvalidSpec(SpecError::InvalidResource {
@@ -2015,7 +2263,7 @@ where
         });
     }
 
-    let started = match inner.executor.start(spec, &ctx) {
+    let started = match preparation.and_then(|()| inner.executor.start(spec, &ctx)) {
         Ok(started) => started,
         Err(error) => {
             let reason = match &error {
@@ -2084,6 +2332,46 @@ where
     Ok(supervise(inner, claim, ctx, record, run, spec.sandbox, cancel).await)
 }
 
+/// Keeps the existing lease while staging and joins the blocking task even
+/// after cancellation or lease loss; at the end renews once more, so that a
+/// pause during staging is not refused at the final fence. Staging has no
+/// process effects, so a late result can be discarded there.
+async fn prepare_claimed_attempt<S: CoordinatorStore, E: Executor>(
+    inner: &Arc<Inner<S, E>>,
+    claim: &JobClaim,
+    prepare: AttemptPreparation,
+) -> (Result<(), RuntimeError>, Option<String>) {
+    let mut task = tokio::task::spawn_blocking(prepare);
+    let period = heartbeat_period(&inner.config);
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lease_lost = None;
+    let result = loop {
+        tokio::select! {
+            joined = &mut task => break match joined {
+                Ok(result) => result,
+                Err(error) => Err(RuntimeError::TaskFailed { detail: error.to_string() }),
+            },
+            _ = heartbeat.tick(), if lease_lost.is_none() => match renew(inner, claim).await {
+                Ok(()) => {},
+                Err(error) if error.is_lease_lost() => lease_lost = Some(error.to_string()),
+                Err(error) => tracing::warn!(job = %claim.job.id, %error, "lease renewal failed during preparation; retrying"),
+            },
+        }
+    };
+    if lease_lost.is_none() {
+        match renew(inner, claim).await {
+            Ok(()) => {}
+            Err(error) if error.is_lease_lost() => lease_lost = Some(error.to_string()),
+            Err(error) => {
+                // Transient: the final fence decides.
+                tracing::warn!(job = %claim.job.id, %error, "lease renewal after preparation failed");
+            }
+        }
+    }
+    (result, lease_lost)
+}
+
 /// Waits until the attempt reports its exit (or the executor vanished).
 async fn drain(run: &mut AttemptRun) -> ExitOutcome {
     while let Some(event) = run.next_event().await {
@@ -2106,7 +2394,8 @@ async fn sleep_until(at: Option<Instant>) {
 ///
 /// For a recovered attempt, supervision notes of the executor
 /// ([`AttemptEvent::Error`], e.g. a job cgroup that could not be reopened)
-/// are recorded in the attempt's reason.
+/// are recorded in the attempt's reason. Its first heartbeat is due at once:
+/// the lease may have lapsed, or been taken over, while the runner was down.
 ///
 /// The deadline is armed once, from the persisted attempt deadline, and
 /// keeps running while the attempt's cgroup is frozen (`job.suspend`,
@@ -2132,7 +2421,12 @@ where
         }
     };
     let period = heartbeat_period(&inner.config);
-    let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
+    let first_beat = if record.recovered {
+        Instant::now()
+    } else {
+        Instant::now() + period
+    };
+    let mut heartbeat = tokio::time::interval_at(first_beat, period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deadline_at = record.deadline.map(|deadline| {
         let remaining = deadline.remaining(Timestamp::now()).unsigned_abs();
@@ -2178,13 +2472,8 @@ where
                 }
             },
             _ = heartbeat.tick(), if lease_lost.is_none() => {
-                let renew_claim = claim.clone();
-                let renewed = blocking(&inner.store, move |store| {
-                    store.transition(&renew_claim, JobTransition::Renew { now: Timestamp::now() })
-                })
-                .await;
-                match renewed {
-                    Ok(_) => {}
+                match renew(inner, claim).await {
+                    Ok(()) => {}
                     Err(error) if error.is_lease_lost() => {
                         tracing::warn!(job = %ctx.job_id, %error, "lease lost; stopping attempt");
                         lease_lost = Some(error.to_string());
@@ -2251,13 +2540,33 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Ending, decide, retry_attempt_id};
-    use crate::test_support::{TestResult, ctx};
-    use harw_job_core::{
-        CancellationCause, EnforcementState, ExitOutcome, LifecycleEvent, SandboxReport,
-        SandboxRequirement,
+    use super::{
+        AttemptContext, AttemptEnd, AttemptEvent, AttemptRecord, AttemptRun, Coordinator,
+        CoordinatorConfig, CoordinatorStore, Ending, Executor, Output, OutputCapture, Probe,
+        RecoveryDecision, RuntimeError, attempt_context, attempt_id_for, decide, finalize_record,
+        policy_refused, renew, retry_attempt_id, retry_delay, supervise,
     };
+    use crate::coordinator::executor::{
+        AttemptControl, AttemptEventSender, AttemptEvents, StartedAttempt,
+    };
+    use crate::test_support::{TestError, TestResult, ctx};
+    use harw_job_core::{
+        CancellationCause, EnforcementState, ExitOutcome, JobClaim, JobOutcome, JobSpec,
+        JobSpecEnvelope, JobState, LifecycleEvent, LifecycleState, RetryPolicy, RunnerId,
+        SandboxReport, SandboxRequirement,
+    };
+    use harw_job_store::{ClaimTerms, FsJobRecordStore, JobRecordStore};
     use harw_types::WorkId;
+    use jiff::{SignedDuration, Timestamp};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    /// Upper bound of any single wait. Far below the 10 s heartbeat period of
+    /// the default TTL: whatever ends in time did not wait for a later beat.
+    const LIMIT: Duration = Duration::from_secs(5);
 
     #[test]
     fn retry_attempt_ids_extend_the_claim_attempt_id() -> TestResult {
@@ -2316,5 +2625,467 @@ mod tests {
         );
         assert_eq!(event, LifecycleEvent::Fail);
         assert!(reason.is_some_and(|reason| reason.starts_with("policy:")));
+    }
+
+    /// Records a cancellation and then ends the attempt as a killed process.
+    struct ScriptedControl {
+        cancelled: AtomicBool,
+        events: Mutex<Option<AttemptEventSender>>,
+    }
+
+    impl ScriptedControl {
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AttemptControl for ScriptedControl {
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(events) = events {
+                tokio::spawn(async move {
+                    let _ = events
+                        .send(AttemptEvent::Exited {
+                            outcome: ExitOutcome::Signaled {
+                                signal: 15,
+                                core_dumped: false,
+                            },
+                            sandbox: None,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    fn scripted_run() -> (AttemptRun, AttemptEventSender, Arc<ScriptedControl>) {
+        let (sender, events) = AttemptEvents::channel(4);
+        let control = Arc::new(ScriptedControl {
+            cancelled: AtomicBool::new(false),
+            events: Mutex::new(Some(sender.clone())),
+        });
+        let shared: Arc<dyn AttemptControl> = control.clone();
+        (AttemptRun::new(events, shared), sender, control)
+    }
+
+    /// An executor without processes: its answers are fixed in advance.
+    struct ScriptedExecutor {
+        probe: Probe,
+        run: Mutex<Option<AttemptRun>>,
+        recorded_exit: Option<ExitOutcome>,
+    }
+
+    impl ScriptedExecutor {
+        fn new(probe: Probe, run: Option<AttemptRun>, recorded_exit: Option<ExitOutcome>) -> Self {
+            Self {
+                probe,
+                run: Mutex::new(run),
+                recorded_exit,
+            }
+        }
+    }
+
+    impl Executor for ScriptedExecutor {
+        type Identity = String;
+
+        fn start(
+            &self,
+            _: &JobSpec,
+            _: &AttemptContext,
+        ) -> Result<StartedAttempt<Self::Identity>, RuntimeError> {
+            Err(RuntimeError::Unsupported {
+                operation: "scripted start",
+                detail: "no test starts a process".to_owned(),
+            })
+        }
+
+        fn probe(&self, _: &Self::Identity) -> Result<Probe, RuntimeError> {
+            Ok(self.probe.clone())
+        }
+
+        fn reattach(
+            &self,
+            _: &Self::Identity,
+            _: &AttemptContext,
+        ) -> Result<AttemptRun, RuntimeError> {
+            self.run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or(RuntimeError::ProcessAlreadyExited { pid: 1 })
+        }
+
+        fn recorded_exit(&self, _: &AttemptContext) -> Option<ExitOutcome> {
+            self.recorded_exit
+        }
+    }
+
+    type ScriptedCoordinator = Coordinator<FsJobRecordStore, ScriptedExecutor>;
+
+    fn runner(name: &str) -> TestResult<RunnerId> {
+        RunnerId::new(name).map_err(ctx("runner id"))
+    }
+
+    /// A coordinator of `runner-a` with the default TTL and one retry.
+    fn coordinator(root: &Path, executor: ScriptedExecutor) -> TestResult<ScriptedCoordinator> {
+        let store = FsJobRecordStore::create_ambient(&root.join("store")).map_err(ctx("store"))?;
+        let config = CoordinatorConfig::new(runner("runner-a")?, root.join("workspace"))
+            .with_retry(RetryPolicy {
+                max_attempts: 2,
+                base_delay: SignedDuration::from_secs(1),
+                factor: 2.0,
+                max_delay: SignedDuration::from_secs(1),
+                jitter: 0.0,
+            });
+        Coordinator::new(store, executor, config).map_err(ctx("coordinator"))
+    }
+
+    /// A coordinator whose executor is never asked anything.
+    fn idle_coordinator(root: &Path) -> TestResult<ScriptedCoordinator> {
+        coordinator(root, ScriptedExecutor::new(Probe::Exited, None, None))
+    }
+
+    fn minutes_ago(minutes: i64) -> TestResult<Timestamp> {
+        Timestamp::now()
+            .checked_sub(SignedDuration::from_mins(minutes))
+            .map_err(ctx("time"))
+    }
+
+    fn terms(now: Timestamp) -> ClaimTerms {
+        ClaimTerms {
+            lease_ttl: SignedDuration::from_secs(30),
+            now,
+        }
+    }
+
+    /// A job `runner-a` claimed an hour ago and has not renewed since, as
+    /// after a standby of the machine.
+    fn lapsed_claim(coordinator: &ScriptedCoordinator) -> TestResult<JobClaim> {
+        let claimed_at = minutes_ago(60)?;
+        let spec = JobSpec::command("/bin/true").build().map_err(ctx("spec"))?;
+        let envelope = JobSpecEnvelope::new(spec).map_err(ctx("envelope"))?;
+        let record = coordinator
+            .new_record(&envelope, claimed_at)
+            .map_err(ctx("new record"))?;
+        let id = record.job.id.clone();
+        coordinator
+            .store()
+            .create_job(record)
+            .map_err(ctx("create job"))?;
+        coordinator
+            .store()
+            .claim_job(&id, &runner("runner-a")?, terms(claimed_at))
+            .map_err(ctx("claim"))
+    }
+
+    /// `runner-b` takes the job over after the lease expired.
+    fn take_over(store: &FsJobRecordStore, job: &WorkId) -> TestResult<JobClaim> {
+        let page = store
+            .reconcile_expired(minutes_ago(30)?, 10, None)
+            .map_err(ctx("reconcile"))?;
+        assert_eq!(page.expired.len(), 1);
+        store
+            .claim_job(job, &runner("runner-b")?, terms(Timestamp::now()))
+            .map_err(ctx("second claim"))
+    }
+
+    /// The sidecar of a running first attempt under `claim`.
+    fn running_record(claim: &JobClaim) -> TestResult<AttemptRecord<String>> {
+        let now = claim.lease.acquired_at;
+        let attempt_id =
+            attempt_id_for(&claim.job.id, claim.lease.epoch).map_err(ctx("attempt id"))?;
+        let mut record = AttemptRecord::claimed(
+            claim.job.id.clone(),
+            attempt_id,
+            runner("runner-a")?,
+            claim.lease.epoch,
+            now,
+        )
+        .map_err(ctx("claimed"))?;
+        record
+            .apply(LifecycleEvent::Start, now)
+            .map_err(ctx("start"))?;
+        record
+            .apply(LifecycleEvent::Spawned, now)
+            .map_err(ctx("spawned"))?;
+        record.identity = Some("scripted".to_owned());
+        record.started_at = Some(now);
+        Ok(record)
+    }
+
+    fn persist_running(coordinator: &ScriptedCoordinator, claim: &JobClaim) -> TestResult {
+        let record = running_record(claim)?;
+        let bytes = record.to_bytes().map_err(ctx("encode attempt"))?;
+        coordinator
+            .store()
+            .write_attempt(record.attempt_id.as_str(), &bytes)
+            .map_err(ctx("write attempt"))
+    }
+
+    fn succeeded() -> JobOutcome {
+        JobOutcome::Succeeded {
+            result: serde_json::json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_lease_nobody_took_over_is_renewed() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = idle_coordinator(dir.path())?;
+        let claim = lapsed_claim(&coordinator)?;
+
+        renew(&coordinator.inner, &claim)
+            .await
+            .map_err(ctx("renew"))?;
+
+        let stored = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load"))?;
+        assert_eq!(stored.job.state, JobState::Running);
+        let lease = stored.lease.ok_or(TestError::Missing("lease"))?;
+        assert_eq!(lease.token(), claim.token);
+        assert!(!lease.is_expired(Timestamp::now()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_ended_during_the_pause_is_finalized() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = idle_coordinator(dir.path())?;
+        let claim = lapsed_claim(&coordinator)?;
+
+        finalize_record(&coordinator.inner, &claim, succeeded())
+            .await
+            .map_err(ctx("finalize"))?;
+
+        let stored = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load"))?;
+        assert_eq!(stored.job.state, JobState::Completed);
+        assert!(stored.lease.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_renewal_and_finalization() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = idle_coordinator(dir.path())?;
+        let claim = lapsed_claim(&coordinator)?;
+        take_over(coordinator.store(), &claim.job.id)?;
+        let taken = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load"))?;
+
+        let renewed = renew(&coordinator.inner, &claim).await;
+        assert!(renewed.is_err_and(|error| error.is_lease_lost()));
+        let finalized = finalize_record(&coordinator.inner, &claim, succeeded()).await;
+        assert!(finalized.is_err_and(|error| error.is_lease_lost()));
+
+        let after = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load again"))?;
+        assert_eq!(after, taken);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delayed_recovery_continues_the_running_job() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (run, events, control) = scripted_run();
+        let coordinator = coordinator(
+            dir.path(),
+            ScriptedExecutor::new(Probe::Alive, Some(run), None),
+        )?;
+        let claim = lapsed_claim(&coordinator)?;
+        persist_running(&coordinator, &claim)?;
+
+        let recovered = coordinator
+            .recover(&runner("runner-a")?)
+            .await
+            .map_err(ctx("recover"))?
+            .pop()
+            .ok_or(TestError::Missing("recovered job"))?;
+        assert_eq!(recovered.decision, RecoveryDecision::Reattached);
+        let handle = recovered.handle.ok_or(TestError::Missing("handle"))?;
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                let stored = coordinator
+                    .store()
+                    .load(&claim.job.id)
+                    .map_err(ctx("load"))?;
+                if stored
+                    .lease
+                    .is_some_and(|lease| !lease.is_expired(Timestamp::now()))
+                {
+                    break Ok::<_, TestError>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(ctx("the lapsed lease must be renewed at once"))??;
+
+        let delivered = events
+            .send(AttemptEvent::Exited {
+                outcome: ExitOutcome::Exited(0),
+                sandbox: None,
+            })
+            .await;
+        assert!(delivered);
+        let result = tokio::time::timeout(LIMIT, handle.wait())
+            .await
+            .map_err(ctx("result in time"))?
+            .map_err(ctx("result"))?;
+        assert_eq!(result.state, LifecycleState::Succeeded);
+        assert!(result.recovered);
+        assert!(!control.cancelled());
+        let stored = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load final"))?;
+        assert_eq!(stored.job.state, JobState::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delayed_recovery_finalizes_a_recorded_exit() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = coordinator(
+            dir.path(),
+            ScriptedExecutor::new(Probe::Exited, None, Some(ExitOutcome::Exited(0))),
+        )?;
+        let claim = lapsed_claim(&coordinator)?;
+        persist_running(&coordinator, &claim)?;
+
+        let recovered = coordinator
+            .recover(&runner("runner-a")?)
+            .await
+            .map_err(ctx("recover"))?
+            .pop()
+            .ok_or(TestError::Missing("recovered job"))?;
+        assert_eq!(recovered.decision, RecoveryDecision::ExitedWhileDown);
+        let handle = recovered.handle.ok_or(TestError::Missing("handle"))?;
+        let result = tokio::time::timeout(LIMIT, handle.wait())
+            .await
+            .map_err(ctx("result in time"))?
+            .map_err(ctx("result"))?;
+        assert_eq!(result.state, LifecycleState::Succeeded);
+        let stored = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load"))?;
+        assert_eq!(stored.job.state, JobState::Completed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_recovered_attempt_stops_at_once_after_a_takeover() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = idle_coordinator(dir.path())?;
+        let claim = lapsed_claim(&coordinator)?;
+        take_over(coordinator.store(), &claim.job.id)?;
+        let taken = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load"))?;
+        let mut record = running_record(&claim)?;
+        record.recovered = true;
+        let attempt = attempt_context(
+            &coordinator.inner,
+            &claim.job.id,
+            &record.attempt_id,
+            claim.lease.epoch,
+        );
+        let (run, _events, control) = scripted_run();
+        let (_cancel, mut cancelled) = watch::channel(false);
+
+        let ended = tokio::time::timeout(
+            LIMIT,
+            supervise(
+                &coordinator.inner,
+                &claim,
+                attempt,
+                record,
+                run,
+                SandboxRequirement::BestEffort,
+                &mut cancelled,
+            ),
+        )
+        .await
+        .map_err(ctx("the first heartbeat must be immediate"))?;
+
+        assert!(control.cancelled());
+        assert_eq!(ended.event, LifecycleEvent::LoseLease);
+        assert!(!ended.write_record);
+        let after = coordinator
+            .store()
+            .load(&claim.job.id)
+            .map_err(ctx("load again"))?;
+        assert_eq!(after, taken);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_refusals_are_decided_from_the_report() {
+        let weak = SandboxReport::uniform(EnforcementState::Partial);
+        let full = SandboxReport::uniform(EnforcementState::Enforced);
+        let required = SandboxRequirement::Required;
+        let failed = LifecycleState::Failed;
+        assert!(policy_refused(failed, required, Some(&weak)));
+        assert!(!policy_refused(failed, required, Some(&full)));
+        assert!(!policy_refused(failed, required, None));
+        assert!(!policy_refused(
+            failed,
+            SandboxRequirement::BestEffort,
+            Some(&weak)
+        ));
+        assert!(!policy_refused(
+            LifecycleState::TimedOut,
+            required,
+            Some(&weak)
+        ));
+    }
+
+    #[test]
+    fn a_policy_refusal_is_not_retried_but_an_ordinary_failure_is() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let coordinator = idle_coordinator(dir.path())?;
+        let claim = lapsed_claim(&coordinator)?;
+        let mut usage = claim.job.usage.clone();
+        let failed = LifecycleState::Failed;
+        assert!(retry_delay(&claim, failed, true, None, 1, &mut usage).is_none());
+        assert!(retry_delay(&claim, failed, false, None, 1, &mut usage).is_some());
+
+        let mut record = running_record(&claim)?;
+        record.sandbox = Some(SandboxReport::uniform(EnforcementState::Partial));
+        let ended = AttemptEnd {
+            ctx: attempt_context(
+                &coordinator.inner,
+                &claim.job.id,
+                &record.attempt_id,
+                claim.lease.epoch,
+            ),
+            record,
+            output: Output::new(OutputCapture::default()),
+            event: LifecycleEvent::Fail,
+            // The text alone decides nothing.
+            reason: Some("policy: quoted by the job".to_owned()),
+            write_record: true,
+        };
+        let refused = ended.retry_delay(&claim, SandboxRequirement::Required, 1, &mut usage, false);
+        assert!(refused.is_none());
+        let ordinary =
+            ended.retry_delay(&claim, SandboxRequirement::BestEffort, 1, &mut usage, false);
+        assert!(ordinary.is_some());
+        Ok(())
     }
 }

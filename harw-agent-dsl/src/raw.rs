@@ -18,7 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{DiagLocation, DslError};
 use crate::ids::{DefinitionId, DefinitionRef, Version};
+use crate::persona::PersonaDefinition;
 use crate::roles::AgentRoleId;
 
 /// Direktes TOML-Abbild einer Agentendefinitions-Datei (§8).
@@ -106,6 +108,12 @@ pub struct RawAgentDefinition {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
 
+    /// Optional declaration belonging to this UIA definition alone. It
+    /// replaces an inherited persona as a whole; `[patch.persona]` changes
+    /// single inherited fields instead (see [`crate::persona`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
+
     /// Alle weiteren TOML-Tabellen (z. B. `[work]`, `[context]`, `[tools]`).
     /// Compiler-Erweiterungen deserialisieren diese Felder später.
     #[serde(flatten)]
@@ -114,6 +122,77 @@ pub struct RawAgentDefinition {
     /// Patch-Operationen aus `[patch.*]`-Sektionen (§7).
     #[serde(default)]
     pub patch: toml::Table,
+}
+
+impl RawAgentDefinition {
+    /// The `[patch.persona]` table, which inherits a persona explicitly.
+    pub(crate) fn persona_patch(&self) -> Option<&toml::Value> {
+        self.patch.get(PERSONA_KEY)
+    }
+
+    /// Whether this definition says anything about persona.
+    pub(crate) fn states_persona(&self) -> bool {
+        self.persona.is_some() || self.persona_patch().is_some()
+    }
+
+    pub(crate) fn validate_persona_source(&self) -> Result<(), DslError> {
+        if self.states_persona()
+            && (self.role != AgentRoleId::UserInterface
+                || self.schema != crate::resolve::AGENT_SCHEMA)
+        {
+            return Err(persona_error(
+                &self.id,
+                "persona",
+                "only a user-interface agent can declare persona",
+            ));
+        }
+        if has_untyped_persona(&self.tables) || has_misplaced_persona(&self.patch) {
+            return Err(persona_error(
+                &self.id,
+                "persona",
+                "declare persona as a top-level typed table; metadata is unsupported",
+            ));
+        }
+        if let Some(patch) = self.persona_patch() {
+            if self.persona.is_some() {
+                return Err(persona_error(
+                    &self.id,
+                    "patch.persona",
+                    "declare the whole persona or patch the inherited one, not both",
+                ));
+            }
+            crate::persona::patch::validate(patch).map_err(|fault| fault.into_error(&self.id))?;
+        }
+        Ok(())
+    }
+}
+
+/// Key of the persona table, both at the top level and under `[patch]`.
+pub(crate) const PERSONA_KEY: &str = "persona";
+
+pub(crate) fn has_untyped_persona(tables: &toml::Table) -> bool {
+    tables.contains_key(PERSONA_KEY) || has_misplaced_persona(tables)
+}
+
+/// Persona hidden behind a dotted key or in `metadata`.
+fn has_misplaced_persona(tables: &toml::Table) -> bool {
+    let persona_key = |key: &String| key == PERSONA_KEY || key.starts_with("persona.");
+    tables.keys().any(|key| key.starts_with("persona."))
+        || tables
+            .get("metadata")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.keys().any(persona_key))
+        || tables
+            .keys()
+            .any(|key| key == "metadata.persona" || key.starts_with("metadata.persona."))
+}
+
+pub(crate) fn persona_error(id: &DefinitionId, path: &str, reason: &'static str) -> DslError {
+    DslError::InvalidPersona {
+        of: Box::new(id.clone()),
+        reason,
+        location: DiagLocation::field(path),
+    }
 }
 
 /// Mixin-Deklaration: Alias für [`DefinitionRef`] für semantische Klarheit.

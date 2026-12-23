@@ -23,27 +23,41 @@
 //!    nächsten Runden-Grenze als „[Nachricht von <rolle>] …" liest;
 //!    `parent.message` meldet eine Information (Rate-Limit) oder stellt eine
 //!    Frage an den direkten Elternteil und wartet mit Zeitlimit auf die
-//!    Antwort.
+//!    Antwort. Eine Rechteanfrage geht an die Wurzel, die allein befristete
+//!    Rechte geben kann, und wartet nicht. Ein entferntes Kind holt die Texte
+//!    selbst ab ([`RemoteMailbox`]); ihr Stand ([`MessageState`]) steht im Journal.
 //!
 //! # Sicherheit
 //! Nichts hier verleiht Rechte. Nachrichten sind reiner Text zwischen
-//! direkt verbundenen Sitzungen; die Eltern-Kind-Bindung prüft der Spawner
+//! direkt verbundenen Sitzungen (eine Rechteanfrage geht an die eigene
+//! Wurzel); die Eltern-Kind-Bindung prüft der Spawner
 //! (Admission-Record), nie ein Modell-Argument. Fremde, unbekannte und
 //! beendete Kinder bekommen dieselbe Ablehnung. Jede Nachricht ist auf
 //! [`MESSAGE_MAX_BYTES`] gedeckelt, jedes Postfach auf
-//! [`MAILBOX_MAX_MESSAGES`].
+//! [`MAILBOX_MAX_MESSAGES`]. Das prozessweite Register der entfernten
+//! Postfächer ist nur ein Weg zum laufenden Backend; Besitz und Status prüft
+//! der Spawner vor jedem Zugriff.
 //!
 //! # Nebenläufigkeit
 //! [`ChildComms`] ist `Send + Sync`: ein `std::sync::Mutex`, der nie über
 //! einen `await` gehalten wird, ein `tokio::sync::Notify` für neue
-//! Eltern-Nachrichten und `oneshot`-Kanäle für wartende Fragen.
+//! Eltern-Nachrichten und `oneshot`-Kanäle für wartende Fragen. Der Lock
+//! eines [`RemoteMailbox`] wird immer vor dem von [`ChildComms`] genommen,
+//! nie umgekehrt; der Registerlock wird nie zusammen mit einem anderen
+//! gehalten.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use harw_extension_api::AgentSpawnError;
+use harw_extension_api::{AgentSpawnError, AgentSpawner, RightRequestState};
+use harw_protocol::internal_probe::runtime::{WorkerText, parent_message};
 use harw_types::SessionId;
+use harw_types::{
+    ContentDigest, ItemId,
+    background_result::{BackgroundResult, BackgroundSource},
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
@@ -88,6 +102,13 @@ pub const MAILBOX_MAX_MESSAGES: usize = 16;
 
 /// Längendeckel einer Nachricht (beide Richtungen).
 pub const MESSAGE_MAX_BYTES: usize = 4 * 1024;
+
+/// Längendeckel der ID einer Nachricht an ein entferntes Kind.
+const MESSAGE_ID_MAX_BYTES: usize = 128;
+
+/// Ablehnung für ein Kind hinter einem Backend ohne offenes Postfach.
+const BACKEND_WITHOUT_MAILBOX: &str = "dieses Kind läuft über ein Backend, das noch keine oder \
+    gar keine Nachrichten annimmt; nichts wurde eingereiht";
 
 /// Mindestabstand zweier `parent.message {kind: "info"}` desselben Kindes.
 pub const PARENT_INFO_MIN_INTERVAL: Duration = Duration::from_secs(30);
@@ -233,15 +254,19 @@ pub enum ParentMessageKind {
     Info,
     /// Frage; das Kind wartet mit Zeitlimit auf `agent.message`.
     Question,
+    /// Bitte um ein vermerktes Weitergaberecht; geht an die Wurzel und wartet
+    /// nicht.
+    RightRequest,
 }
 
 impl ParentMessageKind {
-    /// Stabiles Label (`info`, `question`).
+    /// Stabiles Label (`info`, `question`, `right_request`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Info => "info",
             Self::Question => "question",
+            Self::RightRequest => "right_request",
         }
     }
 
@@ -253,8 +278,10 @@ impl ParentMessageKind {
         match value.map(str::trim) {
             None | Some("" | "info") => Ok(Self::Info),
             Some("question") => Ok(Self::Question),
+            Some("right_request") => Ok(Self::RightRequest),
             Some(other) => Err(format!(
-                "`kind` muss \"info\" oder \"question\" sein, nicht \"{other}\""
+                "`kind` muss \"info\", \"question\" oder \"right_request\" sein, nicht \
+                 \"{other}\""
             )),
         }
     }
@@ -292,7 +319,7 @@ pub enum JournalEntryKind {
     },
     /// Eine Nachricht an den Elternteil (`parent.message`).
     MessageOut {
-        /// `info` oder `question`.
+        /// `info`, `question` oder `right_request`.
         kind: ParentMessageKind,
         /// Kurzform des Textes.
         text: String,
@@ -1034,14 +1061,18 @@ impl ChildJournal {
 /// Eine Meldung eines Kindes an seinen Elternteil.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentMessage {
+    id: ItemId,
+    question_id: Option<u64>,
     /// Das meldende Kind.
     pub child: SessionId,
-    /// Sein Elternteil (Empfänger).
+    /// Der Empfänger: sein Elternteil, bei einer Rechteanfrage die Wurzel.
     pub parent: SessionId,
     /// Rolle des Kindes.
     pub role: String,
-    /// `info` oder `question`.
+    /// `info`, `question` oder `right_request`.
     pub kind: ParentMessageKind,
+    /// Kennung des erbetenen Rechts; nur bei einer Rechteanfrage.
+    pub request_id: Option<String>,
     /// Der Text (≤ [`MESSAGE_MAX_BYTES`]).
     pub text: String,
     /// Zeitpunkt.
@@ -1049,27 +1080,32 @@ pub struct ParentMessage {
 }
 
 impl ParentMessage {
-    /// Der Text für das Modell des Elternteils (Wurzel).
+    /// Reconstruct the original queued message irrespective of its live state.
+    pub fn record(&self) -> Option<BackgroundResult> {
+        BackgroundResult::capture_with_id(
+            self.id.clone(),
+            self.parent.clone(),
+            BackgroundSource::ChildMessage {
+                child: self.child.clone(),
+                question: self.kind == ParentMessageKind::Question,
+            },
+            self.to_model_text(),
+        )
+    }
+
+    /// The original message body and the producing child. A record is a
+    /// historical observation and supplies no live question or tool authority.
     #[must_use]
     pub fn to_model_text(&self) -> String {
-        match self.kind {
-            ParentMessageKind::Info => format!(
-                "[Nachricht von {} ({})] {}",
-                self.role, self.child, self.text
+        let label = match self.kind {
+            ParentMessageKind::Info => "Nachricht".to_owned(),
+            ParentMessageKind::Question => "Frage".to_owned(),
+            ParentMessageKind::RightRequest => format!(
+                "Rechteanfrage {}",
+                self.request_id.as_deref().unwrap_or_default()
             ),
-            ParentMessageKind::Question => format!(
-                "[Frage von {} ({})] {}\nDas Kind wartet auf eine Antwort: agent.message \
-                 {{\"child_id\": \"{}\", \"text\": …}}. Deine nächste Nachricht an dieses Kind \
-                 gilt als Antwort auf genau diese Frage — frage bei Bedarf zuerst die Nutzerin und \
-                 gib ihre Antwort wörtlich weiter, keine anderen Hinweise vorher. Ohne Antwort \
-                 arbeitet es nach {} min mit einer begründeten Annahme weiter.",
-                self.role,
-                self.child,
-                self.text,
-                self.child,
-                PARENT_QUESTION_TIMEOUT.as_secs() / 60
-            ),
-        }
+        };
+        format!("[{label} von {} ({})] {}", self.role, self.child, self.text)
     }
 
     /// Die Anzeigezeile im Verlauf („root-orchestrator › …").
@@ -1078,6 +1114,7 @@ impl ParentMessage {
         let prefix = match self.kind {
             ParentMessageKind::Info => "",
             ParentMessageKind::Question => "Frage: ",
+            ParentMessageKind::RightRequest => "Rechteanfrage: ",
         };
         format!("{} › {prefix}{}", self.role, excerpt(&self.text, 300))
     }
@@ -1103,6 +1140,70 @@ impl MessageDelivery {
     }
 }
 
+/// Stand einer Nachricht an ein entferntes Kind. Die Reihenfolge der
+/// Varianten zählt: ein Stand geht nur vorwärts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MessageState {
+    /// Wartet beim Elternteil; das Kind hat sie noch nicht geholt.
+    Queued,
+    /// Dauerhaft vom entfernten Kind übernommen, aber keinem Modell gezeigt.
+    Admitted,
+    /// Dem Modell des Kindes vorgelegt.
+    Delivered,
+    /// Eine Modellrunde mit ihr ist abgeschlossen.
+    Consumed,
+    /// Das Kind endete, bevor es eine Modellrunde mit ihr meldete.
+    NotConsumed,
+    /// Vorgelegt, aber das Kind endete ohne Bestätigung.
+    Uncertain,
+    /// Hat eine offene Frage des Kindes beantwortet.
+    Answered,
+}
+
+impl MessageState {
+    /// Stabiles Label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Admitted => "admitted",
+            Self::Delivered => "delivered",
+            Self::Consumed => "consumed",
+            Self::NotConsumed => "not_consumed",
+            Self::Uncertain => "uncertain",
+            Self::Answered => "answered",
+        }
+    }
+
+    /// Deutscher Anzeigetext.
+    #[must_use]
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::Queued => "eingereiht, vom entfernten Kind noch nicht übernommen",
+            Self::Admitted => "vom entfernten Kind übernommen, vom Modell noch nicht gelesen",
+            Self::Delivered => "dem Modell vorgelegt",
+            Self::Consumed => "vom Modell verarbeitet",
+            Self::NotConsumed => {
+                "nicht verarbeitet: das entfernte Kind endete, ohne eine Modellrunde damit zu \
+                 melden"
+            }
+            Self::Uncertain => "ungewiss: vorgelegt, Verarbeitung nicht bestätigt",
+            Self::Answered => "als Antwort auf eine offene Frage zugestellt",
+        }
+    }
+}
+
+/// Beleg einer Nachricht an ein entferntes Kind, ohne ihren Text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageReceipt {
+    /// Stabile ID der Nachricht.
+    pub id: String,
+    /// Wie sie angenommen wurde.
+    pub delivery: MessageDelivery,
+    /// Ihr Stand.
+    pub state: MessageState,
+}
+
 /// Prüft und normalisiert einen Nachrichtentext.
 ///
 /// # Errors
@@ -1126,6 +1227,9 @@ pub fn validate_message(text: &str) -> Result<String, String> {
 struct PendingQuestion {
     id: u64,
     reply: oneshot::Sender<String>,
+    /// Only a local child blocked on its own question pauses its own
+    /// budget. A separate remote worker cannot pause this local clock.
+    pauses_child: bool,
     /// Runde 9, E3: seit wann die Frage offen ist (die Wartezeit zählt nicht
     /// zum Zeitbudget des Kindes, [`ChildComms::question_wait`]).
     asked_at: Instant,
@@ -1134,11 +1238,43 @@ struct PendingQuestion {
     excerpt: String,
 }
 
+/// One agent-to-agent question owned by an admitted direct child. It never
+/// enters the human approval store. Dropping the waiter retracts only this
+/// question, including on attempt withdrawal or a local timeout.
+pub struct AttemptQuestion {
+    comms: Arc<ChildComms>,
+    child: SessionId,
+    parent: SessionId,
+    id: u64,
+    answer: oneshot::Receiver<String>,
+}
+
+impl AttemptQuestion {
+    pub async fn answer(mut self, timeout: Duration) -> Option<String> {
+        tokio::time::timeout(timeout.min(PARENT_QUESTION_TIMEOUT), &mut self.answer)
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+impl Drop for AttemptQuestion {
+    fn drop(&mut self) {
+        self.comms.drop_question(&self.child, self.id);
+        if let Some(inbox) = self.comms.state().inbox.get_mut(self.parent.as_str()) {
+            inbox.retain(|message| {
+                message.child != self.child || message.question_id != Some(self.id)
+            });
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CommsState {
     journals: BTreeMap<String, ChildJournal>,
     finished: VecDeque<String>,
     mailboxes: BTreeMap<String, VecDeque<String>>,
+    background_results: BTreeMap<String, VecDeque<BackgroundResult>>,
     questions: BTreeMap<String, PendingQuestion>,
     inbox: BTreeMap<String, VecDeque<ParentMessage>>,
     last_info: BTreeMap<String, Instant>,
@@ -1149,9 +1285,25 @@ struct CommsState {
 }
 
 impl CommsState {
+    fn parent_message_is_stale(&self, message: &ParentMessage) -> bool {
+        let child = message.child.as_str();
+        self.journals
+            .get(child)
+            .is_some_and(|journal| !journal.running)
+            || message.question_id.is_some_and(|id| {
+                !self
+                    .questions
+                    .get(child)
+                    .is_some_and(|question| question.id == id)
+            })
+    }
+
     /// Entfernt die offene Frage von `child` und verbucht ihre Wartezeit.
     fn take_question(&mut self, child: &str) -> Option<PendingQuestion> {
         let question = self.questions.remove(child)?;
+        if !question.pauses_child {
+            return Some(question);
+        }
         let waited = question.asked_at.elapsed();
         let total = self.question_waited.entry(child.to_owned()).or_default();
         *total = total.saturating_add(waited);
@@ -1307,7 +1459,12 @@ impl ChildComms {
     /// [`FINISHED_JOURNALS_KEEP`] beendete Kinder vorrätig.
     pub fn close_journal(&self, child: &SessionId) {
         let mut state = self.state();
-        state.mailboxes.remove(child.as_str());
+        let unread = state
+            .mailboxes
+            .remove(child.as_str())
+            .map_or(0, |mailbox| mailbox.len());
+        state.background_results.remove(child.as_str());
+        state.inbox.remove(child.as_str());
         state.questions.remove(child.as_str());
         state.question_waited.remove(child.as_str());
         state.last_info.remove(child.as_str());
@@ -1316,6 +1473,11 @@ impl ChildComms {
         };
         if !journal.running {
             return;
+        }
+        if unread > 0 {
+            journal.push(JournalEntryKind::Note(format!(
+                "{unread} Nachricht(en) des Elternteils nicht mehr gelesen"
+            )));
         }
         journal.running = false;
         state.finished.push_back(child.as_str().to_owned());
@@ -1411,29 +1573,72 @@ impl ChildComms {
     /// `true`, wenn das Kind läuft und die Notiz abgelegt wurde; `false` für
     /// ein beendetes oder unbekanntes Kind (der Aufrufer leitet dann an den
     /// Elternteil weiter).
-    pub fn deliver_note_to_running_child(&self, child: &SessionId, text: &str) -> bool {
-        let mut guard = self.state();
-        let state = &mut *guard;
-        let Some(journal) = state
-            .journals
-            .get_mut(child.as_str())
-            .filter(|journal| journal.running)
-        else {
+    pub fn deliver_result_to_running_child(&self, result: BackgroundResult) -> bool {
+        let mut state = self.state();
+        let child = result.recipient().as_str().to_owned();
+        if !result.is_valid()
+            || !state
+                .journals
+                .get(&child)
+                .is_some_and(|journal| journal.running)
+        {
             return false;
-        };
-        journal.push(JournalEntryKind::Note(excerpt(
-            text,
-            ENTRY_DETAIL_MAX_CHARS,
-        )));
-        let mailbox = state
-            .mailboxes
-            .entry(child.as_str().to_owned())
-            .or_default();
-        if mailbox.len() >= MAILBOX_MAX_MESSAGES {
-            mailbox.pop_front();
         }
-        mailbox.push_back(text.to_owned());
+        let mailbox = state.background_results.entry(child.clone()).or_default();
+        if mailbox.len() >= MAILBOX_MAX_MESSAGES {
+            return false;
+        }
+        if let Some(journal) = state.journals.get_mut(&child) {
+            journal.push(JournalEntryKind::Note(excerpt(
+                result.body(),
+                ENTRY_DETAIL_MAX_CHARS,
+            )));
+        }
+        state
+            .background_results
+            .entry(child)
+            .or_default()
+            .push_back(result);
         true
+    }
+
+    pub fn pending_results(&self, recipient: &SessionId) -> Vec<BackgroundResult> {
+        let state = self.state();
+        let messages = state
+            .inbox
+            .get(recipient.as_str())
+            .into_iter()
+            .flatten()
+            .filter_map(ParentMessage::record);
+        let jobs = state
+            .background_results
+            .get(recipient.as_str())
+            .into_iter()
+            .flatten()
+            .cloned();
+        messages.chain(jobs).collect()
+    }
+
+    pub fn acknowledge_results(&self, recipient: &SessionId, ids: &[ItemId]) {
+        let mut state = self.state();
+        if let Some(inbox) = state.inbox.get_mut(recipient.as_str()) {
+            inbox.retain(|message| !ids.contains(&message.id));
+        }
+        if let Some(inbox) = state.background_results.get_mut(recipient.as_str()) {
+            inbox.retain(|record| !ids.contains(record.id()));
+        }
+    }
+
+    pub fn parent_message_is_stale(&self, message: &ParentMessage) -> bool {
+        self.state().parent_message_is_stale(message)
+    }
+
+    /// UI observation of the existing inbox without consuming model delivery.
+    pub fn peek_parent_messages(&self, parent: &SessionId) -> Vec<ParentMessage> {
+        self.state()
+            .inbox
+            .get(parent.as_str())
+            .map_or_else(Vec::new, |queue| queue.iter().cloned().collect())
     }
 
     /// Plan R9, Teil F: der direkte Elternteil von `child`, solange dessen
@@ -1495,6 +1700,7 @@ impl ChildComms {
         let open = state
             .questions
             .get(child.as_str())
+            .filter(|question| question.pauses_child)
             .map(|question| question.asked_at.elapsed())
             .unwrap_or_default();
         done.saturating_add(open)
@@ -1506,21 +1712,10 @@ impl ChildComms {
     /// laufendes Kind), landet sie in dessen Postfach, sonst im Eingang der
     /// Wurzel ([`Self::take_parent_messages`]).
     fn route_to_parent(state: &mut CommsState, message: ParentMessage) -> bool {
-        if state
+        let to_root = !state
             .journals
             .get(message.parent.as_str())
-            .is_some_and(|journal| journal.running)
-        {
-            let mailbox = state
-                .mailboxes
-                .entry(message.parent.as_str().to_owned())
-                .or_default();
-            if mailbox.len() >= MAILBOX_MAX_MESSAGES {
-                mailbox.pop_front();
-            }
-            mailbox.push_back(message.to_model_text());
-            return false;
-        }
+            .is_some_and(|journal| journal.running);
         let inbox = state
             .inbox
             .entry(message.parent.as_str().to_owned())
@@ -1529,7 +1724,7 @@ impl ChildComms {
             inbox.pop_front();
         }
         inbox.push_back(message);
-        true
+        to_root
     }
 
     /// `parent.message {kind: "info"}`: Rate-Limit je Kind
@@ -1545,7 +1740,109 @@ impl ChildComms {
         text: &str,
         now: Instant,
     ) -> Result<(), String> {
-        let mut state = self.state();
+        self.post_info_locked(
+            self.state(),
+            ParentMessage {
+                id: ItemId::new(),
+                question_id: None,
+                child: child.clone(),
+                parent: parent.clone(),
+                role: role.to_owned(),
+                kind: ParentMessageKind::Info,
+                request_id: None,
+                text: text.to_owned(),
+                at: Timestamp::now(),
+            },
+            now,
+        )
+    }
+
+    /// Queue already authenticated information using the current local
+    /// lineage and the producer's stable operation ID.
+    pub(crate) fn post_sealed_info(
+        &self,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+        now: Instant,
+        expected_digest: Option<harw_types::ContentDigest>,
+    ) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Child information inbox is unavailable")?;
+        let message = Self::sealed_info_message(&state, child, parent, info)?;
+        let record = message
+            .record()
+            .ok_or("Child information record is invalid")?;
+        if expected_digest.is_some_and(|expected| record.digest() != expected) {
+            return Err("Child information changed before enqueue".to_owned());
+        }
+        if let Some(inbox) = state.inbox.get(parent.as_str()) {
+            if let Some(queued) = inbox.iter().find(|row| row.id == message.id) {
+                return if queued.record().as_ref() == Some(&record) {
+                    Ok(())
+                } else {
+                    Err("Child information identity conflict".to_owned())
+                };
+            }
+            if inbox.len() >= PARENT_INBOX_MAX {
+                return Err("Parent information inbox is full".to_owned());
+            }
+        }
+        self.post_info_locked(state, message, now)
+    }
+
+    pub(crate) fn sealed_info_digest(
+        &self,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+    ) -> Option<harw_types::ContentDigest> {
+        let state = self.state.lock().ok()?;
+        Some(
+            Self::sealed_info_message(&state, child, parent, info)
+                .ok()?
+                .record()?
+                .digest(),
+        )
+    }
+
+    fn sealed_info_message(
+        state: &CommsState,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+    ) -> Result<ParentMessage, String> {
+        let journal = state
+            .journals
+            .get(child.as_str())
+            .filter(|journal| journal.running && &journal.parent == parent)
+            .ok_or("Child information is outside the active lineage")?;
+        let id = info
+            .delivery_id(child, parent)
+            .map_err(|_| "Invalid child information identity")?;
+        let text = validate_message(info.text())?;
+        Ok(ParentMessage {
+            id,
+            question_id: None,
+            child: child.clone(),
+            parent: parent.clone(),
+            role: journal.role.clone(),
+            kind: ParentMessageKind::Info,
+            request_id: None,
+            text,
+            at: Timestamp::now(),
+        })
+    }
+
+    fn post_info_locked(
+        &self,
+        mut state: MutexGuard<'_, CommsState>,
+        message: ParentMessage,
+        now: Instant,
+    ) -> Result<(), String> {
+        let child = &message.child;
         if let Some(last) = state.last_info.get(child.as_str()) {
             let since = now.saturating_duration_since(*last);
             if since < PARENT_INFO_MIN_INTERVAL {
@@ -1561,16 +1858,59 @@ impl ChildComms {
         if let Some(journal) = state.journals.get_mut(child.as_str()) {
             journal.push(JournalEntryKind::MessageOut {
                 kind: ParentMessageKind::Info,
+                text: excerpt(&message.text, ENTRY_DETAIL_MAX_CHARS),
+            });
+        }
+        let to_root = Self::route_to_parent(&mut state, message);
+        drop(state);
+        if to_root {
+            self.inbox_wake.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// `parent.message {kind: "right_request"}`: legt die Bitte um das Recht
+    /// `request_id` im Eingang der Wurzel ab, ohne zu warten.
+    ///
+    /// # Errors
+    /// Meldung für das Modell, wenn der Eingang voll ist; eine ungelesene
+    /// Meldung wird nie verdrängt.
+    fn post_right_request(
+        &self,
+        child: &SessionId,
+        root: &SessionId,
+        role: &str,
+        request_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let mut state = self.state();
+        if state
+            .inbox
+            .get(root.as_str())
+            .is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
+        {
+            return Err(
+                "der Eingang der Wurzel ist voll; die Bitte wurde nicht gesendet, versuche es \
+                 später erneut"
+                    .to_owned(),
+            );
+        }
+        if let Some(journal) = state.journals.get_mut(child.as_str()) {
+            journal.push(JournalEntryKind::MessageOut {
+                kind: ParentMessageKind::RightRequest,
                 text: excerpt(text, ENTRY_DETAIL_MAX_CHARS),
             });
         }
         let to_root = Self::route_to_parent(
             &mut state,
             ParentMessage {
+                id: ItemId::new(),
+                question_id: None,
                 child: child.clone(),
-                parent: parent.clone(),
+                parent: root.clone(),
                 role: role.to_owned(),
-                kind: ParentMessageKind::Info,
+                kind: ParentMessageKind::RightRequest,
+                request_id: Some(request_id.to_owned()),
                 text: text.to_owned(),
                 at: Timestamp::now(),
             },
@@ -1594,7 +1934,49 @@ impl ChildComms {
         role: &str,
         text: &str,
     ) -> Result<(u64, oneshot::Receiver<String>), String> {
-        let mut state = self.state();
+        self.ask_parent_locked(self.state(), child, parent, role, text, true)
+    }
+
+    pub(crate) fn begin_attempt_question(
+        self: &Arc<Self>,
+        child: &SessionId,
+        parent: &SessionId,
+        role: &str,
+        text: &str,
+    ) -> Option<AttemptQuestion> {
+        let text = validate_message(text).ok()?;
+        let state = self.state.lock().ok()?;
+        if !state.journals.get(child.as_str()).is_some_and(|journal| {
+            journal.running && &journal.parent == parent && journal.role == role
+        }) || state
+            .inbox
+            .get(parent.as_str())
+            .is_some_and(|inbox| inbox.len() >= PARENT_INBOX_MAX)
+            || state.next_question == u64::MAX
+        {
+            return None;
+        }
+        let (id, answer) = self
+            .ask_parent_locked(state, child, parent, role, &text, false)
+            .ok()?;
+        Some(AttemptQuestion {
+            comms: self.clone(),
+            child: child.clone(),
+            parent: parent.clone(),
+            id,
+            answer,
+        })
+    }
+
+    fn ask_parent_locked(
+        &self,
+        mut state: MutexGuard<'_, CommsState>,
+        child: &SessionId,
+        parent: &SessionId,
+        role: &str,
+        text: &str,
+        pauses_child: bool,
+    ) -> Result<(u64, oneshot::Receiver<String>), String> {
         if state.questions.contains_key(child.as_str()) {
             return Err("es ist bereits eine Frage an den Elternteil offen".to_owned());
         }
@@ -1606,6 +1988,7 @@ impl ChildComms {
             PendingQuestion {
                 id,
                 reply,
+                pauses_child,
                 asked_at: Instant::now(),
                 excerpt: excerpt(text, 160),
             },
@@ -1619,10 +2002,13 @@ impl ChildComms {
         let to_root = Self::route_to_parent(
             &mut state,
             ParentMessage {
+                id: ItemId::new(),
+                question_id: Some(id),
                 child: child.clone(),
                 parent: parent.clone(),
                 role: role.to_owned(),
                 kind: ParentMessageKind::Question,
+                request_id: None,
                 text: text.to_owned(),
                 at: Timestamp::now(),
             },
@@ -1634,7 +2020,8 @@ impl ChildComms {
         Ok((id, receiver))
     }
 
-    /// Entfernt die offene Frage `id` von `child` (Zeitablauf).
+    /// Entfernt die offene Frage `id` von `child` (Zeitablauf oder verworfenes
+    /// Warten). Ohne Wirkung, wenn sie schon beantwortet ist.
     pub fn drop_question(&self, child: &SessionId, id: u64) {
         let mut state = self.state();
         if state
@@ -1676,6 +2063,402 @@ impl ChildComms {
     }
 }
 
+// ── Postfach eines entfernten Kindes ──────────────────────────────────────────
+
+/// Ob das entfernte Kind Nachrichten annimmt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemotePhase {
+    /// Der Lauf ist angelegt, das Kind hat sich noch nicht gemeldet.
+    Starting,
+    /// Das Kind holt Nachrichten ab.
+    Open,
+    /// Die installierte Policy des Kindes erlaubt keine Nachrichten.
+    Unsupported,
+    /// Der Lauf ist zu Ende.
+    Closed,
+}
+
+struct RemoteMessage {
+    id: String,
+    digest: ContentDigest,
+    /// Nur eingereihte Nachrichten eines laufenden Kindes tragen ihren Text.
+    text: Option<WorkerText>,
+    delivery: MessageDelivery,
+    state: MessageState,
+}
+
+impl RemoteMessage {
+    fn receipt(&self) -> MessageReceipt {
+        MessageReceipt {
+            id: self.id.clone(),
+            delivery: self.delivery,
+            state: self.state,
+        }
+    }
+}
+
+struct RemoteState {
+    phase: RemotePhase,
+    messages: Vec<RemoteMessage>,
+    /// Das Register des Spawners, für Vermerke im Journal des Kindes.
+    comms: Weak<ChildComms>,
+}
+
+impl RemoteState {
+    fn note(&self, child: &SessionId, message: &RemoteMessage) {
+        if let Some(comms) = self.comms.upgrade() {
+            comms.note_message(child, &message.id, message.state);
+        }
+    }
+}
+
+/// Die Nachrichten des Elternteils an ein Kind hinter einem
+/// [`crate::child_backend::ChildBackend`], das sie selbst abholt.
+///
+/// Der Spawner reiht ein, das Backend liest [`Self::outbox`] und meldet mit
+/// [`Self::note_stage`] nur, was das entfernte Kind bestätigt hat. Nichts
+/// davon ändert Rechte, Budget oder Lease.
+pub struct RemoteMailbox {
+    child: SessionId,
+    state: Mutex<RemoteState>,
+}
+
+/// Hält das Postfach für einen Backend-Lauf offen. `Drop` schließt es bei
+/// jedem Ende, auch wenn das Future des Laufs verworfen wird.
+pub struct RemoteMailboxGuard(Arc<RemoteMailbox>);
+
+/// Postfächer laufender und zuletzt beendeter Backend-Läufe nach Kind.
+struct RemoteRegister {
+    mailboxes: BTreeMap<String, Arc<RemoteMailbox>>,
+    /// Beendete, älteste zuerst. Ohne sie fiele eine späte Nachricht in das
+    /// lokale Postfach, das niemand liest.
+    closed: VecDeque<String>,
+}
+
+static REMOTE: Mutex<RemoteRegister> = Mutex::new(RemoteRegister {
+    mailboxes: BTreeMap::new(),
+    closed: VecDeque::new(),
+});
+
+fn remote_register() -> MutexGuard<'static, RemoteRegister> {
+    REMOTE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remote_mailbox(child: &SessionId) -> Option<Arc<RemoteMailbox>> {
+    remote_register().mailboxes.get(child.as_str()).cloned()
+}
+
+impl RemoteMailbox {
+    /// Öffnet das Postfach für einen neuen Lauf von `child`.
+    #[must_use]
+    pub fn open(child: &SessionId) -> RemoteMailboxGuard {
+        let mailbox = Arc::new(Self {
+            child: child.clone(),
+            state: Mutex::new(RemoteState {
+                phase: RemotePhase::Starting,
+                messages: Vec::new(),
+                comms: Weak::new(),
+            }),
+        });
+        let mut register = remote_register();
+        register.closed.retain(|id| id != child.as_str());
+        register
+            .mailboxes
+            .insert(child.as_str().to_owned(), mailbox.clone());
+        drop(register);
+        RemoteMailboxGuard(mailbox)
+    }
+
+    fn state(&self) -> MutexGuard<'_, RemoteState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ob noch offen ist, ob das Kind Nachrichten annimmt.
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.state().phase == RemotePhase::Starting
+    }
+
+    /// Legt einmal fest, ob das gestartete Kind Nachrichten annimmt.
+    pub fn settle(&self, supported: bool) {
+        let mut state = self.state();
+        if state.phase == RemotePhase::Starting {
+            state.phase = if supported {
+                RemotePhase::Open
+            } else {
+                RemotePhase::Unsupported
+            };
+        }
+    }
+
+    /// Die eingereihten Texte in ihrer Reihenfolge. Auf dem Draht ist die ID
+    /// einer Nachricht ihre Stelle in dieser Liste, ab 1.
+    #[must_use]
+    pub fn outbox(&self) -> Vec<WorkerText> {
+        self.state()
+            .messages
+            .iter()
+            .filter(|message| message.delivery == MessageDelivery::Queued)
+            .filter_map(|message| message.text)
+            .collect()
+    }
+
+    /// Übernimmt den bestätigten Stand der `id`-ten eingereihten Nachricht.
+    /// Ein Stand geht nur vorwärts und höchstens bis
+    /// [`MessageState::Consumed`].
+    pub fn note_stage(&self, id: NonZeroU32, state: MessageState) {
+        let Some(index) = usize::try_from(id.get())
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+        else {
+            return;
+        };
+        let mut remote = self.state();
+        let Some(place) = remote
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.delivery == MessageDelivery::Queued)
+            .nth(index)
+            .map(|(place, _)| place)
+        else {
+            return;
+        };
+        if let Some(message) = remote.messages.get_mut(place)
+            && message.state < state
+            && state <= MessageState::Consumed
+        {
+            message.state = state;
+        } else {
+            return;
+        }
+        if let Some(message) = remote.messages.get(place) {
+            remote.note(&self.child, message);
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state();
+        state.phase = RemotePhase::Closed;
+        let mut ended = Vec::new();
+        for (place, message) in state.messages.iter_mut().enumerate() {
+            message.text = None;
+            message.state = match message.state {
+                MessageState::Queued | MessageState::Admitted => MessageState::NotConsumed,
+                MessageState::Delivered => MessageState::Uncertain,
+                MessageState::Consumed
+                | MessageState::NotConsumed
+                | MessageState::Uncertain
+                | MessageState::Answered => continue,
+            };
+            ended.push(place);
+        }
+        for message in ended.iter().filter_map(|place| state.messages.get(*place)) {
+            state.note(&self.child, message);
+        }
+    }
+}
+
+impl RemoteMailboxGuard {
+    /// Das offene Postfach.
+    #[must_use]
+    pub fn mailbox(&self) -> &RemoteMailbox {
+        &self.0
+    }
+}
+
+impl Drop for RemoteMailboxGuard {
+    fn drop(&mut self) {
+        self.0.close();
+        let id = self.0.child.as_str();
+        let mut register = remote_register();
+        // Ein neuerer Lauf desselben Kindes hat sein eigenes Postfach.
+        if register
+            .mailboxes
+            .get(id)
+            .is_some_and(|mailbox| Arc::ptr_eq(mailbox, &self.0))
+        {
+            register.closed.push_back(id.to_owned());
+            while register.closed.len() > FINISHED_JOURNALS_KEEP {
+                let Some(oldest) = register.closed.pop_front() else {
+                    break;
+                };
+                register.mailboxes.remove(&oldest);
+            }
+        }
+    }
+}
+
+impl ChildComms {
+    /// Vermerkt den Stand einer Nachricht im Journal, nie ihren Text.
+    fn note_message(&self, child: &SessionId, id: &str, state: MessageState) {
+        if let Some(journal) = self.state().journals.get_mut(child.as_str()) {
+            journal.push(JournalEntryKind::Note(format!(
+                "Nachricht {id}: {}",
+                state.label_de()
+            )));
+        }
+    }
+
+    fn record_message_in(state: &mut CommsState, child: &SessionId, from_role: &str, text: &str) {
+        if let Some(journal) = state.journals.get_mut(child.as_str()) {
+            journal.push(JournalEntryKind::MessageIn {
+                from: from_role.to_owned(),
+                text: excerpt(text, ENTRY_DETAIL_MAX_CHARS),
+            });
+        }
+    }
+
+    /// Beantwortet die offene Frage von `child`, falls noch jemand wartet.
+    fn answer_question(&self, child: &SessionId, from_role: &str, text: &str) -> bool {
+        let mut state = self.state();
+        let answered = state
+            .take_question(child.as_str())
+            .is_some_and(|question| question.reply.send(text.to_owned()).is_ok());
+        if answered {
+            Self::record_message_in(&mut state, child, from_role, text);
+        }
+        answered
+    }
+
+    /// Stellt eine Nachricht an ein Kind mit [`RemoteMailbox`] zu: beantwortet
+    /// eine wartende Frage sofort, sonst wartet sie, bis das entfernte Kind
+    /// sie abholt. Besitz und Status prüft der Aufrufer vorher.
+    ///
+    /// Dieselbe `message_id` mit demselben Text wirkt genau einmal und liefert
+    /// danach den aktuellen Beleg.
+    ///
+    /// # Returns
+    /// `None`, wenn `child` kein entferntes Postfach hat.
+    ///
+    /// # Errors
+    /// Meldung bei ungültiger oder anders verwendeter ID, wenn das Kind noch
+    /// nicht läuft, schon endete oder keine Nachrichten annimmt, und bei
+    /// vollem Postfach. Dann wurde nichts eingereiht.
+    pub fn deliver_to_remote_child(
+        self: &Arc<Self>,
+        child: &SessionId,
+        from_role: &str,
+        message_id: Option<&str>,
+        text: &str,
+    ) -> Option<Result<MessageReceipt, String>> {
+        let mailbox = remote_mailbox(child)?;
+        let mut remote = mailbox.state();
+        remote.comms = Arc::downgrade(self);
+        Some(self.deliver_locked(&mut remote, child, from_role, message_id, text))
+    }
+
+    fn deliver_locked(
+        &self,
+        remote: &mut RemoteState,
+        child: &SessionId,
+        from_role: &str,
+        message_id: Option<&str>,
+        text: &str,
+    ) -> Result<MessageReceipt, String> {
+        if message_id.is_some_and(|id| {
+            id.is_empty()
+                || id.len() > MESSAGE_ID_MAX_BYTES
+                || id != id.trim()
+                || id.contains(char::is_control)
+        }) {
+            return Err(format!(
+                "`message_id` muss 1 bis {MESSAGE_ID_MAX_BYTES} Bytes lang sein, ohne \
+                 Steuerzeichen und ohne Leerraum am Rand"
+            ));
+        }
+        let digest = ContentDigest::of(text.as_bytes());
+        if let Some(known) =
+            message_id.and_then(|id| remote.messages.iter().find(|message| message.id == id))
+        {
+            return if known.digest == digest {
+                Ok(known.receipt())
+            } else {
+                Err("`message_id` wurde schon mit anderem Text verwendet".to_owned())
+            };
+        }
+        if remote.phase == RemotePhase::Closed {
+            return Err(not_own_running_child(child.as_str()).message);
+        }
+        let id = message_id.map_or_else(|| ItemId::new().as_str().to_owned(), str::to_owned);
+        if self.answer_question(child, from_role, text) {
+            let message = RemoteMessage {
+                id,
+                digest,
+                text: None,
+                delivery: MessageDelivery::AnsweredQuestion,
+                state: MessageState::Answered,
+            };
+            let receipt = message.receipt();
+            remote.note(child, &message);
+            remote.messages.push(message);
+            return Ok(receipt);
+        }
+        match remote.phase {
+            RemotePhase::Open => {}
+            RemotePhase::Starting => {
+                return Err(
+                    "das entfernte Kind ist noch nicht gestartet; nichts wurde eingereiht, sende \
+                     die Nachricht später erneut"
+                        .to_owned(),
+                );
+            }
+            RemotePhase::Unsupported => {
+                return Err(
+                    "dieses entfernte Kind nimmt während seines Laufs keine Nachrichten an: seine \
+                     installierte Policy hat kein `worker_messages`; nichts wurde eingereiht"
+                        .to_owned(),
+                );
+            }
+            RemotePhase::Closed => return Err(not_own_running_child(child.as_str()).message),
+        }
+        let Some(body) = parent_message(text) else {
+            return Err(
+                "`text` enthält zu viele Steuerzeichen oder Escapes für eine Nachricht; nichts \
+                 wurde eingereiht"
+                    .to_owned(),
+            );
+        };
+        let queued = remote
+            .messages
+            .iter()
+            .filter(|message| message.delivery == MessageDelivery::Queued)
+            .count();
+        if queued >= MAILBOX_MAX_MESSAGES {
+            return Err(format!(
+                "das Postfach des entfernten Kindes ist voll ({MAILBOX_MAX_MESSAGES} Nachrichten \
+                 je Lauf); nichts wurde eingereiht"
+            ));
+        }
+        let message = RemoteMessage {
+            id,
+            digest,
+            text: Some(body),
+            delivery: MessageDelivery::Queued,
+            state: MessageState::Queued,
+        };
+        let receipt = message.receipt();
+        Self::record_message_in(&mut self.state(), child, from_role, text);
+        remote.note(child, &message);
+        remote.messages.push(message);
+        Ok(receipt)
+    }
+
+    /// Die Belege aller Nachrichten an ein entferntes Kind, älteste zuerst.
+    /// Leer für ein lokales Kind. Bleibt nach dem Ende eine Weile abrufbar.
+    #[must_use]
+    pub fn remote_messages(&self, child: &SessionId) -> Vec<MessageReceipt> {
+        remote_mailbox(child).map_or_else(Vec::new, |mailbox| {
+            mailbox
+                .state()
+                .messages
+                .iter()
+                .map(RemoteMessage::receipt)
+                .collect()
+        })
+    }
+}
+
 // ── Anbindung an den Spawner ──────────────────────────────────────────────────
 
 /// Immer dieselbe Ablehnung für fremde, unbekannte und beendete Kinder.
@@ -1683,6 +2466,24 @@ fn not_own_running_child(child: &str) -> AgentSpawnError {
     AgentSpawnError {
         kind: Default::default(),
         message: format!("kein eigenes, laufendes Kind mit der ID {child}"),
+    }
+}
+
+/// Zieht die offene Frage `id` beim Verlassen von
+/// [`ManagedAgentSpawner::ask_parent`] zurück, auch wenn dessen Future
+/// verworfen wird: sonst sperrte sie die nächste Frage und das Zeitbudget
+/// ruhte weiter. Eine beantwortete Frage ist schon entfernt; dann tut `Drop`
+/// nichts. Die Meldung im Eingang des Elternteils bleibt stehen und gilt als
+/// überholt ([`ChildComms::parent_message_is_stale`]).
+struct OpenQuestion<'a> {
+    comms: &'a ChildComms,
+    child: &'a SessionId,
+    id: u64,
+}
+
+impl Drop for OpenQuestion<'_> {
+    fn drop(&mut self) {
+        self.comms.drop_question(self.child, self.id);
     }
 }
 
@@ -1712,38 +2513,74 @@ impl ManagedAgentSpawner {
             .map_or_else(|| "uia".to_owned(), |record| record.role)
     }
 
+    /// Das Kind `child_id`, nur wenn `caller` sein Elternteil ist und es noch
+    /// läuft.
+    fn own_running_child(
+        &self,
+        caller: &SessionId,
+        child_id: &str,
+    ) -> Result<SessionId, AgentSpawnError> {
+        let child = SessionId::try_from_str(child_id.to_owned())
+            .map_err(|_| not_own_running_child(child_id))?;
+        self.child_record(&child)
+            .filter(|record| &record.parent == caller && !record.status.is_terminal())
+            .map(|_| child)
+            .ok_or_else(|| not_own_running_child(child_id))
+    }
+
+    /// Stellt einen geprüften Text an ein eigenes, laufendes Kind zu.
+    ///
+    /// Ein Kind hinter einem [`crate::child_backend::ChildBackend`] liest das
+    /// lokale Postfach nie. Ohne [`RemoteMailbox`], also auch bevor sein Lauf
+    /// eines öffnet, beantwortet der Text nur eine offene Frage; sonst wird
+    /// er abgelehnt statt eingereiht.
+    fn deliver_to_own_child(
+        &self,
+        child: &SessionId,
+        from_role: &str,
+        text: &str,
+    ) -> Result<MessageDelivery, String> {
+        if let Some(result) = self
+            .comms
+            .deliver_to_remote_child(child, from_role, None, text)
+        {
+            return result.map(|receipt| receipt.delivery);
+        }
+        if self.child_backend().is_none() {
+            return self.comms.deliver_to_child(child, from_role, text);
+        }
+        if self.comms.answer_question(child, from_role, text) {
+            Ok(MessageDelivery::AnsweredQuestion)
+        } else {
+            Err(BACKEND_WITHOUT_MAILBOX.to_owned())
+        }
+    }
+
     /// `agent.message`: schickt `text` an ein eigenes, laufendes Kind.
     ///
     /// # Beschreibung
     /// Wartet das Kind auf eine Antwort (`parent.message {kind:
     /// "question"}`), beantwortet der Text die Frage sofort; sonst liest das
     /// Kind ihn an seiner nächsten Runden-Grenze als
-    /// „[Nachricht von <rolle>] …". Verleiht keine Rechte.
+    /// „[Nachricht von <rolle>] …". Verleiht keine Rechte. Ein entferntes
+    /// Kind holt ihn ab; den Stand nennt [`Self::remote_message_receipts`].
     ///
     /// # Errors
     /// [`AgentSpawnError`] mit immer derselben Meldung für fremde,
-    /// unbekannte oder beendete Kinder; sonst bei leerem/zu langem Text oder
-    /// vollem Postfach.
+    /// unbekannte oder beendete Kinder; sonst bei leerem/zu langem Text,
+    /// vollem Postfach oder wenn ein Kind hinter einem Backend keine
+    /// Nachricht annimmt.
     pub fn send_message_to_child(
         &self,
         caller: &SessionId,
         child_id: &str,
         text: &str,
     ) -> Result<MessageDelivery, AgentSpawnError> {
-        let child = SessionId::try_from_str(child_id.to_owned())
-            .map_err(|_| not_own_running_child(child_id))?;
-        let record = self
-            .child_record(&child)
-            .filter(|record| &record.parent == caller)
-            .ok_or_else(|| not_own_running_child(child_id))?;
-        if record.status.is_terminal() {
-            return Err(not_own_running_child(child_id));
-        }
+        let child = self.own_running_child(caller, child_id)?;
         let text = validate_message(text).map_err(AgentSpawnError::new)?;
         let from = self.message_sender_role(caller);
         let delivery = self
-            .comms
-            .deliver_to_child(&child, &from, &text)
+            .deliver_to_own_child(&child, &from, &text)
             .map_err(AgentSpawnError::new)?;
         tracing::info!(
             child = %child,
@@ -1753,6 +2590,63 @@ impl ManagedAgentSpawner {
             "child_comms.message_to_child"
         );
         Ok(delivery)
+    }
+
+    /// Wie [`Self::send_message_to_child`], aber mit einer vom Absender
+    /// gewählten ID. Nach einem ungewissen Senden liefert dieselbe ID mit
+    /// demselben Text den Beleg, ohne die Nachricht zu wiederholen.
+    ///
+    /// # Errors
+    /// Wie [`Self::send_message_to_child`]; außerdem bei ungültiger ID, bei
+    /// derselben ID mit anderem Text und für ein lokales Kind.
+    pub fn send_identified_message_to_child(
+        &self,
+        caller: &SessionId,
+        child_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<MessageReceipt, AgentSpawnError> {
+        let child = self.own_running_child(caller, child_id)?;
+        let text = validate_message(text).map_err(AgentSpawnError::new)?;
+        let from = self.message_sender_role(caller);
+        let receipt = self
+            .comms
+            .deliver_to_remote_child(&child, &from, Some(message_id), &text)
+            .unwrap_or_else(|| {
+                Err(if self.child_backend().is_some() {
+                    BACKEND_WITHOUT_MAILBOX.to_owned()
+                } else {
+                    "`message_id` gilt nur für ein laufendes entferntes Kind; sende die Nachricht \
+                     ohne `message_id`"
+                        .to_owned()
+                })
+            })
+            .map_err(AgentSpawnError::new)?;
+        tracing::info!(
+            child = %child,
+            parent = %caller,
+            delivery = receipt.delivery.as_str(),
+            state = receipt.state.as_str(),
+            bytes = text.len(),
+            "child_comms.message_to_child"
+        );
+        Ok(receipt)
+    }
+
+    /// Die Belege aller Nachrichten von `caller` an sein entferntes Kind,
+    /// auch nach dessen Ende, solange sie vorrätig sind. Leer für fremde und
+    /// für lokale Kinder.
+    #[must_use]
+    pub fn remote_message_receipts(
+        &self,
+        caller: &SessionId,
+        child_id: &str,
+    ) -> Vec<MessageReceipt> {
+        self.comms
+            .journal_for(caller, child_id)
+            .map_or_else(Vec::new, |journal| {
+                self.comms.remote_messages(&journal.child)
+            })
     }
 
     /// `parent.message {kind: "info"}` von `child` an seinen direkten
@@ -1778,6 +2672,74 @@ impl ManagedAgentSpawner {
         Ok(record.parent)
     }
 
+    /// `parent.message {kind: "right_request"}`: bittet die Wurzel um das
+    /// Recht hinter dem eigenen offenen Vermerk `request_id`.
+    ///
+    /// # Beschreibung
+    /// Geht an die Wurzel statt an den direkten Elternteil, weil nur sie ein
+    /// befristetes Recht geben kann. Kehrt sofort zurück; den Ausgang liest
+    /// das Kind an seiner nächsten Runden-Grenze. Eine schon gestellte Bitte
+    /// wird nicht noch einmal gesendet. Der Text verleiht nichts: was erbeten
+    /// ist, steht allein im Vermerk der Laufzeit.
+    ///
+    /// # Returns
+    /// Die Wurzel, an die die Bitte ging.
+    ///
+    /// # Errors
+    /// [`AgentSpawnError`], wenn `child` kein admittiertes Kind ist, bei
+    /// leerem/zu langem Text oder vollem Eingang der Wurzel; mit immer
+    /// derselben Meldung für eine fremde, geschlossene oder unbekannte
+    /// Kennung.
+    pub fn post_right_request(
+        &self,
+        child: &SessionId,
+        request_id: &str,
+        text: &str,
+    ) -> Result<SessionId, AgentSpawnError> {
+        let record = self.child_record(child).ok_or_else(|| AgentSpawnError {
+            kind: Default::default(),
+            message: "parent.message: diese Sitzung hat keinen Elternteil".to_owned(),
+        })?;
+        let text = validate_message(text).map_err(AgentSpawnError::new)?;
+        let Some(request) = AgentSpawner::grant_view(self, child)
+            .requests
+            .into_iter()
+            .find(|request| {
+                request.id == request_id
+                    && &request.session == child
+                    && request.state == RightRequestState::Open
+            })
+        else {
+            // Der Vermerk ist nicht (mehr) offen; die Ablehnung kommt aus
+            // derselben Quelle wie für jede andere unpassende Kennung.
+            return Err(self
+                .ask_right_request(child, request_id)
+                .err()
+                .unwrap_or_else(|| {
+                    AgentSpawnError::new("parent.message: die Bitte wurde nicht gesendet")
+                }));
+        };
+        let root = self.root_for(child).ok_or_else(|| {
+            AgentSpawnError::new("parent.message: die Wurzel dieser Sitzung ist nicht bekannt")
+        })?;
+        if request.asked {
+            return Ok(root);
+        }
+        // Erst einreihen: ein voller Eingang lässt nie einen Vermerk zurück,
+        // der als erbeten gilt.
+        self.comms
+            .post_right_request(child, &root, &record.role, request_id, &text)
+            .map_err(AgentSpawnError::new)?;
+        self.ask_right_request(child, request_id)?;
+        tracing::info!(
+            child = %child,
+            root = %root,
+            request = %request.id,
+            "child_comms.right_request_to_root"
+        );
+        Ok(root)
+    }
+
     /// `parent.message {kind: "question"}`: fragt den direkten Elternteil
     /// und wartet höchstens `timeout` auf `agent.message`.
     ///
@@ -1790,7 +2752,8 @@ impl ManagedAgentSpawner {
     /// leerem/zu langem Text oder wenn schon eine Frage offen ist.
     ///
     /// # Concurrency
-    /// Hält keinen Lock über das Warten.
+    /// Hält keinen Lock über das Warten. Wird das Future verworfen, ist die
+    /// Frage zurückgezogen.
     pub async fn ask_parent(
         &self,
         child: &SessionId,
@@ -1806,6 +2769,11 @@ impl ManagedAgentSpawner {
             .comms
             .ask_parent(child, &record.parent, &record.role, &text)
             .map_err(AgentSpawnError::new)?;
+        let _open = OpenQuestion {
+            comms: &self.comms,
+            child,
+            id,
+        };
         tracing::info!(child = %child, parent = %record.parent, "child_comms.question_to_parent");
         let cancel = self.child_cancel_token(child);
         let wait = tokio::time::timeout(timeout, receiver);
@@ -1819,10 +2787,7 @@ impl ManagedAgentSpawner {
         };
         match answer {
             Some(answer) => Ok((answer, true)),
-            None => {
-                self.comms.drop_question(child, id);
-                Ok((NO_ANSWER_REPLY.to_owned(), false))
-            }
+            None => Ok((NO_ANSWER_REPLY.to_owned(), false)),
         }
     }
 }
@@ -1836,6 +2801,66 @@ mod tests {
 
     fn ids() -> (SessionId, SessionId) {
         (SessionId::new(), SessionId::new())
+    }
+
+    #[tokio::test]
+    async fn attempt_questions_preserve_lineage_budget_and_answer_ownership() -> TestResult {
+        let (child, parent) = ids();
+        let comms = Arc::new(ChildComms::default());
+        let ask = |target: &SessionId, role: &str, text: &str| {
+            comms.begin_attempt_question(&child, target, role, text)
+        };
+        assert!(ask(&parent, "executor", "ready?").is_none());
+        comms.open_journal(&child, &parent, "executor", None);
+        assert!(ask(&SessionId::new(), "executor", "ready?").is_none());
+        assert!(ask(&parent, "sibling", "ready?").is_none());
+        assert!(ask(&parent, "executor", &"x".repeat(MESSAGE_MAX_BYTES + 1)).is_none());
+        let first = ask(&parent, "executor", &"x".repeat(MESSAGE_MAX_BYTES))
+            .ok_or(TestError::Missing("first question"))?;
+        assert!(ask(&parent, "executor", "another?").is_none());
+        assert_eq!(comms.question_wait(&child), Duration::ZERO);
+        drop(first);
+        assert!(!comms.has_parent_messages(&parent));
+        let next = ask(&parent, "executor", "ready?").ok_or(TestError::Missing("next question"))?;
+        assert_eq!(comms.take_parent_messages(&parent).len(), 1);
+        assert_eq!(
+            comms.deliver_to_child(&child, "parent", "yes"),
+            Ok(MessageDelivery::AnsweredQuestion)
+        );
+        assert_eq!(
+            next.answer(Duration::from_secs(1)).await.as_deref(),
+            Some("yes")
+        );
+        assert_eq!(comms.question_wait(&child), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_question_cannot_displace_unread_local_messages() {
+        let (child, parent) = ids();
+        let comms = Arc::new(ChildComms::default());
+        comms.open_journal(&child, &parent, "worker", None);
+        for _ in 0..PARENT_INBOX_MAX {
+            assert!(
+                comms
+                    .post_info(
+                        &SessionId::new(),
+                        &parent,
+                        "worker",
+                        "local",
+                        Instant::now()
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(
+            comms
+                .begin_attempt_question(&child, &parent, "worker", "question?")
+                .is_none()
+        );
+        let inbox = comms.take_parent_messages(&parent);
+        assert_eq!(inbox.len(), PARENT_INBOX_MAX);
+        assert!(inbox.iter().all(|message| message.text == "local"));
     }
 
     #[test]
@@ -1898,6 +2923,27 @@ mod tests {
             shell_written_files("ls | tee log.txt"),
             vec!["log.txt".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_right_request_wakes_the_watcher_of_an_idle_root() -> TestResult {
+        let comms = ChildComms::default();
+        let (child, root) = ids();
+        comms.open_journal(&child, &root, "root-orchestrator", None);
+        let woken = comms.parent_messages_notified();
+        tokio::pin!(woken);
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(woken.as_mut(), cx).is_pending())
+        });
+        assert!(waits.await);
+        comms
+            .post_right_request(&child, &root, "root-orchestrator", "r-1", "Bitte shell")
+            .map_err(TestError::Unexpected)?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), woken)
+            .await
+            .map_err(|_| TestError::Missing("the wake-up signal"))?;
+        assert_eq!(comms.pending_results(&root).len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -2113,24 +3159,96 @@ mod tests {
     fn system_notes_reach_only_running_children() {
         let comms = ChildComms::default();
         let (child, parent) = ids();
-        assert!(!comms.deliver_note_to_running_child(&child, "[job x] started"));
+        let note = || {
+            BackgroundResult::capture(
+                child.clone(),
+                BackgroundSource::Job {
+                    owner: child.clone(),
+                    job_id: "job-x".to_owned(),
+                },
+                "[job x] finished".to_owned(),
+            )
+            .unwrap()
+        };
+        assert!(!comms.deliver_result_to_running_child(note()));
         comms.open_journal(&child, &parent, "executor", None);
-        assert_eq!(comms.parent_of(&child), Some(parent.clone()));
-        // Der Empfänger der Antwort bleibt bis zum Testende am Leben.
-        let asked = comms.ask_parent(&child, &parent, "executor", "Frage?");
-        assert!(asked.is_ok(), "Frage an den Elternteil");
-        assert!(comms.deliver_note_to_running_child(&child, "[job x] finished"));
+        let _question = comms
+            .ask_parent(&child, &parent, "executor", "Frage?")
+            .unwrap();
+        let result = note();
+        assert!(comms.deliver_result_to_running_child(result.clone()));
+        assert!(comms.has_pending_question(&child));
+        assert!(comms.take_inbound(&child).is_empty());
+        assert_eq!(comms.pending_results(&child), vec![result.clone()]);
+        comms.acknowledge_results(&parent, std::slice::from_ref(result.id()));
+        assert_eq!(comms.pending_results(&child), vec![result.clone()]);
+        comms.acknowledge_results(&child, std::slice::from_ref(result.id()));
+        assert!(comms.pending_results(&child).is_empty());
+        comms.close_journal(&child);
+        assert!(!comms.deliver_result_to_running_child(note()));
+    }
+
+    #[test]
+    fn sealed_info_preserves_lineage_and_its_original_operation_id() {
+        use harw_protocol::e2ee::child_info::SealedChildInfo;
+
+        let comms = ChildComms::default();
+        let (child, parent) = ids();
+        comms.open_journal(&child, &parent, "worker", None);
+        let _waiting = comms
+            .ask_parent(&child, &parent, "worker", "Frage?")
+            .unwrap();
+        let now = Instant::now();
+        let first = SealedChildInfo::new([1; 16], "Zwischenstand").unwrap();
         assert!(
-            comms.has_pending_question(&child),
-            "Notiz beantwortet keine Frage"
+            comms
+                .post_sealed_info(&child, &parent, &first, now, None)
+                .is_ok()
         );
+        assert!(
+            comms
+                .post_sealed_info(&child, &parent, &first, now, None)
+                .is_ok()
+        );
+        assert!(comms.has_pending_question(&child));
+        assert!(
+            comms
+                .post_sealed_info(&child, &SessionId::new(), &first, now, None)
+                .is_err()
+        );
+        let changed = SealedChildInfo::new([1; 16], "anderer Text").unwrap();
+        assert!(
+            comms
+                .post_sealed_info(&child, &parent, &changed, now, None)
+                .is_err()
+        );
+
+        let id = first.delivery_id(&child, &parent).unwrap();
+        let pending = comms.pending_results(&parent);
+        assert_eq!(pending.iter().filter(|row| row.id() == &id).count(), 1);
+        comms.acknowledge_results(&parent, std::slice::from_ref(&id));
+        assert!(
+            comms
+                .post_sealed_info(
+                    &child,
+                    &parent,
+                    &first,
+                    now + PARENT_INFO_MIN_INTERVAL,
+                    None
+                )
+                .is_ok()
+        );
+        let queued_again = comms.pending_results(&parent);
         assert_eq!(
-            comms.take_inbound(&child),
-            vec!["[job x] finished".to_owned()]
+            queued_again.iter().find(|row| row.id() == &id),
+            pending.iter().find(|row| row.id() == &id),
         );
         comms.close_journal(&child);
-        assert!(!comms.deliver_note_to_running_child(&child, "[job x] late"));
-        assert!(comms.take_inbound(&child).is_empty());
+        assert!(
+            comms
+                .post_sealed_info(&child, &parent, &first, now, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2177,6 +3295,104 @@ mod tests {
     }
 
     #[test]
+    fn a_right_request_is_a_kind_of_its_own() {
+        for (kind, label) in [
+            (ParentMessageKind::Info, "info"),
+            (ParentMessageKind::Question, "question"),
+            (ParentMessageKind::RightRequest, "right_request"),
+        ] {
+            assert_eq!(kind.as_str(), label);
+            assert_eq!(ParentMessageKind::parse(Some(label)), Ok(kind));
+        }
+        let refused = ParentMessageKind::parse(Some("grant"));
+        assert!(refused.is_err_and(|message| {
+            ["\"info\"", "\"question\"", "\"right_request\""]
+                .iter()
+                .all(|label| message.contains(label))
+        }));
+    }
+
+    /// Die Bitte eines tieferen Orchestrators steht im Eingang der Wurzel,
+    /// nicht beim Orchestrator darüber, und bremst keine Info-Nachricht.
+    #[test]
+    fn a_right_request_of_a_deeper_orchestrator_reaches_the_root() -> TestResult {
+        let comms = ChildComms::default();
+        let (middle, root) = ids();
+        let deep = SessionId::new();
+        comms.open_journal(&middle, &root, "root-orchestrator", None);
+        comms.open_journal(&deep, &middle, "coding-orchestrator", None);
+        comms
+            .post_right_request(&deep, &root, "coding-orchestrator", "r-1", "Bitte shell")
+            .map_err(TestError::Unexpected)?;
+        assert!(!comms.has_parent_messages(&middle));
+
+        let records = comms.pending_results(&root);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].source(),
+            &BackgroundSource::ChildMessage {
+                child: deep.clone(),
+                question: false,
+            }
+        );
+        assert_eq!(
+            records[0].body(),
+            format!("[Rechteanfrage r-1 von coding-orchestrator ({deep})] Bitte shell")
+        );
+        let message = comms
+            .take_parent_messages(&root)
+            .pop()
+            .ok_or(TestError::Missing("die Bitte"))?;
+        assert_eq!(message.request_id.as_deref(), Some("r-1"));
+        assert_eq!(
+            message.display_line(),
+            "coding-orchestrator › Rechteanfrage: Bitte shell"
+        );
+        assert!(!comms.has_pending_question(&deep));
+        assert!(
+            comms
+                .post_info(
+                    &deep,
+                    &middle,
+                    "coding-orchestrator",
+                    "weiter",
+                    Instant::now()
+                )
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_root_inbox_refuses_a_right_request_and_keeps_its_mail() {
+        let comms = ChildComms::default();
+        let (child, root) = ids();
+        for _ in 0..PARENT_INBOX_MAX {
+            let sent = comms.post_info(&SessionId::new(), &root, "w", "alt", Instant::now());
+            assert!(sent.is_ok());
+        }
+        assert!(
+            comms
+                .post_right_request(&child, &root, "coding-orchestrator", "r-1", "neu")
+                .is_err()
+        );
+        let inbox = comms.take_parent_messages(&root);
+        assert_eq!(inbox.len(), PARENT_INBOX_MAX);
+        assert!(inbox.iter().all(|message| message.text == "alt"));
+    }
+
+    #[test]
+    fn a_session_without_a_parent_cannot_ask_for_a_right() {
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(crate::SessionManager::new(events))),
+            crate::ChildLimits::conservative(),
+        );
+        let refused = spawner.post_right_request(&SessionId::new(), "r-1", "Bitte");
+        assert!(refused.is_err_and(|error| error.message.contains("keinen Elternteil")));
+    }
+
+    #[test]
     fn info_to_a_running_orchestrator_parent_lands_in_its_mailbox() {
         let comms = ChildComms::default();
         let (orchestrator, root) = ids();
@@ -2195,9 +3411,10 @@ mod tests {
                 .is_ok()
         );
         assert!(comms.take_parent_messages(&root).is_empty());
-        let inbound = comms.take_inbound(&orchestrator);
+        assert!(comms.take_inbound(&orchestrator).is_empty());
+        let inbound = comms.pending_results(&orchestrator);
         assert_eq!(inbound.len(), 1);
-        assert!(inbound[0].contains("Tests grün"));
+        assert!(inbound[0].body().contains("Tests grün"));
         // Der Start des Enkels steht im Journal des Orchestrators.
         let journal = comms.journal(&orchestrator);
         assert!(journal.is_some_and(|journal| {
@@ -2317,5 +3534,316 @@ mod tests {
                 .is_none()
         );
         assert!(comms.journal_for(&parent, child.as_str()).is_some());
+    }
+
+    // ── Nachrichten an ein entferntes Kind ──
+
+    fn remote_child() -> (Arc<ChildComms>, SessionId, SessionId) {
+        let (child, parent) = ids();
+        let comms = Arc::new(ChildComms::default());
+        comms.open_journal(&child, &parent, "reviewer", None);
+        (comms, child, parent)
+    }
+
+    fn deliver(
+        comms: &Arc<ChildComms>,
+        child: &SessionId,
+        id: Option<&str>,
+        text: &str,
+    ) -> TestResult<Result<MessageReceipt, String>> {
+        comms
+            .deliver_to_remote_child(child, "uia", id, text)
+            .ok_or(TestError::Missing("entferntes Postfach"))
+    }
+
+    fn states(comms: &ChildComms, child: &SessionId) -> Vec<MessageState> {
+        comms
+            .remote_messages(child)
+            .iter()
+            .map(|receipt| receipt.state)
+            .collect()
+    }
+
+    fn wire(id: u32) -> TestResult<NonZeroU32> {
+        NonZeroU32::new(id).ok_or(TestError::Missing("Nachrichten-ID"))
+    }
+
+    #[test]
+    fn a_remote_child_refuses_messages_unless_its_worker_takes_them() -> TestResult {
+        let (comms, child, _parent) = remote_child();
+        assert!(
+            comms
+                .deliver_to_remote_child(&child, "uia", None, "x")
+                .is_none(),
+            "ein lokales Kind hat kein entferntes Postfach"
+        );
+        let run = RemoteMailbox::open(&child);
+        assert!(run.mailbox().is_starting());
+        let starting = deliver(&comms, &child, None, "x")?;
+        assert!(starting.is_err_and(|error| error.contains("noch nicht gestartet")));
+        run.mailbox().settle(false);
+        run.mailbox().settle(true);
+        let unsupported = deliver(&comms, &child, None, "x")?;
+        assert!(unsupported.is_err_and(|error| error.contains("worker_messages")));
+        assert!(run.mailbox().outbox().is_empty());
+        drop(run);
+        let closed = deliver(&comms, &child, None, "x")?;
+        assert!(closed.is_err_and(|error| error.starts_with("kein eigenes, laufendes Kind")));
+        assert!(comms.remote_messages(&child).is_empty());
+        assert_eq!(comms.pending_inbound(&child), 0);
+
+        // Ein neuer Lauf desselben Kindes beginnt wieder offen.
+        let next = RemoteMailbox::open(&child);
+        next.mailbox().settle(true);
+        assert!(deliver(&comms, &child, None, "x")?.is_ok());
+        assert_eq!(next.mailbox().outbox().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_messages_keep_their_order_and_the_local_limits() -> TestResult {
+        let (comms, child, _parent) = remote_child();
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(true);
+        for index in 0..MAILBOX_MAX_MESSAGES {
+            let receipt = deliver(&comms, &child, None, &format!("Hinweis {index}"))?
+                .map_err(TestError::Unexpected)?;
+            assert_eq!(receipt.delivery, MessageDelivery::Queued);
+            assert_eq!(receipt.state, MessageState::Queued);
+        }
+        let full = deliver(&comms, &child, None, "zu viel")?;
+        assert!(full.is_err_and(|error| error.contains("voll")));
+        let outbox = run.mailbox().outbox();
+        assert_eq!(outbox.len(), MAILBOX_MAX_MESSAGES);
+        assert_eq!(outbox[0].as_str(), "Hinweis 0");
+        assert_eq!(outbox[15].as_str(), "Hinweis 15");
+        // Eine übernommene Nachricht macht keinen Platz frei.
+        run.mailbox().note_stage(wire(1)?, MessageState::Admitted);
+        assert!(deliver(&comms, &child, None, "zu viel")?.is_err());
+        assert_eq!(run.mailbox().outbox().len(), MAILBOX_MAX_MESSAGES);
+        assert_eq!(comms.pending_inbound(&child), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_message_id_takes_effect_once_even_after_the_end() -> TestResult {
+        let (comms, child, _parent) = remote_child();
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(true);
+        for id in ["", " a", "a\nb", &"x".repeat(MESSAGE_ID_MAX_BYTES + 1)] {
+            assert!(deliver(&comms, &child, Some(id), "Text")?.is_err());
+        }
+        let first = deliver(&comms, &child, Some("m-1"), "Text")?.map_err(TestError::Unexpected)?;
+        assert_eq!(first.id, "m-1");
+        assert_eq!(
+            deliver(&comms, &child, Some("m-1"), "Text")?,
+            Ok(first.clone())
+        );
+        assert!(deliver(&comms, &child, Some("m-1"), "anderer Text")?.is_err());
+        assert_eq!(run.mailbox().outbox().len(), 1);
+        let steps = comms
+            .journal(&child)
+            .ok_or(TestError::Missing("Journal"))?
+            .steps();
+        assert_eq!(steps, 2, "eine Nachricht und ein Vermerk");
+        drop(run);
+        assert_eq!(
+            deliver(&comms, &child, Some("m-1"), "Text")?,
+            Ok(MessageReceipt {
+                state: MessageState::NotConsumed,
+                ..first
+            })
+        );
+        assert!(deliver(&comms, &child, Some("m-1"), "anderer Text")?.is_err());
+        assert!(deliver(&comms, &child, Some("m-2"), "Text")?.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn message_states_only_move_forward_and_end_honestly() -> TestResult {
+        let (comms, child, _parent) = remote_child();
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(true);
+        for text in ["eins", "zwei", "drei", "vier"] {
+            assert!(deliver(&comms, &child, None, text)?.is_ok());
+        }
+        let mailbox = run.mailbox();
+        mailbox.note_stage(wire(2)?, MessageState::Admitted);
+        mailbox.note_stage(wire(2)?, MessageState::Queued);
+        mailbox.note_stage(wire(3)?, MessageState::Delivered);
+        mailbox.note_stage(wire(3)?, MessageState::Admitted);
+        mailbox.note_stage(wire(4)?, MessageState::Consumed);
+        mailbox.note_stage(wire(5)?, MessageState::Admitted);
+        // Nur das Ende des Laufs setzt diese Stände.
+        mailbox.note_stage(wire(1)?, MessageState::NotConsumed);
+        mailbox.note_stage(wire(1)?, MessageState::Answered);
+        assert_eq!(
+            states(&comms, &child),
+            [
+                MessageState::Queued,
+                MessageState::Admitted,
+                MessageState::Delivered,
+                MessageState::Consumed,
+            ]
+        );
+        drop(run);
+        assert_eq!(
+            states(&comms, &child),
+            [
+                MessageState::NotConsumed,
+                MessageState::NotConsumed,
+                MessageState::Uncertain,
+                MessageState::Consumed,
+            ]
+        );
+        let journal = comms
+            .journal(&child)
+            .ok_or(TestError::Missing("Journal"))?
+            .render_full();
+        assert!(journal.contains("nicht verarbeitet"), "{journal}");
+        assert!(journal.contains("ungewiss"), "{journal}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_question_of_a_remote_child_is_answered_first() -> TestResult {
+        let (comms, child, parent) = remote_child();
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(false);
+        let (_id, receiver) = comms
+            .ask_parent(&child, &parent, "reviewer", "A oder B?")
+            .map_err(TestError::Unexpected)?;
+        let receipt =
+            deliver(&comms, &child, Some("antwort"), "B")?.map_err(TestError::Unexpected)?;
+        assert_eq!(receipt.delivery, MessageDelivery::AnsweredQuestion);
+        assert_eq!(receipt.state, MessageState::Answered);
+        assert_eq!(
+            receiver.await.map_err(|_| TestError::Missing("Antwort"))?,
+            "B"
+        );
+        assert!(run.mailbox().outbox().is_empty());
+        assert_eq!(deliver(&comms, &child, Some("antwort"), "B")?, Ok(receipt));
+        drop(run);
+        assert_eq!(states(&comms, &child), [MessageState::Answered]);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_journal_notes_unread_mail_once() -> TestResult {
+        let comms = ChildComms::default();
+        let (child, parent) = ids();
+        let note = "2 Nachricht(en) des Elternteils nicht mehr gelesen";
+        comms.open_journal(&child, &parent, "explorer", None);
+        assert!(comms.deliver_to_child(&child, "uia", "eins").is_ok());
+        assert!(comms.deliver_to_child(&child, "uia", "zwei").is_ok());
+        comms.close_journal(&child);
+        comms.close_journal(&child);
+        let journal = comms.journal(&child).ok_or(TestError::Missing("Journal"))?;
+        assert_eq!(journal.render_full().matches(note).count(), 1);
+
+        let (read, _) = ids();
+        comms.open_journal(&read, &parent, "explorer", None);
+        assert!(comms.deliver_to_child(&read, "uia", "eins").is_ok());
+        assert_eq!(comms.take_inbound(&read).len(), 1);
+        comms.close_journal(&read);
+        let journal = comms.journal(&read).ok_or(TestError::Missing("Journal"))?;
+        assert!(!journal.render_full().contains("nicht mehr gelesen"));
+        Ok(())
+    }
+
+    struct SilentBackend;
+
+    impl crate::child_backend::ChildBackend for SilentBackend {
+        fn run<'a>(
+            &'a self,
+            _: crate::child_backend::ChildRunSpec,
+            _: &'a dyn crate::child_backend::ChildIo,
+        ) -> crate::child_backend::ChildBackendFuture<'a> {
+            Box::pin(async {
+                crate::child_backend::ChildRunOutcome {
+                    status: crate::child_backend::ChildRunStatus::Completed,
+                    text: None,
+                    usage: Default::default(),
+                    continuation: None,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_child_without_a_mailbox_never_gets_unread_mail() -> TestResult {
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let local = ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(crate::SessionManager::new(events))),
+            crate::ChildLimits::conservative(),
+        );
+        let (child, parent) = ids();
+        assert_eq!(
+            local.deliver_to_own_child(&child, "uia", "x"),
+            Ok(MessageDelivery::Queued)
+        );
+        assert_eq!(local.child_comms().take_inbound(&child).len(), 1);
+
+        let spawner = local.with_child_backend(Arc::new(SilentBackend));
+        let comms = spawner.child_comms();
+        comms.open_journal(&child, &parent, "reviewer", None);
+        let refused = spawner.deliver_to_own_child(&child, "uia", "x");
+        assert!(refused.is_err_and(|error| error == BACKEND_WITHOUT_MAILBOX));
+        assert_eq!(comms.pending_inbound(&child), 0);
+        let (_id, receiver) = comms
+            .ask_parent(&child, &parent, "reviewer", "A oder B?")
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(
+            spawner.deliver_to_own_child(&child, "uia", "B"),
+            Ok(MessageDelivery::AnsweredQuestion)
+        );
+        assert_eq!(
+            receiver.await.map_err(|_| TestError::Missing("Antwort"))?,
+            "B"
+        );
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(true);
+        assert_eq!(
+            spawner.deliver_to_own_child(&child, "uia", "x"),
+            Ok(MessageDelivery::Queued)
+        );
+        assert_eq!(run.mailbox().outbox().len(), 1);
+        assert_eq!(comms.pending_inbound(&child), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_foreign_caller_gets_no_receipts_and_cannot_send() -> TestResult {
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let spawner = ManagedAgentSpawner::new(
+            Arc::new(Mutex::new(crate::SessionManager::new(events))),
+            crate::ChildLimits::conservative(),
+        );
+        let (child, parent) = ids();
+        let comms = spawner.child_comms();
+        comms.open_journal(&child, &parent, "reviewer", None);
+        let run = RemoteMailbox::open(&child);
+        run.mailbox().settle(true);
+        assert!(deliver(comms, &child, Some("m-1"), "Text")?.is_ok());
+        assert_eq!(
+            spawner
+                .remote_message_receipts(&parent, child.as_str())
+                .len(),
+            1
+        );
+        let foreign = SessionId::new();
+        assert!(
+            spawner
+                .remote_message_receipts(&foreign, child.as_str())
+                .is_empty()
+        );
+        let refused =
+            spawner.send_identified_message_to_child(&foreign, child.as_str(), "m-2", "Text");
+        assert!(
+            refused
+                .is_err_and(|error| { error.message.starts_with("kein eigenes, laufendes Kind") })
+        );
+        assert_eq!(run.mailbox().outbox().len(), 1);
+        Ok(())
     }
 }

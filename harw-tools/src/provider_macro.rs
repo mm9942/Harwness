@@ -117,6 +117,8 @@ pub mod __private {
         const ACTIVITY: ::core::option::Option<crate::ActivityDescriptor> = None;
         /// No skill binding.
         const SKILL: ::core::option::Option<&'static str> = None;
+        /// No separately authored model help for legacy handwritten tools.
+        const MODEL_DESCRIPTION: ::core::option::Option<&'static str> = None;
     }
 
     impl<T: ?Sized> ToolMetadataFallback for T {}
@@ -233,7 +235,8 @@ macro_rules! __harw_permission_of {
 /// - `impl Default for T` und `impl `[`crate::ToolExecutor`]` for T`.
 ///
 /// Optional sind `T::ACTIVITY: Option<`[`crate::ActivityDescriptor`]`>` und
-/// `T::SKILL: Option<&'static str>`; fehlen sie (handgeschriebene Tool-Typen),
+/// `T::SKILL: Option<&'static str>` and `T::MODEL_DESCRIPTION: Option<&'static str>`;
+/// fehlen sie (handgeschriebene Tool-Typen),
 /// steht `None` in `TOOL_ACTIVITIES`/`TOOL_SKILLS`.
 ///
 /// Genau diese Menge erzeugt `#[harw_macros::tool]`. Generiert werden
@@ -368,6 +371,23 @@ macro_rules! tool_provider_core {
             #[must_use]
             pub fn tool_specs() -> ::std::vec::Vec<$crate::ToolSpec> {
                 ::std::vec![ $( <$tool>::spec() ),+ ]
+            }
+
+            /// Authored model help for one known tool; unknown/legacy types keep full help.
+            #[must_use]
+            pub fn tool_model_spec(name: &str) -> ::core::option::Option<$crate::ToolSpec> {
+                #[allow(unused_imports)]
+                use $crate::provider_macro::__private::ToolMetadataFallback as _;
+                $(
+                    if name == <$tool>::NAME {
+                        let help = <$tool>::MODEL_DESCRIPTION?;
+                        let mut spec = <$tool>::spec();
+                        let $crate::ToolSpec::Function(function) = &mut spec;
+                        function.description = ::std::string::ToString::to_string(help);
+                        return ::core::option::Option::Some(spec);
+                    }
+                )+
+                ::core::option::Option::None
             }
 
             /// Löst einen Tool-Namen in einen Executor auf; `None` für
@@ -534,6 +554,23 @@ macro_rules! tool_provider_core {
                 ::std::vec![ $( <$tool>::spec() ),+ ]
             }
 
+            /// Authored model help for one known tool; unknown/legacy types keep full help.
+            #[must_use]
+            pub fn tool_model_spec(name: &str) -> ::core::option::Option<$crate::ToolSpec> {
+                #[allow(unused_imports)]
+                use $crate::provider_macro::__private::ToolMetadataFallback as _;
+                $(
+                    if name == <$tool>::NAME {
+                        let help = <$tool>::MODEL_DESCRIPTION?;
+                        let mut spec = <$tool>::spec();
+                        let $crate::ToolSpec::Function(function) = &mut spec;
+                        function.description = ::std::string::ToString::to_string(help);
+                        return ::core::option::Option::Some(spec);
+                    }
+                )+
+                ::core::option::Option::None
+            }
+
             /// Löst einen Tool-Namen in einen Executor auf.
             ///
             /// Liefert `None` für unbekannte Namen — der Aufrufer muss den Fall
@@ -648,6 +685,10 @@ macro_rules! tool_provider {
                 <$provider>::tool_specs()
             }
 
+            fn model_tool_spec(&self, name: &$crate::ToolName) -> ::core::option::Option<$crate::ToolSpec> {
+                <$provider>::tool_model_spec(name.as_str())
+            }
+
             fn executor(
                 &self,
                 name: &$crate::ToolName,
@@ -722,6 +763,10 @@ macro_rules! tool_provider {
                 <$provider>::tool_specs()
             }
 
+            fn model_tool_spec(&self, name: &$crate::ToolName) -> ::core::option::Option<$crate::ToolSpec> {
+                <$provider>::tool_model_spec(name.as_str())
+            }
+
             fn executor(
                 &self,
                 name: &$crate::ToolName,
@@ -778,6 +823,7 @@ mod tests {
         // Unguarded-Tool haben diese Consts nicht (Rückfall auf `None`).
         const ACTIVITY: Option<ActivityDescriptor> = Some(ALPHA_ACTIVITY);
         const SKILL: Option<&'static str> = Some("alpha-tools");
+        const MODEL_DESCRIPTION: Option<&'static str> = Some("Read a value.");
 
         fn spec() -> ToolSpec {
             dummy_spec(Self::NAME, "reads something")
@@ -851,6 +897,33 @@ mod tests {
     crate::tool_provider_core! {
         /// Zweiter Provider, der ein Tool ohne Berechtigung enthält.
         struct MixedToolProvider { AlphaTool, UnguardedTool }
+    }
+
+    /// Die Kurzbeschreibung für das Modell lässt die vollständige Spezifikation unverändert.
+    #[test]
+    fn test_tool_provider_core_model_help_is_specific_to_each_declared_tool() {
+        let brief = dummy_spec(AlphaTool::NAME, "Read a value.");
+        assert_eq!(
+            TestToolProvider::tool_model_spec(AlphaTool::NAME),
+            Some(brief.clone())
+        );
+        assert_eq!(
+            MixedToolProvider::tool_model_spec(AlphaTool::NAME),
+            Some(brief)
+        );
+        assert_eq!(TestToolProvider::tool_model_spec(BetaTool::NAME), None);
+        assert_eq!(
+            MixedToolProvider::tool_model_spec(UnguardedTool::NAME),
+            None
+        );
+        assert_eq!(TestToolProvider::tool_model_spec("test.missing"), None);
+        assert_eq!(
+            TestToolProvider::tool_specs(),
+            vec![
+                dummy_spec(AlphaTool::NAME, "reads something"),
+                BetaTool::spec()
+            ]
+        );
     }
 
     /// Die Namensliste folgt der Deklarationsreihenfolge.
@@ -1055,6 +1128,7 @@ mod tests {
         const NAME: &'static str = "test.stateful";
         const PARALLEL_SAFE: bool = true;
         const PERMISSION: Option<Permission> = Some(Permission::ReadWorkspace);
+        const MODEL_DESCRIPTION: Option<&'static str> = Some("Read the counter.");
 
         fn new(state: &Counter) -> Self {
             Self { label: state.label }
@@ -1091,6 +1165,12 @@ mod tests {
         let provider = StatefulProvider::new(Counter { label: "gamma" });
 
         assert_eq!(provider.state(), &Counter { label: "gamma" });
+        assert_eq!(
+            StatefulProvider::tool_model_spec(StatefulTool::NAME),
+            Some(dummy_spec(StatefulTool::NAME, "Read the counter."))
+        );
+        assert_eq!(StatefulProvider::tool_model_spec(BetaTool::NAME), None);
+        assert_eq!(StatefulProvider::tool_model_spec(AlphaTool::NAME), None);
         assert_eq!(
             StatefulProvider::TOOL_NAMES,
             &["test.stateful", "test.beta"]

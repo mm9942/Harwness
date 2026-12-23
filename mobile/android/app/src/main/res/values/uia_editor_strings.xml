@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_editor_export">Export</string>
+    <string name="uia_editor_import">Import from file</string>
+    <string name="uia_editor_export_title">Export this UI agent</string>
+    <string name="uia_editor_export_note">The file contains the name and the persona. It never contains chats, memories, keys, devices, models or permissions. Line breaks in the self-description become spaces.</string>
+    <string name="uia_editor_export_omitted">Not included in the file</string>
+    <string name="uia_editor_export_save">Choose where to save</string>
+    <string name="uia_editor_export_saved">The file was saved.</string>
+    <string name="uia_editor_import_title">Import a UI agent</string>
+    <string name="uia_editor_import_note">This creates a new UI agent that is not active. It gets the standard tools of this device, and learning proposals are off.</string>
+    <string name="uia_editor_import_values">Taken over</string>
+    <string name="uia_editor_import_omitted">Not taken over</string>
+    <string name="uia_editor_import_confirm">Create UI agent</string>
+    <string name="uia_editor_digest">Checksum: %1$s</string>
+    <string name="uia_editor_changes">Changes</string>
+    <string name="uia_editor_no_changes">No changes.</string>
+    <string name="uia_editor_full_text">Full text</string>
+    <string name="uia_editor_not_stated">Standard or not stated</string>
+    <string name="uia_editor_on">On</string>
+    <string name="uia_editor_off">Off</string>
+    <string name="uia_editor_before">Before: %1$s</string>
+    <string name="uia_editor_after">After: %1$s</string>
+    <string name="uia_editor_close">Close</string>
+    <string name="uia_editor_field_name">Name</string>
+    <string name="uia_editor_field_identity">Self-description</string>
+    <string name="uia_editor_field_personality">Personality text</string>
+    <string name="uia_editor_field_user_name">Form of address for you</string>
+    <string name="uia_editor_field_context">Context about you</string>
+    <string name="uia_editor_field_reflection">Learning rules per field</string>
+    <string name="uia_editor_field_by_language">Forms of address per language</string>
+    <string name="uia_editor_field_initiative">Initiative</string>
+    <string name="uia_editor_field_working_style">Working style</string>
+    <string name="uia_editor_field_anniversary">Anniversary wish</string>
+    <string name="uia_editor_error_unavailable">Export and import are not available in this app version.</string>
+    <string name="uia_editor_error_not_exportable">This UI agent cannot be exported because its definition was not created with this form or inherits persona details.</string>
+    <string name="uia_editor_error_missing">This UI agent no longer exists or is not unique.</string>
+    <string name="uia_editor_error_too_large">The file is too large.</string>
+    <string name="uia_editor_error_unsupported">This is not a supported persona file, or it contains unknown entries. Nothing was imported.</string>
+    <string name="uia_editor_error_invalid">The persona contains values that cannot be used here. Nothing was changed.</string>
+    <string name="uia_editor_error_name">Enter a name with up to 60 characters.</string>
+    <string name="uia_editor_error_changed">The content changed in the meantime. Start again.</string>
+    <string name="uia_editor_error_storage">The file or the UI agent could not be read or saved, or there are already too many UI agents.</string>
+</resources>

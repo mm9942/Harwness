@@ -3,32 +3,41 @@
 //! One JSON file per hosted session under `<state_dir>/hosted-sessions/`,
 //! written atomically with mode `0600` into a `0700` directory. The same
 //! directory holds the `epoch` file: a decimal counter the host bumps once per
-//! start, so records carry the epoch of the host that last owned them.
+//! start, so records carry the epoch of the host that last owned them. A
+//! session whose user set limits has a second file, `<id>.limits`.
 //!
 //! Session ids become file names, so every id is checked against a strict
 //! charset before it touches the filesystem (no separators, no leading dot).
 
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::num::NonZeroU64;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 use harw_protocol::HostedState;
 use harw_types::{
-    ApprovalActor, AuthStrength, DeviceId, IngressSurface, PermissionTier, PrincipalKind,
+    ApprovalActor, AuthStrength, DeviceId, IngressSurface, NodeId, PermissionTier, PrincipalKind,
     SessionId, TenantId, TrustZone,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::driver::SessionLimits;
 use crate::error::HostError;
 
 /// Name of the directory below the state dir that holds the records.
 const DIR_NAME: &str = "hosted-sessions";
 /// Name of the host epoch counter file inside the record directory.
 const EPOCH_FILE: &str = "epoch";
+const EPOCH_LOCK: &str = ".epoch.lock";
 /// File extension of a record file.
 const RECORD_EXT: &str = "json";
+/// File extension of the user's limits; never [`RECORD_EXT`], or
+/// [`RecordStore::list`] would read them as a record.
+const LIMITS_EXT: &str = "limits";
+const LIMITS_VERSION: u32 = 1;
+const MAX_LIMITS_FILE_BYTES: u64 = 4 * 1024;
 /// Longest session id accepted as a file name.
 const MAX_ID_LEN: usize = 128;
 /// This opt-in metadata-only observation refuses oversized legacy rows.
@@ -134,6 +143,10 @@ pub struct HostedSessionRecord {
     /// explicitly (`SessionHost::bind_tool_agent`), each with its delegates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_agents: Vec<String>,
+    /// Agent definition chosen for the session (`None`: the host default). It
+    /// gives no rights; tier and creator authority stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -253,6 +266,15 @@ impl ArchivePublicationIntent {
     }
 }
 
+/// Content of a `<id>.limits` file.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsFile {
+    v: u32,
+    session_id: SessionId,
+    limits: SessionLimits,
+}
+
 /// File-backed store of [`HostedSessionRecord`]s.
 #[derive(Clone, Debug)]
 pub struct RecordStore {
@@ -280,7 +302,9 @@ impl RecordStore {
         match std::fs::symlink_metadata(self.record_path(id)?) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
-            Ok(_) => Err(HostError::Denied("isolated writer record already exists".into())),
+            Ok(_) => Err(HostError::Denied(
+                "isolated writer record already exists".into(),
+            )),
         }
     }
 
@@ -331,6 +355,62 @@ impl RecordStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Write the user's limits of a session atomically and privately.
+    pub fn save_limits(&self, id: &SessionId, limits: &SessionLimits) -> Result<(), HostError> {
+        let path = self.limits_path(id)?;
+        self.ensure_root()?;
+        let bytes = serde_json::to_vec_pretty(&LimitsFile {
+            v: LIMITS_VERSION,
+            session_id: id.clone(),
+            limits: *limits,
+        })
+        .map_err(|error| HostError::Storage(format!("encode session limits: {error}")))?;
+        harw_fsutil::write_atomic(&path, &bytes, harw_fsutil::AtomicWriteOptions::private())?;
+        Ok(())
+    }
+
+    /// The user's limits of a session; `Ok(None)` when none were set.
+    ///
+    /// # Errors
+    /// [`HostError::Storage`] for anything that is not a valid limits file of
+    /// exactly this session. The text never contains file content.
+    pub fn load_limits(&self, id: &SessionId) -> Result<Option<SessionLimits>, HostError> {
+        let path = self.limits_path(id)?;
+        let damaged = || HostError::Storage("session limits file is damaged".into());
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(damaged()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let file = harw_fsutil::open_nofollow(&path, harw_fsutil::OpenMode::read_only())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LIMITS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_LIMITS_FILE_BYTES {
+            return Err(damaged());
+        }
+        let file: LimitsFile = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+        if file.v != LIMITS_VERSION || file.session_id != *id || file.limits.check().is_err() {
+            return Err(damaged());
+        }
+        Ok(Some(file.limits))
+    }
+
+    /// Remove the user's limits of a session. A missing file is benign.
+    pub fn remove_limits(&self, id: &SessionId) -> Result<(), HostError> {
+        match std::fs::remove_file(self.limits_path(id)?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn limits_path(&self, id: &SessionId) -> Result<PathBuf, HostError> {
+        validate_file_id(id.as_str())?;
+        Ok(self.root.join(format!("{}.{LIMITS_EXT}", id.as_str())))
     }
 
     pub(crate) fn reserve_archive_publication(
@@ -433,25 +513,32 @@ impl RecordStore {
         &self,
         id: &SessionId,
     ) -> Result<Option<HostedSessionRecord>, HostError> {
+        validate_file_id(id.as_str())?;
+        let dir = match self.epoch_directory() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        self.load_for_owner_observation_at(&dir, id)
+    }
+
+    fn load_for_owner_observation_at(
+        &self,
+        dir: &File,
+        id: &SessionId,
+    ) -> Result<Option<HostedSessionRecord>, HostError> {
         use harw_fsutil::{
-            OpenMode, ensure_owned_directory, ensure_private_regular, entry_type_at,
-            open_beneath, open_dir_nofollow, same_file_at,
+            OpenMode, ensure_private_regular, entry_type_at, open_beneath, same_file_at,
         };
 
         let record_path = self.record_path(id)?;
         let intent_path = self.archive_intent_path(id)?;
-        let record = record_path.file_name().ok_or_else(|| {
-            HostError::Storage("owner observation record has no filename".into())
-        })?;
-        let intent = intent_path.file_name().ok_or_else(|| {
-            HostError::Storage("owner observation intent has no filename".into())
-        })?;
-        let dir = match open_dir_nofollow(&self.root) {
-            Ok(fd) => File::from(fd),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        ensure_owned_directory(&dir)?;
+        let record = record_path
+            .file_name()
+            .ok_or_else(|| HostError::Storage("owner observation record has no filename".into()))?;
+        let intent = intent_path
+            .file_name()
+            .ok_or_else(|| HostError::Storage("owner observation intent has no filename".into()))?;
         let file = match open_beneath(dir.as_fd(), Path::new(record), OpenMode::read_only()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -462,7 +549,9 @@ impl RecordStore {
             return Ok(None);
         }
         let mut bytes = Vec::new();
-        (&file).take(MAX_OWNER_OBSERVATION_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        (&file)
+            .take(MAX_OWNER_OBSERVATION_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_OWNER_OBSERVATION_RECORD_BYTES
             || entry_type_at(dir.as_fd(), Path::new(intent))?.is_some()
             || !same_file_at(dir.as_fd(), Path::new(record), &file)?
@@ -471,6 +560,113 @@ impl RecordStore {
         }
         let row = decode(&bytes, &record_path)?;
         Ok((row.session_id == *id).then_some(row))
+    }
+
+    /// Read the current durable epoch of one selected existing creator-bound session.
+    ///
+    /// For local provisioning only. The caller must fence the existing writer
+    /// and exclude gateway startup through the provisioning operation, and must
+    /// independently resolve the supplied device and key from current enrollment.
+    /// The inputs are local record constraints and confer no live authority.
+    /// Returns only the existing epoch, without reading the session transcript.
+    ///
+    /// # Errors
+    /// Refuses missing, stale, terminal, ambiguous or differently bound records.
+    pub fn owner_provisioning_epoch(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        device: &DeviceId,
+        node: &NodeId,
+        key_fingerprint: [u8; 32],
+    ) -> Result<NonZeroU64, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use harw_fsutil::{entry_type_at, same_file_at};
+
+        let unavailable =
+            || HostError::Denied("selected owner provisioning scope is unavailable".into());
+        if key_fingerprint == [0; 32] {
+            return Err(unavailable());
+        }
+        let dir = self.epoch_directory()?;
+        let lock_name = Path::new(EPOCH_LOCK);
+        let lock = match Self::lock_epoch(&dir, false, |file| {
+            file.try_lock().map_err(io::Error::other)
+        }) {
+            Ok(lock) => Some(lock),
+            // Legacy stores have no lock file until the next normal start.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let epoch = Self::epoch_at(&dir)?
+            .and_then(NonZeroU64::new)
+            .ok_or_else(unavailable)?;
+        let record = self
+            .load_for_owner_observation_at(&dir, session)?
+            .ok_or_else(unavailable)?;
+        let request = record.creator_execution.as_ref().ok_or_else(unavailable)?;
+        let principal = format!("device:{}", device.as_str());
+        let binding = CreatorExecutionBinding {
+            kind: PrincipalKind::Human,
+            surface: IngressSurface::Gateway,
+            device: Some(device.clone()),
+            authenticated_node: Some(node.clone()),
+            authenticated_key_fingerprint: Some(key_fingerprint),
+            zone: TrustZone::Remote,
+            strength: AuthStrength::MutualTls,
+        };
+        if record.host_epoch != epoch.get()
+            || record.tenant.as_ref() != Some(tenant)
+            || record.state.is_terminal()
+            || record.owner_agent.is_some()
+            || record.owner_principal != principal
+            || request.approval_actor != (ApprovalActor::Operator { id: principal })
+            || request.binding.as_ref() != Some(&binding)
+        {
+            return Err(unavailable());
+        }
+
+        let lock_is_current = match lock.as_ref() {
+            Some(lock) => same_file_at(dir.as_fd(), lock_name, lock)?,
+            None => entry_type_at(dir.as_fd(), lock_name)?.is_none(),
+        };
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if !lock_is_current
+            || (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(epoch.get())
+        {
+            return Err(unavailable());
+        }
+        Ok(epoch)
+    }
+
+    /// Run one maintenance operation while a competing host startup is excluded.
+    /// The caller still needs to stop the previous owner and verify live membership.
+    /// A legacy store receives the same private epoch lock used by normal startup.
+    ///
+    /// # Errors
+    /// Refuses lock contention, a replaced store directory, or a stale epoch.
+    pub fn with_owner_provisioning_epoch<T>(
+        &self,
+        expected: NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, |file| file.try_lock().map_err(io::Error::other))?;
+        let original = dir.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir)? != Some(expected.get())
+        {
+            return Err(HostError::Denied(
+                "selected owner provisioning epoch changed".into(),
+            ));
+        }
+        Ok(effect())
     }
 
     /// Every readable record, sorted by `created_at`, then id. A missing
@@ -537,29 +733,219 @@ impl RecordStore {
     /// Bump the persistent host epoch and return the new value (first call on
     /// a fresh store returns 1).
     pub fn next_epoch(&self) -> Result<u64, HostError> {
-        let path = self.root.join(EPOCH_FILE);
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text.trim().parse::<u64>().map_err(|error| {
-                HostError::Storage(format!("{}: corrupt epoch: {error}", path.display()))
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| HostError::Storage(format!("{}: epoch overflow", path.display())))?;
         self.ensure_root()?;
-        harw_fsutil::write_atomic(
-            &path,
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, File::lock)?;
+        let next = Self::epoch_at(&dir)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| HostError::Storage("host epoch overflow".into()))?;
+        match harw_fsutil::write_atomic_at_with_outcome(
+            dir.as_fd(),
+            std::ffi::OsStr::new(EPOCH_FILE),
             format!("{next}\n").as_bytes(),
             harw_fsutil::AtomicWriteOptions::private(),
+        )? {
+            harw_fsutil::AtomicWriteOutcome::Committed => Ok(next),
+            harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) => Err(error.into()),
+        }
+    }
+
+    /// Raise the durable host epoch to at least `minimum`. It never goes down.
+    /// A gateway that runs under an older epoch loses its authority.
+    ///
+    /// # Errors
+    /// Returns storage errors for an unavailable or invalid counter.
+    pub fn advance_epoch_to(&self, minimum: NonZeroU64) -> Result<NonZeroU64, HostError> {
+        self.ensure_root()?;
+        let dir = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&dir, true, File::lock)?;
+        if let Some(current) = Self::epoch_at(&dir)?
+            .and_then(NonZeroU64::new)
+            .filter(|current| *current >= minimum)
+        {
+            return Ok(current);
+        }
+        match harw_fsutil::write_atomic_at_with_outcome(
+            dir.as_fd(),
+            std::ffi::OsStr::new(EPOCH_FILE),
+            format!("{minimum}\n").as_bytes(),
+            harw_fsutil::AtomicWriteOptions::private(),
+        )? {
+            harw_fsutil::AtomicWriteOutcome::Committed => Ok(minimum),
+            harw_fsutil::AtomicWriteOutcome::DurabilityUncertain(error) => Err(error.into()),
+        }
+    }
+
+    /// Read the last durable host epoch under its existing lock. This counter
+    /// is a reference for a subsequent authenticated handshake.
+    ///
+    /// # Errors
+    /// Returns storage errors for a missing, replaced or unavailable counter.
+    pub fn durable_epoch(&self) -> Result<NonZeroU64, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let directory = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&directory, false, |file| {
+            file.try_lock_shared().map_err(io::Error::other)
+        })?;
+        let pinned = directory.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(HostError::Storage("host epoch directory changed".into()));
+        }
+        Self::epoch_at(&directory)?
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))
+    }
+
+    /// Read and hold the current durable epoch under one shared acquisition.
+    /// Use only with independently admitted local operations that are allowed
+    /// to revalidate across epochs, never to refresh an exact-epoch handle.
+    ///
+    /// # Errors
+    /// Returns storage errors for a missing, replaced or invalid epoch.
+    /// Returns `Ok(None)` only if an epoch writer holds the lock.
+    pub fn try_with_current_durable_epoch<T>(
+        &self,
+        effect: impl FnOnce(NonZeroU64) -> T,
+    ) -> Result<Option<T>, HostError> {
+        use std::{fs::TryLockError, os::unix::fs::MetadataExt as _};
+
+        let directory = self.epoch_directory()?;
+        let mut contended = false;
+        let lock = Self::lock_epoch(&directory, false, |file| match file.try_lock_shared() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                contended = true;
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        });
+        let _lock = match lock {
+            Ok(lock) => lock,
+            Err(_) if contended => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let pinned = directory.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(HostError::Storage("host epoch directory changed".into()));
+        }
+        let epoch = Self::epoch_at(&directory)?
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))?;
+        Ok(Some(effect(epoch)))
+    }
+
+    pub(crate) fn is_current_epoch(&self, expected: u64) -> bool {
+        self.epoch_directory()
+            .and_then(|dir| Self::epoch_at(&dir))
+            .is_ok_and(|epoch| epoch == Some(expected))
+    }
+
+    /// Run one short local operation while the exact durable owner epoch is
+    /// held against a competing startup. Callers must separately authenticate
+    /// the owner and hold current operation-specific policy. This is not a
+    /// listener, membership, or device grant.
+    pub fn with_current_epoch<T>(&self, expected: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        self.with_epoch_lock(
+            expected,
+            |file| file.try_lock().map_err(io::Error::other),
+            effect,
+        )
+    }
+
+    /// Keep the exact epoch stable while independently serialized operations
+    /// share it. The epoch advance and exclusive owner effects still exclude
+    /// this callback. It grants no caller or resource authority.
+    pub fn with_stable_epoch<T>(&self, expected: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        self.with_epoch_lock(
+            expected,
+            |file| file.try_lock_shared().map_err(io::Error::other),
+            effect,
+        )
+    }
+
+    fn with_epoch_lock<T>(
+        &self,
+        expected: u64,
+        acquire: impl FnOnce(&File) -> io::Result<()>,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if expected == 0 {
+            return None;
+        }
+        let dir = self.epoch_directory().ok()?;
+        let _lock = Self::lock_epoch(&dir, false, acquire).ok()?;
+        let pinned = dir.metadata().ok()?;
+        let current = self.epoch_directory().ok()?.metadata().ok()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir).ok().flatten() != Some(expected)
+        {
+            return None;
+        }
+        Some(effect())
+    }
+
+    fn epoch_directory(&self) -> std::io::Result<File> {
+        let dir = File::from(harw_fsutil::open_dir_nofollow(&self.root)?);
+        harw_fsutil::ensure_owned_directory(&dir)?;
+        Ok(dir)
+    }
+
+    fn lock_epoch(
+        dir: &File,
+        starting: bool,
+        lock: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<File> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let name = Path::new(EPOCH_LOCK);
+        let file = harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode {
+                create: starting,
+                ..harw_fsutil::OpenMode::read_write()
+            },
         )?;
-        Ok(next)
+        harw_fsutil::ensure_private_regular(&file)?;
+        lock(&file)?;
+        if file.metadata()?.nlink() != 1 || !harw_fsutil::same_file_at(dir.as_fd(), name, &file)? {
+            return Err(io::Error::other("host epoch lock changed"));
+        }
+        Ok(file)
+    }
+
+    fn epoch_at(dir: &File) -> std::io::Result<Option<u64>> {
+        let name = Path::new(EPOCH_FILE);
+        let file = match harw_fsutil::open_beneath(
+            dir.as_fd(),
+            name,
+            harw_fsutil::OpenMode::read_only(),
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        harw_fsutil::ensure_private_regular(&file)?;
+        let mut text = String::new();
+        file.take(32).read_to_string(&mut text)?;
+        if text.len() >= 32 {
+            return Err(io::Error::other("invalid host epoch length"));
+        }
+        text.trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| io::Error::other("invalid host epoch"))
     }
 
     /// Restart recovery (PL-65 §2.2 "Reclaim and restart recovery"): no turn
-    /// survives a host restart, so every `Running` or `Queued` session becomes
-    /// `Interrupted`, and every record is claimed for `epoch`. Returns the
+    /// survives a host restart, so running, queued and approval-blocked turns
+    /// become `Interrupted`, and every record is claimed for `epoch`. Returns the
     /// ids that were interrupted.
     pub fn recover_after_restart(&self, epoch: u64) -> Result<Vec<SessionId>, HostError> {
         let mut interrupted = Vec::new();
@@ -567,7 +953,7 @@ impl RecordStore {
             let mut changed = false;
             if matches!(
                 record.state,
-                HostedState::Running | HostedState::Queued { .. }
+                HostedState::Running | HostedState::Queued { .. } | HostedState::WaitingForApproval
             ) {
                 record.state = HostedState::Interrupted;
                 interrupted.push(record.session_id.clone());
@@ -659,6 +1045,7 @@ mod tests {
             generation: 1,
             owner_agent: None,
             tool_agents: Vec::new(),
+            agent: None,
         })
     }
 
@@ -812,6 +1199,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_agent_is_kept_and_a_record_without_one_keeps_its_shape() -> TestResult {
+        let plain = record("s-8", HostedState::Idle, 100)?;
+        let json = serde_json::to_value(&plain)?;
+        assert!(json.get("agent").is_none());
+        assert_eq!(serde_json::from_value::<HostedSessionRecord>(json)?, plain);
+        let mut chosen = plain;
+        chosen.agent = Some("root-orchestrator".into());
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        store.save(&chosen)?;
+        assert_eq!(store.load(&chosen.session_id)?, Some(chosen));
+        Ok(())
+    }
+
+    #[test]
     fn records_without_tool_agents_keep_their_shape_and_admit_no_agent() -> TestResult {
         let plain = record("s-9", HostedState::Idle, 100)?;
         let json = serde_json::to_value(&plain)?;
@@ -829,6 +1231,80 @@ mod tests {
         assert!(!owned.admits_tool_agent(&["agent:uia-b".to_owned()]));
         let decoded: HostedSessionRecord = serde_json::from_value(serde_json::to_value(&owned)?)?;
         assert_eq!(decoded, owned);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_provisioning_requires_exact_creator_at_current_legacy_epoch() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let tenant = TenantId::try_from_str("tenant")?;
+        let device = DeviceId::try_from_str("phone")?;
+        let node = NodeId::try_from_str("node")?;
+        let key = [7; 32];
+        let mut row = record("session", HostedState::Idle, 100)?;
+        row.tenant = Some(tenant.clone());
+        row.owner_principal = "device:phone".into();
+        row.host_epoch = 42;
+        row.creator_execution = Some(CreatorExecutionRequest {
+            binding: Some(CreatorExecutionBinding {
+                kind: PrincipalKind::Human,
+                surface: IngressSurface::Gateway,
+                device: Some(device.clone()),
+                authenticated_node: Some(node.clone()),
+                authenticated_key_fingerprint: Some(key),
+                zone: TrustZone::Remote,
+                strength: AuthStrength::MutualTls,
+            }),
+            maximum_tier: PermissionTier::Operator,
+            approval_actor: ApprovalActor::Operator {
+                id: "device:phone".into(),
+            },
+        });
+        let check =
+            |key| store.owner_provisioning_epoch(&row.session_id, &tenant, &device, &node, key);
+        store.save(&row)?;
+        harw_fsutil::write_atomic(
+            &store.root().join(EPOCH_FILE),
+            b"42\n",
+            harw_fsutil::AtomicWriteOptions::private(),
+        )?;
+        assert_eq!(check(key)?.get(), 42);
+        assert!(!store.root().join(EPOCH_LOCK).exists());
+        assert!(check([8; 32]).is_err());
+        let epoch = check(key)?;
+        store.with_owner_provisioning_epoch(epoch, || {
+            let competing_store = RecordStore::new(dir.path());
+            let competing_dir = competing_store.epoch_directory()?;
+            assert!(
+                RecordStore::lock_epoch(&competing_dir, true, |file| {
+                    file.try_lock().map_err(io::Error::other)
+                })
+                .is_err()
+            );
+            Ok::<_, io::Error>(())
+        })??;
+        assert_eq!(check(key)?, epoch);
+
+        let mut wrong_actor = row.clone();
+        let request = wrong_actor
+            .creator_execution
+            .as_mut()
+            .ok_or("test fixture lacks approval actor")?;
+        request.approval_actor = ApprovalActor::Operator {
+            id: "device:other".into(),
+        };
+        store.save(&wrong_actor)?;
+        assert!(check(key).is_err());
+
+        assert_eq!(store.next_epoch()?, 43);
+        assert!(store.with_owner_provisioning_epoch(epoch, || ()).is_err());
+        store.save(&row)?;
+        assert!(check(key).is_err());
+        row.host_epoch = 43;
+        row.state = HostedState::Closed;
+        store.save(&row)?;
+        assert!(check(key).is_err());
         Ok(())
     }
 
@@ -918,6 +1394,57 @@ mod tests {
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 1);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 2);
         assert_eq!(RecordStore::new(dir.path()).next_epoch()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_epoch_only_rises() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let seven = NonZeroU64::new(7).ok_or("epoch")?;
+        assert_eq!(store.advance_epoch_to(seven)?, seven);
+        assert_eq!(store.advance_epoch_to(NonZeroU64::MIN)?, seven);
+        assert_eq!(store.next_epoch()?, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_effects_share_the_epoch_lock_and_expire_on_restart() -> TestResult {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = RecordStore::new(root);
+        let epoch = store.next_epoch()?;
+        let timeout = Duration::from_secs(5);
+
+        thread::scope(|threads| -> TestResult {
+            let (entered, entered_rx) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let holder = threads.spawn(move || {
+                RecordStore::new(root).with_current_epoch(epoch, || {
+                    entered.send(()).is_ok() && release_rx.recv_timeout(timeout * 2).is_ok()
+                })
+            });
+            entered_rx.recv_timeout(timeout)?;
+
+            let (finished, finished_rx) = mpsc::channel();
+            threads.spawn(move || {
+                let effect = RecordStore::new(root).with_current_epoch(epoch, || ());
+                let _ = finished.send(effect);
+            });
+            let competing_effect = finished_rx.recv_timeout(timeout);
+            let _ = release.send(());
+            assert_eq!(holder.join().expect("owner effect thread"), Some(true));
+            assert_eq!(competing_effect?, None);
+            Ok(())
+        })?;
+
+        let next = RecordStore::new(root).next_epoch()?;
+        assert_eq!(next, epoch + 1);
+        assert!(!store.is_current_epoch(epoch));
+        assert_eq!(store.with_current_epoch(epoch, || ()), None);
+        assert_eq!(store.with_current_epoch(next, || ()), Some(()));
         Ok(())
     }
 
@@ -1046,6 +1573,73 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_round_trip_beside_the_record() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let rec = record("limits", HostedState::Idle, 1)?;
+        let id = &rec.session_id;
+        assert_eq!(store.load_limits(id)?, None);
+        store.remove_limits(id)?;
+        store.save(&rec)?;
+        let limits = SessionLimits {
+            turn_rounds: Some(5),
+            compact_percent: Some(40),
+            ..SessionLimits::default()
+        };
+        store.save_limits(id, &limits)?;
+        let reopened = RecordStore::new(dir.path());
+        assert_eq!(reopened.load_limits(id)?, Some(limits));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.limits_path(id)?)?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(store.list()?, vec![rec.clone()]);
+        store.remove_limits(id)?;
+        assert_eq!(store.load_limits(id)?, None);
+        assert_eq!(store.load(id)?, Some(rec.clone()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_limits_file_is_an_error_not_a_default() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = RecordStore::new(dir.path());
+        let id = SessionId::try_from_str("damaged")?;
+        store.save_limits(&id, &SessionLimits::default())?;
+        assert_eq!(store.load_limits(&id)?, Some(SessionLimits::default()));
+        let path = store.limits_path(&id)?;
+        let too_long = format!(
+            r#"{{"v":1,"session_id":"damaged","limits":{{}}}}{}"#,
+            " ".repeat(5_000)
+        );
+        for bad in [
+            "",
+            "garbage",
+            r#"{"v":2,"session_id":"damaged","limits":{}}"#,
+            r#"{"v":1,"session_id":"other","limits":{}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"turn_rounds":0}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"compact_percent":71}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{"extra":1}}"#,
+            r#"{"v":1,"session_id":"damaged","limits":{},"extra":1}"#,
+            &too_long,
+        ] {
+            std::fs::write(&path, bad)?;
+            assert!(
+                matches!(store.load_limits(&id), Err(HostError::Storage(_))),
+                "{bad:.60}"
+            );
+        }
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        assert!(matches!(store.load_limits(&id), Err(HostError::Storage(_))));
         Ok(())
     }
 }

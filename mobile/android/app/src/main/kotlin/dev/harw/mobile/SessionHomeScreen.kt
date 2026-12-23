@@ -51,8 +51,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.MobileException
+import uniffi.harw_mobile_ffi.MobileListFailure
 import uniffi.harw_mobile_ffi.MobileSessionPage
 import uniffi.harw_mobile_ffi.MobileSessionRow
+import uniffi.harw_mobile_ffi.mobileListFailure
 
 internal const val SessionHomePageSize = 50
 private const val SessionHomeMaxRows = 500
@@ -67,6 +71,7 @@ internal data class HomeProjectLinks(
     val suggestion: ProjectSuggestion?,
     val acceptSuggestion: (ProjectSuggestion) -> Unit,
     val dismissSuggestion: (ProjectSuggestion) -> Unit,
+    val memory: ((String) -> Unit)? = null,
 )
 
 @Composable
@@ -102,7 +107,7 @@ internal fun SessionHomeScreen(
     var cursor by remember(scope, generation) { mutableStateOf<String?>(null) }
     var bounded by remember(scope, generation) { mutableStateOf(false) }
     var loading by remember(scope, generation) { mutableStateOf(true) }
-    var error by remember(scope, generation) { mutableStateOf(false) }
+    var error by remember(scope, generation) { mutableStateOf<Int?>(null) }
     var legacy by remember(scope, generation) { mutableStateOf(false) }
     var pinNotice by remember(scope, generation) { mutableStateOf<String?>(null) }
 
@@ -130,7 +135,7 @@ internal fun SessionHomeScreen(
         loading = true
         rows = emptyList()
         cursor = null
-        error = false
+        error = null
         try {
             val first = connection.sessionHomePage(scope, generation, null) ?: return@LaunchedEffect
             applyPage(first, replace = true, previousCursor = null)
@@ -144,8 +149,8 @@ internal fun SessionHomeScreen(
             }
         } catch (failure: CancellationException) {
             throw failure
-        } catch (_: Exception) {
-            if (connection.canUseSessionHome(scope, generation)) error = true
+        } catch (failure: Exception) {
+            if (connection.canUseSessionHome(scope, generation)) error = sessionQueryNotice(state.activeRoute, failure)
         } finally {
             loading = false
         }
@@ -217,7 +222,7 @@ internal fun SessionHomeScreen(
         val next = cursor ?: return
         if (loading || !connection.canUseSessionHome(scope, generation)) return
         loading = true
-        error = false
+        error = null
         uiScope.launch {
             try {
                 val page = connection.sessionHomePage(scope, generation, next) ?: return@launch
@@ -226,8 +231,8 @@ internal fun SessionHomeScreen(
                 }
             } catch (failure: CancellationException) {
                 throw failure
-            } catch (_: Exception) {
-                if (connection.canUseSessionHome(scope, generation)) error = true
+            } catch (failure: Exception) {
+                if (connection.canUseSessionHome(scope, generation)) error = sessionQueryNotice(state.activeRoute, failure)
             } finally {
                 loading = false
             }
@@ -292,27 +297,28 @@ internal fun SessionHomeScreen(
             }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        val listNotice = error?.let { stringResource(it) }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp),
+            contentPadding = PaddingValues(start = 14.dp, top = 5.dp, end = 14.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (error) item(key = "refresh-error") {
-                StatusMessage(stringResource(R.string.unified_home_page_error), error = true)
-            }
+            listNotice?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
             pinNotice?.let { note -> item(key = "pin-notice") { StatusMessage(note, error = true) } }
             if (legacy) item(key = "legacy-note") {
                 Text(stringResource(R.string.unified_home_warning), style = MaterialTheme.typography.bodySmall)
             }
             homeHeading("pinned", R.string.unified_home_favorites)
             if (projection.pinned.isEmpty()) item(key = "empty-favorites") {
-                Text(stringResource(R.string.unified_home_no_favorites), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.unified_home_no_favorites), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(projection.pinned, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
 
             homeHeading("recent", R.string.unified_home_recent)
             if (!loading && projection.recent.isEmpty()) item(key = "empty-recent") {
-                Text(stringResource(R.string.unified_home_no_recent), style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.unified_home_no_recent), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(projection.recent, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
 
@@ -324,9 +330,10 @@ internal fun SessionHomeScreen(
                 item(key = "new-project") {
                     TextButton(enabled = state.online, onClick = projectLinks.create) { Text(stringResource(R.string.unified_home_new_project)) }
                 }
-                state.projectsError?.let { _ -> item(key = "project-error") {
-                    StatusMessage(stringResource(R.string.unified_home_project_error), error = true)
-                } }
+                // Both lists usually fail for the same reason; say it once.
+                state.projectsError?.takeUnless { it == listNotice }?.let { message ->
+                    item(key = "project-error") { StatusMessage(message, error = true) }
+                }
                 projectLinks.suggestion?.let { suggestion ->
                     item(key = "project-suggestion") {
                         Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -349,6 +356,8 @@ internal fun SessionHomeScreen(
                         canCreate = state.online && state.canCreate && !state.creating,
                         onSelect = { projectLinks.open(project.projectKey) },
                         onNewSession = { projectLinks.newSession(project.projectKey) },
+                        onMemory = projectLinks.memory?.takeIf { project.projectKey != NoProjectKey }
+                            ?.let { open -> { open(project.projectKey) } },
                     )
                 }
                 if (orderedProjects.isEmpty() && state.projectsLoaded) item(key = "empty-projects") {
@@ -357,7 +366,7 @@ internal fun SessionHomeScreen(
             } else {
                 homeHeading("all-sessions", R.string.unified_home_other)
                 items(ordinary, key = { "session_${it.id.sessionId}" }) { rowContent(it) }
-                if (!loading && !error && ordinary.isEmpty()) item(key = "empty-other-sessions") {
+                if (!loading && error == null && ordinary.isEmpty()) item(key = "empty-other-sessions") {
                     Text(stringResource(R.string.unified_home_no_other), style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -426,3 +435,22 @@ internal fun homeStateLabel(state: MobileSessionState): Int = when (state) {
     MobileSessionState.FAILED -> R.string.unified_home_failed
     MobileSessionState.CLOSED -> R.string.unified_home_closed
 }
+
+/** What the Onion route knows about a list that did not arrive; null when the failure says nothing about the server. */
+internal fun onionListNotice(
+    route: ConnectionRoute?,
+    error: Throwable,
+    classify: (String) -> MobileListFailure = ::mobileListFailure,
+): Int? = when {
+    route != ConnectionRoute.ONION -> null
+    error is MobileException.Disconnected -> R.string.session_query_unreachable
+    error is MobileException.Transport -> when (classify(error.detail)) {
+        MobileListFailure.SERVER_OLDER -> R.string.session_query_server_older
+        MobileListFailure.UNREACHABLE -> R.string.session_query_unreachable
+        MobileListFailure.UNKNOWN -> R.string.session_query_unclear
+    }
+    else -> null
+}
+
+internal fun sessionQueryNotice(route: ConnectionRoute?, error: Throwable): Int =
+    onionListNotice(route, error) ?: R.string.unified_home_page_error

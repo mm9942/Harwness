@@ -8,11 +8,6 @@ use harw_protocol::MediaRef;
 
 use crate::error::SdkError;
 
-/// Wie viele Bilder eine Nachricht höchstens trägt. Strenger als die meisten
-/// Anbieter (Anthropic 100, OpenAI 1500), passend zu Mistral Small
-/// (`--limit-mm-per-prompt image=10`) und lokalen vLLM-Servern.
-pub const MAX_IMAGES_PER_MESSAGE: usize = 10;
-
 /// Ein Bild, das einer Nachricht beigefügt wird.
 ///
 /// # Beschreibung
@@ -131,12 +126,6 @@ impl MediaHandle {
 
     /// Legt die Bilder ab (öffnet und installiert den Speicher bei Bedarf).
     pub(crate) fn ingest(&self, images: &[Image]) -> Result<Vec<MediaRef>, SdkError> {
-        if images.len() > MAX_IMAGES_PER_MESSAGE {
-            return Err(SdkError::invalid(
-                "images",
-                format!("at most {MAX_IMAGES_PER_MESSAGE} images per message"),
-            ));
-        }
         if images.is_empty() {
             return Ok(Vec::new());
         }

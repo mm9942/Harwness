@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_vision_invalid">Could not load the image projector. Images will be ignored. %1$s</string>
+    <string name="live_vision_unavailable">Unknown error</string>
+    <string name="live_vision_choose">Choose a projector</string>
+    <string name="live_vision_import">The projector could not be imported.</string>
+    <string name="live_vision_missing">This model ignores images until you select a projector.</string>
+    <string name="live_vision_space">Not enough storage space.</string>
+    <string name="live_vision_running">A download is already running.</string>
+    <string name="live_vision_refused">Android could not start the download.</string>
+    <string name="live_vision_unknown">Unknown model.</string>
+    <string name="live_vision_verify">Checking the image add-on…</string>
+    <string name="live_vision_progress">Downloading the image add-on · %1$s%%</string>
+    <string name="live_vision_wait">Waiting for Wi-Fi to download the image add-on.</string>
+    <string name="live_vision_required">This model ignores images until the image add-on is loaded.</string>
+    <string name="live_vision_download">Download image add-on (%1$s)</string>
+    <string name="live_vision_attached">Projector assigned for the next answer.</string>
+    <string name="live_vision_removed">Projector removed.</string>
+    <string name="live_vision_detach_error">Could not remove the projector.</string>
+    <string name="live_vision_attach_error">Could not assign the projector.</string>
+    <string name="live_vision_default_error">Could not download the default projector.</string>
+    <string name="live_vision_title">Image support</string>
+</resources>

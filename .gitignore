@@ -62,6 +62,15 @@ docs/archive/
 # transcripts in harw-dod-encrypt) are code, not session transcripts.
 !harw-dod/crates/harw-dod-encrypt/src/transcript.rs
 !harw-dod/crates/harw-dod-encrypt/tests/transcript.rs
+!harw-cli/src/web/assistant/slots/transcript.rs
+!harw-cli/src/attach_cmd/hosted/personal/slots/transcript.rs
+!harw-tui/src/hosted/personal/slots/transcript.rs
+!harw-tui/src/locales/uia_transcript.json
+!mobile/rust/src/core/personal_uia/slots/transcript.rs
+!mobile/android/app/src/main/res/values/uia_transcript_strings.xml
+!mobile/android/app/src/main/res/values-de/uia_transcript_strings.xml
+!mobile/android/app/src/main/res/values-es/uia_transcript_strings.xml
+!mobile/android/app/src/main/res/values-fr/uia_transcript_strings.xml
 **/codex-session-*
 auth.toml
 *.key

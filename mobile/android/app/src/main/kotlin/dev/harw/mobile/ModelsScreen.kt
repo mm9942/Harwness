@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -63,72 +64,75 @@ private const val ShaPreviewChars = 16
 private const val LegacyStorageMaxSdk = 29
 private const val NotificationPermissionMinSdk = 33
 
-private const val TextNotDownloaded = "Nicht heruntergeladen"
-private const val TextVerifiedModel = "Feste Version, Prüfsumme geprüft"
-private const val TextNotChecked = "Heruntergeladen, nicht geprüft"
-private const val TextInvalid = "Ungültige Datei, löschen und erneut herunterladen"
-private const val TextUnreadable = "Stammt aus einer früheren Installation, erneut importieren"
-private const val TextInUse = "Aktiver Provider auf diesem Gerät"
-private const val TextUseHint = "Läuft offline im Standalone-Modus"
-private const val TextImportCancelled = "Import abgebrochen"
-private const val TextOldFileKept =
-    "Die alte Datei konnte nicht entfernt werden und belegt noch Speicher. Lösche sie in einem Dateimanager."
-
 internal fun gb(bytes: Long): String = String.format(Locale.US, "%.1f GB", bytes / BytesPerGb)
 
 internal fun downloadFraction(done: Long, total: Long): Float =
     if (total <= 0L) 0f else (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
 
-private fun noSpaceText(neededBytes: Long, freeBytes: Long): String =
-    "Nicht genug Speicher: benötigt ${neededBytes / BytesPerMb} MB, frei sind ${freeBytes / BytesPerMb} MB"
+private fun noSpaceText(context: Context, neededBytes: Long, freeBytes: Long): String =
+    context.getString(R.string.models_screen_no_space, neededBytes / BytesPerMb, freeBytes / BytesPerMb)
 
+@Composable
 private fun stateText(model: CatalogModel, local: LocalModel?): String =
     when (local?.state ?: ModelFileState.MISSING) {
-        ModelFileState.MISSING -> TextNotDownloaded
+        ModelFileState.MISSING -> stringResource(R.string.models_screen_state_missing)
         ModelFileState.PARTIAL -> {
             val done = local?.bytesOnDisk?.toLong() ?: 0L
-            "Teilweise, ${downloadPercent(done, model.sizeBytes.toLong())}%"
+            stringResource(R.string.models_screen_state_partial, downloadPercent(done, model.sizeBytes.toLong()))
         }
         ModelFileState.COMPLETE ->
-            if (local?.verification == ModelVerification.VERIFIED) TextVerifiedModel else TextNotChecked
-        ModelFileState.INVALID -> TextInvalid
-        ModelFileState.UNREADABLE -> TextUnreadable
+            if (local?.verification == ModelVerification.VERIFIED) {
+                stringResource(R.string.models_screen_state_verified)
+            } else {
+                stringResource(R.string.models_screen_state_unchecked)
+            }
+        ModelFileState.INVALID -> stringResource(R.string.models_screen_state_invalid)
+        ModelFileState.UNREADABLE -> stringResource(R.string.models_screen_state_unreadable)
     }
 
+@Composable
 private fun ownStateText(local: LocalModel): String = when (local.state) {
-    ModelFileState.MISSING -> TextNotDownloaded
-    ModelFileState.PARTIAL -> "Teilweise, ${downloadPercent(local.bytesOnDisk.toLong(), local.sizeBytes.toLong())}%"
-    ModelFileState.COMPLETE -> "Bereit"
-    ModelFileState.INVALID -> TextInvalid
-    ModelFileState.UNREADABLE -> TextUnreadable
+    ModelFileState.MISSING -> stringResource(R.string.models_screen_state_missing)
+    ModelFileState.PARTIAL -> stringResource(
+        R.string.models_screen_state_partial,
+        downloadPercent(local.bytesOnDisk.toLong(), local.sizeBytes.toLong()),
+    )
+    ModelFileState.COMPLETE -> stringResource(R.string.models_screen_state_ready)
+    ModelFileState.INVALID -> stringResource(R.string.models_screen_state_invalid)
+    ModelFileState.UNREADABLE -> stringResource(R.string.models_screen_state_unreadable)
 }
 
+@Composable
 private fun importPhaseText(phase: ImportPhase): String = when (phase) {
-    ImportPhase.Copying -> "Kopiere …"
-    ImportPhase.Verifying -> "Prüfe …"
-    ImportPhase.Replacing -> "Ersetze …"
+    ImportPhase.Copying -> stringResource(R.string.models_screen_phase_copying)
+    ImportPhase.Verifying -> stringResource(R.string.models_screen_phase_verifying)
+    ImportPhase.Replacing -> stringResource(R.string.models_screen_phase_replacing)
 }
 
 /** Message text and error flag for one import result. */
-private fun importResultText(result: ImportResult, fromReimport: Boolean): Pair<String, Boolean> = when (result) {
-    is ImportResult.Imported -> {
-        val base = "${result.model.label} importiert"
-        if (fromReimport && !result.originalDeleted) "$base\n$TextOldFileKept" to false else base to false
+private fun importResultText(context: Context, result: ImportResult, fromReimport: Boolean): Pair<String, Boolean> =
+    when (result) {
+        is ImportResult.Imported -> {
+            val base = context.getString(R.string.models_screen_imported, result.model.label)
+            if (fromReimport && !result.originalDeleted) {
+                "$base\n${context.getString(R.string.models_screen_old_file_kept)}" to false
+            } else {
+                base to false
+            }
+        }
+        is ImportResult.AlreadyPresent -> context.getString(R.string.models_screen_already_present) to false
+        is ImportResult.Mismatch -> context.getString(
+            R.string.models_screen_mismatch,
+            result.label,
+            gb(result.actualSize),
+            gb(result.expectedSize),
+        ) to true
+        is ImportResult.NoSpace -> noSpaceText(context, result.neededBytes, result.freeBytes) to true
+        ImportResult.NotGguf -> context.getString(R.string.models_screen_not_gguf) to true
+        ImportResult.Busy -> context.getString(R.string.models_screen_busy_download) to false
+        ImportResult.Cancelled -> context.getString(R.string.models_screen_import_cancelled) to false
+        is ImportResult.Failed -> (result.detail ?: context.getString(result.text)) to true
     }
-    is ImportResult.AlreadyPresent -> "Dieses Modell ist bereits auf dem Gerät" to false
-    is ImportResult.Mismatch -> String.format(
-        Locale.US,
-        "Datei passt nicht zum Katalogeintrag %1\$s (Größe %2\$s statt %3\$s)",
-        result.label,
-        gb(result.actualSize),
-        gb(result.expectedSize),
-    ) to true
-    is ImportResult.NoSpace -> noSpaceText(result.neededBytes, result.freeBytes) to true
-    ImportResult.NotGguf -> "Keine GGUF-Datei" to true
-    ImportResult.Busy -> "Ein Download läuft, versuche es danach erneut" to false
-    ImportResult.Cancelled -> TextImportCancelled to false
-    is ImportResult.Failed -> result.message to true
-}
 
 private fun needsStoragePermission(context: Context): Boolean =
     Build.VERSION.SDK_INT <= LegacyStorageMaxSdk &&
@@ -155,53 +159,56 @@ private fun VisionAddonRow(
     val file = addon.file
     val state = local?.state ?: ModelFileState.MISSING
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Bildverständnis (${gb(file.sizeBytes.toLong())})", style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.models_screen_vision_size, gb(file.sizeBytes.toLong())), style = MaterialTheme.typography.titleSmall)
         when {
             current is ModelDownloadState.Running && current.modelId == file.id -> {
                 if (current.phase == DownloadPhase.Verifying) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                    Text("Prüfe …", style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.models_screen_phase_verifying), style = MaterialTheme.typography.bodySmall)
                 } else {
                     LinearProgressIndicator(
                         progress = { downloadFraction(current.done, current.total) },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text("Lade herunter ${downloadPercent(current.done, current.total)}%", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        stringResource(R.string.models_screen_downloading, downloadPercent(current.done, current.total)),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
-                OutlinedButton(onClick = onPause) { Text("Pausieren") }
+                OutlinedButton(onClick = onPause) { Text(stringResource(R.string.models_screen_pause)) }
             }
             current is ModelDownloadState.WaitingForNetwork && current.modelId == file.id -> {
-                Text("Warte auf WLAN", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.models_screen_waiting_wifi), style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(enabled = !importing, onClick = onDownload) { Text("Fortsetzen") }
-                    OutlinedButton(onClick = onPause) { Text("Pausieren") }
+                    Button(enabled = !importing, onClick = onDownload) { Text(stringResource(R.string.models_screen_resume)) }
+                    OutlinedButton(onClick = onPause) { Text(stringResource(R.string.models_screen_pause)) }
                 }
             }
             current is ModelDownloadState.Paused && current.modelId == file.id -> {
-                Text("Pausiert", style = MaterialTheme.typography.bodySmall)
-                Button(enabled = !busy, onClick = onDownload) { Text("Fortsetzen") }
+                Text(stringResource(R.string.models_screen_paused), style = MaterialTheme.typography.bodySmall)
+                Button(enabled = !busy, onClick = onDownload) { Text(stringResource(R.string.models_screen_resume)) }
             }
             state == ModelFileState.COMPLETE -> {
                 Text(
-                    "Bereit: das Modell versteht Bilder (gilt ab der nächsten Sitzung)",
+                    stringResource(R.string.models_screen_vision_ready),
                     style = MaterialTheme.typography.bodySmall,
                 )
                 if (local != null) {
-                    OutlinedButton(enabled = !busy, onClick = { onDelete(local) }) { Text("Löschen") }
+                    OutlinedButton(enabled = !busy, onClick = { onDelete(local) }) { Text(stringResource(R.string.models_screen_delete)) }
                 }
             }
             else -> {
                 Text(
-                    "Nicht geladen: das Modell liest nur Text und ignoriert Bilder",
+                    stringResource(R.string.models_screen_vision_not_loaded),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = !busy, onClick = onDownload) {
-                        Text(if (state == ModelFileState.PARTIAL) "Fortsetzen" else "Herunterladen")
+                        Text(if (state == ModelFileState.PARTIAL) stringResource(R.string.models_screen_resume) else stringResource(R.string.models_screen_download))
                     }
                     if (state != ModelFileState.MISSING && local != null) {
-                        OutlinedButton(enabled = !busy, onClick = { onDelete(local) }) { Text("Löschen") }
+                        OutlinedButton(enabled = !busy, onClick = { onDelete(local) }) { Text(stringResource(R.string.models_screen_delete)) }
                     }
                 }
             }
@@ -211,7 +218,7 @@ private fun VisionAddonRow(
 
 /** "Bildverständnis" of an imported model: any compatible mmproj file can be attached. */
 @Composable
-private fun ProjectorBlock(
+internal fun ProjectorBlock(
     model: LocalModel,
     manager: ModelManager,
     current: ModelDownloadState,
@@ -250,19 +257,19 @@ private fun ProjectorBlock(
         }
     }
 
-    fun attach(fileName: String) = changeProjector("Projektor konnte nicht zugeordnet werden") {
+    // Changing the projector invalidates the native cache on the next
+    // turn. It never writes the model selection, even after a slow import.
+    fun attach(fileName: String) = changeProjector(context.getString(R.string.live_vision_attach_error)) {
         val result = manager.attachProjectorFile(model.id, fileName)
-        message = projectorAttachmentMessage(result.info, result.message)
-        if (result.info != null) reloadActiveProjector(manager, context, model.id)
+        message = projectorAttachmentMessage(context, result.info, result.message)
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        changeProjector("Projektor konnte nicht übernommen werden") {
+        changeProjector(context.getString(R.string.live_vision_import)) {
             val result = ModelImport(context.applicationContext, ModelStore(context.applicationContext))
                 .attachProjector(model.id, uri) {}
-            message = projectorAttachmentMessage(result.info, result.message)
-            if (result.info != null) reloadActiveProjector(manager, context, model.id)
+            message = projectorAttachmentMessage(context, result.info, result.message)
         }
     }
 
@@ -273,7 +280,7 @@ private fun ProjectorBlock(
         if (current.result is DownloadResult.Done) {
             attach(wanted.file.fileName)
         } else {
-            message = "Der Standard-Projektor konnte nicht geladen werden."
+            message = context.getString(R.string.live_vision_default_error)
             rev++
         }
     }
@@ -282,10 +289,9 @@ private fun ProjectorBlock(
         attach = ::attach,
         openPicker = { picker.launch(arrayOf("*/*")) },
         detach = {
-            changeProjector("Projektor konnte nicht entfernt werden", clearMessage = false) {
+            changeProjector(context.getString(R.string.live_vision_detach_error), clearMessage = false) {
                 manager.detachProjectorOf(model.id)
-                message = "Projektor entfernt"
-                reloadActiveProjector(manager, context, model.id)
+                message = context.getString(R.string.live_vision_removed)
             }
         },
         download = { addon ->
@@ -296,7 +302,7 @@ private fun ProjectorBlock(
     val runningDefault = (current as? ModelDownloadState.Running)
         ?.takeIf { it.modelId == waitingDefault?.file?.id }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Bildverständnis", style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.live_vision_title), style = MaterialTheme.typography.titleSmall)
         ProjectorStatus(info)
         ProjectorProgress(runningDefault)
         ProjectorOptions(
@@ -316,13 +322,8 @@ private suspend fun <T> readProjectorValue(default: T, read: suspend () -> T): T
         default
     }
 
-private fun projectorAttachmentMessage(info: ProjectorInfo?, message: String?): String? =
-    if (info == null) message else "Projektor zugeordnet (gilt ab der nächsten Antwort)"
-
-private suspend fun reloadActiveProjector(manager: ModelManager, context: Context, modelId: String) {
-    val path = context.filesDir.path
-    if (manager.activeLocal(path) == modelId) manager.useLocal(path, modelId)
-}
+private fun projectorAttachmentMessage(context: Context, info: ProjectorInfo?, message: String?): String? =
+    if (info == null) message else context.getString(R.string.live_vision_attached)
 
 private data class ProjectorOptionState(
     val info: ProjectorInfo?,
@@ -343,9 +344,10 @@ private data class ProjectorActions(
 @Composable
 private fun ProjectorStatus(info: ProjectorInfo?) {
     val label = when {
-        info == null -> "Kein Projektor: das Modell liest nur Text und ignoriert Bilder."
-        info.compatible -> "Bereit: ${info.fileName} (${gb(info.sizeBytes.toLong())}). Gilt ab der nächsten Antwort."
-        else -> "Projektor ${info.fileName} passt nicht: ${info.detail}"
+        info == null -> stringResource(R.string.models_screen_projector_none)
+        info.compatible ->
+            stringResource(R.string.models_screen_projector_ready, info.fileName, gb(info.sizeBytes.toLong()))
+        else -> stringResource(R.string.models_screen_projector_mismatch, info.fileName, info.detail)
     }
     val color = when {
         info == null -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -370,17 +372,20 @@ private fun ProjectorOptions(state: ProjectorOptionState, actions: ProjectorActi
     val missingOrIncompatible = state.info?.compatible != true
     val suggestion = state.suggestion
     if (state.ready && missingOrIncompatible && suggestion != null) {
-        Text("Gefunden im Modellordner: ${suggestion.fileName} (passt zum Modell)", style = MaterialTheme.typography.bodySmall)
+        Text(
+            stringResource(R.string.models_screen_projector_found, suggestion.fileName),
+            style = MaterialTheme.typography.bodySmall,
+        )
         Button(enabled = state.enabled, onClick = { actions.attach(suggestion.fileName) }) {
-            Text("Diesen Projektor verwenden")
+            Text(stringResource(R.string.models_screen_projector_use))
         }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(enabled = state.ready && state.enabled, onClick = actions.openPicker) {
-            Text("Projektor-Datei wählen")
+            Text(stringResource(R.string.live_vision_choose))
         }
         if (state.info != null) {
-            OutlinedButton(enabled = state.enabled, onClick = actions.detach) { Text("Entfernen") }
+            OutlinedButton(enabled = state.enabled, onClick = actions.detach) { Text(stringResource(R.string.models_screen_remove)) }
         }
     }
     val addon = state.defaultAddon
@@ -388,9 +393,9 @@ private fun ProjectorOptions(state: ProjectorOptionState, actions: ProjectorActi
         OutlinedButton(
             enabled = state.enabled && !state.waitingDefault,
             onClick = { actions.download(addon) },
-        ) { Text("Passenden Standard-Projektor laden (${gb(addon.file.sizeBytes.toLong())})") }
+        ) { Text(stringResource(R.string.models_screen_projector_load_default, gb(addon.file.sizeBytes.toLong()))) }
         Text(
-            "Hinweis: ${addon.file.label}. Finetunes behalten meist den Bild-Teil des Basismodells, garantiert ist das nicht; passt er nicht, kommt eine Fehlermeldung und das Modell liest weiter nur Text.",
+            stringResource(R.string.models_screen_projector_hint, addon.file.label),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -439,7 +444,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             visions = manager.localVision()
             activeLocalId = manager.activeLocal(context.filesDir.path)
         } catch (e: MobileException) {
-            show(e.message ?: "Modelle konnten nicht gelesen werden", error = true)
+            show(e.message ?: context.getString(R.string.models_screen_read_failed), error = true)
         }
     }
 
@@ -460,9 +465,9 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             try {
                 manager.useLocal(context.filesDir.path, modelId)
                 activeLocalId = modelId
-                show("Aktiver Provider ist jetzt das Modell auf diesem Gerät")
+                show(context.getString(R.string.models_screen_now_active))
             } catch (e: MobileException) {
-                show(e.message ?: "Modell konnte nicht ausgewählt werden", error = true)
+                show(e.message ?: context.getString(R.string.models_screen_select_failed), error = true)
             }
         }
     }
@@ -470,9 +475,9 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     fun startDownload(modelId: String) {
         when (ModelDownloads.start(context, modelId)) {
             StartResult.Started -> show(null)
-            StartResult.AlreadyRunning -> show("Ein Download läuft bereits", error = true)
-            StartResult.Refused -> show("Das System hat den Download nicht gestartet", error = true)
-            StartResult.UnknownModel -> show("Unbekanntes Modell", error = true)
+            StartResult.AlreadyRunning -> show(context.getString(R.string.live_vision_running), error = true)
+            StartResult.Refused -> show(context.getString(R.string.live_vision_refused), error = true)
+            StartResult.UnknownModel -> show(context.getString(R.string.live_vision_unknown), error = true)
         }
     }
 
@@ -500,9 +505,9 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             try {
                 block()
             } catch (_: CancellationException) {
-                show(TextImportCancelled)
+                show(context.getString(R.string.models_screen_import_cancelled))
             } catch (e: MobileException) {
-                show(e.message ?: "Import fehlgeschlagen", error = true)
+                show(e.message ?: context.getString(R.string.models_screen_import_failed), error = true)
             } finally {
                 importJob = null
                 importProgress = null
@@ -515,7 +520,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
         runImport {
             val found = modelImport.findForeignModels(treeUri)
             if (found.isEmpty()) {
-                show("In diesem Ordner wurden keine Modelle gefunden")
+                show(context.getString(R.string.models_screen_folder_empty))
                 showDocumentsFallback = true
                 return@runImport
             }
@@ -523,7 +528,11 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             val lines = mutableListOf<String>()
             var anyError = false
             for (foreign in found) {
-                val (text, error) = importResultText(modelImport.reimport(foreign) { importProgress = it }, fromReimport = true)
+                val (text, error) = importResultText(
+                    context,
+                    modelImport.reimport(foreign) { importProgress = it },
+                    fromReimport = true,
+                )
                 lines += text
                 anyError = anyError || error
             }
@@ -540,6 +549,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
         if (result.resultCode == Activity.RESULT_OK && uri != null && ready) {
             runImport {
                 val (text, error) = importResultText(
+                    context,
                     modelImport.importDocument(uri) { importProgress = it },
                     fromReimport = false,
                 )
@@ -566,11 +576,17 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
         when (val state = downloads) {
             is ModelDownloadState.Finished -> {
                 when (val result = state.result) {
-                    is DownloadResult.Done -> show("${result.model.label} heruntergeladen. $TextVerifiedModel")
-                    is DownloadResult.NoSpace -> show(noSpaceText(result.neededBytes, result.freeBytes), error = true)
+                    is DownloadResult.Done -> show(
+                        context.getString(
+                            R.string.models_screen_downloaded,
+                            result.model.label,
+                            context.getString(R.string.models_screen_state_verified),
+                        ),
+                    )
+                    is DownloadResult.NoSpace -> show(noSpaceText(context, result.neededBytes, result.freeBytes), error = true)
                     is DownloadResult.Failed -> show(result.message, error = true)
-                    DownloadResult.Cancelled -> show("Download pausiert")
-                    DownloadResult.WaitingForNetwork -> show("Warte auf WLAN")
+                    DownloadResult.Cancelled -> show(context.getString(R.string.models_screen_download_paused))
+                    DownloadResult.WaitingForNetwork -> show(context.getString(R.string.models_screen_waiting_wifi))
                 }
                 reload()
             }
@@ -582,8 +598,8 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     pendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("Modell löschen?") },
-            text = { Text("${target.label} wird von diesem Gerät entfernt.") },
+            title = { Text(stringResource(R.string.models_screen_delete_model_title)) },
+            text = { Text(stringResource(R.string.models_screen_delete_model_text, target.label)) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
@@ -592,21 +608,21 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                             manager.delete(target.id)
                             show(null)
                         } catch (e: MobileException) {
-                            show(e.message ?: "Modell konnte nicht gelöscht werden", error = true)
+                            show(e.message ?: context.getString(R.string.models_screen_delete_model_failed), error = true)
                         }
                         reload()
                     }
-                }) { Text("Löschen") }
+                }) { Text(stringResource(R.string.models_screen_delete)) }
             },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Behalten") } },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text(stringResource(R.string.models_screen_keep)) } },
         )
     }
 
     pendingDeleteVision?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDeleteVision = null },
-            title = { Text("Bildverständnis löschen?") },
-            text = { Text("${target.label} wird entfernt. Das Modell liest danach nur noch Text.") },
+            title = { Text(stringResource(R.string.models_screen_delete_vision_title)) },
+            text = { Text(stringResource(R.string.models_screen_delete_vision_text, target.label)) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDeleteVision = null
@@ -615,13 +631,13 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                             manager.delete(target.id)
                             show(null)
                         } catch (e: MobileException) {
-                            show(e.message ?: "Datei konnte nicht gelöscht werden", error = true)
+                            show(e.message ?: context.getString(R.string.models_screen_delete_file_failed), error = true)
                         }
                         reload()
                     }
-                }) { Text("Löschen") }
+                }) { Text(stringResource(R.string.models_screen_delete)) }
             },
-            dismissButton = { TextButton(onClick = { pendingDeleteVision = null }) { Text("Behalten") } },
+            dismissButton = { TextButton(onClick = { pendingDeleteVision = null }) { Text(stringResource(R.string.models_screen_keep)) } },
         )
     }
 
@@ -632,7 +648,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     val ownModels = locals.filter { it.origin == ModelOrigin.IMPORTED }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Modelle", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.models_screen_title_models), onBack = onBack) {}
         if (!ready) return@Column
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -642,7 +658,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Nur im WLAN", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        Text(stringResource(R.string.models_screen_wifi_only), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                         Switch(
                             checked = wifiOnly,
                             enabled = !downloadActive,
@@ -654,15 +670,15 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(enabled = !busy, onClick = { treeLauncher.launch(modelImport.reimportTreeIntent()) }) {
-                            Text("Modelle erneut importieren")
+                            Text(stringResource(R.string.models_screen_reimport_models))
                         }
                         OutlinedButton(enabled = !busy, onClick = { fileLauncher.launch(modelImport.importFileIntent()) }) {
-                            Text("GGUF importieren")
+                            Text(stringResource(R.string.models_screen_import_gguf))
                         }
                     }
                     if (showDocumentsFallback) {
                         OutlinedButton(enabled = !busy, onClick = { treeLauncher.launch(modelImport.documentsTreeIntent()) }) {
-                            Text("Ordner „Dokumente“ wählen")
+                            Text(stringResource(R.string.models_screen_choose_documents))
                         }
                     }
                 }
@@ -672,7 +688,11 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             val progress = importProgress
-                            Text(progress?.let { importPhaseText(it.phase) } ?: "Kopiere …", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                progress?.let { importPhaseText(it.phase) }
+                                    ?: stringResource(R.string.models_screen_phase_copying),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
                             if (progress != null && progress.phase == ImportPhase.Copying && progress.total > 0L) {
                                 LinearProgressIndicator(
                                     progress = { downloadFraction(progress.done, progress.total) },
@@ -681,7 +701,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                             } else {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                             }
-                            OutlinedButton(onClick = { importJob?.cancel() }) { Text("Abbrechen") }
+                            OutlinedButton(onClick = { importJob?.cancel() }) { Text(stringResource(R.string.common_cancel)) }
                         }
                     }
                 }
@@ -700,7 +720,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                             if (model.recommended) {
                                 Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.primaryContainer) {
                                     Text(
-                                        "Empfohlen",
+                                        stringResource(R.string.models_screen_recommended),
                                         Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -719,13 +739,17 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                         Text(stateText(model, local), style = MaterialTheme.typography.bodyMedium)
                         if (state == ModelFileState.COMPLETE) {
                             Text(
-                                if (activeLocalId == model.id) TextInUse else TextUseHint,
+                                if (activeLocalId == model.id) {
+                                    stringResource(R.string.models_screen_in_use)
+                                } else {
+                                    stringResource(R.string.models_screen_use_hint)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Text(
-                            "Benötigt ${gb(model.minRamBytes.toLong())} RAM, Gerät hat ${gb(totalRam)}",
+                            stringResource(R.string.models_screen_ram, gb(model.minRamBytes.toLong()), gb(totalRam)),
                             style = MaterialTheme.typography.bodySmall,
                             color = if (totalRam in 1 until model.minRamBytes.toLong()) {
                                 MaterialTheme.colorScheme.error
@@ -749,44 +773,44 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                             current is ModelDownloadState.Running && current.modelId == model.id -> {
                                 if (current.phase == DownloadPhase.Verifying) {
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                                    Text("Prüfe …", style = MaterialTheme.typography.bodySmall)
+                                    Text(stringResource(R.string.models_screen_phase_verifying), style = MaterialTheme.typography.bodySmall)
                                 } else {
                                     LinearProgressIndicator(
                                         progress = { downloadFraction(current.done, current.total) },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
                                     Text(
-                                        "Lade herunter ${downloadPercent(current.done, current.total)}%",
+                                        stringResource(R.string.models_screen_downloading, downloadPercent(current.done, current.total)),
                                         style = MaterialTheme.typography.bodySmall,
                                     )
                                 }
-                                OutlinedButton(onClick = { ModelDownloads.pause(context) }) { Text("Pausieren") }
+                                OutlinedButton(onClick = { ModelDownloads.pause(context) }) { Text(stringResource(R.string.models_screen_pause)) }
                             }
                             current is ModelDownloadState.WaitingForNetwork && current.modelId == model.id -> {
-                                Text("Warte auf WLAN", style = MaterialTheme.typography.bodySmall)
+                                Text(stringResource(R.string.models_screen_waiting_wifi), style = MaterialTheme.typography.bodySmall)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(enabled = !importing, onClick = { requestDownload(model.id) }) { Text("Fortsetzen") }
-                                    OutlinedButton(onClick = { ModelDownloads.pause(context) }) { Text("Pausieren") }
+                                    Button(enabled = !importing, onClick = { requestDownload(model.id) }) { Text(stringResource(R.string.models_screen_resume)) }
+                                    OutlinedButton(onClick = { ModelDownloads.pause(context) }) { Text(stringResource(R.string.models_screen_pause)) }
                                 }
                             }
                             current is ModelDownloadState.Paused && current.modelId == model.id -> {
-                                Text("Pausiert", style = MaterialTheme.typography.bodySmall)
-                                Button(enabled = !busy, onClick = { requestDownload(model.id) }) { Text("Fortsetzen") }
+                                Text(stringResource(R.string.models_screen_paused), style = MaterialTheme.typography.bodySmall)
+                                Button(enabled = !busy, onClick = { requestDownload(model.id) }) { Text(stringResource(R.string.models_screen_resume)) }
                             }
                             else -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (state == ModelFileState.UNREADABLE) {
                                     Button(enabled = !busy, onClick = { treeLauncher.launch(modelImport.reimportTreeIntent()) }) {
-                                        Text("Erneut importieren")
+                                        Text(stringResource(R.string.models_screen_reimport))
                                     }
                                 } else if (state != ModelFileState.COMPLETE) {
                                     Button(enabled = !busy, onClick = { requestDownload(model.id) }) {
-                                        Text(if (state == ModelFileState.PARTIAL) "Fortsetzen" else "Herunterladen")
+                                        Text(if (state == ModelFileState.PARTIAL) stringResource(R.string.models_screen_resume) else stringResource(R.string.models_screen_download))
                                     }
                                 } else if (activeLocalId != model.id) {
-                                    Button(enabled = !busy, onClick = { useModel(model.id) }) { Text("Verwenden") }
+                                    Button(enabled = !busy, onClick = { useModel(model.id) }) { Text(stringResource(R.string.models_screen_use)) }
                                 }
                                 if (state != ModelFileState.MISSING && local != null) {
-                                    OutlinedButton(enabled = !busy, onClick = { pendingDelete = local }) { Text("Löschen") }
+                                    OutlinedButton(enabled = !busy, onClick = { pendingDelete = local }) { Text(stringResource(R.string.models_screen_delete)) }
                                 }
                             }
                         }
@@ -798,7 +822,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(local.label, style = MaterialTheme.typography.titleMedium)
                         Text(gb(local.sizeBytes.toLong()), style = MaterialTheme.typography.bodyMedium)
-                        Text("Eigenes Modell, nicht geprüft", style = MaterialTheme.typography.bodyMedium)
+                        Text(stringResource(R.string.models_screen_own_model), style = MaterialTheme.typography.bodyMedium)
                         Text(ownStateText(local), style = MaterialTheme.typography.bodyMedium)
                         local.sha256?.let { sha ->
                             val expanded = expandedSha == local.id
@@ -819,12 +843,12 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (local.state == ModelFileState.COMPLETE) {
                                 if (activeLocalId == local.id) {
-                                    Text(TextInUse, style = MaterialTheme.typography.bodySmall)
+                                    Text(stringResource(R.string.models_screen_in_use), style = MaterialTheme.typography.bodySmall)
                                 } else {
-                                    Button(enabled = !busy, onClick = { useModel(local.id) }) { Text("Verwenden") }
+                                    Button(enabled = !busy, onClick = { useModel(local.id) }) { Text(stringResource(R.string.models_screen_use)) }
                                 }
                             }
-                            OutlinedButton(enabled = !busy, onClick = { pendingDelete = local }) { Text("Löschen") }
+                            OutlinedButton(enabled = !busy, onClick = { pendingDelete = local }) { Text(stringResource(R.string.models_screen_delete)) }
                         }
                     }
                 }

@@ -58,9 +58,10 @@ use crate::budget::{EstablishedPartition, TokenBucket};
 use crate::dispatcher_tests::{
     NOW, decode, decode_result, digest, enqueued, finding, key, loopback, on_cgroup, roomy, uuid,
 };
-use crate::group::CgroupWindow;
+use crate::group::{CgroupKey, CgroupWindow};
 use crate::job::QueuedTriage;
 use crate::queue::QueueEntry;
+use crate::retriage::KnownKey;
 use crate::serde_map::TOO_MANY_ENTRIES;
 use crate::test_support::{TestError, TestResult, missing};
 use crate::*;
@@ -661,6 +662,71 @@ fn test_restore_rejects_oversized_cgroups_and_jobs_before_any_entry_check() -> T
 }
 
 #[test]
+fn test_boot_scoped_tables_are_capped_and_count_towards_the_shared_limit() -> TestResult {
+    let config = roomy();
+    let empty = serde_json::to_value(Dispatcher::new(config)?.snapshot())?;
+    let boot = uuid(9);
+    let known_boot = boot.clone();
+    let cases = [
+        (
+            DecodeCap {
+                pointer: "/known/boot_keys",
+                limit: MAX_KNOWN_KEYS_LIMIT,
+                object: false,
+                entry: Box::new(move |n| {
+                    format!(
+                        r#"[{{"dedup_key":"{n:032x}","scope_boot":"{known_boot}"}},{{"fingerprint":{{}},"hardness":"observed","last_seen_unix":0}}]"#
+                    )
+                }),
+                len: |state| Some(state.table_sizes().known_keys),
+            },
+            "/known/keys",
+            json!({ (key(1)): { "fingerprint": {}, "hardness": "observed", "last_seen_unix": 0 } }),
+            "too many known keys",
+        ),
+        (
+            DecodeCap {
+                pointer: "/grouper/boot_cgroups",
+                limit: MAX_TRACKED_CGROUPS_LIMIT,
+                object: false,
+                entry: Box::new(move |n| {
+                    format!(
+                        r#"[{{"cgroup_kid":{n},"scope_boot":"{boot}"}},{{"entries":[],"incident":null,"touched_unix":0}}]"#
+                    )
+                }),
+                len: |state| Some(state.table_sizes().tracked_cgroups),
+            },
+            "/grouper/cgroups",
+            json!([[1, { "entries": [], "incident": null, "touched_unix": 0 }]]),
+            "too many tracked cgroups",
+        ),
+    ];
+    for (case, unscoped, one_entry, too_many) in cases {
+        // Genau der Höchstwert ist gültig …
+        let mut state =
+            DispatchState::from_json_bounded(&with_table(&empty, &case, case.limit, "")?)?;
+        assert_eq!((case.len)(&mut state), Some(case.limit), "{unscoped}");
+        assert!(Dispatcher::restore(config, state).is_ok(), "{unscoped}");
+        // … ein Eintrag mehr bricht das Dekodieren ab …
+        assert_eq!(
+            DispatchState::from_json_bounded(&with_table(&empty, &case, case.limit, ",!!!")?).err(),
+            invalid("too many table entries"),
+            "{unscoped}"
+        );
+        // … und einer in der Tabelle ohne Boot zählt mit.
+        let mut both = empty.clone();
+        set(&mut both, unscoped, one_entry)?;
+        let state = DispatchState::from_json_bounded(&with_table(&both, &case, case.limit, "")?)?;
+        assert_eq!(
+            Dispatcher::restore(config, state).err(),
+            invalid(too_many),
+            "{unscoped}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_from_json_bounded_applies_the_byte_cap_before_parsing() -> TestResult {
     // Nullbytes sind kein JSON: würde dekodiert, käme `"json encoding"`.
     // Die Kante mit kleiner Grenze: genau `max` Bytes werden dekodiert (und
@@ -814,6 +880,7 @@ impl Longest {
         json!({
             "finding_id": uuid(u32::MAX),
             "dedup_key": key(u32::MAX),
+            "scope_boot": uuid(u32::MAX),
             "rule_id": self.rule,
             "record_digest": digest(u32::MAX),
             "severity": self.severity.clone(),
@@ -873,6 +940,7 @@ impl Longest {
             "hardness": self.hardness.clone(),
             "kind": self.kind.clone(),
             "dedup_key": key(u32::MAX),
+            "scope_boot": uuid(u32::MAX),
             "cgroup_kid": u64::MAX,
             "uid": u32::MAX,
             "sensor": self.sensor.as_str(),
@@ -925,18 +993,25 @@ fn test_longest_valid_entries_stay_within_their_byte_bounds() -> TestResult {
     );
     // Bekannte Schlüssel stehen als Name im JSON-Objekt: ohne dessen
     // Klammern.
+    let known_finding = json!({
+        "fingerprint": Longest::fingerprint(),
+        "hardness": longest.hardness.clone(),
+        "last_seen_unix": i64::MIN,
+    });
     let mut known = serde_json::Map::new();
-    known.insert(
-        key(u32::MAX),
-        json!({
-            "fingerprint": Longest::fingerprint(),
-            "hardness": longest.hardness.clone(),
-            "last_seen_unix": i64::MIN,
-        }),
-    );
+    known.insert(key(u32::MAX), known_finding.clone());
     assert_within(
         "known key",
         encoded_len::<BTreeMap<String, KnownFinding>>(&Value::Object(known))?.saturating_sub(2),
+        KNOWN_KEY_BYTES,
+    );
+    // Mit Boot stehen sie als Paar daneben.
+    assert_within(
+        "known key with boot",
+        encoded_len::<(KnownKey, KnownFinding)>(&json!([
+            { "dedup_key": key(u32::MAX), "scope_boot": uuid(u32::MAX) },
+            known_finding
+        ]))?,
         KNOWN_KEY_BYTES,
     );
     let group_entry = json!({
@@ -944,21 +1019,27 @@ fn test_longest_valid_entries_stay_within_their_byte_bounds() -> TestResult {
         "finding_id": uuid(u32::MAX),
         "rank": longest.rank(),
     });
+    let window = json!({
+        "entries": vec![group_entry; MAX_ENTRIES_PER_CGROUP],
+        "incident": {
+            "incident_id": u64::MAX,
+            "primary": longest.rank(),
+            "last_observed_at_unix": i64::MIN,
+            "closes_at_unix": i64::MIN,
+            "job": u64::MAX,
+        },
+        "touched_unix": i64::MIN,
+    });
     assert_within(
         "tracked cgroup",
-        encoded_len::<(u64, CgroupWindow)>(&json!([
-            u64::MAX,
-            {
-                "entries": vec![group_entry; MAX_ENTRIES_PER_CGROUP],
-                "incident": {
-                    "incident_id": u64::MAX,
-                    "primary": longest.rank(),
-                    "last_observed_at_unix": i64::MIN,
-                    "closes_at_unix": i64::MIN,
-                    "job": u64::MAX,
-                },
-                "touched_unix": i64::MIN,
-            }
+        encoded_len::<(u64, CgroupWindow)>(&json!([u64::MAX, window.clone()]))?,
+        TRACKED_CGROUP_BYTES,
+    );
+    assert_within(
+        "tracked cgroup with boot",
+        encoded_len::<(CgroupKey, CgroupWindow)>(&json!([
+            { "cgroup_kid": u64::MAX, "scope_boot": uuid(u32::MAX) },
+            window
         ]))?,
         TRACKED_CGROUP_BYTES,
     );

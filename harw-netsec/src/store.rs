@@ -158,14 +158,27 @@ impl NetworkState {
     fn from_file(file: ReadStateFile) -> Result<Self, String> {
         let (format, zones, nodes, routes, activation_high_water, activation_epochs) = match file {
             ReadStateFile::Current(file) if file.version == STATE_VERSION => (
-                file.format, file.zones, file.nodes, file.routes,
-                file.activation_high_water, file.activation_epochs,
+                file.format,
+                file.zones,
+                file.nodes,
+                file.routes,
+                file.activation_high_water,
+                file.activation_epochs,
             ),
             ReadStateFile::Legacy(file) if file.version == LEGACY_STATE_VERSION => (
-                file.format, file.zones, file.nodes, file.routes, 0, Vec::new(),
+                file.format,
+                file.zones,
+                file.nodes,
+                file.routes,
+                0,
+                Vec::new(),
             ),
-            ReadStateFile::Current(file) => return Err(format!("unsupported version {}", file.version)),
-            ReadStateFile::Legacy(file) => return Err(format!("unsupported version {}", file.version)),
+            ReadStateFile::Current(file) => {
+                return Err(format!("unsupported version {}", file.version));
+            }
+            ReadStateFile::Legacy(file) => {
+                return Err(format!("unsupported version {}", file.version));
+            }
         };
         if format != STATE_FORMAT {
             return Err(format!("unexpected format tag {format:?}"));
@@ -202,17 +215,22 @@ impl NetworkState {
         }
         let mut unique = BTreeSet::new();
         for row in activation_epochs {
-            let node = state.nodes.get(&row.node)
-                .ok_or_else(|| format!("activation epoch references unknown node {:?}", row.node))?;
+            let node = state.nodes.get(&row.node).ok_or_else(|| {
+                format!("activation epoch references unknown node {:?}", row.node)
+            })?;
             if node.state == NodeState::Pending
                 || !node.last_transition.as_ref().is_some_and(|transition| {
                     transition.to == node.state
-                        && (transition.from != NodeState::Pending || transition.event == NodeEvent::Activate)
+                        && (transition.from != NodeState::Pending
+                            || transition.event == NodeEvent::Activate)
                         && next_state(transition.from, transition.event).ok() == Some(transition.to)
                 })
                 || row.epoch.get() > activation_high_water
                 || !unique.insert(row.epoch)
-                || state.activation_epochs.insert(row.node, row.epoch).is_some()
+                || state
+                    .activation_epochs
+                    .insert(row.node, row.epoch)
+                    .is_some()
             {
                 return Err("inconsistent activation epoch history".to_owned());
             }
@@ -232,10 +250,14 @@ impl NetworkState {
             nodes: self.nodes.values().cloned().collect(),
             routes: self.routes.values().cloned().collect(),
             activation_high_water: self.activation_high_water,
-            activation_epochs: self.activation_epochs.iter().map(|(node, epoch)| ActivationEpoch {
-                node: node.clone(),
-                epoch: *epoch,
-            }).collect(),
+            activation_epochs: self
+                .activation_epochs
+                .iter()
+                .map(|(node, epoch)| ActivationEpoch {
+                    node: node.clone(),
+                    epoch: *epoch,
+                })
+                .collect(),
         }
     }
 
@@ -333,7 +355,10 @@ impl NetsecStore {
             dir: dir.to_path_buf(),
             path,
             max_nodes,
-            state: Mutex::new(StoreView { topology: state, confirmed_active: BTreeMap::new() }),
+            state: Mutex::new(StoreView {
+                topology: state,
+                confirmed_active: BTreeMap::new(),
+            }),
             _lock: lock,
         })
     }
@@ -361,7 +386,8 @@ impl NetsecStore {
     /// [`NetsecError::NodeNotFound`] or [`NetsecError::Poisoned`].
     pub fn node(&self, id: &NodeId) -> NetsecResult<NodeRecord> {
         let state = self.state.lock().map_err(|_| NetsecError::Poisoned)?;
-        state.topology
+        state
+            .topology
             .node(id.as_str())
             .cloned()
             .ok_or_else(|| NetsecError::NodeNotFound {
@@ -382,7 +408,10 @@ impl NetsecStore {
         let node = id.as_str();
         let confirmed = state.confirmed_active.get(node).copied();
         Ok(confirmed.filter(|epoch| {
-            state.topology.node(node).is_some_and(|record| record.state == NodeState::Active)
+            state
+                .topology
+                .node(node)
+                .is_some_and(|record| record.state == NodeState::Active)
                 && state.topology.activation_epochs.get(node) == Some(epoch)
         }))
     }
@@ -455,8 +484,33 @@ impl NetsecStore {
         by_uid: Option<u32>,
         reason: Option<String>,
     ) -> NetsecResult<NodeRecord> {
+        self.apply_event_with_epoch(id, event, now, by_uid, reason, None)
+    }
+
+    pub(crate) fn apply_event_with_epoch(
+        &self,
+        id: &NodeId,
+        event: NodeEvent,
+        now: Timestamp,
+        by_uid: Option<u32>,
+        reason: Option<String>,
+        activation_epoch: Option<NonZeroU64>,
+    ) -> NetsecResult<NodeRecord> {
         if let Some(reason) = &reason {
             crate::model::check_text("reason", reason, crate::model::MAX_REASON_CHARS)?;
+        }
+        let allocates_epoch = matches!(event, NodeEvent::Activate | NodeEvent::Undrain);
+        if activation_epoch.is_some() && !allocates_epoch {
+            return Err(NetsecError::InvalidField {
+                field: "activation_epoch",
+                reason: "is only supported by activate and undrain",
+            });
+        }
+        if activation_epoch.is_some_and(|epoch| epoch.get() == u64::MAX) {
+            return Err(NetsecError::InvalidField {
+                field: "activation_epoch",
+                reason: "must leave at least one successor for automatic allocation",
+            });
         }
         self.mutate(move |state| {
             let node =
@@ -478,14 +532,23 @@ impl NetsecStore {
                 reason,
             });
             let record = node.clone();
-            if to == NodeState::Active && matches!(event, NodeEvent::Activate | NodeEvent::Undrain) {
-                let epoch = state.activation_high_water.checked_add(1).and_then(NonZeroU64::new)
-                    .ok_or_else(|| NetsecError::Io {
-                        context: "allocate owner activation epoch",
-                        source: std::io::Error::other("activation epoch exhausted"),
-                    })?;
+            if to == NodeState::Active && allocates_epoch {
+                let high_water = state.activation_high_water;
+                let epoch = match activation_epoch {
+                    Some(epoch) if epoch.get() > high_water => epoch,
+                    Some(_) => return Err(NetsecError::ActivationEpochConflict),
+                    None => high_water
+                        .checked_add(1)
+                        .and_then(NonZeroU64::new)
+                        .ok_or_else(|| NetsecError::Io {
+                            context: "allocate owner activation epoch",
+                            source: std::io::Error::other("activation epoch exhausted"),
+                        })?,
+                };
                 state.activation_high_water = epoch.get();
-                state.activation_epochs.insert(id.as_str().to_owned(), epoch);
+                state
+                    .activation_epochs
+                    .insert(id.as_str().to_owned(), epoch);
             }
             if to == NodeState::Revoked {
                 state.routes.retain(|_, route| !route.references(id));
@@ -528,12 +591,16 @@ impl NetsecStore {
         change: impl FnOnce(&mut NetworkState) -> NetsecResult<T>,
     ) -> NetsecResult<T> {
         let mut current = self.state.lock().map_err(|_| NetsecError::Poisoned)?;
-        let StoreView { topology, confirmed_active } = &mut *current;
+        let StoreView {
+            topology,
+            confirmed_active,
+        } = &mut *current;
         let mut next = topology.clone();
         let output = change(&mut next)?;
         if next != *topology {
             let new_activation = if next.activation_high_water > topology.activation_high_water {
-                next.activation_epochs.iter()
+                next.activation_epochs
+                    .iter()
                     .find(|(_, epoch)| epoch.get() == next.activation_high_water)
                     .map(|(node, epoch)| (node.clone(), *epoch))
             } else {
@@ -548,8 +615,13 @@ impl NetsecStore {
                 return Err(error);
             }
             confirmed_active.retain(|node, epoch| {
-                topology.node(node).is_some_and(|record| record.state == NodeState::Active)
-                    && topology.activation_epochs.get(node).is_some_and(|saved| *saved == *epoch)
+                topology
+                    .node(node)
+                    .is_some_and(|record| record.state == NodeState::Active)
+                    && topology
+                        .activation_epochs
+                        .get(node)
+                        .is_some_and(|saved| *saved == *epoch)
             });
             if let Some((node, epoch)) = new_activation {
                 confirmed_active.insert(node, epoch);

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_persona_title">Persona-Angaben (optional)</string>
+    <string name="uia_persona_show">Persona-Angaben anzeigen</string>
+    <string name="uia_persona_hide">Persona-Angaben ausblenden</string>
+    <string name="uia_persona_hint">Diese Angaben gelten in jedem lokalen Chat mit dieser UIA. Weichen sie vom Text der Persönlichkeit ab, gelten diese Angaben.</string>
+    <string name="uia_persona_gender">Geschlecht</string>
+    <string name="uia_persona_pronouns">Pronomen</string>
+    <string name="uia_persona_address">Anrede der UIA</string>
+    <string name="uia_persona_age">Alter</string>
+    <string name="uia_persona_age_hint">Jahre oder ein Geburtsdatum als JJJJ-MM-TT. Mit Geburtsdatum folgt das Alter dem Kalender.</string>
+    <string name="uia_persona_traits">Eigenschaften</string>
+    <string name="uia_persona_style">Kommunikationsstil</string>
+    <string name="uia_persona_interests">Interessen</string>
+    <string name="uia_persona_humor">Humor</string>
+    <string name="uia_persona_relationship">Beziehungsstil</string>
+    <string name="uia_persona_language">Sprache</string>
+    <string name="uia_persona_language_hint">Zum Beispiel de, en oder auto.</string>
+    <string name="uia_persona_list_hint">Trenne mehrere Einträge mit Kommas.</string>
+    <string name="uia_persona_learning">Lernvorschläge erlauben</string>
+    <string name="uia_persona_learning_hint">Standardmäßig aus. Änderungen werden dir nur vorgeschlagen, nie automatisch übernommen.</string>
+    <string name="uia_persona_locked">Diese UIA hat Persona-Angaben, die dieses Formular nicht anzeigen kann. Sie bleiben unverändert.</string>
+    <string name="uia_persona_invalid">Prüfe diese Angabe: %1$s</string>
+    <string name="uia_persona_too_large">Die Persona-Angaben sind zusammen zu lang.</string>
+    <string name="uia_persona_unavailable">Persona-Angaben sind in dieser App-Version nicht verfügbar.</string>
+</resources>

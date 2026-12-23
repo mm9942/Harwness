@@ -21,6 +21,7 @@
 //! `--help`/`-h`.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 // jemalloc nur mit Cargo-Feature `jemalloc` (Vorgabe aus, G-067): auf
 // 16K-Seiten-Kerneln (RPi 5) ist ein 4K-gebautes jemalloc absturzgefährdet.
@@ -29,39 +30,58 @@
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod admin;
-mod onion_identity;
 mod agent_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod agent_tool_policy;
 mod attach_cmd;
 mod auth;
 mod auth_migrate;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod device_access;
 mod device_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod diagnose;
+mod onion_identity;
+#[cfg(all(unix, feature = "onion"))]
+mod onion_internal;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod onion_rollover;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command_cmd;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal_cmd;
 // #22: automatischer Artefakt-Build der aktiven UIA im Hintergrund.
 mod auto_build;
 mod chat;
+mod chat_work_driver;
 mod cli;
 mod cloud_policy_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+mod fleet_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet-compile"))]
+pub use fleet_cmd::{mount_local_fleet_compile, review_local_fleet_compile};
 mod completions;
 mod connect;
 mod cycle_cmd;
 mod doc_ocr;
 mod dod_cmd;
+mod dod_operator_cmd;
+#[cfg(target_os = "linux")]
+mod dod_session_view;
 // #22: die personalisierte harw mit eingebetteter UIA (`--native`).
 mod cleanup_cmd;
 pub mod embedded_uia;
 mod gateway;
 mod gateway_control_cmd;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_creation_readiness;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_creation_verify;
-#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-mod owner_hub;
 mod home;
+#[cfg(all(unix, feature = "onion-files-client"))]
+mod host_files;
 mod job_worker;
 mod jobs_cmd;
 mod knowledge_cmd;
 mod lens;
 mod lifecycle;
+mod local_projects;
 mod mcp;
 mod mcp_auth;
 mod models;
@@ -70,6 +90,74 @@ mod observe;
 mod onboarding;
 mod op_bridge;
 mod output;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_creation_readiness;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_creation_verify;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+mod owner_hub;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_avatar;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_budget;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_capabilities;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_chat_settings;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_chat_tools;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_checkpoint;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_context;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_cycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_defense;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_intents;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_lifecycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_local_access;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_memory;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_metrics;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_model;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_outreach;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_persona;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_policy;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_project;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_provision;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_recall;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_result;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_sessions;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_setup;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_tasks;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_team;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_threads;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_topic_recall;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_workbench;
+#[cfg(target_os = "linux")]
+mod plan_status;
 mod pr_review;
 mod profile_index;
 mod project_trust;
@@ -87,6 +175,7 @@ mod session_ops;
 mod session_serve;
 mod session_serve_remote;
 mod settings;
+mod setup_cmd;
 mod skill_cmd;
 mod tailscale_cmd;
 mod telegram_launcher;
@@ -94,6 +183,7 @@ mod telegram_launcher;
 mod test_support;
 mod tool_cmd;
 mod uia_bootstrap;
+mod uia_cmd;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -506,19 +596,24 @@ fn init_tracing(settings: &TracingSettings, tui_active: bool) {
             }
             None => tracing_subscriber::registry().with(filter).init(),
         }
-    } else if settings.json {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_target(settings.target_module_paths)
-            .with_writer(std::io::stderr)
-            .init();
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
+        use tracing_subscriber::prelude::*;
+        let layer = tracing_subscriber::fmt::layer()
             .with_target(settings.target_module_paths)
-            .with_writer(std::io::stderr)
-            .init();
+            .with_writer(std::io::stderr);
+        // Only the gateway activates this filter.
+        let repeats = observe::RepeatFilter::gateway();
+        if settings.json {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(layer.json().with_filter(repeats))
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(layer.with_filter(repeats))
+                .init();
+        }
     }
     if settings.log_sensitive {
         LOG_SENSITIVE.store(true, Ordering::Relaxed);
@@ -536,13 +631,20 @@ fn init_tracing(settings: &TracingSettings, tui_active: bool) {
 /// `info` von einem expliziten `--log info` zu unterscheiden. Geparst wird
 /// gegen [`cli::command`], damit Hilfe und Fehler die deutschen Texte zeigen.
 fn parse_cli() -> (Cli, bool) {
+    try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+}
+
+fn try_parse_cli_from(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<(Cli, bool), clap::Error> {
     use clap::FromArgMatches;
-    let mut matches = cli::command().get_matches();
+    let mut command = cli::command();
+    let args = cli::attach_ambiguous_global_values(&command, args);
+    let mut matches = command.try_get_matches_from_mut(args)?;
     let log_explicit = log_flag_explicit(&matches);
-    match Cli::from_arg_matches_mut(&mut matches) {
-        Ok(cli) => (cli, log_explicit),
-        Err(error) => error.format(&mut cli::command()).exit(),
-    }
+    Cli::from_arg_matches_mut(&mut matches)
+        .map(|cli| (cli, log_explicit))
+        .map_err(|error| error.format(&mut command))
 }
 
 /// `true`, wenn `--log` auf der Kommandozeile stand (auch hinter einem
@@ -599,10 +701,16 @@ fn run_kill(_args: Vec<OsString>) -> ExitCode {
 /// gebaute, personalisierte harw ([`run_with_embedded_uia`]) denselben
 /// Einstieg nutzen kann; das Verhalten des `harw`-Binaries ist unverändert.
 pub fn main_entry() -> ExitCode {
+    main_entry_with_first_use(|| {})
+}
+
+pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
     // The agent compiler reads the built-in definitions and the capability
     // catalog through an injected contract (`harw agent …`, `/agent …`, the
     // automatic UIA build); this process provides them.
     harw_registry_defaults::compiler_defaults::install();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    personal_uia_outreach::install_proactive();
     if let Some(args) = kill_passthrough_args(std::env::args_os()) {
         return run_kill(args);
     }
@@ -619,15 +727,41 @@ pub fn main_entry() -> ExitCode {
         parsed => parsed,
     };
     let (cli, log_explicit) = cli;
+    let independent_configuration = match &cli.command {
+        Some(Command::Setup { .. }) => true,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => true,
+        Some(Command::Uia { action }) => action.uses_own_configuration_flow(),
+        _ => false,
+    };
+    if !independent_configuration {
+        first_use();
+    }
     // `-C` und `--profile` gelten prozessweit und müssen vor dem ersten
     // Pfadzugriff (auch dem Laden von `[logging]`) wirken.
     if let Err(error) = apply_process_globals(&cli.global) {
-        eprintln!("harw: {error}");
+        if independent_configuration {
+            eprintln!("harw: Arbeitsverzeichnis oder Profil konnte nicht ausgewählt werden.");
+        } else {
+            eprintln!("harw: {error}");
+        }
         return ExitCode::from(2);
     }
+    if independent_configuration {
+        return match dispatch(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let tui_active = starts_tui(&cli);
-    let logging = if matches!(&cli.command, Some(Command::Cloud { .. })) {
-        // Offline policy inspection reads only its explicit file, not the home.
+    let logging = if matches!(
+        &cli.command,
+        Some(Command::Cloud { .. } | Command::Features)
+    ) {
+        // These commands do not need the home logging configuration.
         harw_config::LoggingSection::default()
     } else {
         load_logging_section(cli.global.home.clone(), tui_active).unwrap_or_default()
@@ -651,6 +785,16 @@ pub fn main_entry() -> ExitCode {
         // Hinweis auf eine neuere Version aus `version.json`; bei Bedarf
         // prüft `harw update --check` losgelöst im Hintergrund.
         update_cmd::on_start(cli.global.home.clone());
+    }
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    if let Some(Command::OperatorCommand(args)) = &cli.command {
+        return match operator_command_cmd::run(args, cli.global.home.clone()) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
     }
     let code = match dispatch(cli) {
         Ok(()) => 0,
@@ -697,6 +841,23 @@ fn starts_tui(cli: &Cli) -> bool {
     match &cli.command {
         None => cli.chat.prompt.is_none(),
         Some(Command::Chat(args)) => args.prompt.is_none(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia {
+            action:
+                cli::UiaAction::Local(_)
+                | cli::UiaAction::Work {
+                    export_activity: None,
+                    ..
+                },
+        }) => true,
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => args.action.is_interactive(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) => args.is_interactive(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => true,
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -717,6 +878,12 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Analyze(_) => "analyze",
             Command::Session { .. } => "session",
             Command::Attach(_) => "attach",
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Command::Diagnose(_) => "diagnose",
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            Command::Terminal(_) => "terminal",
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            Command::OperatorCommand(_) => "command",
             Command::Config { .. } => "config",
             Command::Provider { .. } => "provider",
             Command::Model { .. } => "model",
@@ -733,12 +900,17 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Cloud { .. } => "cloud",
             Command::Gateway { .. } => "gateway",
             Command::Serve { .. } => "serve",
+            Command::LocalWorkDriver { .. } => "__local-work-driver",
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Command::LocalPersonalCycle { .. } => "__local-intent-cycle",
             Command::Web { .. } => "web",
             Command::Service { .. } => "service",
             Command::Mcp { .. } => "mcp",
             Command::Channel { .. } => "channel",
             Command::Init => "init",
             Command::Onboard => "onboard",
+            Command::Setup { .. } => "setup",
+            Command::Features => "features",
             Command::Doctor { .. } => "doctor",
             Command::Update { .. } => "update",
             Command::Device { .. } => "device",
@@ -772,7 +944,7 @@ fn command_label(command: Option<&Command>) -> String {
 /// Befehl würden sie still ignoriert; stattdessen bricht der Aufruf mit
 /// einem Hinweis ab. `analyze` startet keine Sitzung mit zusätzlichen
 /// Arbeitsverzeichnissen, deshalb gilt dort `--add-dir` ebenfalls als
-/// Fehler.
+/// Fehler. Bei `knowledge diary show|search` filtert `--agent` die Einträge.
 ///
 /// # Errors
 /// Ein deutscher Fehlertext, der die Flags, den Befehl und die zulässigen
@@ -781,7 +953,18 @@ fn reject_misplaced_session_flags(
     command: Option<&Command>,
     global: &GlobalArgs,
 ) -> Result<(), String> {
-    let used = global.session_flags_used();
+    let mut used = global.session_flags_used();
+    if matches!(
+        command,
+        Some(Command::Knowledge {
+            action: KnowledgeAction::Diary {
+                action: cli::DiaryAction::Show { .. } | cli::DiaryAction::Search { .. },
+            },
+        })
+    ) {
+        // clap spiegelt den lokalen Filter mit der gemeinsamen Argument-ID an die Wurzel.
+        used.retain(|flag| *flag != "--agent");
+    }
     if used.is_empty() {
         return Ok(());
     }
@@ -814,7 +997,7 @@ fn reject_misplaced_session_flags(
 /// Lehnt `--json` bei Befehlen ohne JSON-Ausgabe ab.
 ///
 /// # Description
-/// JSON liefern `harw session list|show`, `harw jobs …`, `harw cycle …`,
+/// JSON liefern `harw session list|show|backfill-projects`, `harw jobs …`, `harw cycle …`,
 /// `harw skill …`, `harw dod …`, `harw tool …`, `harw cloud policy …`,
 /// `harw knowledge memory|proposals` und
 /// `harw agent skills|plugins`; diese
@@ -829,6 +1012,17 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
     }
     let printer = Printer::new(global.output());
     match command {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia { action: cli::UiaAction::Work { export_activity: None, .. } }) => printer.require_text("harw uia work"),
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) if args.is_interactive() => printer.require_text("harw diagnose"),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => printer.require_text("harw session allow-plan-status"),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => printer.require_text("harw session resume"),
@@ -848,6 +1042,8 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
                 ..
             }
             | Command::Provider { .. }
+            | Command::Setup { .. }
+            | Command::Features
             // PL-97 D3: jede `harw dod`-Aktion liefert eine JSON-Form.
             | Command::Dod { .. }
             // PL-97 B2: `harw tool list|describe` ebenso.
@@ -867,15 +1063,28 @@ fn legacy_hint(old: &str, new: &str) {
 /// # Description
 /// Modus und Ziel werden *vor* dem Chat aufgelöst: ein unbekannter
 /// Modusname darf keine Session starten, und ein `--goal` muss im
-/// Goal-Store stehen, bevor der erste Turn Kontext einsammelt. Die Spec
-/// dient hier nur dem Config-Laden (Home, cwd, Repo-Trust); die eigentliche
-/// Montage baut `chat::run_chat`. `--approval` und `--model` gehen als
-/// Sitzungs-Overrides an die Montage.
+/// Goal-Store stehen, bevor der erste Turn Kontext einsammelt. In einem
+/// Projekt mit eigenem Gedächtnis legt es erst der Chat in dessen Teil an.
+/// Die Spec dient hier nur dem Config-Laden (Home, cwd, Repo-Trust) und der
+/// Projektauflösung; die eigentliche Montage baut `chat::run_chat`.
+/// `--approval` und `--model` gehen als Sitzungs-Overrides an die Montage.
 ///
 /// # Errors
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
 /// Chat selbst.
 fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String> {
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    let remote_workspace = chat_args.remote_workspace.clone();
+    #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+    let remote_workspace = None;
+    run_chat_entry_with_workspace(global, chat_args, remote_workspace)
+}
+
+fn run_chat_entry_with_workspace(
+    global: &GlobalArgs,
+    chat_args: ChatArgs,
+    remote_workspace: Option<PathBuf>,
+) -> Result<(), String> {
     let (entry, surface) = if chat_args.prompt.is_some() {
         (EntryKind::OneShot, IngressSurface::Cli)
     } else {
@@ -890,6 +1099,7 @@ fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String
         mode: startup.mode,
         plan: startup.services.to_runtime(),
         goal_context: startup.goal_context,
+        deferred_planning: startup.deferred,
         approval: global.approval,
         model: global.model.clone(),
         agent: global.agent.clone(),
@@ -903,6 +1113,7 @@ fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String
             all_projects: chat_args.all,
             verbose: global.verbose,
             add_dirs: global.add_dir.clone(),
+            remote_workspace,
         },
     )
 }
@@ -925,6 +1136,80 @@ fn run_debug_classify(input: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Public compile-time capabilities of this executable. They say nothing
+/// about runtime policy, grants, or the readiness of any listener.
+fn compiled_features() -> impl Iterator<Item = &'static str> {
+    [
+        (
+            "linux-product",
+            cfg!(all(target_os = "linux", feature = "linux-product")),
+        ),
+        (
+            "linux-agent-channels",
+            cfg!(all(target_os = "linux", feature = "linux-agent-channels")),
+        ),
+        (
+            "onion-child-info-broker",
+            cfg!(all(
+                target_os = "linux",
+                feature = "onion-child-info-broker"
+            )),
+        ),
+        (
+            "onion-internal-probe",
+            cfg!(all(target_os = "linux", feature = "onion-internal-probe")),
+        ),
+        ("onion", cfg!(all(target_os = "linux", feature = "onion"))),
+        (
+            "direct-owner-placement",
+            cfg!(all(target_os = "linux", feature = "direct-owner-placement")),
+        ),
+        ("eop-client", cfg!(feature = "eop-client")),
+        ("onion-dod-client", cfg!(feature = "onion-dod-client")),
+        (
+            "onion-files-client",
+            cfg!(all(unix, feature = "onion-files-client")),
+        ),
+        (
+            "onion-fleet",
+            cfg!(all(target_os = "linux", feature = "onion-fleet")),
+        ),
+        (
+            "onion-fleet-process",
+            cfg!(all(target_os = "linux", feature = "onion-fleet-process")),
+        ),
+        (
+            "onion-operator-command",
+            cfg!(all(target_os = "linux", feature = "onion-operator-command")),
+        ),
+        (
+            "onion-operator-command-client",
+            cfg!(all(unix, feature = "onion-operator-command-client")),
+        ),
+        (
+            "onion-terminal",
+            cfg!(all(target_os = "linux", feature = "onion-terminal")),
+        ),
+        (
+            "onion-terminal-client",
+            cfg!(all(unix, feature = "onion-terminal-client")),
+        ),
+        (
+            "owner-placement-hub",
+            cfg!(all(target_os = "linux", feature = "owner-placement-hub")),
+        ),
+        (
+            "owner-placement-hub-onion",
+            cfg!(all(
+                target_os = "linux",
+                feature = "owner-placement-hub-onion"
+            )),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+}
+
 /// Routet den geparsten Command; ohne Subcommand startet der Chat.
 fn dispatch(cli: Cli) -> Result<(), String> {
     let Cli {
@@ -939,14 +1224,25 @@ fn dispatch(cli: Cli) -> Result<(), String> {
 
     match command {
         None => run_chat_entry(&global, root_chat),
+        Some(Command::Features) => {
+            let names: Vec<_> = compiled_features().collect();
+            Printer::new(global.output())
+                .value(&names.join("\n"), serde_json::json!({ "features": names }))
+        }
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
-        Some(Command::Exec(args)) => run_chat_entry(
+        Some(Command::Exec(args)) => run_chat_entry_with_workspace(
             &global,
             ChatArgs {
                 prompt: Some(args.prompt.join(" ")),
                 resume: None,
                 all: false,
+                #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+                remote_workspace: None,
             },
+            #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+            args.remote_workspace,
+            #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+            None,
         ),
         Some(Command::Session { action }) => match session_cmd::run(&global, action)? {
             Some(id) => run_chat_entry(
@@ -955,17 +1251,31 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     prompt: None,
                     resume: Some(Some(id)),
                     all: false,
+                    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+                    remote_workspace: None,
                 },
             ),
             None => Ok(()),
         },
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(args)) => diagnose::run(&global, args),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(args)) => {
+            match operator_command_cmd::run(&args, home_override)? {
+                0 => Ok(()),
+                code => Err(format!("operator command exited with status {code}")),
+            }
+        }
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
             home::ensure_home(&home).map_err(|error| error.to_string())?;
-            onboarding::run_wizard(&home)
+            onboarding::run_wizard(&home).map(|_| ())
         }
+        Some(Command::Setup { action }) => setup_cmd::run(home_override, action),
         Some(Command::Channel {
             action: ChannelAction::Connect { channel, pair },
         }) => {
@@ -996,12 +1306,22 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         }
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::VerifyOwnerCreationReceipt { pin, tenant, session }),
+            action:
+                Some(cli::GatewayAction::VerifyOwnerCreationReceipt {
+                    pin,
+                    tenant,
+                    session,
+                }),
             ..
         }) => owner_creation_verify::run(&pin, &tenant, &session),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::VerifyOwnerCreationReadiness { pin, tenant, session }),
+            action:
+                Some(cli::GatewayAction::VerifyOwnerCreationReadiness {
+                    pin,
+                    tenant,
+                    session,
+                }),
             ..
         }) => owner_creation_readiness::run(&pin, &tenant, &session),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
@@ -1009,6 +1329,21 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             action: Some(cli::GatewayAction::OwnerPlacementHub { config }),
             ..
         }) => owner_hub::run(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubPrepareSession { config }),
+            ..
+        }) => owner_hub::prepare_session(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action:
+                Some(cli::GatewayAction::OwnerHubOnionIdentity {
+                    service_state,
+                    service_cache,
+                    port,
+                }),
+            ..
+        }) => owner_hub::print_onion_identity(&service_state, &service_cache, port),
         Some(Command::Gateway {
             action: Some(action),
             ..
@@ -1021,6 +1356,13 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Serve { config_dir }) => {
             let (layers, storage_root, home) = resolve_serve_paths(home_override, config_dir)?;
             serve_mcp(layers, storage_root, home)
+        }
+        Some(Command::LocalWorkDriver { work_id }) => {
+            chat_work_driver::run_detached(home_override, &work_id)
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { work_id }) => {
+            personal_uia_cycle::launch::run_detached(home_override, &work_id)
         }
         Some(Command::Mcp { action }) => mcp::run(home_override, action),
         Some(Command::Web {
@@ -1094,18 +1436,30 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Tailscale { action }) => tailscale_cmd::run(action),
         Some(Command::Device { action }) => device_cmd::run(&global, action),
         Some(Command::Node { action }) => node_cmd::run(&global, action),
-        Some(Command::Cloud { action }) => cloud_policy_cmd::run(&global, action),
+        Some(Command::Cloud {
+            action: cli::CloudAction::Policy { action },
+        }) => cloud_policy_cmd::run(&global, action),
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        Some(Command::Cloud {
+            action: cli::CloudAction::Fleet { action },
+        }) => fleet_cmd::run(home_override, action, global.output()),
         Some(Command::Admin { action }) => admin::run(&global, action),
         Some(Command::Update {
             check,
             yes,
             dismiss,
+            channel,
+            restart,
+            rollback,
         }) => update_cmd::run(
             home_override,
             update_cmd::UpdateArgs {
                 check,
                 yes,
                 dismiss,
+                channel,
+                restart,
+                rollback,
             },
         ),
         Some(Command::Install { print_systemd }) => {
@@ -1151,6 +1505,193 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             lifecycle::uninstall(home_override, &scope, dry_run, yes)
         }
         Some(Command::Uia { action }) => match action {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::List {
+                device: Some(device),
+                instance,
+            } => personal_uia_provision::device_list::run(&global, &device, instance.as_deref()),
+            cli::UiaAction::List { .. } => uia_cmd::list(&global),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Discover { host } => attach_cmd::hosted::discovery::run(&global, &host),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Chat(args) => attach_cmd::hosted::personal::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::LocalAccess(args) => personal_uia_local_access::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Local(args) => attach_cmd::hosted::personal::local::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::WebLogin {
+                host,
+                origin,
+                step_up,
+                context_session,
+            } => web::assistant::issue(&global, &host, &origin, step_up, context_session),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Capabilities {
+                device,
+                instance,
+                purpose,
+                allow_reviewed_stop,
+            } => personal_uia_capabilities::list(
+                &global,
+                &device,
+                instance.as_deref(),
+                purpose,
+                allow_reviewed_stop,
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Work {
+                device,
+                instance,
+                export_activity,
+                allow_reviewed_stop,
+            } => {
+                if let Some(work) = export_activity {
+                    personal_uia_capabilities::activity::export(
+                        &global,
+                        &device,
+                        instance.as_deref(),
+                        &work,
+                    )
+                } else {
+                    personal_uia_capabilities::work(
+                        &global,
+                        &device,
+                        instance.as_deref(),
+                        allow_reviewed_stop,
+                    )
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Workbench {
+                device,
+                instance,
+                work_id,
+            } => personal_uia_capabilities::activity::workbench::run(
+                &global, &device, &instance, &work_id,
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Avatar(args) => personal_uia_avatar::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Lifecycle(args) => personal_uia_lifecycle::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Budget(args) => personal_uia_budget::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Policy(args) => personal_uia_policy::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Notebook(args) => personal_uia_workbench::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Outreach(args) => personal_uia_outreach::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Persona(args) => personal_uia_memory::run_persona(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::CyclePersonal(args) => personal_uia_cycle::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Team(args) => personal_uia_team::execute(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ProvisionPersonal {
+                definition_id,
+                owner_device,
+                confirm,
+            } => personal_uia_provision::run(
+                &global,
+                &definition_id,
+                &owner_device,
+                confirm.as_deref(),
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Provisioning(args) => {
+                personal_uia_provision::access::run(&global, args)
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::GrantPersonal {
+                device,
+                instance,
+                expires_at,
+                duration,
+                until_revoked,
+                read_conversation,
+                send_messages,
+                observe_activity,
+                delegate_tasks,
+                read_persona_revision,
+                configure,
+                manage_lifecycle,
+                allow_manage_devices,
+                allow_cancel_tasks,
+                allow_steer_tasks,
+                allow_start_tasks,
+                allow_approval_answers,
+                allow_session_access,
+                allow_session,
+                allow_all_sessions,
+                confirm,
+            } => {
+                let session_rights: Vec<harw_protocol::uia::AssistantSessionRight> =
+                    allow_session_access.into_iter().map(Into::into).collect();
+                personal_uia_grant::grant(
+                    &global,
+                    &device,
+                    instance.as_deref(),
+                    personal_uia_grant::RequestedTerm {
+                        expires_at: expires_at.as_deref(),
+                        duration,
+                        until_revoked,
+                    },
+                    personal_uia_grant::GrantPermissions {
+                        read_conversation,
+                        send_messages,
+                        observe_activity,
+                        delegate_tasks,
+                        read_persona_revision,
+                        configure,
+                        manage_lifecycle,
+                        manage_devices: allow_manage_devices,
+                        cancel_tasks: allow_cancel_tasks,
+                        steer_tasks: allow_steer_tasks,
+                        answer_approvals: allow_approval_answers,
+                    },
+                    personal_uia_grant::LocalRights {
+                        start_directories: &allow_start_tasks,
+                        sessions: personal_uia_grant::SessionChoice {
+                            rights: &session_rights,
+                            selected: &allow_session,
+                            all: allow_all_sessions,
+                        },
+                    },
+                    confirm.as_deref(),
+                )
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::RevokePersonal {
+                device,
+                instance,
+                confirm,
+            } => personal_uia_grant::revoke(
+                &global,
+                &device,
+                instance.as_deref(),
+                confirm.as_deref(),
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ExportPersonalReference { device, instance } => {
+                personal_uia_grant::export_reference(&global, &device, instance.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ConfigurePersonalModel {
+                device,
+                instance,
+                selection,
+                confirm,
+            } => personal_uia_model::run(
+                &global,
+                &device,
+                instance.as_deref(),
+                &selection,
+                confirm.as_deref(),
+            ),
             cli::UiaAction::New => {
                 legacy_hint("uia new", "agent uia-new");
                 agent_cmd::run(&global, AgentAction::UiaNew)
@@ -1178,6 +1719,19 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Diagnose(_)) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Session {
+            action: SessionAction::AllowPlanStatus { .. },
+        }) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(_)) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(_)) => return Ok(()),
         // The dedicated Hub does not read or migrate ordinary application config.
         #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
         Some(Command::Gateway {
@@ -1192,13 +1746,19 @@ fn run_startup_migrations(
         }) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }),
+            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }
+                | cli::GatewayAction::OwnerHubPrepareSession { .. }),
             ..
         }) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { .. }),
+            ..
+        }) => return Ok(()),
+        Some(Command::Attach(args)) if !args.in_process => return Ok(()),
         // Der Modell-Katalog und der Wissensindex lesen keine Konfiguration.
         Some(
-            Command::Attach(_)
-            | Command::Gateway {
+            Command::Gateway {
                 action: Some(cli::GatewayAction::Control(_)),
                 ..
             }
@@ -1209,7 +1769,9 @@ fn run_startup_migrations(
                 action: KnowledgeAction::Index { .. },
             }
             | Command::Session {
-                action: SessionAction::List { .. } | SessionAction::Show { .. },
+                action: SessionAction::List { .. }
+                    | SessionAction::Show { .. }
+                    | SessionAction::BackfillProjects(_),
             }
             // PL-97 B3: `harw skill validate` prüft nur ein Verzeichnis.
             | Command::Skill {
@@ -1224,6 +1786,7 @@ fn run_startup_migrations(
         None
         | Some(
             Command::Chat(_)
+            | Command::Attach(_)
             | Command::Exec(_)
             | Command::Session { .. }
             | Command::Onboard
@@ -1263,11 +1826,16 @@ fn run_startup_migrations(
                 }
             }
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { .. }) => return Ok(()),
         Some(
             Command::Init
+            | Command::Features
+            | Command::Setup { .. }
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }
+            | Command::LocalWorkDriver { .. }
             | Command::Completions(_)
             | Command::Device { .. }
             | Command::Node { .. }
@@ -1352,8 +1920,17 @@ fn cmd_init(home_override: Option<PathBuf>) -> Result<(), String> {
     println!("neu geschriebene Dateien: {}", report.written_files.len());
 
     let cwd = std::env::current_dir().map_err(|error| format!("cwd: {error}"))?;
-    let project =
-        harw_home::project::discover_project(&cwd, &[]).map_err(|error| error.to_string())?;
+    // Vor `git init` und dem Projektzustand: beides gehört nur in ein
+    // gewöhnliches Projekt.
+    runtime_entry::refuse_isolated(&home, &cwd, "harw init")?;
+    let context = runtime_entry::profile_memory_context(&home, &cwd)?;
+    if let Some(reason) = context.memory.state().reason() {
+        return Err(format!(
+            "harw init: {}: {reason}",
+            context.memory.project_root().display()
+        ));
+    }
+    let project = &context.project;
     if !project.root.join(".git").exists() {
         let status = ProcessCommand::new("git")
             .arg("init")
@@ -1373,7 +1950,7 @@ fn cmd_init(home_override: Option<PathBuf>) -> Result<(), String> {
         }
         println!("Git-Repository angelegt: {}", project.root.display());
     }
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    let project_home = &context.project_home;
     project_home.ensure().map_err(|error| error.to_string())?;
     println!(
         "Harw-Projektzustand angelegt: {}",
@@ -1518,6 +2095,12 @@ fn serve_mcp(
         );
     }
 
+    // Der Dienst arbeitet auf Job- und Wissensspeicher des Profils.
+    if let Some(home) = home.as_deref() {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        runtime_entry::refuse_isolated(home, &cwd, "harw serve")?;
+    }
+
     require_home_for_sealed_refs(&config, home.as_deref())?;
     let secret_resolver = open_serve_secret_resolver(&config, home.as_deref())?;
     // `doc.read_pdf` (docs/design/doc_read_pdf_design.md §W4): nutzt Mistral
@@ -1532,6 +2115,7 @@ fn serve_mcp(
     );
     let authenticator = build_authenticator(
         &config,
+        home.as_deref().unwrap_or(&storage_root),
         secret_resolver
             .as_ref()
             .map(|resolver| resolver as &dyn SecretResolver),
@@ -1552,6 +2136,8 @@ fn serve_mcp(
             )
         })?;
     let store = Arc::new(JobStore::new(&storage_root));
+    // Validate profile-wide lane limits before binding any listener.
+    let worker_options = job_worker::JobWorkerOptions::for_serve(home.as_deref(), &store, &config)?;
     let executions = Arc::new(JobExecutionRegistry::new());
     let provider: Arc<dyn ModelProvider> =
         build_serve_provider(&config, home.as_deref(), secret_resolver.as_ref())?.into();
@@ -1569,16 +2155,14 @@ fn serve_mcp(
     // ist das Arbeitsverzeichnis des Dienstes — dagegen löst der Worker die
     // Pfade des Mutationsvertrags auf.
     let plan_node_services = match home.as_deref() {
-        // Nur das Vorhandensein eines HARW-Home entscheidet (`plans/` gibt es
-        // nur unter Home). Der Home-Pfad selbst fließt hier nicht ein: der
-        // Projekt-Root von `build_plan_node_services` ist laut Kommentar
-        // oben bewusst das Arbeitsverzeichnis des Dienstes
-        // (`std::env::current_dir()`), nicht `home_path` — `runtime_root`
-        // unten ist die Stelle, die `home_path` tatsächlich verwendet.
-        Some(_) => {
+        // Der Projekt-Root ist laut Kommentar oben bewusst das
+        // Arbeitsverzeichnis des Dienstes (`std::env::current_dir()`), nicht
+        // `home_path`; das Home dient hier nur dazu, das Projekt in dessen
+        // Registry aufzulösen.
+        Some(home_path) => {
             let plan_config = plan_tool_config_from_section(&config.harness.tools.plan)?;
             let project_root = std::env::current_dir().map_err(|error| error.to_string())?;
-            build_plan_node_services(&plan_config, &project_root)?
+            build_plan_node_services(home_path, &plan_config, &project_root)?
         }
         // Ohne HARW-Home gibt es kein `plans/`-Verzeichnis. `plan-node`-Jobs
         // enden dann sichtbar als blockiert, statt still übersprungen zu werden.
@@ -1621,6 +2205,20 @@ fn serve_mcp(
         verify_runner,
     });
 
+    // Neben dem Profil bedient der Worker die Teile isolierter Projekte, aber
+    // nur auf dem Job-Speicher des aktiven Profils: ein externes
+    // Config-Verzeichnis und ein Dienst ohne Home haben keine.
+    let parts = home
+        .as_deref()
+        .filter(|home| {
+            harw_home::profile_dir(home, &harw_home::active_profile_name(home))
+                .is_ok_and(|profile| profile == storage_root)
+        })
+        .map(|home| job_worker::PartSource {
+            home: home.to_path_buf(),
+            configured_submitters: Arc::clone(&worker_context.configured_submitters),
+        });
+
     // Zwei Runtimes (G-054): der Listener behält seine `current_thread`-Runtime
     // auf dem Hauptthread; der Job-Worker bekommt eine eigene auf einem eigenen
     // Thread. Beide werden vor dem Binden gebaut, damit ein Runtime-Fehler den
@@ -1661,9 +2259,6 @@ fn serve_mcp(
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    // R18 P4: WorkDriver-Spur nach `[harness.jobs]` (höchstens so viele
-    // Läufe gleichzeitig wie Jobs laufen dürfen, mindestens einer).
-    let worker_options = job_worker::JobWorkerOptions::from_config(&config);
     let worker = spawn_job_worker_thread(worker_runtime, move || {
         job_worker::run_job_worker_with_options(
             store,
@@ -1672,7 +2267,10 @@ fn serve_mcp(
             plan_node_services,
             shutdown_rx,
             worker_context,
-            worker_options,
+            job_worker::JobWorkerService {
+                options: worker_options,
+                parts,
+            },
         )
     })?;
 
@@ -2098,13 +2696,17 @@ fn build_principal_registry(config: &ResolvedConfig) -> Result<PrincipalRegistry
 /// partial or silently-excluded principal set.
 fn build_authenticator(
     config: &ResolvedConfig,
+    credential_home: &Path,
     resolver: Option<&dyn SecretResolver>,
 ) -> Result<Arc<dyn McpAuthenticator>, String> {
     let mut entries = Vec::with_capacity(config.harness.mcp_listener.principals.len());
     for principal in &config.harness.mcp_listener.principals {
-        let credential =
-            mcp_auth::resolve_mcp_credential_with_resolver(&principal.credential_ref, resolver)
-                .map_err(|error| format!("principal '{}': {error}", principal.id))?;
+        let credential = mcp_auth::resolve_mcp_credential_for_home(
+            Some(credential_home),
+            &principal.credential_ref,
+            resolver,
+        )
+        .map_err(|_| format!("principal '{}' has no usable credential", principal.id))?;
         entries.push((principal.id.clone(), credential));
     }
     Ok(Arc::new(StaticBearerAuthenticator::new(entries)))
@@ -2503,7 +3105,8 @@ impl PlanServices {
 ///
 /// Ein `String`, wenn ein persistenter Store sein Wurzelverzeichnis nicht
 /// öffnen kann oder einen vorhandenen Stand nicht gegen die Konfiguration
-/// validieren konnte.
+/// validieren konnte. Für den Teil eines isolierten Projekts nennt er weder
+/// Pfad noch Ursache.
 ///
 /// # Concurrency
 ///
@@ -2527,25 +3130,40 @@ pub(crate) fn build_plan_services(
         });
     }
 
-    project_home.ensure().map_err(|error| error.to_string())?;
+    // Die Pfade eines Teils enthalten dessen Kennung; sie steht in keinem Log
+    // und keiner Meldung.
+    let part = *project_home == harw_home::project::ProjectHome::for_part(project_home.dir.clone());
+    project_home.ensure().map_err(|error| {
+        if part {
+            "Das Gedächtnis des Projekts konnte nicht geöffnet werden".to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
     let plan_root = project_home.plans_dir().join(plan_space);
     let goal_root = project_home.goals_dir().join(goal_space);
 
     let (plan, goal): (Arc<dyn PlanStore>, Arc<dyn GoalStore>) = if config.persist {
         let plan_store =
             FilePlanStore::with_config(&plan_root, config.clone()).map_err(|error| {
+                if part {
+                    return "Der Plan-Store des Projekts konnte nicht geöffnet werden".to_owned();
+                }
                 format!(
                     "Plan-Store unter {} konnte nicht geöffnet werden: {error}",
                     plan_root.display()
                 )
             })?;
         let goal_store = FileGoalStore::new(&goal_root).map_err(|error| {
+            if part {
+                return "Der Goal-Store des Projekts konnte nicht geöffnet werden".to_owned();
+            }
             format!(
                 "Goal-Store unter {} konnte nicht geöffnet werden: {error}",
                 goal_root.display()
             )
         })?;
-        (Arc::new(plan_store), Arc::new(goal_store))
+        (Arc::new(plan_store), Arc::new(goal_store.with_live_reads()))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
@@ -2555,13 +3173,21 @@ pub(crate) fn build_plan_services(
 
     let findings = Arc::new(FindingStore::new(project_home.plans_dir()));
 
-    tracing::info!(
-        persist = config.persist,
-        plan_root = %plan_root.display(),
-        goal_root = %goal_root.display(),
-        max_nodes = config.max_nodes,
-        "plan.services.registered"
-    );
+    if part {
+        tracing::info!(
+            persist = config.persist,
+            max_nodes = config.max_nodes,
+            "plan.services.registered"
+        );
+    } else {
+        tracing::info!(
+            persist = config.persist,
+            plan_root = %plan_root.display(),
+            goal_root = %goal_root.display(),
+            max_nodes = config.max_nodes,
+            "plan.services.registered"
+        );
+    }
 
     Ok(PlanServices {
         plan: Some(plan),
@@ -2623,6 +3249,9 @@ struct PlanningStartup {
     goal_context: Option<Arc<dyn ContextProvider>>,
     /// Plan-Dienste (Plan-, Goal- und Finding-Store, falls aktiv).
     services: PlanServices,
+    /// Gesetzt, wenn das Projekt nicht als gewöhnlich feststand: `services` und
+    /// `goal_context` sind dann leer, der Chat öffnet die Planung selbst.
+    deferred: Option<chat::DeferredPlanning>,
 }
 
 /// Legt das Startziel an und bindet es an den Plan.
@@ -2740,7 +3369,8 @@ fn seed_startup_goal(
     let plan_id = plan.id.clone();
     let revision = plan.revision;
     let bind_event = goal_store
-        .apply(
+        .apply_at_revision(
+            Some(set_event.revision),
             GoalAction::BindPlan {
                 plan_id: plan_id.clone(),
                 revision,
@@ -2754,6 +3384,17 @@ fn seed_startup_goal(
          (Goal-Revision {}).",
         bind_event.revision
     ))
+}
+
+/// Legt das Ziel aus `--goal` an und meldet es auf stdout.
+///
+/// # Errors
+/// Wie [`seed_startup_goal`].
+fn announce_startup_goal(services: &PlanServices, statement: &str) -> Result<(), String> {
+    let summary = seed_startup_goal(services, statement, STARTUP_GOAL_ID)?;
+    tracing::info!(goal_id = STARTUP_GOAL_ID, "startup.goal.seeded");
+    println!("{summary}");
+    Ok(())
 }
 
 /// Baut die Plan-Dienste, mit denen der Job-Worker `plan-node`-Jobs ausführt.
@@ -2775,33 +3416,80 @@ fn seed_startup_goal(
 /// wird nicht gewährt.
 ///
 /// # Argumente
-/// - `home` (`&Path`): HARW-Home; darunter liegen `plans/` und `goals/`.
+/// - `home` (`&Path`): HARW-Home, dessen Registry das Projekt auflöst.
 /// - `config` (`&PlanToolConfig`): Gate und Grenzen der Planungsfläche.
 /// - `project_root` (`&Path`): Wurzel des Arbeitsbereichs, gegen die die Pfade
-///   des Mutationsvertrags aufgelöst werden.
+///   des Mutationsvertrags aufgelöst werden. `plans/` und `goals/` liegen in
+///   seinem Projekt, bei einem isolierten Projekt in dessen Teil.
 ///
 /// # Rückgabe
 /// `Some(_)`, wenn die Planungsfläche aktiv ist und einen Plan-Store hat;
-/// `None`, wenn `[tools.plan] enabled = false` — dann meldet der Worker jeden
-/// `plan-node`-Job sichtbar als blockiert.
+/// `None`, wenn `[tools.plan] enabled = false` oder das Projekt-Gedächtnis
+/// zurzeit nicht benutzbar ist — dann meldet der Worker jeden `plan-node`-Job
+/// sichtbar als blockiert.
 ///
 /// # Fehler
+/// - `Err(String)`: das Projekt ließ sich nicht auflösen oder der Teil eines
+///   isolierten Projekts nicht vorbereiten.
 /// - `Err(String)`: die Plan-Dienste ließen sich nicht aufbauen oder
 ///   `project_root` ließ sich nicht als Workspace binden
 ///   ([`harw_runtime::RuntimeError::Sandbox`]).
 fn build_plan_node_services(
+    home: &Path,
     config: &PlanToolConfig,
     project_root: &Path,
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
-    let project = harw_home::project::discover_project(project_root, &[])
-        .map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
-    let services = build_plan_services(
-        &project_home,
-        config,
-        DEFAULT_PLAN_SPACE,
-        DEFAULT_GOAL_SPACE,
-    )?;
+    let context = runtime_entry::profile_memory_context(home, project_root)?;
+    if context.memory.write_root().is_none() {
+        return Ok(None);
+    }
+    if context.memory.state() == harw_home::ProjectMemoryState::Isolated {
+        // Ohne Planungsfläche entsteht auch im Teil nichts.
+        if !config.is_enabled() {
+            return Ok(None);
+        }
+        // `part.v1` steht vor jedem anderen Inhalt eines Teils.
+        harw_runtime::prepare_project_home(&context).map_err(|error| error.to_string())?;
+        return build_plan_home_services(config, &context.project_home, project_root);
+    }
+    // Der Ordner des gewöhnlichen Projekts selbst, auch wenn es in einem
+    // Repository mit eigenem Gedächtnis liegt.
+    let project = harw_home::project::ProjectRoot {
+        root: context.memory.project_root().to_path_buf(),
+        ..context.project
+    };
+    build_plan_worker_services(config, &project, project_root)
+}
+
+/// Öffnet die Plan-Dienste im Ordner von `project`. Nur für gewöhnliche
+/// Projekte: für ein isoliertes ist das aufgelöste Projekt-Home nötig
+/// ([`build_plan_home_services`]).
+///
+/// # Errors
+/// Wie [`build_plan_home_services`].
+fn build_plan_worker_services(
+    config: &PlanToolConfig,
+    project: &harw_home::project::ProjectRoot,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
+    let project_home = harw_home::project::ProjectHome::at(project);
+    build_plan_home_services(config, &project_home, project_root)
+}
+
+/// Öffnet die Plan-Dienste im aufgelösten `project_home`, dem Ordner eines
+/// gewöhnlichen oder dem Teil eines isolierten Projekts. `project_root` ist die
+/// Obergrenze der Sandbox jedes Knotens.
+///
+/// # Errors
+/// Die Stores ließen sich nicht öffnen oder `project_root` nicht als Workspace
+/// binden.
+pub(crate) fn build_plan_home_services(
+    config: &PlanToolConfig,
+    project_home: &harw_home::project::ProjectHome,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
+    let services =
+        build_plan_services(project_home, config, DEFAULT_PLAN_SPACE, DEFAULT_GOAL_SPACE)?;
     let Some(plan) = services.plan else {
         return Ok(None);
     };
@@ -2856,10 +3544,13 @@ fn local_runtime_spec(
 ///    hier ab, bevor irgendein Store entsteht. Der Modus ist ein Rückgabewert,
 ///    kein Prozesszustand.
 /// 3. `[tools.plan]` in **eine** [`PlanToolConfig`] übersetzen.
-/// 4. Mit genau dieser Konfiguration die Dienste bauen
+/// 4. Das Projekt auflösen. Steht es nicht als gewöhnlich fest, endet die
+///    Funktion hier, ohne einen Store zu öffnen, und reicht `--goal` weiter
+///    ([`chat::DeferredPlanning`]).
+/// 5. Mit genau dieser Konfiguration die Dienste bauen
 ///    ([`build_plan_services`]).
-/// 5. Den [`GoalContextProvider`] vorbereiten.
-/// 6. Ein `--goal` anlegen und binden.
+/// 6. Den [`GoalContextProvider`] vorbereiten.
+/// 7. Ein `--goal` anlegen und binden.
 ///
 /// Die Freigabepolitik aus `[policy] require_approval_for` baut die
 /// [`harw_runtime::RuntimeAssembly`] selbst; sie ist deshalb nicht Teil des
@@ -2873,12 +3564,13 @@ fn local_runtime_spec(
 ///
 /// # Returns
 /// Den [`PlanningStartup`] mit Modus, Konfiguration, Ziel-Kontext und
-/// Plan-Diensten.
+/// Plan-Diensten; mit gesetztem `deferred` sind die letzten beiden leer.
 ///
 /// # Errors
 /// Ein `String` bei Home-, Config- oder Trust-Ladefehler, unbekanntem Modus,
 /// ungültiger `[tools.plan]`-Sektion, nicht öffenbarem Store oder abgelehnter
-/// Ziel-Mutation.
+/// Ziel-Mutation. Ein nicht auflösbares Projekt ist hier kein Fehler; der Chat
+/// löst es selbst auf und meldet ihn.
 ///
 /// # Concurrency
 /// Rein synchron; kein globaler Zustand.
@@ -2898,11 +3590,30 @@ fn prepare_planning_startup(
     );
 
     let plan_config = plan_tool_config_from_section(&config.harness.tools.plan)?;
-    let project =
-        harw_home::project::discover_project(&spec.cwd, &[]).map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    // Ein Fehler der Auflösung entfällt hier mit Absicht: sie gilt nur für die
+    // Identität des Profils. Der Chat löst mit seiner UIA erneut auf, meldet
+    // den Fehler oder öffnet die Planung.
+    let ordinary = runtime_entry::profile_memory_context(&spec.home, &spec.cwd)
+        .ok()
+        .filter(|context| context.memory.state() == harw_home::ProjectMemoryState::Ordinary);
+    let Some(context) = ordinary else {
+        return Ok(PlanningStartup {
+            mode,
+            services: PlanServices {
+                plan: None,
+                goal: None,
+                findings: None,
+                config: plan_config.clone(),
+            },
+            plan_config,
+            goal_context: None,
+            deferred: Some(chat::DeferredPlanning {
+                goal: requested_goal.map(str::to_owned),
+            }),
+        });
+    };
     let services = build_plan_services(
-        &project_home,
+        &context.project_home,
         &plan_config,
         DEFAULT_PLAN_SPACE,
         DEFAULT_GOAL_SPACE,
@@ -2918,9 +3629,7 @@ fn prepare_planning_startup(
     };
 
     if let Some(statement) = requested_goal {
-        let summary = seed_startup_goal(&services, statement, STARTUP_GOAL_ID)?;
-        tracing::info!(goal_id = STARTUP_GOAL_ID, "startup.goal.seeded");
-        println!("{summary}");
+        announce_startup_goal(&services, statement)?;
     }
 
     Ok(PlanningStartup {
@@ -2928,6 +3637,7 @@ fn prepare_planning_startup(
         plan_config,
         goal_context,
         services,
+        deferred: None,
     })
 }
 
@@ -3097,7 +3807,8 @@ fn analyze_assembly(
 /// `Ok(())`, nachdem der Bericht der Operation ausgegeben wurde.
 ///
 /// # Errors
-/// Ein `String` bei widersprüchlichen Flags, abgeschalteter Planungsfläche,
+/// Ein `String` bei widersprüchlichen Flags, einem Projekt mit eigenem oder
+/// zurzeit nicht benutzbarem Gedächtnis, abgeschalteter Planungsfläche,
 /// Config-/Trust-/Montagefehlern (inkl. fehlender Provider-Einrichtung ohne
 /// `--dry-run`), zu niedriger Berechtigungsstufe oder abgelehnter Operation.
 ///
@@ -3108,9 +3819,16 @@ fn cmd_analyze(global: &GlobalArgs, args: &AnalyzeArgs) -> Result<(), String> {
     let tokens = analyze_tokens(args)?;
     let mut spec =
         local_runtime_spec(global.home.clone(), EntryKind::Analyze, IngressSurface::Cli)?;
+    runtime_entry::refuse_isolated(&spec.home, &spec.cwd, "harw analyze")?;
     let startup = prepare_planning_startup(&spec, global.mode.as_deref(), global.goal.as_deref())?;
     if !startup.plan_config.is_enabled() {
         return Err(analyze_plan_surface_disabled());
+    }
+    if startup.deferred.is_some() {
+        return Err(
+            "harw analyze ist nicht möglich: Das Projekt-Gedächtnis ist zurzeit nicht benutzbar."
+                .to_owned(),
+        );
     }
     let plan = startup
         .services
@@ -3656,6 +4374,7 @@ fn print_runtime_rights(home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_entry::memory_fixture::{World, tree};
     use crate::test_support::{TestError, TestResult, ctx};
 
     #[test]
@@ -3710,6 +4429,144 @@ mod tests {
             .try_get_matches_from(["harw", "doctor", "--log", "debug"])
             .map_err(ctx("--log after subcommand parses"))?;
         assert!(log_flag_explicit(&after_subcommand));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_implicit_chat_keeps_required_global_values() -> TestResult {
+        let (cli, log_explicit) = try_parse_cli_from(
+            [
+                "harw",
+                "-C",
+                "/tmp/work tree",
+                "--mode",
+                "chat",
+                "--approval",
+                "ask",
+                "--agent",
+                "uia",
+                "--goal",
+                "help",
+                "--log",
+                "info",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx(
+            "implicit chat with global values that match subcommands",
+        ))?;
+        assert!(cli.command.is_none());
+        assert_eq!(cli.chat.prompt, None);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("/tmp/work tree")));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(
+            cli.global.approval,
+            Some(harw_extension_api::ApprovalMode::AlwaysAsk)
+        );
+        assert_eq!(cli.global.agent.as_deref(), Some("uia"));
+        assert_eq!(cli.global.goal.as_deref(), Some("help"));
+        assert!(log_explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_global_values_before_explicit_exec_keep_the_prompt_verbatim() -> TestResult {
+        let (cli, _) = try_parse_cli_from(
+            [
+                "harw",
+                "-vC",
+                "exec",
+                "--profile",
+                "settings",
+                "--mode",
+                "chat",
+                "--model=doctor",
+                "exec",
+                "--",
+                "-prompt",
+                "quoted words",
+                "--mode",
+                "doctor",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("exec with global values that match subcommands"))?;
+        assert!(cli.global.verbose);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("exec")));
+        assert_eq!(cli.global.profile.as_deref(), Some("settings"));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(cli.global.model.as_deref(), Some("doctor"));
+        assert!(matches!(cli.command,
+            Some(Command::Exec(args)) if args.prompt == ["-prompt", "quoted words", "--mode", "doctor"]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_explicit_chat_equals_and_separator_keep_existing_meanings() -> TestResult {
+        let (explicit, _) = try_parse_cli_from(
+            [
+                "harw",
+                "chat",
+                "--cwd=-tree",
+                "--mode",
+                "chat",
+                "--approval=ask",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("explicit chat with a dash-prefixed path"))?;
+        assert!(matches!(explicit.command, Some(Command::Chat(_))));
+        assert_eq!(explicit.global.cwd.as_deref(), Some(Path::new("-tree")));
+        assert_eq!(explicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(
+            explicit.global.approval,
+            Some(harw_extension_api::ApprovalMode::AlwaysAsk)
+        );
+
+        let (implicit, _) = try_parse_cli_from(
+            ["harw", "--mode=chat", "--goal=-draft", "--", "exec"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("equals-spelling and a literal command-name prompt"))?;
+        assert!(implicit.command.is_none());
+        assert_eq!(implicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(implicit.global.goal.as_deref(), Some("-draft"));
+        assert_eq!(implicit.chat.prompt.as_deref(), Some("exec"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_preserve_help_version_errors_and_optional_resume() -> TestResult {
+        use clap::error::ErrorKind;
+
+        for (argv, kind) in [
+            (&["harw", "help", "chat"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--help"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--version"][..], ErrorKind::DisplayVersion),
+            (
+                &["harw", "--unknown-option"][..],
+                ErrorKind::UnknownArgument,
+            ),
+            (&["harw", "--mode"][..], ErrorKind::InvalidValue),
+        ] {
+            let error = try_parse_cli_from(argv.iter().copied().map(OsString::from))
+                .expect_err("clap handles this invocation");
+            assert_eq!(error.kind(), kind, "{argv:?}: {error}");
+        }
+
+        let (cli, _) = try_parse_cli_from(
+            ["harw", "--resume", "doctor"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("optional resume still allows a following subcommand"))?;
+        assert_eq!(cli.chat.resume, Some(None));
+        assert!(matches!(cli.command, Some(Command::Doctor { .. })));
         Ok(())
     }
 
@@ -4268,6 +5125,148 @@ mod tests {
         Ok(())
     }
 
+    fn planning_startup_in(
+        world: &World,
+        folder: &Path,
+        goal: Option<&str>,
+    ) -> TestResult<PlanningStartup> {
+        let spec = runtime_entry::runtime_spec(
+            EntryKind::Tui,
+            &world.home,
+            folder,
+            runtime_entry::local_principal(IngressSurface::Tui),
+        );
+        prepare_planning_startup(&spec, None, goal).map_err(ctx("planning startup"))
+    }
+
+    /// In einem isolierten Projekt entsteht hier nichts; der Zielsatz geht an
+    /// den Chat.
+    #[test]
+    fn an_isolated_project_defers_planning_and_goal_to_the_chat() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let parts = world.profile_dir().join("project-parts");
+        let before = (tree(&garden)?, tree(&parts)?);
+
+        let startup = planning_startup_in(&world, &garden, Some("Beete anlegen"))?;
+
+        assert!(startup.services.to_runtime().is_none());
+        assert!(startup.goal_context.is_none());
+        let deferred = startup
+            .deferred
+            .ok_or(TestError::Missing("deferred planning"))?;
+        assert_eq!(deferred.goal.as_deref(), Some("Beete anlegen"));
+        assert_eq!((tree(&garden)?, tree(&parts)?), before);
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_opens_planning_and_seeds_the_goal_at_once() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+
+        let startup = planning_startup_in(&world, &shop, Some("Regal bauen"))?;
+
+        assert!(startup.deferred.is_none());
+        let goal = startup
+            .services
+            .goal
+            .as_ref()
+            .ok_or(TestError::Missing("goal store"))?
+            .current()
+            .map_err(ctx("read goal"))?;
+        assert_eq!(goal.statement, "Regal bauen");
+        assert!(shop.join(".harw/plans").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_registry_defers_planning_without_a_trace() -> TestResult {
+        let world = World::new()?;
+        let shop = world.folder("shop")?;
+        world.damage_registry()?;
+
+        let startup = planning_startup_in(&world, &shop, Some("Regal bauen"))?;
+
+        assert!(startup.deferred.is_some());
+        assert!(startup.services.to_runtime().is_none());
+        assert!(tree(&shop)?.is_empty());
+
+        let services =
+            build_plan_node_services(&world.home, &PlanToolConfig::enabled_defaults(), &shop)
+                .map_err(ctx("plan node services"))?;
+        assert!(services.is_none());
+        assert!(tree(&shop)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn plan_nodes_of_an_isolated_project_use_its_own_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let parts = world.profile_dir().join("project-parts");
+        let before = tree(&garden)?;
+
+        let on = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let off = PlanToolConfig {
+            enabled: false,
+            ..on.clone()
+        };
+        let parts_before = tree(&parts)?;
+        let none = build_plan_node_services(&world.home, &off, &garden)
+            .map_err(ctx("plan services switched off"))?;
+        assert!(none.is_none());
+        assert_eq!(tree(&parts)?, parts_before);
+
+        let services = build_plan_node_services(&world.home, &on, &garden)
+            .map_err(ctx("plan node services"))?
+            .ok_or(TestError::Missing("plan node services"))?;
+
+        assert_eq!(
+            services.sandbox().workspace().canonical_root(),
+            garden.as_path()
+        );
+        let context = runtime_entry::profile_memory_context(&world.home, &garden)
+            .map_err(ctx("resolve project"))?;
+        assert!(context.project_home.dir.starts_with(&parts));
+        assert!(context.project_home.plans_dir().is_dir());
+        assert_eq!(tree(&garden)?, before);
+        Ok(())
+    }
+
+    /// Die Fehler der Stores nennen Pfade; der eines Teils enthält dessen ID.
+    #[test]
+    fn a_plan_store_error_in_a_part_does_not_name_it() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let context = runtime_entry::profile_memory_context(&world.home, &garden)
+            .map_err(ctx("resolve project"))?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let part = context
+            .memory
+            .part()
+            .ok_or(TestError::Missing("isolated part"))?;
+        std::fs::write(
+            context.project_home.plans_dir().join(DEFAULT_PLAN_SPACE),
+            "no directory",
+        )
+        .map_err(ctx("block the plan space"))?;
+
+        let config = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let error = build_plan_node_services(&world.home, &config, &garden)
+            .err()
+            .ok_or(TestError::Missing("plan store error"))?;
+
+        assert!(!error.contains(part.as_str()), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn startup_goal_is_readable_and_created_by_a_human_actor() -> TestResult {
         let config = PlanToolConfig::enabled_defaults();
@@ -4717,6 +5716,13 @@ mod tests {
 
         for argv in [
             vec!["harw", "session", "list", "--json"],
+            vec![
+                "harw",
+                "session",
+                "backfill-projects",
+                "--dry-run",
+                "--json",
+            ],
             vec!["harw", "jobs", "list", "--json"],
             vec!["harw", "cycle", "list", "--json"],
             // Vor dem Befehl, weil `memory`/`skills` alle folgenden
@@ -5202,10 +6208,15 @@ mod tests {
 
     #[test]
     fn build_authenticator_resolves_file_credentials_for_every_principal() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
         let dir = unique_temp_dir("build-authenticator-ok")?;
-        let credential_path = dir.join("token");
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).map_err(ctx("fixture secrets"))?;
+        let credential_path = secrets.join("token");
         std::fs::write(&credential_path, "super-secret-token")
             .map_err(ctx("credential file writes"))?;
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(ctx("private listener credential"))?;
 
         let mut config = ResolvedConfig::default();
         config
@@ -5223,11 +6234,14 @@ mod tests {
             });
 
         let authenticator =
-            build_authenticator(&config, None).map_err(ctx("credential resolves"))?;
+            build_authenticator(&config, &dir, None).map_err(ctx("credential resolves"))?;
         let principal = authenticator
             .authenticate(Some("Bearer super-secret-token"))
             .map_err(ctx("token authenticates"))?;
         assert_eq!(principal.principal_key, "alice-local");
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o644))
+            .map_err(ctx("unprotected listener credential"))?;
+        assert!(build_authenticator(&config, &dir, None).is_err());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
@@ -5409,6 +6423,20 @@ mod tests {
     }
 
     #[test]
+    fn test_run_startup_migrations_session_backfill_skips_home_resolution() -> TestResult {
+        let parent = tempfile::tempdir().map_err(ctx("create temporary parent"))?;
+        let missing_home = parent.path().join("absent-harw-home");
+        let command = Cli::try_parse_from(["harw", "session", "backfill-projects", "--dry-run"])
+            .map_err(ctx("session backfill-projects parses"))?
+            .command;
+
+        run_startup_migrations(&command, Some(missing_home.clone()))
+            .map_err(ctx("the project backfill does not migrate configuration"))?;
+        assert!(!missing_home.exists());
+        Ok(())
+    }
+
+    #[test]
     fn test_run_startup_migrations_project_skips_home_resolution() -> TestResult {
         let parent = tempfile::tempdir().map_err(ctx("create temporary parent"))?;
         let missing_home = parent.path().join("absent-harw-home");
@@ -5442,7 +6470,7 @@ mod tests {
                 job_capabilities: Vec::new(),
             });
 
-        match build_authenticator(&config, None) {
+        match build_authenticator(&config, std::path::Path::new("."), None) {
             Ok(_) => {
                 return Err(TestError::Unexpected(
                     "missing environment credential must fail closed".into(),

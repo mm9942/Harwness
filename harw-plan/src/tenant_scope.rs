@@ -37,7 +37,9 @@
 //! Schreibvorgang im Snapshot) und Ziele mit `Goal::tenant` = eigenem Scope —
 //! die Hülle stempelt ihn bei `Set` selbst, ein mitgegebener Wert wird
 //! überschrieben. Ein gescopter Aufrufer kann also weder ungescopte noch
-//! fremde Einträge erzeugen.
+//! fremde Einträge erzeugen. Dasselbe gilt für vorgeschlagene Pläne über
+//! [`PlanStore::create_proposed_for_tenant`]; kann der innere Store das nicht,
+//! lehnt auch die Hülle ab.
 //!
 //! # Nebenläufigkeit
 //! Beide Hüllen sind `Send + Sync`, solange der innere Store es ist (Trait-
@@ -234,6 +236,22 @@ impl PlanStore for ScopedPlanStore<'_> {
         }
     }
 
+    fn create_proposed_for_tenant(
+        &self,
+        plan_id: PlanId,
+        goal: String,
+        tenant: Option<TenantId>,
+        actor: &str,
+    ) -> PlanResult<PlanEvent> {
+        // Dieselbe Mandantenregel wie bei `create_for_tenant`, ohne Ausweichen.
+        let tenant = match &self.scope {
+            Some(scope) => Some(scope.clone()),
+            None => tenant,
+        };
+        self.inner
+            .create_proposed_for_tenant(plan_id, goal, tenant, actor)
+    }
+
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
         if self.scope.is_none() {
             return self.inner.history(since);
@@ -243,6 +261,22 @@ impl PlanStore for ScopedPlanStore<'_> {
             Err(PlanError::PlanNotFound) => Ok(Vec::new()),
             Err(error) => Err(error),
         }
+    }
+
+    fn admission_snapshot(
+        &self,
+        admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        if self.scope.is_some() {
+            self.admitted_by_id(&admission.plan_id)?;
+        }
+        let plan = self.inner.admission_snapshot(admission)?;
+        if plan.id != admission.plan_id || !self.admits(&plan) {
+            return Err(PlanError::PlanUnknown {
+                id: admission.plan_id.clone(),
+            });
+        }
+        Ok(plan)
     }
 
     fn reconcile_parent_progress(
@@ -519,6 +553,10 @@ mod tests {
         )
     }
 
+    fn propose(store: &dyn PlanStore, id: &str, owner: Option<TenantId>) -> PlanResult<PlanEvent> {
+        store.create_proposed_for_tenant(PlanId::new(id), format!("Ziel von {id}"), owner, ACTOR)
+    }
+
     fn add_node(store: &dyn PlanStore, id: &str) -> PlanResult<PlanEvent> {
         store.apply(
             PlanAction::AddNode {
@@ -657,6 +695,21 @@ mod tests {
         );
         assert!(matches!(result, Err(PlanError::CatalogUnsupported { .. })));
         assert!(matches!(store.current(), Err(PlanError::PlanNotFound)));
+        // A proposed plan is refused in any case, never created step by step.
+        let unscoped = ScopedPlanStore::new(&store, None);
+        let scoped = ScopedPlanStore::new(&store, Some(tenant("tenant-a")));
+        let views: [&dyn PlanStore; 3] = [&store, &unscoped, &scoped];
+        for view in views {
+            for owner in [None, Some(tenant("tenant-a"))] {
+                assert!(matches!(
+                    propose(view, "p-x", owner),
+                    Err(PlanError::CatalogUnsupported {
+                        operation: "create_proposed_for_tenant"
+                    })
+                ));
+            }
+        }
+        assert!(matches!(store.current(), Err(PlanError::PlanNotFound)));
         // A foreign store without the optional fenced-publication API still
         // supports its ordinary batch contract through the scope wrapper.
         create(&store, "p-legacy")?;
@@ -683,6 +736,39 @@ mod tests {
             })
         ));
         assert_eq!(scoped.revision(), after.revision);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scoped_proposed_create_stays_in_the_own_tenant() -> TestResult {
+        let store = InMemoryPlanStore::new();
+        let a = ScopedPlanStore::new(&store, Some(tenant("tenant-a")));
+        create(&a, "p-active")?;
+        // Ein mitgegebener fremder Mandant ersetzt den Scope nie.
+        propose(&a, "p-new", Some(tenant("tenant-b")))?;
+
+        let id = PlanId::new("p-new");
+        assert_eq!(a.plan_by_id(&id)?.tenant, Some(tenant("tenant-a")));
+        assert_eq!(a.plan_meta(&id)?.approval, PlanApproval::Proposed);
+        assert_eq!(a.current()?.id, PlanId::new("p-active"));
+
+        let b = ScopedPlanStore::new(&store, Some(tenant("tenant-b")));
+        assert!(matches!(
+            b.plan_by_id(&id),
+            Err(PlanError::PlanUnknown { .. })
+        ));
+        assert!(matches!(
+            propose(&b, "p-new", None),
+            Err(PlanError::PlanExists { .. })
+        ));
+        assert_eq!(store.list_plans()?.len(), 2);
+
+        // Ohne Scope gilt der mitgegebene Mandant.
+        let unscoped = ScopedPlanStore::new(&store, None);
+        propose(&unscoped, "p-b", Some(tenant("tenant-b")))?;
+        let own = b.plan_by_id(&PlanId::new("p-b"))?;
+        assert_eq!(own.tenant, Some(tenant("tenant-b")));
+        assert_eq!(store.current()?.id, PlanId::new("p-active"));
         Ok(())
     }
 

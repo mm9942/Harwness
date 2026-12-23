@@ -61,6 +61,9 @@ impl Pass for DeriveRequirements<'_> {
             unit.ir.spawn.budget.as_ref(),
             Some(self.target),
         );
+        unit.ir.requirements.local_broker = unit.transport.is_some_and(|manifest| {
+            manifest.profile == harw_agent_artifact::TransportProfile::LocalBroker
+        });
         Diagnostics::new()
     }
 }
@@ -110,6 +113,7 @@ pub fn derive_requirements(
         process_exec,
         host_access,
         network,
+        local_broker: false,
         filesystem_write,
         sandbox,
         resources,

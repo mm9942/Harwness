@@ -44,7 +44,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::ServiceError;
 use crate::service::{ServiceKind, ServiceManager, ServiceSpec, ServiceStatus};
@@ -69,6 +70,41 @@ impl SystemdServiceManager {
         SystemdServiceManager
     }
 
+    /// Restarts one validated user unit for the enrollment service. Waits up
+    /// to 30 seconds for `systemctl`, then terminates and reaps it on timeout.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid unit, a failed restart or a timeout.
+    pub fn restart_bounded(&self, name: &str) -> Result<(), ServiceError> {
+        validate_service_name(name)?;
+        let args = ["restart", name];
+        let failed = |detail| ServiceError::Command {
+            command: format!("systemctl --user {}", args.join(" ")),
+            detail,
+        };
+        let mut child = Self::user_command(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| failed(error.to_string()))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(failed(status.to_string())),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Ok(None) => break failed("Zeitüberschreitung".to_owned()),
+                Err(error) => break failed(error.to_string()),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(outcome)
+    }
+
     /// Berechnet den Pfad der Unit-Datei für einen Dienstnamen.
     ///
     /// # Errors
@@ -89,15 +125,19 @@ impl SystemdServiceManager {
     /// # Errors
     /// - [`ServiceError::Command`]: wenn der Prozess nicht startbar ist.
     fn systemctl(args: &[&str]) -> Result<std::process::Output, ServiceError> {
-        let output = Command::new("systemctl")
-            .arg("--user")
-            .args(args)
+        let output = Self::user_command(args)
             .output()
             .map_err(|e| ServiceError::Command {
                 command: format!("systemctl --user {}", args.join(" ")),
                 detail: e.to_string(),
             })?;
         Ok(output)
+    }
+
+    fn user_command(args: &[&str]) -> Command {
+        let mut command = Command::new("systemctl");
+        command.arg("--user").args(args);
+        command
     }
 
     /// Deinstalliert den Dienst und räumt zusätzlich Laufzeitdateien auf.
@@ -359,7 +399,14 @@ fn remove_files_if_present(paths: &[PathBuf]) -> Result<(), ServiceError> {
 /// Erzeugt die `[Unit]`/`[Service]`/`[Install]`-Abschnitte aus `spec`:
 /// `ExecStart` aus `spec.exec`, `WorkingDirectory`, je eine `Environment=`-Zeile
 /// pro Variable, `Delegate=yes`, `DelegateSubgroup=harw-main`,
-/// `Restart=always`, `RestartSec=<restart_sec>` und `WantedBy=default.target`.
+/// `Restart=always`, `RestartSec=<restart_sec>`, `LogRateLimitIntervalSec=30s`,
+/// `LogRateLimitBurst=500` und `WantedBy=default.target`.
+///
+/// Die Log-Grenze verwirft im Journal mehr als 500 Zeilen je 30 Sekunden,
+/// damit ein Dienst in einer Fehlerschleife weder Journal noch Syslog füllt.
+/// systemd liest beide Schlüssel auch in User-Units; je nach Version wendet
+/// journald dort aber nur seine hostweite Grenze an. Den eigentlichen Schutz
+/// geben deshalb harws eigene Grenzen (`docs/setup/logs.md`).
 ///
 /// `Delegate=yes` (PL-97 E3): der User-Manager übergibt dem Dienst seine
 /// eigene cgroup R. `harw serve` (Job-Worker und Verifier) legt darunter je
@@ -398,7 +445,11 @@ fn render_systemd_unit(spec: &ServiceSpec) -> String {
     // Muss `harw_job_runtime::host::DELEGATE_SUBGROUP` entsprechen.
     out.push_str("DelegateSubgroup=harw-main\n");
     out.push_str("Restart=always\n");
-    out.push_str(&format!("RestartSec={}\n\n", spec.restart_sec));
+    out.push_str(&format!("RestartSec={}\n", spec.restart_sec));
+    // `harw-cli` (`lifecycle::without_log_limits`) erkennt ältere eigene Units
+    // am Fehlen genau dieser Zeilen.
+    out.push_str("LogRateLimitIntervalSec=30s\n");
+    out.push_str("LogRateLimitBurst=500\n\n");
     out.push_str("[Install]\n");
     out.push_str("WantedBy=default.target\n");
     out
@@ -474,6 +525,29 @@ mod tests {
     }
 
     #[test]
+    fn test_render_unit_limits_the_log_rate_inside_the_service_section() {
+        let unit = render_systemd_unit(&spec());
+        let service = unit
+            .split("[Service]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Install]").next())
+            .unwrap_or_default();
+        for wanted in ["LogRateLimitIntervalSec=30s", "LogRateLimitBurst=500"] {
+            for text in [unit.as_str(), service] {
+                assert_eq!(
+                    text.lines().filter(|line| *line == wanted).count(),
+                    1,
+                    "{unit}"
+                );
+            }
+        }
+        assert!(
+            unit.contains("LogRateLimitBurst=500\n\n[Install]\n"),
+            "{unit}"
+        );
+    }
+
+    #[test]
     fn test_kind_is_systemd() {
         assert_eq!(SystemdServiceManager::new().kind(), ServiceKind::Systemd);
     }
@@ -543,6 +617,14 @@ mod tests {
             ));
         }
         assert!(validate_service_name("harw.service").is_ok());
+    }
+
+    #[test]
+    fn bounded_restart_rejects_non_unit_arguments_before_starting_systemctl() {
+        assert!(matches!(
+            SystemdServiceManager::new().restart_bounded("--help"),
+            Err(ServiceError::Unsupported { .. })
+        ));
     }
 
     #[test]

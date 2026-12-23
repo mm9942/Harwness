@@ -131,7 +131,7 @@ serde = { workspace = true }
 # Sockettyp verwendet). `src/ipc.rs` (Linux) benutzt ihn; das Feature `fs`
 # (ohne weitere Abhängigkeit) öffnet die Zustandsdateien mit `O_NOFOLLOW`
 # (`src/health_export.rs`, `read_regular_bounded`; PL-100 Review Runde 1).
-rustix = { workspace = true, features = ["net", "fs"] }
+rustix = { workspace = true, features = ["net", "fs", "process"] }
 # Sichere Landlock-Bindung (dieselbe Version wie
 # `[workspace.dependencies]`). Die Crate ruft Linux-Syscalls direkt auf und
 # übersetzt auf anderen Zielen nicht; `src/sandbox.rs` nutzt sie nur unter

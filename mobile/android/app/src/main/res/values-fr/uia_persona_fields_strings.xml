@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_persona_title">Détails du persona (facultatif)</string>
+    <string name="uia_persona_show">Afficher les détails du persona</string>
+    <string name="uia_persona_hide">Masquer les détails du persona</string>
+    <string name="uia_persona_hint">Ces valeurs s’appliquent dans chaque conversation locale avec cette UIA. Si elles diffèrent du texte de la personnalité, ce sont elles qui s’appliquent.</string>
+    <string name="uia_persona_gender">Genre</string>
+    <string name="uia_persona_pronouns">Pronoms</string>
+    <string name="uia_persona_address">Comment s’adresser à l’UIA</string>
+    <string name="uia_persona_age">Âge</string>
+    <string name="uia_persona_age_hint">Un nombre d’années ou une date de naissance au format AAAA-MM-JJ. Avec une date de naissance, l’âge suit le calendrier.</string>
+    <string name="uia_persona_traits">Traits de caractère</string>
+    <string name="uia_persona_style">Style de communication</string>
+    <string name="uia_persona_interests">Centres d’intérêt</string>
+    <string name="uia_persona_humor">Humour</string>
+    <string name="uia_persona_relationship">Style de relation</string>
+    <string name="uia_persona_language">Langue</string>
+    <string name="uia_persona_language_hint">Par exemple de, en ou auto.</string>
+    <string name="uia_persona_list_hint">Séparez plusieurs entrées par des virgules.</string>
+    <string name="uia_persona_learning">Autoriser les propositions d’apprentissage</string>
+    <string name="uia_persona_learning_hint">Désactivé par défaut. Les modifications vous sont seulement proposées, jamais appliquées automatiquement.</string>
+    <string name="uia_persona_locked">Cette UIA a des détails de persona que ce formulaire ne peut pas afficher. Ils restent inchangés.</string>
+    <string name="uia_persona_invalid">Vérifiez cette saisie : %1$s</string>
+    <string name="uia_persona_too_large">Les détails du persona sont trop longs au total.</string>
+    <string name="uia_persona_unavailable">Les détails du persona ne sont pas disponibles dans cette version de l’application.</string>
+</resources>

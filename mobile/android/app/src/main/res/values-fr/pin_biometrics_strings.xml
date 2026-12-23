@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pin_biometrics_title">Code PIN et biométrie</string>
+    <string name="pin_biometric_login">Connexion biométrique</string>
+    <string name="pin_biometric_setup">Configurer la biométrie</string>
+    <string name="pin_biometric_remove">Supprimer l’accès biométrique</string>
+    <string name="pin_biometric_reset">Réinitialiser la configuration biométrique</string>
+    <string name="pin_biometric_repair_detail">Après la réinitialisation, configurez à nouveau la biométrie avec votre code PIN Harw actuel.</string>
+    <string name="pin_settings_requires_vault">Configurez d’abord un code PIN pour le coffre local.</string>
+    <string name="pin_settings_local_required">Démarrez l’espace de travail sur cet appareil pour gérer son code PIN et son coffre.</string>
+    <string name="pin_setup_vault">Configurer le code PIN du coffre</string>
+    <string name="pin_scope_vault">Protection du coffre local uniquement</string>
+    <string name="pin_scope_app">Protection de l’application et du coffre local</string>
+    <string name="pin_protect_app">Protéger toute l’application</string>
+    <string name="pin_protect_vault_only">Protéger uniquement le coffre</string>
+    <string name="pin_app_locked">Déverrouiller Harw</string>
+    <string name="pin_checking">Ouverture du stockage sécurisé…</string>
+    <string name="pin_settings_save_failed">Impossible de confirmer la modification.</string>
+    <string name="pin_vault_reset">Réinitialiser le coffre local</string>
+    <string name="pin_vault_reset_scope">Sélectionnez « Protéger uniquement le coffre » avant de réinitialiser ce coffre.</string>
+    <string name="pin_vault_reset_detail">Cette opération supprime définitivement ce coffre local, ses conversations privées, sa bibliothèque, son code PIN et ses identifiants biométriques.</string>
+    <string name="pin_vault_reset_done">Le coffre local a été réinitialisé.</string>
+    <string name="pin_settings_summary">Coffre, biométrie et protection de l’application</string>
+    <string name="pin_try_again">Réessayer</string>
+</resources>

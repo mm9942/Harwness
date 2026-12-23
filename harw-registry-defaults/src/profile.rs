@@ -59,6 +59,7 @@ use harw_extension_api::{
     ExtensionRegistryBuilder, ToolExecutor, ToolName, ToolProvider, ToolSpec,
 };
 use harw_instructions::{AgentIdentity, BaselineInstructionsProvider};
+pub use harw_instructions::{InstructionSource, NamedInstruction};
 use harw_project_discovery::{
     DiscoveryConfig, ProjectContext, ProjectContextProvider, discover_project,
 };
@@ -391,8 +392,9 @@ pub mod role_names {
     pub const ANALYSIS_ORCHESTRATOR: &str = "analysis-orchestrator";
 
     /// Die eingebauten Child-Orchestratoren (`AgentRoleId::ChildOrchestrator`)
-    /// — genau die Namen, die `agents/root-orchestrator.toml` in
-    /// `[spawn].child_orchestrators` exakt freigibt.
+    /// — nur die mitgelieferten. Der Root-Orchestrator gibt in
+    /// `[spawn].child_orchestrators` mit `"*"` jeden Child-Orchestrator frei,
+    /// den der Roster zulässt, also auch eigene.
     pub const CHILD_ORCHESTRATORS: &[&str] = &[
         CODING_ORCHESTRATOR,
         RESEARCH_ORCHESTRATOR,
@@ -643,14 +645,35 @@ pub fn child_message_tools_for_role(role: &str) -> &'static [&'static str] {
     }
 }
 
+/// Die Werkzeuge der befristeten Rechte: `agent.grant` gibt einem laufenden
+/// Orchestrator ein Recht, das er eine Zeit lang weitergeben (nie selbst
+/// nutzen) darf; `agent.revoke_grant` nimmt es zurück oder lehnt die Bitte ab.
+///
+/// # Nur die Hauptassistentin
+/// Die Composition-Root in `harw-runtime` hängt sie allein an die Wurzel.
+/// Deshalb gibt es bewusst **keine** `*_for_role`-Funktion, und sie stehen in
+/// keinem [`RegistryProfile`]: weder ein Orchestrator noch ein Worker bekommt
+/// sie je.
+///
+/// # Rechte
+/// Keine Sandbox-Rechteklasse (`tool_permission` liefert `None`).
+/// `agent.grant` fragt immer ([`crate::ALWAYS_ASK_TOOLS`]);
+/// `agent.revoke_grant` verengt nur ([`crate::AUTO_APPROVED_TOOLS`]). Beide
+/// sind selbst nie gewährbar ([`crate::NEVER_GRANTABLE_TOOLS`]).
+pub const AGENT_GRANT_TOOLS: &[&str] = &["agent.grant", "agent.revoke_grant"];
+
 /// Das Werkzeug `parent.message` (`harw_core_bridge::ParentMessageOperation`,
 /// Runde 5 Teil M): ein Kind meldet seinem **direkten** Elternteil einen
 /// Zwischenstand (`info`, höchstens einmal je 30 s) oder stellt eine Frage
-/// (`question`, wartet bis zu 10 min auf `agent.message`).
+/// (`question`, wartet bis zu 10 min auf `agent.message`). Mit
+/// `right_request` bittet ein Orchestrator die **Wurzel** um ein fehlendes
+/// Recht: verlangt die `request_id` des Laufzeit-Vermerks, wartet nicht und
+/// gewährt nichts.
 ///
 /// # Rechte
 /// Wie [`CHILD_MESSAGE_TOOLS`]: keine Rechteklasse, keine Freigabepflicht,
-/// Längendeckel 4 KiB, nur an den direkten Elternteil.
+/// Längendeckel 4 KiB, nur an den direkten Elternteil bzw. bei
+/// `right_request` an die Wurzel.
 pub const PARENT_MESSAGE_TOOLS: &[&str] = &["parent.message"];
 
 /// Die Rollen, die als Kind mit einem Elternteil laufen und
@@ -1070,7 +1093,7 @@ pub fn lockfile_read_provider() -> Arc<dyn ToolProvider> {
 
 // ── PL-97 B2: Werkzeug-Index ────────────────────────────────────────────────
 
-/// The read-only model tool `tool.index` (PL-97 B2, PL-88,
+/// The read-only model discovery tools `tool.index` and `tool.describe` (PL-97 B2, PL-88,
 /// `harw-ops/src/tool_index_op.rs`): the tool families with their counts, or
 /// one line per tool of a family (class, linked skill, profiles, first
 /// sentence of the real description).
@@ -1080,12 +1103,15 @@ pub fn lockfile_read_provider() -> Arc<dyn ToolProvider> {
 /// (`model_tool(readonly, approval = "none")`); a root session serves it
 /// through its operation model-tool provider. Unlike the `dod.*` reads,
 /// which `harw-runtime/src/children.rs` mounts role-bound for the triage
-/// children (PL-97 D4), no child registry serves `tool.index`. It
-/// reads only static data of this binary (catalog, profiles, tool specs,
-/// bundled skill manifests), needs no sandbox right
-/// ([`crate::authority::tool_permission`] is `None`, like `ps`) and stands in
-/// [`crate::AUTO_APPROVED_TOOLS`].
-pub const TOOL_INDEX_TOOLS: &[&str] = &["tool.index"];
+/// children (PL-97 D4), these are root operations. `tool.index` reads
+/// catalog, profile and skill metadata. `tool.describe` reads one currently
+/// active provider specification. Both are in [`crate::AUTO_APPROVED_TOOLS`]
+/// and need no sandbox right ([`crate::authority::tool_permission`] is `None`).
+pub const TOOL_INDEX_TOOLS: &[&str] = &[
+    "tool.index",
+    harw_tools::spec::TOOL_DESCRIBE_NAME,
+    harw_tools::discovery::TOOL_DISCOVER_NAME,
+];
 
 /// The tool → skill bindings `#[tool(skill = "...")]` of the concrete
 /// providers [`profile_tool_providers`] constructs, as `(tool, skill)` (PL-97
@@ -1287,6 +1313,8 @@ pub fn root_tool_specs() -> &'static [ToolSpec] {
             max_depth: 0,
             budget_tokens: 0,
             effort_cap: None,
+            pass_on_tools: std::collections::BTreeSet::new(),
+            child_orchestrators: std::collections::BTreeSet::new(),
         };
         let skill_ceiling = SkillAuthorCeiling {
             role,
@@ -1364,6 +1392,7 @@ pub fn known_tool_specs() -> &'static [ToolSpec] {
                 profile_agents_dir: None,
                 mode: DefinitionWriteMode::ProposalOnly,
                 ceiling: None,
+                memory: None,
             };
             let providers = profile_tool_providers(
                 *profile,
@@ -2287,9 +2316,9 @@ pub enum RegistryProfile {
     /// Rolle: [`role_names::UIA_LATEX_WRITER`],
     /// Reducer [`crate::authority::AuthorityReducer::ReadOnly`] — ohne Netz;
     /// `fs.write` (`WriteWorkspace`) und `latex.build` (`ExecuteProcess`)
-    /// sind wie bei `uia-writer`/`uia-shell-worker` die dokumentierte
-    /// Ausnahme nach Muster `executor` (kein Reducer trägt Schreib- oder
-    /// Ausführungsrecht weiter).
+    /// sind wie bei `uia-writer`/`uia-shell-worker` eine eigene dokumentierte
+    /// Ausnahme (ihr Reducer trägt weder Schreib- noch Ausführungsrecht
+    /// weiter).
     UiaLatexWriter,
 }
 
@@ -2999,6 +3028,22 @@ impl ToolProvider for RestrictedToolProvider {
         self.inner.executor(name)
     }
 
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        self.allows(name.as_str())
+            .then(|| self.inner.model_tool_spec(name))
+            .flatten()
+    }
+
+    fn activation_name(&self, name: &ToolName) -> Option<&str> {
+        self.allows(name.as_str())
+            .then(|| self.inner.activation_name(name))
+            .flatten()
+    }
+
+    fn tool_source_is_current(&self) -> bool {
+        self.inner.tool_source_is_current()
+    }
+
     /// Gibt die Parallelitätszusage des inneren Providers weiter.
     ///
     /// # Rückgabe
@@ -3052,6 +3097,12 @@ pub struct AgentDefinitionAccess {
     /// `SkillProposalToolProvider` nur `skills.validate`/
     /// `skills.list_proposals`).
     pub ceiling: Option<DefinitionAuthorCeiling>,
+    /// Das aufgelöste Projektgedächtnis der Sitzung. Ein isoliertes Projekt
+    /// behält die Skill-Vorschläge des daneben montierten
+    /// `SkillProposalToolProvider` im eigenen Anteil und lehnt jede Änderung
+    /// an Agentendefinitionen und UIA-Bundles ab. `None` ⇒ wie ohne
+    /// Projektgedächtnis.
+    pub memory: Option<crate::memory_tools::ToolMemory>,
 }
 
 /// Die Agentendefinitions-Werkzeuge, die `AgentDefinitionToolProvider`
@@ -3740,30 +3791,35 @@ fn profile_tool_providers(
             // Skill-Vorschläge liegen neben `<profil>/agents` unter
             // `<profil>/skills`; die Decke übernimmt Rolle und Werkzeuge der
             // Agentendefinitions-Decke (MCPs kennt dieser Pfad nicht —
-            // fail-closed leer).
-            let skill_proposals: Arc<dyn ToolProvider> = Arc::new(SkillProposalToolProvider::new(
-                agent_definition_access
-                    .profile_agents_dir
-                    .as_ref()
-                    .and_then(|dir| dir.parent())
-                    .map(|profile| profile.join("skills")),
-                agent_definition_access.mode,
-                agent_definition_access
-                    .ceiling
-                    .as_ref()
-                    .map(|ceiling| SkillAuthorCeiling {
-                        role: ceiling.role,
-                        tools: ceiling.tools.clone(),
-                        mcps: Default::default(),
-                    }),
-            ));
+            // fail-closed leer). In einem isolierten Projekt verlegt das
+            // Projektgedächtnis die Ablage in dessen Anteil.
+            let skill_proposals: Arc<dyn ToolProvider> = Arc::new(
+                SkillProposalToolProvider::new(
+                    agent_definition_access
+                        .profile_agents_dir
+                        .as_ref()
+                        .and_then(|dir| dir.parent())
+                        .map(|profile| profile.join("skills")),
+                    agent_definition_access.mode,
+                    agent_definition_access
+                        .ceiling
+                        .as_ref()
+                        .map(|ceiling| SkillAuthorCeiling {
+                            role: ceiling.role,
+                            tools: ceiling.tools.clone(),
+                            mcps: Default::default(),
+                        }),
+                )
+                .with_project_memory(agent_definition_access.memory.clone()),
+            );
             let agent_definitions: Arc<dyn ToolProvider> = Arc::new(
                 crate::agent_definition_tools::AgentDefinitionToolProvider::new(
                     agent_definition_access.project_agents_dir,
                     agent_definition_access.profile_agents_dir,
                     agent_definition_access.mode,
                     agent_definition_access.ceiling,
-                ),
+                )
+                .with_project_memory(agent_definition_access.memory),
             );
             vec![filesystem, doc, agent_definitions, skill_proposals]
         }
@@ -4525,6 +4581,33 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
     sandbox_profile: &SandboxProfile,
     host_permits: Option<HostPermitWiring>,
 ) -> RegistryDefaultsResult<AssembledRegistry> {
+    assemble_registry_with_named_context(
+        profile,
+        project,
+        overrides,
+        approval_mode,
+        granted,
+        access,
+        sandbox_profile,
+        host_permits,
+        Vec::new(),
+    )
+}
+
+/// Same assembly and policy as the compatibility entry point, with trusted
+/// instruction sources retained beside their text until turn activation.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_registry_with_named_context(
+    profile: RegistryProfile,
+    project: &ProjectContext,
+    overrides: IdentityOverrides,
+    approval_mode: ApprovalModeCell,
+    granted: &PermissionSet,
+    access: Option<AgentDefinitionAccess>,
+    sandbox_profile: &SandboxProfile,
+    host_permits: Option<HostPermitWiring>,
+    named_context: Vec<NamedInstruction>,
+) -> RegistryDefaultsResult<AssembledRegistry> {
     let agent_definition_access = access.unwrap_or_else(|| AgentDefinitionAccess {
         project_agents_dir: Some(
             project
@@ -4535,6 +4618,7 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
         profile_agents_dir: None,
         mode: DefinitionWriteMode::ProposalOnly,
         ceiling: None,
+        memory: None,
     });
     // `AgentStewardship` bewirbt/registriert genau die Werkzeuge, die
     // `AgentDefinitionToolProvider` unter `agent_definition_access`
@@ -4608,11 +4692,11 @@ pub fn assemble_registry_for_sandbox_with_definition_access_and_sandbox_profile_
         );
     }
 
+    let instructions = BaselineInstructionsProvider::with_named_context(identity, named_context);
+    let identity = instructions.identity().clone();
     let mut builder = ExtensionRegistryBuilder::default()
         .approval_handler(Arc::new(DefaultApprovalPolicy::new(approval_mode)))
-        .instructions_provider(Arc::new(BaselineInstructionsProvider::new(
-            identity.clone(),
-        )))
+        .instructions_provider(Arc::new(instructions))
         // `context_provider` gibt seit der Trait-Erweiterung ein `Result`:
         // Namensraum und Vertrauensklasse werden an jedem Registrierungsweg
         // geprüft, und ein doppelt beanspruchter Namensraum ist ein Fehler,
@@ -4812,7 +4896,10 @@ mod tests {
                 max_depth: 0,
                 budget_tokens: 0,
                 effort_cap: None,
+                pass_on_tools: std::collections::BTreeSet::new(),
+                child_orchestrators: std::collections::BTreeSet::new(),
             }),
+            memory: None,
         };
         let assembled = assemble_registry_for_project_with_definition_access(
             RegistryProfile::AgentStewardship,
@@ -4831,6 +4918,101 @@ mod tests {
         expected.extend(AGENT_DEFINITION_TOOLS.iter().map(|name| (*name).to_owned()));
         assert_eq!(registered_names(&assembled), expected);
         assert_eq!(assembled.identity.tools_available, expected);
+        Ok(())
+    }
+
+    /// Der Steward eines isolierten Projekts legt Skill-Vorschläge in dessen
+    /// Anteil ab, nie unter `<profil>/skills`.
+    #[tokio::test]
+    async fn test_a_steward_of_an_isolated_project_proposes_skills_into_its_part() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World};
+        use harw_agent_dsl::roles::AgentRoleId;
+        use harw_authority::{SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
+        use harw_tools::{ToolCall, ToolExecutionContext, ToolOutput};
+        use harw_types::{SessionId, TenantId, ToolCallId, TurnId, WorkspaceId};
+
+        let world = World::new()?;
+        let record = world.isolate("garden", Reads::default(), false)?;
+        let folder = world.folder("garden")?;
+        let project = ProjectContext {
+            cwd: folder.clone(),
+            project_root: folder,
+            docs: Vec::new(),
+        };
+        let access = AgentDefinitionAccess {
+            project_agents_dir: None,
+            profile_agents_dir: Some(world.profile().join("agents")),
+            mode: DefinitionWriteMode::ProposalOnly,
+            ceiling: Some(DefinitionAuthorCeiling {
+                role: AgentRoleId::UserInterface,
+                tools: ["fs.read", "shell.exec"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                permissions: PermissionSet::empty(),
+                max_depth: 0,
+                budget_tokens: 0,
+                effort_cap: None,
+                pass_on_tools: std::collections::BTreeSet::new(),
+                child_orchestrators: std::collections::BTreeSet::new(),
+            }),
+            memory: Some(world.memory("garden")?),
+        };
+        let assembled = assemble_registry_for_project_with_definition_access(
+            RegistryProfile::AgentStewardship,
+            &project,
+            IdentityOverrides::default(),
+            ApprovalModeCell::default(),
+            Some(access),
+        )
+        .map_err(ctx("assemble"))?;
+        let name = ToolName::new("skills.propose");
+        let executor = assembled
+            .registry
+            .tool_providers()
+            .iter()
+            .find_map(|provider| provider.executor(&name))
+            .ok_or(TestError::Missing("skills.propose"))?;
+
+        let base = world.folder("sandbox")?;
+        let tenant = TenantId::from_str("test-tenant");
+        let workspace = WorkspaceId::from_str("project");
+        let registration = WorkspaceRegistration {
+            tenant: tenant.clone(),
+            workspace: workspace.clone(),
+            root: world.folder("sandbox/project")?,
+        };
+        let binding = WorkspaceRegistry::build(&base, [registration])
+            .map_err(ctx("workspace registry"))?
+            .resolve(&tenant, &workspace)
+            .map_err(ctx("resolve workspace"))?;
+        let execution = ToolExecutionContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            SandboxSpec::from_resolved(binding, PermissionSet::empty()),
+        );
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name,
+            arguments: serde_json::json!({
+                "skill_toml": "name = \"release-notes\"\ndescription = \"Schreibt Release-Notes \
+                               aus Commit-Historie, wenn nach einem Changelog gefragt wird\"\n\
+                               tools = [\"fs.read\", \"shell.exec\"]\n",
+                "instructions": "Fasse Commits zusammen.",
+            }),
+        };
+        match executor
+            .execute(&execution, &call)
+            .await
+            .map_err(ctx("execute"))?
+        {
+            ToolOutput::Json { content } => {
+                assert_eq!(content["ok"], serde_json::json!(true), "{content}");
+            }
+            other => return Err(TestError::Unexpected(format!("kein JSON: {other:?}"))),
+        }
+        assert!(world.part_dir(&record)?.join("skills").is_dir());
+        assert!(!world.profile().join("skills").exists());
         Ok(())
     }
 
@@ -7591,6 +7773,7 @@ mod tests {
                 profile_agents_dir: None,
                 mode: DefinitionWriteMode::ProposalOnly,
                 ceiling: None,
+                memory: None,
             };
 
             FULL_SYS_SCOPE.set(None);

@@ -1,4 +1,6 @@
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use harw_container_model::{ContainerInstance, EngineKind, ImageDigest};
 use harw_job_core::spec::CpuBandwidth;
@@ -7,7 +9,9 @@ use harw_job_core::{
     SandboxProfileName, SandboxRequirement,
 };
 use harw_job_runtime::RuntimeError;
-use harw_job_runtime::coordinator::{AttemptContext, AttemptEvent, Executor, Probe};
+use harw_job_runtime::coordinator::{
+    AttemptContext, AttemptEvent, Executor, Probe, StdioHandoff,
+};
 use harw_types::WorkId;
 
 use crate::test_support::{Behavior, FakeEngine, IMAGE_HEX, TestError, TestResult, ctx};
@@ -573,6 +577,169 @@ fn a_container_of_another_image_is_refused_and_probe_notices() -> TestResult {
     assert_eq!(
         starts, 1,
         "only the first (valid) container was ever started"
+    );
+    Ok(())
+}
+
+fn build_spec() -> TestResult<JobSpec> {
+    JobSpec::command("/opt/worker")
+        .sandbox(SandboxProfileName::WorkspaceBuild)
+        .sandbox_requirement(SandboxRequirement::Required)
+        .build()
+        .map_err(ctx("spec"))
+}
+
+#[test]
+fn stdin_is_attached_before_the_start_and_never_part_of_the_create() -> TestResult {
+    let engine = FakeEngine::start(Behavior {
+        run_forever: true,
+        ..Behavior::default()
+    })?;
+    let mut cfg = config(&engine)?;
+    cfg.stop_signal = Some("SIGINT".into());
+    let exec = OciExecutor::new(cfg).map_err(ctx("executor"))?;
+    let (handoff, mut handed) = StdioHandoff::new(true, false);
+    let mut attempt = context(1)?;
+    attempt.stdio_handoff = Some(handoff);
+    exec.start(&build_spec()?, &attempt).map_err(ctx("start"))?;
+    let mut stdin = handed
+        .try_recv()
+        .map_err(ctx("handoff"))?
+        .stdin
+        .ok_or(TestError::Missing("stdin"))?;
+    stdin.write_all(b"private bytes").map_err(ctx("write"))?;
+    drop(stdin);
+    let end = Instant::now() + Duration::from_secs(5);
+    while engine.stdin().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.stdin(), b"private bytes");
+    let body = engine.created();
+    assert!(!body.to_string().contains("private bytes"));
+    for field in ["AttachStdin", "OpenStdin", "StdinOnce"] {
+        assert_eq!(body[field], true, "{field}");
+    }
+    assert_eq!(body["StopSignal"], "SIGINT");
+    let requests = engine.requests();
+    let at = |needle: &str| requests.iter().position(|(_, path)| path.contains(needle));
+    assert!(at("/attach").is_some() && at("/attach") < at("/start"));
+    Ok(())
+}
+
+#[test]
+fn a_failed_attach_discards_the_container_before_anything_ran() -> TestResult {
+    let engine = FakeEngine::start(Behavior {
+        attach_fails: true,
+        ..Behavior::default()
+    })?;
+    let exec = executor(&engine)?;
+    let (handoff, mut handed) = StdioHandoff::new(true, false);
+    let mut attempt = context(1)?;
+    attempt.stdio_handoff = Some(handoff);
+    assert!(exec.start(&build_spec()?, &attempt).is_err());
+    assert!(!engine.saw("POST", "/start"));
+    assert_eq!(engine.container_count(), 0);
+    assert!(handed.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_stdout_handoff_is_refused_before_the_create() -> TestResult {
+    let engine = FakeEngine::start(Behavior::default())?;
+    let exec = executor(&engine)?;
+    let mut attempt = context(1)?;
+    attempt.stdio_handoff = Some(StdioHandoff::new(true, true).0);
+    assert!(matches!(
+        exec.start(&build_spec()?, &attempt),
+        Err(RuntimeError::Unsupported { .. })
+    ));
+    assert!(engine.requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_defaults_leave_the_create_body_unchanged() -> TestResult {
+    let engine = FakeEngine::start(Behavior::default())?;
+    executor(&engine)?
+        .start(&build_spec()?, &context(1)?)
+        .map_err(ctx("start"))?;
+    let body = engine.created();
+    assert_eq!(body["AttachStdin"], false);
+    assert_eq!(body["OpenStdin"], false);
+    assert!(body.get("StdinOnce").is_none() && body.get("StopSignal").is_none());
+    assert_eq!(body["HostConfig"]["NetworkMode"], "bridge");
+    assert!(!engine.saw("POST", "/attach"));
+    Ok(())
+}
+
+#[test]
+fn a_named_network_reaches_only_the_networked_profile() -> TestResult {
+    let engine = FakeEngine::start(Behavior::default())?;
+    let mut cfg = config(&engine)?;
+    cfg.network = Some("workers".into());
+    let exec = OciExecutor::new(cfg).map_err(ctx("executor"))?;
+    exec.start(&build_spec()?, &context(1)?)
+        .map_err(ctx("named"))?;
+    assert_eq!(engine.created()["HostConfig"]["NetworkMode"], "workers");
+    exec.start(&spec(SandboxRequirement::Required, None)?, &context(2)?)
+        .map_err(ctx("isolated"))?;
+    assert_eq!(engine.created()["HostConfig"]["NetworkMode"], "none");
+
+    let before = engine.container_count();
+    engine.set_behavior(|b| b.other_network = Some("bridge".into()));
+    assert!(exec.start(&build_spec()?, &context(3)?).is_err());
+    assert_eq!(engine.container_count(), before, "mismatch is discarded");
+    Ok(())
+}
+
+#[test]
+fn shared_or_malformed_networks_and_signals_are_no_configuration() -> TestResult {
+    let engine = FakeEngine::start(Behavior::default())?;
+    for network in [
+        "",
+        "none",
+        "host",
+        "container:other",
+        "ns:/proc/1/ns/net",
+        "slirp4netns",
+        "pasta",
+        "a b",
+    ] {
+        let mut cfg = config(&engine)?;
+        cfg.network = Some(network.into());
+        assert!(cfg.validate().is_err(), "{network}");
+    }
+    for signal in ["", "sigint", "SIGINT;"] {
+        let mut cfg = config(&engine)?;
+        cfg.stop_signal = Some(signal.into());
+        assert!(cfg.validate().is_err(), "{signal}");
+    }
+    Ok(())
+}
+
+#[test]
+fn absence_is_proven_only_by_an_answered_listing() -> TestResult {
+    let engine = FakeEngine::start(Behavior {
+        run_forever: true,
+        ..Behavior::default()
+    })?;
+    let exec = executor(&engine)?;
+    assert!(exec.owned_absent().map_err(ctx("empty"))?);
+    exec.verify_image(SandboxProfileName::WorkspaceBuild)
+        .map_err(ctx("image"))?;
+    assert!(
+        exec.verify_image(SandboxProfileName::ReadOnlyAnalysis)
+            .is_err()
+    );
+    exec.start(&build_spec()?, &context(1)?)
+        .map_err(ctx("start"))?;
+    assert!(!exec.owned_absent().map_err(ctx("owned"))?);
+    engine.set_behavior(|b| b.list_fails = true);
+    assert!(exec.owned_absent().is_err());
+    engine.set_behavior(|b| b.image_missing = true);
+    assert!(
+        exec.verify_image(SandboxProfileName::WorkspaceBuild)
+            .is_err()
     );
     Ok(())
 }

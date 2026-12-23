@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_detail_missing">Détails du capteur inconnus. Cet hôte ne les transmet pas.</string>
+    <string name="dod_detail_family">Famille · %1$s</string>
+    <string name="dod_detail_capability">Capacité · %1$s</string>
+    <string name="dod_detail_configured">Configuré · %1$s</string>
+    <string name="dod_detail_provenance">Source des données · %1$s</string>
+    <string name="dod_detail_last_poll">Dernière interrogation · %1$s</string>
+    <string name="dod_detail_dropped">Observations perdues depuis le démarrage de Sentinel · %1$s</string>
+    <string name="dod_detail_history">Derniers changements d’état, les plus récents en premier</string>
+    <string name="dod_detail_history_unknown">Changements d’état inconnus</string>
+    <string name="dod_detail_history_empty">Aucun changement d’état signalé</string>
+    <string name="dod_detail_family_cpu">CPU</string>
+    <string name="dod_detail_family_memory">Mémoire</string>
+    <string name="dod_detail_family_thermal">Température</string>
+    <string name="dod_detail_family_gpu">GPU</string>
+    <string name="dod_detail_family_block_io">E/S de blocs</string>
+    <string name="dod_detail_family_process_cgroup">Processus et cgroups</string>
+    <string name="dod_detail_family_network">Réseau</string>
+    <string name="dod_detail_family_integrity">Intégrité</string>
+    <string name="dod_detail_family_container">Conteneurs</string>
+    <string name="dod_detail_family_advisory">Avis de sécurité</string>
+    <string name="dod_detail_family_probe">Sonde</string>
+    <string name="dod_detail_family_sandbox">Sandbox</string>
+    <string name="dod_detail_source_procfs">Système de fichiers des processus du noyau (procfs)</string>
+    <string name="dod_detail_source_sysfs">Système de fichiers des périphériques du noyau (sysfs)</string>
+    <string name="dod_detail_source_cgroupfs">Système de fichiers des cgroups</string>
+    <string name="dod_detail_source_local_files">Fichiers locaux</string>
+    <string name="dod_detail_source_probe_ipc">IPC de la sonde</string>
+    <string name="dod_attribution_missing">L’hôte n’a pas vérifié l’attribution. L’utilisateur, le processus et le cgroup sont inconnus.</string>
+    <string name="dod_attribution_uid">UID · %1$s</string>
+    <string name="dod_attribution_pid">ID du processus · %1$s</string>
+    <string name="dod_attribution_start">Début du processus (ns depuis le démarrage) · %1$s</string>
+    <string name="dod_attribution_command">Nom de la commande · %1$s</string>
+    <string name="dod_attribution_cgroup_digest">Empreinte du cgroup · %1$s</string>
+    <string name="dod_attribution_note">Enregistré au moment du constat. Le processus peut être terminé et son ID réutilisé.</string>
+</resources>

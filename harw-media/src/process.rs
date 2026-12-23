@@ -23,7 +23,10 @@ pub fn install_media_source(source: Arc<dyn MediaSource>) {
 /// # Errors
 /// Returns the final source error when no source can supply verified bytes.
 pub fn load_installed_media(media: &MediaRef) -> Result<Vec<u8>, MediaError> {
-    let sources = SOURCES.read().map_err(|_| MediaError::Corrupt)?.clone();
+    let sources = SOURCES
+        .read()
+        .map_err(|_| MediaError::Io(std::io::Error::other("the media source lock is poisoned")))?
+        .clone();
     let mut last = MediaError::NotFound;
     for source in sources {
         match source.load(media) {

@@ -116,12 +116,15 @@ impl ValidationError {
 /// # Description
 /// Der Assistent durchläuft die Phasen strikt vorwärts:
 /// `Provider → Auth → Model → Done`. Contract-Quelle: Abschnitt „harw-tui
-/// (neue Datei `src/setup.rs`)".
+/// (neue Datei `src/setup.rs`)". Nur [`SetupApp::with_place`] stellt `Place`
+/// davor.
 ///
 /// # Concurrency
 /// `Copy`-Wert ohne inneren Zustand; uneingeschränkt thread-sicher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupStage {
+    /// Diesen Rechner einrichten oder mit einem vorhandenen Server verbinden.
+    Place,
     /// Auswahl des Providers (Liste mit Tipp-Filter).
     Provider,
     /// Resource or gateway URL.
@@ -159,6 +162,16 @@ pub struct SetupOutcome {
     pub secret_ref: Option<String>,
     /// Explicit credential header scheme.
     pub auth_header: Option<String>,
+}
+
+/// Ergebnis der ersten Einrichtung, die auch einen vorhandenen Server anbietet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupChoice {
+    /// Dieser Rechner nutzt den gewählten Provider selbst.
+    Provider(SetupOutcome),
+    /// Dieser Rechner wird Client eines vorhandenen Servers. Es wurde nichts
+    /// weiter gewählt.
+    ExistingServer,
 }
 
 /// Eine im Auth-Schritt auswählbare Authentifizierungsoption.
@@ -270,6 +283,8 @@ pub struct SetupApp {
     secret_ref: Option<String>,
     /// Endergebnis, sobald die Phase [`SetupStage::Done`] erreicht ist.
     outcome: Option<SetupOutcome>,
+    /// In [`SetupStage::Place`] wurde der vorhandene Server gewählt.
+    existing_server: bool,
     /// Aktives Terminal-Farbschema, einmalig beim Erzeugen erkannt. (SLICE 8)
     theme: style::Theme,
 }
@@ -313,7 +328,18 @@ impl SetupApp {
             model_options: Vec::new(),
             secret_ref: None,
             outcome: None,
+            existing_server: false,
             theme: style::detect_theme(),
+        }
+    }
+
+    /// Like [`Self::new_for`], but first asks whether this computer is set up
+    /// itself or only connects to an existing server.
+    #[must_use]
+    pub fn with_place(language: UiLanguage, catalog: Vec<ProviderSpec>) -> Self {
+        Self {
+            stage: SetupStage::Place,
+            ..Self::new_for(language, catalog)
         }
     }
 
@@ -340,6 +366,13 @@ impl SetupApp {
     #[must_use]
     pub fn outcome(&self) -> Option<&SetupOutcome> {
         self.outcome.as_ref()
+    }
+
+    /// Whether the person chose to connect to an existing server. There is no
+    /// [`Self::outcome`] then.
+    #[must_use]
+    pub fn existing_server(&self) -> bool {
+        self.existing_server
     }
 
     /// Gibt zurück, ob der Nutzer gerade im Auth-Eingabefeld tippt.
@@ -392,6 +425,7 @@ impl SetupApp {
             return;
         }
         match self.stage {
+            SetupStage::Place => self.on_key_place(key.code),
             SetupStage::Provider => self.on_key_provider(key.code),
             SetupStage::Endpoint => self.on_key_endpoint(key.code),
             SetupStage::Api => self.on_key_api(key.code),
@@ -424,6 +458,17 @@ impl SetupApp {
         } else if self.stage == SetupStage::Auth && self.selected_is_secret() {
             self.auth_editing = true;
             self.api_key = pasted.trim().to_owned();
+        }
+    }
+
+    /// Two rows and no text field.
+    fn on_key_place(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up => self.selected = 0,
+            KeyCode::Down => self.selected = 1,
+            KeyCode::Enter if self.selected == 0 => self.stage = SetupStage::Provider,
+            KeyCode::Enter => self.existing_server = true,
+            _ => {}
         }
     }
 
@@ -1037,8 +1082,31 @@ pub fn run_setup_for(
     catalog: Vec<ProviderSpec>,
 ) -> Result<Option<SetupOutcome>, TuiError> {
     let mut app = SetupApp::new_for(language, catalog);
+    run_app(&mut app)?;
+    Ok(app.outcome)
+}
+
+/// Run the very first setup. It also offers to connect to an existing server.
+///
+/// # Errors
+/// [`TuiError::Io`] for terminal setup, drawing or event I/O.
+pub fn run_first_setup_for(
+    language: UiLanguage,
+    catalog: Vec<ProviderSpec>,
+) -> Result<Option<SetupChoice>, TuiError> {
+    let mut app = SetupApp::with_place(language, catalog);
+    run_app(&mut app)?;
+    Ok(if app.existing_server {
+        Some(SetupChoice::ExistingServer)
+    } else {
+        app.outcome.map(SetupChoice::Provider)
+    })
+}
+
+/// The terminal is restored before the result is used.
+fn run_app(app: &mut SetupApp) -> Result<(), TuiError> {
     let mut guard = TerminalGuard::enter()?;
-    let result = setup_loop(&mut guard, &mut app);
+    let result = setup_loop(&mut guard, app);
     drop(guard);
     result
 }
@@ -1048,12 +1116,10 @@ pub fn run_setup_for(
 /// # Description
 /// Verarbeitet `Event::Paste` (→ `on_paste`) und `Event::Key` (→ `on_key`).
 /// `Esc` im Auth-Editing-Modus bricht nur die Eingabe ab; außerhalb des
-/// Editing-Modus beendet `Esc` den gesamten Assistenten. Contract-Quelle:
+/// Editing-Modus beendet `Esc` den gesamten Assistenten. Ein Abbruch hinterlässt
+/// weder ein Ergebnis noch die Wahl eines Servers. Contract-Quelle:
 /// Redesign-Spec SLICE 1, Punkte g und h.
-fn setup_loop(
-    guard: &mut TerminalGuard,
-    app: &mut SetupApp,
-) -> Result<Option<SetupOutcome>, TuiError> {
+fn setup_loop(guard: &mut TerminalGuard, app: &mut SetupApp) -> Result<(), TuiError> {
     loop {
         draw(guard, app)?;
 
@@ -1065,7 +1131,7 @@ fn setup_loop(
             Event::Paste(text) => {
                 app.on_paste(text);
                 if app.outcome().is_some() {
-                    return Ok(app.outcome().cloned());
+                    return Ok(());
                 }
             }
             Event::Key(key) => {
@@ -1077,13 +1143,13 @@ fn setup_loop(
                     if app.stage == SetupStage::Auth && app.is_auth_editing() {
                         app.cancel_auth_editing();
                     } else {
-                        return Ok(None);
+                        return Ok(());
                     }
                     continue;
                 }
                 app.on_key(key);
-                if app.outcome().is_some() {
-                    return Ok(app.outcome().cloned());
+                if app.outcome().is_some() || app.existing_server() {
+                    return Ok(());
                 }
             }
             _ => {}
@@ -1111,6 +1177,7 @@ fn render_frame(frame: &mut ratatui::Frame<'_>, app: &mut SetupApp) {
         .split(frame.area());
     let language = app.language;
     let stage = match app.stage {
+        SetupStage::Place => tr_for(language, "setup.stage_place", "This computer"),
         SetupStage::Provider => tr_for(language, "setup.stage_provider", "Provider"),
         SetupStage::Endpoint => tr_for(language, "setup.stage_endpoint", "Endpoint"),
         SetupStage::Api => tr_for(language, "setup.stage_api", "API"),
@@ -1147,7 +1214,7 @@ fn selected_line_index(app: &SetupApp) -> Option<usize> {
     match app.stage {
         // Kopfzeile „Filter: …“.
         SetupStage::Provider => Some(1 + app.selected),
-        SetupStage::Api => Some(app.selected),
+        SetupStage::Place | SetupStage::Api => Some(app.selected),
         // Kopfzeile „[1-9] Direktwahl“.
         SetupStage::Auth => Some(1 + app.selected),
         // Hinweis, eigene Auswahl, Validierungsfehler.
@@ -1180,6 +1247,18 @@ fn body_lines_at_width(app: &SetupApp, width: usize) -> Vec<Line<'static>> {
     let theme = app.theme;
     let language = app.language;
     match app.stage {
+        SetupStage::Place => [
+            tr_for(language, "setup.place_local", "Set up this computer"),
+            tr_for(
+                language,
+                "setup.place_server",
+                "Connect to an existing server",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(row, text)| selectable_line(row == app.selected, text.to_owned(), theme))
+        .collect(),
         SetupStage::Provider => {
             let mut lines = vec![Line::from(tr_args_for(
                 language,
@@ -1566,11 +1645,40 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_setup_asks_for_an_existing_server() {
+        let catalog = vec![groq_provider(), ollama_provider()];
+        assert_eq!(SetupApp::new(catalog.clone()).stage(), SetupStage::Provider);
+
+        let mut app = SetupApp::with_place(UiLanguage::English, catalog.clone());
+        assert_eq!(app.stage(), SetupStage::Place);
+        // Typed and pasted text means nothing here.
+        app.on_key(press(KeyCode::Char('x')));
+        app.on_paste("x".into());
+        app.on_key(press(KeyCode::Up));
+        app.on_key(press(KeyCode::Enter));
+        assert_eq!(app.stage(), SetupStage::Provider);
+        assert_eq!((app.selected, app.filter.as_str()), (0, ""));
+        assert!(!app.existing_server());
+        app.on_key(press(KeyCode::Enter));
+        assert_eq!(app.stage(), SetupStage::Endpoint);
+
+        let mut app = SetupApp::with_place(UiLanguage::English, catalog);
+        app.on_key(press(KeyCode::Down));
+        app.on_key(press(KeyCode::Down));
+        assert!(!app.existing_server());
+        app.on_key(press(KeyCode::Enter));
+        assert!(app.existing_server());
+        assert_eq!(app.stage(), SetupStage::Place);
+        assert_eq!(app.outcome(), None);
+    }
+
+    #[test]
     fn every_language_renders_all_stages_in_narrow_buffers_and_keeps_navigation() {
         for language in UiLanguage::ALL {
             let mut app = SetupApp::new_for(language, vec![groq_provider(), ollama_provider()]);
             app.on_key(press(KeyCode::Down));
             for stage in [
+                SetupStage::Place,
                 SetupStage::Provider,
                 SetupStage::Endpoint,
                 SetupStage::Api,

@@ -17,8 +17,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -383,19 +384,20 @@ internal fun ProjectRow(
     canCreate: Boolean,
     onSelect: () -> Unit,
     onNewSession: () -> Unit,
+    onMemory: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = RoundedCornerShape(15.dp),
         border = BorderStroke(1.dp, colors.outlineVariant),
-        color = colors.surfaceContainerLowest,
+        color = colors.surfaceContainerLow,
     ) {
         Row(
             Modifier.fillMaxWidth().clickable(onClick = onSelect).padding(start = 13.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(Icons.Outlined.Forum, contentDescription = null, Modifier.size(18.dp), tint = colors.primary)
+            Icon(Icons.Outlined.FolderOpen, contentDescription = null, Modifier.size(18.dp), tint = colors.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     label, style = MaterialTheme.typography.titleSmall,
@@ -410,6 +412,12 @@ internal fun ProjectRow(
                     localizedLastActivity(project.lastActivity, nowMillis),
                 )
                 Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                projectMemoryBadgeText(project.memory)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onMemory != null) {
+                IconButton(onClick = onMemory) { Icon(Icons.Outlined.Settings, stringResource(R.string.project_memory_open, label), Modifier.size(18.dp)) }
             }
             if (onRename != null) {
                 IconButton(onClick = onRename) { Icon(Icons.Outlined.Edit, stringResource(R.string.directory_rename_project), Modifier.size(18.dp)) }

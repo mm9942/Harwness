@@ -800,6 +800,7 @@ pub struct DepsSourceListArgs {
                    Ohne 'version' wird die im Cargo.lock gesperrte Version verwendet. Der Inhalt \
                    muss gültiges UTF-8 sein und unterliegt einem Byte-Limit (Standard 262144, \
                    hartes Maximum 1048576). Nur lesend.",
+    model_description = "Reads one UTF-8 file from a dependency's source in the local Cargo registry cache. Path is crate-relative; '../' and escaping symlinks are refused. Omitted version uses Cargo.lock (needs workspace read). Default 256 KiB, max 1 MiB. Read-only, requires registry read.",
     permission = "read_cargo_registry",
     parallel_safe
 )]
@@ -852,6 +853,7 @@ async fn deps_source_read(
                    Liefert Zeilen im Format 'datei:zeile: inhalt'. Durchsucht nur .rs-, .toml- \
                    und .md-Dateien bis zu einer Verzeichnistiefe von 8; Symlinks werden nie \
                    verfolgt. Standard-Trefferlimit 50, hartes Maximum 500. Nur lesend.",
+    model_description = "Searches a dependency's .rs, .toml and .md files in the local Cargo registry cache for a non-empty case-sensitive substring (no regex, depth 8, symlinks not followed). Omitted version uses Cargo.lock (needs workspace read). Default 50, max 500 matches. Read-only, requires registry read.",
     permission = "read_cargo_registry",
     parallel_safe
 )]
@@ -915,6 +917,7 @@ async fn deps_source_search(
                    (Standard '.'). Liefert {name, kind, size}; 'kind' ist 'dir', 'file', \
                    'symlink' oder 'other'. Symlinks werden gemeldet, aber nie aufgelöst. \
                    Maximal 200 Einträge. Nur lesend.",
+    model_description = "Lists one directory level of a dependency's source in the local Cargo registry cache (max 200 entries, symlinks reported, never followed). Omitted version uses Cargo.lock (needs workspace read). Read-only, requires registry read.",
     permission = "read_cargo_registry",
     parallel_safe
 )]

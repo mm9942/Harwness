@@ -1,7 +1,7 @@
 //! Gateway glue for the minor-4 `manage`/`stepup` methods: runs allow-listed
 //! operations for hosted sessions, builds redacted catalog/config views, stages
-//! step-ups and write-only secrets. Never executes a line that
-//! `harw_ops::command_meta::resolve_remote` refused.
+//! step-ups and write-only secrets. The separately negotiated UIA model
+//! change only plans an exact allow-listed pair and never dispatches a line.
 //!
 //! Contract K-W3c section 8. The host (`harw-session-host`, `HostConnection`)
 //! admits every call first (hello, feature, caps, tenant, session) and hands an
@@ -12,10 +12,17 @@
 //!   forms of `command.run` dispatch the operation directly.
 //! - Slice 2 (session): `/stop`, `/cancel`, `/mode`, `/effort`, `/model switch`
 //!   return an [`OpsRun::Session`] action; the host runs it over its typed
-//!   session ways.
+//!   session ways. `/compact`, every form of `/budget`, `/agent grants` and
+//!   `/agent revoke` go the same way, and the host writes their answer itself.
+//!   The context built here has no spawner of the running session, so the
+//!   temporary rights can only be read and taken back at that session.
 //! - Slice 3 (global writes): plan, park behind a step-up ([`StepUpRegistry`]),
 //!   write only after `stepup.confirm`. Gated by
 //!   `harw_ops::command_meta::REMOTE_ENABLED_SLICE` (see [`HostedOps::stepup_enabled`]).
+//!
+//! A session of a project with isolated memory gets a context of its part
+//! ([`PartHome`]) for the few commands that read the project, and the profile's
+//! for profile configuration. Every other command is refused by name.
 //!
 //! Secrets: `secret.put` values go straight into a `SecretString` and into
 //! [`StagedSecrets`]; they are never logged, never echoed in errors and never
@@ -26,15 +33,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use harw_authority::SandboxSpec;
+use harw_home::{MemoryRequest, ProjectMemoryState, SessionBinding, UiaPrincipal};
 use harw_operations::adapter::CommandAdapter;
 use harw_operations::context::ServiceMap;
 use harw_operations::operation::{
-    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteRefusal, RemoteSlice,
-    RemoteVerb,
+    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteRefusal, RemoteSlice, RemoteVerb,
 };
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, OpError, OpOutput};
-use harw_ops::command_meta::{RemoteResolved, resolve_remote};
+use harw_ops::command_meta::{RemoteResolved, resolve_profile_uia, resolve_remote};
+use harw_ops::models::{ProfileUiaChange, apply_profile_uia_change, plan_profile_uia_change};
 use harw_ops::provider::{
     ProviderPlan, ProviderStepUpPort, RemoteManage, StagedKeyInfo, StagedKeyShape,
     StagedSecretPort, StagedStepUp,
@@ -49,13 +57,13 @@ use harw_protocol::session_wire::{
 };
 use harw_secrets::write_only::{
     KeyShape, REMOTE_PROVIDER_PURPOSE, SecretOwner, SecretPutRequest, StagedSecrets,
-    WriteOnlySecretSink as _,
 };
 use harw_session_host::driver::DriverFuture;
 use harw_session_host::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction};
 use harw_session_host::stepup::{StepUpRegistry, StepUpRequest, TracingStepUpAudit};
 use harw_session_host::{ClientIdentity, ConnectionId, HostError};
-use harw_types::{PermissionTier, SessionId, TurnId};
+use harw_session_store::JobStore;
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, SessionId, TurnId};
 use jiff::Timestamp;
 
 /// Cached results per connection for `client_msg_id` (FIFO, oldest drops out).
@@ -64,8 +72,80 @@ pub(crate) const RUN_DEDUP_PER_CONNECTION: usize = 64;
 /// Text of a session action the host runs.
 const SESSION_ACCEPTED: &str = "übernommen";
 
+/// The project of the session cannot be verified. Never names the cause, which
+/// may contain paths or ids.
+const PROJECT_UNVERIFIED: &str = "Das Projekt dieses Gesprächs lässt sich nicht prüfen.";
+
+/// The listener owns the live enrollment and peer pin checks. At commit,
+/// hold its human policy lock while checking and performing the write.
+pub(crate) trait UiaOwnerPolicy: Send + Sync + 'static {
+    fn current(&self, identity: &ClientIdentity) -> bool;
+
+    fn with_current(
+        &self,
+        identity: &ClientIdentity,
+        commit: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError>;
+}
+
+struct UiaOwner {
+    device: DeviceId,
+    policy: Arc<dyn UiaOwnerPolicy>,
+    /// Serialize lookup, challenge creation and insertion for this one owner.
+    staging: tokio::sync::Mutex<()>,
+}
+
+struct CachedRun {
+    key: String,
+    /// Bind UIA retries to the exact line without retaining command text.
+    uia_line: Option<ContentDigest>,
+    result: CommandRunResult,
+}
+
+/// What a command of a session in an isolated project runs on.
+struct PartHome {
+    home: Arc<harw_home::ResolvedHomeContext>,
+    /// Bound to the project folder, not yet narrowed to a caller.
+    sandbox: SandboxSpec,
+    /// The job ledger of the part.
+    jobs: Option<Arc<JobStore>>,
+}
+
+/// Where a command of a session in an isolated project may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartAccess {
+    /// Only the part of the project.
+    Part,
+    /// Profile configuration, the same for every project.
+    Profile,
+    /// Nowhere; every command that is not listed.
+    Refused,
+}
+
+/// Explicit list: a new remote command stays refused until it is added here.
+fn part_access(path: &str, verb: &RemoteVerb, args: &[String]) -> PartAccess {
+    if verb.stepup || verb.cap != RemoteCap::Observe {
+        return PartAccess::Refused;
+    }
+    match path {
+        "/memory" if args.first().is_some_and(|sub| sub == "list") => PartAccess::Part,
+        "/status" | "/usage" | "/help" | "/work" => PartAccess::Part,
+        "/settings" | "/provider" | "/models" | "/model" | "/mode" | "/effort" => {
+            PartAccess::Profile
+        }
+        _ => PartAccess::Refused,
+    }
+}
+
 /// A parked global write behind a step-up.
 pub(crate) enum StagedOp {
+    /// Tenant, device and connection are bound by the registry. Also bind
+    /// the authenticated transport key and node to this exact typed plan.
+    ProfileUia {
+        node: NodeId,
+        key: [u8; 32],
+        change: Box<ProfileUiaChange>,
+    },
     /// `config.set|reset`, `/settings set|reset`, `/mode default <m>`
     /// (phase 1 of `harw_ops::settings::plan_config_change`).
     Config(ConfigChange),
@@ -87,12 +167,15 @@ pub(crate) enum StagedOp {
 pub(crate) struct HostedOps {
     home: PathBuf,
     bound: Arc<harw_home::ResolvedHomeContext>,
+    /// Transcripts of the profile, the root the shared-profile host uses.
+    sessions_root: PathBuf,
     root_sandbox: SandboxSpec,
     adapters: Arc<Vec<CommandAdapter>>,
     stepups: Arc<StepUpRegistry<StagedOp>>,
+    uia_owner: Option<UiaOwner>,
     secrets: Arc<StagedSecrets>,
-    /// Key: `ConnectionId.0`; values: (`"<method>:<client_msg_id>"`, result).
-    dedup: Mutex<HashMap<u64, VecDeque<(String, CommandRunResult)>>>,
+    /// Per-connection FIFO indexed by method and client message id.
+    dedup: Mutex<HashMap<u64, VecDeque<CachedRun>>>,
 }
 
 impl HostedOps {
@@ -101,8 +184,8 @@ impl HostedOps {
     /// (`OperationRegistry::new()` + `harw_ops::register_all`).
     ///
     /// # Errors
-    /// Text without secrets when the home cannot be bound or the sandbox root is
-    /// not usable.
+    /// Text without secrets when the home cannot be bound or the sandbox root or
+    /// the sessions directory is not usable.
     pub(crate) fn open(home: PathBuf) -> Result<Self, String> {
         let profile = harw_home::active_profile_name(&home);
         let project = harw_home::ProjectRoot {
@@ -115,6 +198,8 @@ impl HostedOps {
         let root_sandbox =
             harw_runtime::root_sandbox(harw_runtime::EntryKind::Web, &bound.project.root)
                 .map_err(|error| format!("remote ops: sandbox root: {error}"))?;
+        let sessions_root = crate::runtime_entry::profile_sessions_root(&home)
+            .map_err(|error| format!("remote ops: {error}"))?;
         let mut registry = OperationRegistry::new();
         harw_ops::register_all(&mut registry);
         let adapters: Vec<CommandAdapter> = registry
@@ -124,17 +209,95 @@ impl HostedOps {
         Ok(Self {
             home,
             bound: Arc::new(bound),
+            sessions_root,
             root_sandbox,
             adapters: Arc::new(adapters),
             stepups: Arc::new(StepUpRegistry::new(Arc::new(TracingStepUpAudit))),
+            uia_owner: None,
             secrets: Arc::new(StagedSecrets::new()),
             dedup: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Remote operation context (pattern `web_op_context`): fresh turn, the
-    /// call's session or a fresh one, sandbox narrowed to the caller's tier,
-    /// bound home, the profile tenant, and the given remote markers.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn profile_path(&self) -> &std::path::Path {
+        &self.bound.profile_dir
+    }
+
+    /// Opt in one explicitly configured Owner device on the mounted profile.
+    #[cfg(any(test, all(target_os = "linux", feature = "onion")))]
+    pub(crate) fn with_uia_owner(
+        mut self,
+        device: DeviceId,
+        policy: Arc<dyn UiaOwnerPolicy>,
+    ) -> Self {
+        self.uia_owner = Some(UiaOwner {
+            device,
+            policy,
+            staging: tokio::sync::Mutex::new(()),
+        });
+        self
+    }
+
+    /// The part a command of `session` runs on; `None` for the profile, that is
+    /// without a session, for a new one and in an ordinary project. Writes
+    /// nothing.
+    ///
+    /// The folder is the one the session itself names, under the rule of
+    /// `FsProfileIndex::part_workdir`. Only the part of the profile counts: a chat
+    /// of a local assistant is bound to another one and is refused.
+    ///
+    /// # Errors
+    /// [`PROJECT_UNVERIFIED`] for everything that does not match or cannot be read.
+    fn session_part(&self, session: Option<&OpsSession>) -> Result<Option<PartHome>, &'static str> {
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        match harw_runtime::session_binding(&self.sessions_root, &session.session_id) {
+            SessionBinding::New | SessionBinding::Ordinary => Ok(None),
+            SessionBinding::Unverifiable => Err(PROJECT_UNVERIFIED),
+            SessionBinding::Part(part) => self
+                .resolve_part(&session.session_id, part)
+                .map(Some)
+                .ok_or(PROJECT_UNVERIFIED),
+        }
+    }
+
+    /// [`Self::session_part`] for a session bound to `part`.
+    fn resolve_part(&self, session: &SessionId, part: harw_home::PartId) -> Option<PartHome> {
+        let folder =
+            harw_session_store::meta::assigned_folder(&self.sessions_root, session).ok()??;
+        if std::fs::canonicalize(&folder).ok()? != folder || !folder.is_dir() {
+            return None;
+        }
+        let profile = harw_home::active_profile_name(&self.bound.home);
+        let request = MemoryRequest {
+            home: self.bound.home.clone(),
+            principal: UiaPrincipal::profile_root(profile.as_str()).ok()?,
+            part_base: self.bound.profile_dir.clone(),
+            project: harw_home::discover_project(&folder, &[]).ok()?,
+            cwd: folder,
+            session: SessionBinding::Part(part.clone()),
+        };
+        let home = harw_runtime::resolve_home_context(&request, &profile).ok()?;
+        if home.memory.state() != ProjectMemoryState::Isolated || home.memory.part() != Some(&part)
+        {
+            return None;
+        }
+        let sandbox =
+            harw_runtime::root_sandbox(harw_runtime::EntryKind::Web, &home.project.root).ok()?;
+        let jobs = harw_runtime::job_store_root(&home).map(|root| Arc::new(JobStore::new(&root)));
+        Some(PartHome {
+            home: Arc::new(home),
+            sandbox,
+            jobs,
+        })
+    }
+
+    /// Remote operation context (pattern `web_op_context`) of the profile, for
+    /// every call that is not a command of a session in an isolated project
+    /// ([`Self::session_part`]). The catalog, config and command list are profile
+    /// configuration, not project memory.
     fn op_context(
         &self,
         caller: &OpsCaller,
@@ -142,25 +305,15 @@ impl HostedOps {
         invocation: Option<RemoteInvocation>,
         manage: Option<Arc<RemoteManage>>,
     ) -> OpContext {
-        let mut services = ServiceMap::new();
-        services.insert(Arc::clone(&self.bound));
-        if let Some(invocation) = invocation {
-            services.insert(invocation);
-        }
-        if let Some(manage) = manage {
-            services.insert(manage);
-        }
-        let session_id = session.map_or_else(SessionId::new, |s| s.session_id.clone());
-        let ctx = OpContext::new(
-            session_id,
-            TurnId::new(),
-            crate::runtime_web::narrow_web_sandbox(&self.root_sandbox, caller.tier),
-            services,
-        );
-        match &caller.profile_tenant {
-            Some(tenant) => ctx.with_tenant(tenant.clone()),
-            None => ctx,
-        }
+        context_on(
+            &self.bound,
+            &self.root_sandbox,
+            None,
+            caller,
+            session,
+            invocation,
+            manage,
+        )
     }
 
     /// Profile config of the bound home (home layer, then profile layer).
@@ -179,15 +332,33 @@ impl HostedOps {
         }
     }
 
-    fn dedup_get(&self, connection: ConnectionId, key: &str) -> Option<CommandRunResult> {
+    fn dedup_get(
+        &self,
+        connection: ConnectionId,
+        key: &str,
+        uia_line: Option<ContentDigest>,
+    ) -> Option<CommandRunResult> {
         let map = self.dedup.lock().ok()?;
-        map.get(&connection.0)?
+        let hit = map
+            .get(&connection.0)?
             .iter()
-            .find(|(cached, _)| cached == key)
-            .map(|(_, result)| result.clone())
+            .find(|entry| entry.key == key)?;
+        if hit.uia_line != uia_line {
+            return Some(refused_code(
+                refusal_codes::OP_FAILED,
+                "Diese Nachrichten-ID gehört zu einem anderen Befehl.",
+            ));
+        }
+        Some(hit.result.clone())
     }
 
-    fn dedup_put(&self, connection: ConnectionId, key: String, result: CommandRunResult) {
+    fn dedup_put(
+        &self,
+        connection: ConnectionId,
+        key: String,
+        uia_line: Option<ContentDigest>,
+        result: CommandRunResult,
+    ) {
         let Ok(mut map) = self.dedup.lock() else {
             return;
         };
@@ -195,11 +366,15 @@ impl HostedOps {
         while queue.len() >= RUN_DEDUP_PER_CONNECTION {
             queue.pop_front();
         }
-        queue.push_back((key, result));
+        queue.push_back(CachedRun {
+            key,
+            uia_line,
+            result,
+        });
     }
 
     /// Resolves and runs one line (contract 8.4 b2-b5). Never writes for a
-    /// step-up verb; never runs a line `resolve_remote` refused.
+    /// step-up verb. The UIA exception has its own strict parser and typed plan.
     async fn run_line(
         &self,
         caller: &OpsCaller,
@@ -214,10 +389,27 @@ impl HostedOps {
             verb,
         } = match resolve_remote(&self.adapters, line, &grant) {
             Ok(resolved) => resolved,
+            Err(
+                refusal @ RemoteRefusal::SliceDisabled {
+                    slice: RemoteSlice::Global,
+                },
+            ) if caller.uia_stepup && session.is_none() => {
+                let Ok(args) = resolve_profile_uia(&self.adapters, line, &grant) else {
+                    return OpsRun::Done(refused(&refusal));
+                };
+                return OpsRun::Done(self.stage_profile_uia(caller, &args, now));
+            }
             Err(refusal) => return OpsRun::Done(refused(&refusal)),
         };
         let invocation = RemoteInvocation { grant, verb };
         if verb.stepup {
+            match self.session_part(session) {
+                Ok(None) => {}
+                Ok(Some(_)) => return OpsRun::Done(refused_in_part(adapter.path())),
+                Err(text) => {
+                    return OpsRun::Done(refused_code(refusal_codes::NOT_AVAILABLE, text));
+                }
+            }
             return OpsRun::Done(
                 self.stage_global(caller, session, adapter, args, invocation, now)
                     .await,
@@ -246,11 +438,108 @@ impl HostedOps {
                 },
             };
         }
-        let ctx = self.op_context(caller, session, Some(invocation), None);
-        OpsRun::Done(dispatch_result(
-            adapter.dispatch(&ctx, args).await,
-            verb.effect,
-        ))
+        // Session actions above never use the context and stay available.
+        let part = match self.session_part(session) {
+            Ok(part) => part,
+            Err(text) => return OpsRun::Done(refused_code(refusal_codes::NOT_AVAILABLE, text)),
+        };
+        let Some(part) = part else {
+            let ctx = self.op_context(caller, session, Some(invocation), None);
+            return OpsRun::Done(dispatch_result(
+                adapter.dispatch(&ctx, args).await,
+                verb.effect,
+            ));
+        };
+        let ctx = match part_access(adapter.path(), verb, &args) {
+            PartAccess::Refused => return OpsRun::Done(refused_in_part(adapter.path())),
+            PartAccess::Profile => self.op_context(caller, session, Some(invocation), None),
+            PartAccess::Part => context_on(
+                &part.home,
+                &part.sandbox,
+                part.jobs.clone(),
+                caller,
+                session,
+                Some(invocation),
+                None,
+            ),
+        };
+        let result = dispatch_result(adapter.dispatch(&ctx, args).await, verb.effect);
+        OpsRun::Done(without_part_id(result, &part.home, adapter.path()))
+    }
+
+    fn stage_profile_uia(
+        &self,
+        caller: &OpsCaller,
+        args: &[String],
+        now: Timestamp,
+    ) -> CommandRunResult {
+        let identity = &caller.identity;
+        let (Some(node), Some(key)) = (
+            &identity.authenticated_node,
+            identity.authenticated_key_fingerprint,
+        ) else {
+            return stepup_disabled();
+        };
+        if !caller.uia_stepup || !self.uia_stepup_enabled(caller) {
+            return stepup_disabled();
+        }
+        let ctx = self.op_context(caller, None, None, None);
+        let Ok(change) = plan_profile_uia_change(&ctx, args) else {
+            return refused_code(refusal_codes::OP_FAILED, "UIA-Modell nicht verfügbar");
+        };
+        self.request_stepup(
+            caller,
+            "models.set".to_owned(),
+            "uia".to_owned(),
+            change.canonical().to_owned(),
+            StagedOp::ProfileUia {
+                node: node.clone(),
+                key,
+                change: Box::new(change),
+            },
+            now,
+        )
+    }
+
+    fn commit_profile_uia(
+        &self,
+        caller: &OpsCaller,
+        node: &NodeId,
+        key: [u8; 32],
+        change: &ProfileUiaChange,
+    ) -> Result<CommandRunResult, HostError> {
+        let identity = &caller.identity;
+        let owner = self.uia_owner.as_ref().ok_or(HostError::Revoked)?;
+        if !caller.uia_stepup
+            || identity.authenticated_node.as_ref() != Some(node)
+            || identity.authenticated_key_fingerprint != Some(key)
+            || !self.uia_stepup_enabled(caller)
+        {
+            return Err(HostError::Revoked);
+        }
+        let ctx = self.op_context(caller, None, None, None);
+        let mut result = None;
+        owner.policy.with_current(identity, &mut || {
+            if result.is_some() {
+                return Err(HostError::Revoked);
+            }
+            // Replan against fresh catalog and profile state under the CAS lock.
+            result = Some(match apply_profile_uia_change(&ctx, change) {
+                Ok(out)
+                    if out.data.as_ref().is_some_and(|data| {
+                        data.get("persisted").and_then(serde_json::Value::as_bool) == Some(true)
+                    }) =>
+                {
+                    applied(out, RemoteEffect::NextSession)
+                }
+                Err(OpError::Execution(text)) if text == harw_ops::settings::STALE_CHANGE => {
+                    refused_code(refusal_codes::STALE, text)
+                }
+                _ => refused_code(refusal_codes::OP_FAILED, "UIA-Modell nicht gespeichert"),
+            });
+            Ok(())
+        })?;
+        result.ok_or(HostError::Revoked)
     }
 
     /// Step-up verbs (contract 8.4 b3): plan, park, answer the challenge.
@@ -341,8 +630,7 @@ impl HostedOps {
         now: Timestamp,
     ) -> CommandRunResult {
         let ctx = self.op_context(caller, None, None, None);
-        match harw_ops::settings::plan_config_change(&ctx, key, value, &ceiling_for(caller.tier))
-        {
+        match harw_ops::settings::plan_config_change(&ctx, key, value, &ceiling_for(caller.tier)) {
             Ok(change) => {
                 let action = if value.is_some() {
                     "config.set"
@@ -399,11 +687,11 @@ impl HostedOps {
         let method = if value.is_some() { "set" } else { "reset" };
         let dedup_key = format!("{method}:{client_msg_id}");
         let connection = caller.identity.connection;
-        if let Some(hit) = self.dedup_get(connection, &dedup_key) {
+        if let Some(hit) = self.dedup_get(connection, &dedup_key, None) {
             return Ok(hit);
         }
         let result = self.stage_config(caller, key, value, now);
-        self.dedup_put(connection, dedup_key, result.clone());
+        self.dedup_put(connection, dedup_key, None, result.clone());
         Ok(result)
     }
 
@@ -447,11 +735,19 @@ impl HostedOps {
         caller: &OpsCaller,
         params: &StepUpConfirmParams,
         now: Timestamp,
+        allow_global: bool,
     ) -> Result<CommandRunResult, HostError> {
-        let staged = self
-            .stepups
-            .confirm(&caller.identity, &params.stepup_id, &params.hash, now)?;
+        if !allow_global && !caller.uia_stepup {
+            return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
+        }
+        let staged =
+            self.stepups
+                .confirm(&caller.identity, &params.stepup_id, &params.hash, now)?;
         Ok(match staged {
+            StagedOp::ProfileUia { node, key, change } => {
+                return self.commit_profile_uia(caller, &node, key, &change);
+            }
+            _ if !allow_global => stepup_disabled(),
             StagedOp::Config(change) => {
                 let ctx = self.op_context(caller, None, None, None);
                 let effect = if change.key == "mode.default" {
@@ -527,6 +823,38 @@ impl OpsPort for HostedOps {
         harw_ops::command_meta::REMOTE_ENABLED_SLICE >= RemoteSlice::Global
     }
 
+    fn uia_stepup_enabled(&self, caller: &OpsCaller) -> bool {
+        use harw_types::{ApprovalActor, AuthStrength, IngressSurface, PrincipalKind, TrustZone};
+
+        let Some(owner) = &self.uia_owner else {
+            return false;
+        };
+        let id = &caller.identity;
+        let principal = format!("device:{}", owner.device.as_str());
+        // The owner need not request gateway administration. The shared
+        // profile ceiling and both sets of caps still constrain this grant.
+        caller.tier >= PermissionTier::Maintainer
+            && id.principal.kind() == PrincipalKind::Human
+            && id.principal.tier() == PermissionTier::Owner
+            && id.principal.surface() == IngressSurface::Gateway
+            && id.principal.id() == principal
+            && matches!(&id.actor, ApprovalActor::Operator { id } if id == &principal)
+            && id.agent.is_none()
+            && id.zone == TrustZone::Remote
+            && id.strength == AuthStrength::MutualTls
+            && id.tenant.is_some()
+            && id.tenant == caller.profile_tenant
+            && id.device.as_ref() == Some(&owner.device)
+            && id.authenticated_node.is_some()
+            && id
+                .authenticated_key_fingerprint
+                .is_some_and(|key| key != [0; 32])
+            && [caller.granted, id.caps]
+                .iter()
+                .all(|caps| caps.observe && caps.approve && caps.control)
+            && owner.policy.current(id)
+    }
+
     fn commands_list(
         &self,
         caller: OpsCaller,
@@ -556,7 +884,22 @@ impl OpsPort for HostedOps {
             }
             let connection = caller.identity.connection;
             let dedup_key = format!("run:{}", params.client_msg_id);
-            if let Some(hit) = self.dedup_get(connection, &dedup_key) {
+            let mut caller = caller;
+            caller.uia_stepup &= params.session_id.is_none() && session.is_none();
+            let uia_line = (caller.uia_stepup
+                && resolve_profile_uia(&self.adapters, &params.line, &grant_for(&caller)).is_ok())
+            .then(|| ContentDigest::of(params.line.as_bytes()));
+            let _staging = match (&self.uia_owner, uia_line) {
+                (Some(owner), Some(_)) => Some(owner.staging.lock().await),
+                _ => None,
+            };
+            if let Some(hit) = self.dedup_get(connection, &dedup_key, uia_line) {
+                if hit.stepup.is_some()
+                    && !self.stepup_enabled()
+                    && (uia_line.is_none() || !self.uia_stepup_enabled(&caller))
+                {
+                    return Ok(OpsRun::Done(stepup_disabled()));
+                }
                 return Ok(OpsRun::Done(hit));
             }
             let run = self
@@ -564,7 +907,7 @@ impl OpsPort for HostedOps {
                 .await;
             // Session actions are not cached: the host may still fail them.
             if let OpsRun::Done(result) = &run {
-                self.dedup_put(connection, dedup_key, result.clone());
+                self.dedup_put(connection, dedup_key, uia_line, result.clone());
             }
             Ok(run)
         })
@@ -602,7 +945,9 @@ impl OpsPort for HostedOps {
             let mut keys = params.keys;
             let mut onion_entry = None;
             if let Some(list) = keys.as_mut()
-                && list.iter().any(|key| key == crate::session_listener::ONION_LOCATOR_KEY)
+                && list
+                    .iter()
+                    .any(|key| key == crate::session_listener::ONION_LOCATOR_KEY)
             {
                 list.retain(|key| key != crate::session_listener::ONION_LOCATOR_KEY);
                 onion_entry = Some(ConfigEntry {
@@ -676,15 +1021,17 @@ impl OpsPort for HostedOps {
         caller: OpsCaller,
         params: StepUpConfirmParams,
     ) -> DriverFuture<'_, CommandRunResult> {
-        Box::pin(async move { self.confirm_at(&caller, &params, Timestamp::now()).await })
+        Box::pin(async move {
+            self.confirm_at(&caller, &params, Timestamp::now(), self.stepup_enabled())
+                .await
+        })
     }
 
-    fn stepup_cancel(
-        &self,
-        caller: OpsCaller,
-        params: StepUpCancelParams,
-    ) -> DriverFuture<'_, ()> {
+    fn stepup_cancel(&self, caller: OpsCaller, params: StepUpCancelParams) -> DriverFuture<'_, ()> {
         Box::pin(async move {
+            if !(self.stepup_enabled() || caller.uia_stepup && self.uia_stepup_enabled(&caller)) {
+                return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
+            }
             self.stepups
                 .cancel(&caller.identity, &params.stepup_id, Timestamp::now())
                 .map_err(HostError::from)
@@ -817,6 +1164,42 @@ pub(crate) fn grant_for(caller: &OpsCaller) -> RemoteGrant {
     }
 }
 
+/// An operation context: fresh turn, the call's session or a fresh one,
+/// `sandbox` narrowed to the caller's tier, the bound home, the profile tenant,
+/// and the given ledger and remote markers.
+fn context_on(
+    home: &Arc<harw_home::ResolvedHomeContext>,
+    sandbox: &SandboxSpec,
+    jobs: Option<Arc<JobStore>>,
+    caller: &OpsCaller,
+    session: Option<&OpsSession>,
+    invocation: Option<RemoteInvocation>,
+    manage: Option<Arc<RemoteManage>>,
+) -> OpContext {
+    let mut services = ServiceMap::new();
+    services.insert(Arc::clone(home));
+    if let Some(jobs) = jobs {
+        services.insert(jobs);
+    }
+    if let Some(invocation) = invocation {
+        services.insert(invocation);
+    }
+    if let Some(manage) = manage {
+        services.insert(manage);
+    }
+    let session_id = session.map_or_else(SessionId::new, |s| s.session_id.clone());
+    let ctx = OpContext::new(
+        session_id,
+        TurnId::new(),
+        crate::runtime_web::narrow_web_sandbox(sandbox, caller.tier),
+        services,
+    );
+    match &caller.profile_tenant {
+        Some(tenant) => ctx.with_tenant(tenant.clone()),
+        None => ctx,
+    }
+}
+
 /// Owner of staged secrets, from the authenticated identity.
 fn secret_owner(identity: &ClientIdentity) -> SecretOwner {
     SecretOwner {
@@ -844,12 +1227,17 @@ fn ceiling_for(tier: PermissionTier) -> RemoteConfigCeiling {
     RemoteConfigCeiling { allowed_modes }
 }
 
-/// Typed session way for a session verb, `None` for every other line.
+/// Typed session way for a session verb, `None` for every other line. What the
+/// host answers itself (`/compact`, `/budget`, `/agent grants`, `/agent revoke`)
+/// is read by the host's own parser.
 fn session_action(
     path: &str,
     verb: &RemoteVerb,
     args: &[String],
 ) -> Option<Result<SessionAction, String>> {
+    if let Some(action) = harw_session_host::ops::session_command_action(path, args) {
+        return Some(action);
+    }
     match (path, verb.cap) {
         ("/stop" | "/cancel", RemoteCap::Steer) => Some(Ok(SessionAction::Interrupt)),
         ("/mode", RemoteCap::Control) => Some(match args {
@@ -952,6 +1340,38 @@ fn refused_code(code: &str, text: impl Into<String>) -> CommandRunResult {
     }
 }
 
+/// A command that has no answer from the part of an isolated project. Names the
+/// command, never the project.
+fn refused_in_part(path: &str) -> CommandRunResult {
+    refused_code(
+        refusal_codes::NOT_AVAILABLE,
+        format!("{path} ist in einem Projekt mit eigenem Gedächtnis hier nicht verfügbar."),
+    )
+}
+
+/// `result` unless it names the part, as the path in a store error does.
+fn without_part_id(
+    result: CommandRunResult,
+    home: &harw_home::ResolvedHomeContext,
+    path: &str,
+) -> CommandRunResult {
+    let named = home.memory.part().is_some_and(|part| {
+        result.text.contains(part.as_str())
+            || result
+                .data
+                .as_ref()
+                .is_some_and(|data| data.to_string().contains(part.as_str()))
+    });
+    if named {
+        refused_code(
+            refusal_codes::OP_FAILED,
+            format!("{path} ist fehlgeschlagen."),
+        )
+    } else {
+        result
+    }
+}
+
 fn stepup_disabled() -> CommandRunResult {
     refused_code(
         refusal_codes::STEPUP_DISABLED,
@@ -1034,8 +1454,8 @@ mod tests {
     use harw_session_host::ops::tier_for_caps;
     use harw_session_host::{caps_for_tier, gateway_caps_for_tier};
     use harw_types::{
-        ApprovalActor, AuthStrength, DeviceId, IngressSurface, Principal, PrincipalKind,
-        TenantId, TrustZone,
+        ApprovalActor, AuthStrength, DeviceId, IngressSurface, Principal, PrincipalKind, TenantId,
+        TrustZone,
     };
     use jiff::SignedDuration;
     use std::path::Path;
@@ -1070,6 +1490,7 @@ mod tests {
             granted: caps,
             tier,
             profile_tenant: Some(TenantId::from_str("tenant-test")),
+            uia_stepup: false,
         }
     }
 
@@ -1229,6 +1650,182 @@ mod tests {
         Ok(())
     }
 
+    use crate::runtime_entry::memory_fixture::{World, part_name};
+
+    fn session_of(session_id: SessionId) -> OpsSession {
+        OpsSession {
+            session_id,
+            hosted: true,
+            model: None,
+        }
+    }
+
+    /// A hosted session in `folder` as the session host creates it: bound to the
+    /// part of the profile, with `named` as the folder in its metadata.
+    fn part_session(
+        world: &World,
+        folder: &Path,
+        named: Option<&Path>,
+        id: &str,
+    ) -> TestResult<(OpsSession, Arc<harw_home::ResolvedHomeContext>)> {
+        let sessions = crate::runtime_entry::profile_sessions_root(&world.home)
+            .map_err(TestError::Unexpected)?;
+        let context = crate::runtime_entry::profile_memory_context(&world.home, folder)
+            .map_err(TestError::Unexpected)?;
+        harw_runtime::prepare_project_home(&context).map_err(ctx("prepare part"))?;
+        let session = SessionId::from_str(id);
+        harw_runtime::bind_new_session(&context, &sessions, &session)
+            .map_err(ctx("bind session"))?;
+        if let Some(named) = named {
+            harw_session_store::meta::set_project(
+                &sessions,
+                &session,
+                Some(named),
+                Some(named),
+                Some(&harw_home::project_key(named)),
+            )
+            .map_err(ctx("tag session"))?;
+        }
+        Ok((session_of(session), Arc::new(context)))
+    }
+
+    /// One line in the HOT tier below `tier`.
+    fn seed_hot(tier: &Path, text: &str) -> TestResult {
+        use harw_memory::Memory as _;
+
+        harw_memory::FileMemoryStore::open(tier).map_err(ctx("open tier"))?;
+        std::fs::write(tier.join("HOT.md"), format!("- {text}\n")).map_err(ctx("seed HOT"))?;
+        let hot = harw_memory::FileMemoryStore::open(tier)
+            .map_err(ctx("reopen tier"))?
+            .hot()
+            .map_err(ctx("read HOT"))?;
+        if hot.contains(text) {
+            Ok(())
+        } else {
+            Err(TestError::Unexpected(hot))
+        }
+    }
+
+    /// Commands that read the project answer from its part, profile
+    /// configuration stays readable, everything else is refused by name.
+    #[tokio::test]
+    async fn a_session_of_an_isolated_project_reads_only_its_part() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let (session, context) = part_session(&world, &garden, Some(&garden), "garden-1")?;
+        let part = context
+            .memory
+            .part()
+            .ok_or(TestError::Missing("part"))?
+            .as_str()
+            .to_owned();
+        let layout = context
+            .memory
+            .part_layout()
+            .ok_or(TestError::Missing("layout"))?;
+        let ops = ops(&world.home)?;
+        seed_hot(&layout.tier, "PART-MARKER")?;
+        seed_hot(&ops.bound.profile_dir.join("memory"), "PROFILE-MARKER")?;
+        let owner = caller(OWNER_CAPS);
+        let run = async |line: &str, id: &str| {
+            run_done(&ops, &owner, Some(session.clone()), line, id).await
+        };
+
+        let list = run("/memory list", "i-1").await?;
+        assert!(list.ok, "{list:?}");
+        assert!(list.text.contains("PART-MARKER"), "{list:?}");
+        assert!(!list.text.contains("PROFILE-MARKER"), "{list:?}");
+        for (line, id) in [("/status", "i-2"), ("/work", "i-3"), ("/settings", "i-4")] {
+            let read = run(line, id).await?;
+            assert!(read.ok, "{line}: {read:?}");
+            assert!(!read.text.contains(&part), "{line}: {read:?}");
+        }
+        for (line, id) in [
+            ("/goal", "i-5"),
+            ("/diff", "i-6"),
+            ("/skills", "i-7"),
+            ("/plan show", "i-8"),
+            ("/agent", "i-9"),
+            ("/jobs", "i-10"),
+        ] {
+            let refused = run(line, id).await?;
+            assert!(!refused.ok, "{line}");
+            assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE, "{line}");
+            let name = line.split(' ').next().unwrap_or(line);
+            assert!(refused.text.starts_with(name), "{refused:?}");
+            assert!(!refused.text.contains(&part), "{refused:?}");
+        }
+        let before = read_bytes(&config_path(&ops));
+        let write = run("/settings set tui.theme dark", "i-11").await?;
+        assert!(!write.ok, "{write:?}");
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+
+        let stop = ops
+            .command_run(
+                owner.clone(),
+                Some(session.clone()),
+                run_params("/stop", "i-12"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(
+            matches!(
+                stop,
+                OpsRun::Session {
+                    action: SessionAction::Interrupt,
+                    ..
+                }
+            ),
+            "{stop:?}"
+        );
+        Ok(())
+    }
+
+    /// Without its own folder, with the folder of another project, or bound to
+    /// the part of a local assistant, a session has no project to answer from.
+    #[tokio::test]
+    async fn a_session_with_an_unverified_project_runs_no_command() -> TestResult {
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let owner = caller(OWNER_CAPS);
+        let (missing, _) = part_session(&world, &garden, None, "garden-1")?;
+        let (elsewhere, _) = part_session(&world, &garden, Some(&shop), "garden-2")?;
+        let local = session_of(world.session(&garden, "garden-3")?);
+        let local_part = part_name(&world.memory(&garden)?)?;
+        let ops = ops(&world.home)?;
+        for (session, id) in [(missing, "u-1"), (elsewhere, "u-2"), (local, "u-3")] {
+            for line in ["/status", "/settings", "/goal"] {
+                let id = format!("{id}{line}");
+                let refused = run_done(&ops, &owner, Some(session.clone()), line, &id).await?;
+                assert!(!refused.ok, "{id}: {refused:?}");
+                assert_eq!(code(&refused), refusal_codes::NOT_AVAILABLE);
+                assert_eq!(refused.text, PROJECT_UNVERIFIED);
+                assert!(!refused.text.contains(&local_part));
+            }
+        }
+
+        let ordinary = session_of(world.session(&shop, "shop-1")?);
+        for (id, session) in [("o-1", ordinary), ("o-2", hosted_session())] {
+            let status = run_done(&ops, &owner, Some(session), "/status", id).await?;
+            assert!(status.ok, "{status:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unlisted_command_is_refused_in_a_part() {
+        let list = ["list".to_owned()];
+        let read = RemoteVerb::read(&["*"]);
+        assert_eq!(part_access("/memory", &read, &list), PartAccess::Part);
+        assert_eq!(part_access("/memory", &read, &[]), PartAccess::Refused);
+        assert_eq!(part_access("/brand-new", &read, &[]), PartAccess::Refused);
+        let control = RemoteVerb::control(&["*"], RemoteEffect::Applied);
+        assert_eq!(part_access("/status", &control, &[]), PartAccess::Refused);
+        let global = RemoteVerb::global(&["*"], RemoteEffect::NextSession);
+        assert_eq!(part_access("/settings", &global, &[]), PartAccess::Refused);
+    }
+
     #[tokio::test]
     async fn catalog_get_never_leaks_secrets() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -1377,6 +1974,246 @@ mod tests {
         Ok(())
     }
 
+    const UIA_LINE: &str = "/models set uia p1/m2";
+
+    struct TestUiaPolicy(std::sync::atomic::AtomicBool);
+
+    impl UiaOwnerPolicy for TestUiaPolicy {
+        fn current(&self, identity: &ClientIdentity) -> bool {
+            identity
+                .authenticated_node
+                .as_ref()
+                .is_some_and(|node| node.as_str() == "phone")
+        }
+
+        fn with_current(
+            &self,
+            identity: &ClientIdentity,
+            commit: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            if !self.current(identity) || !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HostError::Revoked);
+            }
+            commit()
+        }
+    }
+
+    fn uia_fixture(home: &Path) -> TestResult<(HostedOps, OpsCaller, Arc<TestUiaPolicy>)> {
+        let policy = Arc::new(TestUiaPolicy(true.into()));
+        let ops = ops(home)?.with_uia_owner(DeviceId::from_str("device-test-1"), policy.clone());
+        let profile = &ops.bound.profile_dir;
+        for subdir in ["providers", "models"] {
+            std::fs::create_dir_all(profile.join(subdir)).map_err(ctx("catalog dir"))?;
+        }
+        std::fs::write(
+            profile.join("providers/p1.toml"),
+            "name='p1'\napi='openai-chat'\nbase_url='http://127.0.0.1:31123/v1'\n\
+             models=['m1','m2']\n",
+        )
+        .map_err(ctx("provider"))?;
+        for model in ["m1", "m2"] {
+            std::fs::write(
+                profile.join(format!("models/{model}.toml")),
+                format!("id='{model}'\nprovider='p1'\n"),
+            )
+            .map_err(ctx("model"))?;
+        }
+        std::fs::write(config_path(&ops), "uia_provider='p1'\nuia_model='m1'\n")
+            .map_err(ctx("profile"))?;
+        let mut owner = caller(OWNER_CAPS);
+        owner.identity.authenticated_node = Some(NodeId::from_str("phone"));
+        owner.identity.authenticated_key_fingerprint = Some([7; 32]);
+        owner.identity.strength = AuthStrength::MutualTls;
+        owner.granted = ClientCaps::ALL;
+        owner.tier = PermissionTier::Maintainer;
+        owner.uia_stepup = true;
+        Ok((ops, owner, policy))
+    }
+
+    #[tokio::test]
+    async fn profile_uia_stages_then_writes_once_for_the_same_connection() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "uia").await?;
+        assert_eq!(staged.effect, CommandEffect::StepupRequired, "{staged:?}");
+        assert_eq!(run_done(&ops, &owner, None, UIA_LINE, "uia").await?, staged);
+        assert_eq!(ops.stepups.pending_len(), 1);
+        let challenge = staged.stepup.as_ref().ok_or(TestError::Missing("stepup"))?;
+        assert_eq!(challenge.action, "models.set");
+        assert_eq!(challenge.target, "uia");
+        assert_eq!(challenge.text, staged.text);
+        assert!(
+            challenge
+                .text
+                .starts_with("models.set uia: p1/m1 -> p1/m2\n")
+        );
+        let confirm = challenge_of(&staged)?;
+        let mut other = owner.clone();
+        other.identity.connection = ConnectionId(8);
+        assert!(ops.stepup_confirm(other, confirm.clone()).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        let done = ops
+            .stepup_confirm(owner.clone(), confirm.clone())
+            .await
+            .map_err(ctx("confirm uia"))?;
+        assert_eq!(done.effect, CommandEffect::NextSession, "{done:?}");
+        assert!(done.ok);
+        let data = done.data.ok_or(TestError::Missing("persisted data"))?;
+        assert_eq!(data["persisted"], true);
+        assert_eq!(data["role"], "uia");
+        assert_eq!(data["action"], "set");
+        assert_eq!(data["provider"], "p1");
+        assert_eq!(data["model"], "m2");
+        let config = ops.load_config().map_err(ctx("reload"))?;
+        assert_eq!(config.harness.uia_provider.as_deref(), Some("p1"));
+        assert_eq!(config.harness.uia_model.as_deref(), Some("m2"));
+        assert!(ops.stepup_confirm(owner, confirm).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_retries_are_bound_to_the_original_target() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let (first, retry) = tokio::join!(
+            run_done(&ops, &owner, None, UIA_LINE, "repeat"),
+            run_done(&ops, &owner, None, UIA_LINE, "repeat"),
+        );
+        let staged = first?;
+        assert_eq!(staged.effect, CommandEffect::StepupRequired);
+        assert_eq!(retry?, staged);
+        for other in ["/models set uia p1/m1", "/status"] {
+            let refused = run_done(&ops, &owner, None, other, "repeat").await?;
+            assert_eq!(code(&refused), refusal_codes::OP_FAILED);
+            assert!(!refused.ok && refused.stepup.is_none() && refused.data.is_none());
+            assert!(!refused.text.contains("p1/m2"));
+        }
+        let same = run_done(&ops, &owner, None, UIA_LINE, "repeat").await?;
+        assert_eq!(same, staged);
+        assert_eq!(ops.stepups.pending_len(), 1);
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_rechecks_actor_and_rejects_other_global_writes() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        assert!(ops.uia_stepup_enabled(&owner));
+        assert!(!ops.stepup_enabled());
+        let before = read_bytes(&config_path(&ops));
+        for (index, line) in [
+            "/models reset uia",
+            "/models set uia p1/m2 low",
+            "/models set uia-worker p1/m2",
+            "/provider add anthropic",
+            "/settings set tui.theme light",
+            "/mode default chat",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let refused = run_done(&ops, &owner, None, line, &format!("other-{index}")).await?;
+            assert!(!refused.ok && refused.stepup.is_none(), "{line}");
+        }
+        let wrong_scope =
+            run_done(&ops, &owner, Some(hosted_session()), UIA_LINE, "session").await?;
+        assert!(!wrong_scope.ok);
+        let config = ops.stage_config(&owner, "tui.theme", Some("light"), Timestamp::now());
+        let denied = ops
+            .stepup_confirm(owner.clone(), challenge_of(&config)?)
+            .await
+            .map_err(ctx("global confirm"))?;
+        assert_eq!(code(&denied), refusal_codes::STEPUP_DISABLED);
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "uia").await?;
+        let confirm = challenge_of(&staged)?;
+        for revoke in [
+            (|c: &mut OpsCaller| c.uia_stepup = false) as fn(&mut OpsCaller),
+            |c| c.granted.approve = false,
+            |c| c.granted.control = false,
+            |c| c.identity.caps.approve = false,
+            |c| c.identity.device = Some(DeviceId::from_str("another")),
+            |c| c.identity.authenticated_node = None,
+            |c| c.identity.authenticated_key_fingerprint = Some([0; 32]),
+            |c| c.profile_tenant = None,
+            |c| c.identity.principal = caller(ClientCaps::ALL).identity.principal,
+        ] {
+            let mut denied = owner.clone();
+            revoke(&mut denied);
+            let cached = run_done(&ops, &denied, None, UIA_LINE, "uia").await?;
+            assert!(!cached.ok && cached.stepup.is_none());
+        }
+        let mut changed_key = owner;
+        changed_key.identity.authenticated_key_fingerprint = Some([8; 32]);
+        assert!(ops.stepup_confirm(changed_key, confirm).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_opt_in_never_grants_config_or_secret_writes() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let default_ops =
+            HostedOps::open(dir.path().to_path_buf()).map_err(TestError::Unexpected)?;
+        assert!(!default_ops.uia_stepup_enabled(&owner));
+        assert!(
+            !run_done(&default_ops, &owner, None, UIA_LINE, "off")
+                .await?
+                .ok
+        );
+        for value in [Some("light"), None] {
+            let denied = ops
+                .config_change_at(&owner, "tui.theme", value, "config", Timestamp::now())
+                .map_err(ctx("config change"))?;
+            assert_eq!(code(&denied), refusal_codes::STEPUP_DISABLED);
+        }
+        let params = SecretPutParams {
+            name: "test-key".to_owned(),
+            for_provider: "p1".to_owned(),
+            value: WireSecret::new("FAKE".to_owned()),
+        };
+        assert!(matches!(
+            ops.secret_put(owner, params).await,
+            Err(HostError::Denied(_))
+        ));
+        assert!(ops.secrets.is_empty());
+        assert_eq!(ops.stepups.pending_len(), 0);
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_revocation_and_stale_plan_prevent_persistence() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, policy) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "revoked").await?;
+        policy.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let confirm = challenge_of(&staged)?;
+        assert!(
+            ops.stepup_confirm(owner.clone(), confirm.clone())
+                .await
+                .is_err()
+        );
+        policy.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ops.stepup_confirm(owner.clone(), confirm).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        let planned = run_done(&ops, &owner, None, UIA_LINE, "stale").await?;
+        let changed = "uia_provider='p1'\nuia_model='m2'\n";
+        std::fs::write(config_path(&ops), changed).map_err(ctx("concurrent edit"))?;
+        let stale = ops
+            .stepup_confirm(owner, challenge_of(&planned)?)
+            .await
+            .map_err(ctx("stale confirmation"))?;
+        assert_eq!(code(&stale), refusal_codes::STALE);
+        assert_eq!(read_bytes(&config_path(&ops)), changed.as_bytes());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expired_or_reused_stepup_fails() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -1389,7 +2226,7 @@ mod tests {
         let old = ops.stage_config(&owner, "tui.theme", Some("light"), past);
         assert_eq!(old.effect, CommandEffect::StepupRequired, "{old:?}");
         assert!(
-            ops.confirm_at(&owner, &challenge_of(&old)?, now)
+            ops.confirm_at(&owner, &challenge_of(&old)?, now, true)
                 .await
                 .is_err()
         );
@@ -1397,11 +2234,11 @@ mod tests {
         let fresh = ops.stage_config(&owner, "tui.theme", Some("light"), now);
         let confirm = challenge_of(&fresh)?;
         let done = ops
-            .confirm_at(&owner, &confirm, now)
+            .confirm_at(&owner, &confirm, now, true)
             .await
             .map_err(ctx("confirm"))?;
         assert!(done.ok, "{done:?}");
-        assert!(ops.confirm_at(&owner, &confirm, now).await.is_err());
+        assert!(ops.confirm_at(&owner, &confirm, now, true).await.is_err());
         Ok(())
     }
 
@@ -1416,7 +2253,7 @@ mod tests {
         let confirm = challenge_of(&planned)?;
         std::fs::write(config_path(&ops), "[tui]\ntheme = 'auto'\n").map_err(ctx("edit"))?;
         let result = ops
-            .confirm_at(&owner, &confirm, now)
+            .confirm_at(&owner, &confirm, now, true)
             .await
             .map_err(ctx("confirm"))?;
         assert!(!result.ok);
@@ -1604,11 +2441,150 @@ mod tests {
             Some(Err(_))
         ));
         assert_eq!(session_action("/status", &steer, &[]), None);
+        assert_eq!(
+            session_action("/compact", &steer, &[]),
+            Some(Ok(SessionAction::Compact))
+        );
+        // A read form as well: the numbers belong to the hosted session.
+        let read = RemoteVerb::read(&["-"]);
+        assert_eq!(
+            session_action("/budget", &read, &[]),
+            Some(Ok(SessionAction::ShowBudget))
+        );
+        assert!(matches!(
+            session_action("/budget", &control, &args(&["set", "rounds=5"])),
+            Some(Ok(SessionAction::SetBudget(_)))
+        ));
+        assert!(matches!(
+            session_action("/budget", &control, &args(&["set", "rounds=0"])),
+            Some(Err(_))
+        ));
+        assert_eq!(
+            session_action("/agent", &read, &args(&["grants"])),
+            Some(Ok(SessionAction::ShowRights))
+        );
+        assert_eq!(
+            session_action(
+                "/agent",
+                &control,
+                &args(&["revoke", "right-1", "zu", "breit"])
+            ),
+            Some(Ok(SessionAction::RevokeRight {
+                id: "right-1".to_owned(),
+                note: Some("zu breit".to_owned()),
+            }))
+        );
+        // The other forms of the family keep their own way.
+        assert_eq!(
+            session_action("/agent", &steer, &args(&["stop", "x"])),
+            None
+        );
+        assert_eq!(session_action("/agent", &read, &[]), None);
+    }
+
+    #[tokio::test]
+    async fn compact_and_budget_are_session_actions() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        let run = ops
+            .command_run(
+                caller(ClientCaps::OPERATE),
+                Some(hosted_session()),
+                run_params("/compact", "c-1"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            run,
+            OpsRun::Session {
+                action: SessionAction::Compact,
+                ..
+            }
+        ));
+
+        let without_control = run_done(
+            &ops,
+            &caller(ClientCaps::OPERATE),
+            Some(hosted_session()),
+            "/budget set rounds=5",
+            "b-1",
+        )
+        .await?;
+        assert!(!without_control.ok);
+        let bad_value = run_done(
+            &ops,
+            &caller(OWNER_CAPS),
+            Some(hosted_session()),
+            "/budget set rounds=0",
+            "b-2",
+        )
+        .await?;
+        assert_eq!(code(&bad_value), refusal_codes::OP_FAILED);
+        assert!(bad_value.text.contains("rounds"), "{bad_value:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn temporary_rights_are_session_actions_and_need_their_capability() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        let shown = ops
+            .command_run(
+                caller(ClientCaps::OBSERVE),
+                Some(hosted_session()),
+                run_params("/agent grants", "g-1"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            shown,
+            OpsRun::Session {
+                action: SessionAction::ShowRights,
+                ..
+            }
+        ));
+
+        let without_control = run_done(
+            &ops,
+            &caller(ClientCaps::OPERATE),
+            Some(hosted_session()),
+            "/agent revoke right-1",
+            "g-2",
+        )
+        .await?;
+        assert!(!without_control.ok);
+        assert_eq!(code(&without_control), "missing_cap");
+
+        let revoked = ops
+            .command_run(
+                caller(OWNER_CAPS),
+                Some(hosted_session()),
+                run_params("/agent revoke right-1", "g-3"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            revoked,
+            OpsRun::Session {
+                action: SessionAction::RevokeRight { id, note: None },
+                ..
+            } if id == "right-1"
+        ));
+
+        for line in ["/agent grants", "/agent revoke right-1"] {
+            let nowhere = run_done(&ops, &caller(OWNER_CAPS), None, line, line).await?;
+            assert_eq!(code(&nowhere), refusal_codes::SESSION_REQUIRED, "{line}");
+        }
+        Ok(())
     }
 
     #[test]
     fn mode_ceiling_is_fail_closed() {
-        assert!(ceiling_for(PermissionTier::Observer).allowed_modes.is_empty());
+        assert!(
+            ceiling_for(PermissionTier::Observer)
+                .allowed_modes
+                .is_empty()
+        );
         let operator = ceiling_for(PermissionTier::Operator).allowed_modes;
         assert!(!operator.iter().any(|m| m == "work" || m == "shell"));
         let owner = ceiling_for(PermissionTier::Owner).allowed_modes;

@@ -8,11 +8,17 @@
 //! resolution via `etcetera` is deferred to the caller (the root is supplied).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::artifact::{ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact};
+use crate::artifact::{
+    ArtifactId, ArtifactKind, Frontmatter, KnowledgeArtifact, KnowledgeOrigin, OriginFilter,
+    RecallQuery,
+};
 use crate::dream::DreamReport;
 use crate::error::{KnowledgeError, KnowledgeResult};
+use crate::index::KnowledgeIndex;
+use crate::memory::recall::RecallResult;
 use crate::visibility::AgentId;
 
 /// Markdown frontmatter fence marker.
@@ -29,6 +35,8 @@ const TEMP_FILE_ATTEMPTS: u64 = 32;
 pub struct KnowledgeStore {
     /// `<workspace_root>/knowledge` directory.
     root: PathBuf,
+    /// Origin stamped on everything written through this handle.
+    write_origin: KnowledgeOrigin,
 }
 
 impl KnowledgeStore {
@@ -37,7 +45,27 @@ impl KnowledgeStore {
     pub fn new(knowledge_root: &Path) -> Self {
         Self {
             root: knowledge_root.to_path_buf(),
+            write_origin: KnowledgeOrigin::Unknown,
         }
+    }
+
+    /// Bind the origin that is stamped on everything written through this
+    /// handle. An unbound store writes no label.
+    ///
+    /// Only trusted runtime code may call this, never with a value taken from
+    /// user, model or repository input. Bind an origin only when everything
+    /// written through the handle has that single origin; a dream over several
+    /// projects, for example, stays unbound.
+    #[must_use]
+    pub fn with_write_origin(mut self, origin: KnowledgeOrigin) -> Self {
+        self.write_origin = origin;
+        self
+    }
+
+    /// The origin bound by [`Self::with_write_origin`].
+    #[must_use]
+    pub fn write_origin(&self) -> &KnowledgeOrigin {
+        &self.write_origin
     }
 
     /// Borrow the store's root directory.
@@ -172,10 +200,28 @@ impl KnowledgeStore {
 
     /// Read a stored markdown artifact: split its frontmatter fence and parse.
     ///
+    /// The origin metadata lines of a diary file are left out of the body, so
+    /// they reach neither output nor ranking.
+    ///
     /// # Errors
     /// [`KnowledgeError::Io`] on read failure, [`KnowledgeError::MalformedFrontmatter`]
     /// on a missing/broken fence, [`KnowledgeError::Frontmatter`] on YAML errors.
     pub fn read_artifact(
+        &self,
+        path: &Path,
+        id: ArtifactId,
+        kind: ArtifactKind,
+    ) -> KnowledgeResult<KnowledgeArtifact> {
+        let mut artifact = self.read_artifact_raw(path, id, kind)?;
+        if kind == ArtifactKind::DiaryEntry {
+            artifact.body = crate::diary::without_origin_lines(artifact.body);
+        }
+        Ok(artifact)
+    }
+
+    /// [`Self::read_artifact`] with the body exactly as stored, including the
+    /// origin metadata lines of a diary file.
+    pub(crate) fn read_artifact_raw(
         &self,
         path: &Path,
         id: ArtifactId,
@@ -186,14 +232,133 @@ impl KnowledgeStore {
         Ok(KnowledgeArtifact::new(id, kind, frontmatter, body))
     }
 
+    /// Read an artifact only if `filter` allows its origin; of a diary file,
+    /// only the allowed entries.
+    ///
+    /// # Returns
+    /// `None` both for a missing file and for a hidden origin, so the two
+    /// cannot be told apart. A file whose frontmatter cannot be parsed has no
+    /// verifiable origin and counts as hidden unless `filter.unknown` is set.
+    ///
+    /// # Errors
+    /// Like [`Self::read_artifact`], apart from the cases above.
+    pub fn read_artifact_from_origins(
+        &self,
+        path: &Path,
+        id: ArtifactId,
+        kind: ArtifactKind,
+        filter: &OriginFilter,
+    ) -> KnowledgeResult<Option<KnowledgeArtifact>> {
+        let read = if filter.is_unrestricted() {
+            self.read_artifact(path, id, kind).map(Some)
+        } else {
+            self.read_artifact_raw(path, id, kind).map(|artifact| {
+                if kind == ArtifactKind::DiaryEntry {
+                    crate::diary::retain_origins(artifact, filter)
+                } else {
+                    filter
+                        .allows(&artifact.frontmatter.origin())
+                        .then_some(artifact)
+                }
+            })
+        };
+        hide_unverifiable_origin(read, filter)
+    }
+
+    /// An index that holds only what `filter` allows.
+    ///
+    /// Hidden artifacts are absent, so ranking, counts, backlinks and lookups
+    /// on the result are filtered as well. Use it with
+    /// [`crate::memory::recall::search_with`] for listings or another ranker;
+    /// with only `unknown` allowed, its length is the number of artifacts
+    /// without a reliable label.
+    ///
+    /// The structured `.json` side files of dream reports carry no label and
+    /// are not covered. An older binary that edits a labelled non-diary
+    /// artifact keeps its label.
+    ///
+    /// # Errors
+    /// Like [`KnowledgeIndex::cached`].
+    pub fn index_for_origins(&self, filter: &OriginFilter) -> KnowledgeResult<Arc<KnowledgeIndex>> {
+        let cached = KnowledgeIndex::cached(self)?;
+        if filter.is_unrestricted() {
+            return Ok(cached);
+        }
+        // Sorted, so the backlink order does not depend on hash iteration.
+        let mut artifacts: Vec<&KnowledgeArtifact> = cached.iter().collect();
+        artifacts.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut index = KnowledgeIndex::new();
+        for artifact in artifacts {
+            if artifact.kind == ArtifactKind::DiaryEntry {
+                // The cached body no longer has the entry labels; the id of a
+                // diary file is its path below the root.
+                let path = self.root.join(format!("{}.md", artifact.id));
+                if let Ok(Some(visible)) = self.read_artifact_from_origins(
+                    &path,
+                    artifact.id.clone(),
+                    artifact.kind,
+                    filter,
+                ) {
+                    index.insert(visible);
+                }
+            } else if filter.allows(&artifact.frontmatter.origin()) {
+                index.insert(artifact.clone());
+            }
+        }
+        Ok(Arc::new(index))
+    }
+
+    /// [`crate::memory::recall::search`] over [`Self::index_for_origins`]: the
+    /// filter applies before ranking and counting.
+    ///
+    /// # Errors
+    /// Like [`Self::index_for_origins`] and [`crate::memory::recall::search`].
+    pub fn search_from_origins(
+        &self,
+        query: &RecallQuery,
+        filter: &OriginFilter,
+    ) -> KnowledgeResult<RecallResult> {
+        let index = self.index_for_origins(filter)?;
+        crate::memory::recall::search(&index, query)
+    }
+
     /// Render and atomically write an artifact to `path`.
+    ///
+    /// An origin label in `artifact` is ignored; the file gets the origin bound
+    /// by [`Self::with_write_origin`], or none when an existing file had
+    /// another or no label.
     ///
     /// # Errors
     /// [`KnowledgeError::Frontmatter`] on YAML encode failure, [`KnowledgeError::Io`]
     /// on write/rename failure.
     pub fn write_artifact(&self, path: &Path, artifact: &KnowledgeArtifact) -> KnowledgeResult<()> {
-        let rendered = render_frontmatter(&artifact.frontmatter, &artifact.body)?;
+        let mut frontmatter = artifact.frontmatter.clone();
+        frontmatter.set_origin(&self.origin_for_write(path, artifact.kind));
+        let rendered = render_frontmatter(&frontmatter, &artifact.body)?;
         write_atomic(path, &rendered)
+    }
+
+    /// The label a write to `path` may carry.
+    ///
+    /// A rewrite may mix old and new content, so the bound origin holds only
+    /// for a new file or one that already has the same label. Everything else,
+    /// including an unreadable file, is unknown.
+    fn origin_for_write(&self, path: &Path, kind: ArtifactKind) -> KnowledgeOrigin {
+        // Diary files are labelled per entry: older binaries keep `extra` while
+        // appending unlabelled entries, which a file label would then cover.
+        if kind == ArtifactKind::DiaryEntry || self.write_origin.is_unknown() {
+            return KnowledgeOrigin::Unknown;
+        }
+        let same_origin = match std::fs::read_to_string(path) {
+            Ok(content) => parse_frontmatter(&content)
+                .is_ok_and(|(existing, _)| existing.origin() == self.write_origin),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if same_origin {
+            self.write_origin.clone()
+        } else {
+            KnowledgeOrigin::Unknown
+        }
     }
 
     /// Schreibt einen [`DreamReport`] mit gültigem YAML-Frontmatter nach
@@ -224,6 +389,23 @@ impl KnowledgeStore {
     }
 }
 
+/// Error rules of every origin-filtered read: a missing file is `None`, and so
+/// is one whose frontmatter cannot be parsed unless unknown origins are allowed.
+pub(crate) fn hide_unverifiable_origin<T>(
+    read: KnowledgeResult<Option<T>>,
+    filter: &OriginFilter,
+) -> KnowledgeResult<Option<T>> {
+    match read {
+        Err(KnowledgeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(KnowledgeError::MalformedFrontmatter { .. } | KnowledgeError::Frontmatter(_))
+            if !filter.unknown =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
 /// Lehnt Werte ab, die als einzelne Pfadkomponente unter dem Store-Root
 /// entkommen oder unlesbare Dateinamen erzeugen könnten.
 pub(crate) fn ensure_path_component(component: &str) -> KnowledgeResult<()> {
@@ -245,10 +427,13 @@ pub(crate) fn ensure_path_component(component: &str) -> KnowledgeResult<()> {
 /// Atomically write `contents` to `path` via a sibling temp file + rename.
 ///
 /// The rename is atomic on the same filesystem; the temp file is synced before
-/// rename so a crash never leaves a partially-written live file.
+/// rename so a crash never leaves a partially-written live file. The directory
+/// is synced last so the rename itself survives a crash.
 ///
 /// # Errors
-/// [`KnowledgeError::Io`] on any create/write/sync/rename failure.
+/// [`KnowledgeError::Io`] on any create/write/sync/rename failure. If only the
+/// final directory sync fails, the new contents are already visible but their
+/// durability is unknown.
 pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
     use std::io::Write;
 
@@ -279,6 +464,26 @@ pub fn write_atomic(path: &Path, contents: &str) -> KnowledgeResult<()> {
         return Err(KnowledgeError::Io(error));
     }
 
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    sync_directory(directory)?;
+    Ok(())
+}
+
+/// Persists the directory entry of a completed rename. A file system that
+/// cannot sync directories (`EINVAL`) is not an error.
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(directory)?.sync_all() {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -380,7 +585,9 @@ pub fn render_frontmatter(frontmatter: &Frontmatter, body: &str) -> KnowledgeRes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestResult;
+    use crate::artifact::{ORIGIN_LABEL_KEY, OriginProjectId, OriginProjects};
+    use crate::test_support::{TestError, TestResult};
+    use crate::visibility::VisibilityScope;
 
     fn temporary_root(label: &str) -> TestResult<PathBuf> {
         let nonce = std::time::SystemTime::now()
@@ -408,6 +615,16 @@ mod tests {
                 .map_err(crate::test_support::ctx("read replaced artifact"))?,
             "new contents"
         );
+        std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_directory_reports_a_missing_directory() -> TestResult {
+        let root = temporary_root("harw-knowledge-sync-directory")?;
+        sync_directory(&root).map_err(crate::test_support::ctx("sync existing directory"))?;
+        assert!(sync_directory(&root.join("missing")).is_err());
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
         Ok(())
     }
@@ -486,6 +703,197 @@ mod tests {
         assert_eq!(temporary_entries, 0);
 
         std::fs::remove_dir_all(root).map_err(crate::test_support::ctx("remove temporary root"))?;
+        Ok(())
+    }
+
+    fn project(digit: &str) -> TestResult<KnowledgeOrigin> {
+        OriginProjectId::parse(&digit.repeat(32))
+            .map(KnowledgeOrigin::Project)
+            .ok_or(TestError::Missing("project id"))
+    }
+
+    fn only_project(digit: &str) -> TestResult<OriginFilter> {
+        let id =
+            OriginProjectId::parse(&digit.repeat(32)).ok_or(TestError::Missing("project id"))?;
+        Ok(OriginFilter {
+            projects: OriginProjects::Only([id].into()),
+            ..OriginFilter::default()
+        })
+    }
+
+    fn only_unknown() -> OriginFilter {
+        OriginFilter {
+            unknown: true,
+            ..OriginFilter::default()
+        }
+    }
+
+    fn topic(slug: &str, body: &str, links: &[&str]) -> KnowledgeArtifact {
+        let mut frontmatter = Frontmatter::new(
+            AgentId::new("agent"),
+            VisibilityScope::OperatorOnly,
+            jiff::Timestamp::UNIX_EPOCH,
+        );
+        frontmatter.links = links.iter().map(|link| ArtifactId::new(*link)).collect();
+        KnowledgeArtifact::new(
+            ArtifactId::new(format!("topic/{slug}")),
+            ArtifactKind::TopicMemory,
+            frontmatter,
+            body,
+        )
+    }
+
+    fn stored_origin(store: &KnowledgeStore, slug: &str) -> TestResult<KnowledgeOrigin> {
+        let artifact = store.read_artifact(
+            &store.topic_path(slug),
+            ArtifactId::new(format!("topic/{slug}")),
+            ArtifactKind::TopicMemory,
+        )?;
+        Ok(artifact.frontmatter.origin())
+    }
+
+    #[test]
+    fn unbound_write_drops_a_supplied_label_and_changes_nothing_else() -> TestResult {
+        let root = temporary_root("harw-knowledge-origin-unbound")?;
+        let store = KnowledgeStore::new(&root);
+        let mut artifact = topic("t", "body", &[]);
+        artifact
+            .frontmatter
+            .extra
+            .insert("origin".to_owned(), serde_json::json!({"kind": "fact"}));
+        let expected = render_frontmatter(&artifact.frontmatter, &artifact.body)?;
+
+        artifact.frontmatter.extra.insert(
+            ORIGIN_LABEL_KEY.to_owned(),
+            serde_json::json!("project:none"),
+        );
+        store.write_artifact(&store.topic_path("t"), &artifact)?;
+
+        assert_eq!(std::fs::read_to_string(store.topic_path("t"))?, expected);
+        assert!(stored_origin(&store, "t")?.is_unknown());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bound_write_labels_new_files_and_keeps_the_same_origin() -> TestResult {
+        let root = temporary_root("harw-knowledge-origin-bound")?;
+        let store = KnowledgeStore::new(&root).with_write_origin(project("a")?);
+        let mut artifact = topic("t", "body", &[]);
+        artifact.frontmatter.extra.insert(
+            ORIGIN_LABEL_KEY.to_owned(),
+            serde_json::json!("project:none"),
+        );
+        artifact
+            .frontmatter
+            .extra
+            .insert("origin".to_owned(), serde_json::json!({"kind": "fact"}));
+
+        store.write_artifact(&store.topic_path("t"), &artifact)?;
+        assert_eq!(stored_origin(&store, "t")?, project("a")?);
+        // The passed artifact is not modified.
+        assert_eq!(artifact.frontmatter.origin(), KnowledgeOrigin::General);
+
+        store.write_artifact(&store.topic_path("t"), &artifact)?;
+        let stored = store.read_artifact(
+            &store.topic_path("t"),
+            artifact.id.clone(),
+            ArtifactKind::TopicMemory,
+        )?;
+        assert_eq!(stored.frontmatter.origin(), project("a")?);
+        assert_eq!(
+            stored.frontmatter.extra.get("origin"),
+            artifact.frontmatter.extra.get("origin")
+        );
+        assert!(!format!("{store:?}").contains(&"a".repeat(32)));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rewriting_a_file_of_another_or_unknown_origin_leaves_no_label() -> TestResult {
+        let root = temporary_root("harw-knowledge-origin-mixed")?;
+        let unbound = KnowledgeStore::new(&root);
+        let general = unbound.clone().with_write_origin(KnowledgeOrigin::General);
+        let in_project = unbound.clone().with_write_origin(project("a")?);
+
+        unbound.write_artifact(&unbound.topic_path("old"), &topic("old", "x", &[]))?;
+        in_project.write_artifact(&unbound.topic_path("a"), &topic("a", "x", &[]))?;
+        std::fs::write(unbound.topic_path("broken"), "no frontmatter")?;
+        for slug in ["old", "a", "broken"] {
+            general.write_artifact(&general.topic_path(slug), &topic(slug, "y", &[]))?;
+            assert!(stored_origin(&unbound, slug)?.is_unknown(), "{slug}");
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_read_cannot_tell_hidden_from_missing() -> TestResult {
+        let root = temporary_root("harw-knowledge-origin-read")?;
+        let store = KnowledgeStore::new(&root).with_write_origin(project("a")?);
+        store.write_artifact(&store.topic_path("mine"), &topic("mine", "x", &[]))?;
+        std::fs::write(store.topic_path("broken"), "no frontmatter")?;
+        let read = |slug: &str, filter: &OriginFilter| {
+            store.read_artifact_from_origins(
+                &store.topic_path(slug),
+                ArtifactId::new(format!("topic/{slug}")),
+                ArtifactKind::TopicMemory,
+                filter,
+            )
+        };
+
+        assert!(read("mine", &only_project("a")?)?.is_some());
+        assert!(read("mine", &OriginFilter::any())?.is_some());
+        assert!(read("mine", &only_project("b")?)?.is_none());
+        assert!(read("mine", &only_unknown())?.is_none());
+        for filter in [only_project("a")?, only_unknown(), OriginFilter::any()] {
+            assert!(read("missing", &filter)?.is_none());
+        }
+        assert!(read("broken", &only_project("a")?)?.is_none());
+        assert!(read("broken", &only_unknown()).is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_search_ranks_and_counts_only_allowed_artifacts() -> TestResult {
+        let root = temporary_root("harw-knowledge-origin-search")?;
+        let unbound = KnowledgeStore::new(&root);
+        let mine = unbound.clone().with_write_origin(project("a")?);
+        let other = unbound.clone().with_write_origin(project("b")?);
+        mine.write_artifact(&mine.topic_path("mine"), &topic("mine", "deploy", &[]))?;
+        other.write_artifact(&other.topic_path("other"), &topic("other", "deploy", &[]))?;
+        // Reachable only through its link to a visible hit.
+        other.write_artifact(
+            &other.topic_path("linking"),
+            &topic("linking", "elsewhere", &["topic/mine"]),
+        )?;
+        unbound.write_artifact(&unbound.topic_path("old"), &topic("old", "deploy", &[]))?;
+
+        let mut query = RecallQuery::new("deploy", VisibilityScope::OperatorOnly);
+        query.max_artifacts = 1;
+        let result = unbound.search_from_origins(&query, &only_project("a")?)?;
+        assert!(!result.truncated);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].artifact.id.as_str(), "topic/mine");
+
+        query.max_artifacts = 10;
+        let result = unbound.search_from_origins(&query, &only_project("a")?)?;
+        assert_eq!(result.hits.len(), 1);
+        let result = unbound.search_from_origins(&query, &OriginFilter::any())?;
+        assert_eq!(result.hits.len(), 4);
+        let result = unbound.search_from_origins(&query, &OriginFilter::default())?;
+        assert!(result.hits.is_empty());
+
+        // The unlabelled file parses as before and is unknown, not general.
+        assert_eq!(unbound.index_for_origins(&only_unknown())?.len(), 1);
+        let general = OriginFilter {
+            general: true,
+            ..OriginFilter::default()
+        };
+        assert!(unbound.index_for_origins(&general)?.is_empty());
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

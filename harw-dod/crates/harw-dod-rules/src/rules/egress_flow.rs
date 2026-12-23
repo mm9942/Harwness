@@ -287,7 +287,10 @@ mod tests {
             sensor: SensorId::from_str("fsmon-0"),
             observed_at: Timestamp::UNIX_EPOCH,
             actor: None,
-            kind: EventKind::ListenerOpened { port: 8080 },
+            kind: EventKind::ListenerOpened {
+                port: 8080,
+                endpoint: None,
+            },
         }];
         let ctx = ctx_with(&events, &scope);
 

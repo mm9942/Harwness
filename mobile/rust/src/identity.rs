@@ -20,16 +20,20 @@ struct PhoneSigner(PqdsaKeyPair);
 
 impl NodeSigner for PhoneSigner {
     fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
-        Box::pin(async move {
-            let mut signature = vec![0_u8; ML_DSA_65_SIGNATURE_LEN];
-            let length = self
-                .0
-                .sign(transcript, &mut signature)
-                .map_err(|_| SignerError::new("phone signing failed"))?;
-            signature.truncate(length);
-            Ok(signature)
-        })
+        Box::pin(async move { sign_mobile_node(&self.0, transcript) })
     }
+}
+
+pub(crate) fn sign_mobile_node(
+    key: &PqdsaKeyPair,
+    transcript: &[u8],
+) -> Result<Vec<u8>, SignerError> {
+    let mut signature = vec![0_u8; ML_DSA_65_SIGNATURE_LEN];
+    let length = key
+        .sign(transcript, &mut signature)
+        .map_err(|_| SignerError::new("phone signing failed"))?;
+    signature.truncate(length);
+    Ok(signature)
 }
 
 #[uniffi::export]
@@ -153,13 +157,20 @@ impl ValidatedProfile {
         let direct_endpoint = if profile.endpoint.is_empty() {
             None
         } else {
-            let addr = profile.endpoint.parse::<SocketAddr>()
+            let addr = profile
+                .endpoint
+                .parse::<SocketAddr>()
                 .map_err(|_| invalid_profile("endpoint must be an IP address with a port"))?;
             if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
-                return Err(invalid_profile("endpoint must identify a unicast host and nonzero port"));
+                return Err(invalid_profile(
+                    "endpoint must identify a unicast host and nonzero port",
+                ));
             }
             profile.endpoint = addr.to_string();
-            Some(NodeEndpoint { addr, expected_node: expected_node.clone() })
+            Some(NodeEndpoint {
+                addr,
+                expected_node: expected_node.clone(),
+            })
         };
         let key = decode_public_key(&profile.server_public_key_hex).map_err(invalid_profile)?;
         profile.server_public_key_hex = hex::encode(&key);
@@ -174,26 +185,34 @@ impl ValidatedProfile {
             None => None,
         };
         if direct_endpoint.is_none() && onion.is_none() {
-            return Err(invalid_profile("profile must publish a Tor (.onion) or direct route"));
+            return Err(invalid_profile(
+                "profile must publish a Tor (.onion) or direct route",
+            ));
         }
         if let Some(url) = profile.admin_url.as_deref() {
             profile.admin_url = Some(check_admin_url(url).map_err(invalid_profile)?);
         }
         let owner_status_hub = match profile.owner_status_hub.as_mut() {
             Some(pin) => {
-                let owner_onion = onion.as_ref()
-                    .ok_or_else(|| invalid_profile("Owner status requires an Onion route for the owner"))?;
+                let owner_onion = onion.as_ref().ok_or_else(|| {
+                    invalid_profile("Owner status requires an Onion route for the owner")
+                })?;
                 let node = check_node_id(&pin.node_id).map_err(invalid_profile)?;
                 let hub_key = decode_public_key(&pin.public_key_hex).map_err(invalid_profile)?;
-                let locator = pin.onion.parse::<harw_onion::OnionLocator>()
-                    .map_err(|_| invalid_profile("Invalid v3 Onion locator for the owner status Hub"))?;
+                let locator = pin.onion.parse::<harw_onion::OnionLocator>().map_err(|_| {
+                    invalid_profile("Invalid v3 Onion locator for the owner status Hub")
+                })?;
                 if harw_node_transport::node_key_fingerprint(&key).is_none()
                     || harw_node_transport::node_key_fingerprint(&hub_key).is_none()
                 {
-                    return Err(invalid_profile("Owner status requires two valid nonzero node keys"));
+                    return Err(invalid_profile(
+                        "Owner status requires two valid nonzero node keys",
+                    ));
                 }
                 if node == expected_node || locator.host() == owner_onion.host() || hub_key == key {
-                    return Err(invalid_profile("Owner status requires a distinct Hub node, key and Onion service"));
+                    return Err(invalid_profile(
+                        "Owner status requires a distinct Hub node, key and Onion service",
+                    ));
                 }
                 let mut pins = PinnedPeers::new();
                 pin.public_key_hex = hex::encode(&hub_key);

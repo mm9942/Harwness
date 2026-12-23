@@ -1,0 +1,19 @@
+<resources>
+    <string name="dod_defense_freeze">Freeze</string>
+    <string name="dod_defense_thaw">Thaw</string>
+    <string name="dod_defense_record">Record digest %1$s</string>
+    <string name="dod_defense_denied">Denied</string>
+    <string name="dod_defense_observed_frozen">Frozen state observed</string>
+    <string name="dod_defense_observed_thawed">Thawed state observed</string>
+    <string name="dod_defense_recorded_execution">Execution recorded</string>
+    <string name="dod_defense_recorded_failure">Failure recorded</string>
+    <string name="dod_defense_no_effect">No effect recorded</string>
+    <string name="dod_defense_unresolved">Outcome unresolved</string>
+    <string name="dod_defense_retired_unresolved">Approval retired · outcome unresolved</string>
+    <string name="dod_defense_isolate">Isolate network</string>
+    <string name="dod_defense_lift">Lift isolation</string>
+    <string name="dod_defense_kill">Stop processes</string>
+    <string name="dod_defense_observed_isolated">Network isolation observed</string>
+    <string name="dod_defense_observed_isolation_lifted">Isolation rules observed absent</string>
+    <string name="dod_defense_observed_processes_gone">No processes observed in the target</string>
+</resources>

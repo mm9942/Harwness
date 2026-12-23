@@ -23,6 +23,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -40,6 +42,7 @@ internal fun HybridVisionDialog(
     question: String,
     onClose: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var choices by remember { mutableStateOf<List<HybridVisionChoice>?>(null) }
     var route by remember { mutableStateOf<HybridVisionChoice?>(null) }
@@ -65,27 +68,27 @@ internal fun HybridVisionDialog(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            error = "Die Vision-Modellauswahl konnte nicht gelesen werden."
+            error = context.getString(R.string.vision_dialog_hybrid_choices_failed)
         }
     }
 
     AlertDialog(
         onDismissRequest = ::close,
-        title = { Text("Bilder einmalig in der Cloud analysieren") },
+        title = { Text(stringResource(R.string.vision_dialog_hybrid_title)) },
         text = {
             Column(
                 Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Jedes ausgewählte neue Bild geht mit derselben neutralen Bildfrage als eigene parallele Anfrage an den angegebenen Anbieter. Dein Entwurfstext, der Chatverlauf und die endgültige Antwort bleiben auf dem Gerät.")
-                Text("Der Anbieter verarbeitet Bilder nach seinen Regeln. Abbrechen holt bereits gesendete Bilder nicht zurück. Jede Analyse kann Kosten verursachen. Die Antwort wird nicht als Chatnachricht gespeichert.")
+                Text(stringResource(R.string.vision_dialog_hybrid_intro))
+                Text(stringResource(R.string.vision_dialog_hybrid_privacy))
                 val available = choices
                 if (available == null && error == null) LinearProgressIndicator()
                 if (available?.isEmpty() == true) {
-                    Text("Wähle ein lokales Qwen und hinterlege einen offiziellen OpenAI- oder Anthropic-API-Anbieter mit einem bildfähigen Modell.")
+                    Text(stringResource(R.string.vision_dialog_hybrid_setup))
                 }
                 if (!started && !available.isNullOrEmpty()) {
-                    Text("Anbieter und Modell")
+                    Text(stringResource(R.string.vision_dialog_provider_and_model))
                     available.forEach { option ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = route == option, onClick = { route = option })
@@ -95,8 +98,8 @@ internal fun HybridVisionDialog(
                             }
                         }
                     }
-                    route?.let { Text("Antwort lokal: ${it.localModelId}") }
-                    Text("Ein bis drei neue Bilder auswählen")
+                    route?.let { Text(stringResource(R.string.vision_dialog_hybrid_local_answer, it.localModelId)) }
+                    Text(stringResource(R.string.vision_dialog_hybrid_pick))
                     images.forEachIndexed { index, image ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
@@ -115,16 +118,24 @@ internal fun HybridVisionDialog(
                 }
                 if (busy) {
                     LinearProgressIndicator()
-                    Text(if (localStarted) "Qwen schreibt die Antwort auf diesem Gerät …" else "Bilder werden beim gewählten Anbieter analysiert …")
+                    Text(
+                        stringResource(
+                            if (localStarted) R.string.vision_dialog_hybrid_writing
+                            else R.string.vision_dialog_hybrid_analyzing,
+                        ),
+                    )
                 }
                 if (started) {
                     images.filterIndexed { index, _ -> index in selected }.forEachIndexed { index, image ->
                         val status = when (imageResults[index]) {
-                            true -> "Beschrieben"
-                            false -> "Fehlgeschlagen"
-                            null -> if (busy) "Läuft …" else "Nicht abgeschlossen"
+                            true -> stringResource(R.string.vision_dialog_hybrid_status_described)
+                            false -> stringResource(R.string.vision_dialog_hybrid_status_failed)
+                            null -> stringResource(
+                                if (busy) R.string.vision_dialog_hybrid_status_running
+                                else R.string.vision_dialog_hybrid_status_incomplete,
+                            )
                         }
-                        Text("${image.label}: $status")
+                        Text(stringResource(R.string.vision_dialog_hybrid_image_status, image.label, status))
                     }
                 }
                 error?.let { Text(it) }
@@ -157,15 +168,15 @@ internal fun HybridVisionDialog(
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
-                                error = "Bildanalyse fehlgeschlagen oder nicht mehr verfügbar. Nichts wird automatisch erneut gesendet."
+                                error = context.getString(R.string.vision_dialog_hybrid_failed)
                             } finally {
                                 job = null
                             }
                         }
                     },
-                ) { Text("Ausgewählte Bilder senden (${selected.size})") }
+                ) { Text(stringResource(R.string.vision_dialog_hybrid_send, selected.size)) }
             }
         },
-        dismissButton = { TextButton(onClick = ::close) { Text(if (busy) "Abbrechen" else "Schließen") } },
+        dismissButton = { TextButton(onClick = ::close) { Text(stringResource(if (busy) R.string.cloud_files_cancel else R.string.review_close)) } },
     )
 }

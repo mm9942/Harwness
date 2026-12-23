@@ -6,4 +6,5 @@
     <string name="cloud_assistant_recall_include">Include this exchange</string>
     <string name="cloud_assistant_recall_count">%1$d of %2$d exchanges selected for this message</string>
     <string name="cloud_assistant_recall_send">Send with selected exchanges</string>
+    <string name="cloud_assistant_summary">Summary of earlier messages</string>
 </resources>

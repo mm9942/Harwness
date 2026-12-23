@@ -166,7 +166,9 @@ pub(crate) enum OwnerAuthorityResponse<'a> {
         epoch: NonZeroU64,
         authority_instance: [u8; 32],
     },
-    Unavailable { node: &'a str },
+    Unavailable {
+        node: &'a str,
+    },
 }
 
 /// Optional body of `POST /v1/nodes/{id}:{action}`. An empty body is the
@@ -177,6 +179,10 @@ pub struct NodeActionRequest {
     /// Operator-supplied reason, recorded in `last_transition`.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Request this exact epoch for Activate or Undrain instead of allocating the next one.
+    /// `u64::MAX` is reserved for automatic allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_epoch: Option<NonZeroU64>,
 }
 
 /// `GET /v1/health` response.

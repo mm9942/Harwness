@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="follow_up_title">Mensajes en espera (%1$d)</string>
+    <string name="follow_up_waiting">Se envía después de la respuesta</string>
+    <string name="follow_up_paused">En pausa</string>
+    <string name="follow_up_sending">Enviando</string>
+    <string name="follow_up_uncertain">Entrega incierta</string>
+    <string name="follow_up_images">Imágenes: %1$d</string>
+    <string name="follow_up_continue">Seguir enviando</string>
+    <string name="follow_up_edit">Editar mensaje</string>
+    <string name="follow_up_save">Guardar</string>
+    <string name="follow_up_remove">Quitar</string>
+    <string name="follow_up_check">Comprobar entrega</string>
+    <string name="follow_up_check_hint">Pregunta de nuevo al servidor. Si nunca recibió el mensaje y el chat no ha avanzado, se entrega ahora.</string>
+    <string name="follow_up_discard">Descartar</string>
+    <string name="follow_up_dismiss">Ocultar</string>
+    <string name="follow_up_edit_too_late">Este mensaje ya se está enviando o ya no está. El cambio no se ha guardado.</string>
+    <string name="follow_up_not_saved">El teléfono no pudo guardar este mensaje. No se ha enviado.</string>
+    <string name="follow_up_queue_not_saved">No se pudieron guardar los mensajes en espera. Se perderán al cerrarse la aplicación.</string>
+    <string name="follow_up_unreadable">No se pudieron leer los mensajes en espera guardados. No se han enviado.</string>
+    <string name="follow_up_previous_rejected">El mensaje anterior fue rechazado con sus imágenes. Los mensajes en espera están en pausa.</string>
+    <string name="follow_up_check_stale">El servidor no tiene confirmación de este mensaje y el chat ha avanzado. Revisa el historial antes de volver a escribirlo.</string>
+    <string name="follow_up_check_open">La entrega sigue sin confirmarse.</string>
+    <string name="follow_up_needs_text">Escribe un texto con las imágenes. Las imágenes solas se pueden enviar después de la respuesta.</string>
+    <string name="follow_up_full">Aquí no caben más mensajes o imágenes en espera. Envía este después de la respuesta.</string>
+    <string name="follow_up_files_wait">Los archivos se pueden enviar cuando termine la respuesta y no haya mensajes en espera.</string>
+    <string name="follow_up_library_wait">Las imágenes de la biblioteca se pueden enviar cuando termine la respuesta y no haya mensajes en espera.</string>
+    <string name="follow_up_rewrite_wait">Puedes cambiar este mensaje cuando termine la respuesta y no haya mensajes en espera.</string>
+    <string name="follow_up_stopping">Deteniendo la respuesta</string>
+    <string name="follow_up_stop_not_active">El servidor no está ejecutando esta respuesta. El chat se está actualizando.</string>
+    <string name="follow_up_stop_refused">El servidor rechazó detener esta respuesta.</string>
+    <string name="follow_up_stop_unconfirmed">La detención no está confirmada. Es posible que la respuesta siga en curso.</string>
+</resources>

@@ -24,7 +24,11 @@ impl HostConnection {
             return Err(HostError::Denied("Automatic titles unavailable".into()));
         }
         let share = self.steering_share()?;
-        let slot = self.host.loaded_slot(&scope.session_id).ok_or(HostError::NotFound)?;
+        self.check_session_memory(&scope.session_id)?;
+        let slot = self
+            .host
+            .loaded_slot(&scope.session_id)
+            .ok_or(HostError::NotFound)?;
         Ok((share, slot))
     }
 
@@ -37,7 +41,10 @@ impl HostConnection {
             || !state.record.fresh_human_origin
             || self.identity.agent.is_some()
             || state.record.owner_agent.is_some()
-            || state.record.revalidate_creator_execution(&self.identity, PermissionTier::Owner).is_err()
+            || state
+                .record
+                .revalidate_creator_execution(&self.identity, PermissionTier::Owner)
+                .is_err()
             || !state.attachments.iter().any(|attachment| {
                 attachment.connection == self.identity.connection && !attachment.queue.is_closed()
             })
@@ -48,7 +55,10 @@ impl HostConnection {
             && state.record.state != HostedState::Closed)
     }
 
-    pub(super) fn auto_title_probe_sync(&self, scope: &AutoTitleSession) -> Result<bool, HostError> {
+    pub(super) fn auto_title_probe_sync(
+        &self,
+        scope: &AutoTitleSession,
+    ) -> Result<bool, HostError> {
         let (share, slot) = match self.auto_title_slot(scope) {
             Ok(found) => found,
             Err(HostError::NotFound) => return Ok(false),
@@ -65,12 +75,14 @@ impl HostConnection {
         Ok(meta.is_none_or(|meta| meta.title.is_none() && meta.title_source == TitleSource::None))
     }
 
-    pub(super) fn auto_title_seed_sync(&self, scope: &AutoTitleSession)
-        -> Result<Option<AutoTitleSeed>, HostError>
-    {
+    pub(super) fn auto_title_seed_sync(
+        &self,
+        scope: &AutoTitleSession,
+    ) -> Result<Option<AutoTitleSeed>, HostError> {
         let (share, slot) = self.auto_title_slot(scope)?;
         let state = slot.lock()?;
-        if !self.auto_title_at_generation(scope, &state)? || state.record.title.is_some()
+        if !self.auto_title_at_generation(scope, &state)?
+            || state.record.title.is_some()
             || state.record.state != HostedState::Idle
         {
             return Ok(None);
@@ -101,14 +113,24 @@ impl HostConnection {
         let Some(anchor) = writer_head()?.filter(|head| head.get() == durable_head) else {
             return finish(None);
         };
-        let binding = self.host.driver.archive_journal_binding(&scope.session_id)?;
+        let binding = self
+            .host
+            .driver
+            .archive_journal_binding(&scope.session_id)?;
         let root = std::fs::canonicalize(&binding.root)?;
         if root != std::fs::canonicalize(share.index.sessions_root())? {
-            return Err(HostError::Denied("Automatic title journal scope changed".into()));
+            return Err(HostError::Denied(
+                "Automatic title journal scope changed".into(),
+            ));
         }
         harw_session_store::title_seed::with_title_seed_pairs(&root, &scope.session_id, |pairs| {
-            let Some(pairs) = pairs else { return finish(None) };
-            let pairs = pairs.map(|pair| AutoTitleSeedPair { user: pair.user, assistant: pair.assistant });
+            let Some(pairs) = pairs else {
+                return finish(None);
+            };
+            let pairs = pairs.map(|pair| AutoTitleSeedPair {
+                user: pair.user,
+                assistant: pair.assistant,
+            });
             let mut digest = blake3::Hasher::new();
             digest.update(b"harw/auto-title-evidence/v1\0");
             digest.update(&anchor.get().to_be_bytes());
@@ -124,8 +146,12 @@ impl HostConnection {
             if writer_head()? != Some(anchor) {
                 return finish(None);
             }
-            finish(Some(AutoTitleSeed { pairs, digest: *digest.finalize().as_bytes() }))
-        }).map_err(|_| HostError::Storage("Could not read automatic title evidence".into()))?
+            finish(Some(AutoTitleSeed {
+                pairs,
+                digest: *digest.finalize().as_bytes(),
+            }))
+        })
+        .map_err(|_| HostError::Storage("Could not read automatic title evidence".into()))?
     }
 
     pub(super) fn auto_title_publish_sync(
@@ -133,8 +159,10 @@ impl HostConnection {
         params: &AutoTitlePublish,
     ) -> Result<AutoTitlePublication, HostError> {
         const MAX_BYTES: usize = 800;
-        if params.title.is_empty() || params.title.len() > MAX_BYTES
-            || params.title.trim().is_empty() || params.title.chars().any(char::is_control)
+        if params.title.is_empty()
+            || params.title.len() > MAX_BYTES
+            || params.title.trim().is_empty()
+            || params.title.chars().any(char::is_control)
         {
             return Err(HostError::Protocol("invalid generated title".into()));
         }
@@ -172,8 +200,12 @@ impl HostConnection {
             if self.host.is_draining() {
                 return Ok(AutoTitlePublication::Stale);
             }
-            if meta::set_model_title_if_untitled(share.index.sessions_root(), &scope.session_id, &params.title)?
-                .is_none()
+            if meta::set_model_title_if_untitled(
+                share.index.sessions_root(),
+                &scope.session_id,
+                &params.title,
+            )?
+            .is_none()
             {
                 return Ok(AutoTitlePublication::AlreadyTitled);
             }

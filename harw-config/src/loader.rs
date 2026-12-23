@@ -75,6 +75,24 @@ pub fn load_uia_identity(agent_dir: &Path) -> ConfigResult<String> {
 /// Reihenfolge Identität → Ton → Nutzerkontext; technische Autorisierung
 /// kommt weiterhin ausschließlich aus `definition.toml`, Runtime und Sandbox.
 pub fn load_uia_personalization(agent_dir: &Path) -> ConfigResult<Vec<String>> {
+    Ok(load_uia_personalization_parts(agent_dir)?
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect())
+}
+
+/// The role of each optional source is assigned at its trusted read site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PersonalizationPart {
+    Identity,
+    Personality,
+    User,
+}
+
+/// Load optional documents with stable provenance for activation filtering.
+pub fn load_uia_personalization_parts(
+    agent_dir: &Path,
+) -> ConfigResult<Vec<(PersonalizationPart, String)>> {
     let identity = load_uia_identity(agent_dir)?;
     let personality = read_optional_file(&configured_file_path(
         agent_dir,
@@ -85,15 +103,22 @@ pub fn load_uia_personalization(agent_dir: &Path) -> ConfigResult<Vec<String>> {
 
     let mut fragments = Vec::new();
     if !identity.trim().is_empty() {
-        fragments.push(format!("# UIA-Identität\n{identity}"));
+        fragments.push((
+            PersonalizationPart::Identity,
+            format!("# UIA-Identität\n{identity}"),
+        ));
     }
     if !personality.trim().is_empty() {
-        fragments.push(format!(
-            "# UIA-Persönlichkeit und Antwortverhalten\n{personality}"
+        fragments.push((
+            PersonalizationPart::Personality,
+            format!("# UIA-Persönlichkeit und Antwortverhalten\n{personality}"),
         ));
     }
     if !user.trim().is_empty() {
-        fragments.push(format!("# Nutzerkontext (USER.md)\n{user}"));
+        fragments.push((
+            PersonalizationPart::User,
+            format!("# Nutzerkontext (USER.md)\n{user}"),
+        ));
     }
     Ok(fragments)
 }

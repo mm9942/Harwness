@@ -20,12 +20,10 @@
     <string name="settings_hub_agents_detail">Agents and library for the selected Local or Cloud profile</string>
     <string name="settings_hub_jobs">Jobs</string>
     <string name="settings_hub_jobs_detail">Jobs and history for the selected Local or Cloud profile</string>
-    <string name="settings_hub_device_agents">Agent profiles on this device</string>
-    <string name="settings_hub_device_agents_detail">Create and activate UI agents (UIA)</string>
     <string name="settings_hub_commands">Server commands</string>
     <string name="settings_hub_commands_detail">Cloud profile commands and TUI command guidance</string>
     <string name="settings_hub_knowledge">Knowledge &amp; planning</string>
-    <string name="settings_hub_knowledge_detail">Cloud status only; local reading views are not available yet</string>
+    <string name="settings_hub_knowledge_detail">Memory on this phone and Cloud status</string>
     <string name="settings_hub_termux_detail">Run commands in Termux on this device</string>
     <string name="settings_hub_app_section">App, updates &amp; diagnostics</string>
     <string name="settings_hub_notifications">Notifications</string>

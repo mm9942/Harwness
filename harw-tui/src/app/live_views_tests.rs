@@ -111,7 +111,7 @@ async fn try_op(
     let persistence: Arc<dyn SelectionPersistence> = recorder.clone();
     let output = command_data::execute_command_with_data(
         env.app.adapters(),
-        env.app.sandbox(),
+        env.app.sandbox().map_err(|error| error.to_string())?,
         env.app.session_id(),
         runtime_commands::caller_tier(rt.principal()),
         raw,
@@ -219,7 +219,7 @@ async fn role_model_change_is_shown_and_preselected_after_reopening() -> TestRes
     let intercepted = local_intercept_for(&env.app, "/models")
         .ok_or(TestError::Missing("/models is intercepted locally"))?;
     apply_local_intercept(&mut env.app, intercepted, &bus);
-    match env.app.overlay.as_ref() {
+    match env.app.session_ui.overlay.as_ref() {
         Some(Overlay::View(view)) => {
             let text = view_text(view.as_ref());
             assert!(text.contains("model-b-2026"), "{text}");
@@ -230,7 +230,7 @@ async fn role_model_change_is_shown_and_preselected_after_reopening() -> TestRes
             )));
         }
     }
-    env.app.overlay = None;
+    env.app.session_ui.overlay = None;
 
     // Picker neu öffnen: zweimal Enter übernimmt die Vorauswahl — die neue Wahl.
     env.app.open_model_switch_picker(explorer);
@@ -335,7 +335,7 @@ async fn uia_worker_model_change_is_shown_after_reopening() -> TestResult {
     .await?;
 
     env.app.open_uia_worker_models_view();
-    match env.app.overlay.as_ref() {
+    match env.app.session_ui.overlay.as_ref() {
         Some(Overlay::View(view)) => {
             let text = view_text(view.as_ref());
             assert!(text.contains("model-b-2026"), "{text}");

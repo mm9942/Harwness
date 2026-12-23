@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_editor_export">Exportieren</string>
+    <string name="uia_editor_import">Aus Datei importieren</string>
+    <string name="uia_editor_export_title">Diesen UI-Agenten exportieren</string>
+    <string name="uia_editor_export_note">Die Datei enthält den Namen und die Persona. Sie enthält nie Chats, Erinnerungen, Schlüssel, Geräte, Modelle oder Rechte. Zeilenumbrüche in der Selbstbeschreibung werden zu Leerzeichen.</string>
+    <string name="uia_editor_export_omitted">Nicht in der Datei enthalten</string>
+    <string name="uia_editor_export_save">Speicherort wählen</string>
+    <string name="uia_editor_export_saved">Die Datei wurde gespeichert.</string>
+    <string name="uia_editor_import_title">UI-Agenten importieren</string>
+    <string name="uia_editor_import_note">Das legt einen neuen UI-Agenten an, der nicht aktiv ist. Er bekommt die Standardwerkzeuge dieses Geräts, und Lernvorschläge sind aus.</string>
+    <string name="uia_editor_import_values">Übernommen</string>
+    <string name="uia_editor_import_omitted">Nicht übernommen</string>
+    <string name="uia_editor_import_confirm">UI-Agent erstellen</string>
+    <string name="uia_editor_digest">Prüfsumme: %1$s</string>
+    <string name="uia_editor_changes">Änderungen</string>
+    <string name="uia_editor_no_changes">Keine Änderungen.</string>
+    <string name="uia_editor_full_text">Vollständiger Text</string>
+    <string name="uia_editor_not_stated">Standard oder keine Angabe</string>
+    <string name="uia_editor_on">An</string>
+    <string name="uia_editor_off">Aus</string>
+    <string name="uia_editor_before">Vorher: %1$s</string>
+    <string name="uia_editor_after">Nachher: %1$s</string>
+    <string name="uia_editor_close">Schließen</string>
+    <string name="uia_editor_field_name">Name</string>
+    <string name="uia_editor_field_identity">Selbstbeschreibung</string>
+    <string name="uia_editor_field_personality">Persönlichkeitstext</string>
+    <string name="uia_editor_field_user_name">Anrede für dich</string>
+    <string name="uia_editor_field_context">Kontext über dich</string>
+    <string name="uia_editor_field_reflection">Lernregeln je Feld</string>
+    <string name="uia_editor_field_by_language">Anreden je Sprache</string>
+    <string name="uia_editor_field_initiative">Eigeninitiative</string>
+    <string name="uia_editor_field_working_style">Arbeitsweise</string>
+    <string name="uia_editor_field_anniversary">Wunsch zum Jahrestag</string>
+    <string name="uia_editor_error_unavailable">Export und Import gibt es in dieser App-Version nicht.</string>
+    <string name="uia_editor_error_not_exportable">Dieser UI-Agent lässt sich nicht exportieren, weil seine Definition nicht mit diesem Formular erstellt wurde oder Persona-Angaben erbt.</string>
+    <string name="uia_editor_error_missing">Diesen UI-Agenten gibt es nicht mehr oder er ist nicht eindeutig.</string>
+    <string name="uia_editor_error_too_large">Die Datei ist zu groß.</string>
+    <string name="uia_editor_error_unsupported">Das ist keine unterstützte Persona-Datei, oder sie enthält unbekannte Einträge. Es wurde nichts importiert.</string>
+    <string name="uia_editor_error_invalid">Die Persona enthält Werte, die hier nicht verwendet werden können. Es wurde nichts geändert.</string>
+    <string name="uia_editor_error_name">Gib einen Namen mit höchstens 60 Zeichen ein.</string>
+    <string name="uia_editor_error_changed">Der Inhalt hat sich inzwischen geändert. Beginne noch einmal.</string>
+    <string name="uia_editor_error_storage">Die Datei oder der UI-Agent konnte nicht gelesen oder gespeichert werden, oder es gibt bereits zu viele UI-Agenten.</string>
+</resources>

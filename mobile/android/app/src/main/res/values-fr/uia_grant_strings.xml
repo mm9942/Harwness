@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_grant_expired">Cette vérification a expiré. Vérifiez à nouveau les autorisations actuelles.</string>
+    <string name="uia_grant_until">Autorisation valable au plus tard jusqu’au %1$s, sauf révocation anticipée.</string>
+</resources>

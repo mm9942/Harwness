@@ -8,8 +8,9 @@
 //!
 //! Das ist der Punkt, an dem philosophy.md §5 praktisch wird: ein
 //! Context-Compact, ein Modellwechsel oder ein neuer Worker dürfen das Ziel
-//! nicht verlieren. Weil das Fragment bei jedem Turn frisch aus den Stores
-//! gebildet wird, kann es weder veralten noch aus dem Fenster fallen.
+//! nicht verlieren. Weil jeder Turn die Stores live prüft, kann das Fragment
+//! weder veralten noch aus dem Fenster fallen; wiederverwendet wird es nur,
+//! solange seine Quellrevision unverändert ist.
 //!
 //! # Warum der `impl` von Hand geschrieben ist
 //! Das Attribut-Makro `#[harw_macros::context_provider]` erzeugt aus einer
@@ -38,14 +39,20 @@
 //! # Fehler
 //! Keine. Ist kein Goal oder kein Plan vorhanden, ist das Ergebnis eine leere
 //! Fragmentliste — ein fehlendes Ziel ist zur Kontext-Zusammenstellung kein
-//! Fehler, sondern schlicht nichts beizutragen.
+//! Fehler, sondern schlicht nichts beizutragen. Ein gescheiterter Lesezugriff
+//! liefert ebenfalls nichts, meldet sich aber als
+//! [`ContextSourceRevision::Unavailable`] und nie als unveränderte Quelle.
 
 use std::sync::Arc;
 
-use harw_extension_api::contributors::{ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{
+    ContextOutput, ContextProvider, ContextRead, ContextReadRequest, ContextSourceRevision,
+    ExtFuture,
+};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_plan::goal::{Goal, GoalId, GoalStatus, GoalStore, evaluate_goal};
-use harw_plan::{PlanId, PlanNodeKind, PlanStore, RevisionId};
+use harw_plan::{PlanError, PlanId, PlanNodeKind, PlanResult, PlanStore, RevisionId};
+use harw_types::ContentDigest;
 
 /// Voreingestelltes Zeichenlimit eines Ziel-Fragments.
 pub const DEFAULT_MAX_CHARS: usize = 2000;
@@ -141,29 +148,44 @@ impl GoalContextProvider {
     ///
     /// # Returns
     /// Genau ein [`ContextFragment`], oder eine leere Liste, wenn kein Ziel
-    /// gebunden ist, der Plan fehlt oder `max_chars == 0`.
+    /// gebunden ist, der Plan fehlt, ein Store nicht lesbar ist oder
+    /// `max_chars == 0`.
     ///
     /// # Concurrency
     /// Liest beide Stores nacheinander; hält danach keine Locks mehr.
     #[must_use]
     pub fn fragments(&self) -> Vec<ContextFragment> {
+        self.try_fragment()
+            .unwrap_or_else(|error| {
+                tracing::debug!(error = %error, "goal.context.read_failed");
+                None
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Wie [`Self::fragments`], hält aber „nichts beizutragen“ (`Ok(None)`) und
+    /// einen gescheiterten Lesezugriff (`Err`) auseinander.
+    fn try_fragment(&self) -> PlanResult<Option<ContextFragment>> {
         if self.max_chars == 0 {
-            return Vec::new();
+            return Ok(None);
         }
 
         let goal = match self.goal.current() {
             Ok(goal) => goal,
-            Err(error) => {
-                tracing::debug!(error = %error, "Kein Goal gebunden — kein Ziel-Fragment");
-                return Vec::new();
+            Err(PlanError::GoalNotFound) => {
+                tracing::debug!("Kein Goal gebunden — kein Ziel-Fragment");
+                return Ok(None);
             }
+            Err(error) => return Err(error),
         };
         let plan = match self.plan.current() {
             Ok(plan) => plan,
-            Err(error) => {
-                tracing::debug!(error = %error, "Kein Plan vorhanden — kein Ziel-Fragment");
-                return Vec::new();
+            Err(PlanError::PlanNotFound) => {
+                tracing::debug!("Kein Plan vorhanden — kein Ziel-Fragment");
+                return Ok(None);
             }
+            Err(error) => return Err(error),
         };
 
         let report = evaluate_goal(&goal, &plan);
@@ -219,14 +241,56 @@ impl GoalContextProvider {
             report.coverage * 100.0
         ));
 
-        vec![ContextFragment {
+        Ok(Some(ContextFragment {
             label: FRAGMENT_LABEL.to_owned(),
             content: truncate_to_chars(&content, self.max_chars),
-        }]
+        }))
     }
 }
 
 impl ContextProvider for GoalContextProvider {
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[ContextOutput::legacy(FRAGMENT_LABEL)];
+        Some(OUTPUTS)
+    }
+
+    fn context_revision(&self, _request: &ContextReadRequest<'_>) -> ContextSourceRevision {
+        match self.try_fragment() {
+            Ok(fragment) => goal_revision(fragment.as_ref()),
+            Err(error) => {
+                tracing::debug!(error = %error, "goal.context.read_failed");
+                ContextSourceRevision::Unavailable
+            }
+        }
+    }
+
+    /// Das Fragment hängt nur von den beiden Stores ab, nicht von Turn, Anfrage
+    /// oder Verlauf; die Revision bindet seinen vollständigen Inhalt.
+    fn context_reusable_across_turns(&self) -> bool {
+        true
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            match self.try_fragment() {
+                Ok(fragment) => {
+                    let revision = goal_revision(fragment.as_ref());
+                    ContextRead::from_v1(
+                        fragment.filter(|_| request.wants(FRAGMENT_LABEL)),
+                        revision,
+                    )
+                }
+                Err(error) => {
+                    tracing::debug!(error = %error, "goal.context.read_failed");
+                    ContextRead::from_v1(None, ContextSourceRevision::Unavailable)
+                }
+            }
+        })
+    }
+
     fn contribute<'a>(&'a self, _ctx: &'a TurnInputContext) -> ExtFuture<'a, Vec<ContextFragment>> {
         // Der Provider liest nur zwei synchrone Stores; es gibt nichts
         // abzuwarten. Das Future ist beim ersten Poll bereits fertig.
@@ -237,6 +301,19 @@ impl ContextProvider for GoalContextProvider {
 // ──────────────────────────────────────────────────────────────────────────────
 // Interne Hilfsfunktionen
 // ──────────────────────────────────────────────────────────────────────────────
+
+/// Quellrevision des gerenderten Ziel-Fragments.
+///
+/// Bindet genau die Bytes, die das Modell sieht: eine Store-Änderung ohne
+/// Wirkung auf das Fragment verwirft nichts, jede sichtbare Änderung schon. Das
+/// führende Byte trennt „kein Ziel“ von jedem Inhalt.
+fn goal_revision(fragment: Option<&ContextFragment>) -> ContextSourceRevision {
+    let mut bytes = vec![u8::from(fragment.is_some())];
+    if let Some(fragment) = fragment {
+        bytes.extend_from_slice(fragment.content.as_bytes());
+    }
+    ContextSourceRevision::Current(ContentDigest::of(&bytes))
+}
 
 /// Kürzt einen Text auf höchstens `max_chars` Zeichen (zeichengenau).
 ///
@@ -380,8 +457,10 @@ mod tests {
     use crate::testing::{
         InMemoryGoalStore, coding_node, goal_with_open_criterion, seeded_plan_store,
     };
-    use harw_plan::goal::GoalAction;
+    use harw_plan::actions::PlanAction;
+    use harw_plan::goal::{GoalAction, GoalEvent, GoalPatch};
     use harw_plan::{InMemoryPlanStore, PlanNodeStatus};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn provider(max_chars: usize) -> TestResult<GoalContextProvider> {
         let goal_store = InMemoryGoalStore::new();
@@ -488,6 +567,146 @@ mod tests {
         let provider =
             GoalContextProvider::new(Arc::new(goal_store), Arc::new(InMemoryPlanStore::new()));
         assert!(provider.fragments().is_empty());
+        Ok(())
+    }
+
+    /// Goal-Store, dessen Lesezugriff sich auf Zuruf mit einem I/O-Fehler meldet.
+    struct FlakyGoalStore {
+        inner: InMemoryGoalStore,
+        fail: AtomicBool,
+    }
+
+    impl GoalStore for FlakyGoalStore {
+        fn current(&self) -> PlanResult<Goal> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(PlanError::Io(std::io::Error::other("injizierter Fehler")));
+            }
+            self.inner.current()
+        }
+
+        fn revision(&self) -> u64 {
+            self.inner.revision()
+        }
+
+        fn apply(&self, action: GoalAction, actor: &str) -> PlanResult<GoalEvent> {
+            self.inner.apply(action, actor)
+        }
+
+        fn history(&self, since: Option<u64>) -> PlanResult<Vec<GoalEvent>> {
+            self.inner.history(since)
+        }
+    }
+
+    fn request(input: &TurnInputContext) -> ContextReadRequest<'_> {
+        ContextReadRequest {
+            input,
+            outputs: None,
+            user_query: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn revision_is_stable_until_goal_or_plan_content_changes() -> TestResult {
+        let goal = Arc::new(InMemoryGoalStore::new());
+        let plan = Arc::new(seeded_plan_store(vec![coding_node(
+            "t-1",
+            PlanNodeStatus::Ready,
+        )])?);
+        let goal_store: Arc<dyn GoalStore> = goal.clone();
+        let plan_store: Arc<dyn PlanStore> = plan.clone();
+        let provider = GoalContextProvider::new(goal_store, plan_store);
+        let input = TurnInputContext::default();
+        let request = request(&input);
+
+        let unbound = provider.read_context(&request).await;
+        assert!(unbound.fragments.is_empty());
+        assert!(matches!(
+            unbound.revision,
+            ContextSourceRevision::Current(_)
+        ));
+
+        goal.apply(
+            GoalAction::Set {
+                goal: goal_with_open_criterion(),
+            },
+            "operator",
+        )
+        .map_err(ctx("Goal setzen"))?;
+        let first = provider.read_context(&request).await;
+        assert_eq!(first.fragments.len(), 1);
+        assert_ne!(first.revision, unbound.revision);
+        assert_eq!(provider.context_revision(&request), first.revision);
+        assert_eq!(provider.context_revision(&request), first.revision);
+
+        goal.apply(
+            GoalAction::Refine {
+                patch: GoalPatch {
+                    statement: Some("Bridge neu ausrichten".to_owned()),
+                    ..GoalPatch::default()
+                },
+            },
+            "operator",
+        )
+        .map_err(ctx("Goal verfeinern"))?;
+        let refined = provider.context_revision(&request);
+        assert!(matches!(refined, ContextSourceRevision::Current(_)));
+        assert_ne!(refined, first.revision);
+
+        plan.apply(
+            PlanAction::SetStatus {
+                id: harw_plan::TaskId::new("t-1"),
+                status: PlanNodeStatus::InProgress,
+                reason: None,
+            },
+            "runtime",
+        )
+        .map_err(ctx("Knoten starten"))?;
+        let started = provider.context_revision(&request);
+        assert!(matches!(started, ContextSourceRevision::Current(_)));
+        assert_ne!(started, refined);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_goal_read_is_unavailable_and_not_an_unchanged_source() -> TestResult {
+        let inner = InMemoryGoalStore::new();
+        inner
+            .apply(
+                GoalAction::Set {
+                    goal: goal_with_open_criterion(),
+                },
+                "operator",
+            )
+            .map_err(ctx("Goal setzen"))?;
+        let goal = Arc::new(FlakyGoalStore {
+            inner,
+            fail: AtomicBool::new(false),
+        });
+        let goal_store: Arc<dyn GoalStore> = goal.clone();
+        let provider = GoalContextProvider::new(
+            goal_store,
+            Arc::new(seeded_plan_store(vec![coding_node(
+                "t-1",
+                PlanNodeStatus::Ready,
+            )])?),
+        );
+        let input = TurnInputContext::default();
+        let request = request(&input);
+        let intact = provider.context_revision(&request);
+        assert!(matches!(intact, ContextSourceRevision::Current(_)));
+
+        goal.fail.store(true, Ordering::SeqCst);
+        assert_eq!(
+            provider.context_revision(&request),
+            ContextSourceRevision::Unavailable
+        );
+        let failed = provider.read_context(&request).await;
+        assert_eq!(failed.revision, ContextSourceRevision::Unavailable);
+        assert!(failed.fragments.is_empty());
+        assert!(provider.fragments().is_empty());
+
+        goal.fail.store(false, Ordering::SeqCst);
+        assert_eq!(provider.context_revision(&request), intact);
         Ok(())
     }
 

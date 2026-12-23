@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+blake3 = { workspace = true }
 harw-types = { path = "../harw-types" }
 # `ApprovalRequest`/`ApprovalResponse` (src/approvals.rs) tragen
 # `requested_at`/`timeout_at`/`decided_at` als `jiff::Timestamp` — dieselbe

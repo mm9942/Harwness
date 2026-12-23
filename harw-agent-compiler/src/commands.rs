@@ -62,6 +62,8 @@ pub struct BuildArgs {
     pub target_triple: Option<String>,
     /// `--harw-src`.
     pub harw_src: Option<PathBuf>,
+    /// `--transport-profile`, supplied by the operator at the build entry.
+    pub transport_profile: Option<harw_agent_artifact::TransportProfile>,
 }
 
 /// Arguments of `clean`.
@@ -399,6 +401,7 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
     let mut options = CompilerOptions {
         interfaces: args.interfaces.clone(),
         target: args.target_triple.clone(),
+        transport_profile: args.transport_profile,
         ..CompilerOptions::default()
     };
     let mut build_options = BuildOptions {
@@ -451,6 +454,12 @@ fn build_command(ctx: &mut CommandContext<'_>, args: &BuildArgs) -> CommandOutpu
             if let Some(output) = &report.output {
                 lines.push(format!("copied to {}", output.display()));
             }
+            lines.extend(
+                report
+                    .package
+                    .iter()
+                    .map(|path| format!("install file: {}", path.display())),
+            );
             lines.push(format!("artifact {}", report.artifact_digest));
             if builtin {
                 lines.push(
@@ -552,6 +561,39 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
             runner.path.display(),
             runner.source
         ));
+        let bundle = match crate::artifact_out::bundle_of(&artifact) {
+            Ok(bundle) => bundle,
+            Err(error) => return CommandOutput::from_error(&error, &[]),
+        };
+        let reads_persona = crate::artifact_out::requires_persona_ir(&bundle);
+        let reads_persona_fields = crate::artifact_out::requires_persona_fields_ir(&bundle);
+        let reads_selection = crate::artifact_out::requires_selection_ir(&bundle);
+        if reads_persona || reads_selection || bundle.header.transport.is_some() {
+            let capabilities = match ctx.probe.capabilities(&runner.path) {
+                Ok(capabilities) => capabilities,
+                Err(error) => return CommandOutput::from_error(&error, &[]),
+            };
+            let mut problems = capabilities.problems(&[], &[]);
+            problems.extend(capabilities.persona_problem(reads_persona));
+            problems.extend(capabilities.persona_fields_problem(reads_persona_fields));
+            problems.extend(capabilities.selection_problem(reads_selection));
+            problems.extend(
+                bundle
+                    .header
+                    .transport
+                    .and_then(|manifest| capabilities.transport_problem(manifest)),
+            );
+            if !problems.is_empty() {
+                let reason = problems.join("; ");
+                return CommandOutput::from_error(
+                    &CompileError::RunnerIncompatible {
+                        runner: runner.path,
+                        reason,
+                    },
+                    &[],
+                );
+            }
+        }
         let runner_bytes = match std::fs::read(&runner.path) {
             Ok(bytes) => bytes,
             Err(source) => {
@@ -1067,6 +1109,7 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
         "--output",
         "--target",
         "--harw-src",
+        "--transport-profile",
         "--format",
         "--kind",
         "--role",
@@ -1111,6 +1154,12 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
         "check" => AgentCommand::Check {
             targets: positional.clone(),
         },
+        "build" if flag("--transport-profile") => {
+            return Err(
+                "--transport-profile is an operator setting; use `harw agent build` on the command line"
+                    .to_owned(),
+            );
+        }
         "build" => AgentCommand::Build(BuildArgs {
             target: first("an agent name or path")?,
             interfaces: value(&["--interface"])
@@ -1122,6 +1171,7 @@ pub fn parse_tokens(tokens: &[String]) -> Result<Option<AgentCommand>, String> {
             output: value(&["-o", "--output"]).map(PathBuf::from),
             target_triple: value(&["--target"]),
             harw_src: value(&["--harw-src"]).map(PathBuf::from),
+            transport_profile: None,
         }),
         "inspect" => AgentCommand::Inspect {
             target: first("a binary, artifact or name")?,
@@ -1363,6 +1413,17 @@ mod tests {
         assert_eq!(parse_tokens(&[])?, None);
         assert!(parse_tokens(&tokens("build")).is_err());
         assert!(parse_tokens(&tokens("build x --interface grpc")).is_err());
+        for raw in [
+            "build x --transport-profile client",
+            "build --transport-profile=client x",
+        ] {
+            assert_eq!(
+                parse_tokens(&tokens(raw)).err().as_deref(),
+                Some(
+                    "--transport-profile is an operator setting; use `harw agent build` on the command line"
+                )
+            );
+        }
         Ok(())
     }
 
@@ -1405,12 +1466,25 @@ mod tests {
         );
     }
 
+    fn plain_test_artifact()
+    -> Result<harw_agent_artifact::Artifact, harw_agent_artifact::ArtifactError> {
+        use harw_agent_artifact::{AgentInput, BundleBuilder};
+
+        BundleBuilder::new(AgentInput {
+            id: "test.agent.demo@1".to_owned(),
+            name: "demo".to_owned(),
+            ir: json!({"name": "demo"}),
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()
+    }
+
     #[test]
     fn test_run_reports_the_missing_runner_for_a_bare_artifact()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());
@@ -1438,8 +1512,7 @@ mod tests {
     fn test_run_execs_a_bare_artifact_through_a_located_runner()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let home = dir.path().join("home");
@@ -1471,13 +1544,112 @@ mod tests {
         Ok(())
     }
 
+    /// A runner that answers `--capabilities` with exactly these features.
+    #[cfg(unix)]
+    struct Announces(&'static [&'static str]);
+    #[cfg(unix)]
+    impl RunnerProbe for Announces {
+        fn capabilities(
+            &self,
+            _runner: &Path,
+        ) -> Result<crate::backend::runner::RunnerCapabilities, CompileError> {
+            Ok(crate::backend::runner::RunnerCapabilities {
+                schema: crate::backend::runner::CAPABILITIES_SCHEMA.to_owned(),
+                runner_version: crate::env::HARW_VERSION.to_owned(),
+                target: "x".to_owned(),
+                artifact_formats: vec![harw_agent_artifact::FORMAT_VERSION],
+                ir_schema: harw_agent_dsl::AGENT_IR_SCHEMA.to_owned(),
+                interfaces: Vec::new(),
+                features: self.0.iter().map(|name| (*name).to_owned()).collect(),
+                child_protocol: None,
+                transport_manifest_versions: Vec::new(),
+                transport_profiles: Vec::new(),
+            })
+        }
+    }
+
+    /// `run` over a bundle with this root IR refuses the `old` runner with
+    /// `reason` and starts the `current` one.
+    #[cfg(unix)]
+    fn check_run_capability(
+        ir: Value,
+        old: &'static [&'static str],
+        reason: &str,
+        current: &'static [&'static str],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use harw_agent_artifact::{AgentInput, BundleBuilder};
+
+        let dir = tempfile::tempdir()?;
+        let artifact = BundleBuilder::new(AgentInput {
+            id: "test.agent.demo@1".to_owned(),
+            name: "demo".to_owned(),
+            ir,
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()?;
+        let artifact_path = dir.path().join("demo.harwa");
+        std::fs::write(&artifact_path, artifact.to_bytes())?;
+        let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());
+        let runner_path = env
+            .home_runner_dir(&env.host_target)
+            .join("harw-agent-runner");
+        std::fs::create_dir_all(runner_path.parent().ok_or("parent")?)?;
+        harw_agent_artifact::write_executable(&runner_path, b"#!/bin/sh\nexit 3\n")?;
+        let run = |probe: &dyn RunnerProbe| {
+            run_command(
+                &mut CommandContext {
+                    env: env.clone(),
+                    probe,
+                    case_runner: &crate::testing::EchoStub,
+                    progress: &mut |_| {},
+                },
+                AgentCommand::Run {
+                    target: artifact_path.display().to_string(),
+                    prompt: Some("hi".to_owned()),
+                },
+            )
+        };
+        let refused = run(&Announces(old));
+        assert_eq!(refused.json["error"], "runner-incompatible");
+        assert!(refused.text.contains(reason), "{}", refused.text);
+        let started = run(&Announces(current));
+        assert_eq!(started.exit_code, 3, "{}", started.text);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_refuses_a_runner_that_does_not_read_the_pass_on_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_run_capability(
+            json!({"name": "demo", "spawn": {"pass_on_tools": ["shell.exec"]}}),
+            &["core"],
+            "selection and pass-on fields",
+            &["core", harw_agent_dsl::ir_v2::SELECTION_IR_CAPABILITY],
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_run_refuses_a_runner_that_does_not_read_the_later_persona_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_agent_dsl::ir_v2::{PERSONA_FIELDS_IR_CAPABILITY, PERSONA_IR_CAPABILITY};
+
+        check_run_capability(
+            json!({"name": "demo", "persona": {"by_language": {"de": {}}}}),
+            &["core", PERSONA_IR_CAPABILITY],
+            "persona values per language or reflection bindings",
+            &["core", PERSONA_IR_CAPABILITY, PERSONA_FIELDS_IR_CAPABILITY],
+        )
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_run_uses_a_private_temp_dir_and_never_the_predictable_path()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());

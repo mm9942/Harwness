@@ -36,7 +36,7 @@
 //! use harw_dod_bpf::TaskIdentity;
 //! use harw_dod_procmon::process::{display_comm, process_context_v1};
 //!
-//! let task = TaskIdentity { tgid: 10, pid: 11, ppid: 9, uid: 1_000, cgroup_id: 77 };
+//! let task = TaskIdentity { tgid: 10, pid: 11, ppid: 9, uid: 1_000, cgroup_id: 77, start_boottime_ns: None };
 //! let process = process_context_v1(&task, Some("sshd"));
 //! assert_eq!(process.as_ref().map(|p| p.pid), Some(10));
 //! assert_eq!(process.and_then(|p| p.ppid), Some(9));
@@ -116,7 +116,7 @@ pub fn display_comm(raw: &str) -> Option<String> {
 /// use harw_dod_bpf::TaskIdentity;
 /// use harw_dod_procmon::process::process_context_v1;
 ///
-/// let task = TaskIdentity { tgid: 0, pid: 0, ppid: 0, uid: 0, cgroup_id: 0 };
+/// let task = TaskIdentity { tgid: 0, pid: 0, ppid: 0, uid: 0, cgroup_id: 0, start_boottime_ns: None };
 /// assert_eq!(process_context_v1(&task, None), None);
 /// ```
 #[must_use]
@@ -125,6 +125,7 @@ pub fn process_context_v1(task: &TaskIdentity, comm: Option<&str>) -> Option<Pro
     Some(ProcessContext {
         ppid: (task.ppid != 0).then_some(task.ppid),
         comm: comm.and_then(display_comm),
+        start_boottime_ns: task.start_boottime_ns.filter(|start| *start > 0),
         ..base
     })
 }
@@ -188,6 +189,7 @@ mod tests {
             ppid: 9,
             uid: 1_000,
             cgroup_id: 77,
+            start_boottime_ns: None,
         }
     }
 
@@ -244,6 +246,7 @@ mod tests {
                 ppid: Some(9),
                 comm: Some("cur\\u{0007}l".to_owned()),
                 euid: None,
+                start_boottime_ns: None,
             })
         );
     }
@@ -259,6 +262,7 @@ mod tests {
                 ppid: None,
                 comm: None,
                 euid: None,
+                start_boottime_ns: None,
             })
         );
 
@@ -284,6 +288,7 @@ mod tests {
                 ppid: None,
                 comm: Some("sshd".to_owned()),
                 euid: Some(0),
+                start_boottime_ns: None,
             })
         );
 

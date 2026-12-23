@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_vision_invalid">Die Projektordatei ließ sich nicht laden. Bilder werden ignoriert. %1$s</string>
+    <string name="live_vision_unavailable">Unbekannter Fehler</string>
+    <string name="live_vision_choose">Projektor wählen</string>
+    <string name="live_vision_import">Der Projektor konnte nicht übernommen werden.</string>
+    <string name="live_vision_missing">Dieses Modell ignoriert Bilder, bis du einen Projektor auswählst.</string>
+    <string name="live_vision_space">Nicht genug freier Speicher.</string>
+    <string name="live_vision_running">Ein Download läuft bereits.</string>
+    <string name="live_vision_refused">Android konnte den Download nicht starten.</string>
+    <string name="live_vision_unknown">Unbekanntes Modell.</string>
+    <string name="live_vision_verify">Bildmodul wird geprüft…</string>
+    <string name="live_vision_progress">Bildmodul wird geladen · %1$s %%</string>
+    <string name="live_vision_wait">Warten auf WLAN für das Bildmodul.</string>
+    <string name="live_vision_required">Dieses Modell ignoriert Bilder, bis das Bildmodul geladen ist.</string>
+    <string name="live_vision_download">Bildmodul laden (%1$s)</string>
+    <string name="live_vision_attached">Projektor für die nächste Antwort zugeordnet.</string>
+    <string name="live_vision_removed">Projektor entfernt.</string>
+    <string name="live_vision_detach_error">Projektor konnte nicht entfernt werden.</string>
+    <string name="live_vision_attach_error">Projektor konnte nicht zugeordnet werden.</string>
+    <string name="live_vision_default_error">Der Standardprojektor konnte nicht geladen werden.</string>
+    <string name="live_vision_title">Bildverständnis</string>
+</resources>

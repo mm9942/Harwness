@@ -632,13 +632,16 @@ impl ChatApp {
     /// Records a user/assistant message about to be appended (history hook
     /// of `push_line`).
     pub(super) fn note_live_slot_message(&mut self, role: Role) {
-        let index = self.cells.len();
-        self.live_slots.get_mut().note_message(role, index);
+        let index = self.conversation.cells.len();
+        self.monitoring
+            .live_slots
+            .get_mut()
+            .note_message(role, index);
     }
 
     /// `/clear` hook: forget canonical positions.
     pub(super) fn clear_live_slot_cells(&mut self) {
-        self.live_slots.get_mut().clear_cells();
+        self.monitoring.live_slots.get_mut().clear_cells();
     }
 
     /// Tracks a child block about to be appended as canonical cell (hook of
@@ -654,14 +657,20 @@ impl ChatApp {
         role: &str,
         block: SharedChildBlock,
     ) {
-        let home = self.cells.len();
-        self.live_slots.get_mut().track(child_id, role, home, block);
+        let home = self.conversation.cells.len();
+        self.monitoring
+            .live_slots
+            .get_mut()
+            .track(child_id, role, home, block);
     }
 
     /// Remembers an expandable cell of a child block (hook of the child
     /// stream glue, Ctrl+O detail preservation).
     pub(super) fn note_live_detail_handle(&mut self, handle: ToolCellHandle) {
-        self.live_slots.get_mut().note_detail_handle(handle);
+        self.monitoring
+            .live_slots
+            .get_mut()
+            .note_detail_handle(handle);
     }
 
     /// Snapshots of the tracked **background** runs of this session (none
@@ -677,7 +686,7 @@ impl ChatApp {
     /// resurrect a terminal child); it then leaves the ranking after the
     /// ranker's terminal display time.
     fn live_run_snapshots(&self, slots: &mut LiveSlots, now: Instant) -> Vec<RunSnapshot> {
-        if self.child_stream.mode() == ChildStreamMode::Off {
+        if self.conversation.child_stream.mode() == ChildStreamMode::Off {
             return Vec::new();
         }
         let Some(spawner) = self.managed_spawner() else {
@@ -691,7 +700,7 @@ impl ChatApp {
                 let registered = background
                     .iter()
                     .find(|entry| entry.child.as_str() == run.id)?;
-                let live = self.agent_monitor.agent(&run.id);
+                let live = self.monitoring.agent_monitor.agent(&run.id);
                 let mut phase = live.map(|live| live.phase);
                 let mut finished_at = live.and_then(|live| live.finished);
                 if registered.is_running() {
@@ -715,8 +724,8 @@ impl ChatApp {
                     unseen_failure: live.is_some_and(AgentLive::is_unseen_failure),
                     last_event: live.map(|live| live.last_meaningful),
                     finished_at,
-                    info_at: self.child_infos.get(&run.id).map(|(_, at)| *at),
-                    pending_question: self.child_approvals.is_pending_for(&run.id),
+                    info_at: self.monitoring.child_infos.get(&run.id).map(|(_, at)| *at),
+                    pending_question: self.approval.child_approvals.is_pending_for(&run.id),
                 })
             })
             .collect()
@@ -732,24 +741,29 @@ impl ChatApp {
         now: Instant,
         history_rows: u16,
     ) -> LiveSlotProjection {
-        let Ok(mut slots) = self.live_slots.try_borrow_mut() else {
+        let Ok(mut slots) = self.monitoring.live_slots.try_borrow_mut() else {
             return LiveSlotProjection {
-                insert_at: self.cells.len(),
+                insert_at: self.conversation.cells.len(),
                 ..LiveSlotProjection::default()
             };
         };
         let runs = self.live_run_snapshots(&mut slots, now);
         let fg = Foreground {
-            cell_count: self.cells.len(),
-            busy: self.active_cancel.is_some(),
-            anchored: !self.scroll.is_following(),
+            cell_count: self.conversation.cells.len(),
+            busy: self.turn_ui.active_cancel.is_some(),
+            anchored: !self.viewport.scroll.is_following(),
             max_inline: if history_rows >= TWO_SLOT_MIN_ROWS {
                 MAX_INLINE_LIVE
             } else {
                 1
             },
         };
-        slots.project(now, fg, &runs, self.mission.pinned_agent.as_deref())
+        slots.project(
+            now,
+            fg,
+            &runs,
+            self.monitoring.mission.pinned_agent.as_deref(),
+        )
     }
 
     /// The virtual cell list: canonical cells in order, with the projected
@@ -764,7 +778,7 @@ impl ChatApp {
         theme: style::Theme,
         history_rows: u16,
     ) -> Vec<HistorySegment> {
-        let slots = self.live_slots.try_borrow().ok();
+        let slots = self.monitoring.live_slots.try_borrow().ok();
         let block_of = |id: &str| {
             slots
                 .as_ref()
@@ -773,7 +787,7 @@ impl ChatApp {
         // Ctrl+O / `/verbose`: aufgeklappte Details der Kind-Blöcke bleiben
         // an ihrer kanonischen Stelle vollständig sichtbar (W01 M2c), statt
         // hinter dem einzeiligen Verweis zu verschwinden.
-        let detail = self.tool_verbosity == ToolVerbosity::Verbose
+        let detail = self.conversation.tool_verbosity == ToolVerbosity::Verbose
             || slots.as_ref().is_some_and(|slots| slots.detail_expanded());
         let homes: HashSet<usize> = if detail {
             HashSet::new()
@@ -785,7 +799,7 @@ impl ChatApp {
                 .collect()
         };
         let dim = style::dim_style(theme);
-        let insert_at = projection.insert_at.min(self.cells.len());
+        let insert_at = projection.insert_at.min(self.conversation.cells.len());
         let mut virtual_cells: Vec<HistorySegment> = Vec::new();
         if projection.more > 0 {
             virtual_cells.push(HistorySegment {
@@ -808,16 +822,16 @@ impl ChatApp {
                 lines: live_cell_lines(
                     slot,
                     block,
-                    self.agent_monitor.agent(&slot.run_id),
+                    self.monitoring.agent_monitor.agent(&slot.run_id),
                     width,
                     theme,
                     slot_body_rows(slot, history_rows),
                 ),
             });
         }
-        let mut segments = Vec::with_capacity(self.cells.len() + virtual_cells.len());
+        let mut segments = Vec::with_capacity(self.conversation.cells.len() + virtual_cells.len());
         let mut pending = Some(virtual_cells);
-        for (index, cell) in self.cells.iter().enumerate() {
+        for (index, cell) in self.conversation.cells.iter().enumerate() {
             if index == insert_at
                 && let Some(cells) = pending.take()
             {
@@ -937,7 +951,7 @@ mod tests {
         child: &str,
     ) -> TestResult<oneshot::Receiver<ChildApprovalAnswer>> {
         let (ui, broker) = ChildApprovalUi::channel();
-        app.child_approvals = ui;
+        app.approval.child_approvals = ui;
         let answer = broker
             .submit(ChildApprovalRequest {
                 child: SessionId::from_str(child),
@@ -983,12 +997,13 @@ mod tests {
     /// Kanonische Zellen (gerendert) und Export als Vergleichswert.
     fn canonical(app: &ChatApp) -> (Vec<String>, String) {
         let cells = app
+            .conversation
             .cells
             .iter()
             .flat_map(|cell| cell.display_lines(100, style::Theme::Dark))
             .map(|line| line_text(&line))
             .collect();
-        (cells, format!("{:?}", app.export_entries))
+        (cells, format!("{:?}", app.session_ui.export_entries))
     }
 
     fn bus(app: &mut ChatApp, id: &str, event: TurnEvent) {
@@ -1002,10 +1017,14 @@ mod tests {
             role: role.to_owned(),
             kind: AgentEventKind::Turn(event),
         };
-        app.agent_monitor.apply(&event);
+        app.monitoring.agent_monitor.apply(&event);
         if let AgentEventKind::Turn(turn) = &event.kind {
-            app.child_stream
-                .apply(&event.agent, event.parent.as_ref(), &event.role, turn);
+            app.conversation.child_stream.apply(
+                &event.agent,
+                event.parent.as_ref(),
+                &event.role,
+                turn,
+            );
         }
     }
 
@@ -1083,7 +1102,7 @@ mod tests {
 
         let before = canonical(&app);
         app.push_line(Role::User, "Nächste Frage");
-        app.active_cancel = Some(harw_core::cancel::CancelToken::new());
+        app.turn_ui.active_cancel = Some(harw_core::cancel::CancelToken::new());
         let busy = projection(&app, at(now, 1000)?);
         assert_eq!(busy.slot_of(app.cells_len(), "root-1"), Some(3), "{busy:?}");
         // Die Ansicht ändert nichts an den kanonischen Zellen davor.
@@ -1092,7 +1111,7 @@ mod tests {
 
         // Antwort im Flug: die vorläufige Antwort steht dem Composer am
         // nächsten, davor die neue Frage, dahinter (weiter oben) der Root.
-        app.live_stream = "vorlaeufige-antwort".to_owned();
+        app.conversation.live_stream = "vorlaeufige-antwort".to_owned();
         let rows = render_rows(&app, 100, 40)?;
         let row_of = |needle: &str| {
             rows.iter()
@@ -1106,9 +1125,9 @@ mod tests {
             live_row < question_row && question_row < provisional_row,
             "{rows:#?}"
         );
-        app.live_stream.clear();
+        app.conversation.live_stream.clear();
 
-        app.active_cancel = None;
+        app.turn_ui.active_cancel = None;
         super::super::final_reply::commit_final_reply(&mut app, "Antwort");
         let done = projection(&app, at(now, 2000)?);
         assert_eq!(done.slot_of(app.cells_len(), "root-1"), Some(2), "{done:?}");
@@ -1220,7 +1239,7 @@ mod tests {
             );
         }
         let _answer = ask_approval(&mut app, "asking")?;
-        assert!(app.child_approvals.is_pending_for("asking"));
+        assert!(app.approval.child_approvals.is_pending_for("asking"));
         // Nach dem Coalescing-Fenster des Rankers (keine Haltezeit für
         // `NeedsOperator`).
         let lead = projection(&app, at(Instant::now(), 2000)?);
@@ -1293,9 +1312,13 @@ mod tests {
         assert_eq!(tail.more, 1);
 
         render_rows(&app, 120, 60)?;
-        app.scroll.scroll_up(10, 500, 20);
+        app.viewport.scroll.scroll_up(10, 500, 20);
         let rows = render_rows(&app, 120, 60)?;
-        let top = app.scroll.anchor().ok_or(TestError::Missing("Anker"))?;
+        let top = app
+            .viewport
+            .scroll
+            .anchor()
+            .ok_or(TestError::Missing("Anker"))?;
         // Nur Hochscrollen ist keine Aktivität, auch nicht für den Lauf im `+N`.
         let quiet = projection(&app, Instant::now());
         assert!(quiet.frozen);
@@ -1320,7 +1343,11 @@ mod tests {
         );
         app.push_line(Role::System, "neu unten");
         let rows = render_rows(&app, 120, 60)?;
-        assert_eq!(app.scroll.anchor(), Some(top), "gleiche oberste Zelle");
+        assert_eq!(
+            app.viewport.scroll.anchor(),
+            Some(top),
+            "gleiche oberste Zelle"
+        );
         assert!(rows.contains(&first_visible), "{rows:#?}");
         let frozen = projection(&app, at(now, 10_000)?);
         assert!(frozen.frozen);
@@ -1333,7 +1360,7 @@ mod tests {
             "{rows:#?}"
         );
 
-        app.scroll.jump_to_bottom();
+        app.viewport.scroll.jump_to_bottom();
         let resumed = projection(&app, at(now, 20_000)?);
         assert!(!resumed.frozen);
         assert_eq!(resumed.new_activity, 0);
@@ -1355,7 +1382,7 @@ mod tests {
         spawn(&mut app, "pinned-root", "still")?;
         spawn(&mut app, "busy-orch", "laut")?;
         app.note_child_info("busy-orch".to_owned(), "Meilenstein".to_owned());
-        app.mission.toggle_pin("pinned-root");
+        app.monitoring.mission.toggle_pin("pinned-root");
         let now = Instant::now();
         let pinned = projection(&app, now);
         let lead = pinned.live.first().ok_or(TestError::Missing("Lead"))?;
@@ -1370,7 +1397,10 @@ mod tests {
         // Die Freigabe-Frage eines anderen Agenten erscheint trotz Pin als
         // Dialog; der Pin bleibt sichtbar.
         let _answer = ask_approval(&mut app, "busy-orch")?;
-        assert!(app.pending_approval_dialog.is_some(), "Dialog offen");
+        assert!(
+            app.approval.pending_approval_dialog.is_some(),
+            "Dialog offen"
+        );
         let asked = projection(&app, at(now, 500)?);
         assert!(
             asked
@@ -1380,7 +1410,7 @@ mod tests {
             "{asked:?}"
         );
         assert!(asked.live.iter().any(|slot| slot.run_id == "busy-orch"));
-        app.mission.toggle_pin("pinned-root");
+        app.monitoring.mission.toggle_pin("pinned-root");
         let released = projection(&app, at(now, 10_000)?);
         assert_eq!(
             released.live.first().map(|slot| slot.run_id.as_str()),
@@ -1479,9 +1509,9 @@ mod tests {
         let cells = app.cells_len();
         render_rows(&app, 100, 30)?;
         projection(&app, Instant::now());
-        app.scroll.scroll_up(3, 100, 10);
+        app.viewport.scroll.scroll_up(3, 100, 10);
         render_rows(&app, 100, 30)?;
-        app.scroll.jump_to_bottom();
+        app.viewport.scroll.jump_to_bottom();
         render_rows(&app, 60, 20)?;
         assert_eq!(app.cells_len(), cells);
         assert_eq!(canonical(&app), before);
@@ -1676,7 +1706,7 @@ mod tests {
         let mut app = bg_app()?;
         app.push_line(Role::Assistant, "vorher");
         app.push_line(Role::User, "Frage");
-        app.active_cancel = Some(harw_core::cancel::CancelToken::new());
+        app.turn_ui.active_cancel = Some(harw_core::cancel::CancelToken::new());
         spawn_foreground(&mut app, "worker-1", "sync-text")?;
         let p = projection(&app, Instant::now());
         assert!(p.live.is_empty(), "{p:?}");
@@ -1714,6 +1744,7 @@ mod tests {
         app.absorb_child_stream_handles();
         app.push_line(Role::Assistant, "läuft");
         let home = app
+            .monitoring
             .live_slots
             .borrow()
             .runs
@@ -1734,14 +1765,15 @@ mod tests {
         assert_eq!(collapsed.len(), 1, "Verweis: {collapsed:?}");
         assert!(collapsed.iter().any(|line| line.contains("live further")));
 
-        if app.tool_cells.is_empty() {
+        if app.conversation.tool_cells.is_empty() {
             return Err(TestError::Missing("aufklappbare Kind-Zelle"));
         }
-        for handle in &app.tool_cells {
+        for handle in &app.conversation.tool_cells {
             handle.set_expanded(true);
         }
         let expanded = home_lines(&app)?;
         let canonical_home: Vec<String> = app
+            .conversation
             .cells
             .get(home)
             .ok_or(TestError::Missing("Heimat-Zelle"))?

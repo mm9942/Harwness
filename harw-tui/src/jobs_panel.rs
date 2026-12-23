@@ -82,6 +82,8 @@ pub(crate) struct JobRow {
     /// this path fails closed. Sanitized; not rendered, only correlated with
     /// DoD findings (PL-97 E4, the `⛨ n` badge of the Jobs window).
     pub cgroup: Option<String>,
+    /// Equality key for the launch observation. Never grants process control.
+    pub cgroup_observation: Option<harw_types::ContentDigest>,
     /// PL-97 C4: end of the job (`meta.json` `ended_at`), if known; orders
     /// the constituents of the Finished / Failed window (newest first).
     pub ended_at: Option<Timestamp>,
@@ -138,6 +140,7 @@ impl JobRow {
             reason_source: JobFailure::from_status(status),
             origin,
             cgroup: status.job_cgroup_path().map(sanitize_inline),
+            cgroup_observation: status.meta.job_cgroup_observation(),
             ended_at: status.meta.ended_at,
             child_link,
         }
@@ -356,6 +359,10 @@ impl harw_ops::dod::JobCgroup for JobRow {
 
     fn cgroup_path(&self) -> Option<&str> {
         self.cgroup.as_deref()
+    }
+
+    fn cgroup_observation(&self) -> Option<harw_types::ContentDigest> {
+        self.cgroup_observation
     }
 }
 
@@ -1030,6 +1037,7 @@ mod tests {
             reason_source: None,
             origin: None,
             cgroup: None,
+            cgroup_observation: None,
             ended_at: None,
             child_link: ChildRunLink::NotAChild,
         }

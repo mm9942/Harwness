@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_transcript_title">Lire sans connexion</string>
+    <string name="uia_transcript_explain">Garde les messages les plus récents chiffrés sur ce téléphone. Ils sont lisibles pendant 7 jours au plus.</string>
+    <string name="uia_transcript_failed">Le réglage n’a pas pu être enregistré.</string>
+    <string name="uia_transcript_stale">Copie enregistrée, pas à jour</string>
+    <string name="uia_transcript_confirmed">Dernière confirmation : %1$s</string>
+    <string name="uia_transcript_note">Il n’y a pas de connexion à l’assistant. Vous pouvez seulement lire ici. Les fichiers et les détails des outils ne sont pas enregistrés.</string>
+    <string name="uia_transcript_delete">Désactiver et supprimer la copie</string>
+</resources>

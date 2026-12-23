@@ -22,6 +22,19 @@
 //! `_incoming`-Kandidaten nach einem Absturz nachholt — dieser Fall läuft bewusst **nicht**
 //! synchron, weil er den Start eines Laufs nicht verzögern darf.
 //!
+//! # Aufgelöster Gedächtniskontext
+//! [`open_session_fact_stores`] und [`start_memory_jobs`] sowie die
+//! `with_home_context`-Builder nehmen den einmal aufgelösten
+//! [`ResolvedHomeContext`] (siehe [`crate::project_memory`]). Vor jedem
+//! Schreiben wird er erneut geprüft; passt er nicht mehr, schreibt niemand.
+//! Die älteren Funktionen ohne Kontext bedienen nur gewöhnliche Projekte.
+//!
+//! # Freigegebene Quellen
+//! Hat der Chat aus dem freigegebenen Anteil eines anderen Projekts gelesen
+//! ([`ReleasedReads::is_reader`]), gehen Werkzeugergebnisse nur noch in seinen
+//! Leserbereich dort; ohne Leserbereich wird nichts erfasst. Rückmeldungen und
+//! Digests entfallen in beiden Fällen.
+//!
 //! # Nebenläufigkeit
 //! Beide Beobachter-Typen sind `Send + Sync` (sie halten nur ein geteiltes
 //! `Arc<ProjectMemoryCapture>`, keine eigene innere Veränderlichkeit).
@@ -35,13 +48,20 @@
 //! Projektgedächtnis darf weder einen Tool-Aufruf noch das Ende einer
 //! Sitzung scheitern lassen.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harw_core::capture::{ToolOutcome, ToolOutcomeObserver, ToolOutcomeStatus};
 use harw_core::{DurableJobRunner, ExecutionControl, JobExecutionRegistry};
+use harw_home::{
+    MemoryRequest, ProjectMemoryState, ResolvedHomeContext, SessionBinding, UiaPrincipal,
+};
 use harw_job_runtime::{JobScope, WorkId};
-use harw_memory::capture::{ProjectMemoryCapture, consolidate_project_memories};
+use harw_memory::capture::{
+    DECAY_MAX_UNUSED_DAYS, ProjectMemoryCapture, consolidate_memories_with_origin,
+    consolidate_project_memories,
+};
+use harw_memory::consolidation::Deadline;
 use harw_memory::{FactScope, FactStore};
 use harw_ops::memory_job::{
     MemoryMaintenanceOp, MemoryMaintenanceSpec, admit_memory_maintenance,
@@ -52,6 +72,27 @@ use harw_types::{ApprovalActor, SessionId, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 
 use crate::assembly::SessionLifecycleHook;
+use crate::project_memory::{
+    self, ReleasedReads, SharedFactReader, fact_label, ledger_matches, loggable, may_create,
+    may_write, write_origin,
+};
+
+/// Ob die Erfassungsfläche `capture` jetzt schreiben darf.
+///
+/// Mit Kontext muss er noch gelten, und `capture` muss an seiner Schreibwurzel
+/// geöffnet sein. `None` ist ein noch nicht umgestellter Aufrufer.
+fn may_capture(
+    context: Option<&ResolvedHomeContext>,
+    capture: &ProjectMemoryCapture,
+    what: &'static str,
+) -> bool {
+    if context.is_some_and(|context| capture.memories_root() != context.project_home.memories_dir())
+    {
+        tracing::warn!(what, "memory.capture.foreign_root");
+        return false;
+    }
+    may_write(context, what)
+}
 
 /// Leitet Werkzeugergebnisse der Wurzelsitzung in das Projektgedächtnis
 /// weiter (Addendum B, „Erfassen“).
@@ -68,6 +109,10 @@ pub struct MemoryCaptureObserver {
     feedback: Option<Arc<harw_memory::feedback::FeedbackTracker>>,
     /// Digest-Schreiber der LLM-Extraktion (nur mit `[memory] llm_extraction`).
     digest: Option<harw_memory::llm_extract::DigestWriter>,
+    /// Aufgelöster Gedächtniskontext; vor jedem Schreiben erneut geprüft.
+    home_context: Option<Arc<ResolvedHomeContext>>,
+    /// Was der Chat aus freigegebenen Quellen gelesen hat.
+    released: Option<Arc<ReleasedReads>>,
 }
 
 impl MemoryCaptureObserver {
@@ -87,7 +132,29 @@ impl MemoryCaptureObserver {
             capture,
             feedback: None,
             digest: None,
+            home_context: None,
+            released: None,
         }
+    }
+
+    /// Lenkt die Erfassung um, sobald der Chat aus einer freigegebenen Quelle
+    /// gelesen hat.
+    #[must_use]
+    pub fn with_released_reads(mut self, reads: Option<Arc<ReleasedReads>>) -> Self {
+        self.released = reads;
+        self
+    }
+
+    fn reader(&self) -> Option<&ReleasedReads> {
+        self.released.as_deref().filter(|reads| reads.is_reader())
+    }
+
+    /// Bindet den Gedächtniskontext der Sitzung. Danach schreibt der Beobachter
+    /// nur, solange der Kontext gilt.
+    #[must_use]
+    pub fn with_home_context(mut self, context: Arc<ResolvedHomeContext>) -> Self {
+        self.home_context = Some(context);
+        self
     }
 
     /// Hängt den Digest-Schreiber der LLM-Extraktion an.
@@ -126,6 +193,21 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
     /// bleiben und darf nicht blockieren.
     fn on_tool_outcome(&self, session_id: &SessionId, outcome: &ToolOutcome<'_>) {
         let is_error = matches!(outcome.status, ToolOutcomeStatus::Error);
+        if let Some(reads) = self.reader() {
+            if let Some(area) = reads.area_capture() {
+                area.record_tool_outcome(
+                    session_id.as_str(),
+                    outcome.tool_name,
+                    outcome.arguments,
+                    is_error,
+                    outcome.output_text,
+                );
+            }
+            return;
+        }
+        if !may_capture(self.home_context.as_deref(), &self.capture, "capture") {
+            return;
+        }
         if let Some(feedback) = &self.feedback {
             feedback.on_tool_outcome(session_id.as_str(), is_error);
         }
@@ -140,6 +222,11 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
 
     /// Meldet eine Nutzernachricht an den Rückmeldungs-Tracker (Korrekturen).
     fn on_user_message(&self, session_id: &SessionId, text: &str) {
+        if self.reader().is_some()
+            || !may_capture(self.home_context.as_deref(), &self.capture, "digest")
+        {
+            return;
+        }
         if let Some(feedback) = &self.feedback {
             feedback.on_user_message(session_id.as_str(), text);
         }
@@ -154,6 +241,11 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
 
     /// Meldet eine Assistentenantwort an den Rückmeldungs-Tracker (Nutzung).
     fn on_assistant_message(&self, session_id: &SessionId, text: &str) {
+        if self.reader().is_some()
+            || !may_capture(self.home_context.as_deref(), &self.capture, "digest")
+        {
+            return;
+        }
         if let Some(feedback) = &self.feedback {
             feedback.on_assistant_message(session_id.as_str(), text);
         }
@@ -184,6 +276,10 @@ impl ToolOutcomeObserver for MemoryCaptureObserver {
 pub struct MemoryConsolidationHook {
     /// Die geteilte Erfassungsfläche des Projekts.
     capture: Arc<ProjectMemoryCapture>,
+    /// Aufgelöster Gedächtniskontext; vor dem Schreiben erneut geprüft.
+    home_context: Option<Arc<ResolvedHomeContext>>,
+    /// Was der Chat aus freigegebenen Quellen gelesen hat.
+    released: Option<Arc<ReleasedReads>>,
 }
 
 impl MemoryConsolidationHook {
@@ -199,35 +295,53 @@ impl MemoryConsolidationHook {
     /// Einen einsatzbereiten [`MemoryConsolidationHook`].
     #[must_use]
     pub fn new(capture: Arc<ProjectMemoryCapture>) -> Self {
-        Self { capture }
+        Self {
+            capture,
+            home_context: None,
+            released: None,
+        }
     }
-}
 
-impl SessionLifecycleHook for MemoryConsolidationHook {
-    /// Schließt die Erfassung dieser Sitzung ab und konsolidiert das
-    /// Projektgedächtnis synchron.
-    ///
-    /// # Beschreibung
-    /// Ruft zuerst [`ProjectMemoryCapture::flush_session`] (schreibt den in
-    /// dieser Sitzung gesammelten Zustand in den episodischen Puffer), dann
-    /// [`consolidate_project_memories`] auf derselben Projekt-Wurzel. Beide
-    /// Schritte sind reine Dateioperationen; ein interner
-    /// `ConsolidationLock`-Konflikt (eine andere Sitzung konsolidiert
-    /// gerade) wird von `consolidate_project_memories` selbst nur mit
-    /// `tracing::debug!` übersprungen, nie propagiert — kein Ergebnis dieser
-    /// Methode hängt davon ab.
-    ///
-    /// # Argumente
-    /// - `id` (`&SessionId`): die beendete Sitzung (Wurzel oder Kind).
-    ///
-    /// # Fehler
-    /// Kein propagierter Fehler: ein Fehlschlag der Konsolidierung wird nur
-    /// mit `tracing::warn!` gemeldet, das Ende der Sitzung bleibt davon
-    /// unberührt.
-    fn on_session_closed(&self, id: &SessionId) {
-        self.capture.flush_session(id.as_str());
+    /// Schließt zusätzlich den Leserbereich ab, in dem der Chat gelernt hat.
+    #[must_use]
+    pub fn with_released_reads(mut self, reads: Option<Arc<ReleasedReads>>) -> Self {
+        self.released = reads;
+        self
+    }
 
-        match consolidate_project_memories(self.capture.memories_root()) {
+    /// Bindet den Gedächtniskontext der Sitzung. Danach läuft die
+    /// Konsolidierung nur, solange er gilt, und neue Fakten tragen seine
+    /// Herkunft.
+    #[must_use]
+    pub fn with_home_context(mut self, context: Arc<ResolvedHomeContext>) -> Self {
+        self.home_context = Some(context);
+        self
+    }
+
+    /// Flush und Konsolidierung einer Erfassungsfläche. Der Aufrufer hat
+    /// geprüft, dass dorthin geschrieben werden darf; `shown` macht aus einem
+    /// Fehler den Text für das Protokoll.
+    fn close(
+        &self,
+        id: &SessionId,
+        capture: &ProjectMemoryCapture,
+        shown: impl Fn(&dyn std::fmt::Display) -> String,
+    ) {
+        capture.flush_session(id.as_str());
+
+        let root = capture.memories_root();
+        let result = match self.home_context.as_deref() {
+            Some(bound) => consolidate_memories_with_origin(
+                root,
+                FactScope::Project,
+                Deadline::default_deletion(),
+                DECAY_MAX_UNUSED_DAYS,
+                fact_label(&write_origin(bound)),
+            )
+            .map_err(|error| shown(&error)),
+            None => consolidate_project_memories(root).map_err(|error| shown(&error)),
+        };
+        match result {
             Ok(report) => {
                 tracing::info!(
                     session_id = %id,
@@ -245,6 +359,50 @@ impl SessionLifecycleHook for MemoryConsolidationHook {
                     "memory.consolidation.failed"
                 );
             }
+        }
+    }
+}
+
+impl SessionLifecycleHook for MemoryConsolidationHook {
+    /// Schließt die Erfassung dieser Sitzung ab und konsolidiert das
+    /// Projektgedächtnis synchron.
+    ///
+    /// # Beschreibung
+    /// Ruft zuerst [`ProjectMemoryCapture::flush_session`] (schreibt den in
+    /// dieser Sitzung gesammelten Zustand in den episodischen Puffer), dann
+    /// [`consolidate_project_memories`] auf derselben Projekt-Wurzel. Beide
+    /// Schritte sind reine Dateioperationen; ein interner
+    /// `ConsolidationLock`-Konflikt (eine andere Sitzung konsolidiert
+    /// gerade) wird von `consolidate_project_memories` selbst nur mit
+    /// `tracing::debug!` übersprungen, nie propagiert — kein Ergebnis dieser
+    /// Methode hängt davon ab.
+    ///
+    /// Mit gebundenem Kontext ([`Self::with_home_context`]) geschieht nichts
+    /// davon, wenn er nicht mehr gilt. Hat der Chat aus einer freigegebenen
+    /// Quelle gelernt, wird danach sein Leserbereich ebenso abgeschlossen.
+    ///
+    /// # Argumente
+    /// - `id` (`&SessionId`): die beendete Sitzung (Wurzel oder Kind).
+    ///
+    /// # Fehler
+    /// Kein propagierter Fehler: ein Fehlschlag der Konsolidierung wird nur
+    /// mit `tracing::warn!` gemeldet, das Ende der Sitzung bleibt davon
+    /// unberührt.
+    fn on_session_closed(&self, id: &SessionId) {
+        let context = self.home_context.as_deref();
+        if may_capture(context, &self.capture, "consolidation") {
+            self.close(id, &self.capture, |error| loggable(context, error));
+        }
+        if let Some(area) = self
+            .released
+            .as_ref()
+            .filter(|reads| reads.is_reader())
+            .and_then(|reads| reads.area_capture())
+        {
+            // Der Fehlertext könnte den Pfad des fremden Anteils nennen.
+            self.close(id, &area, |_| {
+                "details withheld for a released project".to_owned()
+            });
         }
     }
 }
@@ -390,6 +548,37 @@ pub fn enqueue_learning_extract(
     }
 }
 
+/// Startet die Gedächtnisjobs beim Aufbau der Wurzelsitzung: zuerst
+/// [`enqueue_learning_extract`], dann [`spawn_startup_sweep_job`].
+///
+/// # Beschreibung
+/// Nichts geschieht, wenn der Kontext nicht mehr gilt, `capture` nicht an seiner
+/// Schreibwurzel geöffnet ist oder das Ledger nicht zu ihm gehört
+/// ([`ledger_matches`]): Jobs eines isolierten Projekts stehen nur im Ledger
+/// seines Teils.
+///
+/// # Rückgabe
+/// Wie [`spawn_startup_sweep_job`].
+pub fn start_memory_jobs(
+    context: &ResolvedHomeContext,
+    capture: Arc<ProjectMemoryCapture>,
+    jobs: Option<Arc<JobStore>>,
+    settings: &harw_config::MemorySection,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !may_capture(Some(context), &capture, "memory jobs") {
+        return None;
+    }
+    if jobs
+        .as_ref()
+        .is_some_and(|jobs| !ledger_matches(context, jobs))
+    {
+        tracing::warn!("memory.jobs.foreign_ledger");
+        return None;
+    }
+    enqueue_learning_extract(capture.memories_root(), jobs.as_deref(), settings);
+    spawn_startup_sweep_job(capture, jobs, settings)
+}
+
 /// Werthalter (Submitter) der Wartungsjobs der Runtime.
 const MEMORY_JOB_HOLDER: &str = "memory-maintenance";
 
@@ -487,25 +676,110 @@ fn run_sweep(spec: &MemoryMaintenanceSpec, ledger: Option<(Arc<JobStore>, WorkId
 // Fakten-Stores für jeden Einstieg
 // ---------------------------------------------------------------------
 
-/// Öffnet die Projekt-Fakten-Wurzel von `cwd` (best-effort).
+/// Die Fakten-Stores einer Sitzung, siehe [`open_session_fact_stores`].
+#[derive(Default)]
+pub struct SessionFactStores {
+    /// Fakten des Projekts, beim isolierten Projekt die seines Teils.
+    pub project: Option<Arc<FactStore>>,
+    /// Schreibbare Fakten des Profils; bei einem isolierten Projekt immer
+    /// `None`.
+    pub global: Option<Arc<FactStore>>,
+    /// Nur lesende, gefilterte Sicht auf die Fakten des Profils für ein
+    /// isoliertes Projekt mit Leserecht.
+    pub shared: Option<SharedFactReader>,
+}
+
+/// Öffnet die Fakten-Stores der Sitzung aus ihrem aufgelösten Kontext
+/// (best-effort, Fehler nur `tracing::warn!`).
 ///
-/// `None` bei jedem Fehlschlag der Projekterkennung oder des Öffnens; nur
-/// `tracing::warn!`.
+/// # Beschreibung
+/// - Gewöhnliches Projekt: Projekt- und Profil-Fakten an den bisherigen Orten.
+/// - Isoliertes Projekt: nur die Fakten seines Teils. Den Profil-Store gibt es
+///   höchstens lesend, weil schon Nutzungszähler und Rückmeldungen in ihn
+///   schrieben.
+/// - Ohne Schreibwurzel: nichts.
+///
+/// Neue Fakten tragen die Herkunft des Projekts, soweit sie bekannt ist.
 #[must_use]
-pub fn open_project_fact_store(cwd: &Path) -> Option<Arc<FactStore>> {
-    let project = match harw_home::project::discover_project(cwd, &[]) {
-        Ok(project) => project,
+pub fn open_session_fact_stores(context: &Arc<ResolvedHomeContext>) -> SessionFactStores {
+    if !may_create(context, "facts") {
+        return SessionFactStores::default();
+    }
+    let open = |root: PathBuf, scope: FactScope| match FactStore::open(root, scope) {
+        Ok(store) => Some(Arc::new(match fact_label(&write_origin(context)) {
+            Some(label) => store.with_origin(label),
+            None => store,
+        })),
         Err(error) => {
-            tracing::warn!(%error, "harw-memory: konnte Projekt-Root nicht ermitteln");
+            tracing::warn!(
+                scope = scope.as_str(),
+                error = %loggable(Some(context), &error),
+                "harw-memory: konnte Fakten-Wurzel nicht öffnen"
+            );
+            None
+        }
+    };
+    let project = open(context.project_home.memories_dir(), FactScope::Project);
+    if context.memory.state() == ProjectMemoryState::Isolated {
+        SessionFactStores {
+            project,
+            global: None,
+            shared: SharedFactReader::open(context),
+        }
+    } else {
+        SessionFactStores {
+            project,
+            global: open(context.profile_dir.join("memories"), FactScope::Global),
+            shared: None,
+        }
+    }
+}
+
+/// Löst den Kontext für Aufrufer auf, die keinen haben: mit dem Profil selbst
+/// als Identität und einer neuen Sitzung. Schreibt nichts.
+fn resolve_profile_context(home: &Path, cwd: &Path) -> Result<ResolvedHomeContext, String> {
+    let home = std::path::absolute(home).map_err(|error| error.to_string())?;
+    let profile = harw_home::active_profile_name(&home);
+    let project = harw_home::project::discover_project(cwd, &[])
+        .map_err(|error| format!("konnte Projekt-Root nicht ermitteln: {error}"))?;
+    let request = MemoryRequest {
+        principal: UiaPrincipal::profile_root(profile.as_str())
+            .map_err(|error| error.to_string())?,
+        part_base: harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?,
+        home,
+        cwd: cwd.to_path_buf(),
+        project,
+        session: SessionBinding::New,
+    };
+    project_memory::resolve_home_context(&request, &profile).map_err(|error| error.to_string())
+}
+
+/// `<projekt>/.harw/memories` für Aufrufer ohne aufgelösten Kontext.
+///
+/// Nur ein gewöhnliches Projekt hat ein Ergebnis; bei jedem anderen Zustand und
+/// jedem Fehler entsteht nichts.
+fn ordinary_memories_dir(home: &Path, cwd: &Path) -> Option<PathBuf> {
+    let context = match resolve_profile_context(home, cwd) {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::warn!(%error, "harw-memory: Projekt-Gedächtnis nicht auflösbar");
             return None;
         }
     };
-    let project_home = harw_home::project::ProjectHome::at(&project);
-    if let Err(error) = project_home.ensure() {
-        tracing::warn!(%error, "harw-memory: konnte Projekt-Home nicht anlegen");
+    if context.memory.state() != ProjectMemoryState::Ordinary {
+        tracing::warn!("harw-memory: kein gewöhnliches Projekt, Fakten bleiben geschlossen");
+        return None;
     }
-    let root = project_home.memories_dir();
-    match FactStore::open(&root, FactScope::Project) {
+    let root = context.memory.write_root()?.join("memories");
+    if let Err(error) = project_memory::prepare_project_home(&context) {
+        tracing::warn!(%error, "harw-memory: konnte Projekt-Home nicht anlegen");
+        return None;
+    }
+    Some(root)
+}
+
+fn open_ordinary_project_facts(root: &Path) -> Option<Arc<FactStore>> {
+    match FactStore::open(root, FactScope::Project) {
         Ok(store) => Some(Arc::new(store)),
         Err(error) => {
             tracing::warn!(
@@ -518,12 +792,32 @@ pub fn open_project_fact_store(cwd: &Path) -> Option<Arc<FactStore>> {
     }
 }
 
+/// Öffnet die Projekt-Fakten-Wurzel von `cwd` (best-effort).
+///
+/// `None` bei jedem Fehlschlag der Projekterkennung oder des Öffnens und für
+/// jedes nicht gewöhnliche Projekt; nur `tracing::warn!`. Sitzungen mit
+/// aufgelöstem Kontext nehmen [`open_session_fact_stores`].
+#[must_use]
+pub fn open_project_fact_store(cwd: &Path) -> Option<Arc<FactStore>> {
+    let home = match harw_home::home_dir() {
+        Ok(home) => home,
+        Err(error) => {
+            tracing::warn!(%error, "harw-memory: konnte Root-Space nicht ermitteln");
+            return None;
+        }
+    };
+    open_ordinary_project_facts(&ordinary_memories_dir(&home, cwd)?)
+}
+
 /// Öffnet die globale Fakten-Wurzel des aktiven Profils
 /// (`<home>/profiles/<profil>/memories`), best-effort.
 ///
 /// `None`, wenn das Profilverzeichnis nicht aufgelöst oder die Wurzel nicht
 /// geöffnet werden kann (nur `tracing::warn!`) — ein Gedächtnisproblem darf
 /// nie einen Start verhindern.
+///
+/// Der Store ist schreibbar. Eine Sitzung in einem isolierten Projekt darf ihn
+/// nie bekommen; dafür gibt es [`open_session_fact_stores`].
 #[must_use]
 pub fn open_global_fact_store(home: &Path) -> Option<Arc<FactStore>> {
     let profile_name = harw_home::active_profile_name(home);
@@ -557,18 +851,29 @@ pub fn open_global_fact_store(home: &Path) -> Option<Arc<FactStore>> {
 /// Stores übergibt — von `RuntimeAssemblyBuilder::build` für jeden Einstieg
 /// genutzt, damit kein Einstieg (Gateway, Web, Jobs, …) den globalen
 /// Gedächtnis-Recall verliert.
+///
+/// Bedient nur gewöhnliche Projekte. Ist `cwd` isoliert, gesperrt oder nicht
+/// auflösbar, sind beide `None` und nichts wird angelegt.
 #[must_use]
 pub fn open_fact_stores(
     home: &Path,
     cwd: &Path,
 ) -> (Option<Arc<FactStore>>, Option<Arc<FactStore>>) {
-    (open_project_fact_store(cwd), open_global_fact_store(home))
+    let Some(root) = ordinary_memories_dir(home, cwd) else {
+        return (None, None);
+    };
+    (
+        open_ordinary_project_facts(&root),
+        open_global_fact_store(home),
+    )
 }
 
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+    use crate::project_memory::fixture::{Reads, World, files, part_root};
     use harw_job_runtime::JobState;
+    use harw_memory::llm_extract::{DigestWriter, pending_sessions};
     use harw_session_store::JobListQuery;
 
     type TestError = Box<dyn std::error::Error>;
@@ -765,6 +1070,214 @@ mod sweep_tests {
         assert!(harw_ops::learning_job::is_learning_extract_kind(
             &page.jobs[0].job.kind
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_stores_open_nothing_in_an_isolated_folder() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        let before = files(&world.home)?;
+
+        let (project, global) = open_fact_stores(&world.home, &folder);
+        assert!(project.is_none() && global.is_none());
+        assert_eq!(files(&world.home)?, before);
+        assert!(!folder.join(".harw/memories").exists());
+        assert!(!world.profile_dir().join("memories").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_project_keeps_the_same_fact_roots_on_both_ways() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        let (project, global) = open_fact_stores(&world.home, &folder);
+        let legacy = project.ok_or("legacy project facts")?;
+        assert!(global.is_some());
+
+        let stores = open_session_fact_stores(&world.open(&folder)?);
+        let current = stores.project.ok_or("project facts")?;
+        let shared = stores.global.ok_or("profile facts")?;
+        assert!(stores.shared.is_none());
+        assert_eq!(
+            current.path_for("probe")?,
+            folder.join(".harw/memories/facts/probe.md")
+        );
+        assert_eq!(legacy.path_for("probe")?, current.path_for("probe")?);
+        assert_eq!(
+            shared.path_for("probe")?,
+            world.profile_dir().join("memories/facts/probe.md")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_never_gets_a_writable_profile_store() -> TestResult {
+        let world = World::new()?;
+        FactStore::open(world.profile_dir().join("memories"), FactScope::Global)?;
+        let general = Reads {
+            general: true,
+            ..Reads::default()
+        };
+        for (name, reads, readable) in
+            [("closed", Reads::default(), false), ("open", general, true)]
+        {
+            let (_, context) = world.isolated(name, reads)?;
+            let stores = open_session_fact_stores(&context);
+            assert!(stores.global.is_none());
+            assert_eq!(stores.shared.is_some(), readable);
+            assert_eq!(
+                stores.project.ok_or("part facts")?.path_for("probe")?,
+                part_root(&context)?.join("memories/facts/probe.md")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_opens_without_a_write_root() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        world.damage_registry()?;
+        let stores = open_session_fact_stores(&world.open(&folder)?);
+        assert!(stores.project.is_none() && stores.global.is_none() && stores.shared.is_none());
+        assert!(open_fact_stores(&world.home, &folder).0.is_none());
+        assert!(!folder.join(".harw").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_and_consolidation_stop_when_the_part_is_deleted() -> TestResult {
+        let world = World::new()?;
+        let (record, context) = world.isolated("garden", Reads::default())?;
+        let memories = context.project_home.memories_dir();
+        let capture = capture(&memories)?;
+        let observer = MemoryCaptureObserver::new(Arc::clone(&capture))
+            .with_digest(Some(DigestWriter::new(&memories)))
+            .with_home_context(Arc::clone(&context));
+        let hook = MemoryConsolidationHook::new(Arc::clone(&capture))
+            .with_home_context(Arc::clone(&context));
+        let first = SessionId::from_str("sess-1");
+        observer.on_user_message(&first, "Nutze immer nextest");
+        assert_eq!(pending_sessions(&memories), vec!["sess-1".to_owned()]);
+
+        world.delete(&record)?;
+        let before = files(&memories)?;
+        let second = SessionId::from_str("sess-2");
+        observer.on_user_message(&second, "Nutze immer nextest");
+        observer.on_assistant_message(&second, "Gut.");
+        hook.on_session_closed(&first);
+        assert_eq!(files(&memories)?, before);
+
+        let jobs = Arc::new(JobStore::new(&part_root(&context)?));
+        let settings = harw_config::MemorySection::default();
+        assert!(start_memory_jobs(&context, capture, Some(Arc::clone(&jobs)), &settings).is_none());
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_of_another_root_writes_nothing() -> TestResult {
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let foreign = world.folder("foreign/memories")?;
+        let observer = MemoryCaptureObserver::new(capture(&foreign)?)
+            .with_digest(Some(DigestWriter::new(&foreign)))
+            .with_home_context(context);
+        observer.on_user_message(&SessionId::from_str("sess-1"), "Nutze immer nextest");
+        assert!(pending_sessions(&foreign).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_jobs_of_an_isolated_project_need_the_ledger_of_its_part() -> TestResult {
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let capture = capture(&context.project_home.memories_dir())?;
+        let settings = harw_config::MemorySection::default();
+
+        let profile = Arc::new(JobStore::new(&world.profile_dir()));
+        let refused = start_memory_jobs(
+            &context,
+            Arc::clone(&capture),
+            Some(Arc::clone(&profile)),
+            &settings,
+        );
+        assert!(refused.is_none());
+        assert!(profile.list(&JobListQuery::default())?.jobs.is_empty());
+
+        let own = Arc::new(JobStore::new(&part_root(&context)?));
+        let handle = start_memory_jobs(&context, capture, Some(Arc::clone(&own)), &settings)
+            .ok_or("sweep thread must start")?;
+        handle.join().map_err(|_| "sweep thread panicked")?;
+        assert_eq!(own.list(&JobListQuery::default())?.jobs.len(), 1);
+        Ok(())
+    }
+
+    fn failed_call(observer: &MemoryCaptureObserver, session: &SessionId, text: &str) {
+        observer.on_tool_outcome(
+            session,
+            &ToolOutcome {
+                tool_name: "shell",
+                arguments: &serde_json::json!({ "command": text }),
+                status: ToolOutcomeStatus::Error,
+                output_text: text,
+            },
+        );
+    }
+
+    #[test]
+    fn a_reader_learns_into_the_area_of_its_source_only() -> TestResult {
+        for two in [false, true] {
+            let world = World::new()?;
+            let principal = World::principal()?;
+            let first = world.released("garden", &principal)?;
+            let second = world.released("cellar", &principal)?;
+            let mut sources = vec![&first];
+            if two {
+                sources.push(&second);
+            }
+            let folder = world.reader("shop", &principal, &sources)?;
+            let session = SessionId::from_str("sess-1");
+            world.start_chat(&session)?;
+            let reads = world.reads(&folder, &session)?;
+
+            let context = world.open(&folder)?;
+            let memories = context.project_home.memories_dir();
+            let capture = capture(&memories)?;
+            let observer = MemoryCaptureObserver::new(Arc::clone(&capture))
+                .with_digest(Some(DigestWriter::new(&memories)))
+                .with_home_context(Arc::clone(&context))
+                .with_released_reads(Some(Arc::clone(&reads)));
+            let hook = MemoryConsolidationHook::new(capture)
+                .with_home_context(context)
+                .with_released_reads(Some(Arc::clone(&reads)));
+            let mentions = |root: &Path, text: &str| -> TestResult<bool> {
+                Ok(files(root)?
+                    .iter()
+                    .any(|(_, content)| String::from_utf8_lossy(content).contains(text)))
+            };
+
+            failed_call(&observer, &session, "beforehand");
+            World::admit_all(&reads)?;
+            failed_call(&observer, &session, "afterwards");
+            observer.on_user_message(&session, "Nutze immer nextest");
+            assert!(pending_sessions(&memories).is_empty());
+            let area = reads.learning_area();
+            assert_eq!(area.is_none(), two);
+
+            hook.on_session_closed(&session);
+            assert!(mentions(&memories, "beforehand")?);
+            assert!(!mentions(&memories, "afterwards")?);
+            if let Some(area) = area {
+                assert!(mentions(&area, "afterwards")?);
+                assert!(!mentions(&area, "beforehand")?);
+            } else {
+                let parts = harw_home::project_parts_dir(&world.profile_dir());
+                assert!(!mentions(&parts, "afterwards")?);
+            }
+        }
         Ok(())
     }
 }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_wake_permanent_on">An, bis du es ausschaltest. Zustellung ohne Gewähr.</string>
+    <string name="dod_wake_permanent_consent">Knoten %1$s\n\nDie Hinweise bleiben an, bis du sie hier ausschaltest, der Knoten die Freigabe entzieht oder dieses Telefon seine Besitzerrolle verliert. Harw erneuert die Registrierung von selbst und fragt nicht noch einmal. Es gibt das Firebase-Token dieses Telefons an den Knoten und dessen eigenes DoD-Relay weiter. Google erhält Zustellmetadaten und einen zufälligen Hinweis außerhalb von Tor. Befunde und Rückfragen bleiben auf dem Knoten.\n\nHinweise können sich verspäten oder ausbleiben. Ein Tipp öffnet den Posteingang erst nach dem Entsperren und Prüfen der Freigabe. Solange du manuell getrennt bist, zeigt dieses Telefon keine Hinweise. Die Auswahl eines anderen Knotens beendet sie.</string>
+    <string name="dod_wake_permanent_once">Diese Zustimmung stammt aus einer älteren Version und endet nach 24 Stunden. Bestätige einmal neu, dann bleiben die Hinweise an, bis du sie ausschaltest.</string>
+    <string name="dod_wake_permanent_keep">Dauerhaft anlassen</string>
+    <string name="dod_wake_permanent_pending">Auf diesem Telefon aus. Der Knoten hat das Entfernen noch nicht bestätigt. Harw holt es bei der nächsten Verbindung nach.</string>
+    <string name="dod_wake_permanent_refused">Pausiert. Der Knoten lässt Hinweise gerade nicht zu. Harw prüft es von selbst erneut.</string>
+    <string name="dod_wake_permanent_ended">Der Knoten hat die Hinweise beendet. Schalte sie wieder ein, wenn du sie weiter möchtest.</string>
+</resources>

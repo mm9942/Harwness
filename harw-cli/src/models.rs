@@ -45,7 +45,9 @@ use harw_config::ConfigWriter;
 use harw_model_catalog::lifecycle::OffsetDateTime as Timestamp;
 use harw_provider_http::discovery::{self, DiscoveredModel};
 
-use crate::cli::{GlobalArgs, ImageModelAction, InternalAction, ModelsAction, OnOff, RoleModelAction};
+use crate::cli::{
+    GlobalArgs, ImageModelAction, InternalAction, ModelsAction, OnOff, RoleModelAction,
+};
 
 /// Monotoner Zähler für kollisionsfreie Temp-Dateinamen innerhalb dieses
 /// Prozesses (Uniqueness kommt letztlich von `create_new`).
@@ -94,7 +96,9 @@ pub enum ModelsError {
     ProviderDisabled {
         provider: String,
     },
-    ProfileOperation { reason: String },
+    ProfileOperation {
+        reason: String,
+    },
 }
 
 impl fmt::Display for ModelsError {
@@ -177,8 +181,9 @@ pub fn run(global: &GlobalArgs, action: Option<ModelsAction>) -> Result<(), Stri
     let action = match action {
         Some(ModelsAction::Roles { action }) => return run_role_model(global, action),
         Some(ModelsAction::Image { action }) => return run_image_model(global, action),
-        Some(ModelsAction::Catalog { refresh }) =>
-            return crate::lifecycle::catalog(global.home.clone(), refresh),
+        Some(ModelsAction::Catalog { refresh }) => {
+            return crate::lifecycle::catalog(global.home.clone(), refresh);
+        }
         legacy => legacy,
     };
     let home = crate::home::resolve_home(global.home.clone())?;
@@ -187,10 +192,15 @@ pub fn run(global: &GlobalArgs, action: Option<ModelsAction>) -> Result<(), Stri
 }
 
 fn model_token(value: String) -> Result<String, String> {
-    if value.is_empty() || value.len() > 512
-        || value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    if value.is_empty()
+        || value.len() > 512
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
     {
-        return Err("Modell-, Rollen- und Effort-Werte müssen einzelne gültige Argumente sein.".into());
+        return Err(
+            "Modell-, Rollen- und Effort-Werte müssen einzelne gültige Argumente sein.".into(),
+        );
     }
     Ok(value)
 }
@@ -198,9 +208,15 @@ fn model_token(value: String) -> Result<String, String> {
 fn run_role_model(global: &GlobalArgs, action: Option<RoleModelAction>) -> Result<(), String> {
     let (args, writes) = match action.unwrap_or(RoleModelAction::Show) {
         RoleModelAction::Show => (vec!["profile".into()], false),
-        RoleModelAction::Set { role, target, effort } => {
+        RoleModelAction::Set {
+            role,
+            target,
+            effort,
+        } => {
             let mut args = vec!["set".into(), model_token(role)?, model_token(target)?];
-            if let Some(effort) = effort { args.push(model_token(effort)?); }
+            if let Some(effort) = effort {
+                args.push(model_token(effort)?);
+            }
             (args, true)
         }
         RoleModelAction::Reset { role } => (vec!["reset".into(), model_token(role)?], true),
@@ -214,28 +230,50 @@ fn run_image_model(global: &GlobalArgs, action: Option<ImageModelAction>) -> Res
         // The explicit Set grammar cannot accidentally turn a model named
         // "show" or "reset" into a different operation.
         ImageModelAction::Set { target } => (
-            vec!["set".into(), "image-understanding".into(), model_token(target)?], true,
+            vec![
+                "set".into(),
+                "image-understanding".into(),
+                model_token(target)?,
+            ],
+            true,
         ),
         ImageModelAction::Reset => (vec!["image".into(), "reset".into()], true),
     };
     run_profile_model_operation(global, args, writes)
 }
 
-fn run_profile_model_operation(global: &GlobalArgs, args: Vec<String>, writes: bool) -> Result<(), String> {
+fn run_profile_model_operation(
+    global: &GlobalArgs,
+    args: Vec<String>,
+    writes: bool,
+) -> Result<(), String> {
     let cwd = crate::jobs_cmd::working_dir(global)?;
     let output = crate::op_bridge::run_operation(
-        crate::op_bridge::OpTarget { home: global.home.clone(), cwd: &cwd },
+        crate::op_bridge::OpTarget {
+            home: global.home.clone(),
+            cwd: &cwd,
+        },
         "/models",
         args,
     )?;
     // A TUI can continue with a live-only change; an isolated CLI command
     // must not signal success to scripts unless persistence was confirmed.
-    if writes && output.data.as_ref().and_then(|data| data.get("persisted"))
-        .and_then(serde_json::Value::as_bool) != Some(true)
+    if writes
+        && output
+            .data
+            .as_ref()
+            .and_then(|data| data.get("persisted"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
     {
-        let note = output.data.as_ref().and_then(|data| data.get("note"))
+        let note = output
+            .data
+            .as_ref()
+            .and_then(|data| data.get("note"))
             .and_then(serde_json::Value::as_str);
-        return Err(note.unwrap_or("Modellwahl konnte nicht als gespeichert bestätigt werden.").to_owned());
+        return Err(note
+            .unwrap_or("Modellwahl konnte nicht als gespeichert bestätigt werden.")
+            .to_owned());
     }
     crate::output::Printer::new(global.output()).op_output(&output)
 }
@@ -263,9 +301,11 @@ fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError>
         }
         // The local command bridge requires the original profile/cwd/output
         // context; never stand it up through the legacy discovery path.
-        Some(ModelsAction::Roles { .. } | ModelsAction::Image { .. }) => Err(ModelsError::ProfileOperation {
-            reason: "Profil-Modellwahl muss über die lokale Befehlsbrücke laufen.".into(),
-        }),
+        Some(ModelsAction::Roles { .. } | ModelsAction::Image { .. }) => {
+            Err(ModelsError::ProfileOperation {
+                reason: "Profil-Modellwahl muss über die lokale Befehlsbrücke laufen.".into(),
+            })
+        }
         // [`run`] fängt den Katalog vorher ab; dieser Zweig hält nur das
         // `match` vollständig.
         Some(ModelsAction::Catalog { refresh }) => {
@@ -616,10 +656,11 @@ fn sync_provider_model_list(
         .join("providers")
         .join(format!("{provider_name}.toml"));
     let document = open_document(&path)?;
+    let source = document.to_string();
     let provider: harw_config::ProviderToml =
-        toml::from_str(&document.to_string()).map_err(|error| ModelsError::Toml {
+        toml::from_str(&source).map_err(|error| ModelsError::Toml {
             path: path.clone(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
         })?;
     let live = discovered
         .iter()
@@ -706,10 +747,11 @@ fn add_catalog_fallback_models(profile: &Path, provider_name: &str) -> Result<()
 
     let path = provider_path(profile, provider_name);
     let document = open_document(&path)?;
+    let source = document.to_string();
     let provider: harw_config::ProviderToml =
-        toml::from_str(&document.to_string()).map_err(|error| ModelsError::Toml {
+        toml::from_str(&source).map_err(|error| ModelsError::Toml {
             path: path.clone(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
         })?;
     if has_placeholder_base_url(&provider.base_url) {
         return Ok(());
@@ -1310,7 +1352,7 @@ fn open_document(path: &Path) -> Result<toml_edit::DocumentMut, ModelsError> {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| ModelsError::Toml {
             path: path.to_path_buf(),
-            reason: error.to_string(),
+            reason: harw_config::ConfigError::toml_reason(&content, error.span(), error.message()),
         })
 }
 

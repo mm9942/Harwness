@@ -21,10 +21,12 @@ use harw_fsutil::{
     ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
     write_atomic_with_outcome,
 };
-use zeroize::Zeroizing;
 use harw_types::cancel::{CancelReason, CancelToken};
+use zeroize::Zeroizing;
 
-use crate::private_library::{AuthenticatedLibraryKeys, LibraryError, LibraryScope, PrivateLibraryStore};
+use crate::private_library::{
+    AuthenticatedLibraryKeys, LibraryError, LibraryScope, PrivateLibraryStore,
+};
 
 const DIR: &str = "private-library-v1";
 const MANIFEST: &str = "purpose-keys-v1.cgr";
@@ -44,7 +46,9 @@ pub(crate) struct LibraryAuthority {
 
 impl LibraryAuthority {
     pub(crate) fn new(
-        profile: [u8; 32], vault: [u8; 16], generation: u64,
+        profile: [u8; 32],
+        vault: [u8; 16],
+        generation: u64,
         recipient_root: Zeroizing<[u8; 32]>,
         manifest_recipient: Zeroizing<[u8; 32]>,
         manifest_mac: Zeroizing<[u8; 32]>,
@@ -72,7 +76,8 @@ impl LibraryAuthority {
     }
 
     fn create_manifest(&self) -> Result<(Vec<u8>, AuthenticatedLibraryKeys), LibraryError> {
-        let (signing, verifying) = MlDsa65Impl::keypair(&mut OsRng).map_err(|_| LibraryError::Crypto)?;
+        let (signing, verifying) =
+            MlDsa65Impl::keypair(&mut OsRng).map_err(|_| LibraryError::Crypto)?;
         if signing.as_bytes().len() != SEED_BYTES || verifying.as_bytes().len() != VERIFIER_BYTES {
             return Err(LibraryError::Crypto);
         }
@@ -83,11 +88,22 @@ impl LibraryAuthority {
         body.extend_from_slice(verifying.as_bytes());
         let recipient = derive_recipient_key_pair(SUITE.kem(), &self.manifest_recipient[..])
             .map_err(|_| LibraryError::Crypto)?;
-        let encrypted = HpkeEnvelope::seal(SUITE, recipient.public_key(), INFO, &self.manifest_aad, &body)
-            .map_err(|_| LibraryError::Crypto)?.try_to_bytes().map_err(|_| LibraryError::Crypto)?;
+        let encrypted = HpkeEnvelope::seal(
+            SUITE,
+            recipient.public_key(),
+            INFO,
+            &self.manifest_aad,
+            &body,
+        )
+        .map_err(|_| LibraryError::Crypto)?
+        .try_to_bytes()
+        .map_err(|_| LibraryError::Crypto)?;
         let tag = self.manifest_tag(&encrypted);
         let keys = AuthenticatedLibraryKeys::from_owner(
-            self.scope, &self.recipient_root, seed, verifying.as_bytes().to_vec(),
+            self.scope,
+            &self.recipient_root,
+            seed,
+            verifying.as_bytes().to_vec(),
         )?;
         Ok(([tag.as_bytes().as_slice(), &encrypted].concat(), keys))
     }
@@ -95,25 +111,37 @@ impl LibraryAuthority {
     fn open_manifest(&self, bytes: &[u8]) -> Result<AuthenticatedLibraryKeys, LibraryError> {
         let (expected, encrypted) = bytes.split_at_checked(32).ok_or(LibraryError::Corrupt)?;
         let expected = <[u8; 32]>::try_from(expected).map_err(|_| LibraryError::Corrupt)?;
-        if self.manifest_tag(encrypted) != expected { return Err(LibraryError::Corrupt); }
+        if self.manifest_tag(encrypted) != expected {
+            return Err(LibraryError::Corrupt);
+        }
         let envelope = HpkeEnvelope::from_bytes(encrypted).map_err(|_| LibraryError::Corrupt)?;
-        if envelope.suite() != SUITE { return Err(LibraryError::Corrupt); }
+        if envelope.suite() != SUITE {
+            return Err(LibraryError::Corrupt);
+        }
         let recipient = derive_recipient_key_pair(SUITE.kem(), &self.manifest_recipient[..])
             .map_err(|_| LibraryError::Crypto)?;
-        let plain = envelope.open_zeroizing(recipient.private_key(), INFO, &self.manifest_aad)
+        let plain = envelope
+            .open_zeroizing(recipient.private_key(), INFO, &self.manifest_aad)
             .map_err(|_| LibraryError::Corrupt)?;
-        if plain.len() != SEED_BYTES + VERIFIER_BYTES { return Err(LibraryError::Corrupt); }
+        if plain.len() != SEED_BYTES + VERIFIER_BYTES {
+            return Err(LibraryError::Corrupt);
+        }
         let mut seed = Zeroizing::new([0; 32]);
         seed.copy_from_slice(&plain[..SEED_BYTES]);
         AuthenticatedLibraryKeys::from_owner(
-            self.scope, &self.recipient_root, seed, plain[SEED_BYTES..].to_vec(),
+            self.scope,
+            &self.recipient_root,
+            seed,
+            plain[SEED_BYTES..].to_vec(),
         )
     }
 }
 
 fn private_dir(dir: File) -> Result<File, LibraryError> {
     ensure_owned_directory(&dir)?;
-    if dir.metadata()?.mode() & 0o077 != 0 { return Err(LibraryError::BadScope); }
+    if dir.metadata()?.mode() & 0o077 != 0 {
+        return Err(LibraryError::BadScope);
+    }
     Ok(dir)
 }
 
@@ -138,35 +166,56 @@ impl PrivateLibraryOwner {
     pub(crate) fn new(pin_dir: PathBuf, authority: LibraryAuthority) -> Result<Self, LibraryError> {
         let pin_fd = private_dir(File::from(open_dir_nofollow(&pin_dir)?))?;
         Ok(Self {
-            pin_dir, pin_fd, active: AtomicBool::new(true), opening: Mutex::new(()),
+            pin_dir,
+            pin_fd,
+            active: AtomicBool::new(true),
+            opening: Mutex::new(()),
             caption: Mutex::new(None),
-            state: Mutex::new(OwnerState { authority: Some(Arc::new(authority)), opened: None }),
+            state: Mutex::new(OwnerState {
+                authority: Some(Arc::new(authority)),
+                opened: None,
+            }),
         })
     }
 
-    pub(crate) fn active(&self) -> bool { self.active.load(Ordering::Acquire) }
+    pub(crate) fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
 
     pub(crate) fn revoke(&self) {
         self.active.store(false, Ordering::Release);
-        if let Some(job) = self.caption.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        if let Some(job) = self
+            .caption
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             job.cancel(CancelReason::LeaseLost);
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(store) = state.opened.take() { store.revoke(); }
+        if let Some(store) = state.opened.take() {
+            store.revoke();
+        }
         state.authority = None;
     }
 
     pub(crate) fn begin_caption(&self) -> Result<LibraryCaptionJob<'_>, LibraryError> {
         let mut live = self.caption.lock().map_err(|_| LibraryError::Locked)?;
         self.require_active()?;
-        if live.is_some() { return Err(LibraryError::Busy); }
+        if live.is_some() {
+            return Err(LibraryError::Busy);
+        }
         let token = CancelToken::new();
         *live = Some(token.clone());
         Ok(LibraryCaptionJob { owner: self, token })
     }
 
     fn require_active(&self) -> Result<(), LibraryError> {
-        if self.active() { Ok(()) } else { Err(LibraryError::Locked) }
+        if self.active() {
+            Ok(())
+        } else {
+            Err(LibraryError::Locked)
+        }
     }
 
     fn pinned_path(&self) -> Result<(), LibraryError> {
@@ -192,7 +241,9 @@ impl PrivateLibraryOwner {
         let path = self.pin_dir.join(DIR);
         let named = private_dir(File::from(open_dir_nofollow(&path)?))?.metadata()?;
         let pinned = opened.metadata()?;
-        if (named.dev(), named.ino()) != (pinned.dev(), pinned.ino()) { return Err(LibraryError::BadScope); }
+        if (named.dev(), named.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(LibraryError::BadScope);
+        }
         Ok(path)
     }
 
@@ -202,48 +253,83 @@ impl PrivateLibraryOwner {
         let authority = {
             let state = self.state.lock().map_err(|_| LibraryError::Locked)?;
             self.require_active()?;
-            if let Some(store) = &state.opened { return Ok(Some(Arc::clone(store))); }
+            if let Some(store) = &state.opened {
+                return Ok(Some(Arc::clone(store)));
+            }
             state.authority.clone().ok_or(LibraryError::Locked)?
         };
-        let Some(directory) = self.directory()? else { return Ok(None) };
+        let Some(directory) = self.directory()? else {
+            return Ok(None);
+        };
         let path = self.verify_named_directory(&directory)?;
-        let file = open_beneath(directory.as_fd(), Path::new(MANIFEST), OpenMode::read_only())?;
+        let file = open_beneath(
+            directory.as_fd(),
+            Path::new(MANIFEST),
+            OpenMode::read_only(),
+        )?;
         ensure_private_regular(&file)?;
         let metadata = file.metadata()?;
         let size = usize::try_from(metadata.len()).map_err(|_| LibraryError::Corrupt)?;
-        if metadata.nlink() != 1 || !(33..=MANIFEST_LIMIT).contains(&size) { return Err(LibraryError::Corrupt); }
+        if metadata.nlink() != 1 || !(33..=MANIFEST_LIMIT).contains(&size) {
+            return Err(LibraryError::Corrupt);
+        }
         let mut bytes = Vec::with_capacity(size);
-        file.take(MANIFEST_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() != size { return Err(LibraryError::Corrupt); }
+        file.take(MANIFEST_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() != size {
+            return Err(LibraryError::Corrupt);
+        }
         let keys = authority.open_manifest(&bytes)?;
-        self.publish(PrivateLibraryStore::open(path, keys)?).map(Some)
+        self.publish(PrivateLibraryStore::open(path, keys)?)
+            .map(Some)
     }
 
     pub(crate) fn provision(&self) -> Result<Arc<PrivateLibraryStore>, LibraryError> {
         self.require_active()?;
         let _guard = self.opening.try_lock().map_err(|_| LibraryError::Busy)?;
-        let authority = self.state.lock().map_err(|_| LibraryError::Locked)?
-            .authority.clone().ok_or(LibraryError::Locked)?;
+        let authority = self
+            .state
+            .lock()
+            .map_err(|_| LibraryError::Locked)?
+            .authority
+            .clone()
+            .ok_or(LibraryError::Locked)?;
         // A pre-existing, partially committed, or unrecognised directory is
         // recovery only. Never turn an open error into another creation.
-        if self.directory()?.is_some() { return Err(LibraryError::Conflict); }
+        if self.directory()?.is_some() {
+            return Err(LibraryError::Conflict);
+        }
         let (wire, keys) = authority.create_manifest()?;
         self.pinned_path()?;
         self.require_active()?;
-        if !mkdir_at(self.pin_fd.as_fd(), Path::new(DIR), 0o700)? { return Err(LibraryError::Conflict); }
-        self.pin_fd.sync_all().map_err(|_| LibraryError::UncertainCommit)?;
+        if !mkdir_at(self.pin_fd.as_fd(), Path::new(DIR), 0o700)? {
+            return Err(LibraryError::Conflict);
+        }
+        self.pin_fd
+            .sync_all()
+            .map_err(|_| LibraryError::UncertainCommit)?;
         let directory = self.directory()?.ok_or(LibraryError::UncertainCommit)?;
         let path = self.verify_named_directory(&directory)?;
-        self.require_active().map_err(|_| LibraryError::UncertainCommit)?;
-        match write_atomic_with_outcome(&path.join(MANIFEST), &wire, AtomicWriteOptions::private())? {
-            AtomicWriteOutcome::Committed => directory.sync_all().map_err(|_| LibraryError::UncertainCommit)?,
-            AtomicWriteOutcome::DurabilityUncertain(_) => return Err(LibraryError::UncertainCommit),
+        self.require_active()
+            .map_err(|_| LibraryError::UncertainCommit)?;
+        match write_atomic_with_outcome(&path.join(MANIFEST), &wire, AtomicWriteOptions::private())?
+        {
+            AtomicWriteOutcome::Committed => directory
+                .sync_all()
+                .map_err(|_| LibraryError::UncertainCommit)?,
+            AtomicWriteOutcome::DurabilityUncertain(_) => {
+                return Err(LibraryError::UncertainCommit);
+            }
         }
-        self.require_active().map_err(|_| LibraryError::UncertainCommit)?;
+        self.require_active()
+            .map_err(|_| LibraryError::UncertainCommit)?;
         self.publish(PrivateLibraryStore::provision_new(path, keys)?)
     }
 
-    fn publish(&self, store: PrivateLibraryStore) -> Result<Arc<PrivateLibraryStore>, LibraryError> {
+    fn publish(
+        &self,
+        store: PrivateLibraryStore,
+    ) -> Result<Arc<PrivateLibraryStore>, LibraryError> {
         let mut state = self.state.lock().map_err(|_| LibraryError::Locked)?;
         if !self.active() {
             store.revoke();
@@ -256,9 +342,10 @@ impl PrivateLibraryOwner {
 }
 
 impl Drop for PrivateLibraryOwner {
-    fn drop(&mut self) { self.revoke(); }
+    fn drop(&mut self) {
+        self.revoke();
+    }
 }
-
 
 pub(crate) struct LibraryCaptionJob<'a> {
     owner: &'a PrivateLibraryOwner,
@@ -266,11 +353,17 @@ pub(crate) struct LibraryCaptionJob<'a> {
 }
 
 impl LibraryCaptionJob<'_> {
-    pub(crate) fn token(&self) -> &CancelToken { &self.token }
+    pub(crate) fn token(&self) -> &CancelToken {
+        &self.token
+    }
 }
 
 impl Drop for LibraryCaptionJob<'_> {
     fn drop(&mut self) {
-        self.owner.caption.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.owner
+            .caption
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }

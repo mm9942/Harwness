@@ -61,15 +61,17 @@ async fn cloud_enrollments_list(
             "device registry is unreadable, invalid, or exceeds the read limit".into(),
         )
     })?;
+    let active = scan.records.len();
     let mut matching = scan
-        .records
-        .iter()
-        .filter(|record| tenant.is_none_or(|tenant| &record.tenant == tenant));
+        .known()
+        .enumerate()
+        .map(|(row, record)| (row >= active, record))
+        .filter(|(_, record)| tenant.is_none_or(|tenant| &record.tenant == tenant));
     let mut entries = Vec::new();
     let mut lines = Vec::new();
     let mut text_bytes = 0usize;
     let mut text_full = false;
-    for record in matching.by_ref().take(MAX_ROWS) {
+    for (role_ended, record) in matching.by_ref().take(MAX_ROWS) {
         let label_truncated = record.label.chars().nth(MAX_LABEL_CHARS).is_some();
         let mut label: String = record
             .label
@@ -82,7 +84,11 @@ async fn cloud_enrollments_list(
         }
         let tier = serde_json::to_value(record.tier)
             .map_err(|_| OpError::Execution("invalid device tier".into()))?;
-        let status = if record.revoked { "revoked" } else { "active" };
+        let status = match (record.revoked, role_ended) {
+            (true, _) => "revoked",
+            (false, true) => "ended",
+            (false, false) => "active",
+        };
         let line = format!(
             "{} | {} | tenant={} | {} | {status} | approval={} | {label}",
             record.device.as_str(),

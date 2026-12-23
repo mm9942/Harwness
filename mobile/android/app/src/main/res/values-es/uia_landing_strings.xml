@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_mode_persistent">Permanente</string>
+    <string name="uia_mode_persistent_detail">Asistente permanente en el servidor</string>
+    <string name="uia_mode_private_local">Privado local</string>
+    <string name="uia_mode_private_local_detail">Asistente privado en este teléfono. El modelo elegido puede ejecutarse en un proveedor.</string>
+    <string name="uia_mode_private_cloud">Privado en la nube</string>
+    <string name="uia_mode_private_cloud_detail">Asistente privado en el servidor, separado de la sala compartida. El servidor procesa el contenido.</string>
+    <string name="uia_mode_shared">Compartido</string>
+    <string name="uia_mode_shared_detail">Asistente compartido en el servidor para dispositivos aprobados</string>
+    <string name="uia_landing_connecting">Conectando con tu asistente en el servidor…</string>
+    <string name="uia_landing_offline">El servidor está sin conexión. Tu asistente sigue seleccionado.</string>
+    <string name="uia_landing_withdrawn">Este teléfono ya no tiene acceso al servidor. Conecta un servidor o elige otro asistente.</string>
+    <string name="uia_landing_choose">No hay ningún asistente utilizable elegido para el inicio. ¿Dónde debe ejecutarse?</string>
+    <string name="uia_landing_choose_server">Elegir en el servidor</string>
+    <string name="uia_landing_choose_phone">Elegir en este teléfono</string>
+    <string name="uia_landing_sessions">Mostrar sesiones</string>
+    <string name="uia_landing_private">Chats privados en este teléfono</string>
+    <string name="uia_landing_connection">Ajustes de conexión</string>
+    <string name="uia_landing_start_home">Empezar siempre con la vista general</string>
+    <string name="uia_landing_setting_title">Al iniciar la app</string>
+    <string name="uia_landing_setting_detail">Abre el chat del asistente elegido aquí. Los enlaces y las notificaciones tienen prioridad. Ningún otro asistente lo sustituye.</string>
+    <string name="uia_landing_setting_server">En el servidor</string>
+    <string name="uia_landing_setting_phone">En este teléfono</string>
+    <string name="uia_landing_setting_home">Vista general</string>
+    <string name="uia_landing_first_run_title">Asistente personal</string>
+    <string name="uia_landing_first_run_detail">Conecta un servidor, mira sus asistentes y elige uno. Después la app se abre en su chat.</string>
+    <string name="uia_landing_first_run_action">Configurar el asistente</string>
+</resources>

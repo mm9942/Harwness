@@ -19,7 +19,8 @@
 //! |---|---|
 //! | `[tools]` (`[tool_surface]`) | [`ToolSurface`] |
 //! | `[spawn]` (`[spawn_contract]`), `[spawn.budget]` | [`SpawnContract`], [`Budget`] |
-//! | `[delegation]` | [`SpawnContract::delegation_targets`] |
+//! | `[delegation]` | [`SpawnContract::delegation_targets`], [`SpawnContract::pass_on_tools`] |
+//! | `[selection]` | [`Selection`] |
 //! | `[job]` (`[job_template]`) | [`Job`] |
 //! | `[lifecycle]` (`[lifecycle_machine]`) | [`Lifecycle`] |
 //! | `[context]` (`[context_program]`) | [`ContextProgram`] (with the bound program) |
@@ -49,19 +50,20 @@ use time::OffsetDateTime;
 
 use crate::bind::{BoundContextProgram, CONTEXT_PROGRAM_KEY, ContextProgramLibrary};
 use crate::diagnostics::{
-    Diagnostic, DiagnosticCode, Diagnostics, Severity, SourceFile, SourceIndex, codes, parse_source,
+    Diagnostic, DiagnosticCode, Diagnostics, Severity, SourceFile, SourceIndex, codes,
 };
 use crate::error::DslError;
 use crate::ids::DefinitionId;
 use crate::ir_v2::{
-    AGENT_IR_SCHEMA, AgentIr, Authority, Binary, Budget, ChildExecution, ContextProgram,
-    ContextSection, Effort, FilesystemPermissions, Instructions, Interface, Job, Lifecycle, Limits,
-    ModelRef, Models, NetworkMode, NetworkPermissions, Permissions, Research, ReturnContract,
-    ReturnPipeline, ReturnValidator, SkillEntry, Skills, SpawnContract, SpawnPermissions,
-    ToolSurface, Trace, TraceStep, Verification, WORKSPACE_WRITE_PATH, Work, WorkDriverSpec,
+    AGENT_IR_SCHEMA, ANY_CHILD_ORCHESTRATOR, AgentIr, Authority, Binary, Budget, ChildExecution,
+    ContextProgram, ContextSection, Effort, FilesystemPermissions, Instructions, Interface, Job,
+    Lifecycle, Limits, ModelRef, Models, NetworkMode, NetworkPermissions, Permissions, Research,
+    ReturnContract, ReturnPipeline, ReturnValidator, Selection, SkillEntry, Skills, SpawnContract,
+    SpawnPermissions, ToolSurface, Trace, TraceStep, Verification, WORKSPACE_WRITE_PATH, Work,
+    WorkDriverSpec, admits_any_child_orchestrator,
 };
 use crate::raw::RawAgentDefinition;
-use crate::resolve::resolve_definition;
+use crate::resolve::{merged_rest, resolve_definition};
 use crate::resolved::ResolvedAgentDefinition;
 use crate::roles::{AgentRoleId, can_spawn};
 use crate::skills::{SKILLS_CONFIG_KEY, skills_from_config_strict};
@@ -80,6 +82,7 @@ pub const LOWERED_TABLES: &[&str] = &[
     "spawn",
     "spawn_contract",
     "delegation",
+    "selection",
     "job",
     "job_template",
     "lifecycle",
@@ -320,7 +323,10 @@ pub fn diagnostic_for_error(
     target: &DefinitionId,
 ) -> Diagnostic {
     let owner = match error {
-        DslError::SchemaMismatch { of, .. } | DslError::InvalidSkill { of, .. } => of.to_string(),
+        DslError::SchemaMismatch { of, .. }
+        | DslError::InvalidSkill { of, .. }
+        | DslError::InvalidPersona { of, .. }
+        | DslError::InvalidSelectionSource { of, .. } => of.to_string(),
         _ => target.to_string(),
     };
     let index = SourceIndex::new(files, Some(owner.as_str()));
@@ -335,7 +341,7 @@ pub fn diagnostic_for_error(
 /// Parses, resolves and lowers `target_id` from `sources.files`.
 ///
 /// # Description
-/// Every file is parsed with [`parse_source`] (syntax and structure errors
+/// Every file is parsed with [`crate::diagnostics::parse_source`] (syntax and structure errors
 /// with spans), all files form the layer stack for
 /// [`resolve_definition`] (errors mapped by [`diagnostic_for_error`]), and
 /// the result is lowered by [`lower_v2`]. `now` stamps the resolution trace.
@@ -347,22 +353,66 @@ pub fn compile_agent(
     sources: &LowerSources<'_>,
     now: OffsetDateTime,
 ) -> Result<AgentIr, Diagnostics> {
-    let mut diagnostics = Diagnostics::new();
-    let mut layers: Vec<(crate::layers::DefinitionLayer, RawAgentDefinition)> =
-        Vec::with_capacity(sources.files.len());
-    for file in sources.files {
-        match parse_source(file) {
-            Ok(raw) => layers.push((file.layer, raw)),
-            Err(errors) => diagnostics.extend(errors),
+    ParsedAgentSources::parse(*sources)?.compile(target_id, now)
+}
+
+/// An immutable source set parsed once for a batch of target definitions.
+///
+/// Each target still resolves its own layers, context bindings and trace timestamp.
+/// This borrows the exact source files and loaders for the duration of the batch.
+pub struct ParsedAgentSources<'a> {
+    sources: LowerSources<'a>,
+    layers: Vec<(crate::layers::DefinitionLayer, RawAgentDefinition)>,
+    declared_ids: Vec<Option<String>>,
+}
+
+impl<'a> ParsedAgentSources<'a> {
+    /// Parse all files and retain their original order for diagnostics.
+    ///
+    /// # Errors
+    /// Reports syntax and structure errors from every malformed file.
+    pub fn parse(sources: LowerSources<'a>) -> Result<Self, Diagnostics> {
+        let mut diagnostics = Diagnostics::new();
+        let mut layers = Vec::with_capacity(sources.files.len());
+        let mut declared_ids = Vec::with_capacity(sources.files.len());
+        for file in sources.files {
+            match crate::diagnostics::parse_source_with_id(file) {
+                Ok((raw, id)) => {
+                    layers.push((file.layer, raw));
+                    declared_ids.push(id);
+                }
+                Err(errors) => diagnostics.extend(errors),
+            }
         }
+        if diagnostics.has_errors() {
+            return Err(diagnostics);
+        }
+        Ok(Self {
+            sources,
+            layers,
+            declared_ids,
+        })
     }
-    if diagnostics.has_errors() {
-        return Err(diagnostics);
+
+    /// Definition IDs in the original source file order, including layer overrides.
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = &DefinitionId> {
+        self.layers.iter().map(|(_, raw)| &raw.id)
     }
-    let resolved = resolve_definition(target_id, &layers, now).map_err(|error| {
-        Diagnostics::from(diagnostic_for_error(&error, sources.files, target_id))
-    })?;
-    lower_v2(&resolved, sources)
+
+    /// Resolve and lower one target against the parsed source set.
+    ///
+    /// # Errors
+    /// Reports resolver or lowering errors for this target.
+    pub fn compile(
+        &self,
+        target_id: &DefinitionId,
+        now: OffsetDateTime,
+    ) -> Result<AgentIr, Diagnostics> {
+        let resolved = resolve_definition(target_id, &self.layers, now).map_err(|error| {
+            Diagnostics::from(diagnostic_for_error(&error, self.sources.files, target_id))
+        })?;
+        lower_v2_indexed(&resolved, &self.sources, Some(&self.declared_ids))
+    }
 }
 
 /// Lowering context: span index plus collected diagnostics.
@@ -715,6 +765,9 @@ fn own_tables(target_files: &[&SourceFile]) -> toml::Table {
 /// override the lowest one). Arrays are merged, not replaced, and are
 /// skipped; `[authority]` has its own monotonicity rules; a patched table
 /// and a `[context]` whose program the binding already read are skipped.
+/// `delegation.targets`, `delegation.pass_on_tools` and
+/// `child_orchestrators` are left out of the comparison ([`merged_rest`]):
+/// an own statement replaces the inherited one.
 fn report_shadowed_tables(
     cx: &mut Cx<'_>,
     target_files: &[&SourceFile],
@@ -737,9 +790,14 @@ fn report_shadowed_tables(
         if key == "context" && program_bound {
             continue;
         }
+        let own_rest = merged_rest(key, own_value);
+        let is_empty = |value: &toml::Value| value.as_table().is_some_and(toml::Table::is_empty);
+        if is_empty(&own_rest) && !is_empty(own_value) {
+            continue;
+        }
         let shadowed = resolved_config
             .get(key)
-            .is_some_and(|resolved_value| resolved_value != own_value);
+            .is_some_and(|resolved_value| merged_rest(key, resolved_value) != own_rest);
         if shadowed {
             cx.report(
                 &codes::RESOLVE_SHADOWED_TABLE,
@@ -858,6 +916,27 @@ fn classify_top_level(cx: &mut Cx<'_>, config: &toml::Table) {
     }
 }
 
+/// Reports invalid names and duplicates in the tool list at `path`.
+fn check_tool_list(cx: &mut Cx<'_>, tools: &[String], path: &str) {
+    let mut seen = BTreeSet::new();
+    for (index, tool) in tools.iter().enumerate() {
+        let item = format!("{path}[{index}]");
+        if !valid_label(tool) {
+            cx.report(
+                &codes::TOOL_INVALID_NAME,
+                &item,
+                format!("invalid tool name `{tool}`"),
+            );
+        } else if !seen.insert(tool.as_str()) {
+            cx.report(
+                &codes::TOOL_DUPLICATE,
+                &item,
+                format!("tool `{tool}` is listed twice in `{path}`"),
+            );
+        }
+    }
+}
+
 fn lower_tools(cx: &mut Cx<'_>, config: &toml::Table) -> ToolSurface {
     let Some((table, name)) = cx.section(config, &["tools", "tool_surface"]) else {
         return ToolSurface::default();
@@ -865,25 +944,8 @@ fn lower_tools(cx: &mut Cx<'_>, config: &toml::Table) -> ToolSurface {
     cx.check_keys(table, name, &["admitted", "forbidden"]);
     let admitted = cx.opt_strings(table, name, "admitted").unwrap_or_default();
     let forbidden = cx.opt_strings(table, name, "forbidden").unwrap_or_default();
-    for (list, key) in [(&admitted, "admitted"), (&forbidden, "forbidden")] {
-        let mut seen = BTreeSet::new();
-        for (index, tool) in list.iter().enumerate() {
-            let path = format!("{name}.{key}[{index}]");
-            if !valid_label(tool) {
-                cx.report(
-                    &codes::TOOL_INVALID_NAME,
-                    &path,
-                    format!("invalid tool name `{tool}`"),
-                );
-            } else if !seen.insert(tool.as_str()) {
-                cx.report(
-                    &codes::TOOL_DUPLICATE,
-                    &path,
-                    format!("tool `{tool}` is listed twice in `{name}.{key}`"),
-                );
-            }
-        }
-    }
+    check_tool_list(cx, &admitted, &join(name, "admitted"));
+    check_tool_list(cx, &forbidden, &join(name, "forbidden"));
     for (index, tool) in admitted.iter().enumerate() {
         if forbidden.contains(tool) {
             cx.report(
@@ -899,10 +961,90 @@ fn lower_tools(cx: &mut Cx<'_>, config: &toml::Table) -> ToolSurface {
     }
 }
 
-fn lower_delegation(cx: &mut Cx<'_>, config: &toml::Table) -> Option<Vec<String>> {
-    let (table, name) = cx.section(config, &["delegation"])?;
-    cx.check_keys(table, name, &["targets"]);
-    cx.opt_strings(table, name, "targets")
+/// Lowers `[delegation]` to the named targets and the pass-on tools.
+///
+/// A tool may be both in `tools.forbidden` and in `pass_on_tools`:
+/// `forbidden` governs only the agent's own calls.
+fn lower_delegation(cx: &mut Cx<'_>, config: &toml::Table) -> (Option<Vec<String>>, Vec<String>) {
+    let Some((table, name)) = cx.section(config, &["delegation"]) else {
+        return (None, Vec::new());
+    };
+    cx.check_keys(table, name, &["targets", "pass_on_tools"]);
+    let targets = cx.opt_strings(table, name, "targets");
+    let pass_on_tools = cx
+        .opt_strings(table, name, "pass_on_tools")
+        .unwrap_or_default();
+    check_tool_list(cx, &pass_on_tools, &join(name, "pass_on_tools"));
+    (targets, pass_on_tools)
+}
+
+/// Lowers `[selection]`; `admitted` is the resolved tool surface including
+/// the granted WorkDriver tools.
+///
+/// # Description
+/// An empty `task_kinds` list is valid (a generic definition has none). A
+/// malformed kind is `HARW-SCHEMA-009`, too many kinds or keywords are
+/// `HARW-SCHEMA-010`, a required tool that is not admitted is
+/// `HARW-TOOL-004`.
+fn lower_selection(
+    cx: &mut Cx<'_>,
+    config: &toml::Table,
+    admitted: &[String],
+) -> Option<Selection> {
+    let (table, name) = cx.section(config, &["selection"])?;
+    cx.check_keys(
+        table,
+        name,
+        &["task_kinds", "keywords", "generic", "requires"],
+    );
+    let selection = Selection {
+        task_kinds: cx
+            .opt_strings(table, name, "task_kinds")
+            .unwrap_or_default(),
+        keywords: cx.opt_strings(table, name, "keywords").unwrap_or_default(),
+        generic: cx.opt_bool(table, name, "generic").unwrap_or(false),
+        requires: cx.opt_strings(table, name, "requires").unwrap_or_default(),
+    };
+    for (index, kind) in selection.task_kinds.iter().enumerate() {
+        if !valid_label(kind) || *kind != kind.to_lowercase() {
+            cx.report(
+                &codes::SCHEMA_SELECTION_KIND,
+                &format!("{name}.task_kinds[{index}]"),
+                format!("task kind `{kind}` is not a lowercase label"),
+            );
+        }
+    }
+    for (key, count, limit) in [
+        (
+            "task_kinds",
+            selection.task_kinds.len(),
+            Selection::MAX_TASK_KINDS,
+        ),
+        (
+            "keywords",
+            selection.keywords.len(),
+            Selection::MAX_KEYWORDS,
+        ),
+    ] {
+        if count > limit {
+            let path = join(name, key);
+            cx.report(
+                &codes::SCHEMA_SELECTION_LIMIT,
+                &path,
+                format!("`{path}` lists {count} entries, at most {limit} are allowed"),
+            );
+        }
+    }
+    for (index, tool) in selection.requires.iter().enumerate() {
+        if !admitted.contains(tool) {
+            cx.report(
+                &codes::TOOL_REQUIRED_NOT_ADMITTED,
+                &format!("{name}.requires[{index}]"),
+                format!("required tool `{tool}` is not admitted by this definition"),
+            );
+        }
+    }
+    Some(selection)
 }
 
 fn lower_spawn(
@@ -910,9 +1052,11 @@ fn lower_spawn(
     config: &toml::Table,
     role: AgentRoleId,
     delegation_targets: Option<Vec<String>>,
+    pass_on_tools: Vec<String>,
 ) -> SpawnContract {
     let mut spawn = SpawnContract {
         delegation_targets,
+        pass_on_tools,
         ..SpawnContract::default()
     };
     let Some((table, name)) = cx.section(config, &["spawn", "spawn_contract"]) else {
@@ -933,11 +1077,25 @@ fn lower_spawn(
     spawn.child_orchestrators = cx
         .opt_strings(table, name, "child_orchestrators")
         .unwrap_or_default();
+    // Only a user-interface agent has a runtime default for a missing key.
+    spawn.child_orchestrators_stated =
+        role == AgentRoleId::UserInterface && table.contains_key("child_orchestrators");
     if !spawn.child_orchestrators.is_empty() && !can_spawn(role, AgentRoleId::ChildOrchestrator) {
         cx.report(
             &codes::ROLE_SPAWN_MATRIX,
             &format!("{name}.child_orchestrators"),
             format!("role `{role:?}` may not spawn child orchestrators, but lists some"),
+        );
+    } else if admits_any_child_orchestrator(&spawn.child_orchestrators)
+        && !matches!(
+            role,
+            AgentRoleId::RootOrchestrator | AgentRoleId::UserInterface
+        )
+    {
+        cx.report(
+            &codes::ROLE_SPAWN_WILDCARD,
+            &format!("{name}.child_orchestrators"),
+            format!("role `{role:?}` may not use `{ANY_CHILD_ORCHESTRATOR}`, only exact names"),
         );
     }
     match table.get("budget") {
@@ -1866,14 +2024,26 @@ pub fn lower_v2(
     resolved: &ResolvedAgentDefinition,
     sources: &LowerSources<'_>,
 ) -> Result<AgentIr, Diagnostics> {
+    lower_v2_indexed(resolved, sources, None)
+}
+
+fn lower_v2_indexed(
+    resolved: &ResolvedAgentDefinition,
+    sources: &LowerSources<'_>,
+    declared_ids: Option<&[Option<String>]>,
+) -> Result<AgentIr, Diagnostics> {
     let target = resolved.id.to_string();
-    let index = SourceIndex::new(sources.files, Some(target.as_str()));
+    let index =
+        SourceIndex::new(sources.files, Some(target.as_str())).with_declared_ids(declared_ids);
     let target_files = index.target_files();
     let mut cx = Cx {
         index,
         diagnostics: Diagnostics::new(),
     };
 
+    if let Err(error) = resolved.validate_persona() {
+        cx.push_error(&error);
+    }
     if resolved.specialization.trim().is_empty() {
         cx.report(
             &codes::SCHEMA_EMPTY_SPECIALIZATION,
@@ -1900,8 +2070,14 @@ pub fn lower_v2(
     classify_top_level(&mut cx, &config);
 
     let mut tools = lower_tools(&mut cx, &config);
-    let delegation_targets = lower_delegation(&mut cx, &config);
-    let spawn = lower_spawn(&mut cx, &config, resolved.role, delegation_targets);
+    let (delegation_targets, pass_on_tools) = lower_delegation(&mut cx, &config);
+    let spawn = lower_spawn(
+        &mut cx,
+        &config,
+        resolved.role,
+        delegation_targets,
+        pass_on_tools,
+    );
     let job = lower_job(&mut cx, &config);
     let lifecycle = lower_lifecycle(&mut cx, &config);
     let context = lower_context(&mut cx, &config, bound.as_ref());
@@ -1913,6 +2089,7 @@ pub fn lower_v2(
     let verification = lower_verification(&mut cx, &config);
     let work_driver = lower_work_driver(&mut cx, &config, resolved.role, &spawn, &lifecycle);
     grant_work_driver_tools(&mut tools, work_driver.as_ref());
+    let selection = lower_selection(&mut cx, &config, &tools.admitted);
     let hosts = lower_network_hosts(&mut cx, &config);
     lower_authority_table(&mut cx, &config);
     let binary = lower_binary(&mut cx, &config, &resolved.specialization);
@@ -1944,6 +2121,7 @@ pub fn lower_v2(
         version: resolved.version.clone(),
         name: resolved.name.clone(),
         description: resolved.description.clone(),
+        persona: resolved.persona.clone(),
         role: resolved.role,
         specialization: resolved.specialization.clone(),
         reasoning_effort,
@@ -1961,6 +2139,7 @@ pub fn lower_v2(
         research,
         verification,
         work_driver,
+        selection,
         skills: Skills {
             entries: skills
                 .into_iter()

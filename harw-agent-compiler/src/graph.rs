@@ -226,7 +226,8 @@ pub fn resolution_graph(compiled: &Compiled, sources: &SourceSet) -> Graph {
     graph
 }
 
-/// Merge operators of a patch table.
+/// Merge operators of a patch table; `set` and `unset` belong to
+/// `[patch.persona.…]`.
 pub const PATCH_OPS: &[&str] = &[
     "replace",
     "append",
@@ -235,6 +236,8 @@ pub const PATCH_OPS: &[&str] = &[
     "intersect",
     "min",
     "max-within-parent",
+    "set",
+    "unset",
 ];
 
 /// The `[patch.*]` operations of the target's own file: `(path, op)`.

@@ -802,8 +802,9 @@ fn root_activation_matches_the_session_base_activation() -> TestResult {
         .map_err(ctx("Wurzelsitzung"))?;
 
     // Der Spawner wurde mit derselben Fläche registriert, die die Sitzung
-    // danach als Basis führt — sonst würde ein Kind gegen eine andere
-    // Aktivierung geschnitten als die, unter der die Wurzel läuft (W2A-02).
+    // danach als Basis führt. Ein Kind wird mit dem geschnitten, was die
+    // Wurzel weitergeben darf, und diese Menge beginnt bei dieser
+    // Aktivierung; eine andere ergäbe einen falschen Schnitt (W2A-02).
     let base = root.session.base_activation();
     assert_eq!(base.profile(), harw_core::ToolProfile::Minimal);
     Ok(())
@@ -1230,6 +1231,27 @@ fn background_agent_tools_are_offered_only_at_the_tui_root() -> TestResult {
                 tools.iter().any(|name| name == tool),
                 expected,
                 "{entry:?}: {tool} nur an der TUI-Wurzel: {tools:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Befristete Rechte: `agent.grant`/`agent.revoke_grant` bekommt nur die
+/// Hauptassistentin, also die Wurzel der TUI und der gehosteten Sitzung.
+#[test]
+fn grant_tools_are_offered_only_at_the_assistant_roots() -> TestResult {
+    for entry in ALL_ENTRIES {
+        let fixture = fixture()?;
+        let assembled = assemble(entry, &fixture)
+            .map_err(|error| TestError::Unexpected(format!("{entry:?} muss montieren: {error}")))?;
+        let tools = assembled.assembly.rights_snapshot().tools;
+        let expected = matches!(entry, EntryKind::Tui | EntryKind::SessionHost);
+        for tool in harw_registry_defaults::profile::AGENT_GRANT_TOOLS {
+            assert_eq!(
+                tools.iter().any(|name| name == tool),
+                expected,
+                "{entry:?}: {tool} nur an der Wurzel der Assistentin: {tools:?}"
             );
         }
     }
@@ -1755,7 +1777,7 @@ fn bundled_skill_layer() -> TestResult<(TempDir, harw_config::ResolvedConfig)> {
 /// # Aufbau
 /// `harw_core::ManagedAgentSpawner` selbst hat keine öffentliche Methode, um
 /// das je Rolle registrierte Modell nachträglich zu inspizieren (es wird erst
-/// bei einem tatsächlichen Kind-Turn über `ChildRegistryFactory::model_for_task`
+/// bei einem tatsächlichen Kind-Turn über `ChildRegistryFactory::model_for_request`
 /// gezogen, `harw-core/src/child_controller.rs::run_child_with_approvals`).
 /// Dieser Test geht deshalb über [`RuntimeChildRegistryFactory`] direkt — **derselbe**
 /// Fabriktyp, den `harw-runtime/src/assembly.rs::build_spawner` als
@@ -1933,6 +1955,27 @@ fn an_explicit_root_orchestrator_root_can_run_delegate_wave() -> TestResult {
             expected,
             "--agent {agent}: {tools:?}"
         );
+    }
+    Ok(())
+}
+
+/// Ein explizit gewählter Wurzel-Agent ist nicht die Assistentin: er gibt
+/// keine befristeten Rechte, auch nicht als Root-Orchestrator.
+#[test]
+fn an_explicit_root_agent_never_gets_the_grant_tools() -> TestResult {
+    for agent in [role_names::ROOT_ORCHESTRATOR, role_names::EXPLORER] {
+        let fixture = fixture_without_uia()?;
+        let mut spec = spec_for(EntryKind::Tui, &fixture);
+        spec.active_agent = Some(agent.to_owned());
+        let assembly = build_with_spec(spec)
+            .map_err(|error| TestError::Unexpected(format!("--agent {agent}: {error}")))?;
+        let tools = assembly.rights_snapshot().tools;
+        for tool in harw_registry_defaults::profile::AGENT_GRANT_TOOLS {
+            assert!(
+                !tools.iter().any(|name| name == tool),
+                "--agent {agent}: {tools:?}"
+            );
+        }
     }
     Ok(())
 }

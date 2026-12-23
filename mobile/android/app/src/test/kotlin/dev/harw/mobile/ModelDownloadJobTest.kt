@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.LocalModel
@@ -32,12 +33,12 @@ class ModelDownloadJobTest {
 
     @Test
     fun notificationLineCoversStates() {
-        assertEquals("Downloading 41%", notificationLine(ModelDownloadState.Running("m", DownloadPhase.Downloading, 41, 100)))
-        assertEquals("Verifying…", notificationLine(ModelDownloadState.Running("m", DownloadPhase.Verifying, 100, 100)))
-        assertEquals("Waiting for Wi-Fi", notificationLine(ModelDownloadState.WaitingForNetwork("m")))
-        assertEquals("Pinned version, checksum verified", notificationLine(ModelDownloadState.Finished("m", DownloadResult.Done(fake))))
-        assertEquals("x", notificationLine(ModelDownloadState.Finished("m", DownloadResult.Failed("x"))))
-        assertEquals("", notificationLine(ModelDownloadState.Idle))
+        assertEquals(DownloadLine(R.string.models_screen_downloading, listOf(41)), notificationLine(ModelDownloadState.Running("m", DownloadPhase.Downloading, 41, 100)))
+        assertEquals(DownloadLine(R.string.models_screen_phase_verifying), notificationLine(ModelDownloadState.Running("m", DownloadPhase.Verifying, 100, 100)))
+        assertEquals(DownloadLine(R.string.models_screen_waiting_wifi), notificationLine(ModelDownloadState.WaitingForNetwork("m")))
+        assertEquals(DownloadLine(R.string.models_screen_state_verified), notificationLine(ModelDownloadState.Finished("m", DownloadResult.Done(fake))))
+        assertEquals(DownloadLine(literal = "x"), notificationLine(ModelDownloadState.Finished("m", DownloadResult.Failed("x"))))
+        assertNull(notificationLine(ModelDownloadState.Idle))
     }
 
     @Test

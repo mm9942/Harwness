@@ -298,6 +298,7 @@ fn cpu_summary(before: CpuTimes, after: CpuTimes, cpus: usize) -> Value {
 #[harw_macros::tool(
     name = "sys.top",
     description = "Takes a top-like snapshot with a real measurement interval: busiest processes by cpu or mem (interval_ms 100-2000), overall CPU split, load average, task counts by state and memory. By default (scope='own') the process list and task counts cover only this session's processes; scope='all' covers every process but only in Full Access approval mode; CPU, load and memory figures are system-wide. Use when you need to know what is using CPU or memory right now instead of running top. Returns JSON {processes:[{pid,user,cpu_percent,mem_percent,rss_kib,name,command}], cpu, load_average, tasks, memory, scope}; 100% means one full core, command is redacted to the process name plus the argument count. Read-only, Linux only.",
+    model_description = "Samples busiest processes, CPU, load, tasks and memory over interval_ms (100-2000). Process list and task counts follow scope: 'own' (default) is this session, 'all' needs Full Access approval mode; CPU, load and memory are system-wide. 100% is one core. Read-only, Linux only.",
     permission = "execute_process",
     parallel_safe,
     skill = "sys-tools",

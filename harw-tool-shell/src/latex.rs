@@ -1388,7 +1388,7 @@ impl Default for LatexToolProvider {
 // (`parameter_schema`, `template::tool_spec`, `check::tool_spec`); die
 // Executor tragen Zeitlimit, Suchpfad und Runner des Providers.
 // `parallel_safe: none` — Builds schreiben ins Projekt, Aufrufer serialisieren.
-harw_tools::tool_provider! {
+harw_tools::tool_provider_core! {
     impl for LatexToolProvider as provider, parallel_safe: none {
         LATEX_BUILD_TOOL => {
             spec: ToolSpec::Function(FunctionToolSpec {
@@ -1426,6 +1426,44 @@ harw_tools::tool_provider! {
                 runner: provider.runner(),
             },
         },
+    }
+}
+
+// Hand-written because the generated impl cannot carry authored model help.
+impl harw_extension_api::contributors::ToolProvider for LatexToolProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.tool_specs()
+    }
+
+    fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+        // Authored help only; the callable contract stays that of the full spec.
+        let help = match name.as_str() {
+            LATEX_BUILD_TOOL => {
+                "Builds a .tex file in the project sandbox (no network or shell escape, .latexmkrc ignored). Returns status (ok|ok_with_warnings|failed|timeout|cleaned|not_installed), PDF path, pages, layout/character/language warnings and first log errors. Fix ok_with_warnings findings before reporting success. On not_installed stop and pass user_message verbatim. Requires ExecuteProcess and WriteWorkspace."
+            }
+            LATEX_TEMPLATE_TOOL => {
+                "Creates a new report-template document (main .tex plus harw-report.sty beside it); errors if either exists, never overwrites. Set colours and fonts only if the user asked. Requires WriteWorkspace."
+            }
+            LATEX_CHECK_TOOL => {
+                "Sandboxed pre-flight before latex.build: checks the document's class, packages, fonts and languages. Returns status (ok|missing|not_installed|failed), missing items with package hints and user_message; on missing or not_installed pass user_message to the user and never install anything. Requires ExecuteProcess."
+            }
+            _ => return None,
+        };
+        let mut spec = self
+            .tool_specs()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())?;
+        let ToolSpec::Function(function) = &mut spec;
+        function.description = help.to_owned();
+        Some(spec)
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn harw_tools::ToolExecutor>> {
+        self.tool_executor(name.as_str())
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        LatexToolProvider::tool_parallel_safe(name.as_str())
     }
 }
 
@@ -2089,6 +2127,22 @@ mod tests {
             assert!(provider.executor(&ToolName::new(name)).is_some(), "{name}");
         }
         assert!(provider.executor(&ToolName::new("shell.exec")).is_none());
+    }
+
+    #[test]
+    fn test_authored_help_is_concise_and_keeps_the_callable_contract() -> TestResult {
+        let provider = LatexToolProvider::new();
+        for spec in provider.tools() {
+            let projected = provider
+                .model_tool_spec(&ToolName::new(spec.name()))
+                .ok_or(TestError::Missing("authored projection"))?;
+            harw_tools::model_schema::authored_model_spec(&spec, projected.clone())
+                .map_err(ctx("same callable contract"))?;
+            let (ToolSpec::Function(full), ToolSpec::Function(concise)) = (spec, projected);
+            assert!(concise.description.len() < full.description.len());
+            assert!(concise.description.contains("Requires "));
+        }
+        Ok(())
     }
 
     /// `true`, wenn `prlimit` + `bwrap` mit User-Namespace hier startbar sind

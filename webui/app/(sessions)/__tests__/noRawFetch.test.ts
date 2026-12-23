@@ -5,6 +5,7 @@
 // hier wäre ein zweiter, ungeprüfter Autoritätspfad (siehe Auftrag).
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as webClient from "@/lib/webClient";
 import { fetchSessionList } from "../_lib/webRoutes";
 import { fetchAgentTree } from "../agents/_lib/webRoutes";
 
@@ -21,6 +22,7 @@ describe("kein Aufruf an einen nicht deklarierten Pfad", () => {
   });
 
   it("fetchAgentTree ruft global fetch nicht auf, solange WEB_ROUTES leer ist", async () => {
+    vi.spyOn(webClient, "findRoute").mockReturnValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const result = await fetchAgentTree();
     expect(result).toBeUndefined();

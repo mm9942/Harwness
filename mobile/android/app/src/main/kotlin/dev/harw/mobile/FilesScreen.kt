@@ -4,6 +4,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -46,16 +48,17 @@ private const val TRANSFER_MAX_BYTES = 8L * 1024 * 1024
 /** Offener Texteditor; [sha] ist null bei einer neuen Datei. */
 private class EditorFile(val name: String, val path: String, val text: String, val sha: String?, val writable: Boolean)
 
-private fun filesFailure(e: Exception): String = when (e) {
-    is DeviceException.TooLarge -> "Die Datei ist zu groß."
-    is DeviceException.Exists -> "Eine Datei mit diesem Namen existiert bereits."
+@StringRes
+private fun filesFailure(e: Exception): Int = when (e) {
+    is DeviceException.TooLarge -> R.string.tools_screen_files_too_large
+    is DeviceException.Exists -> R.string.tools_screen_files_exists
     is DeviceException.Failed -> if (e.detail == "conflict") {
-        "Die Datei wurde zwischenzeitlich geändert. Schließen und neu öffnen, um nichts zu überschreiben."
+        R.string.tools_screen_files_conflict
     } else {
-        "Zugriff fehlgeschlagen. Der Ordner ist eventuell nicht mehr freigegeben."
+        R.string.tools_screen_files_access_failed
     }
-    is DeviceException -> "Zugriff fehlgeschlagen. Der Ordner ist eventuell nicht mehr freigegeben."
-    else -> "Der Vorgang ist fehlgeschlagen."
+    is DeviceException -> R.string.tools_screen_files_access_failed
+    else -> R.string.tools_screen_operation_failed
 }
 
 /** Liest höchstens [limit] Bytes (kein readNBytes: erst ab API 33). */
@@ -72,12 +75,13 @@ private fun readLimited(stream: java.io.InputStream, limit: Long): ByteArray {
     return out.toByteArray()
 }
 
+@Composable
 private fun humanSize(bytes: ULong): String {
     val b = bytes.toLong()
     return when {
-        b < 1024 -> "$b B"
-        b < 1024 * 1024 -> "${b / 1024} KB"
-        else -> "${b / (1024 * 1024)} MB"
+        b < 1024 -> stringResource(R.string.tools_screen_size_bytes, b)
+        b < 1024 * 1024 -> stringResource(R.string.tools_screen_size_kb, b / 1024)
+        else -> stringResource(R.string.tools_screen_size_mb, b / (1024 * 1024))
     }
 }
 
@@ -94,7 +98,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
     var root by remember { mutableStateOf<SafRoot?>(null) }
     var path by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<SafEntry>>(emptyList()) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf<Int?>(null) }
     var editor by remember { mutableStateOf<EditorFile?>(null) }
     var editText by remember { mutableStateOf("") }
     var newFileDialog by remember { mutableStateOf(false) }
@@ -126,11 +130,12 @@ internal fun FilesScreen(onBack: () -> Unit) {
         }
     }
 
+    val folderFallback = stringResource(R.string.tools_screen_files_folder)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
                 try {
-                    val label = uri.lastPathSegment?.substringAfterLast(':')?.ifBlank { null } ?: "Ordner"
+                    val label = uri.lastPathSegment?.substringAfterLast(':')?.ifBlank { null } ?: folderFallback
                     withContext(Dispatchers.IO) { store.addRoot(uri, label) }
                     message = null
                 } catch (e: Exception) {
@@ -190,7 +195,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(
-            title = "Dateien",
+            title = stringResource(R.string.cloud_files_shortcut),
             onBack = {
                 val current = root
                 if (current != null && path.isNotEmpty()) {
@@ -206,17 +211,16 @@ internal fun FilesScreen(onBack: () -> Unit) {
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            message?.let { StatusMessage(it, error = true) }
+            message?.let { StatusMessage(stringResource(it), error = true) }
             val current = root
             if (current == null) {
                 Text(
-                    "Gib Ordner dieses Geräts frei, damit harw dort Dateien lesen (und, wenn erlaubt, schreiben) kann. " +
-                        "Die Freigabe gilt nur für den gewählten Ordner und lässt sich jederzeit widerrufen.",
+                    stringResource(R.string.tools_screen_files_intro),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Button(onClick = { picker.launch(null) }) { Text("Ordner freigeben") }
+                Button(onClick = { picker.launch(null) }) { Text(stringResource(R.string.tools_screen_files_share_folder)) }
                 if (roots.isEmpty()) {
-                    Text("Noch keine Ordner freigegeben.", style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.tools_screen_files_no_folders), style = MaterialTheme.typography.bodySmall)
                 }
                 roots.forEach { r ->
                     Row(
@@ -226,30 +230,30 @@ internal fun FilesScreen(onBack: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(r.label, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                if (r.writable) "Lesen und Schreiben" else "Nur lesen",
+                                if (r.writable) stringResource(R.string.tools_screen_files_read_write) else stringResource(R.string.conv_read_only),
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
-                        TextButton(onClick = { pendingRemove = r }) { Text("Freigabe entfernen") }
+                        TextButton(onClick = { pendingRemove = r }) { Text(stringResource(R.string.tools_screen_files_remove_access)) }
                     }
                     HorizontalDivider()
                 }
             } else {
                 Text("${current.label}/${path}", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { openDir(current, path) }) { Text("Aktualisieren") }
+                    OutlinedButton(onClick = { openDir(current, path) }) { Text(stringResource(R.string.overview_refresh)) }
                     if (current.writable) {
-                        OutlinedButton(onClick = { importPicker.launch(arrayOf("*/*")) }) { Text("Importieren") }
+                        OutlinedButton(onClick = { importPicker.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.tools_screen_files_import)) }
                         OutlinedButton(onClick = {
                             newFileName = ""
                             newFileDialog = true
-                        }) { Text("Neue Textdatei") }
+                        }) { Text(stringResource(R.string.tools_screen_files_new_text)) }
                     }
                 }
                 if (path.isNotEmpty()) {
-                    TextButton(onClick = { openDir(current, path.substringBeforeLast('/', "")) }) { Text("Übergeordnet") }
+                    TextButton(onClick = { openDir(current, path.substringBeforeLast('/', "")) }) { Text(stringResource(R.string.tools_screen_files_parent)) }
                 }
-                if (entries.isEmpty()) Text("Dieser Ordner ist leer.", style = MaterialTheme.typography.bodySmall)
+                if (entries.isEmpty()) Text(stringResource(R.string.tools_screen_files_empty), style = MaterialTheme.typography.bodySmall)
                 entries.forEach { e ->
                     Row(
                         Modifier.fillMaxWidth().clickable {
@@ -276,7 +280,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
                             TextButton(onClick = {
                                 exportEntry = e
                                 exportPicker.launch(e.name)
-                            }) { Text("Exportieren") }
+                            }) { Text(stringResource(R.string.tools_screen_files_export)) }
                         }
                     }
                     HorizontalDivider()
@@ -295,7 +299,9 @@ internal fun FilesScreen(onBack: () -> Unit) {
                     value = editText,
                     onValueChange = { editText = it },
                     readOnly = !file.writable,
-                    label = { Text(if (file.writable) "Text bearbeiten (bis 256 KB)" else "Nur lesen") },
+                    label = {
+                        Text(if (file.writable) stringResource(R.string.tools_screen_files_edit_text) else stringResource(R.string.conv_read_only))
+                    },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 360.dp),
                 )
             },
@@ -326,10 +332,10 @@ internal fun FilesScreen(onBack: () -> Unit) {
                                 }
                             }
                         },
-                    ) { Text("Speichern") }
+                    ) { Text(stringResource(R.string.common_save)) }
                 }
             },
-            dismissButton = { TextButton(onClick = { editor = null }) { Text("Schließen") } },
+            dismissButton = { TextButton(onClick = { editor = null }) { Text(stringResource(R.string.review_close)) } },
         )
     }
     if (newFileDialog) {
@@ -337,12 +343,12 @@ internal fun FilesScreen(onBack: () -> Unit) {
         val valid = trimmed.isNotEmpty() && '/' !in trimmed && trimmed != "." && trimmed != ".."
         AlertDialog(
             onDismissRequest = { newFileDialog = false },
-            title = { Text("Neue Textdatei") },
+            title = { Text(stringResource(R.string.tools_screen_files_new_text)) },
             text = {
                 OutlinedTextField(
                     value = newFileName,
                     onValueChange = { newFileName = it },
-                    label = { Text("Dateiname") },
+                    label = { Text(stringResource(R.string.tools_screen_files_name)) },
                     singleLine = true,
                 )
             },
@@ -354,25 +360,25 @@ internal fun FilesScreen(onBack: () -> Unit) {
                         editText = ""
                         editor = EditorFile(trimmed, if (path.isEmpty()) trimmed else "$path/$trimmed", "", null, true)
                     },
-                ) { Text("Anlegen") }
+                ) { Text(stringResource(R.string.directory_create)) }
             },
-            dismissButton = { TextButton(onClick = { newFileDialog = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { newFileDialog = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
     pendingRemove?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingRemove = null },
-            title = { Text("Freigabe entfernen?") },
-            text = { Text("${target.label} wird nicht mehr für harw lesbar sein. Die Dateien selbst bleiben unverändert.") },
+            title = { Text(stringResource(R.string.tools_screen_files_remove_access_title)) },
+            text = { Text(stringResource(R.string.tools_screen_files_remove_access_body, target.label)) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingRemove = null
                     store.removeRoot(target.id)
                     if (root?.id == target.id) root = null
                     reloadRoots()
-                }) { Text("Entfernen") }
+                }) { Text(stringResource(R.string.chat_attachment_remove)) }
             },
-            dismissButton = { TextButton(onClick = { pendingRemove = null }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { pendingRemove = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

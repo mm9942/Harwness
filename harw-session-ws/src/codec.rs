@@ -1,20 +1,37 @@
 //! Wire codec of the session WebSocket (W00 §3.2).
 //!
-//! One UTF-8 JSON [`WireMessage`] per text message. Binary messages are
-//! reserved and refused. Malformed input is an error value, never a panic:
+//! One UTF-8 JSON [`WireMessage`] per text message. The control codec refuses
+//! binary input. A negotiated Cloud Files client decodes correlated binary
+//! responses with [`crate::file_chunk`], and the connection driver takes
+//! negotiated sealed file frames out before it calls [`decode`]. Every binary
+//! message that still arrives here is refused. Malformed input is an error value:
 //! the connection driver maps every [`CodecError`] to a stable
 //! [`CloseReason`] or a JSON-RPC error response.
 
 use bytes::Bytes;
-use harw_protocol::methods::NOTIF_EVENT_FRAME;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
+use harw_protocol::channel::{
+    ASSISTANT_INBOX_FEATURE, ASSISTANT_LIFECYCLE_FEATURE, ASSISTANT_PERMISSIONS_FEATURE,
+    ASSISTANT_PERSONA_REVISION_FEATURE, ASSISTANT_SETTINGS_FEATURE, ASSISTANT_SETUP_FEATURE,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+};
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
+    METHOD_ASSISTANT_INBOX, METHOD_ASSISTANT_LIFECYCLE, METHOD_ASSISTANT_PERMISSIONS,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_SETTINGS, METHOD_ASSISTANT_SETUP,
+    METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
+};
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, WireError, WireMessage,
+    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope,
+    SessionEvent, SessionFrame, WireError, WireMessage,
 };
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Message;
+use serde_json::Value;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 
 use crate::limits::WsLimits;
 
@@ -38,7 +55,7 @@ pub enum CloseReason {
     ProtocolError,
     /// An inbound message exceeded the size limit.
     MessageTooBig,
-    /// A binary message arrived; binary is reserved.
+    /// A binary message arrived that this connection did not negotiate.
     BinaryRefused,
     /// The client's authority was revoked.
     Revoked,
@@ -114,6 +131,52 @@ impl CloseReason {
     }
 }
 
+/// Converts a peer close to the terminal session-port error. The close code
+/// is evidence for revocation and protocol failure. A close without a reason
+/// is an interruption with no authority verdict.
+#[must_use]
+pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
+    let Some(frame) = frame else {
+        return PortError::Transport("host closed the connection".into());
+    };
+    let code = u16::from(frame.code);
+    let detail = format!("host closed the connection (WebSocket {code})");
+    match CloseReason::ALL
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    {
+        Some(CloseReason::Revoked) => PortError::Revoked,
+        Some(
+            CloseReason::ProtocolError
+            | CloseReason::HelloRequired
+            | CloseReason::MessageTooBig
+            | CloseReason::BinaryRefused,
+        ) => PortError::Protocol(detail),
+        // The standard Going Away and temporary service errors also signal
+        // interruption. Unrecognized explicit codes have no retry semantics.
+        None if !matches!(code, 1001 | 1012..=1014) => PortError::Protocol(detail),
+        _ => PortError::Transport(detail),
+    }
+}
+
+/// Preserves framing and codec failures while treating an interrupted
+/// underlying stream as a transport failure, even without a close frame.
+#[must_use]
+pub fn websocket_port_error(error: WebSocketError) -> PortError {
+    let detail = format!("websocket: {error}");
+    match error {
+        WebSocketError::ConnectionClosed
+        | WebSocketError::AlreadyClosed
+        | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            PortError::Transport(detail)
+        }
+        WebSocketError::Io(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+            PortError::Transport(detail)
+        }
+        _ => PortError::Protocol(detail),
+    }
+}
+
 /// A decoded inbound WebSocket message.
 #[derive(Debug)]
 pub enum Inbound {
@@ -129,7 +192,8 @@ pub enum Inbound {
 /// Why an inbound message could not be decoded or an outbound one encoded.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
-    /// A binary message arrived; binary is reserved in v1.
+    /// A binary message arrived. Negotiated sealed file frames never reach
+    /// [`decode`]; any other binary message is reserved.
     Binary,
     /// Not a valid wire message (bad JSON, wrong shape, raw frame, wrong
     /// notification method) or not encodable.
@@ -162,11 +226,100 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
+    match request.method.as_str() {
+        METHOD_ASSISTANT_DISCOVERY
+        | METHOD_ASSISTANT_PERSONA_REVISION
+        | METHOD_ASSISTANT_SETTINGS
+        | METHOD_ASSISTANT_INBOX
+        | METHOD_ASSISTANT_PERMISSIONS
+        | METHOD_ASSISTANT_SETUP
+        | METHOD_ASSISTANT_LIFECYCLE
+        | harw_protocol::endpoint::METHOD
+        | METHOD_ASSISTANT_CYCLE_PREVIEW
+        | METHOD_ASSISTANT_CYCLE_START => true,
+        METHOD_SESSION_HELLO => request
+            .params
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                names.iter().any(|name| {
+                    matches!(
+                        name.as_str(),
+                        Some(
+                            ASSISTANT_PERSONA_REVISION_FEATURE
+                                | ASSISTANT_INBOX_FEATURE
+                                | ASSISTANT_PERMISSIONS_FEATURE
+                                | ASSISTANT_SETUP_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORKBENCH_FEATURE
+                                | harw_protocol::channel::ASSISTANT_LEARNING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PLANNING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_OUTREACH_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SCHEDULING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PERSONA_EDITOR_FEATURE
+                                | harw_protocol::channel::ASSISTANT_LEARNING_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CHAT_SETTINGS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_THREADS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_INTENTS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CAPABILITIES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PROVISIONING_FEATURE
+                                | harw_protocol::channel::ASSISTANT_NOTICES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_APPROVALS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORK_LIST_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WORK_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_WATCHES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_CONTACT_FEATURE
+                                | harw_protocol::channel::ASSISTANT_POLICY_FEATURE
+                                | harw_protocol::channel::ASSISTANT_DEVICES_FEATURE
+                                | harw_protocol::channel::ASSISTANT_NOTEBOOK_FEATURE
+                                | harw_protocol::channel::ASSISTANT_AUTOMATION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_TOPICS_FEATURE
+                                | harw_protocol::channel::ASSISTANT_RESULT_DECISION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_COOPERATION_FEATURE
+                                | harw_protocol::channel::ASSISTANT_DEFENSE_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SESSION_CONTROL_FEATURE
+                                | harw_protocol::channel::ASSISTANT_PROJECT_FEATURE
+                                | harw_protocol::channel::ASSISTANT_SUBMIT_V2_FEATURE
+                                | harw_protocol::channel::ASSISTANT_HISTORY_V2_FEATURE
+                                | harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_PUT_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_READ_FEATURE
+                                | harw_protocol::channel::ASSISTANT_ATTACHMENT_CAPABILITY_FEATURE
+                                | ASSISTANT_SETTINGS_FEATURE
+                                | ASSISTANT_LIFECYCLE_FEATURE
+                                | harw_protocol::endpoint::FEATURE
+                        )
+                    )
+                })
+            }),
+        _ => false,
+    }
+}
+
+/// Own request limit of a conversation method whose references, escaped text
+/// or file part exceed the common Assistant limit.
+fn conversation_limit(method: &str) -> Option<usize> {
+    match method {
+        harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_V2 => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES)
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_TURN_LIVE => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_LIVE_MESSAGE_BYTES)
+        }
+        harw_protocol::methods::METHOD_ASSISTANT_ATTACHMENT_PUT => {
+            Some(harw_protocol::uia::MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES)
+        }
+        _ => None,
+    }
+}
+
 /// Decodes one inbound WebSocket message.
 ///
 /// # Errors
 /// [`CodecError::Binary`] for binary messages, [`CodecError::TooBig`] for
-/// text above [`WsLimits::max_message_bytes`], [`CodecError::Malformed`] for
+/// text above [`WsLimits::max_message_bytes`] or a narrower Assistant method limit,
+/// [`CodecError::Malformed`] for
 /// anything that is not exactly one [`WireMessage`] and for raw frames.
 pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError> {
     match message {
@@ -177,6 +330,49 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
             let wire = serde_json::from_str::<WireMessage>(text.as_str())
                 .map_err(|error| CodecError::Malformed(error.to_string()))?;
             Ok(match wire {
+                WireMessage::Request(request)
+                    if text.len() > harw_protocol::dod::MAX_WAKE_MESSAGE_BYTES
+                        && crate::dispatch::wake::handles(&request) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                // A submission-capable listener can have a larger generic limit.
+                // Count the original request, including JSON whitespace.
+                WireMessage::Request(request)
+                    if (request.method == harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        || harw_protocol::channel::AssistantReview::from_method(
+                            &request.method,
+                        )
+                        .is_some())
+                        && text.len()
+                            > harw_protocol::channel::MAX_ASSISTANT_WORKBENCH_MESSAGE_BYTES =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                WireMessage::Request(request)
+                    if conversation_limit(&request.method)
+                        .is_some_and(|limit| text.len() > limit) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                WireMessage::Request(request)
+                    if conversation_limit(&request.method).is_none()
+                        && request.method != harw_protocol::methods::METHOD_ASSISTANT_WORKBENCH
+                        && harw_protocol::channel::AssistantReview::from_method(
+                            &request.method,
+                        )
+                        .is_none()
+                        && request.method.starts_with("assistant.")
+                        && text.len() > harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES =>
+                {
+                    return Err(CodecError::TooBig);
+                }
+                WireMessage::Request(request)
+                    if text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES
+                        && bounded_assistant_request(&request) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
                 WireMessage::Request(request) => Inbound::Request(request),
                 WireMessage::Response(response) => Inbound::Response(response),
                 WireMessage::Notification(notification) => Inbound::Notification(notification),
@@ -210,6 +406,35 @@ pub fn encode_response(response: &ResponseEnvelope) -> Result<Message, CodecErro
 /// [`CodecError::Malformed`] if the envelope cannot be serialized.
 pub fn encode_request(request: &RequestEnvelope) -> Result<Message, CodecError> {
     encode_text(request)
+}
+
+/// Project an already admitted frame to the reader's negotiated item schema.
+pub(crate) fn project_background_result(envelope: &mut FrameEnvelope, negotiated: bool) {
+    use harw_protocol::{
+        SessionFrame, TurnEvent,
+        items::{ErrorItem, TurnItem},
+    };
+
+    if negotiated {
+        return;
+    }
+    let event = match &mut envelope.frame {
+        SessionFrame::Turn(event) | SessionFrame::Child { event, .. } => event,
+        _ => return,
+    };
+    let TurnEvent::ItemAdded { item, .. } = event else {
+        return;
+    };
+    let TurnItem::BackgroundResult(original) = item else {
+        return;
+    };
+    *item = TurnItem::Error(ErrorItem {
+        id: original.result.id().clone(),
+        message:
+            "[background_notice_v1] A background result was recorded. Update this client to see it."
+                .into(),
+        retryable: false,
+    });
 }
 
 /// Encodes a session frame as an `event.frame` notification.
@@ -253,7 +478,8 @@ pub fn ok_response(id: String, result: serde_json::Value) -> ResponseEnvelope {
     }
 }
 
-/// Extracts the frame of an `event.frame` notification.
+/// Extracts the frame of an `event.frame` notification. An unreadable approval
+/// request is reported as an incomplete approval roster for that session.
 ///
 /// # Errors
 /// [`CodecError::Malformed`] for any other method or params that are not a
@@ -267,14 +493,34 @@ pub fn decode_frame_notification(
             notification.method
         )));
     }
-    serde_json::from_value(notification.params.clone())
-        .map_err(|error| CodecError::Malformed(error.to_string()))
+    serde_json::from_value(notification.params.clone()).or_else(|error| {
+        unreadable_approval_notice(&notification.params)
+            .ok_or_else(|| CodecError::Malformed(error.to_string()))
+    })
+}
+
+fn unreadable_approval_notice(params: &Value) -> Option<FrameEnvelope> {
+    let frame = params.get("frame")?;
+    if frame.get("kind").and_then(Value::as_str) != Some("approval_requested") {
+        return None;
+    }
+    // Validate the same outer envelope, including its cursor and session ID.
+    // The unreadable request payload cannot authorize a decision.
+    let mut scoped = params.clone();
+    *scoped.get_mut("frame")? = serde_json::json!({ "kind": "heartbeat" });
+    let mut envelope: FrameEnvelope = serde_json::from_value(scoped).ok()?;
+    envelope.frame = SessionFrame::Session(SessionEvent::SessionError {
+        session_id: envelope.session_id.clone(),
+        message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+        retryable: true,
+    });
+    Some(envelope)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::{Cursor, SessionFrame};
+    use harw_protocol::Cursor;
     use harw_types::SessionId;
     use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 
@@ -374,6 +620,67 @@ mod tests {
     }
 
     #[test]
+    fn conversation_methods_keep_their_own_exact_limits() -> TestResult {
+        use harw_protocol::{methods, uia};
+
+        // Trailing whitespace counts like every other byte of the request.
+        let sized = |method: &str, features: &str, bytes: usize| -> TestResult<Message> {
+            let mut text = format!(
+                r#"{{"jsonrpc":"2.0","id":"1","method":"{method}","params":{{{features}}},"protocol":{{"major":1,"minor":1}}}}"#
+            );
+            let missing = bytes
+                .checked_sub(text.len())
+                .ok_or("the limit is below the fixture")?;
+            text.push_str(&" ".repeat(missing));
+            Ok(Message::text(text))
+        };
+        let limits = WsLimits::default();
+        for (method, limit) in [
+            (
+                methods::METHOD_ASSISTANT_SUBMIT_V2,
+                uia::MAX_ASSISTANT_SUBMIT_V2_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_TURN_LIVE,
+                uia::MAX_ASSISTANT_LIVE_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_ATTACHMENT_PUT,
+                uia::MAX_ASSISTANT_ATTACHMENT_MESSAGE_BYTES,
+            ),
+            // The other methods of the version stay on the common limit.
+            (
+                methods::METHOD_ASSISTANT_HISTORY_V2,
+                uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES,
+            ),
+            (
+                methods::METHOD_ASSISTANT_SUBMIT,
+                uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES,
+            ),
+        ] {
+            assert!(decode(sized(method, "", limit)?, &limits).is_ok());
+            assert!(matches!(
+                decode(sized(method, "", limit + 1)?, &limits),
+                Err(CodecError::TooBig)
+            ));
+        }
+        for feature in [
+            harw_protocol::channel::ASSISTANT_SUBMIT_V2_FEATURE,
+            harw_protocol::channel::ASSISTANT_TURN_LIVE_FEATURE,
+        ] {
+            let features = format!(r#""features":["{feature}"]"#);
+            let hello = |bytes| sized("session.hello", &features, bytes);
+            let limit = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+            assert!(decode(hello(limit)?, &limits).is_ok());
+            assert!(matches!(
+                decode(hello(limit + 1)?, &limits),
+                Err(CodecError::TooBig)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn control_messages_decode() -> TestResult {
         let limits = WsLimits::default();
         match ctx(
@@ -436,6 +743,41 @@ mod tests {
             decode_frame_notification(&notification),
             Err(CodecError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn unreadable_approval_uses_the_original_session_and_cursor() -> TestResult {
+        let session_id = ctx(SessionId::try_from_str("s-1"), "session id")?;
+        let cursor = Cursor::start(2);
+        let mut notification = NotificationEnvelope {
+            jsonrpc: JSONRPC.to_owned(),
+            method: NOTIF_EVENT_FRAME.to_owned(),
+            params: serde_json::json!({
+                "session_id": &session_id,
+                "cursor": cursor,
+                "frame": { "kind": "approval_requested", "data": { "future_request": true } },
+            }),
+            correlation_id: None,
+        };
+        let envelope = ctx(decode_frame_notification(&notification), "approval notice")?;
+        assert_eq!(envelope.session_id, session_id);
+        assert_eq!(envelope.cursor, cursor);
+        assert!(matches!(
+            envelope.frame,
+            SessionFrame::Session(SessionEvent::SessionError { session_id: target, message, retryable: true })
+                if target == session_id && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        ));
+
+        notification.params["extra"] = serde_json::json!(true);
+        assert!(decode_frame_notification(&notification).is_err());
+        notification
+            .params
+            .as_object_mut()
+            .ok_or("missing params")?
+            .remove("extra");
+        notification.params["frame"]["kind"] = serde_json::json!("approval_resolved");
+        assert!(decode_frame_notification(&notification).is_err());
+        Ok(())
     }
 
     #[test]

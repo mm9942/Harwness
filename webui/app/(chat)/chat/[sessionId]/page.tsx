@@ -9,6 +9,7 @@
 import type { JSX } from "react";
 
 import { ChatView } from "../_components/ChatView";
+import { ServerVisibilityNote } from "../_components/ServerVisibilityNote";
 
 interface SessionChatPageProps {
   readonly params: Promise<{ readonly sessionId: string }>;
@@ -16,5 +17,10 @@ interface SessionChatPageProps {
 
 export default async function SessionChatPage({ params }: SessionChatPageProps): Promise<JSX.Element> {
   const { sessionId } = await params;
-  return <ChatView scope={{ kind: "session", sessionId }} title={`Session-Chat: ${sessionId}`} />;
+  return (
+    <>
+      <ServerVisibilityNote />
+      <ChatView scope={{ kind: "session", sessionId }} title={`Session-Chat: ${sessionId}`} />
+    </>
+  );
 }

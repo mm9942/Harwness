@@ -4,7 +4,7 @@
 #
 #   mobile/scripts/release-apk [--version X.Y.Z] [--code N] [--bump patch|minor|major]
 #                              [--notes "Text" | --notes-file DATEI] [--no-publish] [--skip-native]
-#                              [--variant debug|release]
+#                              [--variant debug|release] [--channel stable|beta]
 #
 # Ohne --version: Patch-Stelle +1 und Versionscode +1. Ist die Version im Quelltext noch nicht
 # veroeffentlicht (z. B. nach einem fehlgeschlagenen Bau), wird sie wiederverwendet statt erneut angehoben.
@@ -18,7 +18,7 @@ repo_root=$(cd -- "$mobile_root/.." && pwd -P)
 gradle_file="$mobile_root/android/app/build.gradle.kts"
 upd_root="${HARW_UPD_ROOT:-$HOME/harw-updates}"
 
-version="" code="" bump="patch" notes="" publish=1 native=1 variant="debug"
+version="" code="" bump="patch" notes="" publish=1 native=1 variant="debug" channel="${HARW_UPD_CHANNEL:-stable}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --version) version="$2"; shift 2 ;;
@@ -27,6 +27,7 @@ while [[ $# -gt 0 ]]; do
         --notes) notes="$2"; shift 2 ;;
         --notes-file) notes="$(cat "$2")"; shift 2 ;;
         --variant) variant="$2"; shift 2 ;;
+        --channel) channel="$2"; shift 2 ;;
         --no-publish) publish=0; shift ;;
         --skip-native) native=0; shift ;;
         -h|--help) sed -n 2,13p "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -55,15 +56,29 @@ cur_code=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+).*/\1/p' "$gradle_file"
 cur_name=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' "$gradle_file" | head -1)
 [[ -n "$cur_code" && -n "$cur_name" ]] || { echo "versionCode/versionName nicht gefunden" >&2; exit 1; }
 
+case "$channel" in
+    stable) manifest=latest.json; commit_marker=last-commit ;;
+    beta) manifest=latest-beta.json; commit_marker=last-commit-beta ;;
+    *) echo "Unknown update channel: $channel" >&2; exit 2 ;;
+esac
+export HARW_UPD_CHANNEL="$channel"
+
 pub_code=0 pub_sha="" pub_commit=""
-if [[ -f "$upd_root/latest.json" ]]; then
-    pub_code=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("versionCode",0))' "$upd_root/latest.json")
-    pub_sha=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha256",""))' "$upd_root/latest.json")
+if [[ -f "$upd_root/$manifest" ]]; then
+    pub_code=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("versionCode",0))' "$upd_root/$manifest")
+    pub_sha=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha256",""))' "$upd_root/$manifest")
 fi
-[[ -f "$upd_root/last-commit" ]] && pub_commit=$(cat "$upd_root/last-commit")
+if [[ "$channel" == beta && -f "$upd_root/latest.json" ]]; then
+    floor=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("versionCode",0))' "$upd_root/latest.json")
+    if (( floor > pub_code )); then pub_code=$floor; fi
+fi
+if [[ -f "$upd_root/$commit_marker" && ! -L "$upd_root/$commit_marker" ]]; then
+    pub_commit=$(cat "$upd_root/$commit_marker")
+    [[ "$pub_commit" =~ ^[0-9a-f]{40}$ ]] || pub_commit=""
+fi
 
 if [[ -z "$version" && "$cur_code" -le "$pub_code" ]]; then
-    IFS=. read -r ma mi pa <<<"$cur_name"
+    IFS=. read -r ma mi pa <<<"${cur_name%%-*}"
     case "$bump" in
         major) ma=$((ma + 1)); mi=0; pa=0 ;;
         minor) mi=$((mi + 1)); pa=0 ;;
@@ -83,6 +98,7 @@ echo "Version: $cur_name ($cur_code) -> $version ($code)   Kanal: ${pub_code:-0}
 sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1$code/; s/^([[:space:]]*versionName = )\"[^\"]*\"/\1\"$version\"/" "$gradle_file"
 
 export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+build_source=$(python3 -I "$mobile_root/scripts/apk-provenance.py" source "$mobile_root")
 [[ $native == 1 ]] && "$mobile_root/scripts/build-native"
 (cd "$mobile_root/android" && ./gradlew --no-daemon --max-workers="${MOBILE_BUILD_JOBS:-2}" -q ":app:assemble${variant^}")
 apk="$mobile_root/android/app/build/outputs/apk/$variant/app-$variant.apk"
@@ -94,15 +110,17 @@ apk="$mobile_root/android/app/build/outputs/apk/$variant/app-$variant.apk"
 }
 
 new_sha=$(sha256sum "$apk" | cut -d' ' -f1)
+python3 -I "$mobile_root/scripts/apk-provenance.py" apk "$mobile_root" "$apk" "$version" "$code" \
+    "$channel" "$variant" "$ANDROID_HOME/build-tools/${MOBILE_BUILD_TOOLS:-37.0.0}/apksigner" "$build_source"
 echo "APK: $apk ($new_sha)"
 if [[ $publish == 0 ]]; then echo "Nicht veroeffentlicht (--no-publish)."; exit 0; fi
 if [[ "$new_sha" == "$pub_sha" ]]; then echo "APK ist identisch zum Update-Kanal, nichts zu veroeffentlichen."; exit 0; fi
 
 if [[ -z "$notes" ]]; then
     range=${pub_commit:+$pub_commit..HEAD}
-    notes=$(git -C "$repo_root" log ${range:--n 15} --no-merges --pretty='- %s' -- mobile | head -15)
+    notes=$(git -C "$repo_root" log -n 15 "${range:-HEAD}" --no-merges --pretty='- %s' -- mobile)
     notes="${notes:-Fehlerbehebungen und Verbesserungen.}"
 fi
-"$mobile_root/scripts/publish-update" "$apk" "$notes"
-git -C "$repo_root" rev-parse HEAD > "$upd_root/last-commit"
+HARW_UPD_PROVENANCE="${apk%.apk}.provenance.json" \
+    "$mobile_root/scripts/publish-update" "$apk" "$notes"
 echo "Im Update-Kanal veroeffentlicht: $version ($code)."

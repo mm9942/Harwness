@@ -9,7 +9,9 @@
 //!   sign only [`SignTranscript`]s of their own purpose, wrap keys never
 //!   sign, channel keys never wrap.
 //! - [`SignTranscript`] — canonical, versioned, domain-separated,
-//!   length-prefixed bytes to sign.
+//!   length-prefixed bytes to sign. [`endpoint_transcript_purpose`] knows the
+//!   fixed inputs of the endpoint protocol, whose key purposes stay disabled
+//!   until reviewed ([`HarwKeyPurpose::requires_review`]).
 //! - [`SecureFrameHeader`] — the `HarwSecureFrameV1` header (§8) with a
 //!   strict parser; [`IdempotencyKey`]; [`ReplayWindow`] /
 //!   [`SenderReplayWindows`] (§9).
@@ -80,5 +82,5 @@ pub use replay::{REPLAY_WINDOW_BITS, ReplayWindow, SenderReplayWindows};
 pub use transcript::{
     CG_SIGN_BODY_LIMIT, CGK1_VERIFY_OVERHEAD, MAX_KMS_SIGNATURE_LEN, MAX_SIGNABLE_TRANSCRIPT_LEN,
     MAX_TAG_LEN, MAX_TRANSCRIPT_FIELDS, MAX_TRANSCRIPT_LEN, SignTranscript, SignTranscriptBuilder,
-    TRANSCRIPT_MAGIC, TRANSCRIPT_VERSION,
+    TRANSCRIPT_MAGIC, TRANSCRIPT_VERSION, endpoint_transcript_purpose,
 };

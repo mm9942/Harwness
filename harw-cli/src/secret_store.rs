@@ -115,6 +115,37 @@ pub fn open_configured_secret_resolver(
         return Ok(None);
     }
 
+    open_sealed_resolver(home, config).map(Some)
+}
+
+/// Open the credential store only if the selected backend's direct credential
+/// uses it. Personal UIA admission does not consult the fallback pool.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(super) fn open_personal_uia_secret_resolver(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider_id: &harw_types::ProviderId,
+) -> Result<Option<ConfiguredSecretResolver>, String> {
+    let provider = config
+        .providers
+        .get(provider_id.as_str())
+        .filter(|provider| provider.enabled)
+        .ok_or("Der ausgewählte UIA-Provider ist nicht verfügbar.")?;
+    // Reject the route before opening even the credential store. This also
+    // covers background cycle, worker, learning, outreach and recall paths.
+    harw_provider_http::ExactRequestAdmission::effective_endpoint(provider)
+        .map_err(|_| "Der UIA-Endpoint ist für diesen Auftrag nicht freigegeben.")?;
+    if matches!(provider.auth, Some(SecretRef::Secrets(_))) {
+        open_sealed_resolver(home, config).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_sealed_resolver(
+    home: &Path,
+    config: &ResolvedConfig,
+) -> Result<ConfiguredSecretResolver, String> {
     let store = match select_secret_sealing(config)? {
         SecretSealing::LocalV2 => {
             let kek = config.auth.kek.as_ref().ok_or_else(|| {
@@ -125,7 +156,7 @@ pub fn open_configured_secret_resolver(
         SecretSealing::AuthHubV3 => open_hub_reader_store(home, config)?,
     };
 
-    Ok(Some(ConfiguredSecretResolver::new(store)))
+    Ok(ConfiguredSecretResolver::new(store))
 }
 
 /// Opens the sealed store with the local KEK `kek` (V1/V2 records).
@@ -333,6 +364,11 @@ fn store_error_message(error: SecretsError) -> String {
     match error {
         SecretsError::DekWrapperUnavailable { reason, .. } => {
             format!("sealed secret could not be stored: {reason}")
+        }
+        error @ (SecretsError::AuditHistoryUnusable { .. }
+        | SecretsError::StoreBusy
+        | SecretsError::RollbackIncomplete { .. }) => {
+            format!("sealed secret could not be stored: {error}")
         }
         _ => "sealed secret could not be stored".to_owned(),
     }
@@ -748,15 +784,10 @@ pub fn open_configured_secret_resolver_for_active_provider(
 /// dieselbe KEK-Auflösung, derselbe Pfad — und ruft anschließend
 /// [`SecretStore::verify_persisted_audit_chain`] auf. Das ist ein bewusster
 /// Wechsel gegenüber der vorherigen Fassung dieser Funktion (die
-/// [`SecretStore::audit_log`] zurückgab): jene Kette ist die **im Speicher
-/// gehaltene** Kette einer frisch geöffneten Instanz, die
-/// [`SecretStore::open`]/[`SecretStore::open_with_key_material`] stets leer
-/// beginnen und die nur um Mutationen wächst, die innerhalb genau dieser
-/// Instanz passieren — der Gateway-Prozess ruft nie `create`/`rotate`/
-/// `delete` auf, also war diese Kette in der Praxis immer leer und eine
-/// Manipulationsprüfung darauf prüfte nichts. Die auf der Platte
-/// persistierte Datei ist dagegen von genau der Angriffsrichtung betroffen,
-/// die diese periodische Prüfung entdecken soll.
+/// [`SecretStore::audit_log`] zurückgab): jene Kette ist der Stand beim
+/// Öffnen des Handles oder bei seiner letzten Änderung. Die Prüfung braucht
+/// dagegen die Datei, wie sie jetzt auf der Platte liegt, und den genauen
+/// Befund, den das Öffnen auf [`SecretStore::audit_history_known`] verkürzt.
 ///
 /// **Warum je Aufruf neu öffnen, statt ein Handle zu halten:** unverändert
 /// gegenüber der vorherigen Fassung. `open_configured_secret_resolver` hält
@@ -1084,6 +1115,38 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_route_denial_precedes_kek_or_hub_access() -> TestResult {
+        let mut config = sealed_provider_config()?;
+        let provider = config
+            .providers
+            .get_mut("sealed")
+            .ok_or(TestError::Missing("fixture provider"))?;
+        provider.allow_insecure_lan = true;
+        provider.base_url = "http://192.168.10.11:8080/v1".to_owned();
+        let home = TempDir::new().map_err(ctx("temporary home"))?;
+        let Err(error) = super::open_personal_uia_secret_resolver(
+            home.path(),
+            &config,
+            &harw_types::ProviderId::from("sealed"),
+        ) else {
+            return Err(TestError::Unexpected(
+                "permitted unapproved personal endpoint".into(),
+            ));
+        };
+        assert!(error.contains("UIA-Endpoint"));
+        assert!(!error.contains("192.168"));
+        assert!(
+            home.path()
+                .read_dir()
+                .map_err(ctx("temporary home"))?
+                .next()
+                .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn invalid_keyring_kek_fails_closed_when_sealed_provider_is_configured() -> TestResult {
         let mut config = sealed_provider_config()?;
@@ -1252,8 +1315,7 @@ mod tests {
 
     /// Der wichtigste Test dieses Knotens: die geprüfte Kette ist die auf der
     /// Platte persistierte `audit.log`-Datei — nicht die im Speicher
-    /// gehaltene Kette der frisch geöffneten Instanz (die stets leer wäre,
-    /// siehe `SecretStore::open_with_key_material`s Doku). Eine Mutation
+    /// gehaltene Kette der frisch geöffneten Instanz. Eine Mutation
     /// durch eine separate `SecretStore`-Instanz an derselben Wurzel muss
     /// hier sichtbar werden, weil sie auf die Platte durchgeschrieben wurde.
     #[test]

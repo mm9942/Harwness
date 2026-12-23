@@ -468,6 +468,10 @@ pub enum VerdictStoreError {
     #[msg("verdict finding id is blank, too long or contains characters that must be escaped")]
     FindingIdInvalid,
 
+    /// A persisted attempt is associated with a different finding or digest.
+    #[msg("verdict attempt is already bound to another record")]
+    AttemptBindingMismatch,
+
     /// Die kodierte Zeile überschreitet [`MAX_VERDICT_RECORD_BYTES`].
     #[msg("encoded verdict record has {size} bytes (limit {limit})")]
     RecordTooLarge {
@@ -804,6 +808,9 @@ pub struct VerdictRecord {
     finding_id: FindingId,
     // Gebundener `record_digest` des exportierten Befunds.
     record_digest: ContentDigest,
+    // A trusted owner attempt, included in the hash when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<ContentDigest>,
     // Einstufung des Modells.
     classification: StoredClassification,
     // Gewicht der Einstufung laut Modell.
@@ -823,6 +830,12 @@ pub struct VerdictRecord {
 }
 
 impl VerdictRecord {
+    /// Durable association supplied by the owner before model dispatch.
+    #[must_use]
+    pub const fn attempt(&self) -> Option<ContentDigest> {
+        self.attempt
+    }
+
     /// Die Sequenznummer.
     ///
     /// # Returns
@@ -1322,7 +1335,48 @@ impl VerdictStore {
     pub fn append(&self, verdict: &NewVerdict) -> VerdictStoreResult<VerdictRef> {
         let prepared = prepare(verdict)?;
         let root = self.create_root()?;
-        self.append_at(&root, prepared)
+        self.append_at(&root, prepared, None)
+            .map(|(reference, _)| reference)
+    }
+
+    /// Append once for a trusted attempt, returning whether it was newly written.
+    pub fn append_attempt(
+        &self,
+        verdict: &NewVerdict,
+        attempt: ContentDigest,
+    ) -> VerdictStoreResult<(VerdictRef, bool)> {
+        let prepared = prepare(verdict)?;
+        let root = self.create_root()?;
+        self.append_at(&root, prepared, Some(attempt))
+    }
+
+    /// Look up the exact durable association after an interrupted owner attempt.
+    pub fn for_attempt(
+        &self,
+        attempt: ContentDigest,
+        finding_id: &FindingId,
+        record_digest: ContentDigest,
+    ) -> VerdictStoreResult<Option<VerdictRef>> {
+        let Some(root) = self.open_root()? else {
+            return Ok(None);
+        };
+        let lock = acquire_lock(&root)?;
+        let result = (|| {
+            let (mut walk, found) = walk_attempt(&root, Some(attempt))?;
+            if let Some((_, error)) = walk.fault.take() {
+                return Err(error);
+            }
+            ensure_lock_held(&root, &lock)?;
+            let Some(record) = found else {
+                return Ok(None);
+            };
+            if record.finding_id != *finding_id || record.record_digest != record_digest {
+                return Err(VerdictStoreError::AttemptBindingMismatch);
+            }
+            sync_existing_record(&root, &walk, &record)?;
+            Ok(Some(record.reference()))
+        })();
+        release(lock, result)
     }
 
     /// Prüft die gesamte Kette.
@@ -1443,6 +1497,66 @@ impl VerdictStore {
             records.push(record.clone());
         })
         .map(|(_, records)| records)
+    }
+
+    /// Read the verified chain, retaining at most the newest 64 records.
+    /// A corrupt older segment still fails the read. The result is bounded
+    /// independently of retention length, in oldest-first order.
+    ///
+    /// # Errors
+    /// As for [`Self::verify_chain`].
+    pub fn recent_records(
+        &self,
+        limit: usize,
+    ) -> VerdictStoreResult<(VerdictChainSummary, Vec<VerdictRecord>)> {
+        self.records_before(limit, None)
+            .map(|(summary, rows, _)| (summary, rows))
+    }
+
+    /// Read a bounded page immediately before an exact retained chain record.
+    /// A missing or changed cursor returns an empty page with a gap.
+    pub fn records_before(
+        &self,
+        limit: usize,
+        before: Option<VerdictRef>,
+    ) -> VerdictStoreResult<(VerdictChainSummary, Vec<VerdictRecord>, bool)> {
+        let limit = limit.min(64);
+        self.read_verified(
+            || {
+                (
+                    std::collections::VecDeque::with_capacity(limit),
+                    before.is_none(),
+                )
+            },
+            |(recent, matched), record| {
+                if let Some(cursor) = before {
+                    if record.seq() == cursor.seq {
+                        *matched = record.record_hash() == cursor.verdict_digest;
+                    }
+                    if record.seq() >= cursor.seq {
+                        return;
+                    }
+                }
+                if limit == 0 {
+                    return;
+                }
+                if recent.len() == limit {
+                    let _ = recent.pop_front();
+                }
+                recent.push_back(record.clone());
+            },
+        )
+        .map(|(summary, (recent, matched))| {
+            (
+                summary,
+                if matched {
+                    recent.into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+                !matched,
+            )
+        })
     }
 
     /// Entfernt abgelaufene Segmente, ohne die Prüfbarkeit der Kette zu
@@ -1596,9 +1710,14 @@ impl VerdictStore {
     // `root` (aus `create_root`): Sperre in `root`, dann `append_locked`.
     // Getrennt von `append`, damit Tests ein Verzeichnis zwischen Abstieg und
     // Schreiben austauschen können.
-    fn append_at(&self, root: &File, prepared: NewVerdict) -> VerdictStoreResult<VerdictRef> {
+    fn append_at(
+        &self,
+        root: &File,
+        prepared: NewVerdict,
+        attempt: Option<ContentDigest>,
+    ) -> VerdictStoreResult<(VerdictRef, bool)> {
         let lock = acquire_lock(root)?;
-        let result = self.append_locked(prepared, root, &lock);
+        let result = self.append_locked(prepared, root, &lock, attempt);
         release(lock, result)
     }
 
@@ -1631,8 +1750,9 @@ impl VerdictStore {
         prepared: NewVerdict,
         root: &File,
         lock: &File,
-    ) -> VerdictStoreResult<VerdictRef> {
-        let mut walk = walk_root(root, |_| {})?;
+        attempt: Option<ContentDigest>,
+    ) -> VerdictStoreResult<(VerdictRef, bool)> {
+        let (mut walk, existing) = walk_attempt(root, attempt)?;
         if let Some((segment_seq, error)) = walk.fault.take() {
             tracing::warn!(
                 segment = segment_seq,
@@ -1642,10 +1762,21 @@ impl VerdictStore {
             return Err(error);
         }
         ensure_lock_held(root, lock)?;
+        if let Some(record) = existing {
+            if record.finding_id != prepared.finding_id
+                || record.record_digest != prepared.record_digest
+            {
+                return Err(VerdictStoreError::AttemptBindingMismatch);
+            }
+            // A prior call may have failed after writing. Sync the exact retained
+            // segment and its directory before acknowledging it during retry.
+            sync_existing_record(root, &walk, &record)?;
+            return Ok((record.reference(), false));
+        }
 
         let seq = walk.next.seq;
         let created_at = prepared.created_at;
-        let record = seal(seq, walk.next.prev, prepared);
+        let record = seal(seq, walk.next.prev, prepared, attempt);
         let line = encode_line(&record)?;
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
 
@@ -1720,7 +1851,7 @@ impl VerdictStore {
                 "verdict retention after segment rotation failed; the record is stored"
             );
         }
-        Ok(record.reference())
+        Ok((record.reference(), true))
     }
 
     // Läuft die Kette eines Lesers ab; fehlt ein Glied bis `verdicts`, ist
@@ -1994,6 +2125,35 @@ fn auto_retention_limit(walk: &Walk, seq: u64) -> u64 {
 // Umgekehrt (alter Anker, ausgedünnte Liste) sähe ein Leser ohne Sperre
 // einen falschen Kettenbruch (Test
 // `stale_anchor_with_a_fresh_listing_would_look_broken`).
+fn walk_attempt(
+    root: &File,
+    attempt: Option<ContentDigest>,
+) -> VerdictStoreResult<(Walk, Option<VerdictRecord>)> {
+    let mut existing = None;
+    let walk = walk_root(root, |record| {
+        if attempt.is_some() && record.attempt == attempt {
+            existing = Some(record.clone());
+        }
+    })?;
+    Ok((walk, existing))
+}
+
+fn sync_existing_record(
+    root: &File,
+    walk: &Walk,
+    record: &VerdictRecord,
+) -> VerdictStoreResult<()> {
+    let segment = walk
+        .live
+        .iter()
+        .rev()
+        .find(|segment| segment.first_seq <= record.seq)
+        .ok_or(VerdictStoreError::SequenceExhausted)?;
+    open_segment_read(root, &segment.name)?.sync_all()?;
+    root.sync_all()?;
+    Ok(())
+}
+
 fn walk_root(root: &File, visit: impl FnMut(&VerdictRecord)) -> VerdictStoreResult<Walk> {
     let segments = list_segments(root)?;
     let anchor = read_anchor(root)?;
@@ -2586,7 +2746,12 @@ fn prepare(verdict: &NewVerdict) -> VerdictStoreResult<NewVerdict> {
 }
 
 // Baut den Datensatz und berechnet `record_hash`.
-fn seal(seq: u64, prev_hash: ContentDigest, verdict: NewVerdict) -> VerdictRecord {
+fn seal(
+    seq: u64,
+    prev_hash: ContentDigest,
+    verdict: NewVerdict,
+    attempt: Option<ContentDigest>,
+) -> VerdictRecord {
     let mut record = VerdictRecord {
         seq,
         prev_hash,
@@ -2594,6 +2759,7 @@ fn seal(seq: u64, prev_hash: ContentDigest, verdict: NewVerdict) -> VerdictRecor
         record_hash: prev_hash,
         finding_id: verdict.finding_id,
         record_digest: verdict.record_digest,
+        attempt,
         classification: verdict.classification,
         severity: verdict.severity,
         suggested_response: verdict.suggested_response,
@@ -2648,6 +2814,10 @@ fn compute_record_hash(record: &VerdictRecord) -> ContentDigest {
     put_optional(&mut buf, record.model.as_deref().map(str::as_bytes));
     buf.push(u8::from(record.model_authored));
     buf.extend_from_slice(&record.created_at.as_nanosecond().to_be_bytes());
+    if let Some(attempt) = record.attempt {
+        put_bytes(&mut buf, b"harw.dod-watch.attempt/v1");
+        buf.extend_from_slice(attempt.as_bytes());
+    }
     ContentDigest::of(&buf)
 }
 
@@ -3225,6 +3395,53 @@ mod tests {
     }
 
     #[test]
+    fn bounded_recent_records_still_verify_old_segments() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = VerdictStore::new(temp.path()).with_segment_limit(1);
+        let id = finding("finding-a")?;
+        for text in ["old evidence", "middle evidence", "recent evidence"] {
+            store
+                .append(&verdict(&id, text, at(BASE_SECOND)?))
+                .map_err(ctx("append"))?;
+        }
+        let (summary, rows) = store.recent_records(2).map_err(ctx("recent"))?;
+        assert_eq!(summary.records, 3);
+        assert_eq!(
+            rows.iter().map(VerdictRecord::seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(store.recent_records(0).map_err(ctx("zero"))?.1.is_empty());
+        let boundary = rows.first().ok_or(TestError::Missing("page boundary"))?;
+        let before = VerdictRef {
+            seq: boundary.seq(),
+            verdict_digest: boundary.record_hash(),
+        };
+        let (_, prior, gap) = store
+            .records_before(2, Some(before))
+            .map_err(ctx("previous page"))?;
+        assert!(!gap);
+        assert_eq!(
+            prior.iter().map(VerdictRecord::seq).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let substituted = VerdictRef {
+            verdict_digest: ContentDigest::of(b"another chain"),
+            ..before
+        };
+        let (_, prior, gap) = store
+            .records_before(2, Some(substituted))
+            .map_err(ctx("wrong page"))?;
+        assert!(gap && prior.is_empty());
+        let segments = listed_segments(&store)?;
+        let (_, first) = segments
+            .first()
+            .ok_or(TestError::Missing("first segment"))?;
+        tamper_segment(first, "old evidence", "changed evidence")?;
+        assert!(store.recent_records(1).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn confirmed_is_stored_as_model_opinion_only() -> TestResult {
         let temp = tempfile::tempdir()?;
         let store = VerdictStore::new(temp.path());
@@ -3544,6 +3761,7 @@ mod tests {
             record_hash: genesis_prev_hash(),
             finding_id: FindingId::from_str("f".repeat(MAX_VERDICT_RECORD_BYTES)),
             record_digest: ContentDigest::of(b"record"),
+            attempt: None,
             classification: StoredClassification::Benign,
             severity: StoredSeverity::Info,
             suggested_response: None,
@@ -3574,7 +3792,7 @@ mod tests {
         input.suggested_response = Some(StoredResponse::Escalate);
         input.confidence = Some(Confidence::VeryHigh);
         let prepared = prepare(&input).map_err(ctx("prepare"))?;
-        let record = seal(u64::MAX, genesis_prev_hash(), prepared);
+        let record = seal(u64::MAX, genesis_prev_hash(), prepared, None);
         let line = encode_line(&record).map_err(ctx("encode"))?;
         assert!(line.len() <= MAX_VERDICT_RECORD_BYTES);
         Ok(())
@@ -4934,7 +5152,7 @@ mod tests {
         // Anhängen bricht vor der ersten Änderung ab …
         let prepared = prepare(&verdict(&finding_a, "zwei", now)).map_err(ctx("prepare"))?;
         assert!(matches!(
-            store.append_locked(prepared, &root, &lock),
+            store.append_locked(prepared, &root, &lock, None),
             Err(VerdictStoreError::LockContended)
         ));
         assert_eq!(std::fs::read(&segment)?, before);
@@ -5398,9 +5616,9 @@ mod tests {
 
         let prepared = prepare(&verdict(&finding_a, "zwei", now)).map_err(ctx("prepare"))?;
         let second = store
-            .append_at(&root, prepared)
+            .append_at(&root, prepared, None)
             .map_err(ctx("append in flight"))?;
-        assert_eq!(second.seq, 2);
+        assert_eq!(second.0.seq, 2);
         // Sperre, Prüfung und Schreiben blieben im ursprünglichen Verzeichnis.
         assert_eq!(entry_count(&decoy)?, 0);
         let moved_segment = moved.join(segment_file_name(FIRST_VERDICT_SEQ));
@@ -5421,9 +5639,9 @@ mod tests {
         DirBuilder::new().mode(DIR_MODE).create(store.root())?;
         let prepared = prepare(&verdict(&finding_a, "drei", now)).map_err(ctx("prepare"))?;
         let third = store
-            .append_at(&root, prepared)
+            .append_at(&root, prepared, None)
             .map_err(ctx("append in flight after swap"))?;
-        assert_eq!(third.seq, 3);
+        assert_eq!(third.0.seq, 3);
         assert_eq!(entry_count(store.root())?, 0);
         assert_eq!(
             parse_lines(&std::fs::read_to_string(&moved_segment)?)?.len(),

@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,7 +41,15 @@ import uniffi.harw_mobile_ffi.MobileMediaPreviewMode
 import uniffi.harw_mobile_ffi.PromptImage
 
 private val visiblePreviewAdmission = Semaphore(1)
-private const val MaxDisplayedAttachments = 50
+/** How many previews a message shows at first, and how many more each tap adds. */
+internal const val MediaPreviewStep = 50
+
+/** Retained images come first, then those without a reference; together at most [shown]. */
+internal fun visibleMediaPreviews(retained: Int, legacy: Int, shown: Int): Pair<Int, Int> {
+    val limit = shown.coerceAtLeast(0)
+    val first = retained.coerceIn(0, limit)
+    return first to legacy.coerceIn(0, limit - first)
+}
 
 /** Scope must include the active connection generation and session or exact checkpoint/row. */
 @Composable
@@ -50,17 +59,22 @@ internal fun SessionMediaPreviewStrip(
     legacyCount: Int,
     fetch: suspend (UInt, MobileMediaPreviewMode) -> MobileMediaPreview,
 ) {
+    var shown by rememberSaveable(scope) { mutableIntStateOf(MediaPreviewStep) }
+    val (retained, legacy) = visibleMediaPreviews(retainedCount, legacyCount, shown)
+    val remaining = retainedCount.coerceAtLeast(0).toLong() + legacyCount.coerceAtLeast(0) - retained - legacy
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        repeat(retainedCount.coerceIn(0, MaxDisplayedAttachments)) { index ->
+        repeat(retained) { index ->
             key(scope, index) {
                 SessionMediaPreviewCell { mode -> fetch(index.toUInt(), mode) }
             }
         }
-        repeat(legacyCount.coerceIn(0, MaxDisplayedAttachments - retainedCount.coerceIn(0, MaxDisplayedAttachments))) {
-            Text("Bild ohne gespeicherten Verweis", style = MaterialTheme.typography.labelSmall)
+        repeat(legacy) {
+            Text(stringResource(R.string.small_screen_media_no_reference), style = MaterialTheme.typography.labelSmall)
         }
-        if (retainedCount.toLong() + legacyCount > MaxDisplayedAttachments) {
-            Text("Weitere Bilder nicht angezeigt", style = MaterialTheme.typography.labelSmall)
+        if (remaining > 0) {
+            TextButton(onClick = { shown += MediaPreviewStep }) {
+                Text(stringResource(R.string.chat_image_send_show_more, minOf(MediaPreviewStep.toLong(), remaining).toInt()))
+            }
         }
     }
 }
@@ -92,9 +106,9 @@ internal fun HistoricalSessionMediaStrip(
         if (source == null) {
             TextButton(enabled = !loading, onClick = { attempt++ }) {
                 Text(when {
-                    loading -> "Archivbilder werden geprüft …"
-                    attempt > 0 -> "Archivbilder nicht bestätigt · erneut versuchen"
-                    else -> "Bilder dieser Fassung laden"
+                    loading -> stringResource(R.string.small_screen_archive_images_checking)
+                    attempt > 0 -> stringResource(R.string.small_screen_archive_images_unconfirmed)
+                    else -> stringResource(R.string.small_screen_archive_images_load)
                 })
             }
         } else {

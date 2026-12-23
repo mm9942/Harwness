@@ -124,10 +124,28 @@ impl ChildLeaseStore {
         self.records_with_suffix(".active.json")
     }
 
-    /// Atomically claims every active lease whose deadline has elapsed. A
+    /// Atomically claims every elapsed active lease that no job owns,
+    /// whichever root admitted it. Where several roots share this directory,
+    /// use [`Self::claim_expired_where`].
+    pub fn claim_expired(&self, now: Timestamp) -> SessionStoreResult<Vec<ChildLeaseRecord>> {
+        self.claim_expired_where(now, |_| true)
+    }
+
+    /// Atomically claims the elapsed active leases accepted by `owns`. A
     /// second process or post-restart scan sees the `.expired.json` record and
     /// cannot deliver the same expiry a second time.
-    pub fn claim_expired(&self, now: Timestamp) -> SessionStoreResult<Vec<ChildLeaseRecord>> {
+    ///
+    /// A refused lease stays active and untouched. Leases owned by a job are
+    /// never offered to `owns`; job recovery handles them.
+    ///
+    /// # Concurrency
+    /// `owns` runs under the directory lock and must not call back into this
+    /// store.
+    pub fn claim_expired_where(
+        &self,
+        now: Timestamp,
+        owns: impl Fn(&ChildLeaseRecord) -> bool,
+    ) -> SessionStoreResult<Vec<ChildLeaseRecord>> {
         self.ensure_root()?;
         let lock = self.lock()?;
         let result = (|| {
@@ -144,6 +162,7 @@ impl ChildLeaseStore {
                 if is_regular_file(&self.completed_path(&lease.child)?)?
                     || now < lease.lease_expires_at
                     || lease.owner_work_id.is_some()
+                    || !owns(&lease)
                 {
                     continue;
                 }
@@ -781,6 +800,27 @@ mod tests {
     }
 
     #[test]
+    fn claim_expired_where_leaves_refused_leases_active() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = ChildLeaseStore::new(temp.path());
+        let own = lease("child-own", -1)?;
+        let foreign = ChildLeaseRecord {
+            parent: SessionId::from_str("parent-2"),
+            ..lease("child-foreign", -1)?
+        };
+        store.admit(&own)?;
+        store.admit(&foreign)?;
+
+        let claimed =
+            store.claim_expired_where(Timestamp::now(), |lease| lease.parent == own.parent)?;
+        assert_eq!(claimed, vec![own]);
+        assert_eq!(store.active()?, vec![foreign.clone()]);
+        assert_eq!(store.claim_expired(Timestamp::now())?, vec![foreign]);
+        assert!(store.active()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn completion_prevents_later_recovery_delivery_and_is_auditable() -> TestResult {
         let temp = tempfile::tempdir()?;
         let store = ChildLeaseStore::new(temp.path());
@@ -908,6 +948,11 @@ mod tests {
         store.bind_job_owner(&child, &work_id)?;
 
         assert!(store.claim_expired(Timestamp::now())?.is_empty());
+        assert!(
+            store
+                .claim_expired_where(Timestamp::now(), |_| true)?
+                .is_empty()
+        );
         assert!(store.is_owned_by(&child, &work_id)?);
         assert_eq!(store.active()?.len(), 1);
         Ok(())

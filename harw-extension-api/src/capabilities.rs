@@ -1,6 +1,7 @@
 //! Capabilities — was eine Extension DARF.
 
-use harw_authority::SandboxSpec;
+use crate::target_offer::{SelectionRecord, TargetOrigin, UnsuitableTarget};
+use harw_authority::{Permission, SandboxSpec};
 use harw_catalog::AgentSuggestions;
 use harw_context::ContextCeiling;
 use harw_types::{SessionId, ToolCallId, WorkId};
@@ -39,6 +40,14 @@ pub trait AgentJobSubmitter: Send + Sync {
         child: &'a SessionId,
         task: Option<&'a str>,
     ) -> AgentJobFuture<'a>;
+
+    /// Opens the recovery gate of a submitter that was built closed.
+    ///
+    /// The host calls this once the session is published, so an abandoned
+    /// build never touches durable work. The default is a no-op: submitters
+    /// without a gate, including the adapter handed to children, ignore it.
+    /// Repeated calls are harmless, and the call grants no authority.
+    fn start_recovery(&self) {}
 }
 
 /// Handoff: Sub-Agent starten.
@@ -126,19 +135,13 @@ pub trait AgentSpawner: Send + Sync {
         None
     }
 
-    /// Die noch nicht bestätigten, für das Modell formatierten
-    /// Abschlussmeldungen der Hintergrund-Kinder von `parent` — **ohne** sie
-    /// zu verbrauchen. Der Kern legt sie einem Orchestrator-*Kind* in die
-    /// nächste Runde und bestätigt sie erst nach dem dauerhaften Schreiben
-    /// ([`Self::acknowledge_background_notices`]); die UIA-Wurzel holt ihre
-    /// Meldungen weiterhin selbst (TUI). Default: keine.
+    /// Snapshot of pending background results for the exact parent. The core
+    /// acknowledges only the exact records it durably delivered.
     fn pending_background_notices(&self, _parent: &SessionId) -> Vec<PendingBackgroundNotice> {
         Vec::new()
     }
 
-    /// Bestätigt (entfernt) die zugestellten Meldungen der Kinder `children`
-    /// von `parent`. Default: nichts.
-    fn acknowledge_background_notices(&self, _parent: &SessionId, _children: &[SessionId]) {}
+    fn acknowledge_background_notices(&self, _parent: &SessionId, _ids: &[harw_types::ItemId]) {}
 
     /// Zahl der noch laufenden Hintergrund-Kinder von `parent`. Default `0`.
     fn running_background_children(&self, _parent: &SessionId) -> usize {
@@ -185,12 +188,14 @@ pub trait AgentSpawner: Send + Sync {
                 targets: Vec::new(),
                 plan_mode,
                 withheld_by_plan_mode: infos,
+                unsuitable: Vec::new(),
             }
         } else {
             DelegationTargets {
                 targets: infos,
                 plan_mode,
                 withheld_by_plan_mode: Vec::new(),
+                unsuitable: Vec::new(),
             }
         })
     }
@@ -200,6 +205,172 @@ pub trait AgentSpawner: Send + Sync {
     /// Kinder vererben kann, deren Elternteil sie sonst nicht beobachtet (die
     /// extern gefahrene Wurzelsitzung). Der Default ignoriert die Meldung.
     fn note_caller_mode(&self, _caller: &SessionId, _plan_mode: bool) {}
+
+    /// Der Kern meldet **vor** dem Start, wie das Ziel der Übergabe
+    /// `handoff_call_id` gewählt wurde.
+    ///
+    /// # Description
+    /// Der Datensatz stammt aus [`crate::target_offer::select_target`], nie
+    /// aus Modell-Argumenten; ein gleichnamiges Feld des Modells verwirft der
+    /// Kern. Eine Implementierung schreibt ihn an den Start des Kindes und
+    /// verwirft ihn, wenn die Admission scheitert oder eine andere Rolle
+    /// nennt. Er verleiht keine Rechte. Der Default ignoriert die Meldung.
+    fn note_selection(
+        &self,
+        _parent: &SessionId,
+        _handoff_call_id: &ToolCallId,
+        _record: SelectionRecord,
+    ) {
+    }
+
+    /// Prüft die Bitte eines Aufrufers, einem laufenden Orchestrator ein
+    /// befristetes Weitergaberecht zu geben, **bevor** jemand gefragt wird.
+    ///
+    /// # Description
+    /// Eine Implementierung legt die geprüfte Bitte unter `caller` und
+    /// `call_id` bereit und liefert den Fragetext für die Nutzerin. Gewährt
+    /// ist damit noch nichts.
+    ///
+    /// # Errors
+    /// Ein Grund für das Modell; dann wird keine Frage gestellt. Der Default
+    /// lehnt immer ab.
+    fn review_grant(
+        &self,
+        _caller: &SessionId,
+        _call_id: &ToolCallId,
+        _arguments: &serde_json::Value,
+    ) -> Result<String, String> {
+        Err("temporary rights are not available in this session".to_owned())
+    }
+
+    /// Der Kern meldet die Antwort auf die Frage zu genau diesem Aufruf. Nur
+    /// er darf sie melden, nie ein Werkzeug. Der Default ignoriert sie.
+    fn note_grant_answer(&self, _caller: &SessionId, _call_id: &ToolCallId, _answer: GrantAnswer) {}
+
+    /// Hält fest, welches Recht `session` für einen Start fehlte, damit der
+    /// Orchestrator es bei seiner Wurzel erbitten kann.
+    ///
+    /// # Returns
+    /// Die Kennung des Vermerks; `None`, wenn keiner angelegt wurde. Der
+    /// Default legt nie einen an.
+    fn record_missing_rights(
+        &self,
+        _session: &SessionId,
+        _call_id: Option<&ToolCallId>,
+        _missing: MissingRights,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Die befristeten Rechte und Bitten, die `session` sehen darf. Reine
+    /// Anzeige; der Default ist leer.
+    fn grant_view(&self, _session: &SessionId) -> GrantView {
+        GrantView::default()
+    }
+}
+
+/// Was einem Orchestrator fehlte, um ein Ziel (ganz) zu starten.
+///
+/// Reine Daten aus der Laufzeit. Ob `target` existiert, steht bewusst nicht
+/// darin: ein unbekannter und ein verborgener Name sehen gleich aus.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissingRights {
+    /// Der angefragte Zielname.
+    pub target: String,
+    /// `true`, wenn das Ziel selbst nicht freigegeben ist.
+    pub target_not_granted: bool,
+    /// Werkzeuge, die der Orchestrator nicht weitergeben darf.
+    pub tools: BTreeSet<String>,
+    /// Rechte, die seine Sandbox nicht hält.
+    pub permissions: BTreeSet<Permission>,
+}
+
+/// Der Stand eines [`RightRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightRequestState {
+    /// Noch nicht entschieden.
+    Open,
+    /// Ein befristetes Recht wurde dazu gewährt.
+    Granted,
+    /// Abgelehnt.
+    Refused,
+    /// Ohne Antwort abgelaufen.
+    Expired,
+}
+
+/// Ein Vermerk der Laufzeit über ein fehlendes Weitergaberecht.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightRequest {
+    /// Von der Laufzeit vergebene Kennung.
+    pub id: String,
+    /// Der Orchestrator, dem das Recht fehlte.
+    pub session: SessionId,
+    /// Seine Rolle.
+    pub role: String,
+    /// Der Übergabe-Aufruf, bei dem es zuletzt fehlte.
+    pub call_id: Option<ToolCallId>,
+    /// Das Kind, das ohne die Werkzeuge gestartet ist; `None` nach einer
+    /// Ablehnung.
+    pub child: Option<SessionId>,
+    /// Was fehlte.
+    pub missing: MissingRights,
+    /// `true`, sobald der Orchestrator selbst darum gebeten hat.
+    pub asked: bool,
+    /// Der Stand.
+    pub state: RightRequestState,
+}
+
+/// Ein befristetes Weitergaberecht in der Ansicht einer Sitzung.
+///
+/// `None` in `uses_left` und `seconds_left` heißt „bis dieser Lauf endet“ und
+/// ist nicht dasselbe wie 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantSummary {
+    /// Kennung, mit der sich das Recht zurücknehmen lässt.
+    pub id: String,
+    /// Der Orchestrator, der es weitergeben darf.
+    pub receiver: SessionId,
+    /// Seine Rolle.
+    pub receiver_role: String,
+    /// Weitergebbare Werkzeuge.
+    pub tools: BTreeSet<String>,
+    /// Zusätzliche Rechte für die Sandbox des Workers.
+    pub permissions: BTreeSet<Permission>,
+    /// Zusätzliche Netz-Hosts für die Sandbox des Workers.
+    pub hosts: BTreeSet<String>,
+    /// Worker, die erst dieses Recht freigibt.
+    pub targets: BTreeSet<String>,
+    /// Worker, für die es gilt; leer heißt jeder, den der Orchestrator
+    /// starten darf.
+    pub workers: BTreeSet<String>,
+    /// Verbleibende Starts.
+    pub uses_left: Option<u32>,
+    /// Verbleibende Zeit in Sekunden.
+    pub seconds_left: Option<u64>,
+    /// `true` für eine Sitzung auf dem Weg zum Empfänger: sichtbar, für ihre
+    /// eigenen Worker aber nicht nutzbar.
+    pub in_transit: bool,
+}
+
+/// Was eine Sitzung von den befristeten Rechten sieht.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrantView {
+    /// Geltende Rechte.
+    pub rights: Vec<GrantSummary>,
+    /// Bitten: für die Wurzel die offenen darunter, für einen Orchestrator
+    /// die eigenen samt Ausgang.
+    pub requests: Vec<RightRequest>,
+}
+
+/// Die Antwort auf die Frage zu einem befristeten Recht.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantAnswer {
+    /// Die Nutzerin hat genau diesem Aufruf zugestimmt.
+    Approved,
+    /// Sie hat abgelehnt.
+    Rejected,
+    /// Es kam keine Antwort.
+    TimedOut,
 }
 
 /// Katalogdaten eines sichtbaren Delegationsziels (Plan R9, Teil C).
@@ -227,6 +398,20 @@ pub struct DelegationTargetInfo {
     /// `true` für einen benutzerdefinierten Agenten, `false` für eine
     /// eingebaute Rolle.
     pub custom: bool,
+    /// Aufgabenarten, für die sich das Ziel anbietet (`[selection]`).
+    pub task_kinds: Vec<String>,
+    /// Stichwörter, die im Auftrag für dieses Ziel sprechen (`[selection]`).
+    pub keywords: Vec<String>,
+    /// `true` für die allgemeine Definition ihrer Rolle.
+    pub generic: bool,
+    /// Herkunft der Definition; unbekannt gilt als die am wenigsten
+    /// vertraute ([`TargetOrigin::Run`]).
+    pub origin: TargetOrigin,
+    /// Werkzeuge, ohne die das Ziel nicht starten darf.
+    pub required_tools: Vec<String>,
+    /// Rechte, ohne die das Ziel nicht starten darf. Eine Anforderung, keine
+    /// Gewährung.
+    pub required_permissions: BTreeSet<Permission>,
 }
 
 impl DelegationTargetInfo {
@@ -251,6 +436,10 @@ pub struct DelegationTargets {
     /// Sichtbare Ziele, die allein der Plan-Modus zurückhält (schreibend oder
     /// ausführend), nach Name sortiert. Nur für die benannte Ablehnung.
     pub withheld_by_plan_mode: Vec<DelegationTargetInfo>,
+    /// Freigegebene Ziele, die gerade nicht starten können (Grenze erreicht,
+    /// Werkzeug oder Recht fehlt), mit Grund und nach Name sortiert. Ein Ziel
+    /// ohne Freigabe steht hier nie.
+    pub unsuitable: Vec<UnsuitableTarget>,
 }
 
 impl DelegationTargets {
@@ -278,9 +467,10 @@ impl DelegationTargets {
             .any(|target| target.name == name)
     }
 
-    /// Kompakte Top-k-Empfehlung: die admittierten Ziele, deren Rolle/Skills
-    /// die gewünschten Tags treffen, höchstens `k` (≤ `MAX_TARGET_OFFERS`).
-    /// Reine Darstellungshilfe — ändert weder Sichtbarkeit noch Admission.
+    /// Kompakte Top-k-Empfehlung: die admittierten Ziele, deren Rolle, Skills,
+    /// Aufgabenarten oder Stichwörter die gewünschten Tags treffen, höchstens
+    /// `k` (≤ `MAX_TARGET_OFFERS`). Trifft kein Ziel, ist sie leer. Reine
+    /// Darstellungshilfe — ändert weder Sichtbarkeit noch Admission.
     ///
     /// # Beschreibung
     /// `targets` ist bereits die sichtbarkeitsgefilterte, admittierte Liste;
@@ -297,6 +487,8 @@ impl DelegationTargets {
                 capability_tags: target
                     .skills
                     .iter()
+                    .chain(&target.task_kinds)
+                    .chain(&target.keywords)
                     .cloned()
                     .chain(std::iter::once(target.role.clone()))
                     .map(|tag| tag.to_lowercase())
@@ -415,15 +607,8 @@ pub enum SpawnRejectionKind {
     Other,
 }
 
-/// Eine noch nicht bestätigte Abschlussmeldung eines Hintergrund-Kindes
-/// ([`AgentSpawner::pending_background_notices`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingBackgroundNotice {
-    /// Das beendete Kind (Schlüssel der Bestätigung).
-    pub child: SessionId,
-    /// Die Meldung, wie das Modell des Elternteils sie liest.
-    pub text: String,
-}
+/// A pending typed background result, owned by its producer until acknowledged.
+pub type PendingBackgroundNotice = harw_types::background_result::BackgroundResult;
 
 #[derive(Debug)]
 pub struct AgentSpawnError {
@@ -559,7 +744,7 @@ mod delegation_offer_tests {
     }
 
     #[test]
-    fn offers_prefer_tag_matches_and_never_exceed_eight() {
+    fn offers_hold_only_tag_matches_and_never_exceed_eight() {
         let mut targets = numbered_targets(10);
         for index in [7_usize, 8, 9] {
             if let Some(entry) = targets.targets.get_mut(index) {
@@ -569,10 +754,29 @@ mod delegation_offer_tests {
 
         let offers = targets.offers(&tags(&["rust-review"]), 100);
 
-        assert_eq!(offers.len(), MAX_TARGET_OFFERS);
         assert_eq!(
-            offers.iter().take(3).cloned().collect::<Vec<_>>(),
+            offers,
             vec!["t07".to_owned(), "t08".to_owned(), "t09".to_owned()]
+        );
+        assert_eq!(
+            targets.offers(&tags(&["worker"]), 100).len(),
+            MAX_TARGET_OFFERS
+        );
+    }
+
+    #[test]
+    fn offers_match_task_kinds_and_keywords() {
+        let mut targets = numbered_targets(3);
+        if let Some(entry) = targets.targets.get_mut(1) {
+            entry.task_kinds = vec!["Coding".to_owned()];
+        }
+        if let Some(entry) = targets.targets.get_mut(2) {
+            entry.keywords = vec!["Refactoring".to_owned()];
+        }
+
+        assert_eq!(
+            targets.offers(&tags(&["coding", "refactoring"]), 8),
+            vec!["t01".to_owned(), "t02".to_owned()]
         );
     }
 
@@ -606,7 +810,7 @@ mod delegation_offer_tests {
     }
 
     #[test]
-    fn offers_with_no_tags_are_deterministic() {
+    fn offers_without_a_match_are_empty() {
         let targets = DelegationTargets {
             targets: vec![
                 target("zeta", "worker", &[]),
@@ -616,9 +820,8 @@ mod delegation_offer_tests {
             ..DelegationTargets::default()
         };
 
-        let expected = vec!["alpha".to_owned(), "mid".to_owned(), "zeta".to_owned()];
-        assert_eq!(targets.offers(&BTreeSet::new(), 8), expected);
-        assert_eq!(targets.offers(&BTreeSet::new(), 8), expected);
+        assert!(targets.offers(&BTreeSet::new(), 8).is_empty());
+        assert!(targets.offers(&tags(&["unrelated"]), 8).is_empty());
     }
 }
 

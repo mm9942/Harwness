@@ -31,12 +31,14 @@ impl ChatApp {
     /// Wie [`Self::poll_goal_marker`], mit fester Uhr (Tests).
     pub(super) fn poll_goal_marker_at(&mut self, now: Instant) -> bool {
         let Some(services) = self.plan_services.as_ref() else {
-            return self.goal_tracker.clear();
+            return self.monitoring.goal_tracker.clear();
         };
         let plans = Arc::clone(&services.plan_store);
         let goals = Arc::clone(&services.goal_store);
         let Some(lines) = crate::i18n::with_language(self.language, || {
-            self.goal_tracker.poll(plans.as_ref(), goals.as_ref(), now)
+            self.monitoring
+                .goal_tracker
+                .poll(plans.as_ref(), goals.as_ref(), now)
         }) else {
             return false;
         };
@@ -49,7 +51,7 @@ impl ChatApp {
     /// Die Statuszeilen-Spans der Goal-Marke (leer ohne aktives Goal).
     pub(super) fn goal_status_spans(&self, theme: Theme, width: u16) -> Vec<Span<'static>> {
         crate::i18n::with_language(self.language, || {
-            crate::goal_marker::status_spans(self.goal_tracker.marker(), theme, width)
+            crate::goal_marker::status_spans(self.monitoring.goal_tracker.marker(), theme, width)
         })
     }
 }
@@ -137,7 +139,7 @@ mod tests {
             app.poll_goal_marker_at(start),
             "erste Abfrage setzt die Marke"
         );
-        let cells_before = app.cells.len();
+        let cells_before = app.conversation.cells.len();
         let marker: String = app
             .goal_status_spans(Theme::Dark, 120)
             .iter()
@@ -173,7 +175,11 @@ mod tests {
             "innerhalb des Intervalls wird nicht gelesen"
         );
         assert!(app.poll_goal_marker_at(start + GOAL_POLL_INTERVAL));
-        assert_eq!(app.cells.len(), cells_before + 1, "eine Verlaufszeile");
+        assert_eq!(
+            app.conversation.cells.len(),
+            cells_before + 1,
+            "eine Verlaufszeile"
+        );
         let marker: String = app
             .goal_status_spans(Theme::Dark, 120)
             .iter()

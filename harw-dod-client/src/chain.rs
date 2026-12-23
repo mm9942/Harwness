@@ -535,11 +535,14 @@ impl ExecutionChainReport {
                     "warden",
                     Ready,
                     Ok,
-                    "enabled (every kill still needs a human-approved proof)",
+                    "enabled (socket activation only, policy effect unknown)",
                 ),
-                WardenState::Disabled => {
-                    ChainItem::new("warden", Ready, Ok, "disabled: observe only")
-                }
+                WardenState::Disabled => ChainItem::new(
+                    "warden",
+                    Ready,
+                    Ok,
+                    "activation disabled, residual holds unknown",
+                ),
                 WardenState::Unknown => ChainItem::new("warden", Ready, Warn, "state unknown"),
             },
         };
@@ -818,7 +821,7 @@ mod tests {
   ready      trampoline               ok   /usr/local/bin/harw-job-exec
   ready      landlock-abi             ok   ABI 6: filesystem enforced, TCP partial
   ready      dod-profile-covers-root  ok   profile harw-jobs covers /user.slice/user-1000.slice/user@1000.service/app.slice/harw-serve.service
-  ready      warden                   ok   disabled: observe only
+  ready      warden                   ok   activation disabled, residual holds unknown
   ready      serve-workspace          skip not inside a project workspace";
 
     const NO_BWRAP: &str = "execution chain: ready
@@ -834,7 +837,7 @@ mod tests {
   ready      trampoline               ok   /usr/local/bin/harw-job-exec
   ready      landlock-abi             ok   ABI 6: filesystem enforced, TCP partial
   ready      dod-profile-covers-root  ok   profile harw-jobs covers /user.slice/user-1000.slice/user@1000.service/app.slice/harw-serve.service
-  ready      warden                   ok   disabled: observe only
+  ready      warden                   ok   activation disabled, residual holds unknown
   ready      serve-workspace          skip not inside a project workspace";
 
     const NO_DELEGATION: &str = "execution chain: installed
@@ -850,7 +853,7 @@ mod tests {
   ready      trampoline               ok   /usr/local/bin/harw-job-exec
   ready      landlock-abi             ok   ABI 6: filesystem enforced, TCP partial
   ready      dod-profile-covers-root  skip no cgroup root
-  ready      warden                   ok   disabled: observe only
+  ready      warden                   ok   activation disabled, residual holds unknown
   ready      serve-workspace          warn serve worker jobs use /home/u/.harw (its working directory) as workspace root, not the project /home/u/src/app";
 
     const NO_DOD: &str = "execution chain: ready

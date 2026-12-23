@@ -59,6 +59,27 @@ mod tests {
     use harw_extension_api::contributors::ToolProvider as _;
     use harw_tools::ToolName;
 
+    #[test]
+    fn every_tool_has_concise_model_help_with_the_same_contract() {
+        let provider = LensToolProvider::new();
+        for full in provider.tools() {
+            let name = ToolName::new(full.name());
+            let concise = provider.model_tool_spec(&name);
+            assert!(
+                concise.is_some_and(|concise| {
+                    let harw_tools::ToolSpec::Function(original) = &full;
+                    let harw_tools::ToolSpec::Function(projected) = &concise;
+                    projected.description.len() < original.description.len()
+                        && projected.description.contains("Read-only")
+                        && harw_tools::model_schema::authored_model_spec(&full, concise.clone())
+                            .is_ok()
+                }),
+                "{}",
+                full.name()
+            );
+        }
+    }
+
     /// Genau ein Werkzeug wird beworben -- die begründete Entscheidung aus
     /// `ask_tool.rs`s `//!`-Block, kein Versehen.
     #[test]

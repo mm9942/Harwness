@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_settings_title">Server model and reasoning effort</string>
+    <string name="personal_uia_settings_applied">Model change confirmed. Reopen this UIA to use its new settings.</string>
+    <string name="personal_uia_settings_unsupported">This coordinator does not support model settings.</string>
+    <string name="personal_uia_settings_denied">Model settings need separate permission for this UIA and device. Check the current grant and configuration.</string>
+    <string name="personal_uia_settings_revoked">Access was revoked. Verify the selected UIA again.</string>
+    <string name="personal_uia_settings_busy">Another request is in progress. Try again when it finishes.</string>
+    <string name="personal_uia_settings_unavailable">Model settings could not be verified. No changes were queued.</string>
+    <string name="personal_uia_settings_stale">This selection is out of date. Reopen the UIA to review the current configuration.</string>
+    <string name="personal_uia_settings_unconfirmed">Change unconfirmed. Reopen the UIA and check its settings before making another change.</string>
+    <string name="personal_uia_settings_coordinator">Coordinator · %1$s</string>
+    <string name="personal_uia_settings_loading">Checking model settings…</string>
+    <string name="personal_uia_settings_revision">Configuration revision %1$s</string>
+    <string name="personal_uia_settings_current">Current model</string>
+    <string name="personal_uia_settings_unset">No model configured</string>
+    <string name="personal_uia_settings_review">Review new model</string>
+    <string name="personal_uia_settings_scope">Future messages to this UIA can go to the selected provider. The change applies across authorized devices. Private rooms keep their own settings.</string>
+    <string name="personal_uia_settings_empty">No other approved models are available.</string>
+    <string name="personal_uia_settings_pending">Finish your draft or check the pending message receipt before changing models.</string>
+    <string name="personal_uia_settings_saving">Applying…</string>
+    <string name="personal_uia_settings_apply">Apply to this UIA</string>
+    <string name="personal_uia_settings_choice">Provider · %1$s\nModel · %2$s\nReasoning effort · %3$s</string>
+    <string name="personal_uia_settings_default">Default</string>
+    <string name="personal_uia_history_outreach">Conversation started by the UIA</string>
+    <string name="personal_uia_unsent_recovery">Secure storage was unavailable. Nothing was sent. Reopen the conversation to review your draft.</string>
+    <string name="personal_uia_reopen_active">Reopen %1$s</string>
+</resources>

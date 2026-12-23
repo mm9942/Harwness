@@ -87,6 +87,13 @@ forbidden = [
   "lens.ask",
 ]
 
+[selection]
+task_kinds = ["exploration"]
+keywords = [
+  "erkunden", "explore", "finden", "find", "suchen", "search", "lesen", "read",
+  "datei", "file", "übersicht", "overview",
+]
+
 [spawn]
 max_depth = 0
 

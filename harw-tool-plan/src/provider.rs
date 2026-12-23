@@ -28,10 +28,10 @@
 use std::time::Duration;
 
 use harw_authority::Permission;
-use harw_tools::schema_helpers::{object_schema_from_pairs, string_property};
+use harw_tools::schema_helpers::{object_schema_from_pairs, property, string_property};
 use harw_tools::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolOutput, ToolsError,
-    schema::JsonSchema,
+    schema::{JsonSchema, JsonSchemaType},
     spec::{FunctionToolSpec, ToolName, ToolSpec},
 };
 use harw_types::cancel::CancelToken;
@@ -41,7 +41,8 @@ use tokio::sync::oneshot;
 use crate::ask_user::{self, AskUserArgs};
 use crate::plan_file::{self, PlanFileError};
 use crate::prompt::{
-    AskUserPrompt, PlanEnterPrompt, PlanExitDecision, PlanExitPrompt, PlanUiRequest, PlanUiSender,
+    AskUserPrompt, PlanEnterPrompt, PlanExitDecision, PlanExitPrompt, PlanExitWorkDriverTarget,
+    PlanUiRequest, PlanUiSender,
 };
 use crate::session::PlanSession;
 use crate::{ASK_USER_TOOL, PLAN_ENTER_TOOL, PLAN_EXIT_TOOL, PLAN_WRITE_TOOL};
@@ -81,6 +82,7 @@ pub struct PlanToolProvider {
     ui: Option<PlanUiSender>,
     exit_timeout: Duration,
     ask_timeout: Duration,
+    hosted_questions: bool,
     enter_timeout: Duration,
 }
 
@@ -97,8 +99,16 @@ impl PlanToolProvider {
             ui,
             exit_timeout: PLAN_EXIT_TIMEOUT,
             ask_timeout: ASK_USER_TIMEOUT,
+            hosted_questions: false,
             enter_timeout: PLAN_ENTER_TIMEOUT,
         }
+    }
+
+    /// Enables the hosted interaction description for the session root.
+    #[must_use]
+    pub fn with_hosted_questions(mut self) -> Self {
+        self.hosted_questions = true;
+        self
     }
 
     /// Nur Tests: kürzere Wartezeiten.
@@ -166,18 +176,30 @@ harw_tools::tool_provider! {
         PLAN_EXIT_TOOL => {
             spec: Self::spec(
                 PLAN_EXIT_TOOL,
-                "Present the finished plan to the user for approval (like ExitPlanMode). The TUI \
-                 shows it with three options: implement in auto mode, implement with per-change \
-                 approval, or keep planning with feedback. Only works in plan mode, only in the \
-                 interactive TUI. Call it only after plan.write.",
+                "Present the finished plan to the user for approval. The interactive TUI can \
+                 implement in auto mode, ask before individual changes, or keep planning. Pass \
+                 an exact persisted graph reference to offer a separately approved background \
+                 WorkDriver run. Only works in plan mode after plan.write.",
                 object_schema_from_pairs(
-                    &[(
-                        "plan_path",
-                        string_property(&format!(
-                            "The plan written with plan.write, e.g. {}/<slug>.md",
-                            plan_file::plan_display_prefix()
-                        )),
-                    )],
+                    &[
+                        (
+                            "plan_path",
+                            string_property(&format!(
+                                "The plan written with plan.write, e.g. {}/<slug>.md",
+                                plan_file::plan_display_prefix()
+                            )),
+                        ),
+                        (
+                            "work_driver_target",
+                            object_schema_from_pairs(
+                                &[
+                                    ("plan_id", string_property("The exact ID of the persisted plan graph.")),
+                                    ("plan_revision", property(JsonSchemaType::Integer, "The exact positive revision of the persisted plan graph.")),
+                                ],
+                                &["plan_id", "plan_revision"],
+                            ),
+                        ),
+                    ],
                     &["plan_path"],
                 ),
             ),
@@ -209,12 +231,18 @@ harw_tools::tool_provider! {
         ASK_USER_TOOL => {
             spec: Self::spec(
                 ASK_USER_TOOL,
-                "Ask the user 1-4 multiple-choice questions (2-4 options each, free text \
+                if provider.hosted_questions {
+                    "Ask the user 1-4 multiple-choice questions (2-4 options each, with free text). \
+                     The chat pauses until the user answers. Use this tool to clarify requirements \
+                     and choices that need the user's input. Read-only."
+                } else {
+                    "Ask the user 1-4 multiple-choice questions (2-4 options each, free text \
                  'Other' is always offered) in a selection window and get her answers. Use it \
                  to clarify requirements instead of guessing, and for every decision the user has \
                  to make: never end a message with a question in plain text when this tool is \
                  available. Read-only. Not available outside the interactive TUI: then make an \
-                 assumption and state it.",
+                 assumption and state it."
+                },
                 ask_user::parameter_schema(),
             ),
             permission: Permission::ReadWorkspace,
@@ -263,6 +291,8 @@ struct WriteArgs {
 #[serde(deny_unknown_fields)]
 struct ExitArgs {
     plan_path: String,
+    #[serde(default)]
+    work_driver_target: Option<PlanExitWorkDriverTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +390,15 @@ impl PlanToolExecutor {
                  plan.enter)"
             )));
         }
+        if args
+            .work_driver_target
+            .as_ref()
+            .is_some_and(|target| !target.has_valid_id())
+        {
+            return Ok(ToolOutput::error(format!(
+                "{PLAN_EXIT_TOOL}: invalid WorkDriver plan ID"
+            )));
+        }
         let slug = match session.dir().resolve(&args.plan_path) {
             Ok(slug) => slug,
             Err(error) => return Ok(ToolOutput::error(format!("{PLAN_EXIT_TOOL}: {error}"))),
@@ -379,7 +418,11 @@ impl PlanToolExecutor {
             Ok(path) => path,
             Err(error) => return Ok(ToolOutput::error(format!("{PLAN_EXIT_TOOL}: {error}"))),
         };
-        let (prompt, decision) = PlanExitPrompt::new(slug.clone(), path, content.clone());
+        let (mut prompt, decision) = PlanExitPrompt::new(slug.clone(), path, content.clone());
+        let work_driver_requested = args.work_driver_target.is_some();
+        if let Some(target) = args.work_driver_target {
+            prompt = prompt.with_work_driver_target(target);
+        }
         if !self.send(PlanUiRequest::ExitPlan(prompt)) {
             return Ok(ToolOutput::error(format!(
                 "{PLAN_EXIT_TOOL}: {PLAN_NO_UI_MSG}"
@@ -422,6 +465,21 @@ impl PlanToolExecutor {
                              Plan erneut mit plan.exit vor.",
                 }))
             }
+            Some(PlanExitDecision::StartWorkDriver) if work_driver_requested && !empty => {
+                session.set_current_slug(Some(slug.clone()));
+                session.pinned().pin(&slug, &content);
+                ToolOutput::json(serde_json::json!({
+                    "approved": true,
+                    "plan_path": display,
+                    "work_driver": "pending_approval",
+                    "next": "Finish this planning turn without implementing the plan or \
+                             enqueueing any work. The TUI will ask for approval to start \
+                             the selected WorkDriver job.",
+                }))
+            }
+            Some(PlanExitDecision::StartWorkDriver) => ToolOutput::error(format!(
+                "{PLAN_EXIT_TOOL}: a nonempty plan and exact WorkDriver target are required"
+            )),
             None => ToolOutput::error(format!(
                 "{PLAN_EXIT_TOOL}: keine Entscheidung (Fenster geschlossen oder Zeitablauf) — der \
                  Plan-Modus bleibt aktiv; frage die Nutzerin, wie es weitergehen soll"
@@ -837,6 +895,53 @@ mod tests {
                 .pinned()
                 .get()
                 .is_some_and(|doc| doc.content.contains("1. Schritt"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_exit_work_driver_returns_a_distinct_handoff() -> TestResult {
+        let fx = fixture()?;
+        fx.session
+            .dir()
+            .write("auth", "# Plan")
+            .map_err(ctx("write"))?;
+        let (sender, mut receiver) = plan_ui_channel();
+        let provider = PlanToolProvider::new(fx.session.clone(), Some(sender));
+        let ui = tokio::spawn(async move {
+            let Some(PlanUiRequest::ExitPlan(prompt)) = receiver.recv().await else {
+                return Err(TestError::Missing("plan exit prompt"));
+            };
+            let target = prompt
+                .work_driver_target()
+                .ok_or(TestError::Missing("WorkDriver target"))?;
+            assert_eq!(target.plan_id, "auth-graph");
+            assert_eq!(target.plan_revision.get(), 7);
+            assert!(prompt.decide(PlanExitDecision::StartWorkDriver));
+            Ok(())
+        });
+        let out = run(
+            &provider,
+            &fx.root,
+            &fx.sandbox,
+            PLAN_EXIT_TOOL,
+            serde_json::json!({
+                "plan_path": "auth",
+                "work_driver_target": { "plan_id": "auth-graph", "plan_revision": 7 },
+            }),
+        )
+        .await?;
+        ui.await.map_err(ctx("ui task"))??;
+        let ToolOutput::Json { content } = out else {
+            return Err(TestError::Unexpected(format!("{out:?}")));
+        };
+        assert_eq!(content["work_driver"], "pending_approval");
+        assert!(content.get("mode").is_none());
+        assert!(
+            fx.session
+                .pinned()
+                .get()
+                .is_some_and(|doc| doc.content == "# Plan")
         );
         Ok(())
     }

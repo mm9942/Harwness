@@ -101,6 +101,7 @@ fn run(cli: Cli) -> Result<(), HubError> {
             peers = config.peers.len(),
             bearer_tokens = config.bearer_tokens.len(),
             persistence,
+            reviewed_purposes = config.reviewed_purposes.len(),
             store_path = store_display.as_deref(),
             "harw-auth-hub listening"
         );

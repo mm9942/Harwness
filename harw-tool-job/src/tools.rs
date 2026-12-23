@@ -1140,9 +1140,11 @@ impl JobToolExecutor {
             owner_agent: None,
             kind: None,
         };
-        match manager
-            .start_launch_with_origin(request, launch, origin)
-            .await
+        match harw_command::with_work_observation(
+            context.work_observer(),
+            manager.start_launch_with_origin(request, launch, origin),
+        )
+        .await
         {
             Ok(status) => {
                 info!(job_id = %status.meta.job_id, "job.start");

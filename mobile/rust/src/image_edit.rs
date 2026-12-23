@@ -148,10 +148,6 @@ impl PreparedImageEdit {
         })
     }
 
-    pub fn route(&self) -> &ImageEditRoute {
-        &self.route
-    }
-
     /// These are the exact sanitized bytes which may be sent after confirmation.
     pub fn source(&self) -> &[u8] {
         &self.source

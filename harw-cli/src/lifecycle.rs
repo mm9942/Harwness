@@ -15,6 +15,10 @@
 //!   `<home>/logs/harw-gateway.log`. Alle externen Aufrufe werden von reinen
 //!   Funktionen als Argumentvektoren gebaut (testbar ohne Ausführung);
 //!   `HARW_GATEWAY_BACKEND` erzwingt ein Backend.
+//! - [`cap_home_logs`] begrenzt dieses Log und `<home>/logs/work-driver.log`
+//!   auf je [`LOG_FILE_MAX_BYTES`] plus [`LOG_FILE_GENERATIONS`] ältere
+//!   Fassungen: vor dem losgelösten Start und regelmäßig im laufenden Gateway
+//!   (`crate::observe`).
 //! - [`ShutdownSignals`]: SIGTERM/SIGINT als Auslöser des geordneten Shutdowns
 //!   von `harw serve` (G-022, `crate::serve_until`).
 //!
@@ -38,6 +42,7 @@ use harw_install::{
     Platform, RenderPaths, ServiceKind, ServiceManager, ServiceSpec, UninstallScope,
     detect_service_manager,
 };
+use harw_job_runtime::detached::detach_command;
 
 use crate::cli::{GatewayAction, ServiceAction};
 use crate::home::resolve_home;
@@ -393,7 +398,12 @@ impl GatewayOp {
             #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
             GatewayAction::OwnerCreationReceipt { .. } => None,
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            GatewayAction::OwnerPlacementHub { .. }
+            | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. }
+            | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+            GatewayAction::OwnerHubOnionIdentity { .. } => None,
         }
     }
 }
@@ -488,8 +498,18 @@ pub fn gateway_service(
     action: GatewayAction,
 ) -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
+    if matches!(
+        &action,
+        GatewayAction::OwnerPlacementHub { .. }
+            | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. }
+            | GatewayAction::VerifyOwnerCreationReadiness { .. }
+    ) {
         return Err("Owner placement and verification are not local service actions".into());
+    }
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    if matches!(&action, GatewayAction::OwnerHubOnionIdentity { .. }) {
+        return Err("Owner Hub Onion identity is not a local service action".into());
     }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if matches!(&action, GatewayAction::OwnerCreationReceipt { .. }) {
@@ -517,6 +537,241 @@ pub fn gateway_service(
     match gateway_state(backend, &gateway, &home) {
         Ok(state) => println!("Gateway-Dienst [{backend}]: {state}"),
         Err(error) => tracing::warn!(error = %error, "gateway.service.status_unavailable"),
+    }
+    Ok(())
+}
+
+/// Unit- bzw. Plist-Datei des Gateways im Vergleich zur eigenen Ausgabe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatewayUnit {
+    Missing,
+    /// Bytegleich mit der Datei, die `harw gateway install` schreiben würde,
+    /// oder mit ihrer älteren Fassung ohne die `LogRateLimit*`-Zeilen.
+    Same,
+    /// Vorhanden, aber anders oder nicht als normale Datei lesbar.
+    Foreign,
+}
+
+/// Lokal beobachteter Zustand des verwalteten Gateway-Dienstes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GatewayServiceState {
+    pub(crate) unit: GatewayUnit,
+    /// Digest der erwarteten Datei, unabhängig von der vorhandenen.
+    pub(crate) expected: harw_types::ContentDigest,
+    pub(crate) running: bool,
+    /// `None`, wenn der Dienstmanager keine deutbare Antwort gibt.
+    pub(crate) autostart: Option<bool>,
+}
+
+/// Ob ein Dienstmanager den Gateway steuert (nicht der Hintergrundprozess).
+pub(crate) fn gateway_service_managed() -> Result<bool, String> {
+    Ok(detect_gateway_backend()? != GatewayBackend::Detached)
+}
+
+/// Pfad und erwarteter Inhalt der Dienstdatei für diese Binärdatei und `home`.
+fn gateway_unit(
+    backend: GatewayBackend,
+    home: &Path,
+) -> Result<(ServiceSpec, PathBuf, String), String> {
+    let [_serve, spec] = service_specs(
+        &std::env::current_exe().map_err(|error| error.to_string())?,
+        home,
+    );
+    let (path, text) = match backend {
+        GatewayBackend::SystemdUser => (
+            systemd_user_unit_dir(
+                std::env::var_os("XDG_CONFIG_HOME"),
+                std::env::var_os("HOME"),
+            )?
+            .join(format!("{}.service", spec.name)),
+            harw_install::service_systemd::SystemdServiceManager::new().render_unit(&spec),
+        ),
+        GatewayBackend::Launchd => (
+            launch_agent_plist_path(std::env::var_os("HOME"), &spec.name)?,
+            harw_install::service_launchd::LaunchdServiceManager::new().render_unit(&spec),
+        ),
+        GatewayBackend::Detached => {
+            return Err("Kein Dienstmanager für den Gateway erkannt".to_owned());
+        }
+    };
+    Ok((spec, path, text))
+}
+
+/// Vergleicht die Dienstdatei Byte für Byte, ohne Links zu folgen.
+fn compare_unit(path: &Path, expected: &str) -> GatewayUnit {
+    use std::io::Read as _;
+
+    let file = match harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_only()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return GatewayUnit::Missing,
+        Err(_) => return GatewayUnit::Foreign,
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return GatewayUnit::Foreign;
+    }
+    // Ein Byte mehr als erwartet genügt, um eine längere Datei zu erkennen.
+    let limit = u64::try_from(expected.len()).map_or(u64::MAX, |len| len.saturating_add(1));
+    let mut found = Vec::new();
+    match file.take(limit).read_to_end(&mut found) {
+        Ok(_) if found == expected.as_bytes() => GatewayUnit::Same,
+        _ => GatewayUnit::Foreign,
+    }
+}
+
+/// Der Unit-Text ohne die `LogRateLimit*`-Zeilen, sonst bytegleich (rein).
+fn without_log_limits(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|line| !line.starts_with("LogRateLimit"))
+        .collect()
+}
+
+/// Wie [`compare_unit`], erkennt aber auch die Datei einer älteren Version,
+/// die noch keine Log-Grenze schrieb. Sie bleibt gültig und bekommt die Grenze
+/// mit dem nächsten `harw gateway install`.
+fn compare_own_unit(path: &Path, expected: &str) -> GatewayUnit {
+    match compare_unit(path, expected) {
+        GatewayUnit::Foreign => compare_unit(path, &without_log_limits(expected)),
+        unit => unit,
+    }
+}
+
+/// Liest den Dienstzustand. Der Dienstmanager wird nur für die eigene,
+/// unveränderte Dienstdatei gefragt.
+pub(crate) fn gateway_service_state(home: &Path) -> Result<GatewayServiceState, String> {
+    let backend = detect_gateway_backend()?;
+    let (spec, path, text) = gateway_unit(backend, home)?;
+    let unit = compare_own_unit(&path, &text);
+    let (running, autostart) = if unit == GatewayUnit::Same {
+        (
+            matches!(
+                gateway_state(backend, &spec, home)?,
+                GatewayRunState::Running(_)
+            ),
+            match gateway_autostart(backend, &spec.name) {
+                GatewayAutostart::Enabled => Some(true),
+                GatewayAutostart::Disabled => Some(false),
+                GatewayAutostart::Unavailable | GatewayAutostart::Unknown => None,
+            },
+        )
+    } else {
+        (false, None)
+    };
+    Ok(GatewayServiceState {
+        unit,
+        expected: harw_types::ContentDigest::of(text.as_bytes()),
+        running,
+        autostart,
+    })
+}
+
+/// Was eine regelmäßige Prüfung über den Gateway-Dienst beobachtet.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatewayObservation {
+    /// Weder Dienstdatei noch PID-Datei vorhanden.
+    Absent,
+    /// Eine Dienstdatei, die dieses harw so nicht schreiben würde.
+    Foreign,
+    Stopped,
+    Running,
+}
+
+/// Liest den Laufzustand für eine regelmäßige Prüfung: ohne Änderung, Ausgabe
+/// und Logzeile. Anders als [`gateway_state`] gilt eine nicht deutbare Antwort
+/// nie als gestoppt.
+///
+/// # Errors
+/// Wenn der Zustand nicht sicher feststellbar ist.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn gateway_observation(home: &Path) -> Result<GatewayObservation, String> {
+    let backend = detect_gateway_backend()?;
+    if backend == GatewayBackend::Detached {
+        return detached_observation(&gateway_pid_path(home));
+    }
+    let (spec, path, text) = gateway_unit(backend, home)?;
+    match compare_own_unit(&path, &text) {
+        GatewayUnit::Missing => Ok(GatewayObservation::Absent),
+        GatewayUnit::Foreign => Ok(GatewayObservation::Foreign),
+        GatewayUnit::Same if backend == GatewayBackend::SystemdUser => {
+            let output = run_command(&systemd_status_command(&spec.name))?;
+            systemd_observation(&String::from_utf8_lossy(&output.stdout))
+        }
+        GatewayUnit::Same => Ok(match gateway_state(backend, &spec, home)? {
+            GatewayRunState::Running(_) => GatewayObservation::Running,
+            GatewayRunState::Stopped => GatewayObservation::Stopped,
+            GatewayRunState::NotInstalled => GatewayObservation::Absent,
+        }),
+    }
+}
+
+/// Deutet `systemctl --user is-active` (rein). Ohne Verbindung zum
+/// Dienstmanager bleibt die Ausgabe leer; das ist kein gestoppter Dienst.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn systemd_observation(stdout: &str) -> Result<GatewayObservation, String> {
+    match stdout.lines().next().map(str::trim) {
+        Some("active" | "activating" | "reloading" | "refreshing") => {
+            Ok(GatewayObservation::Running)
+        }
+        Some("inactive" | "failed" | "deactivating") => Ok(GatewayObservation::Stopped),
+        _ => Err("Antwort des Dienstmanagers nicht deutbar".to_owned()),
+    }
+}
+
+/// Wie [`detached_running_pid`], aber ohne Logzeile bei einer veralteten
+/// PID-Datei. Ungültiger Inhalt ist hier ein Fehler.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn detached_observation(pid_path: &Path) -> Result<GatewayObservation, String> {
+    let raw = match std::fs::read_to_string(pid_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GatewayObservation::Absent);
+        }
+        Err(_) => return Err("PID-Datei nicht lesbar".to_owned()),
+    };
+    let pid = parse_pid_file(&raw).ok_or("PID-Datei ohne gültigen Inhalt")?;
+    if !pid_alive(ProcFamily::current(), pid)? {
+        return Ok(GatewayObservation::Stopped);
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) if !cmdline_is_gateway(&cmdline) => Ok(GatewayObservation::Stopped),
+        _ => Ok(GatewayObservation::Running),
+    }
+}
+
+/// Richtet den Dienst ein, startet ihn oder schaltet den Autostart ein.
+/// Stoppt nichts und überschreibt keine fremde Dienstdatei.
+pub(crate) fn ensure_gateway_service(home: &Path) -> Result<(), String> {
+    let backend = detect_gateway_backend()?;
+    let (spec, _, _) = gateway_unit(backend, home)?;
+    let state = gateway_service_state(home)?;
+    let mut ops = Vec::new();
+    match state.unit {
+        GatewayUnit::Foreign => {
+            return Err("Vorhandene Dienstdatei des Gateways weicht ab".to_owned());
+        }
+        GatewayUnit::Missing => {
+            // launchd lädt einen bereits geladenen Agent neu und stoppt ihn dabei.
+            if gateway_state(backend, &spec, home)? != GatewayRunState::NotInstalled {
+                return Err("Gateway-Dienst ist ohne eigene Dienstdatei geladen".to_owned());
+            }
+            ops.push(GatewayOp::Install);
+        }
+        GatewayUnit::Same => {
+            if state.autostart == Some(false) {
+                ops.push(GatewayOp::Enable);
+            }
+            if !state.running {
+                ops.push(GatewayOp::Start);
+            }
+        }
+    }
+    for op in ops {
+        tracing::info!(backend = ?backend, op = ?op, "gateway.service.action");
+        match backend {
+            GatewayBackend::SystemdUser => systemd_gateway(op, &spec)?,
+            GatewayBackend::Launchd => launchd_gateway(op, &spec)?,
+            GatewayBackend::Detached => return Err("Kein Dienstmanager".to_owned()),
+        }
     }
     Ok(())
 }
@@ -983,8 +1238,148 @@ fn gateway_pid_path(home: &Path) -> PathBuf {
 }
 
 /// Log des losgelösten Gateways (stdout+stderr): `<home>/logs/harw-gateway.log`.
+/// Seine Größe begrenzt [`cap_log_file`].
 fn gateway_log_path(home: &Path) -> PathBuf {
     harw_home::paths::logs_dir(home).join(format!("{GATEWAY_SERVICE_NAME}.log"))
+}
+
+/// Größe, ab der ein von laufenden Prozessen beschriebenes Log gekürzt wird.
+const LOG_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Zahl der älteren Fassungen (`<log>.1` ist die neueste).
+const LOG_FILE_GENERATIONS: u32 = 3;
+
+/// Log der losgelösten WorkDriver (`crate::chat_work_driver`).
+const WORK_DRIVER_LOG: &str = "work-driver.log";
+
+/// Begrenzt die Logs unter `<home>/logs`, die harw-Prozesse über eine
+/// umgeleitete Ausgabe beschreiben.
+///
+/// # Description
+/// Behandelt genau `harw-gateway.log` und `work-driver.log`; andere Dateien
+/// im Verzeichnis bleiben unberührt. Beide werden versucht, auch wenn die
+/// erste scheitert.
+///
+/// # Errors
+/// Der erste Fehler aus [`cap_log_file`].
+pub(crate) fn cap_home_logs(home: &Path) -> std::io::Result<()> {
+    let gateway = cap_log_file(&gateway_log_path(home), LOG_FILE_MAX_BYTES);
+    let work_driver = cap_log_file(
+        &harw_home::paths::logs_dir(home).join(WORK_DRIVER_LOG),
+        LOG_FILE_MAX_BYTES,
+    );
+    gateway.and(work_driver).map(|_| ())
+}
+
+/// Verschiebt den neuesten Teil eines zu großen Logs nach `<path>.1` und leert
+/// das Log.
+///
+/// # Description
+/// Kopieren und Kürzen statt Umbenennen: laufende Prozesse halten die Datei
+/// mit `O_APPEND` offen und schrieben nach einem Umbenennen in die alte
+/// Fassung weiter. Zeilen, die genau zwischen Kopie und Kürzen entstehen,
+/// gehen verloren. Übernommen werden höchstens die letzten `2 * max_bytes`
+/// (plus was während der Kopie dazukommt, zusammen nie über
+/// `3 * max_bytes`); die älteste Fassung entfällt vor der Kopie, die übrigen
+/// rücken auf.
+///
+/// # Returns
+/// `true`, wenn gekürzt wurde. `false`, wenn die Datei fehlt, klein genug
+/// oder keine normale Datei ist (Links wird nicht gefolgt) oder gerade ein
+/// anderer harw-Prozess sie kürzt.
+///
+/// # Errors
+/// I/O-Fehler; das Log selbst bleibt dann unverändert, die älteste Fassung
+/// kann schon fehlen.
+pub(crate) fn cap_log_file(path: &Path, max_bytes: u64) -> std::io::Result<bool> {
+    let file = match harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_write()) {
+        Ok(file) => file,
+        Err(error) => {
+            // Fehlt, oder ist ein Link, Verzeichnis, Gerät: kein eigenes Log.
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_file() => Err(error),
+                Ok(_) => Ok(false),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(error),
+            };
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() <= max_bytes {
+        return Ok(false);
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let len = file.metadata()?.len();
+    if len <= max_bytes {
+        return Ok(false);
+    }
+
+    let fresh = log_sibling(path, ".new");
+    remove_if_present(&fresh)?;
+    // Die älteste Fassung weicht vor der Kopie: auf einer fast vollen Platte
+    // macht erst sie den Platz dafür frei.
+    remove_if_present(&log_sibling(path, &format!(".{LOG_FILE_GENERATIONS}")))?;
+    let start = len.saturating_sub(max_bytes.saturating_mul(2));
+    let kept = copy_log_tail(&file, start, max_bytes, &fresh)
+        .and_then(|()| shift_log_generations(path, &fresh));
+    if let Err(error) = kept {
+        if let Err(cleanup) = remove_if_present(&fresh) {
+            tracing::debug!(error = ?cleanup.kind(), "lifecycle.log_cap.cleanup_failed");
+        }
+        return Err(error);
+    }
+    file.set_len(0)?;
+    Ok(true)
+}
+
+/// Kopiert das Log ab `start` in die neue Datei `target`, höchstens
+/// `3 * max_bytes`.
+fn copy_log_tail(
+    mut log: &std::fs::File,
+    start: u64,
+    max_bytes: u64,
+    target: &Path,
+) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _};
+
+    log.seek(std::io::SeekFrom::Start(start))?;
+    let mut copy =
+        harw_fsutil::open_nofollow(target, harw_fsutil::OpenMode::write_create_new(0o600))?;
+    std::io::copy(&mut log.take(max_bytes.saturating_mul(3)), &mut copy)?;
+    Ok(())
+}
+
+/// Rückt die älteren Fassungen um eins auf und macht `fresh` zu `<path>.1`.
+fn shift_log_generations(path: &Path, fresh: &Path) -> std::io::Result<()> {
+    for generation in (1..LOG_FILE_GENERATIONS).rev() {
+        let from = log_sibling(path, &format!(".{generation}"));
+        let to = log_sibling(path, &format!(".{}", generation + 1));
+        match std::fs::rename(from, to) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    std::fs::rename(fresh, log_sibling(path, ".1"))
+}
+
+/// `path` mit angehängtem `suffix` am Dateinamen (rein).
+fn log_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Löscht `path`; eine fehlende Datei ist kein Fehler.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Führt eine Gateway-Operation über den PID-basierten Rückfall aus.
@@ -1058,7 +1453,9 @@ fn detached_start(spec: &ServiceSpec, pid_path: &Path, log_path: &Path) -> Resul
 }
 
 /// Startet `spec.exec` losgelöst: eigene Prozessgruppe (Unix) bzw. ohne
-/// Konsole (Windows), stdin leer, stdout/stderr an `log_path` angehängt.
+/// Konsole (Windows), stdin leer, stdout/stderr an `log_path` angehängt. Ein
+/// zu großes Log wird vorher gekürzt; scheitert das, startet der Gateway
+/// trotzdem.
 fn spawn_detached(spec: &ServiceSpec, log_path: &Path) -> Result<std::process::Child, String> {
     let (program, args) = spec
         .exec
@@ -1068,6 +1465,9 @@ fn spawn_detached(spec: &ServiceSpec, log_path: &Path) -> Result<std::process::C
         std::fs::create_dir_all(dir).map_err(|error| {
             format!("Log-Verzeichnis {} nicht anlegbar: {error}", dir.display())
         })?;
+    }
+    if let Err(error) = cap_log_file(log_path, LOG_FILE_MAX_BYTES) {
+        tracing::warn!(error = ?error.kind(), "gateway.detached.log_cap_failed");
     }
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -1090,28 +1490,6 @@ fn spawn_detached(spec: &ServiceSpec, log_path: &Path) -> Result<std::process::C
         .spawn()
         .map_err(|error| format!("Gateway-Prozess {program} nicht startbar: {error}"))
 }
-
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Shell ihn nicht mitbeendet.
-#[cfg(unix)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Konsole ihn nicht mitbeendet.
-#[cfg(windows)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-}
-
-/// Ohne Unix/Windows gibt es keine Loslösung; der Prozess erbt die Gruppe.
-#[cfg(not(any(unix, windows)))]
-fn detach_command(_command: &mut std::process::Command) {}
 
 /// Stoppt den losgelösten Gateway: geordnet, nach [`DETACHED_STOP_GRACE`] hart.
 fn detached_stop(pid_path: &Path) -> Result<(), String> {
@@ -1551,8 +1929,12 @@ pub fn catalog(home_override: Option<PathBuf>, refresh: bool) -> Result<(), Stri
     let mut catalog = harw_model_catalog::embedded_catalog();
     let home = resolve_home(home_override)?;
     if refresh {
-        harw_model_catalog::models_dev::refresh_models(&home.join("cache"), &mut catalog)
-            .map_err(|error| error.to_string())?;
+        let bypassed =
+            harw_model_catalog::models_dev::refresh_models(&home.join("cache"), &mut catalog)
+                .map_err(|error| error.to_string())?;
+        for bypass in &bypassed {
+            tracing::warn!(%bypass, "catalog.refresh.bypassed");
+        }
     }
     println!("{:<12} {:<28} BASE-URL", "ID", "NAME");
     for provider in &catalog {
@@ -1612,7 +1994,9 @@ pub fn uninstall(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
+
+    use harw_registry_defaults::capability_catalog::{self, CapabilityClass};
 
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -1692,12 +2076,10 @@ mod tests {
         // `JobStore::cancel`-Transition wie `/stop`, nur über die
         // Genehmigungs-Befehlsgruppe erreichbar), `approve`/`deny`/`review`/
         // `retry` bleiben bewusst reine Commands ohne `ModelTool` und tauchen
-        // hier deshalb nicht auf. Sie gehören deshalb zur Grundausstattung,
-        // nicht nur zu einer optionalen Erweiterung wie `browser.*`.
-        // `rights_snapshot().tools` liefert sortiert und dublettenfrei
-        // (harw-runtime/src/assembly.rs `rights_snapshot`), deshalb wird hier
-        // als Menge statt per `starts_with`-Präfix verglichen.
-        let base: HashSet<&str> = [
+        // hier deshalb nicht auf. Auch ein Build mit Browser-Unterstützung
+        // braucht eine explizite Freigabe für die Rolle `root`. Die obige
+        // Konfiguration erteilt sie nicht.
+        let expected: BTreeSet<&str> = [
             "fs.read",
             // Native Bilddaten und explizite Vision-Delegation (PR #158).
             // `image.inspect` bleibt trotz lesender Oberfläche freigabepflichtig.
@@ -1788,9 +2170,12 @@ mod tests {
             "dod.status",
             "dod.findings",
             "dod.sensors",
-            // PL-97 B2: der lesende Werkzeug-Index (`harw-ops/src/tool_index_op.rs`),
-            // ebenfalls über `harw_ops::register_all`.
+            // Doctor erfasst die registrierten Werkzeuge vor der begrenzten
+            // Auswahl der Modellschemata. Alle drei Katalogoperationen sind
+            // über `harw_ops::register_all` verfügbar.
             "tool.index",
+            "tool.describe",
+            "tool.discover",
             // `work.result` (harw-ops/src/work_result.rs): liest das Ergebnis
             // eines eigenen, abgeschlossenen Jobs der gebundenen Workspace.
             "work.result",
@@ -1823,29 +2208,36 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let browser: HashSet<&str> = [
-            "browser.open",
-            "browser.observe",
-            "browser.find",
-            "browser.act",
-            "browser.wait",
-            "browser.events",
-            "browser.close",
-        ]
-        .into_iter()
-        .collect();
-        // Workspace --all-features unifies the registry's optional browser
-        // feature into this binary, even though the CLI has no such feature.
-        let with_browser: HashSet<&str> = base.union(&browser).copied().collect();
 
         let advertised = evidence
             .advertised_tools
             .ok_or(TestError::Missing("advertised tool evidence"))?;
-        let advertised: HashSet<&str> = advertised.iter().map(String::as_str).collect();
+        let actual: BTreeSet<&str> = advertised.iter().map(String::as_str).collect();
         assert!(
-            advertised == base || advertised == with_browser,
-            "unexpected tool surface: {advertised:?}"
+            actual == expected,
+            "missing tools: {:?}, unexpected tools: {:?}",
+            expected.difference(&actual).collect::<Vec<_>>(),
+            actual.difference(&expected).collect::<Vec<_>>(),
         );
+        assert!(
+            advertised
+                .iter()
+                .map(String::as_str)
+                .eq(actual.iter().copied()),
+            "doctor must report each registered tool once in sorted order"
+        );
+        for name in ["tool.index", "tool.describe", "tool.discover"] {
+            assert_eq!(
+                capability_catalog::lookup(name).map(|entry| entry.class),
+                Some(CapabilityClass::Meta),
+                "{name}"
+            );
+            assert_eq!(
+                harw_registry_defaults::tool_permission(name),
+                None,
+                "{name}"
+            );
+        }
         assert_eq!(evidence.has_trusted_spawn_context, Some(true));
         assert_eq!(evidence.has_approval_boundary, Some(true));
         Ok(())
@@ -2020,6 +2412,78 @@ mod tests {
         assert_eq!(serve, manager.render_unit(&specs[0]));
         let gateway = std::fs::read_to_string(&written[1]).map_err(ctx("read gateway unit"))?;
         assert!(gateway.contains("ExecStart=/usr/bin/harw gateway\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_compare_unit_accepts_only_the_exact_own_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary unit root"))?;
+        let manager = harw_install::service_systemd::SystemdServiceManager::new();
+        let specs = service_specs(Path::new("/usr/bin/harw"), Path::new("/srv/harw"));
+        let expected = manager.render_unit(&specs[1]);
+        let path = dir.path().join("harw-gateway.service");
+        assert_eq!(compare_unit(&path, &expected), GatewayUnit::Missing);
+        for (text, unit) in [
+            (expected.clone(), GatewayUnit::Same),
+            (format!("{expected}\n"), GatewayUnit::Foreign),
+            (
+                expected.replace("/srv/harw", "/srv/other"),
+                GatewayUnit::Foreign,
+            ),
+            (String::new(), GatewayUnit::Foreign),
+        ] {
+            std::fs::write(&path, text).map_err(ctx("write unit"))?;
+            assert_eq!(compare_unit(&path, &expected), unit);
+        }
+        std::fs::remove_file(&path).map_err(ctx("remove unit"))?;
+        std::fs::create_dir(&path).map_err(ctx("create directory"))?;
+        assert_eq!(compare_unit(&path, &expected), GatewayUnit::Foreign);
+        Ok(())
+    }
+
+    #[test]
+    fn test_older_own_unit_without_log_limits_stays_own() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary unit root"))?;
+        let manager = harw_install::service_systemd::SystemdServiceManager::new();
+        let specs = service_specs(Path::new("/usr/bin/harw"), Path::new("/srv/harw"));
+        let expected = manager.render_unit(&specs[1]);
+        let older = without_log_limits(&expected);
+        assert_eq!(
+            older,
+            expected.replace("LogRateLimitIntervalSec=30s\nLogRateLimitBurst=500\n", "")
+        );
+        assert_eq!(expected.lines().count(), older.lines().count() + 2);
+
+        let path = dir.path().join("harw-gateway.service");
+        assert_eq!(compare_own_unit(&path, &expected), GatewayUnit::Missing);
+        for (text, unit) in [
+            (expected.clone(), GatewayUnit::Same),
+            (older.clone(), GatewayUnit::Same),
+            (
+                older.replace("RestartSec=5", "RestartSec=6"),
+                GatewayUnit::Foreign,
+            ),
+            (
+                expected.replace("LogRateLimitBurst=500", "LogRateLimitBurst=0"),
+                GatewayUnit::Foreign,
+            ),
+        ] {
+            std::fs::write(&path, text).map_err(ctx("write unit"))?;
+            assert_eq!(compare_own_unit(&path, &expected), unit);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compare_unit_never_follows_a_link() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary unit root"))?;
+        let target = dir.path().join("target");
+        let link = dir.path().join("harw-gateway.service");
+        std::os::unix::fs::symlink(&target, &link).map_err(ctx("link unit"))?;
+        assert_eq!(compare_unit(&link, "unit"), GatewayUnit::Foreign);
+        std::fs::write(&target, "unit").map_err(ctx("write target"))?;
+        assert_eq!(compare_unit(&link, "unit"), GatewayUnit::Foreign);
         Ok(())
     }
 
@@ -2468,6 +2932,126 @@ mod tests {
     }
 
     #[test]
+    fn test_cap_log_file_ignores_missing_and_small_logs() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary log dir"))?;
+        let log = dir.path().join("harw-gateway.log");
+        assert!(!cap_log_file(&log, 8).map_err(ctx("missing log"))?);
+        std::fs::write(&log, "12345678").map_err(ctx("write log"))?;
+        assert!(!cap_log_file(&log, 8).map_err(ctx("small log"))?);
+        assert_eq!(
+            std::fs::read_to_string(&log).map_err(ctx("read log"))?,
+            "12345678"
+        );
+        assert!(!dir.path().join("harw-gateway.log.1").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cap_log_file_keeps_the_newest_part_and_open_writers() -> TestResult {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().map_err(ctx("create temporary log dir"))?;
+        let log = dir.path().join("harw-gateway.log");
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map_err(ctx("open log"))?;
+        for n in 0..100 {
+            writeln!(writer, "line {n}").map_err(ctx("write line"))?;
+        }
+
+        assert!(cap_log_file(&log, 64).map_err(ctx("cap log"))?);
+        let kept = std::fs::read_to_string(dir.path().join("harw-gateway.log.1"))
+            .map_err(ctx("read first generation"))?;
+        assert_eq!(kept.len(), 128);
+        assert!(kept.ends_with("line 99\n"), "{kept}");
+        assert!(!dir.path().join("harw-gateway.log.new").exists());
+
+        writeln!(writer, "after").map_err(ctx("write after cap"))?;
+        assert_eq!(
+            std::fs::read_to_string(&log).map_err(ctx("read log"))?,
+            "after\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cap_log_file_never_keeps_more_than_three_generations() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary log dir"))?;
+        let log = dir.path().join("work-driver.log");
+        for n in 0..6 {
+            std::fs::write(&log, format!("run {n}\n").repeat(4)).map_err(ctx("write log"))?;
+            assert!(cap_log_file(&log, 8).map_err(ctx("cap log"))?);
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).map_err(ctx("list logs"))? {
+            let entry = entry.map_err(ctx("log entry"))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "work-driver.log",
+                "work-driver.log.1",
+                "work-driver.log.2",
+                "work-driver.log.3"
+            ]
+        );
+        for (generation, run) in [(1, 5), (2, 4), (3, 3)] {
+            let text =
+                std::fs::read_to_string(dir.path().join(format!("work-driver.log.{generation}")))
+                    .map_err(ctx("read generation"))?;
+            assert!(text.ends_with(&format!("run {run}\n")), "{text}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cap_log_file_never_follows_a_link() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("create temporary log dir"))?;
+        let target = dir.path().join("target");
+        let log = dir.path().join("harw-gateway.log");
+        std::fs::write(&target, "x".repeat(64)).map_err(ctx("write target"))?;
+        std::os::unix::fs::symlink(&target, &log).map_err(ctx("link log"))?;
+        assert!(!cap_log_file(&log, 8).map_err(ctx("cap link"))?);
+        assert_eq!(
+            std::fs::metadata(&target)
+                .map_err(ctx("target size"))?
+                .len(),
+            64
+        );
+        assert!(!dir.path().join("harw-gateway.log.1").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_cap_home_logs_touches_only_its_two_logs() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("create temporary HARW home"))?;
+        cap_home_logs(home.path()).map_err(ctx("cap without logs"))?;
+        let logs = harw_home::paths::logs_dir(home.path());
+        std::fs::create_dir_all(&logs).map_err(ctx("create logs"))?;
+        for name in ["harw-gateway.log", WORK_DRIVER_LOG, "sentinel-serve.log"] {
+            let file = std::fs::File::create(logs.join(name)).map_err(ctx("create log"))?;
+            file.set_len(LOG_FILE_MAX_BYTES + 1)
+                .map_err(ctx("grow log"))?;
+        }
+        cap_home_logs(home.path()).map_err(ctx("cap logs"))?;
+        for (name, len) in [
+            ("harw-gateway.log", 0),
+            (WORK_DRIVER_LOG, 0),
+            ("sentinel-serve.log", LOG_FILE_MAX_BYTES + 1),
+        ] {
+            let found = std::fs::metadata(logs.join(name)).map_err(ctx("log size"))?;
+            assert_eq!(found.len(), len, "{name}");
+        }
+        assert!(!logs.join("sentinel-serve.log.1").exists());
+        Ok(())
+    }
+
+    #[test]
     fn test_detached_pid_file_roundtrip_and_missing_file() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("create temporary HARW home"))?;
         let pid_path = gateway_pid_path(home.path());
@@ -2481,6 +3065,60 @@ mod tests {
         remove_pid_file(&pid_path).map_err(ctx("remove pid file"))?;
         remove_pid_file(&pid_path).map_err(ctx("remove missing pid file"))?;
         assert!(!pid_path.exists());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_systemd_observation_never_reads_silence_as_stopped() {
+        for (stdout, expected) in [
+            ("active\n", Some(GatewayObservation::Running)),
+            ("activating\n", Some(GatewayObservation::Running)),
+            ("reloading\n", Some(GatewayObservation::Running)),
+            ("inactive\n", Some(GatewayObservation::Stopped)),
+            ("failed\n", Some(GatewayObservation::Stopped)),
+            ("deactivating\n", Some(GatewayObservation::Stopped)),
+            ("", None),
+            ("\n", None),
+            ("unknown\n", None),
+        ] {
+            assert_eq!(systemd_observation(stdout).ok(), expected, "{stdout:?}");
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn test_detached_observation_reads_the_pid_file_only() -> TestResult {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().map_err(ctx("temporary home"))?;
+        let pid_path = gateway_pid_path(tmp.path());
+        let observe = || detached_observation(&pid_path);
+        assert_eq!(observe().ok(), Some(GatewayObservation::Absent));
+        assert!(!pid_path.exists());
+        write_pid_file(&pid_path, 0).map_err(ctx("invalid pid file"))?;
+        assert!(observe().is_err());
+        assert!(pid_path.exists());
+        // Über der größten PID des Kernels.
+        write_pid_file(&pid_path, 4_194_305).map_err(ctx("stale pid file"))?;
+        assert_eq!(observe().ok(), Some(GatewayObservation::Stopped));
+        // `read` läuft in der Shell selbst; das letzte Argument ist ihr `$0`.
+        for (name, expected) in [
+            ("gateway", GatewayObservation::Running),
+            ("other", GatewayObservation::Stopped),
+        ] {
+            let mut child = Command::new("sh")
+                .args(["-c", "read line; exit 0", name])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(ctx("start shell"))?;
+            let written = write_pid_file(&pid_path, child.id());
+            let observed = observe();
+            drop(child.stdin.take());
+            child.wait().map_err(ctx("end shell"))?;
+            written.map_err(ctx("pid file"))?;
+            assert_eq!(observed.ok(), Some(expected), "{name}");
+        }
         Ok(())
     }
 

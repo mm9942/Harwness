@@ -82,7 +82,8 @@ impl OwnerReportClient {
             return Err(OwnerReportPublishError::InvalidConfiguration);
         }
         let mut pins = PinnedPeers::new();
-        pins.pin_identity(&hub).map_err(|_| OwnerReportPublishError::InvalidConfiguration)?;
+        pins.pin_identity(&hub)
+            .map_err(|_| OwnerReportPublishError::InvalidConfiguration)?;
         if local_fence.node_id != local.node_id().as_str() || local_fence.owner_epoch == 0 {
             return Err(OwnerReportPublishError::InvalidFence);
         }

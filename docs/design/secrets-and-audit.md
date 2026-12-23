@@ -11,8 +11,9 @@ hash-chained audit log, and ML-DSA checkpoints as designed below.
 `crypt_guard` is pinned to `=3.0.2` (not the `2.0.3`/`"2"` referenced in
 §2.1/§5.1 below — those sections are kept as historical design rationale,
 not the current pin). Still open: audit events are only emitted for
-`secret.*` actions (approval/channel/plugin events from §4.4 are not wired
-up yet), and at-rest encryption of the session journal and knowledge
+`secret.create`, `secret.rotate`, `secret.delete` and `secret.migrate_v3`
+(`secret.access` and the approval/channel/plugin events from §4.4 are not
+wired up yet), nothing signs checkpoints periodically yet (§4.2), and at-rest encryption of the session journal and knowledge
 artifacts (§1.b) is not implemented.
 
 ## 0. Why one document

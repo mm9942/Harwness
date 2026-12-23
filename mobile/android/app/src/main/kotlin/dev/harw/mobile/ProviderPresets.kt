@@ -1,5 +1,9 @@
 package dev.harw.mobile
 
+import android.content.Context
+import androidx.annotation.StringRes
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
 import java.net.URI
 import java.util.Locale
 import uniffi.harw_mobile_ffi.ProviderKind
@@ -8,7 +12,6 @@ private const val BEDROCK_CHAT = "bedrock-chat"
 private const val OPENAI_COMPATIBLE_PATH = "/openai/v1"
 private const val VERTEX_OPENAI = "vertex-openai"
 private const val CUSTOM_PREFIX = "custom-"
-private const val PUBLISHER_MODEL_ID_HINT = "Publisher-Modell-ID."
 
 /**
  * Anbieter-Vorlagen der alten Kit-App (ProviderCatalog, 24 Zeilen), als Daten portiert.
@@ -20,13 +23,18 @@ internal data class ProviderPreset(
     val api: String,
     val endpoint: String,
     val model: String,
-    val modelHint: String,
-    val endpointHint: String,
-    val description: String,
+    @StringRes val modelHint: Int,
+    @StringRes val endpointHint: Int,
+    @StringRes val description: Int,
     val available: Boolean,
-    val unavailableReason: String,
-    val credentialLabel: String,
+    /** `0`, wenn die Vorlage verfuegbar ist. */
+    @StringRes val unavailableReason: Int,
+    @StringRes val credentialLabel: Int,
+    /** Uebersetzbarer Anzeigename; `0`, wenn [label] ein Markenname ist. */
+    @StringRes val labelRes: Int = 0,
 ) {
+    fun displayLabel(context: Context): String = if (labelRes != 0) context.getString(labelRes) else label
+
     /** Familie im Kern; `null`, wenn der Kern das Protokoll (noch) nicht spricht. */
     val kind: ProviderKind?
         get() = when (api) {
@@ -37,159 +45,169 @@ internal data class ProviderPreset(
             else -> null
         }
 
-    /** Warum die Vorlage in dieser App nicht speicherbar ist, sonst `null`. */
-    val blocker: String?
-        get() = when {
-            !available -> unavailableReason
-            kind == null -> "Das Protokoll $api wird vom Kern auf diesem Gerät noch nicht unterstützt (api-key-Header oder Responses-Variante fehlt)."
-            else -> null
-        }
+    /** Ob die Vorlage in dieser App nicht speicherbar ist. */
+    val blocked: Boolean get() = !available || kind == null
 
-    val group: String
+    /** Warum die Vorlage in dieser App nicht speicherbar ist, sonst `null`. */
+    fun blocker(context: Context): String? = when {
+        !available -> context.getString(unavailableReason)
+        kind == null -> context.getString(R.string.provider_screen_unsupported_protocol, api)
+        else -> null
+    }
+
+    val group: ProviderGroup
         get() = when {
-            id in GATEWAY_IDS -> "Gateways"
-            id.startsWith(CUSTOM_PREFIX) -> "Eigene"
-            id.startsWith("azure-") || id.startsWith("bedrock-") || id.startsWith("vertex-") -> "Cloud"
-            else -> "Direkt"
+            id in GATEWAY_IDS -> ProviderGroup.Gateways
+            id.startsWith(CUSTOM_PREFIX) -> ProviderGroup.Custom
+            id.startsWith("azure-") || id.startsWith("bedrock-") || id.startsWith("vertex-") -> ProviderGroup.Cloud
+            else -> ProviderGroup.Direct
         }
 }
 
 private val GATEWAY_IDS = setOf("openrouter", "vercel-ai-gateway", "huggingface")
 
-internal val PROVIDER_GROUPS = listOf("Alle", "Gateways", "Cloud", "Direkt", "Eigene")
+internal enum class ProviderGroup(@StringRes val label: Int) {
+    All(R.string.provider_screen_group_all),
+    Gateways(R.string.provider_screen_group_gateways),
+    Cloud(R.string.provider_screen_group_cloud),
+    Direct(R.string.provider_screen_group_direct),
+    Custom(R.string.provider_screen_group_custom),
+}
+
+internal val PROVIDER_GROUPS = ProviderGroup.entries
 
 internal val PROVIDER_PRESETS: List<ProviderPreset> = listOf(
     ProviderPreset("openai", "OpenAI", "openai-responses", "https://api.openai.com/v1", "gpt-4.1-mini",
-        "Publisher-Modell-ID, zum Beispiel gpt-4.1-mini.",
-        "OpenAI-API-Stammadresse mit /v1 am Ende.",
-        "OpenAI-Publisher-Modelle über die Responses-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_openai_model_hint,
+        R.string.provider_screen_preset_openai_endpoint_hint,
+        R.string.provider_screen_preset_openai_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("anthropic", "Anthropic", "anthropic-messages", "https://api.anthropic.com/v1", "claude-sonnet-4-5",
-        "Anthropic-Publisher-Modell-ID.",
-        "Anthropic-API-Stammadresse mit /v1 am Ende.",
-        "Anthropic-Publisher-Modelle über die Messages-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_anthropic_model_hint,
+        R.string.provider_screen_preset_anthropic_endpoint_hint,
+        R.string.provider_screen_preset_anthropic_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("google-gemini", "Google Gemini", "openai-chat", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash",
-        "Publisher-Modell-ID, zum Beispiel gemini-2.5-flash.",
-        "OpenAI-kompatible Gemini-Endpunkt-Stammadresse.",
-        "Google-Publisher-Modelle auf Gemini über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_google_gemini_model_hint,
+        R.string.provider_screen_preset_google_gemini_endpoint_hint,
+        R.string.provider_screen_preset_google_gemini_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("xai", "xAI", "openai-chat", "https://api.x.ai/v1", "grok-3-mini",
-        PUBLISHER_MODEL_ID_HINT,
-        "xAI-API-Stammadresse mit /v1 am Ende.",
-        "xAI-Publisher-Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_hint_publisher_model_id,
+        R.string.provider_screen_preset_xai_endpoint_hint,
+        R.string.provider_screen_preset_xai_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("deepseek", "DeepSeek", "openai-chat", "https://api.deepseek.com/v1", "deepseek-chat",
-        PUBLISHER_MODEL_ID_HINT,
-        "DeepSeek-API-Stammadresse mit /v1 am Ende.",
-        "DeepSeek-Publisher-Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_hint_publisher_model_id,
+        R.string.provider_screen_preset_deepseek_endpoint_hint,
+        R.string.provider_screen_preset_deepseek_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("mistral", "Mistral", "openai-chat", "https://api.mistral.ai/v1", "mistral-small-latest",
-        PUBLISHER_MODEL_ID_HINT,
-        "Mistral-API-Stammadresse mit /v1 am Ende.",
-        "Mistral-Publisher-Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_hint_publisher_model_id,
+        R.string.provider_screen_preset_mistral_endpoint_hint,
+        R.string.provider_screen_preset_mistral_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("groq", "Groq", "openai-chat", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile",
-        "In Ihrem Groq-Konto freigegebene Modell-ID; Publisher und Hosting-Plattform können verschieden sein.",
-        "OpenAI-kompatible Groq-API-Stammadresse.",
-        "Von Groq gehostete Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_groq_model_hint,
+        R.string.provider_screen_preset_groq_endpoint_hint,
+        R.string.provider_screen_preset_groq_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("together", "Together AI", "openai-chat", "https://api.together.xyz/v1", "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
-        "Bei Together freigegebene Modell-ID; Publisher und Hosting-Plattform können verschieden sein.",
-        "Together-API-Stammadresse mit /v1 am Ende.",
-        "Publisher-Modelle auf Together über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_together_model_hint,
+        R.string.provider_screen_preset_together_endpoint_hint,
+        R.string.provider_screen_preset_together_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("fireworks", "Fireworks AI", "openai-chat", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/llama-v3p1-8b-instruct",
-        "In Ihrem Fireworks-Konto verfügbare Modell-ID; Publisher und Hosting-Plattform können verschieden sein.",
-        "Fireworks-Inference-API-Stammadresse.",
-        "Auf Fireworks gehostete Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_fireworks_model_hint,
+        R.string.provider_screen_preset_fireworks_endpoint_hint,
+        R.string.provider_screen_preset_fireworks_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("openrouter", "OpenRouter", "openai-chat", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini",
-        "OpenRouter-Modellkennung mit Publisher im Namen.",
-        "OpenRouter-API-Stammadresse.",
-        "Von OpenRouter vermittelte Publisher-Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_openrouter_model_hint,
+        R.string.provider_screen_preset_openrouter_endpoint_hint,
+        R.string.provider_screen_preset_openrouter_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("vercel-ai-gateway", "Vercel AI Gateway", "openai-chat", "https://ai-gateway.vercel.sh/v1", "openai/gpt-4.1-mini",
-        "Gateway-Modell-ID, meist publisher/model; der Publisher ist nicht das Gateway.",
-        "Vercel-AI-Gateway-API-Stammadresse.",
-        "Von Vercel AI Gateway vermittelte Publisher-Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_vercel_ai_gateway_model_hint,
+        R.string.provider_screen_preset_vercel_ai_gateway_endpoint_hint,
+        R.string.provider_screen_preset_vercel_ai_gateway_description,
+        true, 0, R.string.provider_screen_api_key),
     ProviderPreset("huggingface", "Hugging Face", "openai-chat", "https://router.huggingface.co/v1", "openai/gpt-oss-120b:fastest",
-        "Publisher/Modell-ID; die Publisher-Modelle werden über Hugging Face Inference Providers vermittelt.",
-        "Exakte Hugging-Face-Router-Adresse https://router.huggingface.co/v1.",
-        "Leitet Modelle verschiedener Publisher über Hugging Face Inference Providers weiter. Erfordert einen Hugging-Face-Token mit fein abgestimmter Inference-Berechtigung.",
-        true, "", "HF-Token"),
-    ProviderPreset("custom-chat", "Benutzerdefinierter OpenAI-kompatibler Chat", "openai-chat", "https://api.example.com/v1", "",
-        "Modell-ID, die Ihr Server akzeptiert.",
-        "HTTPS-API-Stammadresse für Chat Completions.",
-        "Verbindung zu einem benutzerdefinierten OpenAI-kompatiblen Chat-Completions-Server.",
-        true, "", "API-Schlüssel"),
-    ProviderPreset("custom-responses", "Benutzerdefinierte OpenAI-kompatible Responses-API", "openai-responses", "https://api.example.com/v1", "",
-        "Modell-ID, die Ihr Server akzeptiert.",
-        "HTTPS-API-Stammadresse für Responses.",
-        "Verbindung zu einem benutzerdefinierten OpenAI-kompatiblen Responses-Server.",
-        true, "", "API-Schlüssel"),
-    ProviderPreset("custom-anthropic", "Benutzerdefinierter Anthropic-kompatibler Endpunkt", "anthropic-messages", "https://api.example.com/v1", "",
-        "Modell-ID, die Ihr Server akzeptiert.",
-        "HTTPS-API-Stammadresse für das Anthropic-Messages-Protokoll.",
-        "Verbindung zu einem benutzerdefinierten Anthropic-kompatiblen Messages-Server.",
-        true, "", "API-Schlüssel"),
+        R.string.provider_screen_preset_huggingface_model_hint,
+        R.string.provider_screen_preset_huggingface_endpoint_hint,
+        R.string.provider_screen_preset_huggingface_description,
+        true, 0, R.string.provider_screen_hf_token),
+    ProviderPreset("custom-chat", "", "openai-chat", "https://api.example.com/v1", "",
+        R.string.provider_screen_hint_custom_model_id,
+        R.string.provider_screen_preset_custom_chat_endpoint_hint,
+        R.string.provider_screen_preset_custom_chat_description,
+        true, 0, R.string.provider_screen_api_key, labelRes = R.string.provider_screen_preset_custom_chat_label),
+    ProviderPreset("custom-responses", "", "openai-responses", "https://api.example.com/v1", "",
+        R.string.provider_screen_hint_custom_model_id,
+        R.string.provider_screen_preset_custom_responses_endpoint_hint,
+        R.string.provider_screen_preset_custom_responses_description,
+        true, 0, R.string.provider_screen_api_key, labelRes = R.string.provider_screen_preset_custom_responses_label),
+    ProviderPreset("custom-anthropic", "", "anthropic-messages", "https://api.example.com/v1", "",
+        R.string.provider_screen_hint_custom_model_id,
+        R.string.provider_screen_preset_custom_anthropic_endpoint_hint,
+        R.string.provider_screen_preset_custom_anthropic_description,
+        true, 0, R.string.provider_screen_api_key, labelRes = R.string.provider_screen_preset_custom_anthropic_label),
     ProviderPreset("azure-openai-chat", "Azure OpenAI Chat", "azure-openai-chat", "https://YOUR_RESOURCE.openai.azure.com/openai/v1", "",
-        "Azure-Bereitstellungsname des gehosteten Modells, nicht die Publisher-Modell-ID.",
-        "Azure-Ressourcen-URL mit /openai/v1 am Ende.",
-        "Azure-gehostete OpenAI-Modelle verwenden den Bereitstellungsnamen. Ersetzen Sie YOUR_RESOURCE durch den Ressourcennamen.",
-        true, "", "Azure-Ressourcen-API-Schlüssel"),
+        R.string.provider_screen_preset_azure_openai_model_hint,
+        R.string.provider_screen_preset_azure_openai_endpoint_hint,
+        R.string.provider_screen_preset_azure_openai_description,
+        true, 0, R.string.provider_screen_azure_key),
     ProviderPreset("azure-openai-responses", "Azure OpenAI Responses", "azure-openai-responses", "https://YOUR_RESOURCE.openai.azure.com/openai/v1", "",
-        "Azure-Bereitstellungsname des gehosteten Modells, nicht die Publisher-Modell-ID.",
-        "Azure-Ressourcen-URL mit /openai/v1 am Ende.",
-        "Azure-gehostete OpenAI-Modelle verwenden den Bereitstellungsnamen. Ersetzen Sie YOUR_RESOURCE durch den Ressourcennamen.",
-        true, "", "Azure-Ressourcen-API-Schlüssel"),
+        R.string.provider_screen_preset_azure_openai_model_hint,
+        R.string.provider_screen_preset_azure_openai_endpoint_hint,
+        R.string.provider_screen_preset_azure_openai_description,
+        true, 0, R.string.provider_screen_azure_key),
     ProviderPreset("azure-foundry-chat", "Azure AI Foundry Chat", "azure-foundry-chat", "https://YOUR_RESOURCE.services.ai.azure.com/openai/v1", "grok-4.6",
-        "In Azure AI Foundry konfigurierter Bereitstellungsname.",
-        "Azure-AI-Foundry-Ressourcen-URL mit /openai/v1 am Ende.",
-        "In Azure AI Foundry bereitgestellte Modelle über die OpenAI-kompatible Chat-Completions-API.",
-        true, "", "Azure-Ressourcen-API-Schlüssel"),
+        R.string.provider_screen_preset_azure_foundry_chat_model_hint,
+        R.string.provider_screen_preset_azure_foundry_chat_endpoint_hint,
+        R.string.provider_screen_preset_azure_foundry_chat_description,
+        true, 0, R.string.provider_screen_azure_key),
     ProviderPreset("azure-foundry-anthropic", "Azure AI Foundry Anthropic", "azure-foundry-anthropic", "https://YOUR_RESOURCE.services.ai.azure.com/anthropic", "",
-        "Anthropic-Bereitstellungsname in Azure AI Foundry, nicht die Publisher-Modell-ID.",
-        "Azure-AI-Foundry-Ressourcen-URL mit /anthropic oder /anthropic/v1 am Ende.",
-        "Anthropic-Publisher-Modelle in Azure AI Foundry über die Anthropic-kompatible API.",
-        true, "", "Azure-Ressourcen-API-Schlüssel"),
+        R.string.provider_screen_preset_azure_foundry_anthropic_model_hint,
+        R.string.provider_screen_preset_azure_foundry_anthropic_endpoint_hint,
+        R.string.provider_screen_preset_azure_foundry_anthropic_description,
+        true, 0, R.string.provider_screen_azure_key),
     ProviderPreset(BEDROCK_CHAT, "Amazon Bedrock Chat", BEDROCK_CHAT, "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "",
-        "Für Bedrocks OpenAI-kompatible API freigegebene Modell-ID des gehosteten Publisher-Modells.",
-        "Bedrock-Runtime-Route /openai/v1 oder Bedrock-Mantle-Host mit .api.aws und /v1-Pfad.",
-        "Verwendet einen Bedrock-API-Schlüssel als Bearer-Token. Verfügbar sind nur Modelle für die OpenAI-kompatible API; SigV4-IAM und die Converse-API werden nicht verwendet.",
-        true, "", "Amazon-Bedrock-API-Schlüssel"),
+        R.string.provider_screen_preset_bedrock_model_hint,
+        R.string.provider_screen_preset_bedrock_endpoint_hint,
+        R.string.provider_screen_preset_bedrock_description,
+        true, 0, R.string.provider_screen_bedrock_key),
     ProviderPreset("bedrock-responses", "Amazon Bedrock Responses", "bedrock-responses", "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "",
-        "Für Bedrocks OpenAI-kompatible API freigegebene Modell-ID des gehosteten Publisher-Modells.",
-        "Bedrock-Runtime-Route /openai/v1 oder Bedrock-Mantle-Host mit .api.aws und /v1-Pfad.",
-        "Verwendet einen Bedrock-API-Schlüssel als Bearer-Token. Verfügbar sind nur Modelle für die OpenAI-kompatible API; SigV4-IAM und die Converse-API werden nicht verwendet.",
-        true, "", "Amazon-Bedrock-API-Schlüssel"),
-    ProviderPreset(VERTEX_OPENAI, "Google Vertex AI OpenAI-compatible", VERTEX_OPENAI, "https://aiplatform.googleapis.com/v1/projects/YOUR_PROJECT/locations/global/endpoints/openapi", "",
-        "Publisher-Modell-ID, die der OpenAI-kompatible Vertex-Endpunkt akzeptiert.",
-        "Vertex-Route: /v1/projects/{project}/locations/{location}/endpoints/openapi.",
-        "Publisher-Modelle auf Vertex AI. Geben Sie ein KURZLEBIGES Google-OAuth-Zugriffstoken manuell ein und erneuern Sie es nach Ablauf. Google-Anmeldung und Token-Erneuerung werden nicht angeboten.",
-        true, "", "Google-OAuth-Zugriffstoken"),
-    ProviderPreset("vertex-claude", "Google Vertex AI Claude (native)", "anthropic-messages", "https://aiplatform.googleapis.com", "",
-        "Anthropic-Publisher-Modell-ID.",
-        "Die native Vertex-rawPredict-Route wird vom Anthropic-Transport dieser App nicht unterstützt.",
-        "Vertex-gehostetes Claude benötigt den nativen rawPredict-Transport, der von dieser App nicht unterstützt wird.",
-        false, "Der native Vertex-Claude-rawPredict-Transport wird nicht unterstützt.", "API-Schlüssel"),
+        R.string.provider_screen_preset_bedrock_model_hint,
+        R.string.provider_screen_preset_bedrock_endpoint_hint,
+        R.string.provider_screen_preset_bedrock_description,
+        true, 0, R.string.provider_screen_bedrock_key),
+    ProviderPreset(VERTEX_OPENAI, "", VERTEX_OPENAI, "https://aiplatform.googleapis.com/v1/projects/YOUR_PROJECT/locations/global/endpoints/openapi", "",
+        R.string.provider_screen_preset_vertex_openai_model_hint,
+        R.string.provider_screen_preset_vertex_openai_endpoint_hint,
+        R.string.provider_screen_preset_vertex_openai_description,
+        true, 0, R.string.provider_screen_google_token, labelRes = R.string.provider_screen_preset_vertex_openai_label),
+    ProviderPreset("vertex-claude", "", "anthropic-messages", "https://aiplatform.googleapis.com", "",
+        R.string.provider_screen_preset_anthropic_model_hint,
+        R.string.provider_screen_preset_vertex_claude_endpoint_hint,
+        R.string.provider_screen_preset_vertex_claude_description,
+        false, R.string.provider_screen_preset_vertex_claude_unavailable, R.string.provider_screen_api_key, labelRes = R.string.provider_screen_preset_vertex_claude_label),
     ProviderPreset("bedrock-native", "Amazon Bedrock Claude / Converse", "anthropic-messages", "https://bedrock-runtime.us-east-1.amazonaws.com", "",
-        "Bedrock-Modell-ID.",
-        "Die nativen Bedrock-Claude- und Converse-Routen werden vom Protokoll dieser App nicht unterstützt.",
-        "Bedrock Claude und Converse benötigen Transporte, die diese App nicht unterstützt.",
-        false, "Die nativen Bedrock-Claude- und Converse-Transporte werden nicht unterstützt.", "API-Schlüssel"),
+        R.string.provider_screen_preset_bedrock_native_model_hint,
+        R.string.provider_screen_preset_bedrock_native_endpoint_hint,
+        R.string.provider_screen_preset_bedrock_native_description,
+        false, R.string.provider_screen_preset_bedrock_native_unavailable, R.string.provider_screen_api_key),
 )
 
 internal fun presetById(id: String): ProviderPreset? = PROVIDER_PRESETS.firstOrNull { it.id == id }
 
 /** Suche ueber Anzeigename, Id und Beschreibung (ohne Gross-/Kleinschreibung). */
-internal fun searchPresets(query: String, group: String): List<ProviderPreset> {
+internal fun searchPresets(context: Context, query: String, group: ProviderGroup): List<ProviderPreset> {
     val q = query.trim().lowercase(Locale.ROOT)
     return PROVIDER_PRESETS.filter { p ->
-        (group == "Alle" || p.group == group) &&
-            (q.isEmpty() || p.label.lowercase(Locale.ROOT).contains(q) || p.id.contains(q) ||
-                p.description.lowercase(Locale.ROOT).contains(q))
+        (group == ProviderGroup.All || p.group == group) &&
+            (q.isEmpty() || p.displayLabel(context).lowercase(Locale.ROOT).contains(q) || p.id.contains(q) ||
+                context.getString(p.description).lowercase(Locale.ROOT).contains(q))
     }
 }
 
@@ -230,38 +248,46 @@ private fun routeAllowed(preset: ProviderPreset, host: String, path: String, por
     else -> true
 }
 
-/** Deutsche Fehlermeldung oder `null`, wenn Endpunkt und Modell zur Vorlage passen. */
-internal fun validatePreset(preset: ProviderPreset, endpoint: String, model: String): String? {
-    if (!preset.available) return preset.unavailableReason
-    val uri = parseHttps(endpoint) ?: return "Geben Sie eine gültige HTTPS-Endpunkt-URL ein."
+/** Uebersetzte Fehlermeldung oder `null`, wenn Endpunkt und Modell zur Vorlage passen. */
+internal fun validatePreset(context: Context, preset: ProviderPreset, endpoint: String, model: String): String? {
+    if (!preset.available) return context.getString(preset.unavailableReason)
+    val uri = parseHttps(endpoint) ?: return context.getString(R.string.provider_screen_error_url_invalid)
     if (!uri.userInfo.isNullOrEmpty() || uri.rawQuery != null || uri.rawFragment != null) {
-        return "Die Endpunkt-URL darf weder Zugangsdaten noch Query oder Fragment enthalten."
+        return context.getString(R.string.provider_screen_error_url_credentials)
     }
     if (endpoint.uppercase(Locale.ROOT).contains("YOUR_")) {
-        return "Ersetzen Sie den Platzhalter YOUR_… in der Endpunkt-URL durch Ihren Ressourcen- oder Projektnamen."
+        return context.getString(R.string.provider_screen_error_url_placeholder)
     }
     val path = uri.path.orEmpty().trimEnd('/')
     if (!routeAllowed(preset, uri.host.lowercase(Locale.ROOT), path, uri.port)) {
-        return "Die Endpunkt-URL passt nicht zu ${preset.label}. ${preset.endpointHint}"
+        return context.getString(
+            R.string.provider_screen_endpoint_mismatch,
+            preset.displayLabel(context),
+            context.getString(preset.endpointHint),
+        )
     }
     val m = model.trim()
-    if (m.isEmpty()) return "Geben Sie eine Modell-ID oder einen Bereitstellungsnamen ein."
-    if (m.length > 200 || m.any { it.isISOControl() }) return "Die Modell-ID ist zu lang oder enthält Steuerzeichen."
+    if (m.isEmpty()) return context.getString(R.string.provider_screen_error_model_missing)
+    if (m.length > 200 || m.any { it.isISOControl() }) return context.getString(R.string.provider_screen_error_model_invalid)
     return null
 }
 
-/** Kurze deutsche Hinweise zu bekannten Anbieterfehlern (ProviderErrorText des Kits). */
-internal fun friendlyProviderError(message: String): String {
+/** Kurze Hinweise zu bekannten Anbieterfehlern (ProviderErrorText des Kits); `null` fuer unbekannte Fehler. */
+@StringRes
+private fun friendlyProviderErrorRes(message: String): Int? {
     val key = message.lowercase(Locale.ROOT)
     return when {
-        "invalid x-api-key" in key ->
-            "Der Anbieter hat den API-Schlüssel abgelehnt. Prüfe den Schlüssel für diesen Endpunkt."
-        "subscription_sharing_usage_limit_exceeded" in key ->
-            "Das ChatGPT-Kontingent ist ausgeschöpft. Prüfe das Nutzungslimit in deinem Konto."
-        "subscription_sharing_usage_unavailable" in key ->
-            "Die Abo-Nutzung ist für dieses ChatGPT-Konto derzeit nicht verfügbar."
-        "codex response stream reported a failure" in key ->
-            "Der ChatGPT-Stream ist fehlgeschlagen. Der Fehlercode fehlt. Prüfe Konto und Modellauswahl."
-        else -> message
+        "invalid x-api-key" in key -> R.string.provider_screen_friendly_invalid_key
+        "subscription_sharing_usage_limit_exceeded" in key -> R.string.provider_screen_friendly_usage_limit
+        "subscription_sharing_usage_unavailable" in key -> R.string.provider_screen_friendly_usage_unavailable
+        "codex response stream reported a failure" in key -> R.string.provider_screen_friendly_codex_stream
+        else -> null
     }
 }
+
+@Composable
+internal fun friendlyProviderError(message: String): String =
+    friendlyProviderErrorRes(message)?.let { stringResource(it) } ?: message
+
+internal fun friendlyProviderError(context: Context, message: String): String =
+    friendlyProviderErrorRes(message)?.let { context.getString(it) } ?: message

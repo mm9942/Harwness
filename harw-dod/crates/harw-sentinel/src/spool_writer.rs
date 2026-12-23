@@ -17,8 +17,8 @@
 //! der ein eigener Thread ([`WRITER_THREAD_NAME`]) schreibt. Ist die
 //! Warteschlange voll, wird der Record **verworfen**, gezählt
 //! (`dropped_total`) und `health.json` meldet den Spool als `degraded`
-//! (`queue_overflow`); der Befund selbst wird trotzdem exportiert und
-//! geloggt, nur ohne `record_digest`.
+//! (`queue_overflow`); der Befund selbst wird trotzdem exportiert, nur ohne
+//! `record_digest`.
 //!
 //! # Ablage und Rechte
 //! Der Spool liegt unter `<home>/`[`SPOOL_DIR_NAME`] — im Betrieb im
@@ -55,7 +55,9 @@
 //! # Journal
 //! Auf `warn` stehen nur Gründe ([`SpoolFailure::label`]), nie Pfade oder
 //! Inhalte; die Fehlermeldung mit Pfad steht auf `debug`. Eine anhaltende
-//! Störung wird einmal gewarnt, Wiederholungen gehen auf `debug`.
+//! Störung wird einmal gewarnt, danach höchstens stündlich mit ihrer Anzahl
+//! ([`crate::log_gate`]). Quittungen einzelner Records und die Aufbewahrung
+//! stehen nur auf `debug`.
 //!
 //! # Nebenläufigkeit
 //! [`SpoolWriter`] lebt im Sammelthread (in `crate::findings::RuleCycle`);
@@ -80,11 +82,11 @@
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use harw_dod_rules::finding::FindingRecord;
 use harw_dod_sentinel::spool::{
@@ -92,6 +94,8 @@ use harw_dod_sentinel::spool::{
     SpoolId, SpoolLimits, SpoolResult, SweepReport,
 };
 use jiff::Timestamp;
+
+use crate::log_gate::{LogGate, LogStep};
 
 /// Name des Spool-Verzeichnisses unter `--home`.
 pub const SPOOL_DIR_NAME: &str = "spool";
@@ -179,6 +183,42 @@ pub fn prepare_spool_dir(dir: &Path) -> SpoolResult<()> {
         }
         Err(error) => Err(io_error("inspect the spool directory")(error)),
     }
+}
+
+// A dedicated read group is an explicit service setting, used only with
+// a root-provisioned setgid spool. The writer never widens the directory.
+#[cfg(target_os = "linux")]
+fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(group) = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID") else {
+        return prepare_spool_dir(dir);
+    };
+    let expected = group
+        .to_str()
+        .and_then(|gid| gid.parse::<u32>().ok())
+        .filter(|gid| *gid != 0);
+    let meta = fs::symlink_metadata(dir).map_err(|source| SpoolError::Io {
+        op: "inspect explicitly shared spool",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if dir == Path::new("/var/lib/harw-dod/escalator-spool")
+        && meta.is_dir()
+        && meta.uid() == rustix::process::geteuid().as_raw()
+        && Some(meta.gid()) == expected
+        && mode_bits(&meta) == 0o2750
+    {
+        return Ok(());
+    }
+    Err(SpoolError::InsecurePermissions {
+        path: dir.to_path_buf(),
+        mode: mode_bits(&meta),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_configured_spool(dir: &Path) -> SpoolResult<()> {
+    prepare_spool_dir(dir)
 }
 
 /// Die Modusbits (`0o7777`) eines Verzeichnisses.
@@ -323,8 +363,8 @@ pub struct SpoolStats {
     last_put_failed: AtomicBool,
     // `SpoolFailure::code` des jüngsten Grundes, `0` = keiner.
     last_failure: AtomicU8,
-    // Die Warteschlange lief zuletzt über (begrenzt die Warnung).
-    overflowing: AtomicBool,
+    // Begrenzt die Zeilen über eine volle Warteschlange.
+    overflow_log: Mutex<LogGate>,
     // Ein Sweep-Anstoß liegt in der Warteschlange.
     sweep_pending: AtomicBool,
 }
@@ -415,48 +455,61 @@ impl SpoolStats {
         self.last_failure.store(failure.code(), Ordering::Relaxed);
     }
 
-    // Verbucht das Ergebnis eines `put`; liefert, ob der Schreiber jetzt
-    // gestört ist (begrenzt die Warnung auf den Übergang).
-    fn record_put(&self, outcome: &SpoolResult<SpoolId>, was_failing: bool) -> bool {
+    // Führt `with` am Tor der Überlaufzeilen aus; eine vergiftete Sperre wird
+    // übernommen.
+    fn overflow_gate<T>(&self, with: impl FnOnce(&mut LogGate) -> T) -> T {
+        let mut log = self
+            .overflow_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        with(&mut log)
+    }
+
+    // Verbucht das Ergebnis eines `put`; `log` begrenzt nur die Zeilen.
+    fn record_put(&self, outcome: &SpoolResult<SpoolId>, log: &mut LogGate) {
         match outcome {
             Ok(_) => {
                 bump(&self.written, 1);
                 self.last_put_failed.store(false, Ordering::Relaxed);
-                if was_failing {
-                    tracing::info!("finding spool writes recovered");
+                if let Some(unlogged) = log.recovered() {
+                    tracing::info!(unlogged, "finding spool writes recovered");
                 }
-                false
             }
             Err(error) => {
                 let failure = SpoolFailure::of_error(error);
                 self.note_failure(failure);
                 self.last_put_failed.store(true, Ordering::Relaxed);
-                if was_failing {
-                    tracing::debug!(
-                        reason = failure.label(),
-                        error = %error,
-                        "finding spool write still failing"
-                    );
-                } else {
+                let step = log.hit(Instant::now());
+                if step != LogStep::Quiet {
                     tracing::warn!(
                         reason = failure.label(),
-                        "finding spool write failed; the finding is still exported and logged"
+                        occurrences = step.occurrences(),
+                        "finding spool write failed; the finding is still exported"
                     );
-                    tracing::debug!(error = %error, "finding spool write failure detail");
                 }
-                true
+                tracing::debug!(
+                    reason = failure.label(),
+                    error = %error,
+                    "finding spool write failure detail"
+                );
             }
         }
     }
 
-    // Verbucht das Ergebnis eines Aufbewahrungs-Sweeps.
-    fn record_sweep(&self, outcome: &SpoolResult<Option<SweepReport>>) {
+    // Verbucht das Ergebnis eines Aufbewahrungs-Sweeps; `log` begrenzt nur
+    // die Zeilen.
+    fn record_sweep(&self, outcome: &SpoolResult<Option<SweepReport>>, log: &mut LogGate) {
         match outcome {
             Ok(Some(report)) => {
+                if let Some(unlogged) = log.recovered() {
+                    tracing::info!(unlogged, "finding spool retention sweeps recovered");
+                }
                 let removed = count_u64(report.removed);
                 bump(&self.removed, removed);
                 if removed > 0 {
-                    tracing::info!(
+                    // Bis zu einmal je Minute; `removed_total` steht in
+                    // `health.json`.
+                    tracing::debug!(
                         removed,
                         kept = report.kept,
                         "finding spool retention removed aged records"
@@ -472,10 +525,14 @@ impl SpoolStats {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(
-                    reason = "retention_failed",
-                    "finding spool retention sweep failed; retried on a later cycle"
-                );
+                let step = log.hit(Instant::now());
+                if step != LogStep::Quiet {
+                    tracing::warn!(
+                        reason = "retention_failed",
+                        occurrences = step.occurrences(),
+                        "finding spool retention sweep failed; retried on a later cycle"
+                    );
+                }
                 tracing::debug!(error = %error, "finding spool retention failure detail");
             }
         }
@@ -543,8 +600,15 @@ impl SpoolWriter {
     /// Den Schreiber; nie ein Fehler.
     #[must_use]
     pub fn open(home: &Path) -> Self {
-        let dir = home.join(SPOOL_DIR_NAME);
-        let opened = prepare_spool_dir(&dir)
+        let spool_name = if cfg!(target_os = "linux")
+            && std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID").is_some()
+        {
+            "escalator-spool"
+        } else {
+            SPOOL_DIR_NAME
+        };
+        let dir = home.join(spool_name);
+        let opened = prepare_configured_spool(&dir)
             .and_then(|()| FindingSpool::open_with_limits(&dir, sentinel_limits()))
             .and_then(|spool| {
                 Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
@@ -584,6 +648,14 @@ impl SpoolWriter {
     /// # Errors
     /// `io::Error`, wenn der Thread nicht startet.
     pub fn spawn(spool: FindingSpool, capacity: usize) -> io::Result<Self> {
+        Self::spawn_inner(spool, capacity, false)
+    }
+
+    fn spawn_inner(
+        spool: FindingSpool,
+        capacity: usize,
+        publish_escalator_receipts: bool,
+    ) -> io::Result<Self> {
         let (sender, receiver) = sync_channel(capacity.max(1));
         let stats = Arc::new(SpoolStats::default());
         bump(&stats.removed, count_u64(spool.open_report().removed));
@@ -591,7 +663,9 @@ impl SpoolWriter {
         let worker_stats = Arc::clone(&stats);
         let worker = std::thread::Builder::new()
             .name(WRITER_THREAD_NAME.to_owned())
-            .spawn(move || run_worker(&spool, &receiver, &worker_stats))?;
+            .spawn(move || {
+                run_worker(&spool, &receiver, &worker_stats, publish_escalator_receipts);
+            })?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -646,14 +720,15 @@ impl SpoolWriter {
         match sender.try_send(SpoolMessage::Put(Box::new(record))) {
             Ok(()) => {
                 bump(&self.stats.enqueued, 1);
-                if self.stats.overflowing.swap(false, Ordering::Relaxed) {
-                    tracing::info!("finding spool queue drains again");
+                if let Some(unlogged) = self.stats.overflow_gate(LogGate::recovered) {
+                    tracing::info!(unlogged, "finding spool queue drains again");
                 }
                 true
             }
             Err(TrySendError::Full(_)) => {
                 self.stats.note_failure(SpoolFailure::QueueOverflow);
-                if self.stats.overflowing.swap(true, Ordering::Relaxed) {
+                let step = self.stats.overflow_gate(|log| log.hit(Instant::now()));
+                if step == LogStep::Quiet {
                     tracing::debug!(
                         reason = SpoolFailure::QueueOverflow.label(),
                         "finding spool record dropped"
@@ -662,6 +737,7 @@ impl SpoolWriter {
                     tracing::warn!(
                         reason = SpoolFailure::QueueOverflow.label(),
                         capacity = QUEUE_CAPACITY,
+                        occurrences = step.occurrences(),
                         "finding spool queue full; records are dropped and counted"
                     );
                 }
@@ -722,6 +798,72 @@ impl SpoolWriter {
     }
 }
 
+/// Separate writer for complete Sentinel evidence under the Escalator's read group.
+#[derive(Debug)]
+pub(crate) struct EscalatorSpoolWriter(SpoolWriter);
+
+impl EscalatorSpoolWriter {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(home: &Path) -> Option<Self> {
+        const ROOT: &str = "/var/lib/harw-dod";
+        const DIR: &str = "/var/lib/harw-dod/escalator-spool";
+        let group = std::env::var_os("HARW_DOD_ESCALATOR_SPOOL_GID")?;
+        let gid = group
+            .to_str()
+            .and_then(|group| group.parse::<u32>().ok())
+            .filter(|gid| *gid != 0);
+
+        let Some(gid) = gid.filter(|_| home == Path::new(ROOT)) else {
+            tracing::warn!("invalid Escalator spool configuration");
+            return None;
+        };
+        let dir = Path::new(DIR);
+        let uid = rustix::process::geteuid().as_raw();
+        let writer = FindingSpool::open_provisioned_shared(dir, sentinel_limits(), uid, gid)
+            .and_then(|spool| {
+                Self::spawn(spool, QUEUE_CAPACITY).map_err(|source| SpoolError::Io {
+                    op: "spawn Escalator spool writer",
+                    path: dir.to_path_buf(),
+                    source,
+                })
+            });
+        match writer {
+            Ok(writer) => {
+                tracing::info!("Escalator evidence spool enabled");
+                Some(writer)
+            }
+            Err(error) => {
+                tracing::warn!("Escalator evidence spool unavailable");
+                tracing::debug!(error = %error, "Escalator evidence spool open failure");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open(_home: &Path) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn spawn(spool: FindingSpool, capacity: usize) -> io::Result<Self> {
+        SpoolWriter::spawn_inner(spool, capacity, true).map(Self)
+    }
+
+    pub(crate) fn submit(&self, record: &FindingRecord) {
+        if record.complete_trigger_origin().is_some() && self.0.is_available() {
+            let _enqueued = self.0.submit(record.clone());
+        }
+    }
+
+    pub(crate) fn max_record_bytes(&self) -> u64 {
+        self.0.max_record_bytes()
+    }
+
+    pub(crate) fn tick(&self, now: Timestamp) {
+        self.0.tick(now);
+    }
+}
+
 impl Drop for SpoolWriter {
     fn drop(&mut self) {
         // Erst die Warteschlange schließen: der Schreibthread schreibt alles
@@ -740,17 +882,31 @@ impl Drop for SpoolWriter {
 
 // Schleife des Schreibthreads: endet, wenn alle Sender fort sind und die
 // Warteschlange leer ist.
-fn run_worker(spool: &FindingSpool, receiver: &Receiver<SpoolMessage>, stats: &SpoolStats) {
-    let mut failing = false;
+fn run_worker(
+    spool: &FindingSpool,
+    receiver: &Receiver<SpoolMessage>,
+    stats: &SpoolStats,
+    publish_escalator_receipts: bool,
+) {
+    let mut put_log = LogGate::new();
+    let mut sweep_log = LogGate::new();
     while let Ok(message) = receiver.recv() {
         match message {
             SpoolMessage::Put(record) => {
                 let outcome = spool.put(&record);
-                failing = stats.record_put(&outcome, failing);
+                stats.record_put(&outcome, &mut put_log);
+                if publish_escalator_receipts && let Ok(id) = outcome {
+                    tracing::debug!(
+                        finding_id = %record.finding_id().as_str(),
+                        record_digest = %id.digest(),
+                        spool_id = %id,
+                        "Escalator evidence receipt committed"
+                    );
+                }
             }
             SpoolMessage::Sweep(now) => {
                 stats.sweep_pending.store(false, Ordering::Release);
-                stats.record_sweep(&spool.maybe_sweep(None, now));
+                stats.record_sweep(&spool.maybe_sweep(None, now), &mut sweep_log);
             }
         }
     }

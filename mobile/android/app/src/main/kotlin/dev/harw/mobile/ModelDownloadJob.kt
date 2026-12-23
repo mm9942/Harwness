@@ -43,9 +43,6 @@ internal const val ActionStart = "dev.harw.mobile.MODEL_DOWNLOAD_START"
 internal const val ActionPause = "dev.harw.mobile.MODEL_DOWNLOAD_PAUSE"
 private const val NotifyMinIntervalMs = 1_000L
 private const val FinalNotificationId = ModelDownloadNotificationId + 1
-private const val TextVerified = "Pinned version, checksum verified"
-private const val TextVerifying = "Verifying…"
-private const val TextWaiting = "Waiting for Wi-Fi"
 
 internal enum class DownloadPhase { Downloading, Verifying }
 
@@ -64,20 +61,24 @@ internal enum class StartResult { Started, AlreadyRunning, Refused, UnknownModel
 internal fun downloadPercent(done: Long, total: Long): Int =
     if (total <= 0L) 0 else (done * 100L / total).coerceIn(0L, 100L).toInt()
 
-/** Notification body text for a state; empty for states without a running notification. */
-internal fun notificationLine(state: ModelDownloadState): String = when (state) {
+/** A notification body as a resource with arguments, or as an already worded [literal]. */
+internal data class DownloadLine(val text: Int = 0, val arguments: List<Any> = emptyList(), val literal: String? = null)
+
+/** Notification body text for a state; null for states without a running notification. */
+internal fun notificationLine(state: ModelDownloadState): DownloadLine? = when (state) {
     is ModelDownloadState.Running ->
-        if (state.phase == DownloadPhase.Verifying) TextVerifying else "Downloading ${downloadPercent(state.done, state.total)}%"
-    is ModelDownloadState.WaitingForNetwork -> TextWaiting
-    is ModelDownloadState.Paused -> "Paused"
+        if (state.phase == DownloadPhase.Verifying) DownloadLine(R.string.models_screen_phase_verifying)
+        else DownloadLine(R.string.models_screen_downloading, listOf(downloadPercent(state.done, state.total)))
+    is ModelDownloadState.WaitingForNetwork -> DownloadLine(R.string.models_screen_waiting_wifi)
+    is ModelDownloadState.Paused -> DownloadLine(R.string.models_screen_paused)
     is ModelDownloadState.Finished -> when (val r = state.result) {
-        is DownloadResult.Done -> TextVerified
-        is DownloadResult.Failed -> r.message
-        is DownloadResult.NoSpace -> "Not enough free space"
-        DownloadResult.Cancelled -> "Paused"
-        DownloadResult.WaitingForNetwork -> TextWaiting
+        is DownloadResult.Done -> DownloadLine(R.string.models_screen_state_verified)
+        is DownloadResult.Failed -> DownloadLine(literal = r.message)
+        is DownloadResult.NoSpace -> DownloadLine(R.string.small_screen_download_no_space)
+        DownloadResult.Cancelled -> DownloadLine(R.string.models_screen_paused)
+        DownloadResult.WaitingForNetwork -> DownloadLine(R.string.models_screen_waiting_wifi)
     }
-    ModelDownloadState.Idle -> ""
+    ModelDownloadState.Idle -> null
 }
 
 /** At most one notification update per interval; forced updates (phase change) always pass. */
@@ -177,7 +178,7 @@ private fun ensureChannel(context: Context): NotificationManager {
     manager.createNotificationChannel(
         NotificationChannel(
             ModelDownloadChannelId,
-            context.getString(R.string.model_download_channel),
+            context.harwDisplayContext().getString(R.string.model_download_channel),
             NotificationManager.IMPORTANCE_LOW,
         ),
     )
@@ -192,10 +193,12 @@ private fun openAppIntent(context: Context): PendingIntent = PendingIntent.getAc
 
 private fun buildNotification(context: Context, title: String, state: ModelDownloadState): Notification {
     val running = state is ModelDownloadState.Running || state is ModelDownloadState.WaitingForNetwork
+    val display = context.harwDisplayContext()
+    val line = notificationLine(state)
     val builder = NotificationCompat.Builder(context, ModelDownloadChannelId)
         .setSmallIcon(R.drawable.harw_mark)
         .setContentTitle(title)
-        .setContentText(notificationLine(state))
+        .setContentText(line?.let { it.literal ?: display.getString(it.text, *it.arguments.toTypedArray()) }.orEmpty())
         .setOnlyAlertOnce(true)
         .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         .setContentIntent(openAppIntent(context))
@@ -207,7 +210,7 @@ private fun buildNotification(context: Context, title: String, state: ModelDownl
             builder.setProgress(0, 0, true)
         }
         builder.addAction(
-            0, "Pause",
+            0, display.getString(R.string.models_screen_pause),
             PendingIntent.getBroadcast(
                 context, 0,
                 Intent(context, ModelDownloadReceiver::class.java).setAction(ActionPause),
@@ -266,7 +269,7 @@ private class DownloadRun(
         } catch (_: CancellationException) {
             DownloadResult.Cancelled
         } catch (e: Exception) {
-            DownloadResult.Failed(e.message ?: "download failed")
+            DownloadResult.Failed(e.message ?: context.harwDisplayContext().getString(R.string.small_screen_download_failed))
         }
         ModelDownloads.update(stateAfter(model.id, result, ModelDownloads.userPaused))
         return result
@@ -289,7 +292,7 @@ internal class ModelDownloadJob : JobService() {
         val model = findModel(this, params.extras.getString(ExtraModelId))
         if (model == null) {
             ModelDownloads.update(
-                ModelDownloadState.Finished(params.extras.getString(ExtraModelId).orEmpty(), DownloadResult.Failed("unknown model")),
+                ModelDownloadState.Finished(params.extras.getString(ExtraModelId).orEmpty(), DownloadResult.Failed(harwDisplayContext().getString(R.string.small_screen_download_unknown_model))),
             )
             ModelDownloads.active.set(false)
             return false
@@ -347,7 +350,7 @@ internal class ModelDownloadService : Service() {
         if (model == null) {
             // startForegroundService() obliges a startForeground() call; give a short-lived one before leaving.
             runCatching { startForegroundSafely(ensureChannelNotification("")) }
-            ModelDownloads.update(ModelDownloadState.Finished(modelId.orEmpty(), DownloadResult.Failed("unknown model")))
+            ModelDownloads.update(ModelDownloadState.Finished(modelId.orEmpty(), DownloadResult.Failed(harwDisplayContext().getString(R.string.small_screen_download_unknown_model))))
             ModelDownloads.active.set(false)
             leave()
             return START_NOT_STICKY
@@ -363,7 +366,7 @@ internal class ModelDownloadService : Service() {
         try {
             startForegroundSafely(first)
         } catch (e: Exception) {
-            ModelDownloads.update(ModelDownloadState.Finished(model.id, DownloadResult.Failed(e.message ?: "cannot start download service")))
+            ModelDownloads.update(ModelDownloadState.Finished(model.id, DownloadResult.Failed(e.message ?: harwDisplayContext().getString(R.string.small_screen_download_service_failed))))
             ModelDownloads.active.set(false)
             stopSelf()
             return START_NOT_STICKY

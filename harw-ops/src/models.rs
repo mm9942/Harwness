@@ -43,8 +43,9 @@
 //! `set`/`reset` → `{"action","role","provider","model","persisted","note"}`.
 //!
 //! # Nebenläufigkeit
-//! Zustandslos; Persistenz über den austauschbaren
-//! [`crate::config_util::SelectionPersistence`]-Dienst (bestes Bemühen, nie `Err`).
+//! Lokale Auswahl über [`crate::config_util::SelectionPersistence`] (bestes Bemühen).
+//! [`apply_profile_uia_change`] prüft und schreibt die bestätigte Profilwahl
+//! unter der Sperre von [`harw_config::ConfigWriter`].
 //!
 //! # Lebenszyklus der Provider-Angebote
 //! `set` und `worker` prüfen die ausdrücklich gewählte Provider-/Modell-ID
@@ -379,6 +380,54 @@ pub(crate) fn resolve_target(
     )))
 }
 
+/// A complete UIA pair must select the same provider as the confirmed mobile
+/// operation, even when another provider uses the whole pair as an ID or alias.
+/// Keep bare catalog IDs such as `vendor/model` when `vendor` is not a provider.
+fn resolve_role_target(
+    config: &ResolvedConfig,
+    role: ModelRole,
+    target: &str,
+) -> Result<(String, String), OpError> {
+    if role != ModelRole::Uia {
+        return resolve_target(config, target);
+    }
+    let invalid_pair = || {
+        OpError::InvalidArguments(
+            "Bitte einen aktiven Provider und das zugehörige UIA-Modell als 'provider/modell' angeben."
+                .to_owned(),
+        )
+    };
+    if let Some((prefix, rest)) = target.split_once('/')
+        && let Some(provider) = config.providers.get(prefix.trim())
+    {
+        if !provider.enabled || rest.trim().is_empty() {
+            return Err(invalid_pair());
+        }
+        let id = canonical_model_id(config, &provider.name, rest.trim())?;
+        if config
+            .models
+            .values()
+            .any(|entry| entry.id == id && model_belongs_to(config, entry, &provider.name))
+        {
+            return Ok((provider.name.clone(), id));
+        }
+        // Free provider IDs are supported locally. Never reinterpret a
+        // competing whole-string catalog match as a new, unlisted route.
+        let resolved = resolve_target(config, target)?;
+        if resolved.0 != provider.name || resolved.1 != id {
+            return Err(invalid_pair());
+        }
+        return Ok(resolved);
+    }
+    // Resolving a bare catalog ID or alias can also yield a disabled or
+    // missing provider. Such a pin would silently fall back to the default.
+    let resolved = resolve_target(config, target)?;
+    if enabled_provider_name(config, &resolved.0).as_ref() != Some(&resolved.0) {
+        return Err(invalid_pair());
+    }
+    Ok(resolved)
+}
+
 /// Liefert den effektiven UIA-Provider: Live-/Config-UIA-Auswahl, sonst
 /// `default_provider` (die UIA erbt ihn ohne eigenen Pin).
 pub(crate) fn effective_uia_provider(
@@ -482,7 +531,11 @@ fn render_show(
     };
 
     let heading = if live_provider.is_some() || live_model.is_some() {
-        format!("Live (diese Sitzung): {} / {}", cell(live_provider), cell(live_model))
+        format!(
+            "Live (diese Sitzung): {} / {}",
+            cell(live_provider),
+            cell(live_model)
+        )
     } else {
         "Konfigurierte Modellwahl".to_owned()
     };
@@ -528,6 +581,15 @@ fn render_show(
     }
 }
 
+/// Image capability of `provider`/`model` in the bundled catalogue; `None` when
+/// the catalogue does not list the model.
+fn bundled_image_input(provider: &str, model: &str) -> Option<bool> {
+    harw_model_catalog::descriptor::bootstrap_descriptors()
+        .into_iter()
+        .find(|entry| entry.provider.as_str() == provider && entry.model.as_str() == model)
+        .map(|entry| entry.capabilities.image_input)
+}
+
 /// Explicit image choices require declared vision capability before persistence.
 fn validate_image_target(
     config: &ResolvedConfig,
@@ -544,12 +606,7 @@ fn validate_image_target(
                 .filter(|entry| entry.input_types.iter().any(|kind| kind == "image"))
                 .map(|_| true)
         })
-        .or_else(|| {
-            harw_model_catalog::descriptor::bootstrap_descriptors()
-                .into_iter()
-                .find(|entry| entry.provider.as_str() == provider && entry.model.as_str() == model)
-                .map(|entry| entry.capabilities.image_input)
-        });
+        .or_else(|| bundled_image_input(provider, model));
     if image_input != Some(true) {
         return Err(OpError::InvalidArguments(format!(
             "{provider}/{model} ist kein bestätigtes Bildmodell. Wähle ein Modell mit image_input = true; GLM-5.3 unterstützt nur Text."
@@ -566,7 +623,7 @@ fn handle_set(
     target: &str,
     effort_level: Option<harw_types::ReasoningEffort>,
 ) -> Result<OpOutput, OpError> {
-    let (provider, model) = resolve_target(config, target)?;
+    let (provider, model) = resolve_role_target(config, role, target)?;
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
@@ -628,16 +685,36 @@ fn handle_set(
         (base, None) => base,
     };
 
-    let mut text = finish_role_text(
+    let text = finish_role_text(
         format!("Modell für {} gesetzt: {provider}/{model}", role.label()),
         note.as_deref(),
         live,
     );
-    if let Some(warning) = &lifecycle_warning {
+    Ok(set_role_output(
+        role,
+        &provider,
+        &model,
+        live,
+        note.as_deref(),
+        lifecycle_warning.as_deref(),
+        text,
+    ))
+}
+
+fn set_role_output(
+    role: ModelRole,
+    provider: &str,
+    model: &str,
+    live: bool,
+    note: Option<&str>,
+    lifecycle_warning: Option<&str>,
+    mut text: String,
+) -> OpOutput {
+    if let Some(warning) = lifecycle_warning {
         text.push_str("\nWarnung: ");
         text.push_str(warning);
     }
-    Ok(OpOutput {
+    OpOutput {
         text,
         data: Some(json!({
             "action": "set",
@@ -649,7 +726,7 @@ fn handle_set(
             "persisted": note.is_none(),
             "note": note,
         })),
-    })
+    }
 }
 
 /// TOML-Feldname des Reasoning-Gewichts für eine Rolle (siehe
@@ -773,8 +850,11 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
             let rows = harw_config::resolve_role_models(&config);
             // The local shell has no real chat controller. The remote allowlist
             // does not expose this profile-only presentation verb.
-            let snapshot = if action == "profile" { None } else {
-                ctx.service::<SharedSessionController>().map(|controller| controller.snapshot())
+            let snapshot = if action == "profile" {
+                None
+            } else {
+                ctx.service::<SharedSessionController>()
+                    .map(|controller| controller.snapshot())
             };
             let live_provider = snapshot
                 .as_ref()
@@ -920,7 +1000,8 @@ pub struct ModelView {
     pub max_tokens: Option<u64>,
     /// Reasoning-fähig?
     pub reasoning: bool,
-    /// Eingabearten.
+    /// Eingabearten. Nicht leer und ohne `"image"`: das Modell nimmt keine
+    /// Bilder an. Leer: unbekannt.
     pub input_types: Vec<String>,
     /// `"active" | "deprecated" | "retirement_window" | "retired" | "unknown"`.
     pub lifecycle: &'static str,
@@ -1000,6 +1081,40 @@ fn lifecycle_label(
     }
 }
 
+/// Input kinds of `entry` as clients see them: a non-empty list without
+/// `"image"` means the model takes no images, an empty list means unknown.
+///
+/// An explicit `image_input` overrides the declared list. The bundled catalogue
+/// only confirms image input for an entry that declares nothing; its `false` is
+/// no proof about the configured endpoint and stays unknown.
+fn effective_input_types(config: &ResolvedConfig, entry: &harw_config::ModelToml) -> Vec<String> {
+    let mut kinds = entry.input_types.clone();
+    match entry.capabilities.image_input {
+        Some(false) => {
+            kinds.retain(|kind| kind != "image");
+            if kinds.is_empty() {
+                kinds.push("text".to_owned());
+            }
+        }
+        Some(true) => {
+            if !kinds.iter().any(|kind| kind == "text") {
+                kinds.insert(0, "text".to_owned());
+            }
+            if !kinds.iter().any(|kind| kind == "image") {
+                kinds.push("image".to_owned());
+            }
+        }
+        None if kinds.is_empty() => {
+            let provider = canonical_provider_name(config, &entry.provider);
+            if bundled_image_input(&provider, &entry.id) == Some(true) {
+                kinds = vec!["text".to_owned(), "image".to_owned()];
+            }
+        }
+        None => {}
+    }
+    kinds
+}
+
 /// Baut die geschwärzte Katalogsicht. Rein; `now` bestimmt den Lebenszyklus,
 /// die Live-Werte liefert der Aufrufer (Controller-Snapshot).
 #[must_use]
@@ -1045,7 +1160,7 @@ pub fn catalog_view(
                 context_window: entry.context_window,
                 max_tokens: entry.max_tokens,
                 reasoning: entry.reasoning,
-                input_types: entry.input_types.clone(),
+                input_types: effective_input_types(config, entry),
                 lifecycle,
             }
         })
@@ -1097,6 +1212,268 @@ pub fn catalog_view_for(ctx: &OpContext) -> Result<CatalogView, OpError> {
     ))
 }
 
+// ── Bestätigte UIA-Auswahl im Serverprofil ──────────────────────────────────
+
+const PROFILE_UIA_EFFECT: &str = "Freigegebene UIAs folgen der Wahl ab der nächsten Nachricht. \
+    Für andere Sitzungen gilt sie ab dem nächsten Start.";
+
+/// Serverseitig geparkte Änderung. Nur der Bestätigungstext geht an das Gerät.
+/// Weder Sitzungszustand noch Anmeldedaten werden im Plan aufbewahrt.
+#[derive(PartialEq, Eq)]
+pub struct ProfileUiaChange {
+    profile_dir: std::path::PathBuf,
+    expected: harw_types::ContentDigest,
+    provider: String,
+    model: String,
+    destination: harw_types::ContentDigest,
+    warning: Option<String>,
+    canonical: String,
+}
+
+impl ProfileUiaChange {
+    /// Wortlaut für die explizite Bestätigung und ihren Hash.
+    #[must_use]
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+}
+
+fn unavailable_uia() -> OpError {
+    OpError::InvalidArguments("UIA-Modell im Serverprofil nicht verfügbar.".to_owned())
+}
+
+fn stale_uia() -> OpError {
+    OpError::Execution(crate::settings::STALE_CHANGE.to_owned())
+}
+
+// TOML-Diagnosen können Quellzeilen mit vertraulichen Werten enthalten.
+fn profile_uia_error(error: harw_config::ConfigError) -> OpError {
+    if matches!(error, harw_config::ConfigError::Invalid(message)
+        if message == "configuration conflict: reopen the file before saving")
+    {
+        return stale_uia();
+    }
+    OpError::Execution("Serverprofil konnte nicht geprüft oder gespeichert werden.".to_owned())
+}
+
+fn uia_digest(value: &impl serde::Serialize) -> Result<harw_types::ContentDigest, OpError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| unavailable_uia())?;
+    Ok(harw_types::ContentDigest::of(&bytes))
+}
+
+// Dieselben konkreten Ziele wie bei der Profilbindung der Personal UIA.
+// Keine Aliasauflösung, freie ID, Provider-Umleitung oder Anmeldung.
+fn profile_uia_destination(
+    config: &ResolvedConfig,
+    provider: &str,
+    model: &str,
+) -> Result<harw_types::ContentDigest, OpError> {
+    let selected = config
+        .providers
+        .get(provider)
+        .filter(|entry| {
+            entry.enabled
+                && entry.name == provider
+                && !entry.api.trim().is_empty()
+                && entry.api != harw_provider_http::CHATGPT_PLAN_API
+                && (entry.api != "anthropic-messages" || entry.auth.is_some())
+                && entry.validate().is_ok()
+        })
+        .ok_or_else(unavailable_uia)?;
+    let entry = config
+        .models
+        .get(model)
+        .filter(|entry| entry.id == model && entry.provider == provider)
+        .ok_or_else(unavailable_uia)?;
+    let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(selected)
+        .map_err(|_| unavailable_uia())?;
+    let headers: std::collections::BTreeMap<_, _> = selected.headers.iter().collect();
+    // Gleiche Reihenfolge und Domäne wie personal_uia_model::profile_destination.
+    // Nur konfigurierte Referenzen und der Hash eines etwaigen Alt-Schlüssels.
+    // Keine Zugangsdaten auflösen oder im Plan ablegen.
+    let destination = uia_digest(&(
+        "harw.personal-uia.profile-destination/v1",
+        provider,
+        &selected.api,
+        endpoint,
+        &selected.auth,
+        &selected.auth_header,
+        selected
+            .api_key
+            .as_ref()
+            .map(|key| harw_types::ContentDigest::of(key.as_bytes())),
+        headers,
+        &selected.origin_allowlist,
+        selected.gateway_identity_headers,
+    ))?;
+    // Auch ein Wechsel ins Abschaltfenster kann denselben Warntext behalten.
+    let status = lifecycle_label(
+        &harw_model_catalog::lifecycle::bundled_lifecycles(),
+        provider,
+        model,
+        harw_model_catalog::lifecycle::OffsetDateTime::now_utc(),
+    );
+    uia_digest(&(
+        "harw.models.profile-uia-destination/v1",
+        destination,
+        entry,
+        status,
+    ))
+}
+
+// Nur die beiden Gateway-Layer. Das Profil stammt aus demselben Dokument,
+// aus dem wir die lokalen Pins lesen, beim Commit unter gehaltener Sperre.
+fn profile_uia_config(
+    home: &harw_home::ResolvedHomeContext,
+    document: &str,
+) -> Result<ResolvedConfig, OpError> {
+    let config = harw_config::discover_config_with_override(
+        &[home.home.clone(), home.profile_dir.clone()],
+        None,
+        None,
+        &home.profile_dir.join("config.toml"),
+        document,
+    )
+    .map_err(profile_uia_error)?;
+    config.validate().map_err(profile_uia_error)?;
+    Ok(config)
+}
+
+fn profile_uia_plan(
+    home: &harw_home::ResolvedHomeContext,
+    document: &str,
+    provider: &str,
+    model: &str,
+) -> Result<ProfileUiaChange, OpError> {
+    let config = profile_uia_config(home, document)?;
+    let destination = profile_uia_destination(&config, provider, model)?;
+    let warning = crate::live_model::enforce_lifecycle(provider, model)?;
+    let settings = &config.harness;
+    let previous = match (
+        settings.uia_provider.as_deref(),
+        settings.uia_model.as_deref(),
+    ) {
+        (Some(p), Some(m)) => Some((p, m)),
+        (None, None) => settings
+            .default_provider
+            .as_deref()
+            .zip(settings.default_model.as_deref()),
+        _ => return Err(unavailable_uia()),
+    };
+    let (old, old_destination) = match previous {
+        Some((p, m)) if crate::command_meta::is_profile_uia_pair(p, m) => (
+            format!("{p}/{m}"),
+            profile_uia_destination(&config, p, m).ok(),
+        ),
+        Some(_) => return Err(unavailable_uia()),
+        None => ("-".to_owned(), None),
+    };
+    // Gleicher Anzeigetext kann einen geerbten Wert und verschiedene Pins
+    // bezeichnen. Unbeteiligte Profilschlüssel bleiben frei änderbar.
+    let local: toml::Value = toml::from_str(document).map_err(|_| unavailable_uia())?;
+    let expected = uia_digest(&(
+        local.get("uia_provider"),
+        local.get("uia_model"),
+        &settings.uia_provider,
+        &settings.uia_model,
+        settings.uia_provider.is_none().then_some((
+            local.get("default_provider"),
+            local.get("default_model"),
+            &settings.default_provider,
+            &settings.default_model,
+        )),
+        old_destination,
+    ))?;
+    Ok(ProfileUiaChange {
+        profile_dir: home.profile_dir.clone(),
+        expected,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        destination,
+        warning,
+        canonical: format!("models.set uia: {old} -> {provider}/{model}\n{PROFILE_UIA_EFFECT}"),
+    })
+}
+
+/// Plant ausschließlich `/models set uia <provider>/<id>` ohne Schreibzugriff.
+///
+/// # Fehler
+/// Lehnt fehlende Bindung, ungültige Argumente und nicht verfügbare Ziele ab.
+pub fn plan_profile_uia_change(
+    ctx: &OpContext,
+    args: &[String],
+) -> Result<ProfileUiaChange, OpError> {
+    if !crate::command_meta::is_profile_uia_args(args) {
+        return Err(unavailable_uia());
+    }
+    let (provider, model) = args
+        .get(2)
+        .and_then(|target| target.split_once('/'))
+        .ok_or_else(unavailable_uia)?;
+    let home = crate::config_util::bound_home(ctx)?;
+    let document = match std::fs::read_to_string(home.profile_dir.join("config.toml")) {
+        Ok(document) => document,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(OpError::Execution("Serverprofil nicht lesbar.".to_owned())),
+    };
+    profile_uia_plan(home, &document, provider, model)
+}
+
+/// Übernimmt eine bestätigte Wahl nur im gebundenen Serverprofil.
+/// Die laufende Sitzung und die übrigen Rollen bleiben unverändert.
+///
+/// # Fehler
+/// Veraltete Bestätigung, gesperrte Datei oder fehlgeschlagener Commit.
+pub fn apply_profile_uia_change(
+    ctx: &OpContext,
+    change: &ProfileUiaChange,
+) -> Result<OpOutput, OpError> {
+    let home = crate::config_util::bound_home(ctx)?;
+    if home.profile_dir != change.profile_dir {
+        return Err(stale_uia());
+    }
+    let mut writer = harw_config::ConfigWriter::open_locked(&home.profile_dir.join("config.toml"))
+        .map_err(profile_uia_error)?;
+    let provider = change.provider.as_str();
+    let model = change.model.as_str();
+    let fresh =
+        profile_uia_plan(home, &writer.document(), provider, model).map_err(|_| stale_uia())?;
+    if &fresh != change {
+        return Err(stale_uia());
+    }
+    crate::config_util::write_uia_selection(&mut writer, Some(provider), Some(model))
+        .map_err(profile_uia_error)?;
+    let candidate = profile_uia_config(home, &writer.document())?;
+    if candidate.harness.uia_provider.as_deref() != Some(provider)
+        || candidate.harness.uia_model.as_deref() != Some(model)
+        || profile_uia_destination(&candidate, provider, model).ok() != Some(change.destination)
+    {
+        return Err(stale_uia());
+    }
+    let outcome = writer.save_with_outcome().map_err(profile_uia_error)?;
+    let mut output = set_role_output(
+        ModelRole::Uia,
+        provider,
+        model,
+        false,
+        None,
+        change.warning.as_deref(),
+        format!("UIA-Modell {provider}/{model} im Serverprofil gespeichert.\n{PROFILE_UIA_EFFECT}"),
+    );
+    if matches!(
+        outcome,
+        harw_config::ConfigSaveOutcome::DurabilityUncertain(_)
+    ) {
+        output
+            .text
+            .push_str("\nWarnung: Speicherung nach einem Systemabsturz nicht garantiert.");
+        if let Some(data) = output.data.as_mut() {
+            data["warning"] = json!("durability_uncertain");
+        }
+    }
+    Ok(output)
+}
+
 // ── Scheibe 3: add / remove ──────────────────────────────────────────────────
 
 /// Kanonischer Step-up-Text einer Änderung, Grundlage für Hash/Nonce.
@@ -1130,7 +1507,7 @@ fn check_set_target(
     role: ModelRole,
     target: &str,
 ) -> Result<(String, String), OpError> {
-    let (provider, model) = resolve_target(config, target)?;
+    let (provider, model) = resolve_role_target(config, role, target)?;
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
@@ -2477,6 +2854,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uia_pair_wins_over_another_providers_id_or_alias_in_plan_and_write() -> TestResult {
+        let mut config = test_config();
+        config.models.insert(
+            "provider-a/model-a-2026".to_owned(),
+            model(
+                "provider-a/model-a-2026",
+                "openrouter",
+                &["provider-a/a-latest", "provider-a/missing", "off/model-a"],
+            ),
+        );
+        let bare = super::resolve_role_target(&config, ModelRole::Uia, "vendor/router-model")
+            .map_err(ctx("unqualified catalog ID"))?;
+        assert_eq!(
+            bare,
+            ("openrouter".to_owned(), "vendor/router-model".to_owned())
+        );
+        let fx = fixture(config, None)?;
+        for target in ["provider-a/missing", "off/model-a"] {
+            let args = ["set", "uia", target];
+            assert!(super::plan_models_change(&fx.ctx, &toks(&args)).is_err());
+            assert!(run(&fx, &args).await.is_err());
+        }
+        assert!(fx.recorder.calls().is_empty());
+        for target in ["provider-a/model-a-2026", "provider-a/a-latest"] {
+            let args = ["set", "uia", target];
+            let plan = super::plan_models_change(&fx.ctx, &toks(&args)).map_err(ctx("plan"))?;
+            assert!(plan.canonical.ends_with(" -> provider-a/model-a-2026"));
+            let output = run(&fx, &args).await.map_err(ctx("apply UIA pair"))?;
+            assert_eq!(data(&output)?["provider"], "provider-a");
+            assert_eq!(data(&output)?["model"], "model-a-2026");
+        }
+        assert_eq!(
+            fx.recorder.calls(),
+            vec![
+                RecordedSelectionPersistCall::UiaSelection {
+                    provider: Some("provider-a".to_owned()),
+                    model: Some("model-a-2026".to_owned()),
+                };
+                2
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uia_rejects_unavailable_providers_even_for_bare_ids_and_aliases() -> TestResult {
+        let mut config = test_config();
+        config.models.insert(
+            "disabled-model".to_owned(),
+            model("disabled-model", "off", &["disabled-alias"]),
+        );
+        config.models.insert(
+            "vendor/orphan".to_owned(),
+            model("vendor/orphan", "missing", &["orphan-alias"]),
+        );
+        let fx = home_fixture(config)?;
+        for target in [
+            "off/disabled-model",
+            "disabled-model",
+            "disabled-alias",
+            "vendor/orphan",
+            "orphan-alias",
+        ] {
+            let args = ["set", "uia", target];
+            assert!(super::plan_models_change(&fx.ctx, &toks(&args)).is_err());
+            assert_refused_and_untouched(&fx, &args, &["aktiven Provider"]).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn models_set_uia_persists_uia_selection() -> TestResult {
         let fixture = fixture(test_config(), None)?;
         let output = run(&fixture, &["set", "uia", "a-latest"])
@@ -2884,6 +3332,75 @@ mod remote_tests {
         Ok(())
     }
 
+    fn viewed_input_types(entry: harw_config::ModelToml) -> TestResult<Vec<String>> {
+        let mut config = ResolvedConfig::default();
+        config.models.insert("entry".to_owned(), entry);
+        catalog_view(&config, None, None, now())
+            .models
+            .into_iter()
+            .next()
+            .map(|view| view.input_types)
+            .ok_or(TestError::Missing("model view"))
+    }
+
+    #[test]
+    fn catalog_view_input_types_follow_image_input() -> TestResult {
+        type Case = (
+            Option<bool>,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: [Case; 15] = [
+            (None, &[], &[]),
+            (None, &["text"], &["text"]),
+            (None, &["image"], &["image"]),
+            (None, &["text", "image"], &["text", "image"]),
+            (None, &["pdf", "image"], &["pdf", "image"]),
+            (Some(true), &[], &["text", "image"]),
+            (Some(true), &["text"], &["text", "image"]),
+            (Some(true), &["image"], &["text", "image"]),
+            (Some(true), &["text", "image"], &["text", "image"]),
+            (Some(true), &["pdf", "image"], &["text", "pdf", "image"]),
+            (Some(false), &[], &["text"]),
+            (Some(false), &["text"], &["text"]),
+            (Some(false), &["image"], &["text"]),
+            (Some(false), &["text", "image"], &["text"]),
+            (Some(false), &["pdf", "image"], &["pdf"]),
+        ];
+        for (image_input, declared, expected) in cases {
+            let mut entry = model("not-in-the-catalogue", "p1")?;
+            entry.capabilities.image_input = image_input;
+            entry.input_types = declared.iter().map(|kind| (*kind).to_owned()).collect();
+            assert_eq!(
+                viewed_input_types(entry)?,
+                expected,
+                "{image_input:?} {declared:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_bundled_catalogue_only_confirms_image_input() -> TestResult {
+        let bundled = harw_model_catalog::descriptor::bootstrap_descriptors();
+        let entry_for = |image_input: bool| -> TestResult<harw_config::ModelToml> {
+            let found = bundled
+                .iter()
+                .find(|entry| entry.capabilities.image_input == image_input)
+                .ok_or(TestError::Missing("bundled descriptor"))?;
+            model(found.model.as_str(), found.provider.as_str())
+        };
+        assert_eq!(viewed_input_types(entry_for(true)?)?, ["text", "image"]);
+        assert!(
+            viewed_input_types(entry_for(false)?)?.is_empty(),
+            "a bundled false is no proof and stays unknown"
+        );
+        let mut refused = entry_for(true)?;
+        refused.capabilities.image_input = Some(false);
+        assert_eq!(viewed_input_types(refused)?, ["text"]);
+        Ok(())
+    }
+
     #[test]
     fn redact_base_url_keeps_only_scheme_host_path() {
         assert_eq!(
@@ -3080,6 +3597,260 @@ mod remote_tests {
         assert!(link.symlink_metadata().is_ok());
         assert!(real.exists());
         assert!(file_models(&fx.profile.join("providers/p1.toml"))?.is_empty());
+        Ok(())
+    }
+
+    // Der in list_fixture injizierte Katalog kennt vendor/m2 nicht. Die
+    // Profilwahl muss auch bei vorhandenem Session-Snapshot frisch auflösen.
+    fn profile_fixture() -> TestResult<ListFixture> {
+        let fx = list_fixture()?;
+        std::fs::write(
+            fx.profile.join("providers/p1.toml"),
+            r#"name = "p1"
+api = "openai-chat"
+base_url = "https://hidden.example.test/v1"
+auth = "env:HIDDEN_REFERENCE"
+models = ["m1", "list-only"]
+headers = { x-one = "first", x-two = "second" }
+"#,
+        )
+        .map_err(ctx("Provider"))?;
+        std::fs::create_dir_all(fx.profile.join("models")).map_err(ctx("Modelle"))?;
+        for (file, id, provider) in [
+            ("m1", "m1", "p1"),
+            ("m2", "vendor/m2", "p1"),
+            ("m9", "m9", "off"),
+        ] {
+            std::fs::write(
+                fx.profile.join("models").join(format!("{file}.toml")),
+                format!("id = {id:?}\nprovider = {provider:?}\naliases = [\"alias-{file}\"]\n"),
+            )
+            .map_err(ctx("Modell"))?;
+        }
+        Ok(fx)
+    }
+
+    fn uia_plan(fx: &ListFixture) -> TestResult<super::ProfileUiaChange> {
+        super::plan_profile_uia_change(&fx.ctx, &toks(&["set", "uia", "p1/vendor/m2"]))
+            .map_err(ctx("UIA-Änderung planen"))
+    }
+
+    fn assert_stale_uia(fx: &ListFixture, change: &super::ProfileUiaChange) {
+        assert!(matches!(
+            super::apply_profile_uia_change(&fx.ctx, change),
+            Err(OpError::Execution(message)) if message == crate::settings::STALE_CHANGE
+        ));
+    }
+
+    #[test]
+    fn profile_uia_plan_is_pure_and_requires_the_exact_catalog_pair() -> TestResult {
+        let fx = profile_fixture()?;
+        let path = fx.profile.join("config.toml");
+        let change = uia_plan(&fx)?;
+        assert_eq!(
+            change.canonical(),
+            "models.set uia: - -> p1/vendor/m2\n\
+             Freigegebene UIAs folgen der Wahl ab der nächsten Nachricht. \
+             Für andere Sitzungen gilt sie ab dem nächsten Start."
+        );
+        for args in [
+            vec!["set", "uia", "p1/list-only"],
+            vec!["set", "uia", "p1/alias-m2"],
+            vec!["set", "uia", "p1/m9"],
+            vec!["set", "uia", "off/m9"],
+            vec!["set", "uia", "m1"],
+            vec!["set", "uia", "p1/m1", "high"],
+            vec!["set", "worker-simple", "p1/m1"],
+            vec!["reset", "uia"],
+        ] {
+            assert!(super::plan_profile_uia_change(&fx.ctx, &toks(&args)).is_err());
+        }
+        assert!(!path.exists());
+        assert!(!fx.profile.join("config.toml.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_commits_only_the_two_pins_once_and_preserves_unrelated_changes() -> TestResult {
+        let fx = profile_fixture()?;
+        let path = fx.profile.join("config.toml");
+        let before = "default_provider = \"p1\"\ndefault_model = \"m1\"\n";
+        std::fs::write(&path, before).map_err(ctx("Profil"))?;
+        let change = uia_plan(&fx)?;
+        assert_eq!(
+            change.canonical(),
+            "models.set uia: p1/m1 -> p1/vendor/m2\n\
+             Freigegebene UIAs folgen der Wahl ab der nächsten Nachricht. \
+             Für andere Sitzungen gilt sie ab dem nächsten Start."
+        );
+        let other = uia_plan(&fx)?;
+        let concurrent = format!("{before}# erhalten\nuia_worker_model = \"m1\"\n");
+        std::fs::write(&path, &concurrent).map_err(ctx("Weitere Rolle"))?;
+        let out = super::apply_profile_uia_change(&fx.ctx, &change).map_err(ctx("Commit"))?;
+        let data = out.data.ok_or(TestError::Missing("data"))?;
+        assert_eq!(data["persisted"], true);
+        assert_eq!(data["action"], "set");
+        assert_eq!(data["role"], "uia");
+        assert_eq!(data["provider"], "p1");
+        assert_eq!(data["model"], "vendor/m2");
+        assert_eq!(data["ui_feedback"]["live"], false);
+        assert!(out.text.ends_with(super::PROFILE_UIA_EFFECT));
+        assert!(!out.text.contains("hidden.example.test"));
+        assert!(!data.to_string().contains("HIDDEN_REFERENCE"));
+        let written = std::fs::read_to_string(&path).map_err(ctx("Gespeichertes Profil"))?;
+        assert!(written.contains("# erhalten"));
+        let doc: toml::Value = toml::from_str(&written).map_err(ctx("Profil parsen"))?;
+        assert_eq!(doc["uia_provider"].as_str(), Some("p1"));
+        assert_eq!(doc["uia_model"].as_str(), Some("vendor/m2"));
+        assert_eq!(doc["default_model"].as_str(), Some("m1"));
+        assert_eq!(doc["uia_worker_model"].as_str(), Some("m1"));
+        assert_stale_uia(&fx, &other);
+        assert_eq!(
+            std::fs::read_to_string(&path).map_err(ctx("Profil"))?,
+            written
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_rejects_an_identical_display_after_inherited_pins_become_local() -> TestResult {
+        let fx = profile_fixture()?;
+        let pins = "uia_provider = \"p1\"\nuia_model = \"m1\"\n";
+        std::fs::write(fx._dir.path().join("config.toml"), pins).map_err(ctx("Home"))?;
+        let change = uia_plan(&fx)?;
+        let path = fx.profile.join("config.toml");
+        std::fs::write(&path, pins).map_err(ctx("Profil"))?;
+        assert_eq!(change.canonical(), uia_plan(&fx)?.canonical());
+        assert_stale_uia(&fx, &change);
+        assert_eq!(std::fs::read_to_string(&path).map_err(ctx("Profil"))?, pins);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_destination_binds_configured_credentials_and_origins() -> TestResult {
+        let mut config = ResolvedConfig::default();
+        config.models.insert("m1".to_owned(), model("m1", "p1")?);
+        let source = json!({
+            "name": "p1",
+            "api": "openai-chat",
+            "base_url": "https://api.example.test/v1",
+            "api_key": "fake-old-key",
+            "auth": "env:FAKE_REFERENCE",
+            "auth_header": "bearer",
+            "headers": {"X-Api-Key": "env:FAKE_HEADER"},
+        });
+        let digest = |config: &ResolvedConfig| {
+            super::profile_uia_destination(config, "p1", "m1").map_err(ctx("Ziel prüfen"))
+        };
+        config
+            .providers
+            .insert("p1".to_owned(), provider(source.clone())?);
+        // Die Profilvalidierung lehnt Klartext weiterhin ab. Auch der private
+        // Zielvergleich selbst muss unterschiedliche Alt-Schlüssel erkennen.
+        assert!(config.validate().is_err());
+        let before = digest(&config)?;
+        for (field, value) in [
+            ("api_key", json!("fake-new-key")),
+            ("auth", json!("env:OTHER_REFERENCE")),
+            ("auth_header", json!("api-key")),
+            ("headers", json!({"X-Api-Key": "env:OTHER_HEADER"})),
+            ("origin_allowlist", json!({"agents": ["another"]})),
+            ("origin_allowlist", json!({"channels": ["another"]})),
+            ("gateway_identity_headers", json!(true)),
+        ] {
+            let mut changed = source.clone();
+            changed[field] = value;
+            config.providers.insert("p1".to_owned(), provider(changed)?);
+            assert!(digest(&config)? != before, "ungebundenes Feld {field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_rechecks_destination_auth_and_catalog_model_under_lock() -> TestResult {
+        let fx = profile_fixture()?;
+        let change = uia_plan(&fx)?;
+        let provider = fx.profile.join("providers/p1.toml");
+        let original = std::fs::read_to_string(&provider).map_err(ctx("Provider"))?;
+        for changed in [
+            original.replace("/v1", "/v2"),
+            original.replace("HIDDEN_REFERENCE", "ANOTHER_REFERENCE"),
+            original.replace("first", "another"),
+            format!("{original}gateway_identity_headers = true\n"),
+            format!("{original}api_key = \"NEVER_ECHO\"\n"),
+            format!("{original}enabled = false\n"),
+        ] {
+            std::fs::write(&provider, changed).map_err(ctx("Provider ändern"))?;
+            assert_stale_uia(&fx, &change);
+        }
+        std::fs::write(&provider, original).map_err(ctx("Provider wiederherstellen"))?;
+        std::fs::write(
+            fx.profile.join("models/m2.toml"),
+            "id = \"vendor/m2\"\nprovider = \"off\"\n",
+        )
+        .map_err(ctx("Modell verschieben"))?;
+        assert_stale_uia(&fx, &change);
+        assert!(!fx.profile.join("config.toml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_refuses_retirement_insecure_lan_and_spoofed_previous_values() -> TestResult {
+        let fx = profile_fixture()?;
+        std::fs::write(
+            fx.profile.join("providers/mistral.toml"),
+            r#"name = "mistral"
+api = "openai-chat"
+base_url = "https://api.example.test/v1"
+"#,
+        )
+        .map_err(ctx("Mistral"))?;
+        std::fs::write(
+            fx.profile.join("models/retired.toml"),
+            "id = \"mistral-ocr-4-0\"\nprovider = \"mistral\"\n",
+        )
+        .map_err(ctx("Abgeschaltetes Modell"))?;
+        let args = toks(&["set", "uia", "mistral/mistral-ocr-4-0"]);
+        assert!(super::plan_profile_uia_change(&fx.ctx, &args).is_err());
+        let path = fx.profile.join("config.toml");
+        let bad_pin = "uia_provider = \"p1\"\nuia_model = \"m1\\nNEVER_ECHO\"\n";
+        std::fs::write(&path, bad_pin).map_err(ctx("Pin mit Zeilenumbruch"))?;
+        let args = toks(&["set", "uia", "p1/vendor/m2"]);
+        let result = super::plan_profile_uia_change(&fx.ctx, &args);
+        assert!(matches!(result, Err(error) if !error.to_string().contains("NEVER_ECHO")));
+        std::fs::write(&path, "").map_err(ctx("Leeres Profil"))?;
+        std::fs::write(
+            fx.profile.join("providers/p1.toml"),
+            r#"name = "p1"
+api = "openai-chat"
+base_url = "http://192.168.0.10/v1"
+allow_insecure_lan = true
+"#,
+        )
+        .map_err(ctx("LAN-Provider"))?;
+        assert!(super::plan_profile_uia_change(&fx.ctx, &args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_uia_rejects_wrong_home_busy_writer_and_unreadable_config() -> TestResult {
+        let fx = profile_fixture()?;
+        let other = profile_fixture()?;
+        let change = uia_plan(&fx)?;
+        assert_stale_uia(&other, &change);
+        let path = fx.profile.join("config.toml");
+        let lock = harw_config::ConfigWriter::open_locked(&path).map_err(ctx("Sperre"))?;
+        assert!(super::apply_profile_uia_change(&fx.ctx, &change).is_err());
+        drop(lock);
+        assert!(!path.exists());
+        let broken = "uia_provider = \"NEVER_ECHO";
+        std::fs::write(&path, broken).map_err(ctx("Defektes Profil"))?;
+        let result = super::apply_profile_uia_change(&fx.ctx, &change);
+        assert!(matches!(result, Err(error) if !error.to_string().contains("NEVER_ECHO")));
+        assert_eq!(
+            std::fs::read_to_string(&path).map_err(ctx("Profil"))?,
+            broken
+        );
         Ok(())
     }
 

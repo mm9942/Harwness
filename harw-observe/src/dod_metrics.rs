@@ -22,7 +22,7 @@
 //! [`crate::zero_registry`], Abschnitt „Je Prozess nur die eigenen Serien").
 //! Ein Handle trägt seine Rolle als Typparameter und bietet **nur** die
 //! Meldemethoden der Serien dieser Rolle an: [`DispatchMetrics`] kennt
-//! `verdict_recorded`, `human_override`, `unbound_verdict`, `breaker_trip`
+//! `verdict_recorded`, `human_override[s]`, `unbound_verdict`, `breaker_trip`
 //! und `set_untriaged_backlog`; [`SensorMetrics`] nur
 //! `sensor_parse_error[s]`; [`WardenMetrics`] nur `warden_unaudited_action`.
 //! Ein fehlgeleiteter Produzentenaufruf — etwa eine Warden-Meldung über das
@@ -252,12 +252,14 @@ pub enum BreakerPartitionKind {
     Cgroup,
     /// Partition nach Sensor.
     Sensor,
+    /// Combined uid, cgroup and sensor key without per-dimension attribution.
+    Combined,
 }
 
 impl BreakerPartitionKind {
     /// Alle Partitionsarten in der Reihenfolge von
     /// [`crate::zero_registry::BREAKER_PARTITIONS`].
-    pub const ALL: [Self; 3] = [Self::Uid, Self::Cgroup, Self::Sensor];
+    pub const ALL: [Self; 4] = [Self::Uid, Self::Cgroup, Self::Sensor, Self::Combined];
 
     /// Der Label-Wert dieser Partitionsart.
     ///
@@ -269,6 +271,7 @@ impl BreakerPartitionKind {
             Self::Uid => "uid",
             Self::Cgroup => "cgroup",
             Self::Sensor => "sensor",
+            Self::Combined => "combined",
         }
     }
 }
@@ -403,6 +406,7 @@ const DISPATCH_SERIES: &[Series] = &[
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Uid)),
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Cgroup)),
     Series::Counter(Counter::Breaker(BreakerPartitionKind::Sensor)),
+    Series::Counter(Counter::Breaker(BreakerPartitionKind::Combined)),
     Series::Backlog,
 ];
 
@@ -430,6 +434,7 @@ struct Totals {
     breaker_uid: u64,
     breaker_cgroup: u64,
     breaker_sensor: u64,
+    breaker_combined: u64,
     sensor_parse_errors: u64,
     warden_unaudited_actions: u64,
     backlog: u32,
@@ -445,6 +450,7 @@ impl Totals {
             Counter::Breaker(BreakerPartitionKind::Uid) => &mut self.breaker_uid,
             Counter::Breaker(BreakerPartitionKind::Cgroup) => &mut self.breaker_cgroup,
             Counter::Breaker(BreakerPartitionKind::Sensor) => &mut self.breaker_sensor,
+            Counter::Breaker(BreakerPartitionKind::Combined) => &mut self.breaker_combined,
             Counter::SensorParseErrors => &mut self.sensor_parse_errors,
             Counter::WardenUnauditedActions => &mut self.warden_unaudited_actions,
         }
@@ -459,6 +465,7 @@ impl Totals {
             Counter::Breaker(BreakerPartitionKind::Uid) => self.breaker_uid,
             Counter::Breaker(BreakerPartitionKind::Cgroup) => self.breaker_cgroup,
             Counter::Breaker(BreakerPartitionKind::Sensor) => self.breaker_sensor,
+            Counter::Breaker(BreakerPartitionKind::Combined) => self.breaker_combined,
             Counter::SensorParseErrors => self.sensor_parse_errors,
             Counter::WardenUnauditedActions => self.warden_unaudited_actions,
         }
@@ -603,7 +610,7 @@ impl<R: DodRole> DodMetrics<R> {
     /// # fn main() -> Result<(), ObserveError> {
     /// let (_sink, dod) = DispatchMetrics::install(RoutingSink::new(Arc::new(NullSink)))?;
     /// dod.verdict_recorded();
-    /// assert_eq!(dod.republish_to(&NullSink), 7);
+    /// assert_eq!(dod.republish_to(&NullSink), 8);
     /// # Ok(())
     /// # }
     /// ```
@@ -670,7 +677,26 @@ impl DodMetrics<DispatchRole> {
     /// # Concurrency
     /// Siehe Moduldoku; aus beliebigen Threads aufrufbar.
     pub fn human_override(&self) {
-        self.bump(Counter::HumanOverrides);
+        self.human_overrides(1);
+    }
+
+    /// Meldet `count` Übersteuerungen mit **einer** Zustellung
+    /// (`human_overrides_total`).
+    ///
+    /// # Description
+    /// Aufrufort: `DodWatch` in `harw-runtime`, nachdem die Entscheidung
+    /// dauerhaft gespeichert und ihr Zählvermerk gelöscht ist. Eine
+    /// bestätigende Entscheidung und eine wiederholte Anfrage zählen nicht.
+    /// `count == 0` meldet nichts.
+    ///
+    /// # Arguments
+    /// - `count` (`u64`): Anzahl der noch nicht gezählten Entscheidungen; der
+    ///   Gesamtstand sättigt bei `u64::MAX`.
+    ///
+    /// # Concurrency
+    /// Siehe Moduldoku; aus beliebigen Threads aufrufbar.
+    pub fn human_overrides(&self, count: u64) {
+        self.bump_by(Counter::HumanOverrides, count);
     }
 
     /// Ein Verdict ließ sich keinem Befund (id + `record_digest`) zuordnen
@@ -874,6 +900,20 @@ mod tests {
                 vec![MetricValue::Count(1), MetricValue::Count(2)]
             );
             assert!(target.values_of("dod_triage_verdicts_total").is_empty());
+        }
+    }
+
+    #[test]
+    fn test_human_overrides_reports_one_total_and_ignores_zero() {
+        let (file, app, dod) = fixture::<DispatchRole>();
+        dod.human_overrides(0);
+        dod.human_overrides(2);
+        dod.human_override();
+        for target in [&file, &app] {
+            assert_eq!(
+                target.values_of("human_overrides_total"),
+                vec![MetricValue::Count(2), MetricValue::Count(3)]
+            );
         }
     }
 
@@ -1264,7 +1304,7 @@ mod tests {
         let before = (file.all().len(), app.all().len());
 
         let otlp = CaptureSink::default();
-        assert_eq!(dod.republish_to(&otlp), 7);
+        assert_eq!(dod.republish_to(&otlp), 8);
 
         assert_eq!(
             (file.all().len(), app.all().len()),
@@ -1291,6 +1331,11 @@ mod tests {
                     "breaker_trips_total",
                     MetricValue::Count(0),
                     vec![(PARTITION_LABEL, FieldValue::Str("sensor"))]
+                ),
+                (
+                    "breaker_trips_total",
+                    MetricValue::Count(0),
+                    vec![(PARTITION_LABEL, FieldValue::Str("combined"))]
                 ),
                 ("untriaged_backlog", MetricValue::Gauge(9.0), vec![]),
             ]

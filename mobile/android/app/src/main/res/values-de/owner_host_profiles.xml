@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_host_terminal_notice">Owner-Root-Shell: Dieses Terminal hat Administratorzugriff auf den gesamten ausgewählten Server. Startverzeichnis: /root.</string>
+    <string name="owner_host_command_notice">Owner-Root-Befehl: Diese genauen Argumente werden mit Administratorrechten auf dem ausgewählten Server ausgeführt. Arbeitsverzeichnis: /root.</string>
+</resources>

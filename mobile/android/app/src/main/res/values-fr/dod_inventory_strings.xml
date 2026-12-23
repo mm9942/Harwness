@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_inventory_count">Rapports de capteurs attendus · %1$d sur %2$d présents</string>
+    <string name="dod_inventory_missing">Rapport manquant · %1$s</string>
+    <string name="session_query_server_older">Ce serveur est plus ancien que l’application et ne connaît pas encore cette liste. Exécutez harw update sur le serveur. L’application elle-même fonctionne correctement.</string>
+    <string name="session_query_unreachable">Le serveur est actuellement injoignable pour cette liste. Vérifiez votre connexion Internet et réessayez dans un instant.</string>
+    <string name="session_query_unclear">Cette liste n’a pas pu être chargée par Onion. Raisons possibles : le serveur est actuellement injoignable, ou il est plus ancien que l’application et a besoin de harw update.</string>
+</resources>

@@ -17,8 +17,21 @@
 //! Die ersten 16 Byte eines BLAKE3-Digests (über
 //! [`harw_types::ContentDigest`], keine neue Abhängigkeit) über eine
 //! längenpräfixierte Kodierung von Domäne, `rule_id`, `uid`, `cgroup_kid`
-//! und grobem Subjekt ([`CoarseSubject`]), als 32 Hex-Zeichen
-//! (Kleinbuchstaben). Das grobe Subjekt:
+//! samt Boot-ID und grobem Subjekt ([`CoarseSubject`]), als 32 Hex-Zeichen
+//! (Kleinbuchstaben).
+//!
+//! **Der Akteur gilt je Boot:** der Kernel vergibt Cgroup-IDs nach einem
+//! Neustart des Hosts neu, der gespeicherte Zustand überlebt ihn aber. Eine
+//! `cgroup_kid` geht deshalb nur zusammen mit der Boot-ID ein — sonst
+//! unterdrückte der Befund einer alten Cgroup den einer fremden mit
+//! derselben ID oder vererbte ihr `occurrences` und `first_seen`. Ohne
+//! `cgroup_kid` spielt der Boot keine Rolle: `uid` und Subjekt bedeuten
+//! nach einem Neustart dasselbe, die Entprellung läuft weiter. Einmalige
+//! Folge der Umstellung: Befunde mit `cgroup_kid` bekommen einen neuen
+//! Schlüssel und werden einmal erneut gemeldet; ihre alten Einträge
+//! altern über die LRU-Grenze heraus.
+//!
+//! Das grobe Subjekt:
 //! - **Egress:** Netz `/24` (IPv4, auch IPv4-gemappte IPv6-Adressen) bzw.
 //!   `/64` (IPv6) plus Zielport — ein neuer Port ist damit immer ein neuer
 //!   Schlüssel. Ein Ziel ohne IP-Literal geht nur als Digest ein.
@@ -70,13 +83,13 @@
 //!
 //! # Fehler
 //! Keine nach außen. Lade- und Schreibfehler werden geloggt (die erste
-//! Schreibstörung als `warn`, Wiederholungen als `debug`) und beim nächsten
+//! Schreibstörung als `warn`, danach höchstens stündlich) und beim nächsten
 //! fälligen Zyklus erneut versucht.
 //!
 //! # Examples
 //! ```rust,ignore
 //! let mut throttle = FindingThrottle::open(ThrottleConfig::default(), None);
-//! let key = DedupKey::derive("egress-flow", Some(1000), None, &subject);
+//! let key = DedupKey::derive("egress-flow", Some(1000), None, None, &subject);
 //! let first = throttle.observe(key, Hardness::Observed, Severity::High, at, now);
 //! assert!(first.emits());
 //! let repeat = throttle.observe(key, Hardness::Observed, Severity::High, at, now);
@@ -89,7 +102,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_dod_signals::{AuthOutcome, DriftSeverity, EventKind, Hardness, SecurityEvent, Severity};
 use harw_types::ContentDigest;
@@ -97,6 +110,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::health_export;
+use crate::log_gate::{LogGate, LogStep};
 
 /// Vorgabe der Abklingzeit in Sekunden (10 min); `--finding-cooldown-secs`.
 pub const DEFAULT_COOLDOWN_SECS: u64 = 600;
@@ -133,7 +147,16 @@ const DEDUP_KEY_HEX_LEN: usize = DEDUP_KEY_BYTES * 2;
 
 /// Domänentrenner des Schlüssel-Urbilds; eine geänderte Kodierung bekommt
 /// eine neue Version, damit alte und neue Schlüssel nie zusammenfallen.
+/// Die Boot-ID der Cgroup brauchte keine: sie hat ein eigenes Kennbyte
+/// ([`CGROUP_IN_BOOT`]), das kein altes Urbild an dieser Stelle trägt, und
+/// Schlüssel ohne `cgroup_kid` bleiben so über das Update hinweg gültig.
 const DEDUP_KEY_DOMAIN: &[u8] = b"harw-sentinel/finding-dedup-key/v1";
+
+// Kennbytes des Cgroup-Teils im Schlüssel-Urbild; sie halten die drei
+// Formen auseinander. Stabil wie die Subjektarten unten.
+const CGROUP_UNKNOWN: u8 = 0;
+const CGROUP_WITHOUT_BOOT: u8 = 1;
+const CGROUP_IN_BOOT: u8 = 2;
 
 /// Netzmaske des groben IPv4-Subjekts (`/24`).
 const IPV4_COARSE_MASK: u32 = 0xFFFF_FF00;
@@ -201,8 +224,8 @@ impl Default for ThrottleConfig {
 ///
 /// # Description
 /// 16 Byte, angezeigt und gespeichert als 32 Hex-Zeichen in
-/// Kleinbuchstaben. Gleiche Regel, gleicher Akteur und gleiches grobes
-/// Subjekt ergeben denselben Schlüssel.
+/// Kleinbuchstaben. Gleiche Regel, gleicher Akteur (eine Cgroup nur im
+/// selben Boot) und gleiches grobes Subjekt ergeben denselben Schlüssel.
 ///
 /// # Concurrency
 /// Reiner Werttyp, `Copy + Send + Sync`.
@@ -217,6 +240,9 @@ impl DedupKey {
     /// - `uid` (`Option<u32>`): `Actor::uid` des auslösenden Ereignisses,
     ///   falls eindeutig bekannt.
     /// - `cgroup_kid` (`Option<u64>`): Kernel-ID der Cgroup, falls bekannt.
+    /// - `boot` (`Option<&str>`): der Boot, in dem `cgroup_kid` gilt; `None`,
+    ///   wenn unbekannt (ein eigener Schlüssel, nie der eines bekannten
+    ///   Boots). Ohne `cgroup_kid` wirkungslos.
     /// - `subject` (`&CoarseSubject`): das grobe Subjekt.
     ///
     /// # Returns
@@ -227,6 +253,7 @@ impl DedupKey {
         rule_id: &str,
         uid: Option<u32>,
         cgroup_kid: Option<u64>,
+        boot: Option<&str>,
         subject: &CoarseSubject,
     ) -> Self {
         let mut preimage = Vec::with_capacity(128);
@@ -239,12 +266,17 @@ impl DedupKey {
             }
             None => preimage.push(0),
         }
-        match cgroup_kid {
-            Some(kid) => {
-                preimage.push(1);
+        match (cgroup_kid, boot) {
+            (Some(kid), Some(boot)) => {
+                preimage.push(CGROUP_IN_BOOT);
+                preimage.extend_from_slice(&kid.to_be_bytes());
+                put_field(&mut preimage, boot.as_bytes());
+            }
+            (Some(kid), None) => {
+                preimage.push(CGROUP_WITHOUT_BOOT);
                 preimage.extend_from_slice(&kid.to_be_bytes());
             }
-            None => preimage.push(0),
+            (None, _) => preimage.push(CGROUP_UNKNOWN),
         }
         subject.encode_into(&mut preimage);
         let digest = ContentDigest::of(&preimage);
@@ -391,7 +423,7 @@ impl CoarseSubject {
             EventKind::FileWrite { path } => Self::FileWrite {
                 path: ContentDigest::of(path.as_bytes()),
             },
-            EventKind::ListenerOpened { port } => Self::Listener { port: *port },
+            EventKind::ListenerOpened { port, .. } => Self::Listener { port: *port },
             EventKind::AuthEvent { outcome } => Self::Auth { outcome: *outcome },
             EventKind::SensorDegraded { sensor } => Self::SensorDegraded {
                 sensor: ContentDigest::of(sensor.as_str().as_bytes()),
@@ -698,8 +730,8 @@ pub struct FindingThrottle {
     emitted_since_persist: bool,
     // Zeitpunkt des letzten Schreibversuchs.
     last_persist: Option<Timestamp>,
-    // Der letzte Schreibversuch scheiterte (begrenzt die Warnungen).
-    failing: bool,
+    // Begrenzt die Zeilen über gescheiterte Schreibversuche.
+    log: LogGate,
 }
 
 impl FindingThrottle {
@@ -726,7 +758,7 @@ impl FindingThrottle {
             dirty: false,
             emitted_since_persist: false,
             last_persist: None,
-            failing: false,
+            log: LogGate::new(),
         };
         let Some(path) = throttle.state_path.clone() else {
             return throttle;
@@ -857,22 +889,22 @@ impl FindingThrottle {
         match result {
             Ok(()) => {
                 self.dirty = false;
-                if self.failing {
-                    tracing::info!("finding throttle state writable again");
+                if let Some(unlogged) = self.log.recovered() {
+                    tracing::info!(unlogged, "finding throttle state writable again");
                 }
-                self.failing = false;
                 true
             }
             Err(error) => {
-                if self.failing {
+                let step = self.log.hit(Instant::now());
+                if step == LogStep::Quiet {
                     tracing::debug!(error = %error, "finding throttle state still not writable");
                 } else {
                     tracing::warn!(
                         error = %error,
+                        occurrences = step.occurrences(),
                         "finding throttle state not writable; repeats may be reported again after a restart"
                     );
                 }
-                self.failing = true;
                 false
             }
         }
@@ -1073,6 +1105,7 @@ mod tests {
             "egress-flow",
             uid,
             None,
+            None,
             &CoarseSubject::of_event(&egress(destination, port)),
         )
     }
@@ -1146,19 +1179,35 @@ mod tests {
     #[test]
     fn test_cgroup_kid_and_rule_are_part_of_the_key() {
         let subject = CoarseSubject::of_event(&egress("198.51.100.5", 443));
-        let base = DedupKey::derive("egress-flow", Some(1), Some(42), &subject);
+        let base = DedupKey::derive("egress-flow", Some(1), Some(42), None, &subject);
         assert_ne!(
             base,
-            DedupKey::derive("egress-flow", Some(1), Some(43), &subject)
+            DedupKey::derive("egress-flow", Some(1), Some(43), None, &subject)
         );
         assert_ne!(
             base,
-            DedupKey::derive("egress-flow", Some(1), None, &subject)
+            DedupKey::derive("egress-flow", Some(1), None, None, &subject)
         );
         assert_ne!(
             base,
-            DedupKey::derive("listener-new", Some(1), Some(42), &subject)
+            DedupKey::derive("listener-new", Some(1), Some(42), None, &subject)
         );
+    }
+
+    /// Eine Cgroup-ID gilt nur in ihrem Boot; ohne sie ist der Boot egal.
+    #[test]
+    fn test_a_cgroup_kid_is_scoped_to_its_boot() {
+        const BOOT_A: &str = "3f2b8c1e-9d4a-4b7e-8a6f-1c2d3e4f5a6b";
+        const BOOT_B: &str = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+        let subject = CoarseSubject::of_event(&egress("198.51.100.5", 443));
+        let key = |kid, boot| DedupKey::derive("egress-flow", Some(1), kid, boot, &subject);
+
+        let in_a = key(Some(42), Some(BOOT_A));
+        assert_ne!(in_a, key(Some(42), Some(BOOT_B)), "same id, other boot");
+        assert_eq!(in_a, key(Some(42), Some(BOOT_A)), "same id, same boot");
+        assert_ne!(in_a, key(Some(42), None), "an unknown boot is no boot");
+        assert_eq!(key(None, Some(BOOT_A)), key(None, None));
+        assert_eq!(key(None, Some(BOOT_A)), key(None, Some(BOOT_B)));
     }
 
     #[test]

@@ -52,6 +52,7 @@ fn interleaved_apps_complete_in_creation_locale_after_language_switch() -> TestR
         (&japanese, "読み取り(original/原文.rs)", "2 行"),
     ] {
         let group = app
+            .conversation
             .tool_cells
             .iter()
             .find_map(|handle| match handle {
@@ -64,7 +65,7 @@ fn interleaved_apps_complete_in_creation_locale_after_language_switch() -> TestR
         assert_eq!(cell.label, expected_label);
         assert_eq!(cell.summary.as_deref(), Some(expected_summary));
         assert_eq!(cell.full_output.join("\n"), payload);
-        assert!(app.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolResult { result, .. } if *result == export_tool_result_value(&ToolCallResult::success(serde_json::json!({"content":payload}))))));
+        assert!(app.session_ui.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolResult { result, .. } if *result == export_tool_result_value(&ToolCallResult::success(serde_json::json!({"content":payload}))))));
     }
     Ok(())
 }
@@ -100,6 +101,7 @@ fn sole_completed_job_start_keeps_live_projection_title_until_runtime_ends() -> 
         },
     );
     let group = app
+        .conversation
         .tool_cells
         .iter()
         .find_map(|handle| match handle {
@@ -120,7 +122,7 @@ fn sole_completed_job_start_keeps_live_projection_title_until_runtime_ends() -> 
         assert_eq!(projection.instance.state.counts.running, 1);
         projection.instance.clone()
     };
-    let export_count = app.export_entries.len();
+    let export_count = app.session_ui.export_entries.len();
     app.language = UiLanguage::French;
     let render = |app: &ChatApp, verbosity, expanded| {
         let mut group = group.lock().expect("group");
@@ -155,7 +157,8 @@ fn sole_completed_job_start_keeps_live_projection_title_until_runtime_ends() -> 
             "ジョブ(build)"
         );
     }
-    app.activity
+    app.conversation
+        .activity
         .sync_jobs(&[crate::mission::projection::tests::job_in(
             "job-sole",
             harw_tool_job::JobState::Succeeded,
@@ -178,8 +181,8 @@ fn sole_completed_job_start_keeps_live_projection_title_until_runtime_ends() -> 
     assert_eq!(projection.instance.id, original_instance.id);
     assert!(projection.instance.is_terminal());
     assert_eq!(group.cells.len(), 1);
-    assert_eq!(app.export_entries.len(), export_count);
-    assert!(app.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolCall { arguments, .. } if *arguments == serde_json::json!({"name":"build","command":"make original"}))));
-    assert!(app.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolResult { result: exported, .. } if *exported == export_tool_result_value(&result))));
+    assert_eq!(app.session_ui.export_entries.len(), export_count);
+    assert!(app.session_ui.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolCall { arguments, .. } if *arguments == serde_json::json!({"name":"build","command":"make original"}))));
+    assert!(app.session_ui.export_entries.iter().any(|entry| matches!(entry, ExportEntry::ToolResult { result: exported, .. } if *exported == export_tool_result_value(&result))));
     Ok(())
 }

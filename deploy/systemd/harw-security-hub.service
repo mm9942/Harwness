@@ -32,6 +32,9 @@ StateDirectoryMode=0700
 UMask=0077
 Restart=on-failure
 RestartSec=5
+# At most 300 journal lines per 10 minutes: five full starts stay readable.
+LogRateLimitIntervalSec=600
+LogRateLimitBurst=300
 
 # -- Hardening --
 NoNewPrivileges=yes

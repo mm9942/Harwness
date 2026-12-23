@@ -31,7 +31,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "read-only-workspace-tools")]
+use harw_authority::Permission;
 use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistry};
+#[cfg(feature = "read-only-workspace-tools")]
+use harw_extension_api::contributors::ToolProvider;
+use harw_protocol::dod::ApplicationEvent;
 use harw_protocol::session_wire::{ToolCallParams, ToolCallResultFrame};
 use harw_protocol::{
     ApprovalKind, ApprovalRequest, ResultTrust, ToolApproval, ToolCallResult, ToolDescriptor,
@@ -39,19 +44,23 @@ use harw_protocol::{
 };
 use harw_tools::{
     AdditionalProperties, JsonSchema, JsonSchemaType, ToolCall, ToolExecutionContext, ToolExecutor,
-    ToolName, ToolOutput, ToolSpec, ToolsError,
+    ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, ToolsError,
 };
 use harw_types::cancel::{CancelReason, CancelToken};
 use harw_types::{
     ApprovalId, DEFAULT_APPROVAL_TIMEOUT, ReviewDecision, RiskLevel, SessionId, TenantId,
     ToolCallId, WorkId, WorkspaceId,
 };
+#[cfg(feature = "read-only-workspace-tools")]
+use harw_types::{AuthStrength, IngressSurface, NodeId, PermissionTier, PrincipalKind};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::agents::AgentRegistry;
 use crate::approvals::MemoryApprovals;
 use crate::error::HostError;
+#[cfg(feature = "read-only-workspace-tools")]
+use crate::identity::ClientIdentity;
 use crate::identity::{ConnectionId, ToolGrant};
 
 // ---------------------------------------------------------------------------
@@ -66,6 +75,20 @@ pub struct SessionScope<'a> {
     pub tenant: Option<&'a TenantId>,
     /// Workspace of the session record, as given at `session.create`.
     pub workspace: Option<&'a str>,
+}
+
+/// Trusted operator configuration for one pinned agent and workspace session.
+/// The transport still authenticates the agent; this scope confers no identity.
+#[cfg(feature = "read-only-workspace-tools")]
+#[derive(Clone, Debug)]
+pub struct ReadOnlyWorkspaceToolScope {
+    pub agent_id: String,
+    pub node: NodeId,
+    pub key_fingerprint: [u8; 32],
+    pub tenant: TenantId,
+    pub session: SessionId,
+    pub workspace: WorkspaceId,
+    pub grant_ceiling: ToolGrant,
 }
 
 /// Source of gateway-side sandboxes (R18 §4.2 step 8).
@@ -191,10 +214,39 @@ pub const fn asks_human(approval: ToolApproval) -> bool {
 // Registry
 // ---------------------------------------------------------------------------
 
+/// Live scoped authority owned by the standalone admission route. The
+/// export keeps this witness through the blocking filesystem boundary.
+#[derive(Clone)]
+pub(crate) struct StandaloneToolAuthority(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl StandaloneToolAuthority {
+    pub(crate) fn new(current: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(current))
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        (self.0)()
+    }
+}
+
+pub(crate) trait StandaloneReadOnlyExecutor: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        context: &'a ToolExecutionContext,
+        call: &'a ToolCall,
+        authority: StandaloneToolAuthority,
+    ) -> ToolExecutorFuture<'a>;
+}
+
+enum GatewayExecutor {
+    Ordinary(Arc<dyn ToolExecutor>),
+    StandaloneReadOnly(Arc<dyn StandaloneReadOnlyExecutor>),
+}
+
 /// One tool offered by the gateway tool host.
 pub struct ToolRegistration {
     spec: ToolSpec,
-    executor: Arc<dyn ToolExecutor>,
+    executor: GatewayExecutor,
     approval: ToolApproval,
     parallel_safe: bool,
     host_only: bool,
@@ -218,9 +270,22 @@ impl ToolRegistration {
     pub fn new(spec: ToolSpec, executor: Arc<dyn ToolExecutor>) -> Self {
         Self {
             spec,
-            executor,
+            executor: GatewayExecutor::Ordinary(executor),
             approval: ToolApproval::Always,
             parallel_safe: false,
+            host_only: false,
+        }
+    }
+
+    pub(crate) fn standalone_readonly(
+        spec: ToolSpec,
+        executor: Arc<dyn StandaloneReadOnlyExecutor>,
+    ) -> Self {
+        Self {
+            spec,
+            executor: GatewayExecutor::StandaloneReadOnly(executor),
+            approval: ToolApproval::Never,
+            parallel_safe: true,
             host_only: false,
         }
     }
@@ -251,7 +316,7 @@ impl ToolRegistration {
 struct ToolEntry {
     descriptor: ToolDescriptor,
     schema: JsonSchema,
-    executor: Arc<dyn ToolExecutor>,
+    executor: GatewayExecutor,
     host_only: bool,
 }
 
@@ -366,6 +431,10 @@ impl ToolHostBuilder {
             agents: AgentRegistry::new(ceiling),
             in_flight: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
+            #[cfg(feature = "read-only-workspace-tools")]
+            read_only_scope: None,
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_policy: None,
         })
     }
 }
@@ -406,6 +475,26 @@ pub struct ToolHost {
     /// resolution; an entry whose call ended keeps a dead sender so a late
     /// `approval.respond` is still recognized as a tool approval.
     waiters: Mutex<HashMap<ApprovalId, oneshot::Sender<ReviewDecision>>>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    read_only_scope: Option<ReadOnlyWorkspaceToolScope>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub(crate) workspace_policy: Option<WorkspacePolicy>,
+}
+
+/// The owner's policy may require bounded file I/O. Keep it off the async
+/// transport worker and treat a failed check task as a refusal.
+#[cfg(feature = "read-only-workspace-tools")]
+pub(crate) struct WorkspacePolicy(Arc<dyn Fn() -> bool + Send + Sync>);
+
+#[cfg(feature = "read-only-workspace-tools")]
+impl WorkspacePolicy {
+    pub(crate) async fn check(&self) -> Result<(), HostError> {
+        let current = Arc::clone(&self.0);
+        match tokio::task::spawn_blocking(move || current()).await {
+            Ok(true) => Ok(()),
+            _ => Err(HostError::Revoked),
+        }
+    }
 }
 
 impl fmt::Debug for ToolHost {
@@ -429,6 +518,13 @@ pub(crate) struct AdmittedCall<'a> {
     started: Instant,
 }
 
+#[cfg(feature = "read-only-workspace-tools")]
+impl AdmittedCall<'_> {
+    pub(crate) fn params(&self) -> &ToolCallParams {
+        &self.params
+    }
+}
+
 impl Drop for AdmittedCall<'_> {
     fn drop(&mut self) {
         if let Ok(mut in_flight) = self.host.in_flight.lock() {
@@ -438,6 +534,118 @@ impl Drop for AdmittedCall<'_> {
 }
 
 impl ToolHost {
+    /// Compose an opt-in gateway serving only the installed filesystem read and
+    /// list tools. A trusted caller enrolls the agent, binds it to the hosted
+    /// session and separately proves the agent's identity at the transport.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn read_only_workspace(
+        scope: ReadOnlyWorkspaceToolScope,
+        registry: WorkspaceRegistry,
+    ) -> Result<Self, HostError> {
+        const TOOLS: [&str; 2] = ["fs.read", "fs.list"];
+        if scope.agent_id.trim().is_empty() || scope.key_fingerprint == [0; 32] {
+            return Err(HostError::Denied(
+                "missing pinned tool agent identity".into(),
+            ));
+        }
+        let ceiling = ToolGrant::from_names(TOOLS).narrow_to(&scope.grant_ceiling)?;
+        registry
+            .resolve(&scope.tenant, &scope.workspace)
+            .map_err(|error| {
+                HostError::Denied(format!("workspace tool scope is unavailable: {error}"))
+            })?;
+        let sandbox = WorkspaceGatewaySandbox::discover(WorkspaceSandboxConfig {
+            registry,
+            permissions: PermissionSet::from_policy([Permission::ReadWorkspace]),
+            default_tenant: scope.tenant.clone(),
+            default_workspace: scope.workspace.clone(),
+        });
+        let provider = harw_tool_fs::FsToolProvider::new();
+        let mut builder = Self::builder(Arc::new(sandbox)).uia_ceiling(ceiling);
+        for spec in provider.tools() {
+            if TOOLS.contains(&spec.name()) {
+                let name = ToolName::new(spec.name());
+                let executor = provider.executor(&name).ok_or_else(|| {
+                    HostError::Protocol(format!("missing workspace executor for {}", spec.name()))
+                })?;
+                let registration = ToolRegistration::new(spec, executor)
+                    .approval(ToolApproval::Never)
+                    .parallel_safe(provider.parallel_safe(&name));
+                builder = builder.tool(registration);
+            }
+        }
+        let mut host = builder.build()?;
+        if !TOOLS.into_iter().all(|tool| host.serves(tool)) {
+            return Err(HostError::Protocol(
+                "missing workspace read tool schema".into(),
+            ));
+        }
+        host.read_only_scope = Some(scope);
+        Ok(host)
+    }
+
+    /// Add a live owner check for workspace discovery, execution and result
+    /// disclosure. The check can only restrict the existing grant.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn with_workspace_policy(
+        mut self,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, HostError> {
+        if self.workspace_policy.is_some() {
+            return Err(HostError::Denied(
+                "workspace policy already installed".into(),
+            ));
+        }
+        self.workspace_policy = Some(WorkspacePolicy(Arc::new(current)));
+        Ok(self)
+    }
+
+    /// Scope configured by trusted workspace-tool composition, if installed.
+    #[cfg(feature = "read-only-workspace-tools")]
+    #[must_use]
+    pub fn read_only_workspace_scope(&self) -> Option<&ReadOnlyWorkspaceToolScope> {
+        self.read_only_scope.as_ref()
+    }
+
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub(crate) fn check_read_only_agent(&self, identity: &ClientIdentity) -> Result<(), HostError> {
+        if let Some(scope) = &self.read_only_scope
+            && (identity.principal.kind() != PrincipalKind::Model
+                || identity.principal.surface() != IngressSurface::Gateway
+                || identity.principal.tier() != PermissionTier::Observer
+                || identity.principal.id() != scope.agent_id.as_str()
+                || identity.agent.as_ref().map(|agent| agent.id.as_str())
+                    != Some(scope.agent_id.as_str())
+                || identity.device.is_some()
+                || !identity.is_remote()
+                || !identity.strength.at_least(AuthStrength::MutualTls)
+                || identity.authenticated_node.as_ref() != Some(&scope.node)
+                || identity.authenticated_key_fingerprint != Some(scope.key_fingerprint)
+                || identity.tenant.as_ref() != Some(&scope.tenant)
+                || identity.caps != harw_protocol::ClientCaps::TOOL_CALL)
+        {
+            return Err(HostError::Denied(
+                "pinned workspace tool agent required".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub(crate) fn check_read_only_scope(
+        &self,
+        requested: &SessionScope<'_>,
+    ) -> Result<(), HostError> {
+        if let Some(scope) = &self.read_only_scope
+            && (requested.session_id != &scope.session
+                || requested.tenant != Some(&scope.tenant)
+                || requested.workspace != Some(scope.workspace.as_str()))
+        {
+            return Err(HostError::NotFound);
+        }
+        Ok(())
+    }
+
     /// Start building a tool host on top of `sandbox`.
     #[must_use]
     pub fn builder(sandbox: Arc<dyn GatewaySandbox>) -> ToolHostBuilder {
@@ -466,6 +674,10 @@ impl ToolHost {
             agents: AgentRegistry::new(ToolGrant::none()),
             in_flight: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
+            #[cfg(feature = "read-only-workspace-tools")]
+            read_only_scope: None,
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_policy: None,
         }
     }
 
@@ -495,6 +707,12 @@ impl ToolHost {
         self.tools.contains_key(tool)
     }
 
+    pub(crate) fn serves_on_route(&self, tool: &str, standalone: bool) -> bool {
+        self.tools.get(tool).is_some_and(|entry| {
+            matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_)) == standalone
+        })
+    }
+
     /// Number of served tools.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -522,12 +740,24 @@ impl ToolHost {
             .collect()
     }
 
-    /// Exactly the served tools within `grant` (`tool.list`).
+    /// Exactly the ordinary gateway tools within `grant` (`tool.list`).
     #[must_use]
     pub fn descriptors_for(&self, grant: &ToolGrant) -> Vec<ToolDescriptor> {
+        self.descriptors_on_route(grant, false)
+    }
+
+    pub(crate) fn descriptors_on_route(
+        &self,
+        grant: &ToolGrant,
+        standalone: bool,
+    ) -> Vec<ToolDescriptor> {
         self.tools
             .values()
-            .filter(|entry| grant.contains(&entry.descriptor.name))
+            .filter(|entry| {
+                grant.contains(&entry.descriptor.name)
+                    && matches!(entry.executor, GatewayExecutor::StandaloneReadOnly(_))
+                        == standalone
+            })
             .map(|entry| entry.descriptor.clone())
             .collect()
     }
@@ -624,6 +854,20 @@ impl ToolHost {
         }
     }
 
+    pub(crate) fn cancel_scoped_call(
+        &self,
+        session: &SessionId,
+        id: &ToolCallId,
+        owner: ConnectionId,
+    ) {
+        let Ok(calls) = self.calls() else { return };
+        if let Some(call) = calls.get(&(session.clone(), id.clone()))
+            && call.connection == owner
+        {
+            call.cancel("cancelled by the caller");
+        }
+    }
+
     /// Cancel every in-flight call of a revoked connection.
     pub(crate) fn cancel_connection(&self, connection: ConnectionId, why: &str) {
         let Ok(calls) = self.calls() else { return };
@@ -638,6 +882,17 @@ impl ToolHost {
         for call in calls.values().filter(|call| ids.contains(&call.agent)) {
             call.cancel(why);
         }
+    }
+
+    /// An issued gateway tool approval with a call still awaiting its answer.
+    pub(crate) fn is_approval_waiting(&self, request: &ApprovalId) -> Result<bool, HostError> {
+        let waiters = self
+            .waiters
+            .lock()
+            .map_err(|_| HostError::Storage("approval table unavailable".into()))?;
+        Ok(waiters
+            .get(request)
+            .is_some_and(|sender| !sender.is_closed()))
     }
 
     /// Deliver a resolved decision to a waiting tool call. Returns `true`
@@ -661,28 +916,49 @@ impl ToolHost {
     pub(crate) async fn run(
         &self,
         call: AdmittedCall<'_>,
-        events: &dyn ToolEvents,
+        events: Option<&dyn ToolEvents>,
+        authority: Option<StandaloneToolAuthority>,
+        audit: &crate::ApplicationAudit,
     ) -> ToolCallResultFrame {
-        events.turn_event(TurnEvent::ToolCallRequested {
-            turn_id: call.params.turn_id.clone(),
-            call_id: call.params.call_id.clone(),
-            tool_name: call.params.tool_name.clone(),
-            arguments: call.params.arguments.clone(),
-        });
-        let (result, trust) = self.execute(&call, events).await;
+        if let Some(events) = events {
+            events.turn_event(TurnEvent::ToolCallRequested {
+                turn_id: call.params.turn_id.clone(),
+                call_id: call.params.call_id.clone(),
+                tool_name: call.params.tool_name.clone(),
+                arguments: call.params.arguments.clone(),
+            });
+        }
+        let (result, trust) = self.execute(&call, events, authority, audit).await;
+        // A withdrawal while the executor was running must suppress the
+        // payload in both the session completion event and the direct reply.
+        #[cfg(feature = "read-only-workspace-tools")]
+        let (result, trust) = if let Some(policy) = &self.workspace_policy {
+            if policy.check().await.is_err() {
+                audit.record(ApplicationEvent::ToolResultWithheld);
+                runtime_error("workspace tool policy revoked")
+            } else if call.cancel.is_cancelled() {
+                runtime_error(cancelled(&call.why))
+            } else {
+                (result, trust)
+            }
+        } else {
+            (result, trust)
+        };
         let duration_ms = u64::try_from(call.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let placement = self.placement();
         let call_id = call.params.call_id.clone();
         let turn_id = call.params.turn_id.clone();
         // Release the call id before the completion becomes visible.
         drop(call);
-        events.turn_event(TurnEvent::ToolCallCompleted {
-            turn_id,
-            call_id: call_id.clone(),
-            result: result.clone(),
-            duration_ms,
-            placement: Some(placement.clone()),
-        });
+        if let Some(events) = events {
+            events.turn_event(TurnEvent::ToolCallCompleted {
+                turn_id,
+                call_id: call_id.clone(),
+                result: result.clone(),
+                duration_ms,
+                placement: Some(placement.clone()),
+            });
+        }
         ToolCallResultFrame {
             call_id,
             result,
@@ -695,23 +971,32 @@ impl ToolHost {
     async fn execute(
         &self,
         call: &AdmittedCall<'_>,
-        events: &dyn ToolEvents,
+        events: Option<&dyn ToolEvents>,
+        authority: Option<StandaloneToolAuthority>,
+        audit: &crate::ApplicationAudit,
     ) -> (ToolCallResult, ResultTrust) {
         let params = &call.params;
         let Some(entry) = self.tools.get(&params.tool_name) else {
             // Admission already refused unknown tools; never run anything else.
+            audit.record(ApplicationEvent::ToolRefused);
             return runtime_error(format!("unknown tool `{}`", params.tool_name));
         };
         if let Err(reason) = check_arguments(&entry.schema, &params.arguments) {
+            audit.record(ApplicationEvent::ToolRefused);
             return runtime_error(format!(
                 "invalid arguments for `{}`: {reason}",
                 params.tool_name
             ));
         }
-        if asks_human(entry.descriptor.approval)
-            && let Err(reason) = self.approve(call, events).await
-        {
-            return runtime_error(reason);
+        if asks_human(entry.descriptor.approval) {
+            let Some(events) = events else {
+                audit.record(ApplicationEvent::ToolRefused);
+                return runtime_error("private readonly calls cannot request approval");
+            };
+            if let Err(reason) = self.approve(call, events).await {
+                audit.record(ApplicationEvent::ToolRefused);
+                return runtime_error(reason);
+            }
         }
         let context = ToolExecutionContext::new(
             params.session_id.clone(),
@@ -719,15 +1004,32 @@ impl ToolHost {
             call.sandbox.clone(),
         )
         .with_cancel(call.cancel.clone());
+        #[cfg(feature = "read-only-workspace-tools")]
+        let context = if self.read_only_scope.is_some() {
+            context.with_workspace_only_reads()
+        } else {
+            context
+        };
         let invocation = ToolCall {
             id: params.call_id.clone(),
             name: ToolName::new(params.tool_name.clone()),
             arguments: params.arguments.clone(),
         };
+        let execution = match (&entry.executor, authority) {
+            (GatewayExecutor::Ordinary(executor), None) => executor.execute(&context, &invocation),
+            (GatewayExecutor::StandaloneReadOnly(executor), Some(authority)) => {
+                executor.execute(&context, &invocation, authority)
+            }
+            _ => {
+                audit.record(ApplicationEvent::ToolRefused);
+                return runtime_error("private readonly tool authority required");
+            }
+        };
+        audit.record(ApplicationEvent::ToolAdmitted);
         tokio::select! {
             biased;
             () = call.cancel.cancelled() => runtime_error(cancelled(&call.why)),
-            outcome = entry.executor.execute(&context, &invocation) => match outcome {
+            outcome = execution => match outcome {
                 Ok(ToolOutput::Text { content }) => {
                     (ToolCallResult::success(Value::String(content)), ResultTrust::Untrusted)
                 }
@@ -1040,6 +1342,62 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn executor_observations_do_not_retain_arguments_results_or_call_ids()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir(home.path().join("workspace"))?;
+        let tenant = TenantId::try_from_str("local")?;
+        let workspace = WorkspaceId::try_from_str("w")?;
+        let registry = WorkspaceRegistry::build(
+            home.path(),
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: "workspace".into(),
+            }],
+        )?;
+        let sandbox = SandboxSpec::from_resolved(
+            registry.resolve(&tenant, &workspace)?,
+            PermissionSet::from_policy([harw_authority::Permission::ReadWorkspace]),
+        );
+        let host = ToolHost::builder(Arc::new(NoGatewaySandbox))
+            .tool(
+                ToolRegistration::new(spec("fs.read"), Arc::new(Echo))
+                    .approval(ToolApproval::Never),
+            )
+            .build()?;
+        let audit = crate::ApplicationAudit::new(None);
+        for (id, arguments) in [
+            ("secret-call-a", json!({"path":"secret-path"})),
+            ("secret-call-b", json!({"path":false, "password":"secret"})),
+        ] {
+            let params = ToolCallParams {
+                session_id: SessionId::new(),
+                turn_id: harw_types::TurnId::try_from_str("turn-1")?,
+                call_id: ToolCallId::try_from_str(id)?,
+                tool_name: "fs.read".into(),
+                arguments,
+                parent_call_id: None,
+            };
+            let call = host.reserve(params, sandbox.clone(), "agent:uia", ConnectionId::next())?;
+            let _frame = host.run(call, None, None, &audit).await;
+        }
+        let window = audit.snapshot(1, i64::MAX).ok_or("window")?;
+        assert_eq!(
+            window.rows.iter().map(|row| row.event).collect::<Vec<_>>(),
+            [
+                ApplicationEvent::ToolAdmitted,
+                ApplicationEvent::ToolRefused
+            ],
+        );
+        let wire = serde_json::to_string(&window)?;
+        assert!(
+            !wire.contains("secret") && !wire.contains("password") && !wire.contains("fs.read")
+        );
         Ok(())
     }
 }

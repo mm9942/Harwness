@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_devices_title">Devices with access</string>
+    <string name="uia_devices_separate">New access is approved separately.</string>
+    <string name="uia_devices_read_only">This device can only view access.</string>
+    <string name="uia_devices_empty">No devices</string>
+    <string name="uia_devices_current">This device</string>
+    <string name="uia_devices_id">Device %1$s</string>
+    <string name="uia_devices_node">Node %1$s</string>
+    <string name="uia_devices_key">Key %1$s</string>
+    <string name="uia_devices_state_missing">No access</string>
+    <string name="uia_devices_state_active">Access allowed</string>
+    <string name="uia_devices_state_expired">Expired</string>
+    <string name="uia_devices_state_revoked">Revoked</string>
+    <string name="uia_devices_state_stale">Device binding changed</string>
+    <string name="uia_devices_state_dormant">Inactive, not an owner device</string>
+    <string name="uia_devices_until">Until %1$s</string>
+    <string name="uia_devices_until_revoked">Until revoked</string>
+    <string name="uia_devices_changed">Changed %1$s</string>
+    <string name="uia_devices_changed_unknown">Time of last change unknown</string>
+    <string name="uia_devices_rights">Permissions</string>
+    <string name="uia_devices_right_cancel">Cancel work</string>
+    <string name="uia_devices_right_steer">Steer work</string>
+    <string name="uia_devices_right_approvals">Answer approvals</string>
+    <string name="uia_devices_right_manage">Manage devices</string>
+    <string name="uia_devices_more">More devices</string>
+    <string name="uia_devices_reload">Reload the list</string>
+    <string name="uia_devices_revoke">Revoke access</string>
+    <string name="uia_devices_revoke_confirm">Revoke access for %1$s on %2$s? Key %3$s. The device can then no longer use this UIA.</string>
+    <string name="uia_devices_revoke_now">Revoke now</string>
+    <string name="uia_devices_working">Revoking access…</string>
+    <string name="uia_devices_revoked">Access revoked: %1$s</string>
+    <string name="uia_devices_conflict">The list or the entry has changed. Reload the list.</string>
+    <string name="uia_devices_protected">This access cannot be revoked here.</string>
+    <string name="uia_devices_uncertain">The result is unknown. The access may already be revoked. Reload the list before you change anything.</string>
+    <string name="uia_devices_expired">This list is out of date. Reload it.</string>
+    <string name="uia_devices_denied">This device may not view the list, or the UIA is paused.</string>
+    <string name="uia_devices_unsupported">The coordinator does not offer this list to this device.</string>
+</resources>

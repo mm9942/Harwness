@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_tool">Tool</string>
+    <string name="live_chat_tool_done">Completed</string>
+    <string name="live_chat_sync_time">Last checked %1$s</string>
+    <string name="live_chat_images_ready">Preparing images %1$d/%2$d</string>
+    <string name="live_chat_model">Model</string>
+    <string name="live_chat_device">On this device</string>
+    <string name="live_chat_device_model">Device/%1$s</string>
+    <string name="live_chat_vision_tag">%1$s · Images</string>
+    <string name="live_chat_next_model">%1$s · Applies from the next message</string>
+    <string name="live_chat_active_model">Active · %1$s</string>
+    <string name="live_chat_models_count">Models · %1$d</string>
+    <string name="live_chat_missing_local">Download or import a model under %1$s → %2$s.</string>
+    <string name="live_chat_missing_api">No models saved. Open %1$s → %2$s and select the provider’s model list.</string>
+    <string name="live_chat_provider_failed">Could not load providers.</string>
+    <string name="live_chat_models_failed">Could not load models.</string>
+    <string name="live_chat_default_failed">Could not select the default model.</string>
+    <string name="live_chat_model_failed">Could not select the model.</string>
+    <string name="live_chat_changed">The chat or draft changed. Nothing was sent.</string>
+    <string name="live_chat_image_changed">The cloud image is no longer available. Nothing was sent. Select it again.</string>
+    <string name="live_chat_image">Image %1$d</string>
+</resources>

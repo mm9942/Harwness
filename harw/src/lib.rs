@@ -16,6 +16,7 @@
 //! - Research questions, findings, return envelope: [`research`]
 //! - Workspace graph, lockfile, registry sources: [`code_graph`]
 //! - Permissions, sandbox spec, network scope: [`sandbox`]
+//! - Authenticated sessions (optional feature `remote`), with Onion routes via `onion`
 //! - A convenience [`prelude`] with the most common imports
 //!
 //! ## Stability
@@ -90,6 +91,19 @@ pub mod sandbox {
     //! Re-exports of sandbox backends and their authority contract.
     pub use harw_authority::{Permission, SandboxSpec};
     pub use harw_sandbox::*;
+}
+
+#[cfg(feature = "remote")]
+pub mod remote {
+    //! Stable remote session SDK. The feature `onion` adds embedded Tor routes.
+    pub use harwness_sdk::{
+        ApprovalHandler, ApprovalRequest, BoxFuture, ConnectionProfile, Decision, EventSource,
+        NodeContext, NodeCredentials, NodeSigner, OwnerStatusHubProfile, ProfileError,
+        RemoteBuilder, RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind,
+        RemoteConnectStage, RemoteHarwness, RemoteSession, RemoteSessionInfo, RemoteSessionRef,
+        RemoteSource, Result, SdkError, SdkEvent, SessionId, SigningError, ToolOutput, TurnReport,
+        TurnStatus, Usage, approval_fn, serde_json,
+    };
 }
 
 pub mod prelude;

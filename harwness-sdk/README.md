@@ -94,6 +94,89 @@ Zwei Dinge, die die SDK nicht verstecken kann:
   Sitzung fährt. Eine verlorene Verbindung beendet `send` mit einem Fehler;
   eine automatische Wiederverbindung gibt es noch nicht.
 
+## Lange persönliche Nachrichten lesen (Feature `onion`)
+
+`AssistantHistoryReader::page_with_parts` liefert zu jeder Nachricht einen Eintrag in
+`page.continuations`. Bei `AssistantConversation::page_with_parts` steht die Liste unter
+`page.history.continuations`. Ein vorhandener Cursor lädt auf derselben
+Verbindung mit `history_part` genau einen weiteren Textabschnitt. Lade weitere Abschnitte vor dem
+nächsten Seitenwechsel. Die bisherige Methode `page` bleibt verfügbar.
+
+```rust,no_run
+use harwness_sdk::{AssistantHistoryPageWithParts, AssistantHistoryPartCursor, AssistantHistoryReader};
+
+async fn nachladen(
+    reader: &AssistantHistoryReader<'_>,
+    page: &AssistantHistoryPageWithParts,
+    index: usize,
+    anzeige: &mut String,
+) -> harwness_sdk::Result<Option<AssistantHistoryPartCursor>> {
+    let Some(Some(cursor)) = page.continuations.get(index) else {
+        return Ok(None);
+    };
+    let part = reader.history_part(cursor).await?;
+    anzeige.push_str(&part.message.text);
+    Ok(part.next)
+}
+```
+
+Für weitere Abschnitte dient der zurückgegebene Cursor, bis `part.next`
+den Wert `None` hat. Pro Seite gelten weiterhin höchstens acht Nachrichten,
+pro Textabschnitt 16 KiB. Bei älteren Servern kann `truncated` trotz fehlendem
+Cursor gesetzt sein. `page.next` führt zu älteren Nachrichten. Nachladen
+erteilt keine Sendeberechtigung.
+
+## Nach einem Neustart den Status eines persönlichen Auftrags prüfen (Feature `onion`)
+
+Geht die Antwort auf `AssistantCycleConfirmation::confirm` verloren, bleibt
+offen, ob der Koordinator den Auftrag angenommen hat. Wiederhole den Start
+nicht. Die Desktop-App kann den Status derselben Ausführung abfragen, auch
+wenn App und Koordinator inzwischen neu gestartet wurden.
+
+Sichere vor `confirm` die zuletzt authentifizierte Auswahl aus
+`selection.presentation()` als JSON zusammen mit den unveränderten Bytes aus
+`confirmation.export_activity()?`. Speichere beide Werte gemeinsam in einem
+vertraulichen, vor Änderungen geschützten Eintrag für das angemeldete Konto,
+das Gerät und das geprüfte Verbindungsprofil. Verwirf den Eintrag bei
+Abmeldung, Profilwechsel oder Rechteentzug. Die Bestätigung gilt einmalig auf
+der ursprünglichen Verbindung. Der gespeicherte Verweis enthält keinen
+Bestätigungscode und erteilt keine Berechtigung.
+
+Nach dem Neustart des Koordinators muss die App den Verweis **vor der
+erneuten Autorisierung** in die frühere Auswahl importieren. Verwende den
+Client des ursprünglich geprüften Profils. Prüfe den Rückgabewert der
+Autorisierung und zeige erst den frisch abgerufenen Status an.
+
+```rust,no_run
+use harwness_sdk::{
+    AssistantActivityStatus, AssistantPresentationClient, PersonalUiaSelection,
+    PersonalUiaUpdate, serde_json,
+};
+
+async fn status_nach_neustart(
+    client: &AssistantPresentationClient,
+    snapshot: &[u8],
+    verweis: &[u8],
+) -> Result<AssistantActivityStatus, Box<dyn std::error::Error>> {
+    let mut auswahl = PersonalUiaSelection::default();
+    auswahl.select(serde_json::from_slice(snapshot)?)?;
+    let mut aktivitaet = auswahl.import_activity(verweis)?;
+    let aktualisierung = client.reauthorize_same_coordinator(&mut auswahl).await?;
+    if aktualisierung != PersonalUiaUpdate::Applied {
+        return Err("Die bisherige Auswahl konnte nicht bestätigt werden.".into());
+    }
+    Ok(client.resume_activity(&auswahl, &mut aktivitaet).await?)
+}
+```
+
+Der Koordinator prüft `ObserveActivity` für das aktuell angemeldete Gerät.
+Eine andere Person, eine andere UIA oder eine neue Konfigurationsrevision,
+etwa durch einen Modellwechsel, verhindert die Fortsetzung. Ändere die IDs
+oder die Epoche im gespeicherten Verweis niemals von Hand. Wenn nur die App
+neu gestartet wurde und die Epoche unverändert ist, genügt nach dem Import
+`client.read_activity(&auswahl, &aktivitaet).await`. Eine fehlgeschlagene
+Statusabfrage lässt den Ausgang weiterhin offen.
+
 ## Beispiele
 
 ```text

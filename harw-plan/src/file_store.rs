@@ -17,6 +17,8 @@
 //! [`PlanError::CommitIndeterminate`] and fences this instance until reopening.
 //! Create and catalog activation are separate records: activation failure
 //! after Create also requires explicit recovery, never blind replay.
+//! A proposed create never activates its plan. Its catalog entry is written
+//! before the plan, so a crash in between leaves an ignored entry and no plan.
 //!
 //! # Concurrency
 //! Lock order is caller JobLeaseGuard (when present), local write lock, then
@@ -368,6 +370,7 @@ struct Slot {
     plan: Plan,
     /// Event-History (gecacht).
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     /// Nächste Revisionsnummer dieses Plans.
     next_revision: RevisionId,
     /// Letztes Glied der Siegelkette (`None` vor dem ersten Siegel).
@@ -498,6 +501,7 @@ struct LoadedPlan {
     receipts: Vec<crate::parent_progress::ParentProgressReceipt>,
     plan: Plan,
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     next_revision: RevisionId,
     seal: Option<seal::SealLink>,
     wal_offset: u64,
@@ -517,8 +521,47 @@ struct LockedInner<'a> {
 /// Explicit unlock matters when another thread forks while this descriptor
 /// is open: merely closing the parent descriptor can leave its inherited
 /// open-file-description lock alive in the child until exec.
-struct RootLock {
+pub(crate) struct RootLock {
     file: std::fs::File,
+}
+
+impl RootLock {
+    // Status readers may neither create a missing lock nor open for writing.
+    pub(crate) fn observe(path: &Path) -> PlanResult<Self> {
+        let file = std::fs::File::open(path)?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(Self { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
+            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn acquire(path: &Path) -> PlanResult<Self> {
+        Self::open(path, false)
+    }
+
+    pub(crate) fn acquire_shared(path: &Path) -> PlanResult<Self> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, shared: bool) -> PlanResult<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let lock = if shared {
+            FileExt::try_lock_shared(&file)
+        } else {
+            FileExt::try_lock(&file)
+        };
+        match lock {
+            Ok(()) => Ok(Self { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
+            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
 }
 
 impl Drop for RootLock {
@@ -598,6 +641,125 @@ fn append_transaction(
 }
 
 impl FilePlanStore {
+    /// Examine the active plan and its catalogue metadata under one store lock.
+    /// The callback must stay bounded and must not re-enter this store.
+    ///
+    /// # Errors
+    /// Fails for a missing active plan or an unreadable or busy store.
+    pub fn with_current_snapshot<T>(
+        &self,
+        inspect: impl FnOnce(&Plan, PlanMeta) -> T,
+    ) -> PlanResult<T> {
+        let inner = self.read_inner()?;
+        let slot = inner.active_slot().ok_or(PlanError::PlanNotFound)?;
+        Ok(inspect(&slot.plan, slot.meta))
+    }
+
+    /// Check the full active snapshot, metadata and proposed next revision
+    /// under the writer lock, then check external authority immediately
+    /// before the durable commit. Neither callback may re-enter this store.
+    ///
+    /// # Errors
+    /// Returns guard errors without publishing a change. Other failures are
+    /// equivalent to those of [`PlanStore::apply_batch_checked`].
+    pub fn apply_current_checked(
+        &self,
+        plan: &PlanId,
+        actions: Vec<PlanAction>,
+        actor: &str,
+        expected_rev: RevisionId,
+        check_target: &dyn Fn(&Plan, PlanMeta, RevisionId) -> PlanResult<()>,
+        before_publish: &dyn Fn() -> PlanResult<()>,
+    ) -> PlanResult<PlanRevision> {
+        let mut inner = self.write_inner()?;
+        self.config.require_enabled().map_err(PlanError::Config)?;
+
+        let Some(position) = inner.active_position() else {
+            return Err(PlanError::PlanNotFound);
+        };
+        let root = inner.root.clone();
+        let Some(slot) = inner.plans.get_mut(position) else {
+            return Err(PlanError::PlanNotFound);
+        };
+        let current = check_batch_target(Some(&slot.plan), plan, expected_rev)?;
+        check_target(current, slot.meta, slot.next_revision)?;
+        if actions.is_empty() {
+            before_publish()?;
+            return Ok(PlanRevision {
+                revision: current.revision,
+                events: Vec::new(),
+            });
+        }
+
+        Self::require_complete_history(slot)?;
+        let count = u64::try_from(actions.len())
+            .map_err(|_| Self::invalid_history("Batch revision overflow"))?;
+        current
+            .revision
+            .value()
+            .checked_add(count)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Self::invalid_history("Batch revision overflow"))?;
+        let now = OffsetDateTime::now_utc();
+        let (candidate, events) = stage_actions(
+            current,
+            actions,
+            actor,
+            &self.config,
+            slot.next_revision,
+            now,
+        )
+        .map_err(|(index, source)| PlanError::BatchActionRejected {
+            index,
+            source: Box::new(source),
+        })?;
+
+        let published = self.publish_checked(&root, &candidate, &events, before_publish)?;
+        let revision = candidate.revision;
+        slot.next_revision = revision.next();
+        slot.plan = candidate;
+        if let Some(link) = published.seal {
+            slot.seal = Some(link);
+        }
+        slot.wal_offset = published.wal_offset;
+        slot.history.extend(events.iter().cloned());
+        slot.committed_revisions.push(slot.plan.revision);
+        info!(
+            plan_id = %plan,
+            revision = %revision,
+            count = events.len(),
+            actor = actor,
+            "Persistenter Batch atomar angewendet"
+        );
+        Ok(PlanRevision { revision, events })
+    }
+
+    /// Run one bounded operation while the exact durable plan revision is
+    /// held against mutation by this or another store instance. The operation
+    /// must neither call back into this store nor wait on provider or network I/O.
+    pub fn with_exact_revision<T>(
+        &self,
+        id: &PlanId,
+        expected: RevisionId,
+        operation: impl FnOnce(&Plan) -> T,
+    ) -> PlanResult<T> {
+        let inner = self.read_inner()?;
+        let position = inner.position_of(id)?;
+        let plan = &inner
+            .plans
+            .get(position)
+            .ok_or_else(|| PlanError::PlanUnknown { id: id.clone() })?
+            .plan;
+        if plan.revision != expected {
+            return Err(PlanError::RevisionConflict {
+                plan: id.clone(),
+                expected,
+                actual: plan.revision,
+            });
+        }
+        Ok(operation(plan))
+    }
+
     /// Erstellt einen neuen `FilePlanStore` mit dem angegebenen Wurzelverzeichnis.
     ///
     /// # Arguments
@@ -635,10 +797,29 @@ impl FilePlanStore {
             std::env::current_dir()?.join(root)
         };
         Self::create_root_durably(&root)?;
+        Self::open_inner(root, config, true)
+    }
+
+    /// Open an existing store without provisioning the root or syncing its
+    /// parent. Accepts an absolute path anchored by a caller-held descriptor.
+    ///
+    /// # Errors
+    /// Fails for a missing store, disabled policy or invalid active snapshot.
+    pub fn open_existing(root: &Path, config: PlanToolConfig) -> PlanResult<Self> {
+        config.require_enabled().map_err(PlanError::Config)?;
+        if !root.is_absolute() || !root.is_dir() || !Self::index_path(root).is_file() {
+            return Err(PlanError::PlanNotFound);
+        }
+        Self::open_inner(root.to_path_buf(), config, false)
+    }
+
+    fn open_inner(root: PathBuf, config: PlanToolConfig, provision: bool) -> PlanResult<Self> {
         let _lock = Self::lock_root(&root)?;
         let loaded = Self::load(&root)?;
-        std::fs::File::open(&root)?.sync_all()?;
-        Self::sync_parent_directory(&root)?;
+        if provision {
+            std::fs::File::open(&root)?.sync_all()?;
+            Self::sync_parent_directory(&root)?;
+        }
         // Wie bisher wird der aktive Plan gegen die Konfiguration geprüft;
         // inaktive Pläne erst, wenn sie per Mutation wieder angefasst werden.
         if let Some(active) = &loaded.active
@@ -712,6 +893,7 @@ impl FilePlanStore {
                     plans.push(Slot {
                         plan: loaded.plan,
                         history: loaded.history,
+                        committed_revisions: loaded.committed_revisions,
                         bootstrap: loaded.bootstrap,
                         receipts: loaded.receipts,
                         next_revision: loaded.next_revision,
@@ -802,6 +984,18 @@ impl FilePlanStore {
         file_revision: RevisionId,
         snapshot_path: Option<&Path>,
     ) -> PlanResult<LoadedPlan> {
+        Self::load_plan_with(root, plan_id, file_revision, snapshot_path, || {
+            Self::read_wal(root, plan_id, 0, RevisionId::new(0))
+        })
+    }
+
+    fn load_plan_with(
+        root: &Path,
+        plan_id: &PlanId,
+        file_revision: RevisionId,
+        snapshot_path: Option<&Path>,
+        read_wal: impl FnOnce() -> PlanResult<crate::file_wal::WalRead>,
+    ) -> PlanResult<LoadedPlan> {
         let (snapshot, seal_link) = if let Some(path) = snapshot_path {
             let bytes = std::fs::read(path)?;
             let dir_sealed = Self::has_sealed_snapshot(&Self::plan_dir(root, plan_id)?)?;
@@ -814,7 +1008,7 @@ impl FilePlanStore {
         } else {
             (None, None)
         };
-        let wal = Self::read_wal(root, plan_id, 0, RevisionId::new(0))?;
+        let wal = read_wal()?;
         if let Some(plan) = &snapshot
             && !wal.events.is_empty()
             && !wal.committed_revisions.contains(&plan.revision)
@@ -837,12 +1031,80 @@ impl FilePlanStore {
         Ok(LoadedPlan {
             plan,
             history: wal.events,
+            committed_revisions: wal.committed_revisions,
             bootstrap: wal.bootstrap,
             receipts: wal.receipts,
             next_revision,
             seal: seal_link,
             wal_offset: wal.valid_len,
         })
+    }
+
+    /// Inspect only the explicitly selected active plan under the existing
+    /// shared lock. The caller must pin a trusted store directory. No catalog
+    /// fallback, other plan reads, recovery, WAL truncation or writes.
+    ///
+    /// # Errors
+    /// Rejects missing or inconsistent state, including a torn WAL tail.
+    pub fn with_selected_snapshot<T>(
+        root: &Path,
+        config: &PlanToolConfig,
+        id: &PlanId,
+        inspect: impl FnOnce(&Plan, PlanMeta) -> T,
+    ) -> PlanResult<T> {
+        config.require_enabled().map_err(PlanError::Config)?;
+        if !root.is_absolute() || !config.persist {
+            return Err(PlanError::PlanNotFound);
+        }
+        let _lock = RootLock::observe(&root.join(".plan-store.lock"))?;
+        let index = Self::read_index(root)?.ok_or(PlanError::PlanNotFound)?;
+        let meta = index.meta(id);
+        if index.version != crate::catalog::PLAN_INDEX_VERSION
+            || index.active_id().as_ref() != Some(id)
+            || meta.archived
+        {
+            return Err(PlanError::PlanNotFound);
+        }
+        let mut newest = RevisionId::new(0);
+        let mut snapshot = None;
+        for entry in std::fs::read_dir(Self::plan_dir(root, id)?)? {
+            let entry = entry?;
+            let Some(number) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("rev-"))
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_file()
+                || entry.file_name() != std::ffi::OsStr::new(&format!("rev-{number}.json"))
+            {
+                return Err(PlanError::StoreRecoveryRequired);
+            }
+            if number > newest.value() {
+                newest = RevisionId::new(number);
+                snapshot = Some(entry.path());
+            }
+        }
+        let selected = Self::load_plan_with(root, id, newest, snapshot.as_deref(), || {
+            let file = std::fs::File::open(Self::history_path(root, id)?)?;
+            let wal = crate::file_wal::read(BufReader::new(file), id, RevisionId::new(0))?;
+            if wal.torn_tail || wal.events.is_empty() {
+                return Err(PlanError::StoreRecoveryRequired);
+            }
+            Ok(wal)
+        })?;
+        if &selected.plan.id != id
+            || selected.history.last().map(|event| event.revision) != Some(selected.plan.revision)
+        {
+            return Err(PlanError::StoreRecoveryRequired);
+        }
+        config
+            .validate_plan(&selected.plan)
+            .map_err(PlanError::Config)?;
+        Ok(inspect(&selected.plan, meta))
     }
 
     /// A seal staged/published before its snapshot is only an orphan. It
@@ -959,6 +1221,7 @@ impl FilePlanStore {
                 }
                 slot.next_revision = Self::next_revision(slot.plan.revision)?;
                 slot.history.extend(wal.events);
+                slot.committed_revisions.extend(wal.committed_revisions);
                 slot.receipts.extend(wal.receipts);
                 slot.wal_offset = wal.valid_len;
             } else {
@@ -976,6 +1239,7 @@ impl FilePlanStore {
                 inner.plans.push(Slot {
                     plan: loaded.plan,
                     history: loaded.history,
+                    committed_revisions: loaded.committed_revisions,
                     bootstrap: loaded.bootstrap,
                     receipts: loaded.receipts,
                     next_revision: loaded.next_revision,
@@ -1340,17 +1604,7 @@ impl FilePlanStore {
     }
 
     fn lock_root(root: &Path) -> PlanResult<RootLock> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(".plan-store.lock"))?;
-        match FileExt::try_lock(&file) {
-            Ok(()) => Ok(RootLock { file }),
-            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
-            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
-        }
+        RootLock::acquire(&root.join(".plan-store.lock"))
     }
 
     fn read_inner(&self) -> PlanResult<LockedInner<'_>> {
@@ -1405,22 +1659,24 @@ impl FilePlanStore {
 ///
 /// `tenant` wirkt nur auf `Create` (landet in [`Plan::tenant`]); jede
 /// andere Aktion ignoriert ihn — der Mandant eines Plans ist nach dem
-/// Anlegen unveränderlich.
+/// Anlegen unveränderlich. Auch `proposed` wirkt nur auf `Create`: der neue
+/// Plan ist dann von Anfang an vorgeschlagen, und der aktive Plan bleibt.
 impl FilePlanStore {
     fn apply_with_tenant(
         &self,
         action: PlanAction,
         tenant: Option<harw_types::TenantId>,
+        proposed: bool,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
         let mut inner = self.write_inner()?;
 
         let now = OffsetDateTime::now_utc();
 
-        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv
-        // (Runde 5, Teil P). Eine vergebene ID — auch die eines beim Start
-        // geladenen oder archivierten Plans — wird abgelehnt: `Create`
-        // überschreibt nie.
+        // `Create` legt einen **weiteren** Plan an und macht ihn aktiv, außer
+        // bei `proposed` (Runde 5, Teil P). Eine vergebene ID — auch die eines
+        // beim Start geladenen oder archivierten Plans — wird abgelehnt:
+        // `Create` überschreibt nie.
         if let PlanAction::Create { plan_id, goal } = &action {
             self.config
                 .validate_action(&action, 0)
@@ -1455,17 +1711,32 @@ impl FilePlanStore {
                 actor: actor.to_owned(),
                 applied_at: now,
             };
+            let mut meta = PlanMeta::default();
+            if proposed {
+                meta.approval = PlanApproval::Proposed;
+                // The index comes first and names the unchanged active plan.
+                // A plan without an entry counts as confirmed, and without an
+                // index it could even become the active one. An entry without
+                // a plan is ignored, so the WAL append stays the commit point.
+                let mut index = inner.index();
+                index.plans.insert(plan_id.as_str().to_owned(), meta);
+                self.record_outcome(Self::write_index(&inner.root, &index))?;
+            }
             let published = self.publish(&inner.root, &plan, std::slice::from_ref(&event))?;
             inner.plans.push(Slot {
                 plan: plan.clone(),
                 history: vec![event.clone()],
+                committed_revisions: vec![revision],
                 bootstrap: Some(plan.clone()),
                 receipts: Vec::new(),
                 next_revision: revision.next(),
                 seal: published.seal,
-                meta: PlanMeta::default(),
+                meta,
                 wal_offset: published.wal_offset,
             });
+            if proposed {
+                return Ok(event);
+            }
             inner.active = Some(plan_id.clone());
             // Plan creation and catalog activation are separate durable
             // records. If activation fails, do not report full Create success
@@ -1508,11 +1779,34 @@ impl FilePlanStore {
         }
         slot.wal_offset = published.wal_offset;
         slot.history.push(event.clone());
+        slot.committed_revisions.push(slot.plan.revision);
         Ok(event)
     }
 }
 
 impl PlanStore for FilePlanStore {
+    fn admission_snapshot(
+        &self,
+        admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        let inner = self.read_inner()?;
+        let slot = inner
+            .plans
+            .iter()
+            .find(|slot| slot.plan.id == admission.plan_id)
+            .ok_or_else(|| PlanError::PlanUnknown {
+                id: admission.plan_id.clone(),
+            })?;
+        crate::parent_progress::historical_plan(
+            slot.bootstrap.as_ref(),
+            &slot.history,
+            &slot.committed_revisions,
+            &slot.plan,
+            admission,
+            &self.config,
+        )
+    }
+
     fn reconcile_parent_progress(
         &self,
         admission: &crate::parent_progress::ParentAdmission,
@@ -1567,6 +1861,7 @@ impl PlanStore for FilePlanStore {
                 }
                 slot.wal_offset = published.wal_offset;
                 slot.history.extend(events);
+                slot.committed_revisions.push(slot.plan.revision);
                 slot.receipts.push(receipt.clone());
                 Ok(receipt)
             }
@@ -1591,7 +1886,7 @@ impl PlanStore for FilePlanStore {
     }
 
     fn apply(&self, action: PlanAction, actor: &str) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(action, None, actor)
+        self.apply_with_tenant(action, None, false, actor)
     }
 
     fn create_for_tenant(
@@ -1601,7 +1896,17 @@ impl PlanStore for FilePlanStore {
         tenant: Option<harw_types::TenantId>,
         actor: &str,
     ) -> PlanResult<PlanEvent> {
-        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, actor)
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, false, actor)
+    }
+
+    fn create_proposed_for_tenant(
+        &self,
+        plan_id: PlanId,
+        goal: String,
+        tenant: Option<harw_types::TenantId>,
+        actor: &str,
+    ) -> PlanResult<PlanEvent> {
+        self.apply_with_tenant(PlanAction::Create { plan_id, goal }, tenant, true, actor)
     }
 
     fn apply_batch(
@@ -1622,65 +1927,14 @@ impl PlanStore for FilePlanStore {
         expected_rev: RevisionId,
         before_publish: &dyn Fn() -> PlanResult<()>,
     ) -> PlanResult<PlanRevision> {
-        let mut inner = self.write_inner()?;
-        self.config.require_enabled().map_err(PlanError::Config)?;
-
-        let Some(position) = inner.active_position() else {
-            return Err(PlanError::PlanNotFound);
-        };
-        let root = inner.root.clone();
-        let Some(slot) = inner.plans.get_mut(position) else {
-            return Err(PlanError::PlanNotFound);
-        };
-        let current = check_batch_target(Some(&slot.plan), plan, expected_rev)?;
-        if actions.is_empty() {
-            before_publish()?;
-            return Ok(PlanRevision {
-                revision: current.revision,
-                events: Vec::new(),
-            });
-        }
-
-        Self::require_complete_history(slot)?;
-        let count = u64::try_from(actions.len())
-            .map_err(|_| Self::invalid_history("Batch revision overflow"))?;
-        current
-            .revision
-            .value()
-            .checked_add(count)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Self::invalid_history("Batch revision overflow"))?;
-        let now = OffsetDateTime::now_utc();
-        let (candidate, events) = stage_actions(
-            current,
+        self.apply_current_checked(
+            plan,
             actions,
             actor,
-            &self.config,
-            slot.next_revision,
-            now,
+            expected_rev,
+            &|_, _, _| Ok(()),
+            before_publish,
         )
-        .map_err(|(index, source)| PlanError::BatchActionRejected {
-            index,
-            source: Box::new(source),
-        })?;
-
-        let published = self.publish_checked(&root, &candidate, &events, before_publish)?;
-        let revision = candidate.revision;
-        slot.next_revision = revision.next();
-        slot.plan = candidate;
-        if let Some(link) = published.seal {
-            slot.seal = Some(link);
-        }
-        slot.wal_offset = published.wal_offset;
-        slot.history.extend(events.iter().cloned());
-        info!(
-            plan_id = %plan,
-            revision = %revision,
-            count = events.len(),
-            actor = actor,
-            "Persistenter Batch atomar angewendet"
-        );
-        Ok(PlanRevision { revision, events })
     }
 
     fn history(&self, since: Option<RevisionId>) -> PlanResult<Vec<PlanEvent>> {
@@ -1797,6 +2051,35 @@ mod tests {
 
     fn make_store(dir: &TempDir) -> TestResult<FilePlanStore> {
         Ok(FilePlanStore::new(dir.path())?)
+    }
+
+    #[test]
+    fn selected_status_is_exact_and_never_repairs_a_torn_wal() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-inactive", "first")?;
+        create(&store, "p-active", "second")?;
+        let config = PlanToolConfig {
+            persist: true,
+            ..PlanToolConfig::enabled_defaults()
+        };
+        let read = |id: &str| {
+            FilePlanStore::with_selected_snapshot(
+                dir.path(),
+                &config,
+                &PlanId::new(id),
+                |plan, _| plan.id.clone(),
+            )
+        };
+        assert!(read("p-inactive").is_err());
+        assert_eq!(read("p-active")?, PlanId::new("p-active"));
+        let path = dir.path().join("plans/p-active/history.jsonl");
+        let mut bytes = std::fs::read(&path)?;
+        bytes.extend_from_slice(b"incomplete");
+        std::fs::write(&path, &bytes)?;
+        assert!(read("p-active").is_err());
+        assert_eq!(std::fs::read(&path)?, bytes);
+        Ok(())
     }
 
     fn config_with_max_nodes(max_nodes: usize) -> PlanToolConfig {
@@ -3050,6 +3333,30 @@ mod tests {
     }
 
     #[test]
+    fn exact_revision_holds_the_authoritative_plan_against_another_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "held", "exact plan scope")?;
+        let second = FilePlanStore::new(dir.path())?;
+        let id = PlanId::parse("held")?;
+        let revision = store.plan_by_id(&id)?.revision;
+        let held = store.with_exact_revision(&id, revision, |plan| {
+            assert!(matches!(
+                second.plan_by_id(&id),
+                Err(PlanError::StoreContended)
+            ));
+            plan.revision
+        })?;
+        assert_eq!(held, revision);
+        assert_eq!(second.plan_by_id(&id)?.revision, revision);
+        assert!(matches!(
+            store.with_exact_revision(&id, revision.next(), |_| unreachable!()),
+            Err(PlanError::RevisionConflict { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn subprocess_lock_probe() -> TestResult {
         if let Some(root) = std::env::var_os("HARW_PLAN_LOCK_PROBE_ROOT") {
             assert!(matches!(
@@ -3220,6 +3527,176 @@ mod tests {
             ))
         ));
         assert_eq!(wider.current()?.revision, RevisionId::new(3));
+        Ok(())
+    }
+
+    fn create_proposed(store: &FilePlanStore, id: &str, goal: &str) -> PlanResult<PlanEvent> {
+        store.create_proposed_for_tenant(
+            PlanId::new(id),
+            goal.to_owned(),
+            Some(harw_types::TenantId::from_str("tenant-a")),
+            "owner",
+        )
+    }
+
+    #[test]
+    fn proposed_create_never_changes_the_active_plan() -> TestResult {
+        let dir = TempDir::new()?;
+        let first = make_store(&dir)?;
+        create(&first, "p-active", "active")?;
+        first.apply(
+            PlanAction::AddNode {
+                node: make_node("t-1"),
+            },
+            "owner",
+        )?;
+        let second = make_store(&dir)?;
+        let event = create_proposed(&first, "p-new", "proposed")?;
+        assert_eq!(event.revision, RevisionId::new(1));
+
+        let (active, new) = (PlanId::new("p-active"), PlanId::new("p-new"));
+        let reopened = make_store(&dir)?;
+        for store in [&first, &second, &reopened] {
+            let current = store.current()?;
+            assert_eq!(current.id, active);
+            assert_eq!(current.revision, RevisionId::new(2));
+            assert_eq!(store.revision(), RevisionId::new(2));
+            assert_eq!(store.history(None)?.len(), 2);
+            assert_eq!(store.plan_meta(&active)?, PlanMeta::default());
+            let listed = store.list_plans()?;
+            assert_eq!(listed.len(), 2);
+            assert!(
+                listed
+                    .iter()
+                    .all(|summary| summary.active == (summary.id == active))
+            );
+            let plan = store.plan_by_id(&new)?;
+            assert_eq!(plan.revision, RevisionId::new(1));
+            assert_eq!(plan.goal_statement, "proposed");
+            assert_eq!(
+                plan.tenant,
+                Some(harw_types::TenantId::from_str("tenant-a"))
+            );
+            assert!(plan.nodes.is_empty());
+            let meta = store.plan_meta(&new)?;
+            assert!(meta.approval == PlanApproval::Proposed && !meta.archived);
+        }
+
+        first.apply(
+            PlanAction::AddNode {
+                node: make_node("t-2"),
+            },
+            "owner",
+        )?;
+        assert_eq!(second.plan_by_id(&active)?.nodes.len(), 2);
+        assert!(second.plan_by_id(&new)?.nodes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_proposed_create_writes_nothing() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-active", "active")?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let index_path = FilePlanStore::index_path(dir.path());
+        let index = std::fs::read(&index_path)?;
+
+        for id in ["p-new", "p-active"] {
+            assert!(matches!(
+                create_proposed(&store, id, "another goal"),
+                Err(PlanError::PlanExists { .. })
+            ));
+            assert_eq!(std::fs::read(&index_path)?, index);
+            assert_eq!(history_lines(&dir, id)?, 1);
+        }
+        let new = PlanId::new("p-new");
+        assert_eq!(store.plan_by_id(&new)?.goal_statement, "proposed");
+        assert_eq!(store.plan_meta(&new)?.approval, PlanApproval::Proposed);
+        assert_eq!(store.list_plans()?.len(), 2);
+        let current = store.current()?;
+        assert_eq!(current.id, PlanId::new("p-active"));
+        assert_eq!(current.goal_statement, "active");
+        assert_eq!(
+            store.plan_meta(&current.id)?.approval,
+            PlanApproval::Confirmed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_proposed_create_leaves_no_plan_and_can_be_retried() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "p-active", "active")?;
+        // A file in place of the plan directory stops the creation after the
+        // catalog entry and before the plan.
+        let blocker = dir.path().join("plans/p-new");
+        std::fs::write(&blocker, b"")?;
+        let result = create_proposed(&store, "p-new", "proposed");
+        assert!(result.is_err());
+        assert!(!matches!(result, Err(PlanError::PlanExists { .. })));
+
+        let (active, new) = (PlanId::new("p-active"), PlanId::new("p-new"));
+        let index = FilePlanStore::read_index(dir.path())?.ok_or(TestError::Missing("index"))?;
+        assert_eq!(index.active_id(), Some(active.clone()));
+        assert_eq!(index.meta(&new).approval, PlanApproval::Proposed);
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert_eq!(store.current()?.id, active);
+            assert!(matches!(
+                store.plan_by_id(&new),
+                Err(PlanError::PlanUnknown { .. })
+            ));
+            assert_eq!(store.list_plans()?.len(), 1);
+        }
+
+        std::fs::remove_file(&blocker)?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let reopened = make_store(&dir)?;
+        assert_eq!(reopened.current()?.id, active);
+        assert_eq!(reopened.plan_meta(&new)?.approval, PlanApproval::Proposed);
+        assert_eq!(history_lines(&dir, "p-new")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn proposed_create_activates_nothing_in_an_empty_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create_proposed(&store, "p-new", "proposed")?;
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert!(matches!(store.current(), Err(PlanError::PlanNotFound)));
+            assert_eq!(store.revision(), RevisionId::new(0));
+            let listed = store.list_plans()?;
+            assert_eq!(listed.len(), 1);
+            assert!(
+                listed
+                    .iter()
+                    .all(|plan| !plan.active && plan.meta.approval == PlanApproval::Proposed)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proposed_create_keeps_the_active_plan_of_a_legacy_store() -> TestResult {
+        let dir = TempDir::new()?;
+        create(&make_store(&dir)?, "a", "legacy")?;
+        std::fs::remove_file(FilePlanStore::index_path(dir.path()))?;
+
+        // Without an index the larger ID would win at the same revision.
+        let store = make_store(&dir)?;
+        create_proposed(&store, "z", "proposed")?;
+        let reopened = make_store(&dir)?;
+        for store in [&store, &reopened] {
+            assert_eq!(store.current()?.id, PlanId::new("a"));
+            assert_eq!(
+                store.plan_meta(&PlanId::new("z"))?.approval,
+                PlanApproval::Proposed
+            );
+        }
         Ok(())
     }
 }

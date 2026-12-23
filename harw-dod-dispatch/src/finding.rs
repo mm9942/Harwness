@@ -12,6 +12,7 @@
 //!   Versions-Nibble `4`, Varianten-Nibble `8`, `9`, `a` oder `b`
 //!   ([`is_uuid_v4`]);
 //! - `dedup_key`: genau 32 Hex-Zeichen in Kleinbuchstaben ([`is_dedup_key`]);
+//! - `scope_boot`: fehlt oder dieselbe strikte UUIDv4-Form ([`is_uuid_v4`]);
 //! - `record_digest` und `fingerprint.exe_digest`: genau 64 Hex-Zeichen in
 //!   Kleinbuchstaben ([`is_record_digest`]);
 //! - `sensor`: 1 bis [`MAX_SENSOR_ID_LEN`] ASCII-Zeichen aus Buchstaben,
@@ -45,6 +46,8 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+
+use crate::retriage::KnownKey;
 
 /// Längste zulässige Sensor-Kennung in Bytes (siehe [`is_sensor_id`]).
 pub const MAX_SENSOR_ID_LEN: usize = 64;
@@ -269,6 +272,7 @@ pub struct TriageFingerprint {
 ///     hardness: Hardness::Observed,
 ///     kind: FindingKind::RuleTriggered,
 ///     dedup_key: "00112233445566778899aabbccddeeff".to_owned(),
+///     scope_boot: None,
 ///     cgroup_kid: Some(4242),
 ///     uid: Some(1000),
 ///     sensor: "probe-bpf-0".to_owned(),
@@ -297,6 +301,14 @@ pub struct DispatchFinding {
     pub kind: FindingKind,
     /// Throttle-Schlüssel des Sentinels (32 Hex-Zeichen).
     pub dedup_key: String,
+    /// Boot, in dem der Sentinel die Cgroup zugeordnet hat (strikte UUIDv4,
+    /// Export-Feld `scope_boot`); `None`, wenn unbekannt.
+    ///
+    /// Teil der Identität von Schlüssel und Cgroup: gleiche Schlüssel aus
+    /// verschiedenen Boots sind verschieden, und „unbekannt" gleicht nie
+    /// einem bekannten Boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_boot: Option<String>,
     /// Kernel-ID der Cgroup, falls bekannt.
     pub cgroup_kid: Option<u64>,
     /// uid des Verursachers, falls bekannt.
@@ -356,6 +368,11 @@ impl DispatchFinding {
             sensor: self.sensor.clone(),
         }
     }
+
+    // Identität für die Entprellung: `dedup_key` im Boot des Befunds.
+    pub(crate) fn known_key(&self) -> KnownKey {
+        KnownKey::new(&self.dedup_key, self.scope_boot.as_deref())
+    }
 }
 
 /// Partition von Budget und Breaker (I10): `(uid, cgroup_kid, sensor)`.
@@ -407,7 +424,8 @@ pub enum DropReason {
     UnverifiedSource,
     /// Die Regel steht nicht in der [`crate::RouteTable`].
     UnknownRule,
-    /// `dedup_key` hat nicht genau 32 Hex-Zeichen in Kleinbuchstaben.
+    /// `dedup_key` hat nicht genau 32 Hex-Zeichen in Kleinbuchstaben, oder
+    /// der Boot, in dem er gilt (`scope_boot`), ist keine strikte UUIDv4.
     InvalidDedupKey,
     /// `sensor` verletzt [`is_sensor_id`].
     InvalidSensor,

@@ -24,6 +24,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -45,12 +46,9 @@ import uniffi.harw_mobile_ffi.ProviderStore
 
 /** Id der Provider-Route, die `CodexLocal` im App-Home anlegt. */
 private const val CODEX_ROUTE = "codex"
-private const val CODEX_FAILED = "Die Codex-Anmeldung wurde nicht abgeschlossen. Versuche es erneut."
 
-private fun codexError(error: Exception): String = when (error) {
-    is MobileException -> error.message ?: CODEX_FAILED
-    else -> CODEX_FAILED
-}
+private fun codexError(context: Context, error: Exception): String =
+    (error as? MobileException)?.message ?: context.getString(R.string.provider_screen_codex_failed)
 
 /**
  * Der Codex-Provider liest `$HOME/.codex/auth.json`; auf Android zeigt `HOME` nicht auf das App-Verzeichnis.
@@ -61,7 +59,12 @@ internal fun ensureCodexHome(context: Context) {
 }
 
 /** Wartet auf die Loopback-Rückleitung des Codex-Logins (127.0.0.1:[port]) und liefert ihr Request-Target. */
-private suspend fun waitForCodexCallback(port: Int, path: String, openBrowser: suspend () -> Unit): String =
+private suspend fun waitForCodexCallback(
+    context: Context,
+    port: Int,
+    path: String,
+    openBrowser: suspend () -> Unit,
+): String =
     withContext(Dispatchers.IO) {
         ServerSocket().use { server ->
             server.reuseAddress = true
@@ -76,14 +79,14 @@ private suspend fun waitForCodexCallback(port: Int, path: String, openBrowser: s
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
-                val target = socket.use { handleCodexCallback(it, path) }
+                val target = socket.use { handleCodexCallback(context, it, path) }
                 if (target != null) return@withContext target
             }
-            throw MobileException.Denied("Die Codex-Anmeldung ist abgelaufen. Starte sie erneut.")
+            throw MobileException.Denied(context.getString(R.string.provider_screen_codex_expired))
         }
     }
 
-private fun handleCodexCallback(socket: Socket, path: String): String? {
+private fun handleCodexCallback(context: Context, socket: Socket, path: String): String? {
     socket.soTimeout = 1_500
     val target = runCatching {
         val line = socket.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
@@ -91,16 +94,14 @@ private fun handleCodexCallback(socket: Socket, path: String): String? {
         parts.takeIf { it.size == 3 && it[0] == "GET" && it[1].substringBefore('?') == path }
             ?.get(1)
     }.getOrNull()
-    respondToCodexCallback(socket, target != null)
+    respondToCodexCallback(context, socket, target != null)
     return target
 }
 
-private fun respondToCodexCallback(socket: Socket, accepted: Boolean) {
-    val message = if (accepted) {
-        "Zurück zu harw, um die Codex-Anmeldung abzuschließen."
-    } else {
-        "Diese Anfrage gehört nicht zur harw-Anmeldung."
-    }
+private fun respondToCodexCallback(context: Context, socket: Socket, accepted: Boolean) {
+    val message = context.getString(
+        if (accepted) R.string.provider_screen_codex_callback_ok else R.string.provider_screen_codex_callback_rejected,
+    )
     val body = "<!doctype html><meta charset=utf-8><title>harw</title><p>$message</p>".encodeToByteArray()
     val head = "HTTP/1.1 ${if (accepted) "200 OK" else "404 Not Found"}\r\n" +
         "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n" +
@@ -145,7 +146,7 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
         try {
             reload()
         } catch (e: Exception) {
-            message = codexError(e)
+            message = codexError(context, e)
         }
     }
 
@@ -158,23 +159,23 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
             try {
                 ensureCodexHome(context)
                 val start = withContext(Dispatchers.IO) { local.beginSignIn() }
-                val target = waitForCodexCallback(start.port.toInt(), start.path) {
+                val target = waitForCodexCallback(context, start.port.toInt(), start.path) {
                     withContext(Dispatchers.Main.immediate) {
                         if (openInBrowser(context, start.url)) {
-                            phase = "Browser geöffnet. Die Anmeldung läuft nach fünf Minuten ab."
+                            phase = context.getString(R.string.provider_screen_browser_opened)
                         } else {
-                            throw MobileException.Denied("Kein Browser gefunden, der die Codex-Anmeldung öffnen könnte.")
+                            throw MobileException.Denied(context.getString(R.string.provider_screen_codex_no_browser))
                         }
                     }
                 }
-                phase = "Konto wird verbunden …"
+                phase = context.getString(R.string.provider_screen_connecting_account)
                 status = withContext(Dispatchers.IO) { local.completeSignIn(target) }
-                notice = "Codex ist verbunden. Wähle jetzt ein Modell."
+                notice = context.getString(R.string.provider_screen_codex_connected_pick)
             } catch (e: CancellationException) {
-                notice = "Anmeldung abgebrochen."
+                notice = context.getString(R.string.provider_screen_sign_in_cancelled)
                 throw e
             } catch (e: Exception) {
-                message = codexError(e)
+                message = codexError(context, e)
             } finally {
                 phase = null
                 busy = false
@@ -193,7 +194,7 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
                 block()
                 reload()
             } catch (e: Exception) {
-                message = codexError(e)
+                message = codexError(context, e)
             }
             busy = false
         }
@@ -202,10 +203,9 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
     val linked = status?.linked == true
     Surface(tonalElevation = 2.dp, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Codex direkt", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.provider_screen_codex_title), style = MaterialTheme.typography.titleMedium)
             Text(
-                "Melde dich mit deinem ChatGPT-Abo wie in der Codex-CLI an. Verfügbare Modelle und Nutzung richten " +
-                    "sich nach deinem Abo. Die Zugangsdaten bleiben verschlüsselt auf diesem Telefon.",
+                stringResource(R.string.provider_screen_codex_intro),
                 style = MaterialTheme.typography.bodyMedium,
             )
             message?.let { StatusMessage(it, error = true) }
@@ -214,22 +214,30 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
 
             val current = status
             if (current != null && linked) {
-                Text("Verbunden: ${current.email ?: "Codex-Konto"}", style = MaterialTheme.typography.bodyMedium)
+                val account = current.email ?: stringResource(R.string.provider_screen_codex_account)
+                Text(
+                    stringResource(R.string.provider_screen_connected_account, account),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 if (current.active && current.model.isNotEmpty()) {
-                    Text("Aktives Modell: ${current.model}", color = MaterialTheme.colorScheme.primary)
+                    Text(stringResource(R.string.provider_screen_active_model, current.model), color = MaterialTheme.colorScheme.primary)
                 } else {
-                    Text("Noch kein Modell aktiv.", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.provider_screen_no_model_active), style = MaterialTheme.typography.labelMedium)
                 }
             } else if (current != null) {
-                Text("Nicht angemeldet.", style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.provider_screen_not_signed_in), style = MaterialTheme.typography.bodyMedium)
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (signInJob != null) {
-                    OutlinedButton(onClick = { signInJob?.cancel() }) { Text("Abbrechen") }
+                    OutlinedButton(onClick = { signInJob?.cancel() }) { Text(stringResource(R.string.common_cancel)) }
                 } else {
                     Button(enabled = !busy && status != null, onClick = { signIn() }) {
-                        Text(if (linked) "Neu anmelden" else "Mit Codex anmelden")
+                        Text(stringResource(if (linked) {
+                            R.string.provider_screen_sign_in_again
+                        } else {
+                            R.string.provider_screen_codex_sign_in
+                        }))
                     }
                     if (linked) {
                         OutlinedButton(
@@ -240,13 +248,12 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
                                     models = withContext(Dispatchers.IO) { local.listModels() }
                                     modelQuery = ""
                                     if (models.isEmpty()) {
-                                        notice = "Für dieses Konto sind aktuell keine Modelle verfügbar. " +
-                                            "Du kannst eine Modell-ID von Hand eintragen."
+                                        notice = context.getString(R.string.provider_screen_no_models)
                                     }
                                 }
                             },
-                        ) { Text("Modelle laden") }
-                        TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text("Abmelden") }
+                        ) { Text(stringResource(R.string.provider_screen_load_models)) }
+                        TextButton(enabled = !busy, onClick = { confirmSignOut = true }) { Text(stringResource(R.string.provider_screen_sign_out)) }
                     }
                 }
             }
@@ -262,20 +269,20 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
                         launchOp {
                             ensureCodexHome(context)
                             withContext(Dispatchers.IO) { providers.activateRoute(CODEX_ROUTE, id) }
-                            notice = "Modell $id ist aktiv."
+                            notice = context.getString(R.string.provider_screen_model_is_active, id)
                         }
                     },
                 )
             }
-            TextButton(onClick = onOpenConnection) { Text("Stattdessen mit Rechner verbinden") }
+            TextButton(onClick = onOpenConnection) { Text(stringResource(R.string.provider_screen_connect_computer_instead)) }
         }
     }
 
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Von Codex abmelden?") },
-            text = { Text("Die Zugangsdaten werden von diesem Telefon gelöscht. Das Konto kannst du in den ChatGPT-Einstellungen trennen.") },
+            title = { Text(stringResource(R.string.provider_screen_codex_sign_out_title)) },
+            text = { Text(stringResource(R.string.provider_screen_codex_sign_out_body)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -283,12 +290,12 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
                         launchOp {
                             withContext(Dispatchers.IO) { local.unlink() }
                             models = emptyList()
-                            notice = "Auf diesem Telefon abgemeldet."
+                            notice = context.getString(R.string.provider_screen_signed_out_here)
                         }
                     },
-                ) { Text("Abmelden") }
+                ) { Text(stringResource(R.string.provider_screen_sign_out)) }
             },
-            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

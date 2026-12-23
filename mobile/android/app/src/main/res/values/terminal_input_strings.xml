@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_modifier_off">Off</string>
+    <string name="terminal_modifier_once">On for the next key</string>
+    <string name="terminal_modifier_locked">Locked until you tap it again</string>
+    <string name="terminal_modifier_lock">Lock key</string>
+    <string name="terminal_selection_copy">Copy</string>
+    <string name="terminal_selection_all">Select all</string>
+    <string name="terminal_selection_close">End selection</string>
+    <string name="terminal_selection_alternate">Full-screen program: only the visible screen is available.</string>
+    <string name="terminal_selection_truncated">Older output is no longer available.</string>
+    <string name="terminal_selection_unavailable">The terminal text could not be read. Try again.</string>
+</resources>

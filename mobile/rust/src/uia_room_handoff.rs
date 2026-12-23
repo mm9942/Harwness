@@ -9,7 +9,9 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::uia_room_store::{RoomId, RoomLog, RoomVault};
-use crate::uia_room_vault::{SealedRoomVault, UnwrappedMaterial, VaultError};
+use crate::uia_room_vault::{
+    BookEntry, BookError, SealedRoomVault, UiaBook, UnwrappedMaterial, VaultError,
+};
 
 const FORMAT: u8 = 1;
 const VERIFIER_BYTES: usize = 1952; // FIPS 204 ML-DSA-65.
@@ -243,54 +245,121 @@ pub(crate) struct AuthenticatedRoomLease {
     store: SealedRoomVault,
 }
 
+/// Rooms and books of the phone UIAs in the same unlocked vault. Only
+/// `create_sibling_room` and `create_book` write something new, and only when
+/// the enrollment owner has proved that nothing is there yet.
+impl AuthenticatedRoomLease {
+    pub(crate) fn require_active(&self) -> Result<(), VaultError> {
+        self.store.require_active()
+    }
+
+    /// Lease for another room under the same unlock. The room may be missing.
+    pub(crate) fn sibling(&self, id: RoomId) -> Result<Self, VaultError> {
+        Ok(Self {
+            store: self.store.sibling(id)?,
+        })
+    }
+
+    /// This lease's own room, or `None` if it was never written.
+    pub(crate) fn existing(&self) -> Result<Option<RoomLog>, VaultError> {
+        self.store.load_existing(self.store.id())
+    }
+
+    pub(crate) fn create_sibling_room(&self) -> Result<bool, VaultError> {
+        self.store.create_sibling_room()
+    }
+
+    pub(crate) fn read_book(&self) -> Result<Option<UiaBook>, VaultError> {
+        self.store.read_book()
+    }
+
+    pub(crate) fn create_book(&self) -> Result<UiaBook, VaultError> {
+        self.store.create_book()
+    }
+
+    pub(crate) fn replace_entries(
+        &self,
+        expected_revision: u64,
+        entries: Vec<BookEntry>,
+    ) -> Result<UiaBook, BookError> {
+        self.store.replace_entries(expected_revision, entries)
+    }
+
+    pub(crate) fn raise_book_segments(&self, expected_segments: u32) -> Result<UiaBook, BookError> {
+        self.store.raise_book_segments(expected_segments)
+    }
+}
+
 #[cfg(feature = "vault-uia-chat")]
 impl AuthenticatedRoomLease {
     pub(crate) fn manual_memory(
-        &self, expected_room_revision: u64,
+        &self,
+        expected_room_revision: u64,
         change: Option<crate::uia_room_vault::MemoryChange>,
     ) -> Result<Option<[u8; crate::uia_room_vault::MEMORY_WIRE]>, RoomHandoffError> {
-        self.store.manual_memory(expected_room_revision, change).map_err(RoomHandoffError::Vault)
+        self.store
+            .manual_memory(expected_room_revision, change)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 impl AuthenticatedRoomLease {
-    pub(crate) fn cloud_work_intent(&self, peer: [u8; 32], create: bool)
-        -> Result<Option<(String, bool)>, RoomHandoffError>
-    {
-        self.store.cloud_work_intent(peer, create).map_err(RoomHandoffError::Vault)
+    pub(crate) fn cloud_work_intent(
+        &self,
+        peer: [u8; 32],
+        create: bool,
+    ) -> Result<Option<(String, bool)>, RoomHandoffError> {
+        self.store
+            .cloud_work_intent(peer, create)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 
 #[cfg(all(feature = "vault-uia-chat", target_os = "android"))]
 impl AuthenticatedRoomLease {
     pub(crate) fn start_text_completion(
-        &self, attempt: crate::uia_room_store::RecordedRoomRun, user: &str,
+        &self,
+        attempt: crate::uia_room_store::RecordedRoomRun,
+        user: &str,
         same_profile: Arc<dyn Fn() -> bool + Send + Sync>,
         cancel: harw_types::cancel::CancelToken,
     ) -> Result<crate::uia_room_vault::RoomCompletionMailbox, RoomHandoffError> {
-        self.store.start_text_completion(attempt, user, same_profile, cancel)
+        self.store
+            .start_text_completion(attempt, user, same_profile, cancel)
             .map_err(RoomHandoffError::Vault)
     }
 
     pub(crate) fn start_photo_completion(
-        &self, attempt: crate::uia_room_store::RecordedRoomRun, user: &str,
+        &self,
+        attempt: crate::uia_room_store::RecordedRoomRun,
+        user: &str,
         identity: crate::uia_room_store::RoomPhotoIdentity,
         same_profile: Arc<dyn Fn() -> bool + Send + Sync>,
         cancel: harw_types::cancel::CancelToken,
     ) -> Result<crate::uia_room_vault::RoomCompletionMailbox, RoomHandoffError> {
-        self.store.start_photo_completion(attempt, user, identity, same_profile, cancel)
+        self.store
+            .start_photo_completion(attempt, user, identity, same_profile, cancel)
             .map_err(RoomHandoffError::Vault)
     }
 
-    pub(crate) fn prior_attempt_interrupted(&self, expected_room_revision: u64) -> Result<bool, RoomHandoffError> {
-        self.store.prior_attempt_interrupted(expected_room_revision).map_err(RoomHandoffError::Vault)
+    pub(crate) fn prior_attempt_interrupted(
+        &self,
+        expected_room_revision: u64,
+    ) -> Result<bool, RoomHandoffError> {
+        self.store
+            .prior_attempt_interrupted(expected_room_revision)
+            .map_err(RoomHandoffError::Vault)
     }
 
     pub(crate) fn record_run(
-        &self, base: RoomLog, input: blake3::Hash,
+        &self,
+        base: RoomLog,
+        input: blake3::Hash,
     ) -> Result<Option<crate::uia_room_store::RecordedRoomRun>, RoomHandoffError> {
-        self.store.record_turn_attempt(base, input).map_err(RoomHandoffError::Vault)
+        self.store
+            .record_turn_attempt(base, input)
+            .map_err(RoomHandoffError::Vault)
     }
 }
 
@@ -487,6 +556,32 @@ mod tests {
             open_room(&*lease, &fixture.id),
             Err(RoomFailure::Vault(RoomHandoffError::RecoveryRequired))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_lease_never_creates_its_missing_room_on_load() -> TestResult {
+        let fixture = Fixture::new()?;
+        drop(fixture.provision());
+        let owner = UiaRoomHandoff::from_enrollment(Some(fixture.enrollment())).expect("owner");
+        let lease = owner
+            .accept_authenticated_frame(&owner.reserve().expect("admit"), &mut fixture.frame()[..])
+            .expect("lease");
+        let files = std::fs::read_dir(fixture.dir.path())?.count();
+        let id = RoomId::for_uia(&fixture.id, "reader", 0).expect("derived room");
+        let sibling = lease.sibling(id.clone()).expect("sibling lease");
+        assert!(matches!(
+            sibling.load(&id),
+            Err(RoomHandoffError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            open_room(&sibling, &id),
+            Err(RoomFailure::Vault(RoomHandoffError::RecoveryRequired))
+        ));
+        assert!(matches!(sibling.existing(), Ok(None)));
+        assert_eq!(std::fs::read_dir(fixture.dir.path())?.count(), files);
+        owner.revoke();
+        assert!(matches!(sibling.existing(), Err(VaultError::Locked)));
         Ok(())
     }
 

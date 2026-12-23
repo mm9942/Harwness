@@ -4,9 +4,10 @@
 # Die Basis besitzt `[work]`, `[lifecycle]`, `[context]`, `[tools]`,
 # `[spawn]` (`max_depth = 1`, `child_orchestrators = []`, Budget) und
 # `[return]`; eigene Sektionen gleichen Namens würden verworfen und stehen
-# deshalb hier nicht. Diese Datei trägt nur Identität, feste Skills und die
+# deshalb hier nicht. Diese Datei trägt nur Identität, feste Skills, die
 # namentliche Liste ihrer Delegationsziele (`[delegation].targets`), die
-# die sichtbaren Ziele auf die Familie verengt.
+# die sichtbaren Ziele auf die Familie verengt, sowie Auswahldaten und
+# Weitergabewerkzeuge.
 # Die Arbeitsanweisung steht in `system.md` neben dieser Datei
 # (`instructions_file`).
 
@@ -27,4 +28,15 @@ skills = []
 targets = [
   "evidence-critic",
   "method-auditor",
+]
+# Bewusst leer: die Worker dieser Prüfwelle brauchen kein Werkzeug, das dem
+# Orchestrator selbst fehlt.
+pass_on_tools = []
+
+[selection]
+task_kinds = ["evidence-review"]
+keywords = [
+  "belegprüfung", "belegcheck", "evidence-review", "belege", "evidence", "methode",
+  "method", "methodenprüfung", "quellenprüfung", "gegenprüfung", "review", "prüfen",
+  "verify",
 ]

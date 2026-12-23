@@ -10,6 +10,11 @@
 //! Detailansicht eines einzelnen Agenten; die Statuszeile liest
 //! [`AgentMonitor::totals`].
 //!
+//! Befristete Rechte und offene Bitten sind ein Schnappschuss des Spawners
+//! ([`AgentMonitor::set_grants`]): der Titel der Liste zählt sie, die
+//! Detailansicht nennt sie beim jeweiligen Agenten. Eine fehlende Grenze
+//! heißt „bis der Lauf endet“ und wird nie als 0 gezeigt.
+//!
 //! # Identität, Spur und semantische Projektion
 //!
 //! Der Monitor ist absichtlich **identitätsorientierter Laufzeitzustand**:
@@ -39,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use harw_core::{AgentEvent, AgentEventKind};
-use harw_extension_api::{ToolCall, ToolName};
+use harw_extension_api::{GrantSummary, RightRequest, ToolCall, ToolName};
 use harw_protocol::{
     AgentOrchestrationStatus, ContentPart, ToolCallResult, ToolPlacement, TurnEvent, TurnItem,
 };
@@ -78,6 +83,10 @@ const RESULT_PREVIEW_CHARS: usize = 240;
 const STATUS_CHARS: usize = 400;
 /// Anzahl gemerkter Werkzeugaufrufe für Namensauflösung und Deduplizierung.
 const MAX_CALL_MARKS: usize = 64;
+/// Höchstzahl einzeln gezeigter Rechte bzw. Bitten je Agent im Detailkopf.
+const MAX_GRANT_ROWS: usize = 3;
+/// Maximale Länge eines Namens in den Zeilen zu befristeten Rechten (Zeichen).
+const GRANT_NAME_CHARS: usize = 128;
 
 /// Ein Eintrag der Agenten-Spur.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,6 +706,84 @@ pub(crate) enum PanelEntry<'a> {
     JobsFinished,
 }
 
+/// Zuletzt gesehene befristete Rechte und offene Bitten.
+#[derive(Debug, Default, Clone)]
+struct SeenGrants {
+    /// Geltende Rechte, je mit dem Agenten, dessen Detailansicht sie zeigt.
+    rights: Vec<(String, GrantSummary)>,
+    /// Offene Bitten.
+    requests: Vec<RightRequest>,
+    /// Zeitpunkt des Schnappschusses; ab ihm läuft die Restzeit weiter.
+    at: Option<Instant>,
+}
+
+impl SeenGrants {
+    /// Die Rechte mit der Restzeit zum Zeitpunkt `now`, auf ganze Minuten
+    /// aufgerundet. Ein abgelaufenes Recht fällt weg, eines ohne Frist bleibt.
+    fn shown_rights(&self, now: Instant) -> Vec<(String, GrantSummary)> {
+        let elapsed = self
+            .at
+            .map_or(0, |at| now.saturating_duration_since(at).as_secs());
+        self.rights
+            .iter()
+            .filter_map(|(agent, right)| {
+                let mut right = right.clone();
+                if let Some(seconds) = right.seconds_left {
+                    let left = seconds.saturating_sub(elapsed);
+                    if left == 0 {
+                        return None;
+                    }
+                    right.seconds_left = Some(left.div_ceil(60).saturating_mul(60));
+                }
+                Some((agent.clone(), right))
+            })
+            .collect()
+    }
+
+    /// Zeilen des Detailkopfs für `agent`: die wichtigen (Kennung, Zeit,
+    /// Starts, Bitten) für ganz oben und die Einzelheiten eigener Rechte.
+    fn detail_lines(&self, agent: &str, now: Instant) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+        let rights: Vec<GrantSummary> = self
+            .shown_rights(now)
+            .into_iter()
+            .filter(|(id, _)| id == agent)
+            .map(|(_, right)| right)
+            .collect();
+        let requests: Vec<&RightRequest> = self
+            .requests
+            .iter()
+            .filter(|request| request.session.as_str() == agent)
+            .collect();
+        let more = |total: usize| {
+            let hidden = total.saturating_sub(MAX_GRANT_ROWS);
+            (hidden > 0).then(|| format!("+{hidden} · /agent grants"))
+        };
+        let mut heads: Vec<String> = rights.iter().take(MAX_GRANT_ROWS).map(grant_head).collect();
+        heads.extend(more(rights.len()));
+        heads.extend(
+            requests
+                .iter()
+                .take(MAX_GRANT_ROWS)
+                .map(|request| right_request_head(request)),
+        );
+        heads.extend(more(requests.len()));
+        let details = rights
+            .iter()
+            .take(MAX_GRANT_ROWS)
+            .filter(|right| !right.in_transit)
+            .map(grant_details);
+        let waiting = Style::default().fg(Color::Yellow);
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        (
+            heads
+                .into_iter()
+                .map(|head| Line::styled(head, waiting))
+                .collect(),
+            details.map(|detail| Line::styled(detail, dim)).collect(),
+        )
+    }
+}
+
 /// Zustand aller beobachteten Agenten plus interne Nutzung.
 #[derive(Debug, Default)]
 pub(crate) struct AgentMonitor {
@@ -727,6 +814,9 @@ pub(crate) struct AgentMonitor {
     /// ihr eigenes `failure_seen`; Jobs werden bei jedem Nachführen neu
     /// gebaut, daher steht die Quittung hier. Nichts wird gelöscht.
     seen_job_failures: BTreeSet<String>,
+    /// Befristete Rechte und offene Bitten; nachgeführt über
+    /// [`Self::set_grants`].
+    grants: SeenGrants,
 }
 
 impl AgentMonitor {
@@ -926,6 +1016,14 @@ impl AgentMonitor {
                         None,
                     );
                 }
+                TurnItem::BackgroundResult(item) => {
+                    if item.result.is_valid() {
+                        if let Some(line) = item.result.body().lines().next() {
+                            live.trace
+                                .push_status(&crate::sanitize::sanitize_inline(line));
+                        }
+                    }
+                }
                 TurnItem::Error(error) => {
                     live.trace.push_status(&crate::i18n::tr_args(
                         "agents.error",
@@ -934,10 +1032,13 @@ impl AgentMonitor {
                     ));
                 }
                 TurnItem::UserMessage(message) => {
+                    let text = content_text(&message.content);
+                    let shown =
+                        crate::assistant_instruction::shown(crate::i18n::current_language(), &text);
                     live.trace.push_status(&crate::i18n::tr_args(
                         "agents.input",
                         "Input: {p0}",
-                        &[("p0", &(content_text(&message.content)).to_string())],
+                        &[("p0", &shown)],
                     ));
                 }
             },
@@ -1551,12 +1652,51 @@ impl AgentMonitor {
         self.selected_live().map(|live| SessionId(live.id.clone()))
     }
 
+    /// Kennungen aller laufenden Agenten in Baumordnung.
+    #[must_use]
+    pub(crate) fn active_sessions(&self) -> Vec<SessionId> {
+        self.rows()
+            .into_iter()
+            .filter(|(_, live)| live.phase.is_active())
+            .map(|(_, live)| SessionId(live.id.clone()))
+            .collect()
+    }
+
+    /// Übernimmt den Stand der befristeten Rechte und offenen Bitten.
+    ///
+    /// # Argumente
+    /// - `rights`: je Recht der Agent, dessen Detailansicht es zeigt.
+    /// - `requests`: nur offene Bitten.
+    ///
+    /// # Rückgabe
+    /// `true`, wenn sich seit dem letzten Stand Sichtbares änderte.
+    pub(crate) fn set_grants(
+        &mut self,
+        rights: Vec<(String, GrantSummary)>,
+        requests: Vec<RightRequest>,
+        now: Instant,
+    ) -> bool {
+        // Verglichen wird mit dem Stand beim letzten Nachführen, nicht mit
+        // dem fortgeschriebenen: sonst bliebe eine inzwischen abgelaufene
+        // Minute bis zur nächsten Änderung ungezeichnet stehen.
+        let before = self.grants.shown_rights(self.grants.at.unwrap_or(now));
+        let requests_changed = self.grants.requests != requests;
+        self.grants = SeenGrants {
+            rights,
+            requests,
+            at: Some(now),
+        };
+        requests_changed || before != self.grants.shown_rights(now)
+    }
+
     /// Zeichnet die Detailansicht eines Agenten.
     ///
     /// # Beschreibung
     /// Kopf (Rolle, Status, Aufgabe, Tokens, Kontext-Balken, laufendes
     /// Werkzeug), darunter die umbrochene Spur: Reasoning gedimmt/kursiv mit
     /// `∴`, Werkzeugaufrufe cyan, Ergebnisse grün bzw. rot, Text normal.
+    /// Befristete Rechte und offene Bitten stehen direkt unter der ersten
+    /// Zeile, damit sie die Höhengrenze des Kopfs überstehen.
     ///
     /// # Argumente
     /// - `scroll`: Scroll-Zustand der Spur (Abstand in umbrochenen Zeilen vom
@@ -1608,8 +1748,11 @@ impl AgentMonitor {
             return;
         }
 
-        let header = Paragraph::new(detail_header_lines(live, usize::from(inner.width)))
-            .wrap(Wrap { trim: false });
+        let mut lines = detail_header_lines(live, usize::from(inner.width));
+        let (heads, details) = self.grants.detail_lines(&live.id, Instant::now());
+        lines.splice(1..1, heads);
+        lines.extend(details);
+        let header = Paragraph::new(lines).wrap(Wrap { trim: false });
         let header_height = u16::try_from(header.line_count(inner.width))
             .unwrap_or(u16::MAX)
             .clamp(1, (inner.height / 2).max(1));
@@ -1789,6 +1932,152 @@ fn detail_header_lines(live: &AgentLive, width: usize) -> Vec<Line<'static>> {
         ));
     }
     lines
+}
+
+/// Ein nicht vertrauenswürdiger Name, terminal-sicher und begrenzt.
+fn grant_name(name: &str) -> String {
+    clip_chars(&sanitize_inline(name), GRANT_NAME_CHARS)
+}
+
+/// `{names}` in `english`, mit Komma getrennt; `None` ohne Namen.
+fn grant_names(
+    key: &str,
+    english: &str,
+    names: impl IntoIterator<Item = String>,
+) -> Option<String> {
+    let names = names
+        .into_iter()
+        .map(|name| grant_name(&name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!names.is_empty()).then(|| crate::i18n::tr_args(key, english, &[("names", &names)]))
+}
+
+/// Kopfzeile eines befristeten Rechts: Kennung, Restzeit und übrige Starts.
+/// Eine fehlende Grenze steht in Worten, nie als 0.
+fn grant_head(right: &GrantSummary) -> String {
+    let time = right.seconds_left.map_or_else(
+        || crate::i18n::tr("agents.grant_until_run_ends", "until the run ends").to_owned(),
+        |seconds| {
+            crate::i18n::tr_args(
+                "agents.grant_minutes_left",
+                "{minutes} min left",
+                &[("minutes", &seconds.div_ceil(60).to_string())],
+            )
+        },
+    );
+    let starts = right.uses_left.map_or_else(
+        || crate::i18n::tr("agents.grant_any_starts", "any number of starts").to_owned(),
+        |count| {
+            crate::i18n::tr_args(
+                "agents.grant_starts_left",
+                "starts left: {count}",
+                &[("count", &count.to_string())],
+            )
+        },
+    );
+    let id = grant_name(&right.id);
+    if right.in_transit {
+        crate::i18n::tr_args(
+            "agents.grant_passed_through",
+            "Temporary right {id}, only passed through to {role}: {time}, {starts}",
+            &[
+                ("id", &id),
+                ("role", &grant_name(&right.receiver_role)),
+                ("time", &time),
+                ("starts", &starts),
+            ],
+        )
+    } else {
+        crate::i18n::tr_args(
+            "agents.grant_head",
+            "Temporary right {id}: {time}, {starts}",
+            &[("id", &id), ("time", &time), ("starts", &starts)],
+        )
+    }
+}
+
+/// Was ein eigenes befristetes Recht umfasst. Leere Listen fallen weg, außer
+/// bei den Workern: dort heißt leer „jeder, den der Agent starten darf“.
+fn grant_details(right: &GrantSummary) -> String {
+    let workers = grant_names(
+        "agents.grant_workers",
+        "workers: {names}",
+        right.workers.iter().cloned(),
+    )
+    .unwrap_or_else(|| {
+        crate::i18n::tr("agents.grant_any_worker", "any worker it may start").to_owned()
+    });
+    [
+        // Die Kennung ordnet die Zeile zu, wenn der Agent mehrere Rechte hat.
+        Some(grant_name(&right.id)),
+        Some(workers),
+        grant_names(
+            "agents.grant_new_workers",
+            "newly allowed workers: {names}",
+            right.targets.iter().cloned(),
+        ),
+        grant_tools(&right.tools),
+        grant_permissions(&right.permissions),
+        grant_names(
+            "agents.grant_hosts",
+            "hosts: {names}",
+            right.hosts.iter().cloned(),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+/// Werkzeuge eines Rechts oder einer Bitte.
+fn grant_tools(tools: &BTreeSet<String>) -> Option<String> {
+    grant_names(
+        "agents.grant_tools",
+        "tools: {names}",
+        tools.iter().cloned(),
+    )
+}
+
+/// Sandbox-Rechte eines Rechts oder einer Bitte.
+fn grant_permissions(permissions: &BTreeSet<harw_authority::Permission>) -> Option<String> {
+    grant_names(
+        "agents.grant_permissions",
+        "permissions: {names}",
+        permissions
+            .iter()
+            .map(|permission| format!("{permission:?}")),
+    )
+}
+
+/// Kopfzeile einer offenen Bitte: erbeten oder nur vermerkt, und was fehlt.
+fn right_request_head(request: &RightRequest) -> String {
+    let id = grant_name(&request.id);
+    let target = grant_name(&request.missing.target);
+    let args = [("id", id.as_str()), ("target", target.as_str())];
+    let head = if request.asked {
+        crate::i18n::tr_args(
+            "agents.right_request_asked",
+            "Asks for a temporary right ({id}): {target}",
+            &args,
+        )
+    } else {
+        crate::i18n::tr_args(
+            "agents.right_request_noted",
+            "Missing right noted ({id}): {target}",
+            &args,
+        )
+    };
+    [
+        Some(head),
+        grant_tools(&request.missing.tools),
+        grant_permissions(&request.missing.permissions),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// Zeilen der Spur mit unterscheidbaren Stilen je Eintragsart.
@@ -2617,7 +2906,8 @@ pub(crate) fn render_dock(
 }
 
 /// Titel der Agentenliste: `Agenten · 1 aktiv · ✗ 1 · 6 fertig`; im Fenster
-/// „Active Agents“ ([`PanelScope::ActiveOnly`]) nur die laufenden.
+/// „Active Agents“ ([`PanelScope::ActiveOnly`]) nur die laufenden. Eigene
+/// befristete Rechte und offene Bitten folgen nur, wenn es welche gibt.
 fn agents_title(monitor: &AgentMonitor) -> String {
     let (active, failed, finished) = monitor.panel_counts();
     let mut title = crate::i18n::tr_args(
@@ -2636,6 +2926,27 @@ fn agents_title(monitor: &AgentMonitor) -> String {
                 &[("finished", &(finished).to_string())],
             ));
         }
+    }
+    let rights = monitor
+        .grants
+        .shown_rights(Instant::now())
+        .iter()
+        .filter(|(_, right)| !right.in_transit)
+        .count();
+    if rights > 0 {
+        title.push_str(&crate::i18n::tr_args(
+            "agents.dock_grants",
+            "· temporary rights: {count} ",
+            &[("count", &rights.to_string())],
+        ));
+    }
+    let requests = monitor.grants.requests.len();
+    if requests > 0 {
+        title.push_str(&crate::i18n::tr_args(
+            "agents.dock_right_requests",
+            "· open requests: {count} ",
+            &[("count", &requests.to_string())],
+        ));
     }
     title
 }
@@ -2918,6 +3229,7 @@ mod tests {
                 estimated_next_tokens: None,
                 threshold_tokens: None,
                 reserve_tokens: None,
+                diagnostics: None,
             },
         )?);
         monitor.apply(&ev(
@@ -3367,6 +3679,7 @@ mod tests {
                     estimated_next_tokens: None,
                     threshold_tokens: None,
                     reserve_tokens: None,
+                    diagnostics: None,
                 },
                 TurnEvent::ReasoningDelta {
                     turn_id: turn.clone(),
@@ -3502,6 +3815,167 @@ mod tests {
         Ok(())
     }
 
+    // ── Befristete Rechte ────────────────────────────────────────────────
+
+    fn right(uses_left: Option<u32>, seconds_left: Option<u64>) -> GrantSummary {
+        GrantSummary {
+            id: "right-1".into(),
+            receiver: SessionId::from_str("a"),
+            receiver_role: "research-orchestrator".into(),
+            tools: BTreeSet::from(["shell.exec".to_owned()]),
+            permissions: BTreeSet::from([harw_authority::Permission::ExecuteProcess]),
+            hosts: BTreeSet::new(),
+            targets: BTreeSet::new(),
+            workers: BTreeSet::new(),
+            uses_left,
+            seconds_left,
+            in_transit: false,
+        }
+    }
+
+    fn right_request(target: &str) -> RightRequest {
+        RightRequest {
+            id: "request-1".into(),
+            session: SessionId::from_str("a"),
+            role: "research-orchestrator".into(),
+            call_id: None,
+            child: None,
+            missing: harw_extension_api::MissingRights {
+                target: target.to_owned(),
+                ..Default::default()
+            },
+            asked: true,
+            state: harw_extension_api::RightRequestState::Open,
+        }
+    }
+
+    /// Detailansicht des Agenten `a` mit diesen Rechten und Bitten.
+    fn grants_screen(rights: Vec<GrantSummary>, requests: Vec<RightRequest>) -> TestResult<String> {
+        let mut monitor = AgentMonitor::default();
+        monitor.apply(&context("a", "research-orchestrator")?);
+        let rights = rights
+            .into_iter()
+            .map(|right| ("a".to_owned(), right))
+            .collect();
+        assert!(monitor.set_grants(rights, requests, Instant::now()));
+        render_to_string(&monitor, 100, 24, 0, true)
+    }
+
+    /// Eine fehlende Grenze heißt „bis der Lauf endet“, nie 0.
+    #[test]
+    fn a_right_without_limits_is_never_shown_as_zero() -> TestResult {
+        let shown = grants_screen(vec![right(None, None)], Vec::new())?;
+        assert!(shown.contains("until the run ends"), "{shown}");
+        assert!(shown.contains("any number of starts"), "{shown}");
+        assert!(shown.contains("any worker it may start"), "{shown}");
+        assert!(shown.contains("tools: shell.exec"), "{shown}");
+        assert!(shown.contains("permissions: ExecuteProcess"), "{shown}");
+        assert!(!shown.contains("0 min"), "{shown}");
+        assert!(!shown.contains("starts left: 0"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_limited_right_shows_the_time_and_starts_left() -> TestResult {
+        let shown = grants_screen(vec![right(Some(1), Some(601))], Vec::new())?;
+        assert!(shown.contains("11 min left"), "{shown}");
+        assert!(shown.contains("starts left: 1"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_right_in_transit_is_shown_as_passed_through_only() -> TestResult {
+        let mut passing = right(None, None);
+        passing.in_transit = true;
+        let shown = grants_screen(vec![passing], Vec::new())?;
+        assert!(
+            shown.contains("only passed through to research-orchestrator"),
+            "{shown}"
+        );
+        assert!(!shown.contains("tools: shell.exec"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn more_rights_than_the_header_lists_are_counted() -> TestResult {
+        let shown = grants_screen(vec![right(None, None); 5], Vec::new())?;
+        assert!(shown.contains("+2 · /agent grants"), "{shown}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_right_disappears_between_two_refreshes() {
+        let now = Instant::now();
+        let grants = SeenGrants {
+            rights: vec![
+                ("a".to_owned(), right(None, Some(601))),
+                ("a".to_owned(), right(None, None)),
+            ],
+            requests: Vec::new(),
+            at: Some(now),
+        };
+        assert_eq!(grants.shown_rights(now).len(), 2);
+        let later = grants.shown_rights(now + std::time::Duration::from_secs(11 * 60));
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].1.seconds_left, None);
+    }
+
+    #[test]
+    fn set_grants_reports_only_visible_changes() {
+        let mut monitor = AgentMonitor::default();
+        let now = Instant::now();
+        let rights = |seconds| vec![("a".to_owned(), right(Some(2), Some(seconds)))];
+        assert!(!monitor.set_grants(Vec::new(), Vec::new(), now));
+        assert!(monitor.set_grants(rights(601), Vec::new(), now));
+        assert!(!monitor.set_grants(rights(601), Vec::new(), now));
+        // Die nächste Minute zählt, auch wenn seit dem letzten Stand mehr als
+        // eine Sekunde verging.
+        let later = now + std::time::Duration::from_secs(2);
+        assert!(monitor.set_grants(rights(599), Vec::new(), later));
+        assert!(monitor.set_grants(rights(599), vec![right_request("executor")], later));
+    }
+
+    #[test]
+    fn the_title_counts_own_rights_and_open_requests_only_when_present() -> TestResult {
+        let mut monitor = busy_monitor()?;
+        let plain = agents_title(&monitor);
+        assert!(!plain.contains("temporary rights"), "{plain}");
+        assert!(!plain.contains("open requests"), "{plain}");
+        let mut passing = right(None, None);
+        passing.in_transit = true;
+        monitor.set_grants(
+            vec![
+                ("a".to_owned(), right(None, None)),
+                ("b".to_owned(), passing),
+            ],
+            vec![right_request("executor")],
+            Instant::now(),
+        );
+        assert_eq!(
+            agents_title(&monitor),
+            format!("{plain}· temporary rights: 1 · open requests: 1 ")
+        );
+        Ok(())
+    }
+
+    /// Das Ziel einer Bitte kann Modelltext sein.
+    #[test]
+    fn a_hostile_request_target_stays_on_one_safe_line() -> TestResult {
+        let shown = grants_screen(
+            Vec::new(),
+            vec![right_request("evil\u{1b}[31m\nright-9 for all")],
+        )?;
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        assert!(
+            shown.lines().any(|line| {
+                line.contains("Asks for a temporary right (request-1): evil")
+                    && line.contains("right-9 for all")
+            }),
+            "{shown}"
+        );
+        Ok(())
+    }
+
     // ── Kompaktes Panel ──────────────────────────────────────────────────
 
     fn orch(child: &str, role: &str, status: AgentOrchestrationStatus) -> TestResult<AgentEvent> {
@@ -3546,6 +4020,7 @@ mod tests {
                 estimated_next_tokens: None,
                 threshold_tokens: None,
                 reserve_tokens: None,
+                diagnostics: None,
             },
         )
     }
@@ -3739,6 +4214,7 @@ mod tests {
             reason_source: None,
             origin: None,
             cgroup: None,
+            cgroup_observation: None,
             ended_at: None,
             child_link: ChildRunLink::NotAChild,
         }

@@ -34,7 +34,7 @@ mod tests {
     use super::*;
     use harw_authority::Permission;
     use harw_extension_api::contributors::ToolProvider as _;
-    use harw_tools::ToolName;
+    use harw_tools::{ToolName, ToolSpec};
 
     #[test]
     fn provider_lists_exactly_five_tools() {
@@ -51,6 +51,29 @@ mod tests {
                 "obsidian.write",
             ]
         );
+    }
+
+    #[test]
+    fn search_help_routes_project_discovery_to_workspace_file_tools() -> Result<(), &'static str> {
+        let provider = ObsidianToolProvider::new();
+        let name = ToolName::new("obsidian.search");
+        let ToolSpec::Function(projected) = provider
+            .model_tool_spec(&name)
+            .ok_or("missing authored Obsidian search help")?;
+        let ToolSpec::Function(full) = provider
+            .tools()
+            .into_iter()
+            .find(|spec| spec.name() == name.as_str())
+            .ok_or("missing full Obsidian search help")?;
+        assert_eq!(full.parameters, projected.parameters);
+        assert!(projected.description.contains("docs/planning"));
+        assert!(
+            projected
+                .description
+                .contains("workspace-relative HARW_OBSIDIAN_VAULT")
+        );
+        assert!(projected.description.contains("fs.grep or fsread.find"));
+        Ok(())
     }
 
     #[test]

@@ -10,8 +10,11 @@ code wins and the document is a bug.
 
 - [Installation](setup/install.md) — *implemented*
 - [Build prerequisites](setup/build-prerequisites.md)
+- [Logs and disk limits](setup/logs.md) — *implemented*
 - [Local models: vLLM, LM Studio and Ollama](setup/local-models.md)
 - [DoD (Detect · Orient · Defend)](setup/dod.md) — *partially implemented*
+- [Assign a DoD incident to a Personal UIA](setup/dod-assistant.md)
+- [Receive a signed Internal Onion address change](setup/onion-internal-recipient.md)
 - [Control plane (`harw web`)](setup/web.md) — *implemented*
 - [Web research: network policy, search backend, limits](setup/research-web.md) — *implemented*
 - [`crypt_guard` integration in `harw-secrets`](setup/crypt-guard.md)

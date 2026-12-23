@@ -176,7 +176,7 @@ pub(crate) fn attach(
     if let Some(auto) = auto {
         auto.set_child_relay_available(true);
     }
-    app.child_approvals = ui;
+    app.approval.child_approvals = ui;
     tracing::info!("tui.child_approvals.attached");
 }
 
@@ -193,11 +193,11 @@ pub(crate) fn accept(app: &mut ChatApp, prompt: Option<ChildApprovalPrompt>) -> 
                 tool = %prompt.request.call.name,
                 "tui.child_approvals.prompt_received"
             );
-            app.child_approvals.queue.push_back(prompt);
+            app.approval.child_approvals.queue.push_back(prompt);
             show_next(app)
         }
         None => {
-            app.child_approvals.receiver = None;
+            app.approval.child_approvals.receiver = None;
             false
         }
     }
@@ -210,30 +210,32 @@ pub(crate) fn accept(app: &mut ChatApp, prompt: Option<ChildApprovalPrompt>) -> 
 /// `true`, wenn neu gezeichnet werden soll.
 pub(crate) fn poll(app: &mut ChatApp) -> bool {
     let mut changed = false;
-    if let Some(receiver) = app.child_approvals.receiver.as_mut() {
+    if let Some(receiver) = app.approval.child_approvals.receiver.as_mut() {
         loop {
             match receiver.try_recv() {
-                Ok(prompt) => app.child_approvals.queue.push_back(prompt),
+                Ok(prompt) => app.approval.child_approvals.queue.push_back(prompt),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    app.child_approvals.receiver = None;
+                    app.approval.child_approvals.receiver = None;
                     break;
                 }
             }
         }
     }
     // Aufgegebene Fragen (Zeitablauf im Kern, Abbruch des Kindes) fallen weg.
-    app.child_approvals
+    app.approval
+        .child_approvals
         .queue
         .retain(ChildApprovalPrompt::is_waiting);
     if app
+        .approval
         .child_approvals
         .open
         .as_ref()
         .is_some_and(|(prompt, _)| !prompt.is_waiting())
     {
-        if let Some((prompt, _)) = app.child_approvals.open.take() {
-            app.pending_approval_dialog = None;
+        if let Some((prompt, _)) = app.approval.child_approvals.open.take() {
+            app.approval.pending_approval_dialog = None;
             app.push_line(
                 Role::System,
                 format!(
@@ -264,11 +266,11 @@ fn approve_waiting_in_mode(app: &mut ChatApp, mode: Option<ApprovalMode>) -> boo
         return false;
     }
     let mut prompts: Vec<ChildApprovalPrompt> = Vec::new();
-    if let Some((prompt, _)) = app.child_approvals.open.take() {
-        app.pending_approval_dialog = None;
+    if let Some((prompt, _)) = app.approval.child_approvals.open.take() {
+        app.approval.pending_approval_dialog = None;
         prompts.push(prompt);
     }
-    prompts.extend(app.child_approvals.queue.drain(..));
+    prompts.extend(app.approval.child_approvals.queue.drain(..));
     let mut answered = false;
     for prompt in prompts {
         if !prompt.is_waiting() {
@@ -301,20 +303,20 @@ pub(crate) fn show_next(app: &mut ChatApp) -> bool {
     if approve_waiting_in_mode(app, mode) {
         return true;
     }
-    if app.child_approvals.open.is_some()
-        || app.pending_approval_dialog.is_some()
-        || app.pending_host_permit.is_some()
-        || app.sudo.is_open()
-        || app.plan_ui.is_open()
+    if app.approval.child_approvals.open.is_some()
+        || app.approval.pending_approval_dialog.is_some()
+        || app.approval.pending_host_permit.is_some()
+        || app.approval.sudo.is_open()
+        || app.session_ui.plan_ui.is_open()
     {
         return false;
     }
-    while let Some(prompt) = app.child_approvals.queue.pop_front() {
+    while let Some(prompt) = app.approval.child_approvals.queue.pop_front() {
         if !prompt.is_waiting() {
             continue;
         }
-        app.pending_approval_dialog = Some(build_dialog(app, &prompt.request));
-        app.child_approvals.open = Some((prompt, Instant::now()));
+        app.approval.pending_approval_dialog = Some(build_dialog(app, &prompt.request));
+        app.approval.child_approvals.open = Some((prompt, Instant::now()));
         return true;
     }
     false
@@ -322,16 +324,16 @@ pub(crate) fn show_next(app: &mut ChatApp) -> bool {
 
 /// Stellt eine offene Kind-Frage zurück, weil die Wurzel den Dialog braucht.
 pub(crate) fn yield_to_root(app: &mut ChatApp) {
-    if let Some((prompt, _)) = app.child_approvals.open.take() {
-        app.pending_approval_dialog = None;
-        app.child_approvals.queue.push_front(prompt);
+    if let Some((prompt, _)) = app.approval.child_approvals.open.take() {
+        app.approval.pending_approval_dialog = None;
+        app.approval.child_approvals.queue.push_front(prompt);
     }
 }
 
 /// Ob gerade eine Kind-Frage den Dialog belegt.
 #[must_use]
 pub(crate) fn is_open(app: &ChatApp) -> bool {
-    app.child_approvals.is_open()
+    app.approval.child_approvals.is_open()
 }
 
 /// Leitet ein Ereignis an die offene Kind-Frage.
@@ -358,12 +360,13 @@ pub(crate) fn route_event(app: &mut ChatApp, event: TuiEvent) -> Result<bool, Tu
         return Ok(true);
     }
     let since_shown = app
+        .approval
         .child_approvals
         .open
         .as_ref()
         .map_or(Duration::ZERO, |(_, shown)| shown.elapsed());
     let armed = approval_dialog_key_is_armed(key, since_shown);
-    let Some(dialog) = app.pending_approval_dialog.as_mut() else {
+    let Some(dialog) = app.approval.pending_approval_dialog.as_mut() else {
         return Ok(false);
     };
     match dialog.handle_key(key, armed) {
@@ -377,10 +380,10 @@ pub(crate) fn route_event(app: &mut ChatApp, event: TuiEvent) -> Result<bool, Tu
 
 /// Setzt eine Entscheidung um und zeigt die nächste Frage.
 fn decide(app: &mut ChatApp, choice: ApprovalChoice) {
-    let Some((prompt, _)) = app.child_approvals.open.take() else {
+    let Some((prompt, _)) = app.approval.child_approvals.open.take() else {
         return;
     };
-    app.pending_approval_dialog = None;
+    app.approval.pending_approval_dialog = None;
     let requester = prompt.request.requester_label();
     let tool = prompt.request.call.name.as_str().to_owned();
     let answer = answer_for(choice);

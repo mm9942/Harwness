@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shell_key_escape">Échap</string>
+    <string name="shell_key_tab">Tabulation</string>
+    <string name="shell_key_enter">Entrée</string>
+    <string name="shell_key_backspace">Retour arrière</string>
+    <string name="shell_key_delete">Supprimer</string>
+    <string name="shell_key_up">Flèche vers le haut</string>
+    <string name="shell_key_down">Flèche vers le bas</string>
+    <string name="shell_key_right">Flèche vers la droite</string>
+    <string name="shell_key_left">Flèche vers la gauche</string>
+    <string name="shell_key_home">Début</string>
+    <string name="shell_key_end">Fin</string>
+    <string name="shell_key_page_up">Page précédente</string>
+    <string name="shell_key_page_down">Page suivante</string>
+    <string name="shell_key_control">Contrôle</string>
+    <string name="shell_key_alt">Alt</string>
+    <string name="shell_key_shift">Majuscule</string>
+    <string name="shell_key_paste">Coller</string>
+    <string name="shell_selected">Sélectionné</string>
+    <string name="shell_unselected">Non sélectionné</string>
+</resources>

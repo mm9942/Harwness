@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobileOwnerStatus
 import uniffi.harw_mobile_ffi.ServerProfile
 
@@ -30,7 +31,35 @@ internal class OwnerStatusTarget(
     val resetEpoch: Long,
     val deviceNodeId: String,
     val sessionId: String,
-)
+    // Renewed on every attach, including for observers without approval rights.
+    private val attachmentVisit: String?,
+) {
+    fun currentFor(state: WorkspaceState): Boolean {
+        val chat = state.windows[sessionId] ?: return false
+        val snapshot = chat.snapshot ?: return false
+        return !state.local && state.online && state.activeRoute == ConnectionRoute.ONION &&
+            profile.onion != null && profile.ownerStatusHub != null && state.profile == profile &&
+            state.deviceNodeId == deviceNodeId && state.generation == generation &&
+            state.sessionResetEpoch == resetEpoch && chat.generation == generation &&
+            snapshot.sessionId == sessionId && snapshot.online && snapshot.approvalVisit == attachmentVisit
+    }
+
+    fun verificationFor(state: WorkspaceState, stillSelected: Boolean): OwnerStatusHubVerification? =
+        if (stillSelected && currentFor(state)) OwnerStatusHubVerification(profile, generation, resetEpoch)
+        else null
+}
+
+/** A successful check on the current paired transport. Holds no chat or device identifier. */
+internal class OwnerStatusHubVerification(
+    private val profile: ServerProfile,
+    val generation: Long,
+    private val resetEpoch: Long,
+) {
+    fun currentFor(state: WorkspaceState): Boolean =
+        !state.local && state.online && state.activeRoute == ConnectionRoute.ONION &&
+            profile.ownerStatusHub != null && state.profile == profile && state.generation == generation &&
+            state.sessionResetEpoch == resetEpoch
+}
 
 private sealed interface OwnerStatusRead {
     data object Ready : OwnerStatusRead
@@ -59,7 +88,7 @@ internal fun OwnerStatusAction(
                     ) {
                         state = OwnerStatusRead.Pending
                         scope.launch {
-                            val observed = connection.fencedOwnerStatus(target)
+                            val observed = connection.fencedOwnerStatus(target) { currentSelection() }
                             if (currentSelection() && connection.ownerStatusTargetCurrent(target)) {
                                 state = observed?.let { OwnerStatusRead.Observed(it) } ?: OwnerStatusRead.Unavailable
                             } else {

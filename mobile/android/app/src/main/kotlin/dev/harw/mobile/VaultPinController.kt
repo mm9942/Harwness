@@ -98,6 +98,7 @@ internal sealed interface VaultPinAction {
     data object Unlocked : VaultPinAction
     data object AlreadyUnlocked : VaultPinAction
     data object AlreadyEnrolled : VaultPinAction
+    data object PinChanged : VaultPinAction
     data object NeedsEnrollment : VaultPinAction
     data object InvalidPin : VaultPinAction
     data object ConfirmationMismatch : VaultPinAction
@@ -263,6 +264,30 @@ internal class VaultPinController(
             }
         } finally { grant.close() }
     }
+
+    fun changePinWithBiometric(
+        pin: ByteArray, confirmation: ByteArray, grant: AndroidVaultBiometricSlot.UnlockGrant,
+    ): VaultPinAction = try {
+        execute(pin, confirmation) { ticket ->
+            if (!validPin(pin) || !validPin(confirmation)) return@execute VaultPinAction.InvalidPin
+            if (pin === confirmation || !MessageDigest.isEqual(pin, confirmation)) {
+                return@execute VaultPinAction.ConfirmationMismatch
+            }
+            confirmation.fill(0)
+            val uia = backend as? UiaRoomPinBackend ?: return@execute VaultPinAction.Unavailable
+            if (!isCurrent(ticket)) return@execute VaultPinAction.LockedDuringAttempt
+            val proof = uia.changePinWithBiometricGrant(scope, grant, pin) { commit ->
+                synchronized(guard) {
+                    if (ticket !== fence) throw CancellationException()
+                    commit()
+                }
+            }
+            if (proof is VaultPinProof.Granted) {
+                revokeOrDisable(proof.session)
+                if (isCurrent(ticket)) VaultPinAction.PinChanged else VaultPinAction.LockedDuringAttempt
+            } else VaultPinAction.Unavailable
+        }
+    } finally { grant.close() }
 
     private fun unlockUsing(pin: ByteArray, authenticate: () -> VaultPinProof): VaultPinAction = execute(pin) { ticket ->
         if (!validPin(pin)) return@execute VaultPinAction.InvalidPin

@@ -60,6 +60,15 @@ use harw_dod_warden_proto::{CgroupKernelId, Denial, WardenAction, WardenActionAu
 use harw_types::CgroupId;
 use jiff::Timestamp;
 
+/// Which durable action ledger append failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditLedgerPhase {
+    /// The action was refused before any effect.
+    Attempt,
+    /// The outcome could not be recorded after an admitted attempt.
+    Outcome,
+}
+
 /// Ein einzelner Audit-Eintrag.
 ///
 /// # Description
@@ -67,6 +76,13 @@ use jiff::Timestamp;
 /// diese Varianten erzeugt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditEvent {
+    /// The action ledger could not durably append its evidence.
+    ActionLedgerWriteFailed {
+        /// Identifies the action type for the operator audit.
+        action: WardenAction,
+        /// Identifies the append that failed.
+        phase: AuditLedgerPhase,
+    },
     /// Eine nachgeprüfte, zulässige Aktion wird jetzt ausgeführt versucht.
     /// Aufgezeichnet **vor** dem Ausführungsversuch (siehe Moduldoku).
     Attempting {

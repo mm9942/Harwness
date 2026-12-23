@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usage_residual">Measured input minus estimate · %1$s tokens remain unattributed.</string>
+    <string name="usage_inspector_unavailable">No further request details are available.</string>
+    <string name="usage_mode_chat">Chat</string>
+    <string name="usage_mode_plan">Planning</string>
+    <string name="usage_mode_explore">Exploration</string>
+    <string name="usage_mode_work">Work</string>
+    <string name="usage_mode_shell">Shell</string>
+    <string name="usage_role_user">User</string>
+    <string name="usage_role_assistant">Assistant</string>
+    <string name="usage_role_system">System</string>
+    <string name="usage_role_tool">Tool</string>
+    <string name="usage_role_agent">Agent</string>
+    <string name="usage_round">Round %1$s · mode %2$s · role %3$s</string>
+    <string name="usage_estimated_tokens">Estimated tokens · system %1$s, instructions %2$s, data %3$s, history %4$s, media %5$s, tool schemas %6$s.</string>
+    <string name="usage_ceiling">Context cost units · spent %1$s, limit %2$s, granted %3$s.</string>
+    <string name="usage_ceiling_unknown">Context cost ceiling unavailable.</string>
+    <string name="usage_omitted">Omissions · over budget %1$s, below ceiling %2$s, excluded by program %3$s, superseded %4$s, other %5$s.</string>
+    <string name="usage_preflight_yes">Compaction before the request · yes</string>
+    <string name="usage_preflight_no">Compaction before the request · no</string>
+    <string name="usage_skill_count">Skills · %1$s</string>
+    <string name="usage_hide">Hide session aliases</string>
+    <string name="usage_show">Show session aliases</string>
+    <string name="usage_identifiers">Model %1$s · context revision %2$s</string>
+    <string name="usage_tools">Tool aliases shown · %1$s</string>
+    <string name="usage_skills">Skill aliases shown · %1$s</string>
+</resources>

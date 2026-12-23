@@ -8,9 +8,7 @@ use harw_types::NodeId;
 use serde::{Deserialize, Serialize};
 
 use crate::HostError;
-use crate::owner_creation::{
-    ML_DSA_65_SIGNATURE_LEN, OwnerCreationClaims, OwnerCreationReceipt,
-};
+use crate::owner_creation::{ML_DSA_65_SIGNATURE_LEN, OwnerCreationClaims, OwnerCreationReceipt};
 
 const READINESS_DOMAIN: &[u8] = b"HARW-OWNER-READINESS-V2\0";
 const RECEIPT_DIGEST_DOMAIN: &[u8] = b"HARW-OWNER-CREATION-RECEIPT-DIGEST-V1\0";
@@ -59,7 +57,11 @@ pub(crate) fn canonical_receipt_digest(
     let canonical = claims.signing_bytes()?;
     let mut digest = blake3::Hasher::new();
     digest.update(RECEIPT_DIGEST_DOMAIN);
-    digest.update(&u16::try_from(canonical.len()).map_err(|_| invalid())?.to_be_bytes());
+    digest.update(
+        &u16::try_from(canonical.len())
+            .map_err(|_| invalid())?
+            .to_be_bytes(),
+    );
     digest.update(&canonical);
     digest.update(signature);
     Ok(*digest.finalize().as_bytes())
@@ -81,15 +83,22 @@ impl OwnerReadinessChallenge {
         readiness_key_fingerprint: [u8; 32],
     ) -> Result<Vec<u8>, HostError> {
         let hub = hub_node.as_str();
-        if hub == claims.node.as_str() || hub.is_empty() || hub.len() > 128
+        if hub == claims.node.as_str()
+            || hub.is_empty()
+            || hub.len() > 128
             || hub.starts_with('.')
-            || !hub.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-            })
+            || !hub
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
             || [
-                self.nonce, self.receipt_digest, hub_key_fingerprint, exporter,
-                readiness_key_fingerprint, netsec_authority_instance,
-            ].contains(&[0; 32])
+                self.nonce,
+                self.receipt_digest,
+                hub_key_fingerprint,
+                exporter,
+                readiness_key_fingerprint,
+                netsec_authority_instance,
+            ]
+            .contains(&[0; 32])
             || readiness_key_fingerprint == claims.key_fingerprint
             || readiness_key_fingerprint == hub_key_fingerprint
         {
@@ -97,12 +106,20 @@ impl OwnerReadinessChallenge {
         }
         let canonical = claims.signing_bytes()?;
         let mut output = Vec::from(READINESS_DOMAIN);
-        output.extend_from_slice(&u16::try_from(hub.len()).map_err(|_| invalid())?.to_be_bytes());
+        output.extend_from_slice(
+            &u16::try_from(hub.len())
+                .map_err(|_| invalid())?
+                .to_be_bytes(),
+        );
         output.extend_from_slice(hub.as_bytes());
         output.extend_from_slice(&hub_key_fingerprint);
         output.extend_from_slice(&exporter);
         output.extend_from_slice(&netsec_authority_instance);
-        output.extend_from_slice(&u16::try_from(canonical.len()).map_err(|_| invalid())?.to_be_bytes());
+        output.extend_from_slice(
+            &u16::try_from(canonical.len())
+                .map_err(|_| invalid())?
+                .to_be_bytes(),
+        );
         output.extend_from_slice(&canonical);
         output.extend_from_slice(&self.receipt_digest);
         output.extend_from_slice(&self.netsec_epoch.get().to_be_bytes());

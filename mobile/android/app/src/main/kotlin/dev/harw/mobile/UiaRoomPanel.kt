@@ -66,8 +66,13 @@ import kotlinx.coroutines.CancellationException
  * Local assistant view only. The owner supplies the sealed snapshot and commands that enforce
  * native access. No network, coding tools, routing, or storage from this composable.
  *
+ * With an [answerer] this is the room of one phone UIA: every text names who answers and where.
+ *
  * onSubmit must synchronously latch an accepted request or return false. True means admitted,
  * never committed. Do not add transcript text until native returns a durable snapshot.
+ *
+ * onRequestCancel tells whether the running reply will stop. [followUps] are the messages the owner
+ * sends one by one after it; [followUpEdit] is held by the owner, who sends nothing while it is open.
  */
 @Composable
 internal fun UiaRoomPanel(
@@ -75,7 +80,7 @@ internal fun UiaRoomPanel(
     onRequestUnlock: () -> Unit,
     onRetryOpen: () -> Unit,
     onSubmit: (UiaRoomSend) -> Boolean,
-    onRequestCancel: (UiaRoomCancel) -> Unit,
+    onRequestCancel: (UiaRoomCancel) -> Boolean,
     onDismissIssue: (UiaRoomUnlockLease, UiaRoomWork.Failed) -> Unit,
     modifier: Modifier = Modifier,
     draftState: MutableState<String>? = null,
@@ -87,6 +92,16 @@ internal fun UiaRoomPanel(
     linkedWorkCard: @Composable () -> Unit = {},
     memoryPort: UiaManualMemoryPort? = null,
     memoryAllowed: () -> Boolean = { false },
+    answerer: UiaRoomAnswerer? = null,
+    onContinue: (Int) -> Boolean = { false },
+    loadEarlier: (suspend (Int) -> List<UiaCommittedPair>?)? = null,
+    followUps: List<FollowUp> = emptyList(),
+    followUpEdit: AssistantFollowUpEdit? = null,
+    onFollowUpEdit: (AssistantFollowUpEdit?) -> Unit = {},
+    onEnqueue: (String) -> Boolean = { false },
+    onSaveFollowUp: (String, String) -> Boolean = { _, _ -> false },
+    onRemoveFollowUp: (String) -> Unit = {},
+    onResumeFollowUps: () -> Unit = {},
 ) {
     val latestState by rememberUpdatedState(state)
     // No subtree widget or editable state can register a Bundle saver with Home/Activity.
@@ -97,32 +112,41 @@ internal fun UiaRoomPanel(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Assistent", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Auf diesem Gerät · kein Coding-Chat",
+                    answerer?.name ?: stringResource(R.string.local_uia_room_assistant),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    answerer?.destination?.label() ?: stringResource(R.string.local_uia_room_on_device_subtitle),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
+                when (answerer?.persona) {
+                    UiaRoomPersonaNotice.Empty -> R.string.local_uia_room_persona_empty
+                    UiaRoomPersonaNotice.Shortened -> R.string.local_uia_room_persona_shortened
+                    UiaRoomPersonaNotice.None, null -> null
+                }?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall) }
             }
             when (state) {
                 UiaRoomState.Locked -> RoomNotice(
-                    title = "Assistent gesperrt",
-                    body = "Entsperre Harw, um deinen lokalen Verlauf zu öffnen.",
-                    action = "Harw entsperren",
+                    title = stringResource(R.string.local_uia_room_locked_title),
+                    body = stringResource(R.string.local_uia_room_locked_body),
+                    action = stringResource(R.string.local_uia_room_unlock),
                     onAction = onRequestUnlock,
                     modifier = Modifier.weight(1f),
                     showLock = true,
                 )
                 UiaRoomState.Opening -> RoomNotice(
-                    title = "Lokaler Verlauf wird geöffnet",
+                    title = stringResource(R.string.local_uia_room_opening),
                     body = null,
                     modifier = Modifier.weight(1f),
                     showProgress = true,
                 )
                 is UiaRoomState.Unavailable -> RoomNotice(
-                    title = "Lokaler Assistent nicht verfügbar",
+                    title = if (answerer == null) stringResource(R.string.local_uia_room_unavailable_title)
+                        else stringResource(R.string.local_uia_room_uia_unavailable_title, answerer.name),
                     body = state.issue.label(),
-                    action = "Erneut prüfen",
+                    action = stringResource(R.string.local_uia_room_check_again),
                     onAction = onRetryOpen,
                     modifier = Modifier.weight(1f),
                 )
@@ -135,7 +159,7 @@ internal fun UiaRoomPanel(
                         },
                         cancel = {
                             val request = prepareUiaRoomCancel(state)
-                            if (request != null && request.isFor(latestState)) onRequestCancel(request)
+                            request != null && request.isFor(latestState) && onRequestCancel(request)
                         },
                         dismissIssue = {
                             val latest = latestState
@@ -154,6 +178,17 @@ internal fun UiaRoomPanel(
                         linkedWorkCard = linkedWorkCard,
                         memoryPort = memoryPort,
                         memoryAllowed = memoryAllowed,
+                        answerer = answerer,
+                        onContinue = onContinue,
+                        loadEarlier = loadEarlier,
+                        followUps = followUps,
+                        followUpEdit = followUpEdit,
+                        onFollowUpEdit = onFollowUpEdit,
+                        onEnqueue = onEnqueue,
+                        onSaveFollowUp = onSaveFollowUp,
+                        onRemoveFollowUp = onRemoveFollowUp,
+                        onResumeFollowUps = onResumeFollowUps,
+                        onCheckDelivery = onRetryOpen,
                     )
                 }
             }
@@ -191,9 +226,21 @@ internal class SubmittedRoomDraft(
     snapshot: UiaRoomSnapshot,
     val text: String,
     val image: UiaRoomImageDraft?,
+    /** Work shown when this was sent. A failure from before says nothing about this message. */
+    private val before: UiaRoomWork = UiaRoomWork.Idle,
+    /** An older text that is still offered for use. */
+    val earlier: SubmittedRoomDraft? = null,
 ) {
     val lease = snapshot.lease
     val revision = snapshot.revision
+    /** The reply was seen running, or the room was shown again since. */
+    var seen = false
+    /** Not in the history, and the field already held other text. */
+    var unsent by mutableStateOf(false)
+
+    fun isOver(state: UiaRoomState.Open): Boolean =
+        state.snapshot.lease !== lease || state.snapshot.revision != revision ||
+            (state.permitsSend && (seen || state.work !== before))
 
     fun wasCommitted(next: UiaRoomSnapshot): Boolean =
         next.lease === lease && next.revision == revision + 1 &&
@@ -206,7 +253,7 @@ internal class SubmittedRoomDraft(
 private fun RoomConversation(
     state: UiaRoomState.Open,
     send: (String, UiaRoomImageDraft?) -> Boolean,
-    cancel: () -> Unit,
+    cancel: () -> Boolean,
     dismissIssue: () -> Unit,
     modifier: Modifier,
     draftState: MutableState<String>?,
@@ -218,6 +265,17 @@ private fun RoomConversation(
     linkedWorkCard: @Composable () -> Unit,
     memoryPort: UiaManualMemoryPort?,
     memoryAllowed: () -> Boolean,
+    answerer: UiaRoomAnswerer?,
+    onContinue: (Int) -> Boolean,
+    loadEarlier: (suspend (Int) -> List<UiaCommittedPair>?)?,
+    followUps: List<FollowUp>,
+    followUpEdit: AssistantFollowUpEdit?,
+    onFollowUpEdit: (AssistantFollowUpEdit?) -> Unit,
+    onEnqueue: (String) -> Boolean,
+    onSaveFollowUp: (String, String) -> Boolean,
+    onRemoveFollowUp: (String) -> Unit,
+    onResumeFollowUps: () -> Unit,
+    onCheckDelivery: () -> Unit,
 ) {
     // Nested under a per-unlock key and no SaveableStateRegistry. Never save this
     // draft to Android state, preferences, clipboard, files, diagnostics, or a ViewModel.
@@ -228,6 +286,10 @@ private fun RoomConversation(
     val privateSubmission = remember { mutableStateOf<SubmittedRoomDraft?>(null) }
     var submitted by (submittedDraftState ?: privateSubmission)
     var photoPreview by remember { mutableStateOf<UiaRoomPhotoPreviewRequest?>(null) }
+    // Photos in a UIA room may have gone to a provider, so its marker names no place.
+    val photoMarker = stringResource(
+        if (answerer == null) R.string.private_library_assistant_photo_in_turn else R.string.local_uia_room_photo_marker,
+    )
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val showingState by rememberUpdatedState(state)
     val photoGate by rememberUpdatedState(roomPhotoAllowed)
@@ -247,6 +309,7 @@ private fun RoomConversation(
         if (expected.isFor(state) && roomPhotoAllowed(expected)) {
             key(expected) {
                 RoomPhotoDialog(
+                    description = photoMarker,
                     load = { if (photoStillAllowed(expected)) loadPhoto?.invoke(expected) else null },
                     stillAllowed = { photoStillAllowed(expected) },
                     onClose = { if (photoPreview === expected) photoPreview = null },
@@ -254,20 +317,26 @@ private fun RoomConversation(
             }
         } else LaunchedEffect(expected) { if (photoPreview === expected) photoPreview = null }
     }
-    // Queue admission can precede Android's foreground grant. Preserve the
-    // visible draft on denial, Stop or model failure, with no automatic retry.
-    val settledCommit = submitted?.wasCommitted(state.snapshot) == true
+    // Queue admission can precede Android's foreground grant. Give the text back
+    // on denial, Stop or model failure, with no automatic retry.
+    val settledCommit = submitted?.let { !it.unsent && it.wasCommitted(state.snapshot) } == true
+    LaunchedEffect(Unit) { submitted?.seen = true }
     LaunchedEffect(state.snapshot, state.work, submitted) {
-        val previous = submitted ?: return@LaunchedEffect
+        val previous = submitted?.takeIf { !it.unsent } ?: return@LaunchedEffect
+        if (state.work is UiaRoomWork.Processing) previous.seen = true
         if (previous.wasCommitted(state.snapshot)) {
             imageDraftState?.let { holder ->
                 if (previous.image != null && holder.value === previous.image) holder.value = null
             }
-            if (draft == previous.text) draft = ""
+            submitted = previous.earlier
+        } else if (previous.isOver(state)) {
+            if (draft.isBlank()) {
+                draft = previous.text
+                submitted = previous.earlier
+            } else {
+                previous.unsent = true
+            }
         }
-        if (state.work is UiaRoomWork.Failed || state.snapshot.revision != previous.revision ||
-            state.snapshot.lease !== previous.lease
-        ) submitted = null
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val pairs = state.snapshot.pairs
@@ -289,21 +358,37 @@ private fun RoomConversation(
         if (memoryPort != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { savedOnly = !savedOnly }, enabled = selections != null) {
-                    Text(if (savedOnly) "Alle Nachrichten" else "Gemerkte Stellen")
+                    Text(
+                        stringResource(
+                            if (savedOnly) R.string.local_uia_room_all_messages else R.string.local_uia_room_bookmarks,
+                        ),
+                    )
                 }
-                if (memoryIssue) TextButton(onClick = { reload += 1 }) { Text("Merkliste neu laden") }
+                if (memoryIssue) TextButton(onClick = { reload += 1 }) {
+                    Text(stringResource(R.string.local_uia_room_bookmarks_reload))
+                }
             }
         }
+        // Read-only and in RAM for this lease only, the newest earlier part first.
+        var earlier by remember { mutableStateOf<List<List<UiaCommittedPair>>>(emptyList()) }
+        var earlierLoading by remember { mutableStateOf(false) }
+        var earlierFailed by remember { mutableStateOf(false) }
+        val replyAuthor = answerer?.name ?: stringResource(R.string.local_uia_room_reply_author)
         val visiblePairs = pairs.asReversed().mapIndexedNotNull { index, pair ->
             val ordinal = pairs.size - index
             if (!savedOnly || ordinal in selections?.marked.orEmpty()) ordinal to pair else null
         }
         if (savedOnly && selections != null && visiblePairs.isEmpty()) {
-            RoomNotice("Keine gemerkten Stellen", "Markiere einen Gesprächsabschnitt, um ihn hier wiederzufinden.", Modifier.weight(1f))
-        } else if (pairs.isEmpty()) {
             RoomNotice(
-                title = "Dein persönlicher Chat",
-                body = "Schreib eine Nachricht an das lokale Modell.",
+                stringResource(R.string.local_uia_room_bookmarks_empty_title),
+                stringResource(R.string.local_uia_room_bookmarks_empty_body),
+                Modifier.weight(1f),
+            )
+        } else if (pairs.isEmpty() && state.snapshot.segment == 0) {
+            RoomNotice(
+                title = stringResource(R.string.local_uia_room_empty_title),
+                body = if (answerer == null) stringResource(R.string.local_uia_room_empty_body)
+                    else stringResource(R.string.local_uia_room_uia_empty_body, answerer.name),
                 modifier = Modifier.weight(1f),
             )
         } else {
@@ -313,10 +398,11 @@ private fun RoomConversation(
                 state = transcriptPosition ?: rememberLazyListState(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                itemsIndexed(visiblePairs, key = { _, entry -> entry.first }) { _, (ordinal, pair) ->
+                itemsIndexed(visiblePairs, key = { _, entry -> "${state.snapshot.segment}/${entry.first}" }) { _, (ordinal, pair) ->
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         RoomBubble(
-                            "Du", pair.user, fromUser = true, hasLibraryImage = pair.hasLibraryImage,
+                            stringResource(R.string.local_uia_room_you), pair.user, fromUser = true,
+                            photoMarker = photoMarker.takeIf { pair.hasLibraryImage },
                             onOpenPhoto = if (pair.canPreviewLibraryImage && loadRoomPhoto != null) ({
                                 val expected = UiaRoomPhotoPreviewRequest(
                                     state.snapshot.lease, state.snapshot.revision, ordinal,
@@ -326,7 +412,7 @@ private fun RoomConversation(
                                 ) photoPreview = expected
                             }) else null,
                         )
-                        RoomBubble("Harw · lokal", pair.reply, fromUser = false)
+                        RoomBubble(replyAuthor, pair.reply, fromUser = false)
                         selections?.let { current ->
                             if (memoryPort != null) {
                                 val marked = ordinal in current.marked
@@ -350,30 +436,104 @@ private fun RoomConversation(
                                             } finally { pending = false }
                                         }
                                     },
-                                ) { Text(if (marked) "Aus Merkliste entfernen" else "Lokal merken") }
+                                ) {
+                                    Text(
+                                        stringResource(
+                                            if (marked) R.string.local_uia_room_bookmark_remove
+                                            else R.string.local_uia_room_bookmark_add,
+                                        ),
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+                earlier.forEachIndexed { index, part ->
+                    val number = state.snapshot.segment - 1 - index
+                    itemsIndexed(part.asReversed(), key = { place, _ -> "$number/${part.size - place}" }) { _, pair ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RoomBubble(
+                                stringResource(R.string.local_uia_room_you), pair.user, fromUser = true,
+                                photoMarker = photoMarker.takeIf { pair.hasLibraryImage },
+                            )
+                            RoomBubble(replyAuthor, pair.reply, fromUser = false)
+                        }
+                    }
+                }
+                val older = state.snapshot.segment - 1 - earlier.size
+                if (older >= 0 && loadEarlier != null) item(key = "older") {
+                    Column {
+                        TextButton(
+                            enabled = !earlierLoading,
+                            onClick = {
+                                if (earlierLoading) return@TextButton
+                                earlierLoading = true
+                                earlierFailed = false
+                                memoryScope.launch {
+                                    try {
+                                        val part = loadEarlier(older)
+                                        if (part == null) {
+                                            earlierFailed = true
+                                        } else {
+                                            earlier = earlier + listOf(part)
+                                        }
+                                    } finally { earlierLoading = false }
+                                }
+                            },
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (earlierLoading) R.string.local_uia_room_older_loading
+                                    else R.string.local_uia_room_older,
+                                ),
+                            )
+                        }
+                        if (earlierFailed) Text(
+                            stringResource(R.string.local_uia_room_older_failed),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
             }
         }
         when (val work = state.work) {
             UiaRoomWork.Idle -> Unit
+            UiaRoomWork.Continuing -> Column(
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            ) {
+                Text(stringResource(R.string.local_uia_room_continuing), style = MaterialTheme.typography.labelMedium)
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
             is UiaRoomWork.Processing -> Column(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             ) {
+                // Null until the user asked to stop exactly this reply.
+                var stopping by remember(work.attempt) { mutableStateOf<Boolean?>(null) }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "Lokales Modell arbeitet …",
+                        if (answerer == null) stringResource(R.string.local_uia_room_working)
+                        else stringResource(R.string.local_uia_room_uia_working, answerer.name),
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelMedium,
                     )
-                    TextButton(onClick = cancel) { Text("Abbrechen") }
+                    TextButton(enabled = stopping != true, onClick = { stopping = cancel() }) {
+                        Text(
+                            stringResource(
+                                if (stopping == true) R.string.assistant_follow_up_stopping
+                                else R.string.assistant_follow_up_stop,
+                            ),
+                        )
+                    }
                 }
+                if (stopping == false) Text(
+                    stringResource(R.string.assistant_follow_up_stop_refused),
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             is UiaRoomWork.Failed -> Surface(
@@ -386,8 +546,31 @@ private fun RoomConversation(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 8.dp),
                 ) {
-                    Text(work.issue.label(), modifier = Modifier.weight(1f))
-                    TextButton(onClick = dismissIssue) { Text("Schließen") }
+                    Text(
+                        if (answerer == null) work.issue.label() else work.issue.uiaLabel(answerer),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = dismissIssue) { Text(stringResource(R.string.local_uia_room_close)) }
+                }
+            }
+        }
+        val partFull = answerer != null && state.snapshot.needsNextPart
+        if (answerer != null && (partFull || when ((state.work as? UiaRoomWork.Failed)?.issue) {
+                UiaRoomRetryable.PartFull, UiaRoomRetryable.ContinueFailed, UiaRoomRetryable.ContinueUnknown -> true
+                else -> state.work === UiaRoomWork.Continuing
+            })
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.local_uia_room_continue_body))
+                    Button(enabled = state.permitsSend, onClick = { onContinue(state.snapshot.segment) }) {
+                        Text(stringResource(R.string.local_uia_room_continue))
+                    }
                 }
             }
         }
@@ -404,19 +587,65 @@ private fun RoomConversation(
                     overflow = TextOverflow.Ellipsis,
                 )
                 TextButton(enabled = state.permitsSend && !settledCommit, onClick = {
-                    if (!settledCommit && imageDraftState?.value === image) {
-                        submitted = null
-                        imageDraftState?.value = null
-                    }
+                    if (!settledCommit && imageDraftState?.value === image) imageDraftState?.value = null
                 }) { Text(stringResource(R.string.private_library_assistant_remove_photo)) }
             }
         }
+        val unsent = submitted?.takeIf { it.unsent }
+        AssistantStoppedNotice(
+            unsent?.text,
+            canUse = draft.isBlank() && state.work !== UiaRoomWork.Continuing,
+            onUse = { text ->
+                if (draft.isBlank() && submitted === unsent) {
+                    draft = text
+                    submitted = unsent?.earlier
+                }
+            },
+            onClose = { if (submitted === unsent) submitted = unsent?.earlier },
+            // The room already names why there is no reply.
+            stopped = false,
+        )
+        AssistantFollowUpList(
+            items = followUps,
+            reasons = emptyMap(),
+            edit = followUpEdit,
+            onEdit = onFollowUpEdit,
+            accepts = ::uiaRoomAcceptsDraft,
+            onSave = { id, text -> onSaveFollowUp(id, text) },
+            onRemove = onRemoveFollowUp,
+            onResume = onResumeFollowUps,
+            onUseAsNew = { item ->
+                if (draft.isBlank()) {
+                    draft = item.text
+                    onRemoveFollowUp(item.id)
+                }
+            },
+            canUseAsNew = draft.isBlank(),
+            onCheck = { onCheckDelivery() },
+            canCheck = state.permitsSend,
+            note = R.string.assistant_follow_up_private_note,
+            keyboard = KeyboardOptions(autoCorrectEnabled = false),
+        )
+        // A waiting message keeps its place in front of a new one.
+        val queueing = state.work is UiaRoomWork.Processing || followUps.firstOrNull()?.state == FollowUpState.Waiting
+        // The running message brought its own photo. Another one is sent only by hand.
+        val photoWaits = queueing && image != null && image !== submitted?.image
+        if (photoWaits) Text(
+            stringResource(R.string.assistant_follow_up_photo_wait),
+            style = MaterialTheme.typography.bodySmall,
+        )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = draft,
                 onValueChange = { if (it.length <= 8 * 1024) draft = it },
-                enabled = state.permitsSend && !settledCommit,
-                label = { Text("Nachricht an Harw") },
+                // Stays enabled at the end of a reply, so the keyboard does not close while typing.
+                enabled = state.work !== UiaRoomWork.Continuing,
+                label = {
+                    Text(
+                        if (answerer == null) stringResource(R.string.local_uia_room_message_label)
+                        else stringResource(R.string.local_uia_room_uia_message_label, answerer.name),
+                    )
+                },
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                 maxLines = 5,
                 modifier = Modifier.weight(1f),
@@ -424,14 +653,25 @@ private fun RoomConversation(
             FilledIconButton(
                 onClick = {
                     val typed = draft
-                    if (!settledCommit && send(typed, image)) {
-                        submitted = SubmittedRoomDraft(state.snapshot, typed, image)
+                    if (queueing) {
+                        if (!photoWaits && onEnqueue(typed)) draft = ""
+                    } else if (!settledCommit && send(typed, image)) {
+                        submitted = SubmittedRoomDraft(
+                            state.snapshot, typed, image, state.work, submitted?.takeIf { it.unsent },
+                        )
+                        draft = ""
                     }
                 },
-                enabled = state.permitsSend && !settledCommit && uiaRoomAcceptsDraft(draft) &&
-                    (image == null || image.isFor(state)),
+                enabled = uiaRoomAcceptsDraft(draft) && state.work !== UiaRoomWork.Continuing &&
+                    if (queueing) !photoWaits && followUps.size < MaxFollowUps
+                    else !partFull && !settledCommit && (image == null || image.isFor(state)),
             ) {
-                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Nachricht senden")
+                Icon(
+                    Icons.AutoMirrored.Outlined.Send,
+                    contentDescription = stringResource(
+                        if (queueing) R.string.assistant_follow_up_add else R.string.local_uia_room_send,
+                    ),
+                )
             }
         }
     }
@@ -439,6 +679,7 @@ private fun RoomConversation(
 
 @Composable
 private fun RoomPhotoDialog(
+    description: String,
     load: suspend () -> Bitmap?,
     stillAllowed: () -> Boolean,
     onClose: () -> Unit,
@@ -473,7 +714,7 @@ private fun RoomPhotoDialog(
             when {
                 bitmap != null -> Image(
                     bitmap.asImageBitmap(),
-                    stringResource(R.string.private_library_assistant_photo_in_turn),
+                    description,
                     Modifier.fillMaxWidth().heightIn(max = 320.dp),
                     contentScale = ContentScale.Fit,
                 )
@@ -492,7 +733,7 @@ private fun RoomBubble(
     author: String,
     text: String,
     fromUser: Boolean,
-    hasLibraryImage: Boolean = false,
+    photoMarker: String? = null,
     onOpenPhoto: (() -> Unit)? = null,
 ) {
     Box(
@@ -509,10 +750,7 @@ private fun RoomBubble(
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(author, style = MaterialTheme.typography.labelMedium)
-                if (hasLibraryImage) Text(
-                    stringResource(R.string.private_library_assistant_photo_in_turn),
-                    style = MaterialTheme.typography.labelMedium,
-                )
+                if (photoMarker != null) Text(photoMarker, style = MaterialTheme.typography.labelMedium)
                 Text(text, style = MaterialTheme.typography.bodyLarge)
                 if (onOpenPhoto != null) TextButton(onClick = onOpenPhoto) {
                     Text(stringResource(R.string.private_library_assistant_open_photo))
@@ -522,23 +760,61 @@ private fun RoomBubble(
     }
 }
 
-private fun UiaRoomIssue.label(): String = when (this) {
-    UiaRoomIssue.Vault -> "Der verschlüsselte Verlauf konnte nicht sicher geöffnet werden."
-    UiaRoomIssue.LocalModel -> "Wähle in den Einstellungen ein verfügbares lokales Modell."
-    UiaRoomIssue.Reopen -> "Öffne den lokalen Verlauf erneut, damit er auf dem richtigen Stand ist."
-    UiaRoomIssue.Reconciliation -> "Der Speicherstatus ist unklar. Prüfe den Verlauf, bevor du erneut sendest."
+@Composable
+private fun UiaRoomIssue.label(): String = stringResource(
+    when (this) {
+        UiaRoomIssue.Vault -> R.string.local_uia_room_issue_vault
+        UiaRoomIssue.LocalModel -> R.string.local_uia_room_issue_local_model
+        UiaRoomIssue.Reopen -> R.string.local_uia_room_issue_reopen
+        UiaRoomIssue.Reconciliation -> R.string.local_uia_room_issue_reconciliation
+    },
+)
+
+@Composable
+private fun UiaRoomDestination.label(): String = when (this) {
+    UiaRoomDestination.Unknown -> stringResource(R.string.local_uia_room_destination_unknown)
+    UiaRoomDestination.NotChosen -> stringResource(R.string.local_uia_room_destination_none)
+    UiaRoomDestination.OnDevice -> stringResource(R.string.live_chat_device)
+    is UiaRoomDestination.Provider -> stringResource(R.string.local_uia_room_destination_provider, name)
 }
 
 @Composable
 private fun UiaRoomRetryable.label(): String = when (this) {
-    UiaRoomRetryable.Incomplete -> "Keine vollständige Antwort. Diese Nachricht wurde nicht im Verlauf gespeichert."
-    UiaRoomRetryable.Inference -> "Das lokale Modell konnte nicht antworten."
-    UiaRoomRetryable.Busy -> "Das lokale Modell ist gerade ausgelastet."
-    UiaRoomRetryable.Cancelled -> "Antwort abgebrochen. Die Nachricht wurde nicht im Verlauf gespeichert."
+    UiaRoomRetryable.Incomplete -> stringResource(R.string.local_uia_room_failed_incomplete)
+    UiaRoomRetryable.Inference -> stringResource(R.string.local_uia_room_failed_inference)
+    UiaRoomRetryable.Busy -> stringResource(R.string.local_uia_room_failed_busy)
+    UiaRoomRetryable.Cancelled -> stringResource(R.string.local_uia_room_failed_cancelled)
     UiaRoomRetryable.PhotoModel -> stringResource(R.string.private_library_assistant_photo_model_required)
     UiaRoomRetryable.PhotoChanged -> stringResource(R.string.private_library_assistant_photo_changed)
     UiaRoomRetryable.PhotoInvalid -> stringResource(R.string.private_library_assistant_photo_invalid)
     UiaRoomRetryable.Interrupted -> stringResource(R.string.private_library_assistant_turn_interrupted)
     UiaRoomRetryable.ForegroundDenied -> stringResource(R.string.private_assistant_attempt_not_sent)
     UiaRoomRetryable.AttemptUnknown -> stringResource(R.string.private_library_assistant_turn_attempt_unknown)
+    UiaRoomRetryable.UiaMissing -> stringResource(R.string.local_uia_room_failed_uia_missing)
+    UiaRoomRetryable.ModelChoice -> stringResource(R.string.local_uia_room_failed_model_choice)
+    UiaRoomRetryable.PartFull -> stringResource(R.string.local_uia_room_failed_part_full)
+    UiaRoomRetryable.ContinueFailed -> stringResource(R.string.local_uia_room_failed_continue)
+    UiaRoomRetryable.ContinueUnknown -> stringResource(R.string.local_uia_room_failed_continue_unknown)
+}
+
+/** The model of a UIA can be on the device or at a provider, so nothing here claims a local one. */
+@Composable
+private fun UiaRoomRetryable.uiaLabel(answerer: UiaRoomAnswerer): String {
+    val text = when (this) {
+        UiaRoomRetryable.Inference -> stringResource(R.string.local_uia_room_uia_failed_inference)
+        UiaRoomRetryable.Busy -> stringResource(R.string.local_uia_room_uia_failed_busy)
+        UiaRoomRetryable.PhotoModel -> stringResource(R.string.local_uia_room_uia_failed_photo_model)
+        UiaRoomRetryable.PhotoInvalid -> stringResource(R.string.local_uia_room_uia_failed_photo_invalid)
+        else -> label()
+    }
+    val onDevice = answerer.destination === UiaRoomDestination.OnDevice
+    val note = when (this) {
+        UiaRoomRetryable.Interrupted, UiaRoomRetryable.AttemptUnknown, UiaRoomRetryable.Cancelled,
+        UiaRoomRetryable.Incomplete, UiaRoomRetryable.Inference ->
+            if (!onDevice) stringResource(R.string.local_uia_room_provider_may_have_received)
+            else if (this == UiaRoomRetryable.Inference) stringResource(R.string.local_uia_room_device_hint)
+            else null
+        else -> null
+    }
+    return if (note == null) text else "$text $note"
 }

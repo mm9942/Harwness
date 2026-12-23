@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_origin_title">¿De dónde viene esto?</string>
+    <string name="dod_origin_process">Programa</string>
+    <string name="dod_origin_service">Servicio</string>
+    <string name="dod_origin_container">Contenedor</string>
+    <string name="dod_origin_user">Usuario</string>
+    <string name="dod_origin_bind_address">Dirección local</string>
+    <string name="dod_origin_port">Puerto</string>
+    <string name="dod_origin_protocol">Tipo de conexión</string>
+    <string name="dod_origin_remote_address">Dirección contactada</string>
+    <string name="dod_origin_path">Archivo</string>
+    <string name="dod_origin_host">Equipo</string>
+    <string name="dod_origin_sensor">Sensor</string>
+    <string name="dod_origin_other">Otro dato</string>
+    <string name="dod_origin_rule">Regla</string>
+
+    <string name="dod_origin_observed">Observado</string>
+    <string name="dod_origin_derived">Deducido de otros datos</string>
+    <string name="dod_origin_all_addresses">Esto representa todas las direcciones del equipo.</string>
+    <string name="dod_origin_port_owner">El usuario es el propietario del puerto. Eso no demuestra qué programa lo abrió.</string>
+    <string name="dod_origin_missing">%1$s: no se sabe. %2$s</string>
+    <string name="dod_origin_item">%1$s: %2$s</string>
+    <string name="dod_origin_line_unknown">Origen desconocido</string>
+    <string name="dod_origin_line_not_reported">El servidor no ha informado del origen.</string>
+    <string name="dod_origin_no_more">El servidor no informa de nada más sobre el origen de este aviso.</string>
+    <string name="dod_origin_user_number">Número de usuario %1$s</string>
+
+    <string name="dod_origin_first_seen">Visto por primera vez</string>
+    <string name="dod_origin_occurrences">Número de veces visto</string>
+    <string name="dod_origin_original_text">Texto original del aviso</string>
+    <string name="dod_origin_details_show">Mostrar detalles</string>
+    <string name="dod_origin_details_hide">Ocultar detalles</string>
+</resources>

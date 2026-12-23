@@ -541,6 +541,7 @@ mod tests {
                 ppid: Some(1),
                 comm: Some("sshd".to_owned()),
                 euid: Some(0),
+                start_boottime_ns: None,
             })
         );
 

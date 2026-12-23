@@ -36,6 +36,8 @@ import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -71,16 +73,26 @@ internal fun MissionHeader(
     } + PANEL_CHROME
     val imeVisible = WindowInsets.isImeVisible
     val agentCount = activeAgents(agents)
-    val jobCount = activeJobs(jobs)
+    val jobRows = remember(agents, jobs) { missionJobRows(agents, jobs) }
+    val jobCount = activeJobs(jobRows)
     val now = rememberMissionTicker(agentCount > 0, agents.firstOrNull()?.startedMs)
     // An idle first snapshot must not pin the panel closed for the whole session.
     var expansionOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val expanded = expansionOverride ?: (agentCount > 0 || jobCount > 0 || reasoning.isNotEmpty())
-    val summary = missionSummary(agentCount, jobCount)
+    val summary = missionSummary(
+        agents = if (agentCount > 0) pluralStringResource(R.plurals.session_work_agents, agentCount, agentCount) else null,
+        jobs = if (jobCount > 0) pluralStringResource(R.plurals.session_work_jobs, jobCount, jobCount) else null,
+        idle = stringResource(R.string.session_work_idle),
+    )
+    val expandLabel = stringResource(R.string.session_work_expand)
+    val collapseLabel = stringResource(R.string.session_work_collapse)
     if (!expanded) {
         Text(
             "▸ $summary",
-            modifier = modifier.fillMaxWidth().clickable { expansionOverride = true }.padding(vertical = 4.dp),
+            modifier = modifier
+                .fillMaxWidth()
+                .clickable(onClickLabel = expandLabel) { expansionOverride = true }
+                .padding(vertical = 4.dp),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -97,7 +109,7 @@ internal fun MissionHeader(
     ) {
         Text(
             "▾ $summary",
-            modifier = Modifier.fillMaxWidth().clickable { expansionOverride = false },
+            modifier = Modifier.fillMaxWidth().clickable(onClickLabel = collapseLabel) { expansionOverride = false },
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -114,7 +126,7 @@ internal fun MissionHeader(
             ).dp
             Row(horizontalArrangement = Arrangement.spacedBy(SPACING)) {
                 AgentsCard(agents, now, Modifier.weight(1f).height(cardHeight))
-                JobsCard(jobs, Modifier.weight(1f).height(cardHeight))
+                JobsCard(jobRows, Modifier.weight(1f).height(cardHeight))
             }
         }
         ReasoningPanel(reasoning, activeAgents(agents))
@@ -166,9 +178,9 @@ private fun CardTitle(text: String) {
 private fun AgentsCard(agents: List<MobileAgent>, now: State<Long>, modifier: Modifier) {
     OutlinedCard(modifier, shape = CARD_SHAPE) {
         Column(Modifier.padding(SPACING), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            CardTitle("Agenten · ${activeAgents(agents)} aktiv")
+            CardTitle(stringResource(R.string.session_work_agents_card, activeAgents(agents)))
             if (agents.isEmpty()) {
-                Text("Noch keine Agenten", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.session_work_agents_card_empty), style = MaterialTheme.typography.bodySmall)
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(agents, key = { it.id }) { AgentRow(it, now) }
@@ -208,7 +220,7 @@ private fun AgentRow(agent: MobileAgent, now: State<Long>) {
                 )
             }
         }
-        val status = agentStatus(agent)
+        val status = agentStatusText(agent)
         val running = agent.state == MobileAgentState.RUNNING || agent.state == MobileAgentState.WAITING
         Text(
             if (running) "$status · ${formatElapsed(agent.startedMs.toLong(), now.value)}" else status,
@@ -224,9 +236,9 @@ private fun AgentRow(agent: MobileAgent, now: State<Long>) {
 private fun JobsCard(jobs: List<MobileJob>, modifier: Modifier) {
     OutlinedCard(modifier, shape = CARD_SHAPE) {
         Column(Modifier.padding(SPACING), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            CardTitle("Jobs · ${activeJobs(jobs)} aktiv")
+            CardTitle(stringResource(R.string.session_work_jobs_card, activeJobs(jobs)))
             if (jobs.isEmpty()) {
-                Text("Noch keine Jobs", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.session_work_jobs_card_empty), style = MaterialTheme.typography.bodySmall)
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(jobs, key = { it.workId }) { JobRow(it) }
@@ -250,7 +262,7 @@ private fun JobRow(job: MobileJob) {
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                job.state,
+                jobStateText(job.state),
                 style = MaterialTheme.typography.labelSmall,
                 color = dim,
                 maxLines = 1,
@@ -297,14 +309,15 @@ private fun ReasoningPanel(lines: List<ReasoningLine>, active: Int) {
     }
     OutlinedCard(Modifier.fillMaxWidth(), shape = CARD_SHAPE) {
         Column(Modifier.padding(SPACING), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val toggleLabel = stringResource(if (open) R.string.session_work_collapse else R.string.session_work_expand)
             Text(
-                (if (open) "▾ " else "▸ ") + "Denkprozess · $active aktiv",
-                modifier = Modifier.fillMaxWidth().clickable { open = !open },
+                (if (open) "▾ " else "▸ ") + stringResource(R.string.session_work_reasoning, active),
+                modifier = Modifier.fillMaxWidth().clickable(onClickLabel = toggleLabel) { open = !open },
                 style = MaterialTheme.typography.labelLarge,
             )
             if (open && lines.isEmpty()) {
                 Text(
-                    "Noch keine Aktivität",
+                    stringResource(R.string.session_work_reasoning_empty),
                     modifier = Modifier.height(bodyHeight),
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -327,7 +340,9 @@ private fun ReasoningRow(line: ReasoningLine) {
         ReasoningKind.THINKING -> reasoningPreview(line.text)
         ReasoningKind.TOOL_START -> "● " + line.text
         ReasoningKind.TOOL_END -> (if (failed) "✗ " else "✓ ") + line.text
-        ReasoningKind.FINISHED -> if (failed) "✗ failed" else "✓ done"
+        ReasoningKind.FINISHED ->
+            if (failed) "✗ " + stringResource(R.string.session_work_reasoning_failed)
+            else "✓ " + stringResource(R.string.session_work_reasoning_done)
     }
     Row {
         Text(
@@ -353,7 +368,7 @@ private fun ReasoningRow(line: ReasoningLine) {
 @Composable
 private fun FinishedStrip(finished: List<FinishedCategory>) {
     Text(
-        "FINISHED / FAILED · " + finishedSummary(finished),
+        stringResource(R.string.session_work_finished) + " · " + finishedSummary(finished),
         modifier = Modifier.fillMaxWidth(),
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,

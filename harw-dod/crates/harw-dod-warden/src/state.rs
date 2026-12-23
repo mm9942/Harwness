@@ -50,10 +50,12 @@
 //! assert!(WardenState::open(dir.path(), jiff::Timestamp::UNIX_EPOCH).is_ok());
 //! ```
 
+use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use jiff::Timestamp;
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 
 use crate::action_ledger::ActionLedger;
 use crate::containment::ContainmentStore;
@@ -70,6 +72,7 @@ const GROUP_OR_WORLD_ANY: u32 = 0o077;
 /// Die vier Zustandsdateien des Wardens.
 #[derive(Debug)]
 pub struct WardenState {
+    directory: File,
     nonces: FileNonceLedger,
     actions: ActionLedger,
     holds: HoldStore,
@@ -121,12 +124,46 @@ impl WardenState {
                 reason: "mode grants group or world access",
             });
         }
+        let directory = File::from(
+            open(dir, Self::DIRECTORY_FLAGS, Mode::empty()).map_err(std::io::Error::from)?,
+        );
+        let actual = directory.metadata()?;
+        if (actual.dev(), actual.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(WardenError::UntrustedFile {
+                what: "state directory",
+                reason: "directory changed while opening",
+            });
+        }
+        let _admission = Self::shared(&directory)?;
         Ok(Self {
+            directory,
             nonces: FileNonceLedger::open(dir, now, nonce_capacity)?,
             actions: ActionLedger::open(dir)?,
             holds: HoldStore::open(dir)?,
             containment: ContainmentStore::open(dir)?,
         })
+    }
+
+    const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    // Root maintenance takes LOCK_EX on the private StateDirectory from the
+    // first durable check through systemd stop. Open a *new* description per
+    // operation so dropping one reader never releases another reader's lock.
+    // The marker directory is shared with clients and is unsuitable here.
+    fn shared(directory: &File) -> WardenResult<File> {
+        let permit = File::from(
+            openat(directory, ".", Self::DIRECTORY_FLAGS, Mode::empty())
+                .map_err(std::io::Error::from)?,
+        );
+        flock(&permit, FlockOperation::NonBlockingLockShared).map_err(std::io::Error::from)?;
+        Ok(permit)
+    }
+
+    pub(crate) fn begin_mutation(&self) -> WardenResult<File> {
+        Self::shared(&self.directory)
     }
 
     /// Returns the persistent nonce ledger.
@@ -161,6 +198,28 @@ mod tests {
     use super::WardenState;
     use crate::error::WardenError;
     use crate::test_support::{TestResult, ctx, private_tempdir};
+
+    #[test]
+    fn maintenance_and_live_mutations_exclude_each_other() -> TestResult {
+        use rustix::fs::{FlockOperation::NonBlockingLockExclusive, flock};
+
+        let dir = private_tempdir()?;
+        let state =
+            WardenState::open(dir.path(), jiff::Timestamp::UNIX_EPOCH).map_err(ctx("state"))?;
+        let maintenance = std::fs::File::open(dir.path()).map_err(ctx("dir"))?;
+        let first = state.begin_mutation().map_err(ctx("first admission"))?;
+        let second = state.begin_mutation().map_err(ctx("second admission"))?;
+        assert!(flock(&maintenance, NonBlockingLockExclusive).is_err());
+        drop(first);
+        assert!(flock(&maintenance, NonBlockingLockExclusive).is_err());
+        drop(second);
+        flock(&maintenance, NonBlockingLockExclusive).map_err(ctx("exclusive"))?;
+        assert!(state.begin_mutation().is_err());
+        assert!(WardenState::open(dir.path(), jiff::Timestamp::UNIX_EPOCH).is_err());
+        drop(maintenance);
+        assert!(state.begin_mutation().is_ok());
+        Ok(())
+    }
 
     #[test]
     fn test_state_directory_must_be_private() -> TestResult {

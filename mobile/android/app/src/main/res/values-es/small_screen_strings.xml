@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="small_screen_file_fallback_name">Archivo</string>
+    <string name="small_screen_file_no_data">El proveedor de documentos no ha entregado datos.</string>
+    <string name="small_screen_file_over_limit">El archivo supera el límite de tamaño.</string>
+    <string name="small_screen_file_cleanup_failed">No se ha podido limpiar el almacenamiento privado de archivos.</string>
+    <string name="small_screen_file_storage_unavailable">El almacenamiento privado de archivos no está disponible.</string>
+    <string name="small_screen_file_name_too_long">Acorta el nombre del archivo a un máximo de %1$d bytes UTF-8.</string>
+    <string name="small_screen_file_max_size">Máximo %1$d MiB por archivo.</string>
+    <string name="small_screen_file_unreadable">No se puede leer el archivo.</string>
+    <string name="small_screen_file_size_changed">El tamaño del archivo ha cambiado.</string>
+    <string name="small_screen_media_no_reference">Imagen sin referencia guardada</string>
+    <string name="small_screen_archive_images_checking">Comprobando imágenes archivadas …</string>
+    <string name="small_screen_archive_images_unconfirmed">Imágenes archivadas sin confirmar · reintentar</string>
+    <string name="small_screen_archive_images_load">Cargar imágenes de esta versión</string>
+    <string name="small_screen_session_fallback">Sesión %1$s</string>
+    <string name="small_screen_select_session">Selecciona una sesión para abrir el chat.</string>
+    <string name="small_screen_download_no_space">No hay suficiente espacio libre</string>
+    <string name="small_screen_download_unknown_model">Modelo desconocido</string>
+    <string name="small_screen_download_failed">Error en la descarga</string>
+    <string name="small_screen_download_service_failed">No se ha podido iniciar el servicio de descarga.</string>
+    <string name="small_screen_fleet_hub">Fleet Hub</string>
+    <string name="small_screen_fleet_start_denied">Android ha denegado el inicio del servicio en primer plano de Fleet.</string>
+    <string name="small_screen_fleet_publication_required">Inicia la publicación de Fleet fijada para comprobar la autorización del Worker.</string>
+    <string name="small_screen_fleet_role_changed">La función de Fleet ha cambiado. Revisa de nuevo el Worker.</string>
+    <string name="small_screen_fleet_request_unavailable">Solicitud de Fleet no disponible.</string>
+    <string name="small_screen_fleet_service_unavailable">El servicio protegido de Fleet no está disponible.</string>
+    <string name="small_screen_fleet_checking_authority">Comprobando la autorización actual de Fleet</string>
+</resources>

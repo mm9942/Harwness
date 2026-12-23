@@ -1,0 +1,4 @@
+<resources>
+    <string name="provider_key_enter">Introducir clave de API</string>
+    <string name="provider_key_replace">Cambiar clave de API</string>
+</resources>

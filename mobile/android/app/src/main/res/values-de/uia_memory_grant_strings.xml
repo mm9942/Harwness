@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_memory_grant_title">Rechte auf Gedächtnisse</string>
+    <string name="uia_memory_grant_intro">Rechte für dieses Gerät gelten, bis du sie entziehst. Der Assistent kann sich nie selbst ein Recht geben.</string>
+    <string name="uia_memory_grant_only_host">Neue Rechte gibst du am Host.</string>
+    <string name="uia_memory_grant_none">Noch keine Rechte</string>
+    <string name="uia_memory_grant_ended">Beendet, weil sich der Eintrag oder ein Recht darunter geändert hat</string>
+    <string name="uia_memory_grant_allow">%1$s freigeben</string>
+    <string name="uia_memory_grant_allow_again">%1$s erneut freigeben</string>
+    <string name="uia_memory_grant_this_device">Für dieses Gerät</string>
+    <string name="uia_memory_grant_other_device">Für ein anderes Gerät vorschlagen</string>
+    <string name="uia_memory_grant_for_device">Für Gerät %1$s</string>
+    <string name="uia_memory_grant_proposal">Das ist nur ein Vorschlag. Er gilt erst, wenn du ihn innerhalb von 7 Tagen am Host bestätigst.</string>
+    <string name="uia_memory_grant_waiting">Wartet bis %1$s auf die Bestätigung am Host</string>
+    <string name="uia_memory_grant_inference_effect">Der Text geht an %1$s / %2$s und bleibt im Hauptgespräch lesbar.</string>
+    <string name="uia_memory_grant_outreach_effect">Er wird auch im Hintergrund genutzt, um dich zu kontaktieren.</string>
+    <string name="uia_memory_grant_agree">Ich stimme zu</string>
+    <string name="uia_memory_grant_withdraw_read">Das beendet auch die Rechte und abgeleiteten Einträge, die davon abhängen.</string>
+    <string name="uia_memory_grant_not_selected">Dieses Gedächtnis ist auf diesem Gerät nicht ausgewählt. Das Recht wirkt erst danach.</string>
+    <string name="uia_memory_grant_replaces">Ersetzt das bisherige Recht, Revision %1$s.</string>
+    <string name="uia_memory_grant_shared">Dieses Gedächtnis ist geteilt.</string>
+</resources>

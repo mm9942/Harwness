@@ -5,23 +5,21 @@
 //!
 //! Pure logic (canonical serialization, SHA-256 chaining, front-to-back
 //! verification) is implemented in full over in-memory events.
-//! `SecretStore::persist_audit_state` (`store.rs`) does the atomic
-//! write-temp-then-rename persistence; [`load_and_verify_persisted_chain`]
-//! is the matching on-disk reader, decoding exactly the byte layout that
-//! writer produces rather than re-deriving a format of its own.
+//! `persist_audit_log` (`store.rs`) does the atomic write-temp-then-rename
+//! persistence; `load_persisted_audit_log` is the matching on-disk reader,
+//! decoding exactly the byte layout that writer produces rather than
+//! re-deriving a format of its own.
 //!
-//! # Warum ein separater Lader statt eines automatischen Ladens in `open`
-//! `SecretStore::open`/`open_with_key_material` beginnen absichtlich mit
-//! einer leeren `AuditLog` (§ Moduldoku in `store.rs`): die persistierte
-//! Kette dient hier ausschließlich einer externen Manipulationsprüfung (z. B.
-//! alle 15 Minuten durch das Gateway), nicht dem In-Prozess-Betrieb. Ein
-//! automatisches Laden bei jedem `open` würde jede Geheimnisoperation mit dem
-//! Einlesen und erneuten Hashen der kompletten Audit-Historie belasten, obwohl
-//! kein Aufrufer im normalen Betrieb die persistierte Kette braucht — nur die
-//! separate, seltene Prüfung tut das. Deshalb ist [`load_and_verify_persisted_chain`]
-//! ein bewusst getrennter, ausdrücklich aufzurufender Weg
-//! (`SecretStore::verify_persisted_audit_chain` in `store.rs`), keine
-//! Erweiterung von `open`.
+//! # Ein Leser, zwei Wege
+//! `SecretStore::open`/`open_with_key_material` und jede Mutation laden die
+//! persistierte Kette über `load_persisted_audit_log`: das neue Ereignis muss
+//! an die vorhandene Historie anschließen, sonst ersetzt es sie.
+//! [`load_and_verify_persisted_chain`] benutzt denselben Leser und meldet nur
+//! das Ergebnis. Dieser getrennte, ausdrücklich aufzurufende Weg
+//! (`SecretStore::verify_persisted_audit_chain` in `store.rs`) bleibt für die
+//! periodische Manipulationsprüfung (z. B. alle 15 Minuten durch das Gateway)
+//! nötig: sie muss die Datei sehen, wie sie jetzt auf der Platte liegt, nicht
+//! den Stand, den ein Handle beim Öffnen geladen hat.
 //!
 //! # Die drei Fälle, die dieser Lader nie verwechselt
 //! - **Nichts da** ([`PersistedChainStatus::Absent`]): `audit.log` existiert
@@ -32,11 +30,12 @@
 //!   Bytes lassen sich nicht als dieses Format dekodieren (falsche Kennung,
 //!   nicht unterstützte Version, abgeschnittenes oder überlanges
 //!   längenpräfixiertes Feld, unbekanntes Actor-Diskriminanten-Byte, ungültiger
-//!   `recorded_at`-Zeitstempel, Datenrest nach der angegebenen Ereigniszahl,
-//!   oder eine redundante Zweitkodierung, die nicht zur Primärkodierung
-//!   passt). Das sagt nichts darüber aus, ob die Historie, die die Datei
-//!   *eigentlich* enthalten sollte, unversehrt wäre — die Datei lässt sich
-//!   schlicht nicht als dieses Format lesen.
+//!   `recorded_at`-Zeitstempel, Text, der kein UTF-8 ist, ein Datensatz, der
+//!   nicht in seiner kanonischen Kodierung vorliegt, Datenrest nach der
+//!   angegebenen Ereigniszahl, oder eine redundante Zweitkodierung, die nicht
+//!   zur Primärkodierung passt). Das sagt nichts darüber aus, ob die
+//!   Historie, die die Datei *eigentlich* enthalten sollte, unversehrt wäre —
+//!   die Datei lässt sich schlicht nicht als dieses Format lesen.
 //! - **Manipuliert** (`Err(AuditError::ChainBroken { .. })`): die Datei lässt
 //!   sich sauber als dieses Format parsen, aber der `prev_hash` eines
 //!   Ereignisses stimmt nicht mit dem neu berechneten Hash seines Vorgängers
@@ -65,7 +64,7 @@ use crate::audit::event::{Actor, AuditEvent, AuditEventId, SubjectRef};
 use crate::error::{AuditError, AuditResult};
 
 /// Fixed 11-byte header identifying a persisted `audit.log` (§ store.rs
-/// `persist_audit_state`). Owned here so the writer (`store.rs`) and this
+/// `persist_audit_log`). Owned here so the writer (`store.rs`) and this
 /// reader share one literal definition instead of two copies that could
 /// drift apart.
 pub(crate) const AUDIT_MAGIC: &[u8] = b"HARW-AUDIT\0";
@@ -323,57 +322,66 @@ impl<'a> Cursor<'a> {
         })?;
         self.take(len)
     }
+
+    /// A length-prefixed text field, which the writer only ever fills from a
+    /// `String`.
+    fn take_text(&mut self) -> AuditResult<String> {
+        std::str::from_utf8(self.take_len_prefixed()?)
+            .map(str::to_owned)
+            .map_err(|_| {
+                malformed_persisted_chain("audit log record has a text field that is not UTF-8")
+            })
+    }
 }
 
 /// Read one record's actor discriminant and payload, matching
-/// [`canonical_bytes`]'s encoding exactly. The decoded name/session id is
-/// discarded (never turned into a `String`): verification only needs the
-/// byte span consumed, not the actor's identity.
-fn read_actor(cursor: &mut Cursor<'_>) -> AuditResult<()> {
+/// [`canonical_bytes`]'s encoding exactly.
+fn read_actor(cursor: &mut Cursor<'_>) -> AuditResult<Actor> {
     let tag = cursor.take(1)?[0];
     match tag {
-        0 => {
-            cursor.take_len_prefixed()?;
-        }
-        1 => {
-            cursor.take_len_prefixed()?;
-        }
-        2 => {}
-        _ => {
-            return Err(malformed_persisted_chain(
-                "audit log record has an unrecognized actor discriminant",
-            ));
-        }
+        0 => Ok(Actor::Operator(cursor.take_text()?)),
+        1 => Ok(Actor::Agent {
+            session_id: cursor.take_text()?,
+        }),
+        2 => Ok(Actor::System),
+        _ => Err(malformed_persisted_chain(
+            "audit log record has an unrecognized actor discriminant",
+        )),
     }
-    Ok(())
 }
 
 /// Read one persisted record: [`canonical_bytes`]'s field layout (id, actor,
 /// action, subjects, `recorded_at`, `prev_hash`) immediately followed by a
 /// redundant second encoding of every field but the id, exactly as
-/// `SecretStore::persist_audit_state` writes it. Returns the record's
-/// `prev_hash` field and `sha256` of its primary (canonical) bytes — the two
-/// values chain verification compares.
+/// `persist_audit_log` writes it. Returns the event and `sha256` of its
+/// primary (canonical) bytes; chain verification compares that hash with the
+/// next event's `prev_hash`.
 ///
 /// The redundant trailer is checked by raw byte comparison against the
 /// primary encoding rather than re-parsed field by field: it must reproduce
 /// `primary[16..]` exactly. Tampering that touches only the trailer — which
 /// the hash-chain check alone would never see, since only the primary bytes
 /// feed `sha256` — is caught here instead.
-fn read_persisted_record(cursor: &mut Cursor<'_>) -> AuditResult<([u8; 32], [u8; 32])> {
+fn read_persisted_record(cursor: &mut Cursor<'_>) -> AuditResult<(AuditEvent, [u8; 32])> {
     let start = cursor.pos;
 
-    cursor.take(16)?; // id: opaque for verification purposes
-    read_actor(cursor)?;
-    cursor.take_len_prefixed()?; // action
+    let mut id = [0u8; 16];
+    id.copy_from_slice(cursor.take(16)?);
+    let actor = read_actor(cursor)?;
+    let action = cursor.take_text()?;
     let subject_count = cursor.take_u64_be()?;
+    // No capacity from the file-supplied count: a forged one must not drive
+    // an allocation.
+    let mut subjects = Vec::new();
     for _ in 0..subject_count {
-        cursor.take_len_prefixed()?; // subject kind
-        cursor.take_len_prefixed()?; // subject id
+        subjects.push(SubjectRef {
+            kind: cursor.take_text()?,
+            id: cursor.take_text()?,
+        });
     }
     let second = cursor.take_i64_be()?;
     let nanosecond = cursor.take_i32_be()?;
-    Timestamp::new(second, nanosecond).map_err(|_| {
+    let recorded_at = Timestamp::new(second, nanosecond).map_err(|_| {
         malformed_persisted_chain("audit log record has an invalid recorded_at timestamp")
     })?;
     let prev_hash = cursor.take_hash()?;
@@ -390,14 +398,89 @@ fn read_persisted_record(cursor: &mut Cursor<'_>) -> AuditResult<([u8; 32], [u8;
         ));
     }
 
-    Ok((prev_hash, hash))
+    let event = AuditEvent {
+        id: AuditEventId::from_bytes(id),
+        actor,
+        action,
+        subjects,
+        recorded_at,
+        prev_hash,
+    };
+    // The whole file is later encoded again from these events. A record that
+    // decodes to an equal value but had other bytes (`Timestamp::new`
+    // normalizes mixed signs) would then get another hash and break the chain.
+    if canonical_bytes(&event) != primary {
+        return Err(malformed_persisted_chain(
+            "audit log record is not in its canonical encoding",
+        ));
+    }
+
+    Ok((event, hash))
+}
+
+/// Load the persisted `audit.log` at `path` and verify its hash chain. `None`
+/// means that the file does not exist. This is the only parser of the format;
+/// its errors are those of [`load_and_verify_persisted_chain`].
+pub(crate) fn load_persisted_audit_log(path: &Path) -> AuditResult<Option<AuditLog>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Err(malformed_persisted_chain(
+                "audit log path exists but is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(AuditError::Io(error)),
+    }
+
+    let bytes = std::fs::read(path)?;
+    let mut cursor = Cursor::new(&bytes);
+
+    let magic = cursor.take(AUDIT_MAGIC.len())?;
+    if magic != AUDIT_MAGIC {
+        return Err(malformed_persisted_chain(
+            "audit log file has an unrecognized header",
+        ));
+    }
+    let version = cursor.take_u32_be()?;
+    if version != AUDIT_FORMAT_VERSION {
+        return Err(malformed_persisted_chain(
+            "audit log file has an unsupported format version",
+        ));
+    }
+    let event_count = cursor.take_u64_be()?;
+
+    let mut events = Vec::new();
+    let mut head = GENESIS_HASH;
+    for index in 0..event_count {
+        let (event, hash) = read_persisted_record(&mut cursor)?;
+        if event.prev_hash != head {
+            return Err(AuditError::ChainBroken {
+                index,
+                expected: head,
+                found: event.prev_hash,
+            });
+        }
+        events.push(event);
+        head = hash;
+    }
+
+    if cursor.remaining() != 0 {
+        return Err(malformed_persisted_chain(
+            "audit log file has trailing data after its recorded event count",
+        ));
+    }
+
+    Ok(Some(AuditLog { events, head }))
 }
 
 /// Lädt `path` (das durable `audit.log`, das ein [`crate::store::SecretStore`]
 /// schreibt) und verifiziert dessen Hash-Kette lückenlos.
 ///
 /// # Gelesenes Format
-/// Liest genau das, was `SecretStore::persist_audit_state` schreibt: eine
+/// Liest genau das, was `persist_audit_log` (`store.rs`) schreibt: eine
 /// feste 11-Byte-Kennung, eine big-endian `u32`-Formatversion (nur Version 1
 /// wird akzeptiert), einen big-endian `u64`-Ereigniszähler, dann so viele
 /// Datensätze. Jeder Datensatz ist [`canonical_bytes`]s Feldlayout (id, actor,
@@ -458,58 +541,12 @@ fn read_persisted_record(cursor: &mut Cursor<'_>) -> AuditResult<([u8; 32], [u8;
 /// }
 /// ```
 pub fn load_and_verify_persisted_chain(path: &Path) -> AuditResult<PersistedChainStatus> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(malformed_persisted_chain(
-                "audit log path exists but is not a regular file",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PersistedChainStatus::Absent);
-        }
-        Err(error) => return Err(AuditError::Io(error)),
-    }
-
-    let bytes = std::fs::read(path)?;
-    let mut cursor = Cursor::new(&bytes);
-
-    let magic = cursor.take(AUDIT_MAGIC.len())?;
-    if magic != AUDIT_MAGIC {
-        return Err(malformed_persisted_chain(
-            "audit log file has an unrecognized header",
-        ));
-    }
-    let version = cursor.take_u32_be()?;
-    if version != AUDIT_FORMAT_VERSION {
-        return Err(malformed_persisted_chain(
-            "audit log file has an unsupported format version",
-        ));
-    }
-    let event_count = cursor.take_u64_be()?;
-
-    let mut chain_head = GENESIS_HASH;
-    for index in 0..event_count {
-        let (prev_hash, hash) = read_persisted_record(&mut cursor)?;
-        if prev_hash != chain_head {
-            return Err(AuditError::ChainBroken {
-                index,
-                expected: chain_head,
-                found: prev_hash,
-            });
-        }
-        chain_head = hash;
-    }
-
-    if cursor.remaining() != 0 {
-        return Err(malformed_persisted_chain(
-            "audit log file has trailing data after its recorded event count",
-        ));
-    }
-
-    Ok(PersistedChainStatus::Intact {
-        event_count,
-        chain_head,
+    Ok(match load_persisted_audit_log(path)? {
+        None => PersistedChainStatus::Absent,
+        Some(log) => PersistedChainStatus::Intact {
+            event_count: log.len() as u64,
+            chain_head: log.chain_head(),
+        },
     })
 }
 
@@ -526,9 +563,9 @@ mod persisted_chain_tests {
         ))
     }
 
-    /// Mirrors `SecretStore::persist_audit_state`'s redundant trailer
-    /// (`store.rs`) without depending on that module, so this test module
-    /// can exercise the loader on synthetic byte buffers directly.
+    /// Mirrors `persist_audit_log`'s redundant trailer (`store.rs`) without
+    /// depending on that module, so this test module can exercise the loader
+    /// on synthetic byte buffers directly.
     fn append_trailer(out: &mut Vec<u8>, event: &AuditEvent) {
         match &event.actor {
             Actor::Operator(name) => {
@@ -696,6 +733,132 @@ mod persisted_chain_tests {
         assert!(matches!(
             load_and_verify_persisted_chain(&path),
             Err(AuditError::Io(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn loader_restores_every_event_field_and_the_chain_head() -> TestResult {
+        let mut log = AuditLog::new();
+        log.append(
+            Actor::Operator("operator-ä".to_owned()),
+            "secret.create",
+            vec![
+                SubjectRef::new("secret", "aaaa"),
+                SubjectRef::new("secret", "bbbb"),
+            ],
+        );
+        log.append(
+            Actor::Agent {
+                session_id: "session-1".to_owned(),
+            },
+            "secret.rotate",
+            Vec::new(),
+        );
+        log.append(
+            Actor::System,
+            "secret.delete",
+            vec![SubjectRef::new("secret", "aaaa")],
+        );
+        let path = temp_path("round-trip");
+        let bytes = encode_persisted_log(log.events());
+        std::fs::write(&path, &bytes)?;
+
+        let loaded = load_persisted_audit_log(&path)?.ok_or(TestError::Missing("audit log"))?;
+
+        assert_eq!(loaded.len(), log.len());
+        assert_eq!(loaded.chain_head(), log.chain_head());
+        for (restored, original) in loaded.events().iter().zip(log.events()) {
+            assert_eq!(restored.id, original.id);
+            assert_eq!(restored.actor, original.actor);
+            assert_eq!(restored.action, original.action);
+            assert_eq!(restored.subjects, original.subjects);
+            assert_eq!(restored.recorded_at, original.recorded_at);
+            assert_eq!(restored.prev_hash, original.prev_hash);
+        }
+        assert_eq!(
+            encode_persisted_log(loaded.events()),
+            bytes,
+            "old events must be encoded again byte for byte"
+        );
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn loader_reports_a_missing_file_as_none() -> TestResult {
+        assert!(load_persisted_audit_log(&temp_path("loader-missing"))?.is_none());
+        Ok(())
+    }
+
+    /// Replace every occurrence of `needle` in `bytes`, returning how many
+    /// were replaced. Both slices must have the same length.
+    fn replace_occurrences(bytes: &mut [u8], needle: &[u8], replacement: &[u8]) -> usize {
+        let positions: Vec<usize> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(position, window)| (window == needle).then_some(position))
+            .collect();
+        for position in &positions {
+            bytes[*position..*position + needle.len()].copy_from_slice(replacement);
+        }
+        positions.len()
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_a_load_error() -> TestResult {
+        let mut log = AuditLog::new();
+        log.append(Actor::System, "text-probe", Vec::new());
+        let path = temp_path("not-utf8");
+        let mut bytes = encode_persisted_log(log.events());
+        assert_eq!(
+            replace_occurrences(&mut bytes, b"text-probe", b"\xFFext-probe"),
+            2
+        );
+        std::fs::write(&path, &bytes)?;
+
+        assert!(matches!(
+            load_and_verify_persisted_chain(&path),
+            Err(AuditError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_that_is_not_canonical_is_a_load_error() -> TestResult {
+        let recorded_at =
+            Timestamp::new(4, 999_999_999).map_err(crate::test_support::ctx("test timestamp"))?;
+        let log = AuditLog::from_raw_events_for_test(vec![AuditEvent {
+            id: AuditEventId::new(),
+            actor: Actor::System,
+            action: "secret.create".to_owned(),
+            subjects: Vec::new(),
+            recorded_at,
+            prev_hash: GENESIS_HASH,
+        }]);
+        let encode_time = |second: i64, nanosecond: i32| {
+            let mut out = Vec::from(second.to_be_bytes());
+            out.extend_from_slice(&nanosecond.to_be_bytes());
+            out
+        };
+        let path = temp_path("not-canonical");
+        let mut bytes = encode_persisted_log(log.events());
+        // The same instant with mixed signs.
+        assert_eq!(
+            replace_occurrences(
+                &mut bytes,
+                &encode_time(4, 999_999_999),
+                &encode_time(5, -1)
+            ),
+            2
+        );
+        std::fs::write(&path, &bytes)?;
+
+        assert!(matches!(
+            load_and_verify_persisted_chain(&path),
+            Err(AuditError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
         ));
         let _ = std::fs::remove_file(&path);
         Ok(())

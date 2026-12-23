@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_rate_limited_retry">Limite atteinte. Nouvel essai dans %1$d s</string>
+    <string name="session_rate_limited_due">Limite atteinte. Nouvel essai en cours</string>
+</resources>

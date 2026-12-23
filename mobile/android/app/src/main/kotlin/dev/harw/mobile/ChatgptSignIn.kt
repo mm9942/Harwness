@@ -25,16 +25,17 @@ internal suspend fun signInWithChatgpt(
     openBrowser: (String) -> Unit,
     onVerifying: () -> Unit,
     beforeTokenExchange: suspend (String) -> Unit = {},
+    failureText: (Int, String) -> String = { _, english -> english },
 ): SiwcTokens = withContext(Dispatchers.IO) {
     val (attempt, callback) = ServerSocket().use { server ->
         server.bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), 0), 4)
         server.soTimeout = 350
         val attempt = SiwcAttempt(server.localPort, hostId, returningClient)
         withContext(Dispatchers.Main.immediate) { openBrowser(attempt.authorizeUrl) }
-        attempt to waitForChatgptCallback(server, attempt)
+        attempt to waitForChatgptCallback(server, attempt, failureText)
     }
     if (callback !is SiwcCallback.Code) {
-        throw SiwcFailure("ChatGPT sign-in or plan permission was declined.")
+        throw SiwcFailure(failureText(R.string.l10n_connection_siwc_declined, "ChatGPT sign-in or plan permission was declined."))
     }
     withContext(Dispatchers.Main.immediate) { onVerifying() }
     // The paired caller must durably retain a freshly issued client ID
@@ -51,24 +52,30 @@ internal suspend fun signInWithChatgpt(
             "redirect_uri" to attempt.redirectUri,
             "resource" to SiwcResource,
         )).encodeToByteArray(),
+        failureText = failureText,
     )
     currentCoroutineContext().ensureActive()
 
-    val scope = response.string("scope") ?: throw SiwcFailure("OpenAI did not confirm the granted permissions.")
+    val scope = response.string("scope") ?: throw SiwcFailure(failureText(R.string.l10n_connection_siwc_scope_unconfirmed, "OpenAI did not confirm the granted permissions."))
     val scopes = scope.split(' ').filter { it.isNotEmpty() }.toSet()
     if (!scopes.containsAll(setOf("openid", "offline_access", "resource.invoke", SiwcPlanScope))) {
-        throw SiwcFailure("ChatGPT plan permission was not granted.")
+        throw SiwcFailure(failureText(R.string.l10n_connection_siwc_plan_not_granted, "ChatGPT plan permission was not granted."))
     }
     val expiresIn = response.integer("expires_in")?.takeIf { it in 1..86_400 }
-        ?: throw SiwcFailure("OpenAI returned an invalid credential expiry.")
+        ?: throw SiwcFailure(failureText(R.string.l10n_connection_siwc_bad_expiry, "OpenAI returned an invalid credential expiry."))
     if (!response.string("token_type").equals("Bearer", ignoreCase = true)) {
-        throw SiwcFailure("OpenAI returned an unsupported credential type.")
+        throw SiwcFailure(failureText(R.string.l10n_connection_siwc_bad_credential_type, "OpenAI returned an unsupported credential type."))
     }
     val now = Instant.now()
-    val idToken = response.token("id_token")
-    val identity = validateSiwcIdentity(idToken, openAiJson("/.well-known/jwks.json"), callback.clientId, attempt.nonce, now)
+    val idToken = response.token("id_token", failureText)
+    val keys = openAiJson("/.well-known/jwks.json", failureText = failureText)
+    val identity = try {
+        validateSiwcIdentity(idToken, keys, callback.clientId, attempt.nonce, now)
+    } catch (_: SiwcFailure) {
+        throw SiwcFailure(failureText(R.string.l10n_connection_siwc_id_token, "OpenAI’s ID token could not be verified for this sign-in."))
+    }
     if (expectedSubject != null && !siwcEqual(expectedSubject, identity.subject)) {
-        throw SiwcFailure("OpenAI returned a different ChatGPT account than the one registered here.")
+        throw SiwcFailure(failureText(R.string.l10n_connection_siwc_other_account, "OpenAI returned a different ChatGPT account than the one registered here."))
     }
     val earliest = response.integer("earliest_refresh_at")
         ?: response.string("earliest_refresh_at")?.let {
@@ -76,13 +83,17 @@ internal suspend fun signInWithChatgpt(
         }
     val earliestRefreshAt = if (earliest == null || earliest <= 0L) null else earliest.toULong()
     SiwcTokens(
-        callback.clientId, response.token("access_token"), response.token("refresh_token"),
+        callback.clientId, response.token("access_token", failureText), response.token("refresh_token", failureText),
         idToken, scope, (now.epochSecond + expiresIn).toULong(),
         earliestRefreshAt, identity,
     )
 }
 
-private suspend fun waitForChatgptCallback(server: ServerSocket, attempt: SiwcAttempt): SiwcCallback {
+private suspend fun waitForChatgptCallback(
+    server: ServerSocket,
+    attempt: SiwcAttempt,
+    failureText: (Int, String) -> String,
+): SiwcCallback {
     val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(5)
     while (System.nanoTime() < deadline) {
         currentCoroutineContext().ensureActive()
@@ -98,15 +109,24 @@ private suspend fun waitForChatgptCallback(server: ServerSocket, attempt: SiwcAt
                 null
             }
             val message = when (callback) {
-                is SiwcCallback.Code -> "Return to Harw to finish linking your ChatGPT account."
-                SiwcCallback.Denied -> "Sign-in was canceled. You can return to Harw."
-                null -> "This request could not complete Harw sign-in."
+                is SiwcCallback.Code -> failureText(
+                    R.string.l10n_connection_siwc_callback_return,
+                    "Return to Harw to finish linking your ChatGPT account.",
+                )
+                SiwcCallback.Denied -> failureText(
+                    R.string.l10n_connection_siwc_callback_canceled,
+                    "Sign-in was canceled. You can return to Harw.",
+                )
+                null -> failureText(
+                    R.string.l10n_connection_siwc_callback_rejected,
+                    "This request could not complete Harw sign-in.",
+                )
             }
             runCatching { writeCallbackReply(socket, callback != null, message) }
             if (callback != null) return callback
         }
     }
-    throw SiwcFailure("ChatGPT sign-in timed out. Start again from Harw.")
+    throw SiwcFailure(failureText(R.string.l10n_connection_siwc_timed_out, "ChatGPT sign-in timed out. Start again from Harw."))
 }
 
 private fun readChatgptCallback(socket: Socket, attempt: SiwcAttempt, port: Int, deadline: Long): SiwcCallback {
@@ -158,7 +178,11 @@ private fun writeCallbackReply(socket: Socket, accepted: Boolean, message: Strin
     }
 }
 
-private fun openAiJson(path: String, form: ByteArray? = null): JsonObject {
+private fun openAiJson(
+    path: String,
+    form: ByteArray? = null,
+    failureText: (Int, String) -> String,
+): JsonObject {
     val connection = URI.create("$SiwcIssuer$path").toURL().openConnection(Proxy.NO_PROXY) as HttpsURLConnection
     try {
         connection.instanceFollowRedirects = false
@@ -173,7 +197,7 @@ private fun openAiJson(path: String, form: ByteArray? = null): JsonObject {
             connection.outputStream.use { it.write(form) }
         }
         if (connection.responseCode != 200) {
-            throw SiwcFailure("OpenAI could not complete the sign-in. Start again from Harw.")
+            throw SiwcFailure(failureText(R.string.l10n_connection_siwc_exchange_failed, "OpenAI could not complete the sign-in. Start again from Harw."))
         }
         val bytes = connection.inputStream.use { input ->
             val out = ByteArrayOutputStream()
@@ -181,7 +205,7 @@ private fun openAiJson(path: String, form: ByteArray? = null): JsonObject {
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
-                if (out.size() + count > 256 * 1024) throw SiwcFailure("OpenAI returned an oversized response.")
+                if (out.size() + count > 256 * 1024) throw SiwcFailure(failureText(R.string.l10n_connection_siwc_oversized, "OpenAI returned an oversized response."))
                 out.write(buffer, 0, count)
             }
             out.toByteArray()
@@ -197,6 +221,6 @@ private fun openAiJson(path: String, form: ByteArray? = null): JsonObject {
     }
 }
 
-private fun JsonObject.token(name: String): String =
+private fun JsonObject.token(name: String, failureText: (Int, String) -> String): String =
     string(name)?.takeIf { it.length in 1..32_768 && it.all { char -> char in '!'..'~' } }
-        ?: throw SiwcFailure("OpenAI returned incomplete or invalid credentials.")
+        ?: throw SiwcFailure(failureText(R.string.l10n_connection_siwc_incomplete, "OpenAI returned incomplete or invalid credentials."))

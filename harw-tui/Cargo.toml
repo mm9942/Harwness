@@ -8,10 +8,26 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+onion-fleet = ["dep:harwness-sdk", "harwness-sdk/fleet"]
+onion-cloud-files = ["dep:harwness-sdk", "harwness-sdk/cloud-files"]
+onion-dod = ["dep:harwness-sdk", "harwness-sdk/onion", "harwness-sdk/dod-shared-carrier"]
+onion-operator-command = ["dep:harwness-sdk", "harwness-sdk/operator-command", "tokio/rt-multi-thread"]
+onion-terminal = [
+    "dep:harw-session-remote", "harw-session-remote/terminal", "dep:vt100",
+    "dep:futures-util", "rustix/termios", "crossterm/event-stream", "tokio/rt-multi-thread", "tokio/signal",
+]
+
 [dependencies]
+harwness-sdk = { path = "../harwness-sdk", optional = true, default-features = false }
 toml = { workspace = true }
 harw-authority = { path = "../harw-authority" }
 crossterm = "0.29.0"
+harw-session-remote = { path = "../harw-session-remote", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+# Compatible with Ratatui's exact unicode-width requirement. The parser
+# stays in memory and its vte dependency bounds OSC buffering by default.
+vt100 = { version = "=0.15.2", optional = true }
 # PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen
 # (`src/app/activity_glue.rs`): Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts.
 harw-activity = { path = "../harw-activity" }
@@ -52,6 +68,7 @@ harw-tools = { path = "../harw-tools" }
 # hohen Terminals (src/panes.rs).
 harw-tui-layout = { path = "../harw-tui-layout" }
 harw-session-store = { path = "../harw-session-store" }
+harw-session-client = { path = "../harw-session-client" }
 harw-types = { path = "../harw-types" }
 # `unstable-rendered-line-info` schaltet `Paragraph::line_count` frei. Ohne sie
 # müsste die Chat-Historie ihre Zeilen doppelt zählen (einmal ungewrappt für den
@@ -64,7 +81,7 @@ tokio = { version = "1.52.3", features = ["macros", "rt", "sync", "time"] }
 # Version bewusst identisch zu harw-cli/Cargo.toml.
 tracing = "0.1.44"
 serde_json = "1"
-harw-home = { version = "0.10.0", path = "../harw-home" }
+harw-home = { version = "0.11.0", path = "../harw-home" }
 harw-runtime = { path = "../harw-runtime" }
 # `PendingApproval::requested_at`/`timeout_at` (harw-core) sind `jiff::Timestamp`;
 # der Freigabe-/Wiederaufnahme-Treiber (`src/approval.rs`) liest den

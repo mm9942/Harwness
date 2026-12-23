@@ -148,12 +148,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assistant;
 pub mod authz;
 pub mod error;
 pub mod events;
 pub mod identity;
 pub mod meta;
 pub mod peer;
+pub mod projects;
 pub mod router;
 pub mod security;
 pub mod server;

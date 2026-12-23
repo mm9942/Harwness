@@ -7,9 +7,9 @@
     <string name="knowledge_no_manage">This gateway does not offer mobile management.</string>
     <string name="knowledge_no_observe">This device has no read permission for mobile management.</string>
     <string name="knowledge_no_store">Connected, but the gateway does not expose scoped Knowledge reads here.</string>
-    <string name="knowledge_no_scope">This Settings screen is not attached to a chat or project. To inspect existing data, open the corresponding session or project in the Harw terminal UI. Nothing is loaded here.</string>
+    <string name="knowledge_no_scope">This Settings screen is not attached to a chat or project. To inspect existing data, open the corresponding session or project in the Harw terminal UI. No Cloud data is loaded here.</string>
     <string name="knowledge_memory">Memory</string>
-    <string name="knowledge_memory_scope">No scoped mobile memory reader is available.</string>
+    <string name="knowledge_memory_scope">Cloud memory: no scoped mobile reader is available.</string>
     <string name="knowledge_diary">Diary</string>
     <string name="knowledge_diary_scope">There is no mobile diary reader in this view.</string>
     <string name="knowledge_session_workbench">Session workbench</string>

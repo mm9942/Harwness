@@ -26,6 +26,13 @@
 //! nicht der Anfragende. Eine Selbstgenehmigungsprüfung (Anfragender ==
 //! Beantworter) ist ohne neues Feld nicht möglich (Folgearbeit).
 //!
+//! # Isolierte Teile
+//! Anfragen einer an einen Teil gebundenen Session liegen unter
+//! `<root>/.isolated/<PartId>/approvals` (siehe [`crate::session_route`]).
+//! Zugriffe mit Session-ID finden sie von selbst; [`ApprovalStore::pending_all`]
+//! zeigt nur gewöhnliche Sessions, [`ApprovalStore::pending_all_in_part`] nur
+//! einen Teil.
+//!
 //! # Nebenläufigkeit
 //! `ApprovalStore` ist zustandslos bis auf Pfad und TTL (`Send + Sync`).
 //! `resolve` serialisiert über einen `fs4`-Dateilock je Session;
@@ -50,12 +57,15 @@ use std::path::{Path, PathBuf};
 use fs4::FileExt;
 #[cfg(unix)]
 use harw_fsutil::OpenMode;
-use harw_types::{ApprovalActor, Clock, ItemId, ReviewDecision, SessionId, TenantId, ToolCallId};
+use harw_types::{
+    APPROVAL_TIMEOUT_REASON, ApprovalActor, Clock, ItemId, ReviewDecision, SessionId, TenantId,
+    ToolCallId,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::error::{SessionStoreError, SessionStoreResult};
+use crate::session_route::{self, PartId, part_sessions_root, shown_path, temp_file_in};
 
 /// Default lifetime of an approval request, measured from `issued_at`.
 ///
@@ -63,6 +73,9 @@ use crate::error::{SessionStoreError, SessionStoreResult};
 /// 30 Minuten (Orchestrator-Entscheidung C-APPR). Danach ist die Anfrage
 /// nicht mehr auflösbar; der pausierte Turn muss neu fragen.
 pub const DEFAULT_APPROVAL_TTL: SignedDuration = SignedDuration::from_mins(30);
+
+/// Directory of all approval state below a sessions root or a part.
+pub(crate) const APPROVALS_DIR: &str = "approvals";
 
 // Dateinamen-Suffixe für den Scan in `pending_all`; müssen zu den
 // `with_extension`-Werten in `pending_path`/`resolved_path` passen.
@@ -104,12 +117,43 @@ pub struct ApprovalResolutionRecord {
     pub tenant: Option<TenantId>,
 }
 
+impl ApprovalResolutionRecord {
+    /// The canonical timeout rejection retains the request's bound actor.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        self.decision == ReviewDecision::Rejected
+            && self.comment.as_deref() == Some(APPROVAL_TIMEOUT_REASON)
+    }
+}
+
+/// The actor authorized by the host and the exact durable wire payload it reviewed.
+pub struct HostedApprovalResponse<'a> {
+    pub actor: &'a ApprovalActor,
+    pub payload: &'a serde_json::Value,
+}
+
+enum ResolutionCheck<'a> {
+    BoundActor(&'a ApprovalActor),
+    AnyActor(&'a ApprovalActor),
+    HostedResponse {
+        deadline: Timestamp,
+        expected: HostedApprovalResponse<'a>,
+    },
+    HostDeadline {
+        deadline: Timestamp,
+        payload: &'a serde_json::Value,
+    },
+}
+
 /// Per-session file store for approval state.
 ///
 /// # Concurrency
 /// `Send + Sync`; see the module docs for the locking model.
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
+    /// The directory given at construction, against which sessions are routed.
+    base: PathBuf,
+    /// `<base>/approvals`: the ordinary sessions.
     root: PathBuf,
     ttl: SignedDuration,
 }
@@ -148,7 +192,8 @@ impl ApprovalStore {
     #[must_use]
     pub fn with_ttl(root: &Path, ttl: SignedDuration) -> Self {
         Self {
-            root: root.join("approvals"),
+            base: root.to_path_buf(),
+            root: root.join(APPROVALS_DIR),
             ttl,
         }
     }
@@ -232,7 +277,14 @@ impl ApprovalStore {
         actor: &ApprovalActor,
         clock: &dyn Clock,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
-        self.resolve_inner(session, request, decision, comment, actor, clock, true)
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::BoundActor(actor),
+        )
     }
 
     /// Like [`Self::resolve`], but the responding `actor` need not equal the
@@ -255,19 +307,75 @@ impl ApprovalStore {
         actor: &ApprovalActor,
         clock: &dyn Clock,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
-        self.resolve_inner(session, request, decision, comment, actor, clock, false)
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::AnyActor(actor),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Resolve a hosted wire request against its exact payload and inclusive
+    /// timeout. The store checks both under the session lock before writing
+    /// a decision, using the supplied clock at that point.
+    pub fn resolve_hosted_response(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+        decision: ReviewDecision,
+        comment: Option<String>,
+        expected: HostedApprovalResponse<'_>,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<ApprovalResolutionRecord> {
+        let deadline = serde_json::from_value(
+            expected
+                .payload
+                .get("timeout_at")
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::HostedResponse { deadline, expected },
+        )
+    }
+
+    /// Record a rejection at the stored wire deadline for this exact request.
+    /// The caller supplies the wire payload it parked on. The comparison and
+    /// terminal write happen under the same lock as ordinary responses.
+    pub fn record_host_timeout(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+        payload: &serde_json::Value,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<ApprovalResolutionRecord> {
+        let deadline =
+            serde_json::from_value(payload.get("timeout_at").cloned().unwrap_or_default())?;
+        self.resolve_inner(
+            session,
+            request,
+            ReviewDecision::Rejected,
+            Some(APPROVAL_TIMEOUT_REASON.to_owned()),
+            clock,
+            ResolutionCheck::HostDeadline { deadline, payload },
+        )
+    }
+
     fn resolve_inner(
         &self,
         session: &SessionId,
         request: &ItemId,
         decision: ReviewDecision,
         comment: Option<String>,
-        actor: &ApprovalActor,
         clock: &dyn Clock,
-        enforce_bound_actor: bool,
+        check: ResolutionCheck<'_>,
     ) -> SessionStoreResult<ApprovalResolutionRecord> {
         let pending_path = self.pending_path(session, request)?;
         let resolved_path = self.resolved_path(session, request)?;
@@ -306,25 +414,62 @@ impl ApprovalStore {
                     request: request.clone(),
                 });
             }
-            if enforce_bound_actor && &record.actor != actor {
-                return Err(SessionStoreError::ApprovalActorMismatch {
+            if let ResolutionCheck::HostedResponse { expected, .. } = &check
+                && self.payload(session, request)?.as_ref() != Some(expected.payload)
+            {
+                return Err(SessionStoreError::ApprovalNotFound {
+                    session: session.clone(),
                     request: request.clone(),
                 });
             }
             let now = clock.now();
-            if let Some(expires_at) = self.expiry_if_expired(&record, now) {
-                return Err(SessionStoreError::ApprovalExpired {
-                    request: request.clone(),
-                    issued_at: record.issued_at,
-                    expires_at,
-                });
-            }
+            let actor = match check {
+                ResolutionCheck::BoundActor(actor) if &record.actor != actor => {
+                    return Err(SessionStoreError::ApprovalActorMismatch {
+                        request: request.clone(),
+                    });
+                }
+                ResolutionCheck::BoundActor(actor) | ResolutionCheck::AnyActor(actor) => {
+                    if let Some(expires_at) = self.expiry_if_expired(&record, now) {
+                        return Err(SessionStoreError::ApprovalExpired {
+                            request: request.clone(),
+                            issued_at: record.issued_at,
+                            expires_at,
+                        });
+                    }
+                    actor.clone()
+                }
+                ResolutionCheck::HostedResponse { deadline, expected } => {
+                    let expires_at = self
+                        .expiry_if_expired(&record, now)
+                        .into_iter()
+                        .chain((now >= deadline).then_some(deadline))
+                        .min();
+                    if let Some(expires_at) = expires_at {
+                        return Err(SessionStoreError::ApprovalExpired {
+                            request: request.clone(),
+                            issued_at: record.issued_at,
+                            expires_at,
+                        });
+                    }
+                    expected.actor.clone()
+                }
+                ResolutionCheck::HostDeadline { deadline, payload } => {
+                    if now < deadline || self.payload(session, request)?.as_ref() != Some(payload) {
+                        return Err(SessionStoreError::ApprovalNotFound {
+                            session: session.clone(),
+                            request: request.clone(),
+                        });
+                    }
+                    record.actor
+                }
+            };
 
             let resolution = ApprovalResolutionRecord {
                 request: request.clone(),
                 session: session.clone(),
                 call_id: record.call_id,
-                actor: actor.clone(),
+                actor,
                 decision,
                 comment,
                 resolved_at: now,
@@ -372,22 +517,110 @@ impl ApprovalStore {
             }
             if path_is_symlink(&payload_path)? {
                 return Err(SessionStoreError::UnsafeApprovalPath(
-                    payload_path.display().to_string(),
+                    shown_path(&payload_path).to_string(),
                 ));
             }
-            let mut temp = NamedTempFile::new_in(directory)?;
-            serde_json::to_writer(temp.as_file_mut(), payload)?;
-            temp.as_file().sync_all()?;
-            temp.persist(&payload_path)
-                .map_err(|error| SessionStoreError::Io(error.error))?;
-            sync_parent_directory(directory)?;
+            Self::persist_payload(&payload_path, directory, payload)?;
             self.issue(record)
         })();
         let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
         outcome.and(unlock)
     }
 
-    /// Reads the payload stored by [`Self::issue_with_payload`].
+    /// Adds the wire payload to a request already issued by the turn loop.
+    /// The original actor, call ID and tenant stay bound to the request.
+    pub fn bind_pending_payload(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+        payload: &serde_json::Value,
+    ) -> SessionStoreResult<()> {
+        let path = self.payload_path(session, request)?;
+        let directory = path.parent().ok_or_else(|| {
+            SessionStoreError::Io(std::io::Error::other("approval path has no parent"))
+        })?;
+        let lock = self.lock_session(session)?;
+        let outcome = (|| {
+            self.pending(session, request)?;
+            match self.payload(session, request)? {
+                Some(existing) if &existing == payload => Ok(()),
+                Some(_) => Err(SessionStoreError::ApprovalAlreadyExists {
+                    session: session.clone(),
+                    request: request.clone(),
+                }),
+                None => Self::persist_payload(&path, directory, payload),
+            }
+        })();
+        let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
+        outcome.and(unlock)
+    }
+
+    /// Marks an exact pending request as waiting on an in-process hosted turn.
+    /// Call before making its wire payload available for attachment replay.
+    pub fn mark_hosted_turn(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+    ) -> SessionStoreResult<()> {
+        let path = self.pending_path(session, request)?;
+        let directory = path.parent().ok_or_else(|| {
+            SessionStoreError::Io(std::io::Error::other("approval path has no parent"))
+        })?;
+        let lock = self.lock_session(session)?;
+        let outcome = (|| {
+            self.pending(session, request)?;
+            let mut record: serde_json::Value = serde_json::from_slice(&read_pending(&path)?)?;
+            let fields =
+                record
+                    .as_object_mut()
+                    .ok_or_else(|| SessionStoreError::ApprovalCorrupt {
+                        session: session.clone(),
+                        request: request.clone(),
+                        detail: "pending approval is not an object".into(),
+                    })?;
+            if fields.get("hosted_turn") != Some(&serde_json::Value::Bool(true)) {
+                fields.insert("hosted_turn".to_owned(), serde_json::Value::Bool(true));
+                Self::persist_payload(&path, directory, &record)?;
+            }
+            Ok(())
+        })();
+        let unlock = FileExt::unlock(&lock).map_err(SessionStoreError::Io);
+        outcome.and(unlock)
+    }
+
+    /// Whether this request was issued for a live hosted turn. Legacy rows
+    /// have no such marker and retain their existing approval behavior.
+    pub fn is_hosted_turn(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+    ) -> SessionStoreResult<bool> {
+        #[derive(Deserialize)]
+        struct Origin {
+            #[serde(default)]
+            hosted_turn: bool,
+        }
+
+        let path = self.pending_path(session, request)?;
+        let origin: Origin = serde_json::from_slice(&read_pending(&path)?)?;
+        Ok(origin.hosted_turn)
+    }
+
+    fn persist_payload(
+        path: &Path,
+        directory: &Path,
+        payload: &serde_json::Value,
+    ) -> SessionStoreResult<()> {
+        let mut temp = temp_file_in(directory)?;
+        serde_json::to_writer(temp.as_file_mut(), payload)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)
+            .map_err(|error| SessionStoreError::Io(error.error))?;
+        sync_parent_directory(directory)?;
+        Ok(())
+    }
+
+    /// Reads the payload stored by [`Self::issue_with_payload`] or [`Self::bind_pending_payload`].
     ///
     /// `Ok(None)` only when no payload file exists; a symlink, non-file or
     /// undecodable content is [`SessionStoreError::ApprovalCorrupt`]
@@ -420,17 +653,38 @@ impl ApprovalStore {
     /// directories for its pending record. `Ok(None)` for an unknown or
     /// unsafe id. A request id present under more than one session is
     /// ambiguous and an error (fail-closed).
+    ///
+    /// This is a lookup by exact key, not a listing, and therefore also covers
+    /// the sessions of all isolated parts: the host needs the owner before it
+    /// can check access, and without it no approval of an isolated session
+    /// could be answered. The caller must do that check before it reveals the
+    /// session or acts on it.
     pub fn find_session(&self, request: &ItemId) -> SessionStoreResult<Option<SessionId>> {
         let Ok(stem) = safe_component(request.as_str()) else {
             return Ok(None);
         };
+        let mut found = None;
+        Self::find_in(&self.root, stem, &mut found)?;
+        for part in session_route::parts(&self.base)? {
+            if let Some(directory) = part_sessions_root(&self.base, &part)? {
+                Self::find_in(&directory.join(APPROVALS_DIR), stem, &mut found)?;
+            }
+        }
+        Ok(found)
+    }
+
+    // Searches one approvals directory; a second hit overall is an error.
+    fn find_in(
+        approvals: &Path,
+        stem: &str,
+        found: &mut Option<SessionId>,
+    ) -> SessionStoreResult<()> {
         let file = format!("{stem}{PENDING_SUFFIX}");
-        let sessions = match std::fs::read_dir(&self.root) {
+        let sessions = match std::fs::read_dir(approvals) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(SessionStoreError::Io(error)),
         };
-        let mut found: Option<SessionId> = None;
         for entry in sessions {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -451,10 +705,10 @@ impl ApprovalStore {
                         "approval request '{stem}' exists under more than one session"
                     ))));
                 }
-                found = Some(SessionId::from_str(name));
+                *found = Some(SessionId::from_str(name));
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// Strict listing of the open, unexpired requests of one session,
@@ -604,7 +858,8 @@ impl ApprovalStore {
         Ok(Some(record))
     }
 
-    /// Lists open, unexpired requests across all sessions.
+    /// Lists open, unexpired requests across all ordinary sessions; those of
+    /// isolated parts are left out (see [`Self::pending_all_in_part`]).
     ///
     /// # Description
     /// Durchläuft `<root>/approvals/<session>/*.pending.json`. Offen heißt:
@@ -631,10 +886,37 @@ impl ApprovalStore {
         limit: usize,
         clock: &dyn Clock,
     ) -> SessionStoreResult<Vec<ApprovalRecord>> {
+        self.pending_in(&self.root, limit, clock)
+    }
+
+    /// Like [`Self::pending_all`], for the sessions of exactly one isolated
+    /// part. A part without sessions gives an empty list.
+    ///
+    /// # Errors
+    /// As [`Self::pending_all`], and [`SessionStoreError::Io`] if the part
+    /// directory cannot be verified.
+    pub fn pending_all_in_part(
+        &self,
+        part: &PartId,
+        limit: usize,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<Vec<ApprovalRecord>> {
+        match part_sessions_root(&self.base, part)? {
+            Some(directory) => self.pending_in(&directory.join(APPROVALS_DIR), limit, clock),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn pending_in(
+        &self,
+        approvals: &Path,
+        limit: usize,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<Vec<ApprovalRecord>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let sessions = match std::fs::read_dir(&self.root) {
+        let sessions = match std::fs::read_dir(approvals) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(SessionStoreError::Io(error)),
@@ -646,7 +928,7 @@ impl ApprovalStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(
-                        root = %self.root.display(),
+                        root = %shown_path(approvals),
                         error = %error,
                         "approval session entry unreadable; skipped"
                     );
@@ -660,7 +942,7 @@ impl ApprovalStore {
                 .and_then(|name| safe_component(name).ok().map(SessionId::from_str))
             else {
                 tracing::warn!(
-                    path = %dir.display(),
+                    path = %shown_path(&dir),
                     "approval session directory name is unsafe; skipped"
                 );
                 continue;
@@ -669,14 +951,14 @@ impl ApprovalStore {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
                 Ok(_) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(&dir),
                         "approval session entry is not a real directory; skipped"
                     );
                     continue;
                 }
                 Err(error) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(&dir),
                         error = %error,
                         "approval session directory unreadable; skipped"
                     );
@@ -708,7 +990,7 @@ impl ApprovalStore {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(
-                    path = %dir.display(),
+                    path = %shown_path(dir),
                     error = %error,
                     "approval session directory unreadable; skipped"
                 );
@@ -720,7 +1002,7 @@ impl ApprovalStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(
-                        path = %dir.display(),
+                        path = %shown_path(dir),
                         error = %error,
                         "approval entry unreadable; skipped"
                     );
@@ -738,7 +1020,7 @@ impl ApprovalStore {
             let path = entry.path();
             if safe_component(stem).is_err() {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %shown_path(&path),
                     "approval request file name is unsafe; skipped"
                 );
                 continue;
@@ -750,7 +1032,7 @@ impl ApprovalStore {
                 Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(
-                        path = %resolved.display(),
+                        path = %shown_path(&resolved),
                         error = %error,
                         "approval resolution state unreadable; skipped"
                     );
@@ -761,7 +1043,7 @@ impl ApprovalStore {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     tracing::warn!(
-                        path = %path.display(),
+                        path = %shown_path(&path),
                         error = %error,
                         "approval request file unreadable or not a regular file; skipped"
                     );
@@ -772,7 +1054,7 @@ impl ApprovalStore {
                 Ok(record) => record,
                 Err(error) => {
                     tracing::warn!(
-                        path = %path.display(),
+                        path = %shown_path(&path),
                         error = %error,
                         "approval request file is corrupt; skipped"
                     );
@@ -781,7 +1063,7 @@ impl ApprovalStore {
             };
             if record.session != *session || record.request != request {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %shown_path(&path),
                     record_session = %record.session,
                     record_request = %record.request,
                     "approval request is keyed to another path; skipped"
@@ -819,7 +1101,7 @@ impl ApprovalStore {
                 request: resolution.request.clone(),
             });
         }
-        let mut temp = NamedTempFile::new_in(parent)?;
+        let mut temp = temp_file_in(parent)?;
         serde_json::to_writer(temp.as_file_mut(), resolution)?;
         temp.as_file().sync_all()?;
         temp.persist(path)
@@ -872,7 +1154,10 @@ impl ApprovalStore {
     }
 
     fn session_dir(&self, session: &SessionId) -> SessionStoreResult<PathBuf> {
-        Ok(self.root.join(safe_component(session.as_str())?))
+        let name = safe_component(session.as_str())?;
+        Ok(session_route::session_dir(&self.base, session)?
+            .join(APPROVALS_DIR)
+            .join(name))
     }
 }
 
@@ -1065,6 +1350,43 @@ mod tests {
             ),
             Err(SessionStoreError::ApprovalAlreadyResolved { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn host_timeout_preserves_bound_actor_and_requires_the_exact_expired_payload() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = ApprovalStore::new(temp.path());
+        let request = record();
+        let deadline = at_offset_mins(5)?;
+        let payload = serde_json::json!({
+            "timeout_at": deadline.now(),
+            "id": request.request.as_str(),
+        });
+        store.issue_with_payload(&request, &payload)?;
+
+        let early = at_offset_mins(4)?;
+        assert!(matches!(
+            store.record_host_timeout(&request.session, &request.request, &payload, &early),
+            Err(SessionStoreError::ApprovalNotFound { .. })
+        ));
+        let mut different = payload.clone();
+        different["work_id"] = serde_json::json!("another-work");
+        assert!(matches!(
+            store.record_host_timeout(&request.session, &request.request, &different, &deadline),
+            Err(SessionStoreError::ApprovalNotFound { .. })
+        ));
+        assert_eq!(store.resolution(&request.session, &request.request)?, None);
+
+        let resolved =
+            store.record_host_timeout(&request.session, &request.request, &payload, &deadline)?;
+        assert_eq!(resolved.actor, request.actor);
+        assert!(resolved.is_timeout());
+        let reopened = ApprovalStore::new(temp.path());
+        assert_eq!(
+            reopened.resolution(&request.session, &request.request)?,
+            Some(resolved),
+        );
         Ok(())
     }
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_modifier_off">Désactivée</string>
+    <string name="terminal_modifier_once">Active pour la prochaine touche</string>
+    <string name="terminal_modifier_locked">Verrouillée jusqu’au prochain appui</string>
+    <string name="terminal_modifier_lock">Verrouiller la touche</string>
+    <string name="terminal_selection_copy">Copier</string>
+    <string name="terminal_selection_all">Tout sélectionner</string>
+    <string name="terminal_selection_close">Terminer la sélection</string>
+    <string name="terminal_selection_alternate">Programme en plein écran : seul l’écran visible est disponible.</string>
+    <string name="terminal_selection_truncated">Les sorties plus anciennes ne sont plus disponibles.</string>
+    <string name="terminal_selection_unavailable">Impossible de lire le texte du terminal. Réessayez.</string>
+</resources>

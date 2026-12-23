@@ -247,7 +247,10 @@ impl OperatorCommand {
         if command.is_empty() {
             return self.denied(started, "Kein Befehl nach `!` angegeben.".to_owned());
         }
-        if let Some(program) = crate::sudo::escalation_program(command) {
+        // Den Prozess-Beender darf der Nutzer selbst starten.
+        if let Some(program) = crate::sudo::escalation_program(command)
+            .filter(|program| *program != crate::sudo::KILLER_PROGRAM)
+        {
             return self.denied(started, operator_escalation_message(program));
         }
 

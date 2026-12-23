@@ -23,9 +23,11 @@ pub use serde_json;
 pub mod args;
 pub mod call;
 pub mod context_load;
+pub mod discovery;
 pub mod error;
 pub mod executor;
 pub mod lifetime_guard;
+pub mod model_schema;
 pub mod output;
 pub mod provider_macro;
 pub mod sandbox_guard;
@@ -40,8 +42,9 @@ pub use context_load::{
 };
 pub use error::{ToolsError, ToolsResult};
 pub use executor::{
-    EXECUTED_ON_FIELD, ExecutionPlacement, PlacedToolExecutor, PlacedToolExecutorFuture,
-    PlacedToolOutput, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, TracedToolExecutor,
+    ApprovalQuestionFuture, EXECUTED_ON_FIELD, ExecutionPlacement, PlacedToolExecutor,
+    PlacedToolExecutorFuture, PlacedToolOutput, ToolExecutionContext, ToolExecutor,
+    ToolExecutorFuture, TracedToolExecutor,
 };
 pub use lifetime_guard::ToolLifetimeGuard;
 pub use output::ToolOutput;

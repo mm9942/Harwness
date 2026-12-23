@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -38,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,9 +49,12 @@ import uniffi.harw_mobile_ffi.CloudModel
 import uniffi.harw_mobile_ffi.CloudProvider
 import uniffi.harw_mobile_ffi.CloudRole
 import uniffi.harw_mobile_ffi.ManageAuthKind
+import uniffi.harw_mobile_ffi.ManageEffect
 import uniffi.harw_mobile_ffi.ManageKnownAuth
 import uniffi.harw_mobile_ffi.ManageKnownProvider
+import uniffi.harw_mobile_ffi.ManageRunResult
 import uniffi.harw_mobile_ffi.ManageSupport
+import uniffi.harw_mobile_ffi.ServerProfile
 
 // ---------------------------------------------------------------------------
 // Reine Funktionen (testbar)
@@ -63,8 +68,6 @@ internal val CUSTOM_APIS = listOf("openai-chat", "openai-responses", "anthropic-
 internal val AUTH_HEADERS = listOf("bearer", "x-api-key", "api-key")
 
 private const val MAX_LINE = 512
-internal const val SECRET_NAME_DETAIL = "Schlüsselname: nur A-Z a-z 0-9 . _ -, höchstens 64 Zeichen"
-internal const val PROVIDER_NAME_DETAIL = "Providername: nur A-Z a-z 0-9 _ -, höchstens 48 Zeichen"
 private val TokenPattern = Regex("^[^\\s\\p{Cntrl}]{1,256}$")
 private val ProviderNamePattern = Regex("^[A-Za-z0-9_-]{1,48}$")
 private val SecretNamePattern = Regex("^[A-Za-z0-9._-]{1,64}$")
@@ -179,58 +182,129 @@ private fun customProviderAddLine(request: ProviderAddRequest, handle: String?):
 }
 
 /**
- * Lokale Vorpruefung einer eigenen Basis-URL (Server prueft erneut). null = ok, sonst deutscher Grund.
+ * Lokale Vorpruefung einer eigenen Basis-URL (Server prueft erneut). null = ok, sonst Text-Ressource des Grunds.
  */
-internal fun customBaseUrlProblem(url: String): String? {
+@StringRes
+internal fun customBaseUrlProblem(url: String): Int? {
     val scheme = "https://"
-    if (!url.startsWith(scheme, ignoreCase = true)) return "nur https"
+    if (!url.startsWith(scheme, ignoreCase = true)) return R.string.models_screen_url_https
     val rest = url.substring(scheme.length)
     val authority = rest.substringBefore('/')
-    if (authority.contains('@')) return "keine Zugangsdaten in der URL"
-    if (url.contains('?') || url.contains('#')) return "keine Query oder Fragment"
-    if (url.any { it.isWhitespace() || Character.isISOControl(it) || it == '<' || it == '>' }) return "ungültige Zeichen"
-    if (authority.startsWith("[")) return "keine lokale oder IP-Adresse"
+    if (authority.contains('@')) return R.string.models_screen_url_credentials
+    if (url.contains('?') || url.contains('#')) return R.string.models_screen_url_query
+    if (url.any { it.isWhitespace() || Character.isISOControl(it) || it == '<' || it == '>' }) return R.string.models_screen_url_characters
+    if (authority.startsWith("[")) return R.string.models_screen_url_local
     val host = authority.substringBefore(':')
-    if (host.isEmpty()) return "Host fehlt"
+    if (host.isEmpty()) return R.string.models_screen_url_host
     if (host.trimEnd('.').equals("localhost", ignoreCase = true) || Ipv4Pattern.matches(host)) {
-        return "keine lokale oder IP-Adresse"
+        return R.string.models_screen_url_local
     }
     return null
 }
 
-internal fun providerNameProblem(name: String): String? =
-    if (ProviderNamePattern.matches(name)) null else PROVIDER_NAME_DETAIL
+@StringRes
+internal fun providerNameProblem(name: String): Int? =
+    if (ProviderNamePattern.matches(name)) null else R.string.models_screen_provider_name_rule
 
-internal fun secretNameProblem(name: String): String? =
-    if (SecretNamePattern.matches(name)) null else SECRET_NAME_DETAIL
+@StringRes
+internal fun secretNameProblem(name: String): Int? =
+    if (SecretNamePattern.matches(name)) null else R.string.models_screen_secret_name_rule
 
-internal fun authLabel(kind: ManageAuthKind, name: String?, hasSecret: Boolean): String {
-    val base = when (kind) {
-        ManageAuthKind.NONE -> "keine"
-        ManageAuthKind.ENV -> "Umgebung ${name.orEmpty()}".trim()
-        ManageAuthKind.KEYRING -> "Schlüsselbund ${name.orEmpty()}".trim()
-        ManageAuthKind.SECRETS -> "Secret-Store ${name.orEmpty()}".trim()
-        ManageAuthKind.FILE, ManageAuthKind.FILE_JSON -> "Datei"
-        ManageAuthKind.INLINE_KEY -> "Schlüssel in Konfiguration"
-        ManageAuthKind.UNKNOWN -> "unbekannt"
+/** Anmeldeart als Text-Ressource; [name] ist nur der Name der Quelle, nie ein Wert. */
+internal data class AuthLabel(@StringRes val res: Int, val name: String?, val missing: Boolean)
+
+internal fun authLabel(kind: ManageAuthKind, name: String?, hasSecret: Boolean): AuthLabel {
+    val res = when (kind) {
+        ManageAuthKind.NONE -> R.string.models_screen_auth_none
+        ManageAuthKind.ENV -> R.string.models_screen_auth_env
+        ManageAuthKind.KEYRING -> R.string.models_screen_auth_keyring
+        ManageAuthKind.SECRETS -> R.string.models_screen_auth_secrets
+        ManageAuthKind.FILE, ManageAuthKind.FILE_JSON -> R.string.models_screen_auth_file
+        ManageAuthKind.INLINE_KEY -> R.string.models_screen_auth_inline
+        ManageAuthKind.UNKNOWN -> R.string.models_screen_auth_unknown
     }
-    return if (!hasSecret && kind != ManageAuthKind.NONE) "$base (fehlt)" else base
+    val named = kind == ManageAuthKind.ENV || kind == ManageAuthKind.KEYRING || kind == ManageAuthKind.SECRETS
+    return AuthLabel(res, name.takeIf { named }, missing = !hasSecret && kind != ManageAuthKind.NONE)
+}
+
+@Composable
+private fun AuthLabel.text(): String {
+    val base = stringResource(res, name.orEmpty()).trim()
+    return if (missing) stringResource(R.string.models_screen_auth_missing, base) else base
 }
 
 /** Grund, warum Schreib-Bedienelemente aus sind; null = erlaubt. */
-internal fun manageWriteBlock(support: ManageSupport?): String? = when {
-    support == null || !support.manage -> NO_MANAGE_TEXT
-    !support.control -> "Ändern braucht Profil Voll"
-    !support.stepup -> "Server erlaubt noch keine Änderungen vom Handy"
+@StringRes
+internal fun manageWriteBlock(support: ManageSupport?): Int? = when {
+    support == null || !support.manage -> R.string.models_screen_no_manage
+    !support.control -> R.string.models_screen_block_control
+    !support.stepup -> R.string.models_screen_block_stepup
     else -> null
 }
+
+internal data class CloudModelSource(
+    val profile: ServerProfile,
+    val visit: SessionProfileVisit,
+    val generation: Long,
+    val deviceNodeId: String,
+)
+
+internal fun cloudModelSource(state: WorkspaceState): CloudModelSource? {
+    if (state.local || !state.canSetUp || state.forgetting || !state.online) return null
+    return CloudModelSource(
+        state.profile ?: return null, state.profileVisit() ?: return null,
+        state.generation ?: return null, state.deviceNodeId ?: return null,
+    )
+}
+
+internal fun WorkspaceState.currentCloudCatalog(source: CloudModelSource, catalog: CloudCatalog): Boolean =
+    cloudModelSource(this) == source && manage.catalogSource == source &&
+        manage.catalog === catalog && manage.catalogError == null
+
+/** Generic step-up and the dedicated, owner-only UIA grant are independent. */
+@StringRes
+internal fun uiaModelWriteBlock(support: ManageSupport?, hasAccess: Boolean): Int? = when {
+    support == null || !support.manage || !support.observe -> R.string.models_screen_no_manage
+    !support.control && !support.approve -> R.string.models_screen_uia_no_control_approve
+    !support.control -> R.string.models_screen_uia_no_control
+    !support.approve -> R.string.models_screen_uia_no_approve
+    !hasAccess -> R.string.models_screen_uia_no_grant
+    else -> null
+}
+
+private val UiaProvider = Regex("[A-Za-z0-9._-]{1,256}")
+private val UiaModel = Regex("[A-Za-z0-9._:/-]{1,256}")
+
+internal fun uiaModelLine(catalog: CloudCatalog, provider: String?, model: String?): String? {
+    if (provider == null || model == null || !UiaProvider.matches(provider) || !UiaModel.matches(model) ||
+        provider == "." || provider == ".." || model.split('/').any { it.isEmpty() || it == "." || it == ".." } ||
+        catalog.roles.none { it.role == "uia" } || catalog.providers.none { it.enabled && it.name == provider } ||
+        selectableModels(catalog.models, provider).none { it.id == model }
+    ) return null
+    return modelsSetLine("uia", provider, model, null)
+}
+
+internal val ManageCard.savedUiaModel: Boolean
+    get() = line.startsWith("/models set uia ") && uiaModelSaved(result)
+
+internal fun uiaModelSaved(result: ManageRunResult): Boolean =
+    result.ok && result.stepup == null && result.effect == ManageEffect.NEXT_SESSION
+
+internal fun roleChangeApplied(result: ManageRunResult?): Boolean =
+    result != null && result.ok && result.stepup == null &&
+        result.effect in setOf(ManageEffect.APPLIED, ManageEffect.STAGED, ManageEffect.NEXT_SESSION)
 
 /** Waehlbare Modelle eines Providers: `retired` ausgeblendet. */
 internal fun selectableModels(models: List<CloudModel>, provider: String?): List<CloudModel> =
     if (provider == null) emptyList() else models.filter { it.provider == provider && it.lifecycle != "retired" }
 
+@Composable
 internal fun roleSummary(role: CloudRole): String {
-    val target = if (role.provider != null && role.model != null) "${role.provider}/${role.model}" else "Standard"
+    val target = if (role.provider != null && role.model != null) {
+        "${role.provider}/${role.model}"
+    } else {
+        stringResource(R.string.models_screen_default)
+    }
     return if (role.effort != null) "$target · ${role.effort}" else target
 }
 
@@ -254,25 +328,46 @@ internal fun CloudModelsScreen(
     tabs: @Composable () -> Unit = {},
 ) {
     val manage = state.manage
-    LaunchedEffect(state.online, state.generation) {
-        connection.refreshManageSupport()
-        connection.refreshCatalog(sessionId)
+    val source = cloudModelSource(state)
+    LaunchedEffect(source, sessionId) {
+        if (source != null) {
+            connection.refreshManageSupport()
+            connection.refreshCatalog(sessionId)
+        }
     }
-    var view by remember { mutableStateOf<CloudView>(CloudView.Overview) }
+    val catalog = manage.catalog?.takeIf { source != null && manage.catalogSource == source }
+    var view by remember(source, sessionId, catalog == null) { mutableStateOf<CloudView>(CloudView.Overview) }
+    LaunchedEffect(manage.card) {
+        if ((view as? CloudView.Role)?.role == "uia" && manage.card?.savedUiaModel == true) {
+            view = CloudView.Overview
+        }
+    }
     val running = manage.running != null
-    val block = manageWriteBlock(manage.support)
-        ?: if (manage.stepUp != null) "Erst die offene Bestätigung abschließen" else null
-    val catalog = manage.catalog
+    val busy = when {
+        manage.catalogError != null -> R.string.models_screen_busy_reload
+        manage.stepUp != null -> R.string.models_screen_busy_confirm
+        else -> null
+    }
+    val uiaBlock = busy ?: uiaModelWriteBlock(manage.support, manage.uiaModelAccess != null)
+    val block = busy ?: manageWriteBlock(manage.support)?.let {
+        if (uiaBlock == null) R.string.models_screen_only_uia else it
+    }
+    val blockText = block?.let { stringResource(it) }
+    val uiaBlockText = uiaBlock?.let { stringResource(it) }
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(
-            title = "Modelle & Provider",
+            title = stringResource(R.string.models_screen_title_providers),
             onBack = { if (view == CloudView.Overview) onBack() else view = CloudView.Overview },
         ) {}
         tabs()
+        if (source == null) {
+            StatusMessage(stringResource(R.string.models_screen_need_connection), Modifier.padding(12.dp))
+            return@Column
+        }
         val support = manage.support
         if (support != null && !support.manage) {
-            StatusMessage(NO_MANAGE_TEXT, Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.models_screen_no_manage), Modifier.padding(12.dp))
             return@Column
         }
         manage.card?.let { card ->
@@ -282,9 +377,12 @@ internal fun CloudModelsScreen(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
-        manage.catalogError?.let { StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
+        (manage.catalogError ?: manage.modelError)?.let {
+            StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true)
+            TextButton(onClick = { connection.refreshCatalog(sessionId) }, enabled = !running) { Text(stringResource(R.string.models_screen_reload_catalog)) }
+        }
         if (catalog == null) {
-            if (manage.catalogError == null) StatusMessage("Modelle werden geladen …", Modifier.padding(12.dp))
+            if (manage.catalogError == null) StatusMessage(stringResource(R.string.models_screen_loading_models), Modifier.padding(12.dp))
             return@Column
         }
         when (val current = view) {
@@ -297,14 +395,24 @@ internal fun CloudModelsScreen(
                         role = role,
                         catalog = catalog,
                         running = running,
-                        block = block,
+                        block = if (role.role == "uia") uiaBlockText else blockText,
                         onSave = { provider, model, effort ->
-                            val line = modelsSetLine(role.role, provider, model, effort)
-                            if (line != null) connection.runCommand(null, line) { if (it != null) view = CloudView.Overview }
+                            if (role.role == "uia") {
+                                connection.reviewUiaModel(source, catalog, provider, model)
+                            } else if (connection.state.value.currentCloudCatalog(source, catalog)) {
+                                val line = modelsSetLine(role.role, provider, model, effort)
+                                if (line != null) connection.runCommand(null, line) {
+                                    if (roleChangeApplied(it)) view = CloudView.Overview
+                                }
+                            }
                         },
                         onReset = {
-                            val line = modelsResetLine(role.role)
-                            if (line != null) connection.runCommand(null, line) { if (it != null) view = CloudView.Overview }
+                            if (role.role != "uia" && connection.state.value.currentCloudCatalog(source, catalog)) {
+                                val line = modelsResetLine(role.role)
+                                if (line != null) connection.runCommand(null, line) {
+                                    if (roleChangeApplied(it)) view = CloudView.Overview
+                                }
+                            }
                         },
                         onClose = { view = CloudView.Overview },
                     )
@@ -314,25 +422,25 @@ internal fun CloudModelsScreen(
                 state = state,
                 connection = connection,
                 running = running,
-                block = block,
+                block = blockText,
                 onClose = { view = CloudView.Overview },
             )
             CloudView.Overview -> Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (block != null) StatusMessage(block)
-                SectionTitle("Rollen")
-                if (catalog.roles.isEmpty()) StatusMessage("Keine Rollen vom Server.")
+                if (blockText != null) StatusMessage(blockText)
+                SectionTitle(stringResource(R.string.models_screen_roles))
+                if (catalog.roles.isEmpty()) StatusMessage(stringResource(R.string.models_screen_no_roles))
                 catalog.roles.forEach { role ->
                     RoleRow(role, onClick = { view = CloudView.Role(role.role) })
                 }
-                SectionTitle("Provider")
-                if (catalog.providers.isEmpty()) StatusMessage("Keine Provider eingerichtet.")
+                SectionTitle(stringResource(R.string.models_screen_provider))
+                if (catalog.providers.isEmpty()) StatusMessage(stringResource(R.string.models_screen_no_providers))
                 catalog.providers.forEach { provider ->
                     ProviderCard(
                         provider = provider,
-                        writeBlock = block,
+                        writeBlock = blockText,
                         running = running,
                         onToggle = { enable ->
                             providerToggleLine(provider.name, enable)?.let { connection.runCommand(null, it) }
@@ -342,20 +450,20 @@ internal fun CloudModelsScreen(
                     )
                 }
                 Button(enabled = block == null && !running, onClick = { view = CloudView.AddProvider }) {
-                    Text("Provider hinzufügen")
+                    Text(stringResource(R.string.models_screen_add_provider))
                 }
                 if (sessionId != null) {
-                    SectionTitle("Live-Modell")
-                    val live = if (catalog.liveProvider != null && catalog.liveModel != null) {
+                    SectionTitle(stringResource(R.string.models_screen_live_model))
+                    val live = if (manage.catalogSessionId == sessionId && catalog.liveProvider != null && catalog.liveModel != null) {
                         "${catalog.liveProvider}/${catalog.liveModel}"
                     } else {
-                        "unbekannt"
+                        stringResource(R.string.models_screen_unknown)
                     }
                     Text(live, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                 }
-                if (catalog.note.isNotBlank()) {
+                if (catalog.note.isNotBlank() || uiaBlock == null) {
                     Text(
-                        catalog.note,
+                        if (uiaBlock == null) stringResource(R.string.models_screen_uia_scope) else catalog.note,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -416,10 +524,10 @@ private fun ProviderCard(
                 }
                 Switch(checked = provider.enabled, enabled = canWrite, onCheckedChange = onToggle)
                 androidx.compose.foundation.layout.Box {
-                    TextButton(onClick = { menu = true }) { Text("Mehr") }
+                    TextButton(onClick = { menu = true }) { Text(stringResource(R.string.models_screen_more_menu)) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
-                            text = { Text("Modelle laden") },
+                            text = { Text(stringResource(R.string.models_screen_load_models)) },
                             enabled = canWrite,
                             onClick = {
                                 menu = false
@@ -427,7 +535,7 @@ private fun ProviderCard(
                             },
                         )
                         DropdownMenuItem(
-                            text = { Text("Entfernen") },
+                            text = { Text(stringResource(R.string.models_screen_remove)) },
                             enabled = canWrite,
                             onClick = {
                                 menu = false
@@ -441,10 +549,10 @@ private fun ProviderCard(
                 Text(provider.baseUrl, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
             }
             Text(
-                "Anmeldung: ${authLabel(provider.authKind, provider.authName, provider.hasSecret)}",
+                stringResource(R.string.models_screen_auth_line, authLabel(provider.authKind, provider.authName, provider.hasSecret).text()),
                 style = MaterialTheme.typography.bodySmall,
             )
-            Text("Modelle: ${provider.models.size}", style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.models_screen_model_count, provider.models.size), style = MaterialTheme.typography.bodySmall)
             if (writeBlock != null) {
                 Text(writeBlock, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -453,15 +561,15 @@ private fun ProviderCard(
     if (confirmRemove) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
-            title = { Text("Provider entfernen?") },
-            text = { Text("${provider.name} wird aus der Server-Konfiguration entfernt. Der Server verlangt danach eine Bestätigung.") },
+            title = { Text(stringResource(R.string.models_screen_remove_title)) },
+            text = { Text(stringResource(R.string.models_screen_remove_text, provider.name)) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmRemove = false
                     onRemove()
-                }) { Text("Entfernen") }
+                }) { Text(stringResource(R.string.models_screen_remove)) }
             },
-            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }
@@ -477,25 +585,29 @@ private fun RoleEditor(
     onReset: () -> Unit,
     onClose: () -> Unit,
 ) {
-    var provider by rememberSaveable(role.role) { mutableStateOf(role.provider) }
-    var model by rememberSaveable(role.role) { mutableStateOf(role.model) }
-    var effort by rememberSaveable(role.role) { mutableStateOf(role.effort) }
+    val uia = role.role == "uia"
+    var provider by remember(role, catalog) { mutableStateOf(role.provider) }
+    var model by remember(role, catalog) { mutableStateOf(role.model) }
+    var effort by remember(role, catalog) { mutableStateOf(role.effort) }
     val providers = catalog.providers.filter { it.enabled }
     val models = selectableModels(catalog.models, provider)
     val chosen = models.firstOrNull { it.id == model }
-    val canSave = block == null && !running && provider != null && chosen != null
+    val valid = if (uia) uiaModelLine(catalog, provider, model) != null
+        else providers.any { it.name == provider } && chosen != null
+    val canSave = block == null && !running && valid
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(role.label, style = MaterialTheme.typography.titleMedium)
-        Text("Aktuell: ${roleSummary(role)}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        Text(stringResource(R.string.models_screen_current, roleSummary(role)), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
         if (block != null) StatusMessage(block)
-        Text("Provider", style = MaterialTheme.typography.labelMedium)
+        Text(stringResource(R.string.models_screen_provider), style = MaterialTheme.typography.labelMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             providers.forEach { entry ->
                 FilterChip(
                     selected = provider == entry.name,
+                    enabled = !uia || !running,
                     onClick = {
                         if (provider != entry.name) {
                             provider = entry.name
@@ -506,29 +618,41 @@ private fun RoleEditor(
                 )
             }
         }
-        if (providers.isEmpty()) Text("Kein aktiver Provider.", style = MaterialTheme.typography.bodySmall)
+        if (providers.isEmpty()) Text(stringResource(R.string.models_screen_no_active_provider), style = MaterialTheme.typography.bodySmall)
         if (provider != null) {
-            Text("Modell", style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.models_screen_model), style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 models.forEach { entry ->
                     FilterChip(
                         selected = model == entry.id,
+                        enabled = !uia || !running,
                         onClick = { model = entry.id },
                         label = { Text(entry.name ?: entry.id) },
                     )
                 }
             }
-            if (models.isEmpty()) Text("Keine Modelle. Zuerst \"Modelle laden\".", style = MaterialTheme.typography.bodySmall)
+            if (models.isEmpty()) Text(stringResource(R.string.models_screen_no_models_catalog), style = MaterialTheme.typography.bodySmall)
             if (chosen != null && chosen.lifecycle != "active") {
                 Text(
-                    if (chosen.lifecycle == "unknown") "Lebenszyklus unbekannt" else "Hinweis: ${chosen.lifecycle.replace('_', ' ')}",
+                    if (chosen.lifecycle == "unknown") {
+                        stringResource(R.string.models_screen_lifecycle_unknown)
+                    } else {
+                        stringResource(R.string.models_screen_lifecycle_note, chosen.lifecycle.replace('_', ' '))
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.error,
                 )
             }
         }
-        if (role.role in ROLES_WITH_EFFORT) {
-            Text("Aufwand", style = MaterialTheme.typography.labelMedium)
+        if (uia) {
+            Text(stringResource(R.string.models_screen_uia_profile_note))
+            Text(stringResource(R.string.models_screen_uia_scope))
+            if (chosen != null) {
+                Text("${chosen.provider}/${chosen.id}", fontFamily = FontFamily.Monospace)
+                if (!valid) StatusMessage(stringResource(R.string.models_screen_unavailable), error = true)
+            }
+        } else if (role.role in ROLES_WITH_EFFORT) {
+            Text(stringResource(R.string.models_screen_effort), style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(selected = effort == null, onClick = { effort = null }, label = { Text("—") })
                 EFFORT_LEVELS.forEach { level ->
@@ -542,14 +666,14 @@ private fun RoleEditor(
                 onClick = {
                     val p = provider
                     val m = model
-                    if (p != null && m != null) onSave(p, m, effort?.takeIf { role.role in ROLES_WITH_EFFORT })
+                    if (p != null && m != null) onSave(p, m, effort?.takeIf { !uia && role.role in ROLES_WITH_EFFORT })
                 },
-            ) { Text("Speichern") }
-            OutlinedButton(enabled = block == null && !running, onClick = onReset) { Text("Zurücksetzen") }
-            TextButton(onClick = onClose) { Text("Zurück") }
+            ) { Text(if (uia) stringResource(R.string.models_screen_review_change) else stringResource(R.string.common_save)) }
+            if (!uia) OutlinedButton(enabled = block == null && !running, onClick = onReset) { Text(stringResource(R.string.models_screen_reset)) }
+            TextButton(onClick = onClose) { Text(stringResource(R.string.common_back)) }
         }
-        Text(
-            catalog.note.ifBlank { "Gilt ab nächster Session" },
+        if (!uia) Text(
+            catalog.note.ifBlank { stringResource(R.string.models_screen_next_session) },
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -560,13 +684,15 @@ private fun RoleEditor(
 // Provider anlegen
 // ---------------------------------------------------------------------------
 
+@Composable
 private fun knownAuthLabel(auth: ManageKnownAuth): String = when (auth) {
-    ManageKnownAuth.API_KEY -> "API-Schlüssel"
-    ManageKnownAuth.OAUTH -> "OAuth"
-    ManageKnownAuth.NONE -> "Keine"
+    ManageKnownAuth.API_KEY -> stringResource(R.string.models_screen_api_key)
+    ManageKnownAuth.OAUTH -> stringResource(R.string.models_screen_oauth)
+    ManageKnownAuth.NONE -> stringResource(R.string.models_screen_auth_none)
 }
 
-private fun headerLabel(header: String?): String = header ?: "Standard"
+@Composable
+private fun headerLabel(header: String?): String = header ?: stringResource(R.string.models_screen_default)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -582,8 +708,8 @@ private fun ProviderAddForm(
     LaunchedEffect(state.online, state.generation) { connection.refreshKnownProviders() }
     Column(Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = tab) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Bekannt") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Eigener") })
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(stringResource(R.string.models_screen_tab_known)) })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(stringResource(R.string.models_screen_tab_custom)) })
         }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
@@ -595,7 +721,7 @@ private fun ProviderAddForm(
             } else {
                 CustomProviderForm(running, block, connection, onClose)
             }
-            TextButton(onClick = onClose) { Text("Zurück") }
+            TextButton(onClick = onClose) { Text(stringResource(R.string.common_back)) }
         }
     }
 }
@@ -632,7 +758,7 @@ private fun KnownProviderForm(
     DisposableEffect(Unit) { onDispose { secret = "" } }
 
     knownError?.let { StatusMessage(it, error = true) }
-    if (known.isEmpty() && knownError == null) StatusMessage("Bekannte Provider werden geladen …")
+    if (known.isEmpty() && knownError == null) StatusMessage(stringResource(R.string.models_screen_loading_known))
     val entry = known.firstOrNull { it.id == selectedId }
     val auth = entry?.authKinds?.firstOrNull { it.name == authName } ?: entry?.authKinds?.firstOrNull { it != ManageKnownAuth.NONE }
     if (entry == null) {
@@ -653,15 +779,15 @@ private fun KnownProviderForm(
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(item.displayName, style = MaterialTheme.typography.titleSmall)
                     Text(item.baseUrl, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                    Text("Modelle: ${item.models.size}", style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.models_screen_model_count, item.models.size), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
         return
     }
     if (auth == null) {
-        StatusMessage("Dieser Provider bietet keine passende Anmeldeart.")
-        OutlinedButton(onClick = { selectedId = null }) { Text("Anderen wählen") }
+        StatusMessage(stringResource(R.string.models_screen_no_auth_kind))
+        OutlinedButton(onClick = { selectedId = null }) { Text(stringResource(R.string.models_screen_choose_other)) }
         return
     }
     val needsKey = auth == ManageKnownAuth.API_KEY || (auth == ManageKnownAuth.OAUTH && entry.oauthTokenPrefix != null)
@@ -674,7 +800,7 @@ private fun KnownProviderForm(
     SelectionContainer {
         Text(entry.baseUrl, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
     }
-    Text("Anmeldung", style = MaterialTheme.typography.labelMedium)
+    Text(stringResource(R.string.models_screen_sign_in), style = MaterialTheme.typography.labelMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         entry.authKinds.filter { it != ManageKnownAuth.NONE }.forEach { kind ->
             FilterChip(
@@ -693,36 +819,50 @@ private fun KnownProviderForm(
     OutlinedTextField(
         value = name,
         onValueChange = { name = it.replace("\n", "") },
-        label = { Text("Name") },
+        label = { Text(stringResource(R.string.models_screen_name)) },
         singleLine = true,
         isError = name.isNotEmpty() && providerNameProblem(name) != null,
         supportingText = {
-            Text(providerNameProblem(name).takeIf { name.isNotEmpty() } ?: if (nameTaken) "existiert schon – anderen Namen wählen" else "")
+            Text(
+                providerNameProblem(name)?.takeIf { name.isNotEmpty() }?.let { stringResource(it) }
+                    ?: if (nameTaken) stringResource(R.string.models_screen_name_taken) else "",
+            )
         },
         modifier = Modifier.fillMaxWidth(),
     )
     if (needsKey) {
-        SecretField(if (prefix != null) "Setup-Token (beginnt mit $prefix)" else "API-Schlüssel", secret) { secret = it }
+        val secretLabel = if (prefix != null) {
+            stringResource(R.string.models_screen_setup_token, prefix)
+        } else {
+            stringResource(R.string.models_screen_api_key)
+        }
+        SecretField(secretLabel, secret) { secret = it }
         OutlinedTextField(
             value = keyName,
             onValueChange = { keyName = it.replace("\n", "") },
-            label = { Text("Schlüsselname") },
+            label = { Text(stringResource(R.string.models_screen_key_name)) },
             singleLine = true,
             isError = keyName.isNotEmpty() && secretNameProblem(keyName) != null,
-            supportingText = { Text(secretNameProblem(keyName).takeIf { keyName.isNotEmpty() } ?: "") },
+            supportingText = {
+                Text(secretNameProblem(keyName)?.takeIf { keyName.isNotEmpty() }?.let { stringResource(it) } ?: "")
+            },
             modifier = Modifier.fillMaxWidth(),
         )
         Text(
-            "Der Schlüssel wird nur an den Server gesendet und nie angezeigt.",
+            stringResource(R.string.models_screen_key_privacy),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     } else {
-        Text("Nutzt das am Server verknüpfte Konto.", style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.models_screen_linked_account), style = MaterialTheme.typography.bodySmall)
     }
     val prefixOk = prefix == null || secret.startsWith(prefix)
     if (needsKey && prefix != null && secret.isNotEmpty() && !prefixOk) {
-        Text("Das Token beginnt nicht mit $prefix.", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+        Text(
+            stringResource(R.string.models_screen_token_prefix, prefix),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
     }
     val request = ProviderAddRequest(
         known = true, catalogId = entry.id, auth = auth, name = name, keyName = keyName,
@@ -744,8 +884,8 @@ private fun KnownProviderForm(
                 }
                 secret = ""
             },
-        ) { Text("Anlegen") }
-        OutlinedButton(onClick = { selectedId = null; secret = "" }) { Text("Anderen wählen") }
+        ) { Text(stringResource(R.string.models_screen_create)) }
+        OutlinedButton(onClick = { selectedId = null; secret = "" }) { Text(stringResource(R.string.models_screen_choose_other)) }
     }
 }
 
@@ -775,13 +915,15 @@ private fun CustomProviderForm(
             name = it.replace("\n", "")
             if (same) keyName = name
         },
-        label = { Text("Name") },
+        label = { Text(stringResource(R.string.models_screen_name)) },
         singleLine = true,
         isError = name.isNotEmpty() && providerNameProblem(name) != null,
-        supportingText = { Text(providerNameProblem(name).takeIf { name.isNotEmpty() } ?: "") },
+        supportingText = {
+            Text(providerNameProblem(name)?.takeIf { name.isNotEmpty() }?.let { stringResource(it) } ?: "")
+        },
         modifier = Modifier.fillMaxWidth(),
     )
-    Text("API", style = MaterialTheme.typography.labelMedium)
+    Text(stringResource(R.string.models_screen_api), style = MaterialTheme.typography.labelMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         CUSTOM_APIS.forEach { option ->
             FilterChip(selected = api == option, onClick = { api = option }, label = { Text(option) })
@@ -791,18 +933,20 @@ private fun CustomProviderForm(
     OutlinedTextField(
         value = baseUrl,
         onValueChange = { baseUrl = it.replace("\n", "").trim() },
-        label = { Text("Basis-URL") },
+        label = { Text(stringResource(R.string.models_screen_base_url)) },
         singleLine = true,
         isError = baseUrl.length > 8 && urlProblem != null,
-        supportingText = { Text(urlProblem.takeIf { baseUrl.length > 8 } ?: "nur https, keine lokale Adresse") },
+        supportingText = {
+            Text(urlProblem?.takeIf { baseUrl.length > 8 }?.let { stringResource(it) } ?: stringResource(R.string.models_screen_url_hint))
+        },
         modifier = Modifier.fillMaxWidth(),
     )
-    Text("Anmeldung", style = MaterialTheme.typography.labelMedium)
+    Text(stringResource(R.string.models_screen_sign_in), style = MaterialTheme.typography.labelMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FilterChip(selected = withKey, onClick = { withKey = true }, label = { Text("API-Schlüssel") })
-        FilterChip(selected = !withKey, onClick = { withKey = false; secret = "" }, label = { Text("Keine") })
+        FilterChip(selected = withKey, onClick = { withKey = true }, label = { Text(stringResource(R.string.models_screen_api_key)) })
+        FilterChip(selected = !withKey, onClick = { withKey = false; secret = "" }, label = { Text(stringResource(R.string.models_screen_auth_none)) })
     }
-    Text("Header", style = MaterialTheme.typography.labelMedium)
+    Text(stringResource(R.string.models_screen_header), style = MaterialTheme.typography.labelMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         FilterChip(selected = header == null, onClick = { header = null }, label = { Text(headerLabel(null)) })
         AUTH_HEADERS.forEach { option ->
@@ -810,14 +954,16 @@ private fun CustomProviderForm(
         }
     }
     if (withKey) {
-        SecretField("API-Schlüssel", secret) { secret = it }
+        SecretField(stringResource(R.string.models_screen_api_key), secret) { secret = it }
         OutlinedTextField(
             value = keyName,
             onValueChange = { keyName = it.replace("\n", "") },
-            label = { Text("Schlüsselname") },
+            label = { Text(stringResource(R.string.models_screen_key_name)) },
             singleLine = true,
             isError = keyName.isNotEmpty() && secretNameProblem(keyName) != null,
-            supportingText = { Text(secretNameProblem(keyName).takeIf { keyName.isNotEmpty() } ?: "") },
+            supportingText = {
+                Text(secretNameProblem(keyName)?.takeIf { keyName.isNotEmpty() }?.let { stringResource(it) } ?: "")
+            },
             modifier = Modifier.fillMaxWidth(),
         )
     }
@@ -829,25 +975,25 @@ private fun CustomProviderForm(
     val valid = providerAddLine(request, if (withKey) "0" else null) != null &&
         (!withKey || (secret.isNotEmpty() && secretNameProblem(keyName) == null))
     error?.let { StatusMessage(it, error = true) }
-    Button(enabled = valid && block == null && !running, onClick = { confirm = true }) { Text("Anlegen") }
+    Button(enabled = valid && block == null && !running, onClick = { confirm = true }) { Text(stringResource(R.string.models_screen_create)) }
 
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("Eigenen Provider anlegen?") },
+            title = { Text(stringResource(R.string.models_screen_custom_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Der Server sendet Anfragen an diese Adresse:")
+                    Text(stringResource(R.string.models_screen_custom_sends))
                     SelectionContainer {
                         Text(baseUrl, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                     }
                     if (withKey) {
-                        Text("Schlüsselname:")
+                        Text(stringResource(R.string.models_screen_key_name_label))
                         SelectionContainer {
                             Text(keyName, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                         }
                     } else {
-                        Text("Ohne Anmeldung.")
+                        Text(stringResource(R.string.models_screen_no_sign_in))
                     }
                 }
             },
@@ -861,9 +1007,9 @@ private fun CustomProviderForm(
                         if (problem == null) onClose() else error = problem
                     }
                     secret = ""
-                }) { Text("Weiter") }
+                }) { Text(stringResource(R.string.models_screen_continue)) }
             },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Abbrechen") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }

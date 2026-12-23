@@ -11,7 +11,7 @@ use common::{TestError, TestResult, ctx};
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_registry_defaults::embedded_agents::builtin_agent_definitions;
 use harw_registry_defaults::profile::{RegistryProfile, role_names};
-use harw_registry_defaults::{AgentRoster, RosterSource};
+use harw_registry_defaults::{AgentOrigin, AgentRoster, RosterSource};
 
 /// Schreibt alle mitgelieferten `agents/`-Dateien in ein Temp-Home und baut
 /// daraus den Roster.
@@ -56,6 +56,7 @@ fn every_bundled_definition_becomes_a_spawnable_custom_agent() -> TestResult {
             matches!(entry.source, RosterSource::Custom { .. }),
             "{name} ist benutzerdefiniert"
         );
+        assert_eq!(entry.origin, AgentOrigin::Bundled, "{name}");
         assert!(
             matches!(
                 entry.role,
@@ -213,6 +214,122 @@ fn intel_web_researcher_is_a_network_research_worker_the_game_master_can_delegat
         assert!(
             !harw_registry_defaults::role_may_use_open_web(seat),
             "{seat}"
+        );
+    }
+    Ok(())
+}
+
+/// Der eingebaute Game Master nennt seine vier Sitze als Delegationsziele
+/// (der Runner startet sie mit ihm als Elternteil) und verbietet zugleich
+/// ihre Übergabewerkzeuge, damit sein Modell sie nie sieht.
+#[test]
+fn the_game_master_declares_its_seats_and_hides_them_from_its_model() -> TestResult {
+    let (_home, roster, _names) = bundled_roster()?;
+    let master = roster
+        .definitions()
+        .get(role_names::MATRIX_GAME_MASTER)
+        .ok_or(TestError::Missing("matrix-game-master"))?;
+    let targets = master
+        .spawn_contract()
+        .delegation_targets()
+        .ok_or(TestError::Missing("[delegation].targets des Game Masters"))?;
+    let forbidden = master.tool_surface().forbidden();
+    for seat in role_names::MATRIX_ROLES {
+        assert!(targets.iter().any(|target| target == seat), "{seat}");
+        let transfer = format!("transfer_to_{seat}");
+        assert!(forbidden.contains(&transfer), "{transfer}");
+    }
+    Ok(())
+}
+
+/// Ein eigener Orchestrator `name` mit der Rolle `role`, der mehr Werkzeuge
+/// verlangt, als seine Basis hergibt.
+fn release_orchestrator(name: &str, role: &str) -> String {
+    format!(
+        r#"schema = "harwness.agent/v1"
+id = "user.agent.{name}@1"
+version = "1.0.0"
+role = "{role}"
+specialization = "{name}"
+
+[tools]
+admitted = ["fs.read", "delegate_wave", "fs.write", "shell.exec"]
+
+[selection]
+task_kinds = ["release"]
+
+[spawn]
+max_depth = 9
+"#
+    )
+}
+
+/// Eigene Orchestratoren beider Rollen werden mit Herkunft `Owner`
+/// aufgenommen und bleiben unter ihrer Basis; eine Repository-Definition mit
+/// derselben Auftragsart gilt als `Project`.
+#[test]
+fn own_orchestrators_are_owner_entries_below_their_base() -> TestResult {
+    let home = tempfile::tempdir().map_err(ctx("home"))?;
+    let repo = tempfile::tempdir().map_err(ctx("repo"))?;
+    for (layer, name, role) in [
+        (home.path(), "own-root", "root-orchestrator"),
+        (home.path(), "own-lead", "child-orchestrator"),
+        (repo.path(), "repo-lead", "child-orchestrator"),
+    ] {
+        let dir = layer.join("agents").join(name);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("definition.toml"),
+            release_orchestrator(name, role),
+        )?;
+    }
+    let config =
+        harw_config::discover_config(&[home.path().to_path_buf(), repo.path().to_path_buf()])
+            .map_err(ctx("Discovery von Home und Repo"))?;
+    let agents =
+        harw_registry_defaults::ConfigAgents::from_config(&config).map_err(ctx("Agenten senken"))?;
+    let builtin = builtin_agent_definitions(&HashMap::new()).map_err(ctx("eingebaute Rollen"))?;
+    let roster = AgentRoster::from_config(&builtin, &agents).map_err(ctx("Roster"))?;
+
+    for (name, role, base_role, origin) in [
+        (
+            "own-root",
+            AgentRoleId::RootOrchestrator,
+            role_names::ROOT_ORCHESTRATOR,
+            AgentOrigin::Owner,
+        ),
+        (
+            "own-lead",
+            AgentRoleId::ChildOrchestrator,
+            role_names::ANALYSIS_ORCHESTRATOR,
+            AgentOrigin::Owner,
+        ),
+        (
+            "repo-lead",
+            AgentRoleId::ChildOrchestrator,
+            role_names::ANALYSIS_ORCHESTRATOR,
+            AgentOrigin::Project,
+        ),
+    ] {
+        let entry = roster
+            .entry(name)
+            .ok_or_else(|| TestError::Unexpected(format!("{name} fehlt im Roster")))?;
+        assert_eq!(entry.role, role, "{name}");
+        assert_eq!(entry.base_role, base_role, "{name}");
+        assert_eq!(entry.origin, origin, "{name}");
+        assert_eq!(entry.task_kinds, ["release"], "{name}");
+        assert!(entry.read_only, "{name}");
+        assert!(
+            entry.tools.iter().any(|tool| tool == "delegate_wave"),
+            "{name}"
+        );
+        for tool in ["fs.write", "shell.exec"] {
+            assert!(!entry.tools.iter().any(|own| own == tool), "{name}: {tool}");
+        }
+        assert!(
+            entry.max_depth.is_some_and(|depth| depth < 9),
+            "{name}: {:?}",
+            entry.max_depth
         );
     }
     Ok(())

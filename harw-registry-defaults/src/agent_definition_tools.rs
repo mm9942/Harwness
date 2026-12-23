@@ -10,11 +10,11 @@
 //! eigenständigen [`UiaSelfDocumentToolProvider`] für `uia_self.update_document`
 //! (ein siebtes Werkzeug, aber ein eigener Provider mit eigener
 //! Rollen-Gating-Logik, kein siebtes `AgentDefinitionToolProvider`-Werkzeug):
-//! - `agents.validate {toml}`: parst + senkt eine Agentendefinition über
-//!   dieselbe Pipeline wie
-//!   [`crate::embedded_agents::builtin_agent_definitions`] (`parse_toml →
-//!   resolve_definition → lower`) und meldet Fehler, ohne etwas zu schreiben.
-//!   Rein lesend, **immer** registriert.
+//! - `agents.validate {toml}`: parst, löst auf und senkt eine
+//!   Agentendefinition über dieselbe Strecke wie das Laden der Konfiguration
+//!   ([`crate::config_agents::lower_candidate`]) und meldet Fehler, ohne etwas
+//!   zu schreiben. Liest keine Dateien: ob `instructions_file` existiert,
+//!   prüfen erst die schreibenden Werkzeuge. **Immer** registriert.
 //! - `agents.list_proposals {}`: listet alle Vorschläge unter
 //!   `<profile_agents_dir>/.proposals/`, markiert abgelaufene mit
 //!   `expired: true`. Rein lesend, **immer** registriert.
@@ -69,6 +69,12 @@
 //! auftragsgebundener `scope = "run"`-Vorschlag mit **beiden** leeren Deltas
 //! bekommt `"none"` und wird sofort geschrieben (kein Vorschlag).
 //!
+//! Beide Deltas umfassen auch, was ein Orchestrator nur weitergibt
+//! (`[delegation].pass_on_tools`) und welche Child-Orchestratoren er starten
+//! darf: eine Definition, die allein dort mehr verlangt, braucht dieselbe
+//! Prüfung wie eine mit zusätzlichen eigenen Werkzeugen. Jede Ablehnung nennt
+//! die betroffenen Felder zusätzlich im Klartext ([`RightsDelta::describe`]).
+//!
 //! # `user_confirmed` und die Freigabe-Kette
 //! `agents.commit_proposal` verlangt bei `review_level = "user_required"`
 //! `user_confirmed = true`. Dieses Feld ist **kein** Ersatz für die
@@ -82,6 +88,13 @@
 //! Dieser Datei fehlt jede Möglichkeit, eine echte Nutzerbestätigung von
 //! einer Modellbehauptung zu unterscheiden — sie verlässt sich strukturell
 //! auf die Freigabekette, genau wie `fs.write`.
+//!
+//! # Projektgedächtnis
+//! Mit [`ToolMemory`] ([`AgentDefinitionToolProvider::with_project_memory`],
+//! [`UiaSelfDocumentToolProvider::with_project_memory`]) lehnt in einem
+//! isolierten Projekt jedes schreibende Werkzeug dieser Datei außer
+//! `agents.build` ab, bevor es eine Datei liest oder schreibt; dasselbe gilt für
+//! eine Sitzung, die aus einem freigegebenen isolierten Projekt gelesen hat.
 //!
 //! # Schlüsseltypen
 //! - [`AgentDefinitionToolProvider`]
@@ -102,13 +115,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use harw_agent_dsl::layers::DefinitionLayer;
+use harw_agent_dsl::ExecutableAgentIr;
+use harw_agent_dsl::ir_v2::ANY_CHILD_ORCHESTRATOR;
+use harw_agent_dsl::lower_v2::{FsInstructionsLoader, InstructionsLoader, validate_relative_file};
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::raw::RawAgentDefinition;
-use harw_agent_dsl::resolve::resolve_definition;
 use harw_agent_dsl::roles::AgentRoleId;
-use harw_agent_dsl::{ExecutableAgentIr, lower};
 use harw_authority::PermissionSet;
+use harw_config::ConfigError;
 use harw_extension_api::contributors::ToolProvider;
 use harw_extension_api::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
@@ -118,7 +132,8 @@ use harw_tools::args::parse_args;
 use harw_tools::{AdditionalProperties, FunctionToolSpec, JsonSchema, JsonSchemaType};
 use serde::Deserialize;
 
-use crate::embedded_agents::builtin_agent_toml;
+use crate::config_agents::lower_candidate;
+use crate::memory_tools::ToolMemory;
 
 /// Zähler für eindeutige Temp-/Vorschlags-Namen innerhalb eines Prozesses
 /// (mehrere gleichzeitige Aufrufe dürfen sich nie denselben Pfad teilen).
@@ -223,9 +238,15 @@ pub struct DefinitionAuthorCeiling {
     /// (`"low"`/`"medium"`/`"high"`, wie in `[spawn.budget].effort_cap`).
     /// `None` ist die niedrigste Stufe — dieselbe „keine Aussage = kein
     /// Anspruch"-Semantik wie bei einer leeren `tools`-Menge oder
-    /// `budget_tokens = 0`, damit alle fünf Felder monoton denselben Nullwert
+    /// `budget_tokens = 0`, damit alle Felder monoton denselben Nullwert
     /// tragen.
     pub effort_cap: Option<String>,
+    /// Werkzeuge, die nur an Kinder weitergegeben werden dürfen
+    /// (`[delegation].pass_on_tools`); die eigenen stehen in [`Self::tools`].
+    pub pass_on_tools: BTreeSet<String>,
+    /// Startbare Child-Orchestratoren; [`ANY_CHILD_ORCHESTRATOR`] (`"*"`)
+    /// steht für jeden.
+    pub child_orchestrators: BTreeSet<String>,
 }
 
 /// Der Provider für die Bauplan-Werkzeuge der Rolle `agent-steward`.
@@ -237,8 +258,9 @@ pub struct DefinitionAuthorCeiling {
 /// immer — einen Vorschlag unter `profile_agents_dir/.proposals/<id>/` ab.
 ///
 /// # Concurrency
-/// `Send + Sync`; hält nur zwei `PathBuf`s, den Modus und die optionale
-/// Decke, kein veränderlicher Zustand.
+/// `Send + Sync`; hält nur zwei `PathBuf`s, den Modus, die optionale Decke
+/// und das Projektgedächtnis der Sitzung, keinen eigenen veränderlichen
+/// Zustand.
 pub struct AgentDefinitionToolProvider {
     /// Zielverzeichnis für `scope = "project"` und für `scope = "run"`
     /// (relativ dazu: `../state/runs/<run_id>/agents/`). `None`, wenn kein
@@ -254,6 +276,8 @@ pub struct AgentDefinitionToolProvider {
     /// Die Urheber-Decke; `None` ⇒ fail-closed (nur `agents.validate` und
     /// `agents.list_proposals`).
     ceiling: Option<DefinitionAuthorCeiling>,
+    /// Das Projektgedächtnis der Sitzung; siehe [`EditGuard`].
+    memory: Option<ToolMemory>,
 }
 
 impl AgentDefinitionToolProvider {
@@ -284,12 +308,76 @@ impl AgentDefinitionToolProvider {
             profile_agents_dir,
             mode,
             ceiling,
+            memory: None,
         }
+    }
+
+    /// Bindet das Projektgedächtnis der Sitzung an die schreibenden Werkzeuge:
+    /// in einem isolierten Projekt lehnen sie ab. `None` ⇒ wie ohne
+    /// Projektgedächtnis.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
+    }
+}
+
+/// Stellt einem schreibenden Werkzeug die Prüfung des Projektgedächtnisses
+/// voran. Agenten, UIA-Dateien und USER.md gehören dem Profil und wirken in
+/// jedem Projekt; ein isoliertes Projekt gäbe dort sein Wissen weiter.
+struct EditGuard {
+    tool: &'static str,
+    memory: ToolMemory,
+    inner: std::sync::Arc<dyn ToolExecutor>,
+}
+
+impl EditGuard {
+    /// `inner` unverändert ohne Projektgedächtnis, sonst mit der Prüfung davor.
+    fn wrap(
+        memory: Option<&ToolMemory>,
+        tool: &'static str,
+        inner: std::sync::Arc<dyn ToolExecutor>,
+    ) -> std::sync::Arc<dyn ToolExecutor> {
+        match memory {
+            Some(memory) => std::sync::Arc::new(Self {
+                tool,
+                memory: memory.clone(),
+                inner,
+            }),
+            None => inner,
+        }
+    }
+
+    fn check(&self, session: &str) -> Result<(), String> {
+        self.memory.check_write()?;
+        if self.memory.is_isolated() {
+            return Err(
+                "in einem Projekt mit eigenem Gedächtnis werden Agenten, UIA-Dateien und USER.md \
+                 nicht geändert; das geht in einem gewöhnlichen Projekt"
+                    .to_owned(),
+            );
+        }
+        self.memory.refuse_after_released_read(session)
+    }
+}
+
+impl ToolExecutor for EditGuard {
+    fn execute<'a>(
+        &'a self,
+        context: &'a ToolExecutionContext,
+        call: &'a ToolCall,
+    ) -> ToolExecutorFuture<'a> {
+        Box::pin(async move {
+            match self.check(context.session_id().as_str()) {
+                Ok(()) => self.inner.execute(context, call).await,
+                Err(reason) => Ok(ToolOutput::error(format!("{}: {reason}", self.tool))),
+            }
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
-// Validierungs-Pipeline (dieselbe wie embedded_agents: parse_toml → resolve → lower)
+// Validierungs-Pipeline (dieselbe wie beim Laden: `config_agents`)
 // ---------------------------------------------------------------------------
 
 /// Ergebnis von [`validate_definition_toml`]: entweder eine erfolgreich
@@ -308,52 +396,52 @@ enum Validated {
     Err(Vec<String>),
 }
 
-/// Validiert eine Agentendefinition über dieselbe Pipeline wie
-/// [`crate::embedded_agents::builtin_agent_definitions`]: `parse_toml` →
-/// `resolve_definition` (über den eingebetteten Rollen als Basis-Schichten,
-/// damit `extends`/Mixins gegen eingebaute Rollen wie `worker-base` auflösen)
-/// → `lower`.
+/// Ein Loader, der nie liest: er prüft nur, ob der Dateiname gültig wäre, und
+/// liefert dann leeren Text. Für [`validate_definition_toml`] ohne Zielpfad.
+struct UncheckedInstructions;
+
+impl InstructionsLoader for UncheckedInstructions {
+    fn load(&self, _agent_dir: &Path, file: &str) -> Result<Option<String>, String> {
+        validate_relative_file(file)?;
+        Ok(Some(String::new()))
+    }
+}
+
+/// Validiert eine Agentendefinition über dieselbe Strecke, die sie nach dem
+/// Schreiben laden würde ([`lower_candidate`]): was dort scheitert, wird hier
+/// schon abgelehnt — auch unbekannte Kontextprogramme, unbekannte Tabellen
+/// und eine fehlende Instruktionsdatei.
 ///
 /// # Description
-/// Die zu validierende Definition selbst wird als [`DefinitionLayer::Project`]
-/// eingehängt — die höchste Schicht unterhalb von `RunLocal` — damit sie jede
-/// eingebettete Basis überschreiben, aber nie mit ihr kollidieren kann.
+/// Aufgelöst wird nur über den eingebauten Definitionen und
+/// Kontextprogrammen. `extends` auf eine eigene Definition und ein eigenes
+/// `[context] program` werden deshalb abgelehnt (fail-closed), auch wenn das
+/// Laden sie fände.
 ///
 /// # Arguments
 /// - `toml_source` (`&str`): der zu validierende TOML-Quelltext.
+/// - `target` (`Option<&Path>`): der spätere Ort der `definition.toml`. Neben
+///   ihm wird die Instruktionsdatei gelesen. `None` ⇒ es wird **keine** Datei
+///   gelesen, nur der Dateiname geprüft.
 ///
 /// # Returns
 /// [`Validated::Ok`] mit roher und gesenkter Form bei Erfolg, sonst
 /// [`Validated::Err`] mit mindestens einem Fehlertext.
-fn validate_definition_toml(toml_source: &str) -> Validated {
-    let raw = match parse_toml(toml_source) {
-        Ok(raw) => raw,
-        Err(error) => return Validated::Err(vec![format!("TOML: {error}")]),
+fn validate_definition_toml(toml_source: &str, target: Option<&Path>) -> Validated {
+    let lowered = match target {
+        Some(path) => lower_candidate(toml_source, path, &FsInstructionsLoader::new()),
+        None => lower_candidate(
+            toml_source,
+            Path::new("definition.toml"),
+            &UncheckedInstructions,
+        ),
     };
-
-    let mut layers: Vec<(DefinitionLayer, RawAgentDefinition)> = Vec::new();
-    for (name, source) in builtin_agent_toml() {
-        match parse_toml(source) {
-            Ok(base_raw) => layers.push((DefinitionLayer::BuiltIn, base_raw)),
-            Err(error) => {
-                return Validated::Err(vec![format!(
-                    "interner Fehler: eingebettete Basis '{name}' ist defekt: {error}"
-                )]);
-            }
-        }
-    }
-    let target_id = raw.id.clone();
-    layers.push((DefinitionLayer::Project, raw.clone()));
-
-    let resolved = match resolve_definition(&target_id, &layers, now()) {
-        Ok(resolved) => resolved,
-        Err(error) => return Validated::Err(vec![error.to_string()]),
-    };
-    match lower(&resolved) {
-        Ok(ir) => Validated::Ok {
+    match lowered {
+        Ok((raw, ir)) => Validated::Ok {
             raw: Box::new(raw),
-            ir: Box::new(ir),
+            ir: Box::new(ExecutableAgentIr::from(&ir)),
         },
+        Err(ConfigError::Invalid(message)) => Validated::Err(vec![message]),
         Err(error) => Validated::Err(vec![error.to_string()]),
     }
 }
@@ -374,7 +462,8 @@ fn is_valid_slug(candidate: &str) -> bool {
 /// Ein Rechte-Delta: was ein Kandidat über eine Referenz (Decke oder
 /// Basisrolle) hinaus beansprucht. Format wie im Contract vorgegeben:
 /// `{added_tools[], added_permissions[], depth_increase, budget_increase,
-/// effort_increase}`.
+/// effort_increase}`, dazu `added_pass_on_tools[]` und
+/// `added_child_orchestrators[]`.
 #[derive(Debug, Clone, Default)]
 struct RightsDelta {
     added_tools: Vec<String>,
@@ -382,16 +471,23 @@ struct RightsDelta {
     depth_increase: Option<u32>,
     budget_increase: Option<u64>,
     effort_increase: Option<String>,
+    /// Weitergabe-Werkzeuge, die die Referenz weder selbst hat noch
+    /// weitergeben darf.
+    added_pass_on_tools: Vec<String>,
+    /// Child-Orchestratoren, die die Referenz nicht starten darf.
+    added_child_orchestrators: Vec<String>,
 }
 
 impl RightsDelta {
-    /// `true`, wenn keines der fünf Felder eine Überschreitung meldet.
+    /// `true`, wenn keines der Felder eine Überschreitung meldet.
     fn is_empty(&self) -> bool {
         self.added_tools.is_empty()
             && self.added_permissions.is_empty()
             && self.depth_increase.is_none()
             && self.budget_increase.is_none()
             && self.effort_increase.is_none()
+            && self.added_pass_on_tools.is_empty()
+            && self.added_child_orchestrators.is_empty()
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -401,7 +497,45 @@ impl RightsDelta {
             "depth_increase": self.depth_increase,
             "budget_increase": self.budget_increase,
             "effort_increase": self.effort_increase,
+            "added_pass_on_tools": self.added_pass_on_tools,
+            "added_child_orchestrators": self.added_child_orchestrators,
         })
+    }
+
+    /// Jedes nicht leere Feld als `name: wert`, mit `; ` getrennt — dieselben
+    /// Namen wie in [`Self::to_json`]. Leer bei leerem Delta.
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (field, values) in [
+            ("added_tools", &self.added_tools),
+            ("added_permissions", &self.added_permissions),
+            ("added_pass_on_tools", &self.added_pass_on_tools),
+            ("added_child_orchestrators", &self.added_child_orchestrators),
+        ] {
+            if !values.is_empty() {
+                parts.push(format!("{field}: {}", values.join(", ")));
+            }
+        }
+        if let Some(depth) = self.depth_increase {
+            parts.push(format!("depth_increase: {depth}"));
+        }
+        if let Some(budget) = self.budget_increase {
+            parts.push(format!("budget_increase: {budget}"));
+        }
+        if let Some(effort) = &self.effort_increase {
+            parts.push(format!("effort_increase: {effort}"));
+        }
+        parts.join("; ")
+    }
+
+    /// Die `errors`-Liste einer Ablehnung: zuerst `message` unverändert, dann
+    /// der Klartext des Deltas, falls es eines gibt.
+    fn errors_with(&self, message: &str) -> Vec<String> {
+        let mut errors = vec![message.to_owned()];
+        if !self.is_empty() {
+            errors.push(self.describe());
+        }
+        errors
     }
 }
 
@@ -424,6 +558,11 @@ fn effort_rank(label: Option<&str>) -> (i32, Option<String>) {
 /// ([`DefinitionAuthorCeiling`]) tragen — daher dient dieser Typ sowohl als
 /// öffentliche Urheber-Decke als auch intern als Rückgabe von
 /// [`claimed_rights_of`]/[`base_role_rights_of`].
+///
+/// Eigene Werkzeuge werden nur mit den eigenen der Referenz verglichen: was
+/// eine Referenz bloß weitergeben darf, darf ein Kandidat nicht selbst
+/// führen. Umgekehrt darf er weitergeben, was die Referenz selbst hat oder
+/// weitergeben darf.
 fn compute_rights_delta(
     claimed: &DefinitionAuthorCeiling,
     limit: &DefinitionAuthorCeiling,
@@ -451,20 +590,41 @@ fn compute_rights_delta(
         None
     };
 
+    let added_pass_on_tools: Vec<String> = claimed
+        .pass_on_tools
+        .iter()
+        .filter(|tool| !limit.tools.contains(*tool) && !limit.pass_on_tools.contains(*tool))
+        .cloned()
+        .collect();
+    let added_child_orchestrators: Vec<String> =
+        if limit.child_orchestrators.contains(ANY_CHILD_ORCHESTRATOR) {
+            Vec::new()
+        } else {
+            claimed
+                .child_orchestrators
+                .difference(&limit.child_orchestrators)
+                .cloned()
+                .collect()
+        };
+
     RightsDelta {
         added_tools,
         added_permissions,
         depth_increase,
         budget_increase,
         effort_increase,
+        added_pass_on_tools,
+        added_child_orchestrators,
     }
 }
 
 /// Ermittelt die von einer gesenkten Definition beanspruchten Rechte:
 /// `[tools].admitted` als Werkzeugmenge, deren Rechte über
 /// [`crate::tool_permission`], `[spawn].max_depth` (0, wenn nicht gesetzt),
-/// `[spawn.budget].max_tokens` (0, wenn nicht gesetzt) und
-/// `[spawn.budget].effort_cap`.
+/// `[spawn.budget].max_tokens` (0, wenn nicht gesetzt),
+/// `[spawn.budget].effort_cap`, `[delegation].pass_on_tools` und
+/// `[spawn].child_orchestrators`. Nennt eine UIA keine Child-Orchestratoren,
+/// gilt für sie zur Laufzeit jeder; das zählt hier als Anspruch auf `"*"`.
 fn claimed_rights_of(ir: &ExecutableAgentIr) -> DefinitionAuthorCeiling {
     let tools: BTreeSet<String> = ir.tool_surface().admitted().iter().cloned().collect();
     let permissions =
@@ -473,6 +633,13 @@ fn claimed_rights_of(ir: &ExecutableAgentIr) -> DefinitionAuthorCeiling {
     let budget = ir.spawn_contract().budget();
     let budget_tokens = budget.and_then(|b| b.max_tokens()).unwrap_or(0);
     let effort_cap = budget.and_then(|b| b.effort_cap()).map(str::to_owned);
+    let spawn = ir.spawn_contract();
+    let pass_on_tools: BTreeSet<String> = spawn.pass_on_tools().iter().cloned().collect();
+    let mut child_orchestrators: BTreeSet<String> =
+        spawn.child_orchestrators().iter().cloned().collect();
+    if ir.role() == AgentRoleId::UserInterface && !spawn.child_orchestrators_stated() {
+        child_orchestrators.insert(ANY_CHILD_ORCHESTRATOR.to_owned());
+    }
     DefinitionAuthorCeiling {
         role: ir.role(),
         tools,
@@ -480,6 +647,8 @@ fn claimed_rights_of(ir: &ExecutableAgentIr) -> DefinitionAuthorCeiling {
         max_depth,
         budget_tokens,
         effort_cap,
+        pass_on_tools,
+        child_orchestrators,
     }
 }
 
@@ -494,9 +663,10 @@ fn claimed_rights_of(ir: &ExecutableAgentIr) -> DefinitionAuthorCeiling {
 /// 2. Sonst, falls [`crate::profile_for_role`] für diesen Namen ein
 ///    Registry-Profil kennt, gilt dessen Werkzeugmenge und
 ///    `required_permissions()`; Tiefe/Budget/Effort sind für ein Profil
-///    nicht definiert und bleiben bei `0`/`None` (jeder Anspruch des
-///    Kandidaten in diesen drei Feldern zählt dann als Überschreitung —
-///    bewusst konservativ, siehe Bericht).
+///    nicht definiert und bleiben bei `0`/`None`, Weitergabe und
+///    Child-Orchestratoren leer (jeder Anspruch des Kandidaten in diesen
+///    Feldern zählt dann als Überschreitung — bewusst konservativ, siehe
+///    Bericht).
 /// 3. Ist beides unbekannt (ein neuer, freihändig benannter Agent), hat die
 ///    Basisrolle keine Rechte — jeder Anspruch des Kandidaten ist ein Delta.
 ///    Das ist beabsichtigt: ein völlig neuer Rollenname bekommt ohne
@@ -521,6 +691,8 @@ fn base_role_rights_of(definition_name: &str, role: AgentRoleId) -> DefinitionAu
             max_depth: 0,
             budget_tokens: 0,
             effort_cap: None,
+            pass_on_tools: BTreeSet::new(),
+            child_orchestrators: BTreeSet::new(),
         };
     }
     DefinitionAuthorCeiling {
@@ -530,6 +702,8 @@ fn base_role_rights_of(definition_name: &str, role: AgentRoleId) -> DefinitionAu
         max_depth: 0,
         budget_tokens: 0,
         effort_cap: None,
+        pass_on_tools: BTreeSet::new(),
+        child_orchestrators: BTreeSet::new(),
     }
 }
 
@@ -542,12 +716,15 @@ struct EvaluatedCandidate {
     rights_delta_base_role: RightsDelta,
 }
 
-/// Validiert `toml_source` und berechnet beide Rechte-Deltas gegen `ceiling`.
+/// Validiert `toml_source` am späteren Ort `target` (siehe
+/// [`validate_definition_toml`]) und berechnet beide Rechte-Deltas gegen
+/// `ceiling`.
 fn evaluate_candidate(
     toml_source: &str,
+    target: Option<&Path>,
     ceiling: &DefinitionAuthorCeiling,
 ) -> Result<EvaluatedCandidate, Vec<String>> {
-    let (raw, ir) = match validate_definition_toml(toml_source) {
+    let (raw, ir) = match validate_definition_toml(toml_source, target) {
         Validated::Ok { raw, ir } => (raw, ir),
         Validated::Err(errors) => return Err(errors),
     };
@@ -564,12 +741,15 @@ fn evaluate_candidate(
 }
 
 /// Baut die `ToolOutput`-Ablehnung für ein nicht-leeres Urheber-Delta
-/// (Contract-Fehlertext, wörtlich).
+/// (Contract-Fehlertext wörtlich als erster Eintrag, dann das Delta im
+/// Klartext).
 fn author_elevation_rejection(delta: &RightsDelta) -> ToolOutput {
     ToolOutput::json(serde_json::json!({
         "ok": false,
         "written": false,
-        "errors": ["authority elevation: the author cannot grant rights it does not hold"],
+        "errors": delta.errors_with(
+            "authority elevation: the author cannot grant rights it does not hold",
+        ),
         "rights_delta_author": delta.to_json(),
     }))
 }
@@ -749,6 +929,17 @@ fn definition_path(target_dir: &Path, name: &str) -> PathBuf {
 /// Der alte, flache Ablageort `<dir>/<name>.toml` (nur noch gelesen).
 fn legacy_flat_definition_path(target_dir: &Path, name: &str) -> PathBuf {
     target_dir.join(format!("{name}.toml"))
+}
+
+/// Die Agentenablage eines Laufs (`scope = "run"`), relativ zum
+/// Agentenverzeichnis des Projekts.
+fn run_agents_dir(project_agents_dir: &Path, run_id: &str) -> PathBuf {
+    project_agents_dir
+        .join("..")
+        .join("state")
+        .join("runs")
+        .join(run_id)
+        .join("agents")
 }
 
 /// Die vorhandene Zieldatei für ein Diff: zuerst das Verzeichnisformat, sonst
@@ -1052,8 +1243,10 @@ fn agents_validate_spec() -> ToolSpec {
     );
     ToolSpec::Function(FunctionToolSpec {
         name: ToolName::new("agents.validate"),
-        description: "Validiert eine Agentendefinition (parse_toml → resolve_definition → \
-             lower, gegen die eingebauten Rollen als Basis-Schichten). Schreibt nichts. \
+        description: "Validiert eine Agentendefinition mit denselben Prüfungen wie beim Laden, \
+             gegen die eingebauten Definitionen und Kontextprogramme (eigene Basen und eigene \
+             Kontextprogramme werden abgelehnt). Schreibt nichts und liest keine Dateien: ob \
+             instructions_file existiert, wird erst beim Schreiben geprüft. \
              Gibt {ok, role?, id?, errors[]} zurück."
             .to_owned(),
         parameters: JsonSchema {
@@ -1099,7 +1292,7 @@ impl ToolExecutor for AgentsValidateExecutor {
                 Ok(args) => args,
                 Err(out) => return Ok(out),
             };
-            Ok(validate_output(validate_definition_toml(&args.toml)))
+            Ok(validate_output(validate_definition_toml(&args.toml, None)))
         })
     }
 }
@@ -1170,7 +1363,9 @@ fn agents_write_definition_spec() -> ToolSpec {
         name: ToolName::new("agents.write_definition"),
         description: "Validiert eine Agentendefinition zwingend und berechnet die Rechte-Deltas \
              gegen die Urheber-Decke und die Basisrolle. Ein nicht-leeres Urheber-Delta lehnt \
-             hart ab (nichts wird geschrieben, auch kein Vorschlag). Bei scope = \"run\" mit \
+             hart ab (nichts wird geschrieben, auch kein Vorschlag). Nennt die Definition \
+             instructions_file, muss die Datei am Ziel schon neben ihr liegen; ohne konfiguriertes \
+             Zielverzeichnis wird ihre Existenz nicht geprüft. Bei scope = \"run\" mit \
              leeren Deltas wird sofort nach <project>/../state/runs/<run_id>/agents/<name>/definition.toml \
              geschrieben (review_level \"none\"). Sonst wird immer nur ein Vorschlag abgelegt, \
              den die UIA über agents.commit_proposal freigeben muss (review_level \"uia\" oder \
@@ -1198,6 +1393,20 @@ struct AgentsWriteDefinitionExecutor {
 }
 
 impl AgentsWriteDefinitionExecutor {
+    /// Das Verzeichnis, in das `args` am Ende geschrieben würde; `None`, wenn
+    /// es für diesen `scope` nicht konfiguriert ist.
+    fn target_dir(&self, args: &WriteDefinitionArgs) -> Option<PathBuf> {
+        match args.scope.as_str() {
+            "run" => self
+                .project_agents_dir
+                .as_deref()
+                .zip(args.run_id.as_deref())
+                .map(|(dir, run_id)| run_agents_dir(dir, run_id)),
+            "project" => self.project_agents_dir.clone(),
+            _ => self.profile_agents_dir.clone(),
+        }
+    }
+
     fn write(&self, call: &ToolCall) -> ToolOutput {
         let args: WriteDefinitionArgs = match parse_args("agents.write_definition", &call.arguments)
         {
@@ -1239,7 +1448,10 @@ impl AgentsWriteDefinitionExecutor {
             );
         }
 
-        let evaluated = match evaluate_candidate(&args.toml, &self.ceiling) {
+        let target = self
+            .target_dir(&args)
+            .map(|dir| definition_path(&dir, &args.name));
+        let evaluated = match evaluate_candidate(&args.toml, target.as_deref(), &self.ceiling) {
             Ok(evaluated) => evaluated,
             Err(errors) => {
                 return ToolOutput::json(serde_json::json!({
@@ -1258,7 +1470,9 @@ impl AgentsWriteDefinitionExecutor {
                 return ToolOutput::json(serde_json::json!({
                     "ok": false,
                     "written": false,
-                    "errors": ["scope = \"run\" erfordert, dass beide Rechte-Deltas leer sind"],
+                    "errors": evaluated.rights_delta_base_role.errors_with(
+                        "scope = \"run\" erfordert, dass beide Rechte-Deltas leer sind",
+                    ),
                     "rights_delta_base_role": evaluated.rights_delta_base_role.to_json(),
                 }));
             }
@@ -1270,12 +1484,7 @@ impl AgentsWriteDefinitionExecutor {
             };
             // `run_id` wurde oben bereits als Some+Slug geprüft.
             let run_id = args.run_id.as_deref().unwrap_or_default();
-            let target_dir = project_agents_dir
-                .join("..")
-                .join("state")
-                .join("runs")
-                .join(run_id)
-                .join("agents");
+            let target_dir = run_agents_dir(project_agents_dir, run_id);
             return match commit_definition(
                 &target_dir,
                 &args.name,
@@ -1508,7 +1717,12 @@ impl AgentsWriteUiaExecutor {
             }));
         }
 
-        let evaluated = match evaluate_candidate(&args.definition_toml, &self.ceiling) {
+        let target = definition_path(profile_agents_dir, &args.dir_name);
+        let evaluated = match evaluate_candidate(
+            &args.definition_toml,
+            Some(target.as_path()),
+            &self.ceiling,
+        ) {
             Ok(evaluated) => evaluated,
             Err(errors) => {
                 return ToolOutput::json(serde_json::json!({
@@ -1737,6 +1951,35 @@ struct AgentsCommitProposalExecutor {
 }
 
 impl AgentsCommitProposalExecutor {
+    /// Der Ort der `definition.toml`, die dieser Vorschlag schreiben würde.
+    /// `None` bei unbekannter Art, ungültigem Namen oder fehlendem
+    /// Verzeichnis; das Schreiben lehnt solche Vorschläge danach ab.
+    fn target_path(
+        &self,
+        profile_agents_dir: &Path,
+        kind: &str,
+        proposal: &serde_json::Value,
+    ) -> Option<PathBuf> {
+        let field = |name: &str| {
+            proposal
+                .get(name)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+        };
+        let (dir, name) = match kind {
+            "definition" => {
+                let dir = match field("scope") {
+                    "project" => self.project_agents_dir.as_deref()?,
+                    _ => profile_agents_dir,
+                };
+                (dir, field("name"))
+            }
+            "uia" => (profile_agents_dir, field("dir_name")),
+            _ => return None,
+        };
+        is_valid_slug(name).then(|| definition_path(dir, name))
+    }
+
     fn commit(&self, call: &ToolCall) -> ToolOutput {
         let args: CommitProposalArgs = match parse_args("agents.commit_proposal", &call.arguments) {
             Ok(args) => args,
@@ -1799,7 +2042,9 @@ impl AgentsCommitProposalExecutor {
 
         // Erneute Validierung UND erneute Deltas — jeweils gegen DIESE Decke
         // (kann von der Decke des ursprünglichen Autors abweichen).
-        let evaluated = match evaluate_candidate(&definition_toml, &self.ceiling) {
+        let target = self.target_path(profile_agents_dir, kind, &proposal);
+        let evaluated = match evaluate_candidate(&definition_toml, target.as_deref(), &self.ceiling)
+        {
             Ok(evaluated) => evaluated,
             Err(errors) => {
                 return ToolOutput::json(serde_json::json!({
@@ -1831,8 +2076,11 @@ impl AgentsCommitProposalExecutor {
                 "written": false,
                 "review_level": review_level,
                 "requires_user_approval": true,
-                "errors": ["review_level ist \"user_required\" — user_confirmed = true ist Pflicht \
-                            (siehe Freigabe-Kette in der Moduldoku)"],
+                "errors": evaluated.rights_delta_base_role.errors_with(
+                    "review_level ist \"user_required\" — user_confirmed = true ist Pflicht \
+                     (siehe Freigabe-Kette in der Moduldoku)",
+                ),
+                "rights_delta_base_role": evaluated.rights_delta_base_role.to_json(),
             }));
         }
 
@@ -2267,10 +2515,12 @@ impl ToolExecutor for UiaSelfUpdateDocumentExecutor {
 /// aufrufenden UIA-Sitzung, nie auf einen fremden.
 ///
 /// # Concurrency
-/// `Send + Sync`; zustandslos außer Agentenordner und Rolle.
+/// `Send + Sync`; zustandslos außer Agentenordner, Rolle und dem
+/// Projektgedächtnis der Sitzung.
 pub struct UiaSelfDocumentToolProvider {
     agent_dir: PathBuf,
     role: AgentRoleId,
+    memory: Option<ToolMemory>,
 }
 
 impl UiaSelfDocumentToolProvider {
@@ -2286,7 +2536,19 @@ impl UiaSelfDocumentToolProvider {
     /// Den fertig konfigurierten Provider.
     #[must_use]
     pub fn new(agent_dir: PathBuf, role: AgentRoleId) -> Self {
-        Self { agent_dir, role }
+        Self {
+            agent_dir,
+            role,
+            memory: None,
+        }
+    }
+
+    /// Bindet das Projektgedächtnis der Sitzung: in einem isolierten Projekt
+    /// lehnt das Werkzeug ab. `None` ⇒ wie ohne Projektgedächtnis.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 }
 
@@ -2304,11 +2566,13 @@ impl ToolProvider for UiaSelfDocumentToolProvider {
             return None;
         }
         match name.as_str() {
-            "uia_self.update_document" => {
-                Some(std::sync::Arc::new(UiaSelfUpdateDocumentExecutor {
+            "uia_self.update_document" => Some(EditGuard::wrap(
+                self.memory.as_ref(),
+                "uia_self.update_document",
+                std::sync::Arc::new(UiaSelfUpdateDocumentExecutor {
                     agent_dir: self.agent_dir.clone(),
-                }))
-            }
+                }),
+            )),
             _ => None,
         }
     }
@@ -2346,6 +2610,7 @@ impl ToolProvider for AgentDefinitionToolProvider {
 
     /// Gibt den Executor für den angegebenen Tool-Namen zurück; `None` für
     /// jedes Werkzeug, das laut [`Self::tools`] gerade nicht registriert ist.
+    /// Vor jedem schreibenden steht [`EditGuard`].
     fn executor(&self, name: &ToolName) -> Option<std::sync::Arc<dyn ToolExecutor>> {
         match name.as_str() {
             "agents.validate" => Some(std::sync::Arc::new(AgentsValidateExecutor)),
@@ -2353,32 +2618,48 @@ impl ToolProvider for AgentDefinitionToolProvider {
                 profile_agents_dir: self.profile_agents_dir.clone(),
             })),
             "agents.write_definition" => self.ceiling.clone().map(|ceiling| {
-                std::sync::Arc::new(AgentsWriteDefinitionExecutor {
-                    project_agents_dir: self.project_agents_dir.clone(),
-                    profile_agents_dir: self.profile_agents_dir.clone(),
-                    ceiling,
-                }) as std::sync::Arc<dyn ToolExecutor>
-            }),
-            "agents.write_uia" => self.ceiling.clone().map(|ceiling| {
-                std::sync::Arc::new(AgentsWriteUiaExecutor {
-                    profile_agents_dir: self.profile_agents_dir.clone(),
-                    ceiling,
-                }) as std::sync::Arc<dyn ToolExecutor>
-            }),
-            "agents.commit_proposal" if self.mode == DefinitionWriteMode::Commit => {
-                self.ceiling.clone().map(|ceiling| {
-                    std::sync::Arc::new(AgentsCommitProposalExecutor {
+                EditGuard::wrap(
+                    self.memory.as_ref(),
+                    "agents.write_definition",
+                    std::sync::Arc::new(AgentsWriteDefinitionExecutor {
                         project_agents_dir: self.project_agents_dir.clone(),
                         profile_agents_dir: self.profile_agents_dir.clone(),
                         ceiling,
-                    }) as std::sync::Arc<dyn ToolExecutor>
+                    }),
+                )
+            }),
+            "agents.write_uia" => self.ceiling.clone().map(|ceiling| {
+                EditGuard::wrap(
+                    self.memory.as_ref(),
+                    "agents.write_uia",
+                    std::sync::Arc::new(AgentsWriteUiaExecutor {
+                        profile_agents_dir: self.profile_agents_dir.clone(),
+                        ceiling,
+                    }),
+                )
+            }),
+            "agents.commit_proposal" if self.mode == DefinitionWriteMode::Commit => {
+                self.ceiling.clone().map(|ceiling| {
+                    EditGuard::wrap(
+                        self.memory.as_ref(),
+                        "agents.commit_proposal",
+                        std::sync::Arc::new(AgentsCommitProposalExecutor {
+                            project_agents_dir: self.project_agents_dir.clone(),
+                            profile_agents_dir: self.profile_agents_dir.clone(),
+                            ceiling,
+                        }),
+                    )
                 })
             }
             "agents.reject_proposal" if self.mode == DefinitionWriteMode::Commit => {
                 self.ceiling.as_ref().map(|_| {
-                    std::sync::Arc::new(AgentsRejectProposalExecutor {
-                        profile_agents_dir: self.profile_agents_dir.clone(),
-                    }) as std::sync::Arc<dyn ToolExecutor>
+                    EditGuard::wrap(
+                        self.memory.as_ref(),
+                        "agents.reject_proposal",
+                        std::sync::Arc::new(AgentsRejectProposalExecutor {
+                            profile_agents_dir: self.profile_agents_dir.clone(),
+                        }),
+                    )
                 })
             }
             _ => None,
@@ -3095,7 +3376,7 @@ admitted = ["fs.read", "agents.build"]
     }
 
     fn builder_ir() -> TestResult<harw_agent_dsl::ExecutableAgentIr> {
-        match super::validate_definition_toml(BUILDER_WORKER) {
+        match super::validate_definition_toml(BUILDER_WORKER, None) {
             super::Validated::Ok { ir, .. } => Ok(*ir),
             super::Validated::Err(errors) => Err(TestError::Unexpected(format!(
                 "Builder-Definition muss lowern: {errors:?}"
@@ -3232,6 +3513,8 @@ mod tests {
             max_depth: 0,
             budget_tokens: 0,
             effort_cap: None,
+            pass_on_tools: BTreeSet::new(),
+            child_orchestrators: BTreeSet::new(),
         }
     }
 
@@ -3333,8 +3616,8 @@ admitted = ["fs.read"]
 
     #[test]
     fn test_validate_definition_toml_rejects_unparsable_source() -> TestResult {
-        match validate_definition_toml("not = [valid") {
-            Validated::Err(errors) => assert!(!errors.is_empty()),
+        match validate_definition_toml("not = [valid", None) {
+            Validated::Err(errors) => assert!(errors[0].starts_with("TOML: "), "{errors:?}"),
             Validated::Ok { .. } => {
                 return Err(TestError::Unexpected(
                     "expected a validation error".to_owned(),
@@ -3356,6 +3639,8 @@ admitted = ["fs.read"]
             max_depth: 2,
             budget_tokens: 5_000,
             effort_cap: Some("high".to_owned()),
+            pass_on_tools: BTreeSet::new(),
+            child_orchestrators: BTreeSet::new(),
         };
         let limit = DefinitionAuthorCeiling {
             role: AgentRoleId::Worker,
@@ -3364,6 +3649,8 @@ admitted = ["fs.read"]
             max_depth: 1,
             budget_tokens: 1_000,
             effort_cap: Some("low".to_owned()),
+            pass_on_tools: BTreeSet::new(),
+            child_orchestrators: BTreeSet::new(),
         };
         let delta = compute_rights_delta(&claimed, &limit);
         assert_eq!(delta.added_tools, vec!["shell.exec".to_owned()]);
@@ -3383,6 +3670,8 @@ admitted = ["fs.read"]
             max_depth: 3,
             budget_tokens: 10_000,
             effort_cap: Some("medium".to_owned()),
+            pass_on_tools: BTreeSet::new(),
+            child_orchestrators: BTreeSet::new(),
         };
         let delta = compute_rights_delta(&ceiling, &ceiling);
         assert!(
@@ -3863,5 +4152,612 @@ contract = "harwness.return.research-finding@1"
                 .executor(&ToolName::new("agents.reject_proposal"))
                 .is_none()
         );
+    }
+
+    const CODING_WITH_SUDO_PASS_ON: &str = r#"
+schema = "harwness.agent/v1"
+id = "user.agent.coding-orchestrator@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.coding-orchestrator@1" }
+role = "child-orchestrator"
+specialization = "own-coding"
+
+[delegation]
+pass_on_tools = ["host.sudo_exec"]
+"#;
+
+    const GAME_WITH_ANY_ORCHESTRATOR: &str = r#"
+schema = "harwness.agent/v1"
+id = "user.agent.matrix-game-master@1"
+version = "1.0.0"
+extends = { id = "harwness.agent.matrix-game-master@1" }
+role = "root-orchestrator"
+specialization = "own-game"
+
+[spawn]
+child_orchestrators = ["*"]
+"#;
+
+    fn lowered(toml: &str) -> TestResult<Box<ExecutableAgentIr>> {
+        match validate_definition_toml(toml, None) {
+            Validated::Ok { ir, .. } => Ok(ir),
+            Validated::Err(errors) => Err(TestError::Unexpected(format!("{errors:?}"))),
+        }
+    }
+
+    /// Eine Decke, die genau die Rechte von `toml` hält — damit eine Prüfung
+    /// nur an dem scheitert, was der Test danach wegnimmt.
+    fn ceiling_holding(toml: &str) -> TestResult<DefinitionAuthorCeiling> {
+        let ir = lowered(toml)?;
+        Ok(claimed_rights_of(&ir))
+    }
+
+    fn call(tool: &str, arguments: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: Default::default(),
+            name: ToolName::new(tool),
+            arguments,
+        }
+    }
+
+    fn json_of(output: ToolOutput) -> TestResult<serde_json::Value> {
+        match output {
+            ToolOutput::Json { content } => Ok(content),
+            other => Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    fn strings_of(value: &serde_json::Value) -> Vec<&str> {
+        value
+            .as_array()
+            .map(|entries| entries.iter().filter_map(|entry| entry.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Eine Definition, die nur bei der Weitergabe oder nur bei den
+    /// Child-Orchestratoren mehr verlangt, durchläuft dieselbe Prüfung wie
+    /// eine mit neuen eigenen Werkzeugen.
+    #[test]
+    fn test_new_delegation_rights_alone_require_the_user() -> TestResult {
+        for (toml, name, field, added) in [
+            (
+                CODING_WITH_SUDO_PASS_ON,
+                "own-coding",
+                "added_pass_on_tools",
+                "host.sudo_exec",
+            ),
+            (
+                GAME_WITH_ANY_ORCHESTRATOR,
+                "own-game",
+                "added_child_orchestrators",
+                "*",
+            ),
+        ] {
+            let home = tempfile::tempdir().map_err(ctx("tempdir"))?;
+            let project = home.path().join("project").join("agents");
+            let profile = home.path().join("profile").join("agents");
+            let ceiling = ceiling_holding(toml)?;
+            let evaluated = evaluate_candidate(toml, None, &ceiling)
+                .map_err(|errors| TestError::Unexpected(format!("{name}: {errors:?}")))?;
+            assert!(evaluated.rights_delta_author.is_empty(), "{name}");
+            let delta = &evaluated.rights_delta_base_role;
+            let json = delta.to_json();
+            assert_eq!(strings_of(&json[field]), [added], "{name}: {json}");
+            assert_eq!(delta.describe(), format!("{field}: {added}"));
+            assert_eq!(review_level_for("definition", delta), "user_required");
+
+            let writer = AgentsWriteDefinitionExecutor {
+                project_agents_dir: Some(project),
+                profile_agents_dir: Some(profile.clone()),
+                ceiling: ceiling.clone(),
+            };
+            // scope = "run": abgelehnt, nichts geschrieben.
+            let refused = json_of(writer.write(&call(
+                "agents.write_definition",
+                serde_json::json!({
+                    "scope": "run", "name": name, "toml": toml, "run_id": "run-1",
+                }),
+            )))?;
+            assert_eq!(refused["ok"], serde_json::json!(false), "{refused}");
+            assert_eq!(
+                strings_of(&refused["errors"])[1],
+                format!("{field}: {added}")
+            );
+            assert_eq!(
+                std::fs::read_dir(home.path())
+                    .map_err(ctx("tempdir lesen"))?
+                    .count(),
+                0,
+                "{name}"
+            );
+
+            // Als Vorschlag: sichtbar im JSON, ohne Bestätigung kein Commit.
+            let proposed = json_of(writer.write(&call(
+                "agents.write_definition",
+                serde_json::json!({ "scope": "profile", "name": name, "toml": toml }),
+            )))?;
+            assert_eq!(
+                proposed["review_level"],
+                serde_json::json!("user_required"),
+                "{proposed}"
+            );
+            let proposal_id = proposed["proposal_id"]
+                .as_str()
+                .ok_or(TestError::Missing("proposal_id"))?;
+            let stored = read_proposal_json(&proposal_dir(&profile, proposal_id))
+                .map_err(TestError::Unexpected)?;
+            assert_eq!(
+                strings_of(&stored["rights_delta_base_role"][field]),
+                [added]
+            );
+            let committer = AgentsCommitProposalExecutor {
+                project_agents_dir: None,
+                profile_agents_dir: Some(profile.clone()),
+                ceiling,
+            };
+            let unconfirmed = json_of(committer.commit(&call(
+                "agents.commit_proposal",
+                serde_json::json!({ "proposal_id": proposal_id }),
+            )))?;
+            assert_eq!(unconfirmed["ok"], serde_json::json!(false));
+            assert_eq!(
+                strings_of(&unconfirmed["errors"])[1],
+                format!("{field}: {added}")
+            );
+            assert_eq!(
+                strings_of(&unconfirmed["rights_delta_base_role"][field]),
+                [added]
+            );
+            assert!(!definition_path(&profile, name).exists());
+            let confirmed = json_of(committer.commit(&call(
+                "agents.commit_proposal",
+                serde_json::json!({ "proposal_id": proposal_id, "user_confirmed": true }),
+            )))?;
+            assert_eq!(confirmed["ok"], serde_json::json!(true), "{confirmed}");
+            assert!(definition_path(&profile, name).is_file());
+        }
+        Ok(())
+    }
+
+    /// Weitergeben darf ein Autor, was er selbst hat oder weitergeben darf;
+    /// alles andere lehnt hart ab, ohne einen Vorschlag anzulegen.
+    #[test]
+    fn test_author_cannot_hand_on_more_than_it_holds() -> TestResult {
+        let profile = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let full = ceiling_holding(CODING_WITH_SUDO_PASS_ON)?;
+
+        let mut without = full.clone();
+        without.pass_on_tools.clear();
+        let writer = |ceiling: DefinitionAuthorCeiling| AgentsWriteDefinitionExecutor {
+            project_agents_dir: None,
+            profile_agents_dir: Some(profile.path().to_path_buf()),
+            ceiling,
+        };
+        let request = call(
+            "agents.write_definition",
+            serde_json::json!({
+                "scope": "profile", "name": "own-coding", "toml": CODING_WITH_SUDO_PASS_ON,
+            }),
+        );
+        let refused = json_of(writer(without.clone()).write(&request))?;
+        let errors = strings_of(&refused["errors"]);
+        assert_eq!(
+            errors[0],
+            "authority elevation: the author cannot grant rights it does not hold"
+        );
+        assert_eq!(errors[1], "added_pass_on_tools: host.sudo_exec");
+        assert_eq!(
+            strings_of(&refused["rights_delta_author"]["added_pass_on_tools"]),
+            ["host.sudo_exec"]
+        );
+        assert_eq!(
+            std::fs::read_dir(profile.path())
+                .map_err(ctx("Profil lesen"))?
+                .count(),
+            0
+        );
+
+        // Als eigenes Werkzeug des Autors reicht es ebenso wie zur Weitergabe.
+        let mut own = without;
+        own.tools.insert("host.sudo_exec".to_owned());
+        for ceiling in [own, full.clone()] {
+            let accepted = json_of(writer(ceiling).write(&request))?;
+            assert_eq!(accepted["ok"], serde_json::json!(true), "{accepted}");
+        }
+
+        // Umgekehrt wird ein nur weitergebbares Werkzeug nie ein eigenes.
+        let mut claimed = full.clone();
+        claimed.tools.insert("host.sudo_exec".to_owned());
+        assert_eq!(
+            compute_rights_delta(&claimed, &full).added_tools,
+            ["host.sudo_exec"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_child_orchestrator_wildcard_covers_names_but_not_the_reverse() {
+        let with = |names: &[&str]| {
+            let mut ceiling = empty_ceiling(AgentRoleId::RootOrchestrator);
+            ceiling.child_orchestrators = names.iter().map(|name| (*name).to_owned()).collect();
+            ceiling
+        };
+        let named = with(&["coding-orchestrator"]);
+        let any = with(&[ANY_CHILD_ORCHESTRATOR]);
+        assert!(compute_rights_delta(&named, &any).is_empty());
+        assert!(compute_rights_delta(&any, &any).is_empty());
+        assert_eq!(
+            compute_rights_delta(&any, &named).added_child_orchestrators,
+            [ANY_CHILD_ORCHESTRATOR]
+        );
+        assert_eq!(RightsDelta::default().describe(), "");
+    }
+
+    #[test]
+    fn test_uia_without_a_child_orchestrator_list_claims_every_one() -> TestResult {
+        let uia = |tables: &str| {
+            format!(
+                "schema = \"harwness.agent/v1\"\nid = \"user.agent.own-uia@1\"\n\
+                 version = \"1.0.0\"\nrole = \"user-interface\"\n\
+                 specialization = \"own-uia\"\n{tables}"
+            )
+        };
+        let unstated = ceiling_holding(&uia(""))?;
+        assert_eq!(
+            unstated.child_orchestrators,
+            BTreeSet::from([ANY_CHILD_ORCHESTRATOR.to_owned()])
+        );
+        let none = ceiling_holding(&uia("[spawn]\nchild_orchestrators = []\n"))?;
+        assert!(none.child_orchestrators.is_empty());
+        Ok(())
+    }
+
+    /// Was beim Laden scheitern würde, wird beim Vorschlagen abgelehnt.
+    #[test]
+    fn test_definitions_that_cannot_load_are_refused() -> TestResult {
+        let profile = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let writer = AgentsWriteDefinitionExecutor {
+            project_agents_dir: None,
+            profile_agents_dir: Some(profile.path().to_path_buf()),
+            ceiling: ceiling_holding(COMMITTED_WORKER)?,
+        };
+        let write = |toml: &str| {
+            json_of(writer.write(&call(
+                "agents.write_definition",
+                serde_json::json!({ "scope": "profile", "name": "note-taker", "toml": toml }),
+            )))
+        };
+
+        let unknown_program = format!("{COMMITTED_WORKER}\n[context]\nprogram = \"my-own\"\n");
+        let refused = write(&unknown_program)?;
+        assert_eq!(refused["ok"], serde_json::json!(false));
+        assert!(
+            strings_of(&refused["errors"])[0].contains("HARW-CTX-001"),
+            "{refused}"
+        );
+
+        let with_file = COMMITTED_WORKER.replace(
+            "specialization = \"note-taker\"",
+            "specialization = \"note-taker\"\ninstructions_file = \"system.md\"",
+        );
+        let refused = write(&with_file)?;
+        assert_eq!(refused["ok"], serde_json::json!(false));
+        assert!(
+            strings_of(&refused["errors"])[0].contains("system.md"),
+            "{refused}"
+        );
+        assert!(!proposals_root(profile.path()).exists());
+
+        // `agents.validate` liest nichts und meldet die fehlende Datei nicht;
+        // einen Namen außerhalb des Agentenordners lehnt es trotzdem ab.
+        assert!(matches!(
+            validate_definition_toml(&with_file, None),
+            Validated::Ok { .. }
+        ));
+        assert!(matches!(
+            validate_definition_toml(&with_file.replace("system.md", "../system.md"), None),
+            Validated::Err(_)
+        ));
+
+        // Liegt die Datei am Ziel, wird der Vorschlag angenommen.
+        let dir = profile.path().join("note-taker");
+        std::fs::create_dir_all(&dir).map_err(ctx("Agentenordner"))?;
+        std::fs::write(dir.join("system.md"), "Schreibe Notizen.").map_err(ctx("system.md"))?;
+        let accepted = write(&with_file)?;
+        assert_eq!(accepted["ok"], serde_json::json!(true), "{accepted}");
+        Ok(())
+    }
+
+    /// Die Validierung ohne Zielpfad rührt das Dateisystem nicht an: selbst
+    /// eine zu große Instruktionsdatei am denkbaren Ort bleibt unbemerkt.
+    #[test]
+    fn test_validation_without_a_target_reads_no_file() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join("definition.toml");
+        std::fs::write(dir.path().join("system.md"), "x".repeat(70 * 1024))
+            .map_err(ctx("system.md"))?;
+        assert!(matches!(
+            validate_definition_toml(COMMITTED_WORKER, Some(path.as_path())),
+            Validated::Err(_)
+        ));
+        assert_eq!(
+            UncheckedInstructions.load(dir.path(), "system.md"),
+            Ok(Some(String::new()))
+        );
+        assert!(
+            UncheckedInstructions
+                .load(dir.path(), "/etc/passwd")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    // --- Projektgedächtnis vor den schreibenden Werkzeugen ---
+
+    use crate::memory_tools::fixture::{Reads, World};
+    use std::sync::Arc;
+
+    const UIA_DEFINITION: &str = "schema = \"harwness.agent/v1\"\n\
+         id = \"user.agent.own-uia@1\"\nversion = \"1.0.0\"\n\
+         role = \"user-interface\"\nspecialization = \"own-uia\"\n";
+
+    /// Ein Aufrufkontext der Sitzung `session` im Profil von `world`.
+    fn session_context(world: &World, session: &str) -> TestResult<ToolExecutionContext> {
+        let tenant = harw_types::TenantId::from_str("test-tenant");
+        let workspace = harw_types::WorkspaceId::from_str("project");
+        let registry = harw_authority::WorkspaceRegistry::build(
+            &world.home,
+            [harw_authority::WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: world.profile(),
+            }],
+        )
+        .map_err(ctx("registry"))?;
+        let binding = registry
+            .resolve(&tenant, &workspace)
+            .map_err(ctx("binding"))?;
+        Ok(ToolExecutionContext::new(
+            harw_types::SessionId::from_str(session),
+            harw_types::TurnId::new(),
+            harw_authority::SandboxSpec::from_resolved(
+                binding,
+                PermissionSet::from_policy(vec![Permission::WriteWorkspace]),
+            ),
+        ))
+    }
+
+    /// Beide Provider über den Ordnern von `world`, mit einer Decke, die für
+    /// `COMMITTED_WORKER` und `UIA_DEFINITION` reicht.
+    fn guarded_providers(
+        world: &World,
+        memory: Option<ToolMemory>,
+    ) -> TestResult<Vec<Box<dyn ToolProvider>>> {
+        let agents = world.profile().join("agents");
+        std::fs::create_dir_all(agents.join("uia")).map_err(ctx("agents"))?;
+        let mut ceiling = ceiling_holding(UIA_DEFINITION)?;
+        let worker = ceiling_holding(COMMITTED_WORKER)?;
+        ceiling.tools.extend(worker.tools);
+        ceiling.permissions = PermissionSet::from_policy(
+            ceiling
+                .permissions
+                .iter()
+                .chain(worker.permissions.iter())
+                .collect::<Vec<_>>(),
+        );
+        ceiling.max_depth = ceiling.max_depth.max(worker.max_depth);
+        ceiling.budget_tokens = ceiling.budget_tokens.max(worker.budget_tokens);
+        ceiling.effort_cap = Some("high".to_owned());
+        Ok(vec![
+            Box::new(
+                AgentDefinitionToolProvider::new(
+                    None,
+                    Some(agents.clone()),
+                    DefinitionWriteMode::Commit,
+                    Some(ceiling),
+                )
+                .with_project_memory(memory.clone()),
+            ),
+            Box::new(
+                UiaSelfDocumentToolProvider::new(agents.join("uia"), AgentRoleId::UserInterface)
+                    .with_project_memory(memory),
+            ),
+        ])
+    }
+
+    async fn run_guarded(
+        providers: &[Box<dyn ToolProvider>],
+        context: &ToolExecutionContext,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> TestResult<ToolOutput> {
+        let executor: Arc<dyn ToolExecutor> = providers
+            .iter()
+            .find_map(|provider| provider.executor(&ToolName::new(tool)))
+            .ok_or(TestError::Missing("executor"))?;
+        executor
+            .execute(context, &call(tool, arguments))
+            .await
+            .map_err(ctx("execute"))
+    }
+
+    /// Je ein Aufruf aller schreibenden Werkzeuge.
+    fn edits(proposal_id: &str) -> [(&'static str, serde_json::Value); 5] {
+        [
+            (
+                "agents.write_definition",
+                serde_json::json!({
+                    "scope": "profile", "name": "note-taker", "toml": COMMITTED_WORKER,
+                }),
+            ),
+            (
+                "agents.write_uia",
+                serde_json::json!({
+                    "dir_name": "own-uia",
+                    "definition_toml": UIA_DEFINITION,
+                    "personality_md": "ruhig",
+                }),
+            ),
+            (
+                "agents.commit_proposal",
+                serde_json::json!({ "proposal_id": proposal_id, "user_confirmed": true }),
+            ),
+            (
+                "agents.reject_proposal",
+                serde_json::json!({ "proposal_id": proposal_id, "reason": "nein" }),
+            ),
+            (
+                "uia_self.update_document",
+                serde_json::json!({ "target": "user", "content": "mag Tee", "reason": "gesagt" }),
+            ),
+        ]
+    }
+
+    /// Alle Dateien unter `dir` mit Inhalt, sortiert.
+    fn tree(dir: &Path) -> TestResult<Vec<(PathBuf, Vec<u8>)>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(ctx("read dir"))? {
+            let path = entry.map_err(ctx("dir entry"))?.path();
+            if path.is_dir() {
+                files.extend(tree(&path)?);
+            } else {
+                let bytes = std::fs::read(&path).map_err(ctx("read file"))?;
+                files.push((path, bytes));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Legt ohne Projektgedächtnis einen Vorschlag an und gibt seine Id zurück.
+    async fn seed_proposal(world: &World, context: &ToolExecutionContext) -> TestResult<String> {
+        let (tool, arguments) = edits("")[0].clone();
+        let providers = guarded_providers(world, None)?;
+        let proposed = json_of(run_guarded(&providers, context, tool, arguments).await?)?;
+        proposed["proposal_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(TestError::Missing("proposal_id"))
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_edits_no_agent_and_no_uia_file() -> TestResult {
+        let world = World::new()?;
+        let record = world.isolate("garden", Reads::default(), false)?;
+        let context = session_context(&world, "s")?;
+        let proposal = seed_proposal(&world, &context).await?;
+        let agents = world.profile().join("agents");
+        let before = tree(&agents)?;
+
+        let providers = guarded_providers(&world, Some(world.memory("garden")?))?;
+        for (tool, arguments) in edits(&proposal) {
+            match run_guarded(&providers, &context, tool, arguments).await? {
+                ToolOutput::Error { message } => {
+                    assert!(message.starts_with(tool), "{message}");
+                    assert!(message.contains("eigenem Gedächtnis"), "{message}");
+                    assert!(!message.contains(record.id.as_str()), "{message}");
+                }
+                other => return Err(TestError::Unexpected(format!("{tool}: {other:?}"))),
+            }
+        }
+        // Auch ein Auftragsziel im Projektordner bleibt zu.
+        let run = serde_json::json!({
+            "scope": "run", "name": "note-taker", "toml": COMMITTED_WORKER, "run_id": "run-1",
+        });
+        let refused = run_guarded(&providers, &context, "agents.write_definition", run).await?;
+        assert!(matches!(refused, ToolOutput::Error { .. }), "{refused:?}");
+        assert_eq!(tree(&agents)?, before);
+
+        // Lesen und Prüfen bleiben.
+        let listed = run_guarded(
+            &providers,
+            &context,
+            "agents.list_proposals",
+            serde_json::json!({}),
+        )
+        .await?;
+        assert!(matches!(listed, ToolOutput::Json { .. }), "{listed:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_project_edits_agents_with_and_without_memory() -> TestResult {
+        for with_memory in [false, true] {
+            let world = World::new()?;
+            let context = session_context(&world, "s")?;
+            let memory = if with_memory {
+                Some(world.memory("shop")?)
+            } else {
+                None
+            };
+            let providers = guarded_providers(&world, memory)?;
+            let agents = world.profile().join("agents");
+
+            let (tool, arguments) = edits("")[0].clone();
+            let proposed = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            let first = proposed["proposal_id"]
+                .as_str()
+                .ok_or(TestError::Missing("proposal_id"))?;
+            let (tool, arguments) = edits(first)[2].clone();
+            let committed = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(committed["ok"], serde_json::json!(true), "{committed}");
+            assert!(definition_path(&agents, "note-taker").is_file());
+
+            let (tool, arguments) = edits("")[1].clone();
+            let bundle = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(bundle["ok"], serde_json::json!(true), "{bundle}");
+            let second = bundle["proposal_id"]
+                .as_str()
+                .ok_or(TestError::Missing("proposal_id"))?;
+            let (tool, arguments) = edits(second)[3].clone();
+            let rejected = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(rejected["ok"], serde_json::json!(true), "{rejected}");
+
+            let (tool, arguments) = edits("")[4].clone();
+            let written = json_of(run_guarded(&providers, &context, tool, arguments).await?)?;
+            assert_eq!(written["written"], serde_json::json!(true), "{written}");
+            assert_eq!(
+                std::fs::read_to_string(agents.join("uia").join("USER.md"))
+                    .map_err(ctx("USER.md"))?,
+                "mag Tee"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_a_released_project_edits_no_agent_file() -> TestResult {
+        let world = World::new()?;
+        let source = world.isolate("garden", Reads::default(), true)?;
+        let reader = world.reader_of("shop", &source)?;
+        let context = session_context(&world, "reader")?;
+        let proposal = seed_proposal(&world, &context).await?;
+        let part = world
+            .part_dir(&source)?
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| harw_memory::PartId::parse(name).ok())
+            .ok_or(TestError::Missing("part id"))?;
+        world
+            .parts()
+            .record_reader(
+                &part,
+                "reader",
+                &harw_memory::ProjectId::parse(reader.id.as_str()).map_err(ctx("project id"))?,
+            )
+            .map_err(ctx("record reader"))?;
+        let agents = world.profile().join("agents");
+        let before = tree(&agents)?;
+
+        let providers = guarded_providers(&world, Some(world.memory("shop")?))?;
+        for (tool, arguments) in edits(&proposal) {
+            let refused = run_guarded(&providers, &context, tool, arguments).await?;
+            assert!(
+                matches!(&refused, ToolOutput::Error { message } if message.contains("freigegebenen")),
+                "{tool}: {refused:?}"
+            );
+        }
+        assert_eq!(tree(&agents)?, before);
+        Ok(())
     }
 }

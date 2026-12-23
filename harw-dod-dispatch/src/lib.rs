@@ -22,7 +22,8 @@
 //! - [`IncidentGrouper`]: ≥ 2 Regeln auf derselben Cgroup in 600 s, mit fester
 //!   Obergrenze der Laufzeit eines Vorfalls; jeder Auftrag eines Vorfalls hat
 //!   die Rolle des schwersten Befunds;
-//! - [`ReTriagePolicy`]: erneute Triage nur bei echter Änderung;
+//! - [`ReTriagePolicy`]: erneute Triage nur bei echter Änderung, innerhalb
+//!   desselben Boots ([`DispatchFinding::scope_boot`]);
 //! - [`Dispatcher`]: die Fassade mit `offer`, `next_triage`, `complete`,
 //!   `resolve_ask`, `snapshot` und `restore`; höchstens ein
 //!   [`DispatchAction::Starved`] je Ursache, uid und Fenster, und jede
@@ -87,6 +88,7 @@
 //!     hardness: Hardness::Observed,
 //!     kind: FindingKind::Anomaly,
 //!     dedup_key: "00112233445566778899aabbccddeeff".to_owned(),
+//!     scope_boot: None,
 //!     cgroup_kid: None,
 //!     uid: None,
 //!     sensor: "thermal-0".to_owned(),
@@ -131,8 +133,9 @@ pub use budget::{
     PartitionedBudget, TOKEN_UNITS,
 };
 pub use dispatcher::{
-    AskAnswer, DispatchAction, DispatchConfig, DispatchCounters, DispatchState, Dispatcher,
-    DropCounters, MAX_PENDING_ASKS, MAX_STARVED_EPISODES, StarvedCause,
+    AskAnswer, AskRefusal, AskTicket, DispatchAction, DispatchConfig, DispatchCounters,
+    DispatchState, Dispatcher, DropCounters, MAX_PENDING_ASKS, MAX_STARVED_EPISODES,
+    PendingQuestion, StarvedCause,
 };
 pub use error::DispatchError;
 pub use finding::{

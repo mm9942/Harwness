@@ -112,6 +112,8 @@ pub(crate) struct RawExtensions {
 /// # Ok(()) }
 /// ```
 pub struct HarwnessBuilder {
+    deployment_profile: crate::DeploymentProfile,
+    embedded_transport: Option<crate::TransportProfile>,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
     scaffold_home: bool,
@@ -126,6 +128,8 @@ pub struct HarwnessBuilder {
     approval_policy: Option<ApprovalPolicy>,
     approvals: Arc<dyn ApprovalHandler>,
     tools: Vec<Arc<dyn Tool>>,
+    #[cfg(feature = "agent-tools")]
+    remote_tools: Vec<(String, crate::AgentToolSession)>,
     contexts: Vec<Arc<dyn ContextSource>>,
     embedded: Option<Arc<harw_runtime::EmbeddedAgent>>,
     child_backend: Option<Arc<dyn harw_core::child_backend::ChildBackend>>,
@@ -136,6 +140,8 @@ pub struct HarwnessBuilder {
 impl Default for HarwnessBuilder {
     fn default() -> Self {
         Self {
+            deployment_profile: crate::DeploymentProfile::Coding,
+            embedded_transport: None,
             home: None,
             cwd: None,
             scaffold_home: true,
@@ -150,6 +156,8 @@ impl Default for HarwnessBuilder {
             approval_policy: None,
             approvals: approval::default_handler(),
             tools: Vec::new(),
+            #[cfg(feature = "agent-tools")]
+            remote_tools: Vec::new(),
             contexts: Vec::new(),
             embedded: None,
             child_backend: None,
@@ -189,7 +197,43 @@ pub(crate) struct ValidatedInputs {
     pub(crate) tools: Option<Arc<SdkToolProvider>>,
 }
 
+#[cfg(test)]
+mod deployment_tests {
+    use crate::DeploymentProfile;
+
+    #[test]
+    fn cloud_hub_refuses_local_sdk_before_scaffolding() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let home = directory.path().join("would-mount-local-sessions");
+        let result = super::HarwnessBuilder::default()
+            .deployment_profile(DeploymentProfile::CloudHub)
+            .home(&home)
+            .cwd(directory.path())
+            .offline_echo("echo")
+            .build();
+        assert!(matches!(result, Err(super::SdkError::Config { detail })
+            if detail.contains("cloud-hub") && detail.contains("DevToolRegistry")));
+        assert!(!home.exists());
+        Ok(())
+    }
+}
+
 impl HarwnessBuilder {
+    /// Selects the operator-owned process composition ceiling.
+    #[must_use]
+    pub fn deployment_profile(mut self, profile: crate::DeploymentProfile) -> Self {
+        self.deployment_profile = profile;
+        self
+    }
+
+    /// Selects the operator-configured transport. The local factory also
+    /// verifies that the required transport is mounted for this entry.
+    #[must_use]
+    pub fn embedded_transport(mut self, profile: Option<crate::TransportProfile>) -> Self {
+        self.embedded_transport = profile;
+        self
+    }
+
     /// Root-Space (Vorgabe: `HARW_HOME`, sonst `~/.harw`).
     #[must_use]
     pub fn home(mut self, home: impl Into<PathBuf>) -> Self {
@@ -304,6 +348,22 @@ impl HarwnessBuilder {
     pub fn tool(mut self, tool: impl Tool) -> Self {
         self.tools.push(Arc::new(tool));
         self
+    }
+
+    /// Add one explicitly admitted readonly remote source beside local tools.
+    /// Source aliases use 1–24 lowercase ASCII letters or digits. The runtime
+    /// applies its configured model and activation ceilings when opening a session.
+    #[cfg(feature = "agent-tools")]
+    pub fn with_remote_tools(
+        mut self,
+        alias: impl Into<String>,
+        source: &crate::AgentToolSession,
+    ) -> Result<Self, SdkError> {
+        let alias = alias.into();
+        harw_tool_remote::RemoteToolProvider::from_scoped_client(source.client.clone(), &alias)
+            .map_err(|error| SdkError::invalid("remote_tools", error.to_string()))?;
+        self.remote_tools.push((alias, source.clone()));
+        Ok(self)
     }
 
     /// Wie [`Self::tool`], für ein bereits geteiltes Werkzeug.
@@ -447,6 +507,15 @@ impl HarwnessBuilder {
     ///   [`Self::provider`] / [`Self::offline_echo`] gesetzt.
     /// - [`SdkError::Session`]: Verlaufsspeicher nicht anlegbar.
     pub fn build(self) -> Result<Harwness, SdkError> {
+        harw_runtime::deployment::admit_local_assembly(self.deployment_profile.to_runtime())
+            .map_err(SdkError::from_runtime)?;
+        harw_runtime::deployment::admit_embedded_agent_transport(
+            self.embedded.as_deref(),
+            self.embedded_transport
+                .map(crate::TransportProfile::to_runtime),
+        )
+        .map_err(SdkError::from_runtime)?;
+
         let validated = self.validate()?;
         let home = match validated.home {
             Some(home) => home,
@@ -491,6 +560,8 @@ impl HarwnessBuilder {
                 .map(|agent| agent.root_id().to_owned())
         });
         let spec_inputs = SpecInputs {
+            deployment_profile: self.deployment_profile,
+            embedded_transport: self.embedded_transport,
             home,
             cwd: validated.cwd,
             principal_id: self.principal_id,
@@ -567,6 +638,8 @@ impl HarwnessBuilder {
                 .map(|tools| tools.names())
                 .unwrap_or_default(),
             tools: validated.tools,
+            #[cfg(feature = "agent-tools")]
+            remote_tools: self.remote_tools,
             contexts,
             state_store,
             #[cfg(feature = "unstable-internals")]

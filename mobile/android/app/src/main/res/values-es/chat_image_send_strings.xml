@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_image_send_to">Las imágenes se envían a %1$s</string>
+    <string name="chat_image_send_to_chat_model">Las imágenes se envían al modelo de este chat</string>
+    <string name="chat_image_send_described">%1$s describe primero las imágenes en el dispositivo (modo de imagen de este chat)</string>
+    <string name="chat_image_send_unsupported">%1$s no puede ver imágenes</string>
+    <string name="chat_image_send_warning_title">No se pueden ver las imágenes</string>
+    <string name="chat_image_send_warning_body">Aún no se ha enviado nada. Elige otro modelo o inicia la descripción de imágenes aparte en los ajustes del chat.</string>
+    <string name="chat_image_send_choose_model">Elegir otro modelo</string>
+    <string name="chat_image_send_open_settings">Abrir los ajustes del chat</string>
+    <string name="chat_image_send_anyway">Enviar de todos modos</string>
+    <string name="chat_image_send_progress">Subiendo la imagen %1$d de %2$d</string>
+    <string name="chat_image_send_memory_limit">Se añadieron %1$d de %2$d imágenes. La app no tiene memoria suficiente para más. Las ya adjuntas se conservan.</string>
+    <string name="chat_image_send_rejected">Este mensaje fue rechazado con sus imágenes. Las imágenes no se vuelven a enviar.</string>
+    <string name="chat_image_send_restore">Recuperar el mensaje con imágenes</string>
+    <string name="chat_image_send_show_more">Mostrar más imágenes (%1$d)</string>
+    <string name="chat_tool_images_rejected">El proveedor rechazó la solicitud con las imágenes abiertas por herramientas. Las imágenes no se vuelven a enviar.</string>
+</resources>

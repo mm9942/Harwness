@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_reader_title">Espace de travail distant</string>
+    <string name="workspace_reader_summary">Vérifier un agent inscrit et lire un fichier ou un dossier via Onion.</string>
+    <string name="workspace_reader_changed">La source a changé. Rouvrez cette vue.</string>
+    <string name="workspace_reader_invalid">Cible invalide ou incompatible. Vérifiez la clé et l’adresse de la passerelle.</string>
+    <string name="workspace_reader_agent">Cette autorisation appartient à un autre agent.</string>
+    <string name="workspace_reader_denied">Accès refusé ou révoqué par l’espace de travail.</string>
+    <string name="workspace_reader_invalid_path">Saisissez un chemin relatif sans remonter au dossier parent.</string>
+    <string name="workspace_reader_failed">L’espace de travail ne peut pas lire ce chemin.</string>
+    <string name="workspace_reader_unavailable">Espace de travail indisponible. Aucun nouvel essai automatique.</string>
+    <string name="workspace_reader_storage">Impossible d’ouvrir l’identité protégée ou le fichier choisi.</string>
+    <string name="workspace_reader_close">Fermer</string>
+    <string name="workspace_reader_onion">Connectez d’abord un profil Onion vérifié.</string>
+    <string name="workspace_reader_enrollment">Enregistrez cet agent distinct en lecture seule auprès du propriétaire via un canal de confiance.</string>
+    <string name="workspace_reader_pin">Agent %1$s\nEmpreinte %2$s</string>
+    <string name="workspace_reader_export">Enregistrer la clé publique de l’agent</string>
+    <string name="workspace_reader_select">Choisir un fichier TOML de destination</string>
+    <string name="workspace_reader_saved">Clé publique enregistrée.</string>
+    <string name="workspace_reader_source">Passerelle %1$s\nEmpreinte %2$s\nSession %3$s</string>
+    <string name="workspace_reader_check">Confirmez cette clé et cette session auprès du propriétaire avant la connexion.</string>
+    <string name="workspace_reader_connect">Se connecter et vérifier les droits</string>
+    <string name="workspace_reader_once">Choisissez une lecture autorisée. Chaque tentative ferme cette connexion.</string>
+    <string name="workspace_reader_path">Chemin relatif</string>
+    <string name="workspace_reader_read">Lire le fichier</string>
+    <string name="workspace_reader_list">Lister le dossier</string>
+    <string name="workspace_reader_wait">Traitement en cours…</string>
+    <string name="workspace_reader_untrusted">Données non fiables. Cette vue privée se fermera à votre départ.</string>
+    <string name="workspace_reader_truncated">Seuls les 64 premiers Kio sont affichés.</string>
+    <string name="workspace_reader_agent_use">Utiliser avec l’assistant de l’appareil</string>
+    <string name="workspace_reader_agent_hint">L’assistant de l’appareil pourra lire ce dossier dans toutes les discussions de l’appareil, dès le prochain message. Ce qu’il lit est envoyé au modèle de la discussion. L’accès prend fin avec la connexion Onion.</string>
+    <string name="workspace_reader_agent_active">L’assistant de l’appareil peut lire ce dossier :\nPasserelle %1$s\nEmpreinte %2$s\nSession %3$s</string>
+    <string name="workspace_reader_agent_ended">La connexion à ce dossier est terminée. L’assistant de l’appareil ne peut plus le lire.</string>
+    <string name="workspace_reader_agent_stop">Ne plus utiliser ce dossier</string>
+</resources>

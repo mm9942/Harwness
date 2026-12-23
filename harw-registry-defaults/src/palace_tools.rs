@@ -20,14 +20,23 @@
 //!   begrenzter Backlink-Expansion (höchstens [`MAX_RECALL_HOPS`] Hops);
 //!   liefert die Bodies (je gekürzt) samt Hop-Pfad und ausgehenden Links.
 //!
+//! # Projektgedächtnis (Plan 24)
+//! Mit [`ToolMemory`] ([`PalaceToolProvider::with_project_memory`]) liest ein
+//! isoliertes Projekt den Palace seines Anteils. Erlaubte fremde Knoten stehen
+//! getrennt unter `foreign`, mit Quelle und gemeinsamem Turn-Budget. Der Filter
+//! nach Herkunft wirkt vor der Suche, weil BM25 vom ganzen Bestand abhängt;
+//! Links und Hops bleiben je Speicher unter sich.
+//!
 //! # Rechteklasse: read-only
-//! Keine Schreibwirkung, kein Netz, kein Prozess. Darum
+//! Keine Wirkung auf den Workspace, kein Netz, kein Prozess; nur beim Lesen
+//! eines freigegebenen Anteils wird die Sitzung dort als Leserin verzeichnet
+//! (harness-eigener Zustand). Darum
 //! [`Permission::ReadWorkspace`] und `parallel_safe`. Die Ausgabe ist
 //! gedeckelt ([`MAX_OUTPUT_CHARS`], Treffer- und Hop-Obergrenzen), sodass
 //! das Werkzeug nie zum unbegrenzten Kontext-Dump wird (§2.3).
 //!
 //! # Nebenläufigkeit
-//! `Send + Sync`; hält nur ein `Arc<KnowledgeStore>`. Der Index kommt aus
+//! `Send + Sync`; hält nur geteilte Speicher. Der Index kommt aus
 //! dem prozessweiten Cache `KnowledgeIndex::cached` (mtime-Signatur).
 //!
 //! # Fehler
@@ -41,15 +50,19 @@ use harw_extension_api::{
     ToolCall, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
     ToolSpec,
 };
+use harw_home::PartLayout;
 use harw_knowledge::memory::palace::{TITLE_KEY, is_agent_readable, scan_wikilinks};
 use harw_knowledge::memory::recall::search;
 use harw_knowledge::{
-    ArtifactKind, KnowledgeArtifact, KnowledgeIndex, KnowledgeStore, RecallQuery, VisibilityScope,
+    ArtifactId, ArtifactKind, KnowledgeArtifact, KnowledgeIndex, KnowledgeStore, RecallQuery,
+    VisibilityScope,
 };
 use harw_tools::args::parse_args;
 use harw_tools::schema_helpers::{object_schema, property};
 use harw_tools::{FunctionToolSpec, JsonSchemaType, Permission};
 use serde::Deserialize;
+
+use crate::memory_tools::{FoundHits, MemoryCall, ToolMemory, guarded, mark_origin};
 
 /// Name des Such-Werkzeugs.
 pub const PALACE_SEARCH: &str = "palace.search";
@@ -85,6 +98,7 @@ pub const MAX_OUTPUT_CHARS: usize = 12_000;
 #[derive(Debug, Clone)]
 pub struct PalaceToolProvider {
     store: Arc<KnowledgeStore>,
+    memory: Option<ToolMemory>,
 }
 
 impl PalaceToolProvider {
@@ -95,7 +109,18 @@ impl PalaceToolProvider {
     ///   `RuntimeServices::knowledge_store` auf Slash/Modell-Werkzeug legt.
     #[must_use]
     pub fn new(store: Arc<KnowledgeStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            memory: None,
+        }
+    }
+
+    /// Bindet das aufgelöste Projektgedächtnis der Sitzung; `None` ändert
+    /// nichts.
+    #[must_use]
+    pub fn with_project_memory(mut self, memory: Option<ToolMemory>) -> Self {
+        self.memory = memory;
+        self
     }
 }
 
@@ -105,12 +130,20 @@ harw_tools::tool_provider! {
         PALACE_SEARCH => {
             spec: search_spec(),
             permission: Permission::ReadWorkspace,
-            executor: PalaceExecutor { store: Arc::clone(&provider.store), tool: PalaceTool::Search },
+            executor: PalaceExecutor {
+                store: Arc::clone(&provider.store),
+                memory: provider.memory.clone(),
+                tool: PalaceTool::Search,
+            },
         },
         PALACE_RECALL => {
             spec: recall_spec(),
             permission: Permission::ReadWorkspace,
-            executor: PalaceExecutor { store: Arc::clone(&provider.store), tool: PalaceTool::Recall },
+            executor: PalaceExecutor {
+                store: Arc::clone(&provider.store),
+                memory: provider.memory.clone(),
+                tool: PalaceTool::Recall,
+            },
         },
     }
 }
@@ -179,23 +212,56 @@ enum PalaceTool {
 
 struct PalaceExecutor {
     store: Arc<KnowledgeStore>,
+    memory: Option<ToolMemory>,
     tool: PalaceTool,
 }
 
 impl ToolExecutor for PalaceExecutor {
     fn execute<'a>(
         &'a self,
-        _context: &'a ToolExecutionContext,
+        context: &'a ToolExecutionContext,
         call: &'a ToolCall,
     ) -> ToolExecutorFuture<'a> {
         let arguments = call.arguments.clone();
+        let session = context.session_id().to_string();
+        let turn = context.turn_id().to_string();
         Box::pin(async move {
-            Ok(match self.tool {
-                PalaceTool::Search => execute_search(&self.store, arguments),
-                PalaceTool::Recall => execute_recall(&self.store, arguments),
+            Ok(match &self.memory {
+                None => match self.tool {
+                    PalaceTool::Search => execute_search(&self.store, arguments),
+                    PalaceTool::Recall => execute_recall(&self.store, arguments),
+                },
+                Some(memory) => execute_in_context(
+                    memory.call(&session, &turn),
+                    &self.store,
+                    self.tool,
+                    arguments,
+                ),
             })
         })
     }
+}
+
+/// Beide Werkzeuge mit aufgelöstem Projektgedächtnis.
+fn execute_in_context(
+    call: MemoryCall<'_>,
+    store: &KnowledgeStore,
+    tool: PalaceTool,
+    arguments: serde_json::Value,
+) -> ToolOutput {
+    let name = match tool {
+        PalaceTool::Search => PALACE_SEARCH,
+        PalaceTool::Recall => PALACE_RECALL,
+    };
+    guarded(
+        Some(call.memory),
+        name,
+        |memory| memory.check_knowledge_read(store),
+        || match tool {
+            PalaceTool::Search => search_with(store, Some(call), arguments),
+            PalaceTool::Recall => recall_with(store, Some(call), arguments),
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,11 +292,48 @@ struct RecallArgs {
 /// diesem Scope — die eigentliche Zugriffsentscheidung ist der Filter hier.
 fn agent_view(store: &KnowledgeStore) -> Result<KnowledgeIndex, String> {
     let full = KnowledgeIndex::cached(store).map_err(|error| error.to_string())?;
+    Ok(readable_part(&full))
+}
+
+fn readable_part(full: &KnowledgeIndex) -> KnowledgeIndex {
     let mut view = KnowledgeIndex::new();
     for artifact in full.iter().filter(|artifact| is_agent_readable(artifact)) {
         view.insert(artifact.clone());
     }
-    Ok(view)
+    view
+}
+
+/// Hängt die fremden Knoten an `output`. `find` durchsucht je Speicher einen
+/// eigenen Teil-Index: gleiche Ids in zwei Speichern sind verschiedene Knoten.
+fn attach_foreign(
+    call: MemoryCall<'_>,
+    limit: usize,
+    text_field: &str,
+    output: &mut serde_json::Value,
+    find: impl Fn(&KnowledgeIndex) -> Result<FoundHits, String>,
+) -> Result<(), String> {
+    let mut foreign = call.foreign(limit);
+    foreign.add_shared(text_field, |store, filter| {
+        let visible = store
+            .index_for_origins(filter)
+            .map_err(|error| error.to_string())?;
+        let view = readable_part(&visible);
+        let mut found = find(&view)?;
+        for hit in &mut found.hits {
+            let origin = hit["id"]
+                .as_str()
+                .and_then(|id| view.get(&ArtifactId::new(id)))
+                .map(|node| node.frontmatter.origin())
+                .unwrap_or_default();
+            mark_origin(hit, &origin);
+        }
+        Ok(found)
+    });
+    foreign.add_released(text_field, |dir| {
+        let knowledge = PartLayout::at(dir.to_path_buf()).knowledge;
+        find(&agent_view(&KnowledgeStore::new(&knowledge))?)
+    });
+    foreign.attach(output)
 }
 
 /// Titel eines Knotens (`extra.title`, sonst die Id).
@@ -271,6 +374,14 @@ fn palace_query(text: &str, max_hops: u8, limit: usize) -> RecallQuery {
 
 /// Kern von `palace.search` (testbar ohne Sandbox-Kontext).
 fn execute_search(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolOutput {
+    search_with(store, None, arguments)
+}
+
+fn search_with(
+    store: &KnowledgeStore,
+    call: Option<MemoryCall<'_>>,
+    arguments: serde_json::Value,
+) -> ToolOutput {
     let args: SearchArgs = match parse_args(PALACE_SEARCH, &arguments) {
         Ok(args) => args,
         Err(out) => return out,
@@ -286,10 +397,23 @@ fn execute_search(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolO
         Ok(view) => view,
         Err(error) => return ToolOutput::error(format!("{PALACE_SEARCH}: {error}")),
     };
-    let result = match search(&view, &palace_query(&args.query, 0, limit)) {
-        Ok(result) => result,
+    let find = |view: &KnowledgeIndex| find_snippets(view, &args.query, limit);
+    let FoundHits { hits, truncated } = match find(&view) {
+        Ok(found) => found,
         Err(error) => return ToolOutput::error(format!("{PALACE_SEARCH}: {error}")),
     };
+    let mut output = serde_json::json!({ "hits": hits, "truncated": truncated });
+    if let Some(call) = call
+        && let Err(error) = attach_foreign(call, limit, "snippet", &mut output, find)
+    {
+        return ToolOutput::error(format!("{PALACE_SEARCH}: {error}"));
+    }
+    ToolOutput::json(output)
+}
+
+/// Die Treffer von `palace.search` in einem Teil-Index.
+fn find_snippets(view: &KnowledgeIndex, query: &str, limit: usize) -> Result<FoundHits, String> {
+    let result = search(view, &palace_query(query, 0, limit)).map_err(|error| error.to_string())?;
     let mut budget = MAX_OUTPUT_CHARS;
     let mut truncated = result.truncated;
     let mut hits = Vec::new();
@@ -310,11 +434,19 @@ fn execute_search(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolO
             "snippet": snippet,
         }));
     }
-    ToolOutput::json(serde_json::json!({ "hits": hits, "truncated": truncated }))
+    Ok(FoundHits { hits, truncated })
 }
 
 /// Kern von `palace.recall` (testbar ohne Sandbox-Kontext).
 fn execute_recall(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolOutput {
+    recall_with(store, None, arguments)
+}
+
+fn recall_with(
+    store: &KnowledgeStore,
+    call: Option<MemoryCall<'_>>,
+    arguments: serde_json::Value,
+) -> ToolOutput {
     let args: RecallArgs = match parse_args(PALACE_RECALL, &arguments) {
         Ok(args) => args,
         Err(out) => return out,
@@ -336,10 +468,33 @@ fn execute_recall(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolO
         Ok(view) => view,
         Err(error) => return ToolOutput::error(format!("{PALACE_RECALL}: {error}")),
     };
-    let result = match search(&view, &palace_query(&args.query, max_hops, limit)) {
-        Ok(result) => result,
+    let find = |view: &KnowledgeIndex| find_nodes(view, &args.query, max_hops, limit);
+    let FoundHits { hits, truncated } = match find(&view) {
+        Ok(found) => found,
         Err(error) => return ToolOutput::error(format!("{PALACE_RECALL}: {error}")),
     };
+    let mut output = serde_json::json!({
+        "nodes": hits,
+        "max_hops": max_hops,
+        "truncated": truncated,
+    });
+    if let Some(call) = call
+        && let Err(error) = attach_foreign(call, limit, "body", &mut output, find)
+    {
+        return ToolOutput::error(format!("{PALACE_RECALL}: {error}"));
+    }
+    ToolOutput::json(output)
+}
+
+/// Die Knoten von `palace.recall` in einem Teil-Index.
+fn find_nodes(
+    view: &KnowledgeIndex,
+    query: &str,
+    max_hops: u8,
+    limit: usize,
+) -> Result<FoundHits, String> {
+    let result =
+        search(view, &palace_query(query, max_hops, limit)).map_err(|error| error.to_string())?;
     let mut budget = MAX_OUTPUT_CHARS;
     let mut truncated = result.truncated;
     let mut nodes = Vec::new();
@@ -361,10 +516,7 @@ fn execute_recall(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolO
             .iter()
             .map(ToString::to_string)
             .chain(scan_wikilinks(&node.body))
-            .filter(|target| {
-                view.get(&harw_knowledge::ArtifactId::new(target.as_str()))
-                    .is_some()
-            })
+            .filter(|target| view.get(&ArtifactId::new(target.as_str())).is_some())
             .collect();
         links.sort();
         links.dedup();
@@ -378,11 +530,10 @@ fn execute_recall(store: &KnowledgeStore, arguments: serde_json::Value) -> ToolO
             "body": body,
         }));
     }
-    ToolOutput::json(serde_json::json!({
-        "nodes": nodes,
-        "max_hops": max_hops,
-        "truncated": truncated,
-    }))
+    Ok(FoundHits {
+        hits: nodes,
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -392,7 +543,7 @@ mod tests {
     use harw_extension_api::contributors::ToolProvider;
     use harw_knowledge::memory::palace::{PalaceStatus, set_status};
     use harw_knowledge::memory::topic;
-    use harw_knowledge::{AgentId, ArtifactId, Frontmatter};
+    use harw_knowledge::{AgentId, Frontmatter, KnowledgeOrigin, OriginProjectId};
 
     fn temporary_store(label: &str) -> TestResult<Arc<KnowledgeStore>> {
         let nonce = std::time::SystemTime::now()
@@ -661,6 +812,133 @@ mod tests {
         // Je Body höchstens RECALL_BODY_CHARS plus Auslassungszeichen.
         assert!(total <= MAX_OUTPUT_CHARS + 8, "{total}");
         std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn an_isolated_project_sees_foreign_nodes_only_by_origin() -> TestResult {
+        use crate::memory_tools::fixture::{Reads, World, error_of, json_of, values};
+        let world = World::new()?;
+        const NONE: &[&str] = &[];
+        let project =
+            OriginProjectId::parse(&"a".repeat(32)).ok_or(TestError::Missing("project id"))?;
+        for (slug, origin) in [
+            ("general", KnowledgeOrigin::General),
+            ("project", KnowledgeOrigin::Project(project)),
+            ("unknown", KnowledgeOrigin::Unknown),
+        ] {
+            write_node(
+                &world.shared_knowledge().with_write_origin(origin),
+                slug,
+                PalaceStatus::Established,
+                VisibilityScope::OperatorOnly,
+                "Canary Wissen.",
+            )?;
+        }
+        for (name, general, unknown, projects, expected) in [
+            ("none", false, false, false, NONE),
+            ("general", true, false, false, &["general"][..]),
+            ("unknown", true, true, false, &["general", "unknown"][..]),
+            ("projects", false, false, true, &["project"][..]),
+            (
+                "all",
+                true,
+                true,
+                true,
+                &["general", "project", "unknown"][..],
+            ),
+        ] {
+            let reads = Reads {
+                general,
+                unknown,
+                projects,
+            };
+            let record = world.isolate(name, reads, false)?;
+            let part = PartLayout::at(world.part_dir(&record)?).knowledge;
+            let own = KnowledgeStore::new(&part);
+            write_node(
+                &own,
+                "own",
+                PalaceStatus::Established,
+                VisibilityScope::OperatorOnly,
+                "Canary im Anteil.",
+            )?;
+            let memory = world.memory(name)?;
+            for (tool, key) in [(PalaceTool::Search, "hits"), (PalaceTool::Recall, "nodes")] {
+                let arguments = serde_json::json!({ "query": "canary" });
+                let output = json_of(execute_in_context(
+                    memory.call("s", "t"),
+                    &own,
+                    tool,
+                    arguments.clone(),
+                ))?;
+                assert_eq!(ids(&output, key), ["palace/own"]);
+                assert_eq!(values(&output, "foreign", "source"), expected);
+                assert_eq!(output.get("foreign").is_none(), expected.is_empty());
+
+                let wrong = error_of(execute_in_context(
+                    memory.call("s", "t"),
+                    &world.shared_knowledge(),
+                    tool,
+                    arguments,
+                ))?;
+                assert!(wrong.contains("gehört nicht"), "{wrong}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Neun fremde Treffer aus zwei Werkzeugen: acht kommen an, der nächste
+    /// Turn beginnt neu.
+    #[test]
+    fn foreign_hits_share_one_turn_budget_across_tools() -> TestResult {
+        use crate::memory_tools::MAX_FOREIGN_HITS;
+        use crate::memory_tools::fixture::{Reads, World, json_of, values, write_fact};
+        let world = World::new()?;
+        let shared = world
+            .shared_knowledge()
+            .with_write_origin(KnowledgeOrigin::General);
+        for index in 0..4 {
+            write_node(
+                &shared,
+                &format!("n{index}"),
+                PalaceStatus::Established,
+                VisibilityScope::OperatorOnly,
+                "Canary Wissen.",
+            )?;
+        }
+        for index in 0..5 {
+            write_fact(
+                &world.shared_facts(),
+                harw_memory::FactScope::Global,
+                Some(harw_memory::OriginLabel::General),
+                &format!("f{index}"),
+                &format!("Canary {index}"),
+            )?;
+        }
+        let reads = Reads {
+            general: true,
+            ..Reads::default()
+        };
+        let record = world.isolate("garden", reads, false)?;
+        let own = KnowledgeStore::new(&PartLayout::at(world.part_dir(&record)?).knowledge);
+        let memory = world.memory("garden")?;
+        for turn in ["t1", "t2"] {
+            let query = serde_json::json!({ "query": "canary" });
+            let facts = json_of(world.recall("garden", memory.call("s", turn), query.clone())?)?;
+            assert!(facts.get("foreign_notice").is_none());
+            let nodes = json_of(execute_in_context(
+                memory.call("s", turn),
+                &own,
+                PalaceTool::Search,
+                query,
+            ))?;
+            let delivered = values(&facts, "foreign", "source").len()
+                + values(&nodes, "foreign", "source").len();
+            assert_eq!(delivered, MAX_FOREIGN_HITS);
+            assert_eq!(nodes["foreign_truncated"], serde_json::json!(true));
+            assert!(nodes["foreign_notice"].is_string());
+        }
         Ok(())
     }
 }

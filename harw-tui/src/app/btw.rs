@@ -415,14 +415,15 @@ impl ChatApp {
     /// Einhängepunkte: Turn-Beginn (`run_turn_streaming`, mit dem Nutzertext
     /// des Turns) und eine im Leerlauf abgeschickte `/btw`-Zeile (`run_loop`).
     pub(super) fn capture_btw_snapshot(&mut self, session: &AgentSession, in_flight: Option<&str>) {
-        self.btw
+        self.turn_ui
+            .btw
             .set_snapshot(BtwSnapshot::from_session(session, in_flight));
     }
 
     /// Modell-Anbindung: Test-Vorgabe, sonst Wurzel-Provider der Montage mit
     /// deren Live-Bus.
     fn btw_backend(&self) -> Option<BtwBackend> {
-        if let Some(backend) = &self.btw.backend_override {
+        if let Some(backend) = &self.turn_ui.btw.backend_override {
             return Some(backend.clone());
         }
         self.runtime()
@@ -446,13 +447,13 @@ impl ChatApp {
             self.push_lines(vec![Line::from(BTW_USAGE_HINT)]);
             return;
         }
-        if self.btw.is_pending() {
+        if self.turn_ui.btw.is_pending() {
             self.push_lines(vec![Line::from(
                 "Es läuft bereits eine /btw-Nebenfrage — bitte warten oder mit Esc abbrechen.",
             )]);
             return;
         }
-        let Some(snapshot) = self.btw.snapshot.as_ref() else {
+        let Some(snapshot) = self.turn_ui.btw.snapshot.as_ref() else {
             self.push_lines(vec![Line::from(
                 "⚠ /btw: kein Gesprächsstand verfügbar — bitte nach dem ersten Turn erneut versuchen.",
             )]);
@@ -478,11 +479,11 @@ impl ChatApp {
 
         let cell: SharedBtwCell = Arc::new(Mutex::new(BtwCell::new(question)));
         self.push_cell(Box::new(Arc::clone(&cell)));
-        self.btw.next_id = self.btw.next_id.wrapping_add(1);
-        let id = self.btw.next_id;
-        let tx = self.btw.tx.clone();
-        let waker = self.btw.waker.clone();
-        let timeout = self.btw.timeout;
+        self.turn_ui.btw.next_id = self.turn_ui.btw.next_id.wrapping_add(1);
+        let id = self.turn_ui.btw.next_id;
+        let tx = self.turn_ui.btw.tx.clone();
+        let waker = self.turn_ui.btw.waker.clone();
+        let timeout = self.turn_ui.btw.timeout;
         let task_cell = Arc::clone(&cell);
         let task_cancel = cancel.clone();
         let language = self.language;
@@ -529,7 +530,7 @@ impl ChatApp {
                 waker.schedule_frame();
             }
         });
-        self.btw.job = Some(BtwJob {
+        self.turn_ui.btw.job = Some(BtwJob {
             id,
             cell,
             cancel,
@@ -543,10 +544,10 @@ impl ChatApp {
     /// # Rückgabe
     /// `true`, wenn eine wartende Nebenfrage abgebrochen wurde.
     pub(super) fn cancel_btw(&mut self) -> bool {
-        if !self.btw.is_pending() {
+        if !self.turn_ui.btw.is_pending() {
             return false;
         }
-        let Some(job) = self.btw.job.take() else {
+        let Some(job) = self.turn_ui.btw.job.take() else {
             return false;
         };
         job.cancel.cancel(CancelReason::User);
@@ -566,10 +567,14 @@ impl ChatApp {
             return false;
         }
         if self.has_popup()
-            || self.mention_popup.as_ref().is_some_and(|p| !p.is_empty())
-            || self.overlay.is_some()
-            || self.pending_approval_dialog.is_some()
-            || self.pending_host_permit_dialog.is_some()
+            || self
+                .interaction
+                .mention_popup
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+            || self.session_ui.overlay.is_some()
+            || self.approval.pending_approval_dialog.is_some()
+            || self.approval.pending_host_permit_dialog.is_some()
         {
             return false;
         }
@@ -586,10 +591,16 @@ impl ChatApp {
     /// `true`, wenn sich Sichtbares änderte.
     pub(super) fn poll_btw(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(done) = self.btw.rx.try_recv() {
+        while let Ok(done) = self.turn_ui.btw.rx.try_recv() {
             changed = true;
-            if self.btw.job.as_ref().is_some_and(|job| job.id == done.id) {
-                self.btw.job = None;
+            if self
+                .turn_ui
+                .btw
+                .job
+                .as_ref()
+                .is_some_and(|job| job.id == done.id)
+            {
+                self.turn_ui.btw.job = None;
             }
             if let Some(error) = done.error {
                 tracing::debug!(id = done.id, "tui.btw.failed");
@@ -646,7 +657,8 @@ mod tests {
     }
 
     fn rendered(app: &ChatApp) -> String {
-        app.cells
+        app.conversation
+            .cells
             .iter()
             .flat_map(|cell| cell.display_lines(120, style::Theme::Dark))
             .map(|line| {
@@ -666,9 +678,10 @@ mod tests {
     ) -> TestResult<(ChatApp, CancelToken)> {
         let mut app = test_chat_app()?;
         let turn_cancel = CancelToken::new();
-        app.active_cancel = Some(turn_cancel.clone());
-        app.btw.set_snapshot(snapshot_with_history());
-        app.btw
+        app.turn_ui.active_cancel = Some(turn_cancel.clone());
+        app.turn_ui.btw.set_snapshot(snapshot_with_history());
+        app.turn_ui
+            .btw
             .set_backend_for_test(BtwBackend::new(provider, hub), Duration::from_secs(5));
         Ok((app, turn_cancel))
     }
@@ -676,7 +689,7 @@ mod tests {
     /// Wartet, bis der Task seine Abschlussmeldung geschickt hat.
     async fn wait_until_done(app: &mut ChatApp) -> TestResult {
         for _ in 0..200 {
-            if app.poll_btw() && !app.btw.is_pending() {
+            if app.poll_btw() && !app.turn_ui.btw.is_pending() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -705,8 +718,11 @@ mod tests {
         let outcome = route_busy_command(&mut app, "/btw welches Modul?".to_owned());
         assert_eq!(outcome, BusyKeyOutcome::Local);
         assert!(!turn_cancel.is_cancelled(), "Turn darf nicht abbrechen");
-        assert!(app.deferred_input.is_empty(), "nicht zurückgestellt");
-        assert!(app.pending_turns.is_empty(), "kein Chat-Turn");
+        assert!(
+            app.turn_ui.deferred_input.is_empty(),
+            "nicht zurückgestellt"
+        );
+        assert!(app.turn_ui.pending_turns.is_empty(), "kein Chat-Turn");
         assert!(rendered(&app).contains("btw … denkt"));
 
         wait_until_done(&mut app).await?;
@@ -750,21 +766,23 @@ mod tests {
         let recording = Arc::new(RecordingModelProvider::with_response("Antwort"));
         let (mut app, _turn) = busy_app(recording, None)?;
         let history_before = app
+            .turn_ui
             .btw
             .snapshot()
             .map(|snapshot| snapshot.history.len())
             .ok_or(TestError::Missing("Schnappschuss"))?;
-        let export_before = app.export_entries.len();
-        let input_history_before = app.input.history().len();
+        let export_before = app.session_ui.export_entries.len();
+        let input_history_before = app.interaction.input.history().len();
 
         // Derselbe Weg wie ein abgeschicktes Enter im Composer.
         app.remember_input("/btw geheim?");
         let _ = route_busy_command(&mut app, "/btw geheim?".to_owned());
         wait_until_done(&mut app).await?;
 
-        assert_eq!(app.input.history().len(), input_history_before);
-        assert_eq!(app.export_entries.len(), export_before);
+        assert_eq!(app.interaction.input.history().len(), input_history_before);
+        assert_eq!(app.session_ui.export_entries.len(), export_before);
         let history_after = app
+            .turn_ui
             .btw
             .snapshot()
             .map(|snapshot| snapshot.history.len())
@@ -780,7 +798,7 @@ mod tests {
         app.start_btw("erste");
         let cells = app.cells_len();
         app.start_btw("zweite");
-        assert!(app.btw.is_pending());
+        assert!(app.turn_ui.btw.is_pending());
         assert_eq!(
             app.cells_len(),
             cells + 1,
@@ -799,7 +817,7 @@ mod tests {
         let recording = Arc::new(RecordingModelProvider::with_response("x"));
         let (mut app, _turn) = busy_app(recording.clone(), None)?;
         let _ = route_busy_command(&mut app, "/btw".to_owned());
-        assert!(!app.btw.is_pending());
+        assert!(!app.turn_ui.btw.is_pending());
         assert!(rendered(&app).contains("Usage: /btw <question>"));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(recording.recorded().is_empty());
@@ -811,12 +829,12 @@ mod tests {
     async fn esc_cancels_btw_but_not_the_turn() -> TestResult {
         let (mut app, turn_cancel) = busy_app(Arc::new(NeverProvider), None)?;
         app.start_btw("dauert");
-        assert!(app.btw.is_pending());
+        assert!(app.turn_ui.btw.is_pending());
 
         let esc = TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         let outcome = handle_busy_event(&mut app, esc);
         assert_eq!(outcome, BusyKeyOutcome::Redraw);
-        assert!(!app.btw.is_pending());
+        assert!(!app.turn_ui.btw.is_pending());
         assert!(!turn_cancel.is_cancelled(), "erstes Esc gilt nur /btw");
         assert!(rendered(&app).contains("btw abgebrochen"));
 
@@ -851,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn btw_timeout_shows_system_line() -> TestResult {
         let (mut app, _turn) = busy_app(Arc::new(NeverProvider), None)?;
-        app.btw.timeout = Duration::from_millis(20);
+        app.turn_ui.btw.timeout = Duration::from_millis(20);
         app.start_btw("zu langsam");
         wait_until_done(&mut app).await?;
         let text = rendered(&app);

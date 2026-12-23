@@ -2,7 +2,8 @@ use harw_protocol::session_wire::{
     CatalogLive, CatalogModel as WireCatalogModel, CatalogProvider, CatalogResult, CatalogRole,
     CommandEffect, CommandEntry, CommandHint, CommandOrigin, CommandsListResult, ConfigEntry,
     HolderInfo, HolderKind, HostedState, LastOrigin, ProjectSummary, ProviderAuthKind,
-    ReadOnlyReason, RowOrigin, SecretPutResult, SessionRow, SessionRowPurpose, ShareInfo, ShareMode,
+    ReadOnlyReason, RowOrigin, SecretPutResult, SessionRow, SessionRowPurpose, ShareInfo,
+    ShareMode,
 };
 use harw_protocol::{Cursor, PortError};
 use harw_types::PermissionTier;
@@ -141,6 +142,11 @@ pub struct ConnectionStatus {
     pub attempt: u32,
     /// Unix time in ms of the next scheduled dial while waiting in backoff, else None.
     pub next_retry_at_ms: Option<u64>,
+    /// Live pinned Onion generation eligible for the optional DoD stream.
+    pub dod_link_generation: Option<u64>,
+    /// Ephemeral identity of this authenticated host link, including the local host.
+    #[uniffi(default = None)]
+    pub overview_link: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -199,10 +205,14 @@ pub struct SessionSnapshot {
     pub online: bool,
     pub can_submit: bool,
     pub can_approve: bool,
+    /// Opaque identity of the attached visit that displayed the current requests.
+    pub approval_visit: Option<String>,
     pub can_interrupt: bool,
     pub running_turn_id: Option<String>,
     /// An acknowledged root turn abort or host-restart interruption.
     pub last_turn_interrupted: bool,
+    /// The latest observed root turn's context; absent during attachment catch-up.
+    pub turn_context: Option<MobileTurnContext>,
     pub transcript: Vec<TranscriptEntry>,
     pub live_text: Option<String>,
     pub live_reasoning: Option<String>,
@@ -214,6 +224,129 @@ pub struct SessionSnapshot {
     pub jobs: Vec<MobileJob>,
     pub reasoning: Vec<ReasoningLine>,
     pub finished: Vec<FinishedCategory>,
+    /// Latest observed revision per root or child plan, newest observation first.
+    #[uniffi(default = [])]
+    pub plan_updates: Vec<MobileSessionPlanUpdate>,
+    /// End of the provider rate-limit wait of the running turn, on this phone's
+    /// clock in Unix milliseconds. A past time means the retry is due. None = no wait.
+    #[uniffi(default = None)]
+    pub rate_limit_until_millis: Option<i64>,
+}
+
+/// A validated action summary on this session stream. It grants no operation.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileSessionPlanUpdate {
+    pub session_id: String,
+    pub agent: Option<String>,
+    pub cursor: SessionCursor,
+    pub plan_id: String,
+    pub revision: u64,
+    pub summary: String,
+}
+
+/// Numeric projection of root turn events on the current session attachment.
+/// `turn_id` is empty when a compaction was seen but no turn yet.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileTurnContext {
+    pub turn_id: String,
+    pub round: Option<MobileContextRound>,
+    pub compaction: Option<MobileContextCompaction>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileContextRound {
+    pub used_tokens: Option<u64>,
+    pub window_tokens: Option<u64>,
+    pub estimated_next_tokens: Option<u64>,
+    pub threshold_tokens: Option<u64>,
+    pub reserve_tokens: Option<u64>,
+    pub history_items_dropped: u32,
+    pub diagnostics: Option<MobileRequestDiagnostics>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileContextCompaction {
+    pub items_before: u32,
+    pub items_after: u32,
+    pub tokens_before: Option<u64>,
+    pub tokens_after: Option<u64>,
+    pub summarized: bool,
+    pub elided_results: u32,
+    /// No later model round has been measured yet.
+    #[uniffi(default = true)]
+    pub latest: bool,
+}
+
+mod request_inspector;
+pub use request_inspector::{
+    MobileAdmittedContextCost, MobileRequestInspector, MobileRequestMode, MobileRequestRole,
+};
+
+/// UniFFI representation of the shared RequestDiagnostics. Provider usage
+/// remains optional, including individual cache and reasoning counters.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MobileRequestDiagnostics {
+    pub estimated_prompt_tokens: u64,
+    pub estimated_payload_bytes: u64,
+    pub system_bytes: u64,
+    pub instruction_bytes: u64,
+    pub data_bytes: u64,
+    pub history_bytes: u64,
+    pub media_bytes: u64,
+    pub tool_schema_bytes: u64,
+    pub legacy_context_bytes: u64,
+    pub offered_tools: u32,
+    pub included_fragments: u32,
+    pub omitted_fragments: u32,
+    pub observed_input_tokens: Option<u64>,
+    pub observed_output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_separate: bool,
+    /// Full signed range, including negative values beyond i64.
+    #[uniffi(default = None)]
+    pub residual_tokens: Option<String>,
+    #[uniffi(default = None)]
+    pub inspector: Option<MobileRequestInspector>,
+}
+
+impl From<&harw_types::RequestDiagnostics> for MobileRequestDiagnostics {
+    fn from(diagnostics: &harw_types::RequestDiagnostics) -> Self {
+        let size = &diagnostics.size;
+        let observed = diagnostics.observed_usage.as_ref();
+        Self {
+            estimated_prompt_tokens: diagnostics.estimated_prompt_tokens,
+            estimated_payload_bytes: size.total_bytes(),
+            system_bytes: size.system_bytes,
+            instruction_bytes: size.instruction_bytes,
+            data_bytes: size.data_bytes,
+            history_bytes: size.history_bytes,
+            media_bytes: size.media_bytes,
+            tool_schema_bytes: size.tool_schema_bytes,
+            legacy_context_bytes: size.legacy_context_bytes,
+            offered_tools: diagnostics.offered_tools,
+            included_fragments: diagnostics.included_fragments,
+            omitted_fragments: diagnostics.omitted_fragments,
+            observed_input_tokens: observed.map(|usage| usage.input_tokens),
+            observed_output_tokens: observed.map(|usage| usage.output_tokens),
+            cache_read_tokens: observed.and_then(|usage| usage.cached_tokens),
+            cache_write_tokens: observed.and_then(|usage| usage.cache_write_tokens),
+            reasoning_tokens: observed.and_then(|usage| usage.reasoning_tokens),
+            cache_separate: observed.is_some_and(|usage| usage.cache_separate),
+            residual_tokens: diagnostics.residual_tokens().map(|value| {
+                if value > 0 {
+                    format!("+{value}")
+                } else {
+                    value.to_string()
+                }
+            }),
+            inspector: diagnostics
+                .inspector
+                .as_deref()
+                .and_then(MobileRequestInspector::project),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -223,6 +356,7 @@ pub enum TranscriptKind {
     Tool,
     Error,
     Reasoning,
+    Notice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -242,6 +376,8 @@ pub struct TranscriptEntry {
     pub images: Vec<String>,
     /// Kept separate from the flattened text required by displayed-fork proofs.
     pub user_presentation: Option<UserTranscriptPresentation>,
+    #[uniffi(default = [])]
+    pub files: Vec<crate::MobileChatFile>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -329,6 +465,27 @@ pub struct MobileApproval {
     pub requested_at: String,
     pub timeout_at: String,
     pub decisions: Vec<ApprovalDecision>,
+    /// Preserves the host's question kind when its answer form cannot decode.
+    pub is_question: bool,
+    pub questions: Vec<MobileApprovalQuestion>,
+    pub details: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileApprovalQuestion {
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<MobileApprovalQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct MobileApprovalQuestionOption {
+    pub label: String,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -461,6 +618,9 @@ pub struct MobileProject {
     pub active_count: u32,
     /// RFC 3339, like `MobileSession.updated_at`.
     pub last_activity: String,
+    /// `None` = the host makes no statement.
+    #[uniffi(default = None)]
+    pub memory: Option<crate::core::project_memory::MobileProjectMemoryBadge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -538,6 +698,9 @@ pub struct MobileSessionRow {
     pub holder: Option<MobileHolder>,
     pub last_origin: Option<MobileLastOrigin>,
     pub first_message: Option<String>,
+    /// `None` = the host makes no statement.
+    #[uniffi(default = None)]
+    pub memory: Option<crate::core::project_memory::MobileProjectMemoryBadge>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -600,6 +763,7 @@ impl From<ProjectSummary> for MobileProject {
             session_count: project.session_count,
             active_count: project.active_count,
             last_activity: project.last_activity.to_string(),
+            memory: project.memory.map(Into::into),
         }
     }
 }
@@ -673,7 +837,9 @@ impl From<SessionRow> for MobileSessionRow {
                 SessionRowPurpose::Dream => MobileSessionPurpose::Dream,
                 SessionRowPurpose::Diary => MobileSessionPurpose::Diary,
                 SessionRowPurpose::Ledger => MobileSessionPurpose::Ledger,
-                SessionRowPurpose::MemoryReconciliation => MobileSessionPurpose::MemoryReconciliation,
+                SessionRowPurpose::MemoryReconciliation => {
+                    MobileSessionPurpose::MemoryReconciliation
+                }
                 SessionRowPurpose::AutomaticWorkbench => MobileSessionPurpose::AutomaticWorkbench,
                 SessionRowPurpose::Unknown => MobileSessionPurpose::Unknown,
             },
@@ -682,6 +848,7 @@ impl From<SessionRow> for MobileSessionRow {
             holder: row.holder.map(Into::into),
             last_origin: row.last_origin.map(Into::into),
             first_message: row.first_message,
+            memory: row.memory.map(Into::into),
         }
     }
 }
@@ -1182,6 +1349,10 @@ impl From<SecretPutResult> for ManageSecretHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::project_memory::MobileProjectMemoryState;
+    use harw_protocol::project_memory::{
+        ProjectMemoryBadge, ProjectMemorySettings, ProjectMemoryState,
+    };
     use harw_types::SessionId;
 
     fn timestamp(raw: &str) -> jiff::Timestamp {
@@ -1208,6 +1379,7 @@ mod tests {
             }),
             last_origin: Some(LastOrigin::Tui),
             first_message: Some("Hallo".to_owned()),
+            memory: None,
         }
     }
 
@@ -1230,6 +1402,42 @@ mod tests {
         assert_eq!(holder.since, "2026-01-02T03:00:00Z");
         assert_eq!(row.last_origin, Some(MobileLastOrigin::Tui));
         assert_eq!(row.first_message.as_deref(), Some("Hallo"));
+        // No statement is not the normal memory.
+        assert!(row.memory.is_none());
+    }
+
+    #[test]
+    fn session_row_keeps_the_memory_badge() {
+        let badge = |state, settings| ProjectMemoryBadge {
+            state,
+            project_id: None,
+            part_id: None,
+            settings,
+            learned_in: None,
+        };
+        let mapped = |memory| {
+            MobileSessionRow::from(SessionRow {
+                memory: Some(memory),
+                ..full_row()
+            })
+            .memory
+            .expect("badge")
+        };
+        let isolated = mapped(badge(
+            ProjectMemoryState::Isolated,
+            Some(ProjectMemorySettings {
+                read_general: true,
+                include_unknown_origin: false,
+                read_projects: false,
+                released: false,
+            }),
+        ));
+        assert_eq!(isolated.state, MobileProjectMemoryState::Isolated);
+        let settings = isolated.settings.expect("settings");
+        assert!(settings.read_general && !settings.read_projects);
+        let unknown = mapped(badge(ProjectMemoryState::Unknown, None));
+        assert_eq!(unknown.state, MobileProjectMemoryState::Unknown);
+        assert!(unknown.settings.is_none());
     }
 
     #[test]
@@ -1268,6 +1476,7 @@ mod tests {
             session_count: 4,
             last_activity: timestamp("2026-01-02T03:04:05Z"),
             active_count: 1,
+            memory: None,
         }
         .into();
         assert_eq!(project.project_key, "");

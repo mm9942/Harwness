@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_timed_hold">A las %1$s, Warden preveía la liberación a las %2$s. La liberación real no está confirmada.</string>
+</resources>

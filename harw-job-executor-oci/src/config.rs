@@ -42,6 +42,23 @@ pub struct OciConfig {
     pub control_timeout: Duration,
     /// Size of the writable scratch tmpfs at `/work`, in bytes.
     pub work_tmpfs_bytes: u64,
+    /// Network of `WorkspaceBuild` containers. `None` keeps the engine's
+    /// `bridge`; every other profile stays without a network.
+    pub network: Option<String>,
+    /// Signal a graceful stop sends first (`SIGINT`, ...). `None` leaves the
+    /// image's own setting.
+    pub stop_signal: Option<String>,
+}
+
+/// Whether `name` is a bridge or a named engine network. Modes that share a
+/// namespace, carry options or mean "no network" are refused.
+fn admitted_network(name: &str) -> bool {
+    !matches!(name, "" | "none" | "host")
+        && !name.starts_with("slirp4netns")
+        && !name.starts_with("pasta")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 impl OciConfig {
@@ -59,6 +76,8 @@ impl OciConfig {
             max_body_bytes: 4 * 1024 * 1024,
             control_timeout: Duration::from_secs(30),
             work_tmpfs_bytes: 256 * 1024 * 1024,
+            network: None,
+            stop_signal: None,
         }
     }
 
@@ -73,8 +92,9 @@ impl OciConfig {
     /// Validates the configuration.
     ///
     /// # Errors
-    /// [`OciError::Config`] for a label-unsafe owner/tenant or a
-    /// non-positive limit.
+    /// [`OciError::Config`] for a label-unsafe owner/tenant, a non-positive
+    /// limit, a network that is not a plain engine network or a malformed
+    /// stop signal.
     pub fn validate(&self) -> Result<(), OciError> {
         if self.engine == EngineKind::Kubernetes {
             return Err(OciError::Config(
@@ -85,6 +105,23 @@ impl OciConfig {
             .map_err(|error| OciError::Config(error.to_string()))?;
         if self.max_body_bytes == 0 || self.stop_grace_secs == 0 || self.work_tmpfs_bytes == 0 {
             return Err(OciError::Config("limits must be positive".into()));
+        }
+        if self
+            .network
+            .as_deref()
+            .is_some_and(|name| !admitted_network(name))
+        {
+            return Err(OciError::Config(
+                "the network must be a bridge or a named engine network".into(),
+            ));
+        }
+        if self.stop_signal.as_deref().is_some_and(|signal| {
+            signal.is_empty()
+                || !signal
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }) {
+            return Err(OciError::Config("the stop signal is malformed".into()));
         }
         Ok(())
     }

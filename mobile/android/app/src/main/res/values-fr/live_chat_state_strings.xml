@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="live_chat_not_active">La session est hors ligne.</string>
+    <string name="live_chat_no_manage">Le serveur ne prend pas en charge la gestion des sessions.</string>
+    <string name="live_chat_no_control">Le changement de modèle nécessite le profil complet.</string>
+    <string name="live_chat_reloading">Rechargement de la réponse…</string>
+    <string name="live_chat_sync">Vérification de la réponse…</string>
+    <string name="live_chat_pending">En attente d’autorisation.</string>
+    <string name="live_chat_streaming">Réception de la réponse…</string>
+    <string name="live_chat_generating">Préparation de la réponse. Aucun texte reçu pour le moment.</string>
+    <string name="live_chat_after_reply">Écrivez maintenant et envoyez après la réponse</string>
+    <string name="live_chat_compose">Message à Harw</string>
+    <string name="live_chat_offline">Lecture seule jusqu’à la reconnexion</string>
+    <string name="live_chat_held">Écrivez maintenant et envoyez quand la session sera libre</string>
+    <string name="live_chat_readonly">Lecture seule. Le serveur n’accepte pas de saisie ici.</string>
+    <string name="live_chat_on_device">En cours sur cet appareil</string>
+    <string name="live_chat_on_gateway">En cours sur la passerelle</string>
+    <string name="live_chat_in_terminal">Ouverte dans le terminal</string>
+    <string name="live_chat_in_job">Utilisée par une tâche</string>
+    <string name="live_chat_busy">En cours d’utilisation</string>
+    <string name="live_chat_terminal_lock">Cette session est ouverte dans le terminal. L’envoi est suspendu tant qu’elle y reste active.</string>
+    <string name="live_chat_job_lock">Une tâche écrit dans cette session. L’envoi est suspendu.</string>
+    <string name="live_chat_unknown_lock">Cette session est utilisée. L’envoi est suspendu.</string>
+    <string name="live_chat_local_running">Une réponse est en cours sur cet appareil.</string>
+    <string name="live_chat_gateway_running">Une réponse est en cours sur la passerelle. Vous pouvez la suivre.</string>
+    <string name="live_chat_readonly_banner">Cette session est en lecture seule.</string>
+</resources>

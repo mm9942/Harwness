@@ -52,6 +52,10 @@ pub mod arch;
 // ein (Ratsche: neue Startstellen sind Verstöße, die Liste kann nur schrumpfen).
 #[path = "gate_spawn.rs"]
 pub mod spawn;
+// ENC-01/EE-00: jeder Verbindungs-Konstruktor (connect, listen, upgrade,
+// egress, ipc) steht klassifiziert in `xtask/connection-inventory.toml`.
+#[path = "gate_connections.rs"]
+pub mod connections;
 // PL-100 WP0.11 (Leitprinzip I1): nur `harw-escalator` darf das Feature
 // `operator-decision` von `harw-dod-rules` einschalten.
 #[path = "gate_operator_decision.rs"]
@@ -149,8 +153,8 @@ impl GateReport {
 ///
 /// # Arguments
 /// - `args` (`&[String]`): Namen einzelner Gates (`edges`, `privileges`,
-///   `warden-deps`, `warden-cbuild`, `arch`, `spawn`, `operator-decision`);
-///   leer bedeutet alle.
+///   `warden-deps`, `warden-cbuild`, `arch`, `spawn`, `connections`,
+///   `operator-decision`); leer bedeutet alle.
 ///
 /// # Returns
 /// `Ok(())`, wenn jedes ausgeführte Gate grün ist.
@@ -169,6 +173,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "warden-cbuild",
             "arch",
             "spawn",
+            "connections",
             "operator-decision",
         ]
     } else {
@@ -184,6 +189,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "warden-cbuild" => warden::c_build::run()?,
             "arch" => arch::run()?,
             "spawn" => spawn::run()?,
+            "connections" => connections::run()?,
             "operator-decision" => operator_decision::run()?,
             other => return Err(format!("unbekanntes Gate '{other}'")),
         };

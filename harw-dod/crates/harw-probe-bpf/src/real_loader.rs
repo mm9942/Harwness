@@ -42,8 +42,10 @@
 //! [`build_real_loader`] ist total. [`load_sensor`] bildet jeden
 //! `harw_dod_bpf::BpfError` auf [`ProbeError::BpfLoad`] ab — u. a.
 //! `AttachCapabilitiesUnavailable`/`CapabilityUnavailable` (fehlende
-//! Berechtigungen) und `InvalidProgramContract` (Vertrag oder Objekt passt
-//! nicht, leere Liste).
+//! Berechtigungen), `InvalidProgramContract` (Vertrag oder Objekt passt
+//! nicht, leere Liste) und `ProgramStepFailed` (Laden, Anheften oder
+//! Ringpuffer-Map; die Meldung nennt Programm, Schritt und
+//! Systemfehlernummer).
 //!
 //! # Examples
 //! ```rust,ignore
@@ -94,8 +96,11 @@ pub fn build_real_loader() -> Result<Arc<RealBpfLoader>, ProbeError> {
 ///   Objekt, das dem v1-Vertrag nicht entspricht.
 /// - `AttachCapabilitiesUnavailable`: dem Prozess fehlen die zum Anheften
 ///   nötigen Fähigkeiten.
-/// - `Io`, `ProgramLoadFailed`: Objekt nicht lesbar bzw. `aya`-seitiger
-///   Lade-/Anheftfehler.
+/// - `Io`: Objekt nicht lesbar.
+/// - `ProgramStepFailed`: Laden, Anheften oder die Ringpuffer-Map eines
+///   Programms ist gescheitert. Trägt Programm, Schritt und
+///   Systemfehlernummer; ob ein neuer Start lohnt, sagt
+///   `BpfError::is_permanent_start_failure`.
 pub fn load_sensor(
     loader: &RealBpfLoader,
     contracts: &[BpfObjectContract],

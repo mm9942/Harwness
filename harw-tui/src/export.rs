@@ -44,6 +44,9 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use harw_protocol::items::TurnItem;
+use harw_protocol::{FrameEnvelope, SessionFrame, TurnEvent};
+use harw_types::SessionId;
 use serde_json::{Map, Value, json};
 
 use crate::sanitize::{sanitize_display, sanitize_inline};
@@ -1671,6 +1674,312 @@ pub fn write_export_path(path: &Path, content: &str) -> Result<PathBuf, ExportEr
     )
     .map_err(ExportError::from)
     .map(|()| target)
+}
+
+// ---------------------------------------------------------------------------
+// Complete transcript of a hosted session
+// ---------------------------------------------------------------------------
+
+/// Largest transcript that is read, as serialized items.
+pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why a paged transcript must not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptFault {
+    /// A page does not join the others, or the transcript changed meanwhile.
+    Gap,
+    TooLarge,
+}
+
+/// What to ask for next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageStep {
+    /// The page before [`TranscriptPages::before`].
+    Older,
+    /// The newest frame once more, for [`TranscriptPages::verify`].
+    Verify,
+}
+
+/// Joins the pages of `session.history`, newest page first, to the complete
+/// transcript. It performs no I/O and never returns a shortened result.
+///
+/// Known limit: a record the host itself cannot decode is dropped there and
+/// cannot be noticed here, except inside the prefix of a replaced history.
+pub(crate) struct TranscriptPages {
+    session: SessionId,
+    generation: u32,
+    /// Durable position the next page must end before.
+    before: u64,
+    /// Durable position of the newest frame.
+    newest: Option<u64>,
+    /// Position and item count of the newest history replacement.
+    replaced: Option<(u64, u64)>,
+    /// The items with their durable position, newest page first.
+    pages: Vec<Vec<(u64, TurnItem)>>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl TranscriptPages {
+    pub(crate) fn new(session: SessionId, generation: u32) -> Self {
+        Self::with_limit(session, generation, MAX_TRANSCRIPT_BYTES)
+    }
+
+    fn with_limit(session: SessionId, generation: u32, max_bytes: usize) -> Self {
+        Self {
+            session,
+            generation,
+            before: u64::MAX,
+            newest: None,
+            replaced: None,
+            pages: Vec::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// The durable position of the next request. A frame's cursor is its
+    /// record's sequence plus one, and a page holds the sequences below this.
+    pub(crate) fn before(&self) -> u64 {
+        self.before
+    }
+
+    /// Takes the page that was requested with [`Self::before`].
+    pub(crate) fn page(&mut self, frames: Vec<FrameEnvelope>) -> Result<PageStep, TranscriptFault> {
+        let (Some(first), Some(last)) = (
+            frames.first().map(|frame| frame.cursor.durable),
+            frames.last().map(|frame| frame.cursor.durable),
+        ) else {
+            return Ok(PageStep::Verify);
+        };
+        let mut previous = 0;
+        let mut items = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let durable = frame.cursor.durable;
+            if !self.owns(&frame) || durable <= previous || durable > self.before {
+                return Err(TranscriptFault::Gap);
+            }
+            previous = durable;
+            match frame.frame {
+                SessionFrame::Turn(TurnEvent::ItemAdded { item, .. }) => {
+                    let size = serde_json::to_vec(&item)
+                        .map_err(|_| TranscriptFault::Gap)?
+                        .len();
+                    self.bytes = self.bytes.saturating_add(size);
+                    if self.bytes > self.max_bytes {
+                        return Err(TranscriptFault::TooLarge);
+                    }
+                    items.push((durable, item));
+                }
+                SessionFrame::HistoryReplaced { item_count } => {
+                    if self.replaced.is_none_or(|(position, _)| position < durable) {
+                        self.replaced = Some((durable, u64::from(item_count)));
+                    }
+                }
+                _ => return Err(TranscriptFault::Gap),
+            }
+        }
+        self.newest.get_or_insert(last);
+        self.pages.push(items);
+        // The first frame's own position would return it again.
+        self.before = first - 1;
+        Ok(if self.before == 0 {
+            PageStep::Verify
+        } else {
+            PageStep::Older
+        })
+    }
+
+    /// Compares the newest frame after the walk with the one before it. A turn
+    /// or a compaction in between makes the pages unusable.
+    pub(crate) fn verify(&self, newest: &[FrameEnvelope]) -> Result<(), TranscriptFault> {
+        let last = newest.last();
+        if last.map(|frame| frame.cursor.durable) == self.newest
+            && last.is_none_or(|frame| self.owns(frame))
+        {
+            Ok(())
+        } else {
+            Err(TranscriptFault::Gap)
+        }
+    }
+
+    /// The items from the oldest to the newest. After a history replacement
+    /// they start with its first item.
+    pub(crate) fn finish(self) -> Result<Vec<TurnItem>, TranscriptFault> {
+        let items = self.pages.into_iter().rev().flatten();
+        let Some((position, count)) = self.replaced else {
+            return Ok(items.map(|(_, item)| item).collect());
+        };
+        let floor = position.checked_sub(count).ok_or(TranscriptFault::Gap)?;
+        let mut replaced = 0_u64;
+        let kept: Vec<TurnItem> = items
+            .filter(|(durable, _)| *durable >= floor)
+            .inspect(|(durable, _)| replaced += u64::from(*durable < position))
+            .map(|(_, item)| item)
+            .collect();
+        if replaced == count {
+            Ok(kept)
+        } else {
+            Err(TranscriptFault::Gap)
+        }
+    }
+
+    fn owns(&self, frame: &FrameEnvelope) -> bool {
+        frame.session_id == self.session && frame.cursor.generation == self.generation
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use harw_protocol::Cursor;
+    use harw_protocol::items::{ContentPart, UserMessageItem};
+    use harw_types::{ItemId, TurnId};
+
+    use super::*;
+
+    const SESSION: &str = "s-pages";
+    const GENERATION: u32 = 3;
+
+    fn frame(durable: u64, frame: SessionFrame) -> FrameEnvelope {
+        FrameEnvelope {
+            session_id: SessionId::from_str(SESSION),
+            cursor: Cursor {
+                generation: GENERATION,
+                durable,
+                live: 0,
+            },
+            frame,
+        }
+    }
+
+    fn message(durable: u64) -> FrameEnvelope {
+        let item = TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
+            id: ItemId::from_str(format!("m{durable}")),
+            content: vec![ContentPart::Text {
+                text: "text".into(),
+            }],
+        });
+        frame(
+            durable,
+            SessionFrame::Turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("t"),
+                item,
+            }),
+        )
+    }
+
+    fn messages(positions: impl IntoIterator<Item = u64>) -> Vec<FrameEnvelope> {
+        positions.into_iter().map(message).collect()
+    }
+
+    fn replaced(durable: u64, item_count: u32) -> FrameEnvelope {
+        frame(durable, SessionFrame::HistoryReplaced { item_count })
+    }
+
+    fn pages() -> TranscriptPages {
+        TranscriptPages::new(SessionId::from_str(SESSION), GENERATION)
+    }
+
+    fn ids(items: &[TurnItem]) -> Vec<&str> {
+        items.iter().map(|item| item.id().as_str()).collect()
+    }
+
+    #[test]
+    fn two_pages_join_in_order_without_a_repeated_boundary() -> Result<(), TranscriptFault> {
+        let mut pages = pages();
+        assert_eq!(pages.before(), u64::MAX);
+        assert_eq!(pages.page(messages([3, 5]))?, PageStep::Older);
+        assert_eq!(pages.before(), 2);
+        assert_eq!(pages.page(messages([1, 2]))?, PageStep::Verify);
+        pages.verify(&messages([5]))?;
+        assert_eq!(ids(&pages.finish()?), ["m1", "m2", "m3", "m5"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_transcript_is_complete_until_a_frame_appears() -> Result<(), TranscriptFault> {
+        let mut pages = pages();
+        assert_eq!(pages.page(Vec::new())?, PageStep::Verify);
+        pages.verify(&[])?;
+        assert_eq!(pages.verify(&messages([1])), Err(TranscriptFault::Gap));
+        assert!(pages.finish()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_unordered_and_overlapping_pages_are_a_gap() -> Result<(), TranscriptFault> {
+        let mut foreign = message(2);
+        foreign.session_id = SessionId::from_str("other");
+        let mut generation = message(2);
+        generation.cursor.generation += 1;
+        for frames in [
+            vec![foreign],
+            vec![generation],
+            messages([3, 2]),
+            messages([2, 2]),
+            messages([0]),
+            vec![frame(2, SessionFrame::Heartbeat)],
+        ] {
+            assert_eq!(pages().page(frames), Err(TranscriptFault::Gap));
+        }
+        let mut overlapping = pages();
+        overlapping.page(messages([4, 5]))?;
+        assert_eq!(
+            overlapping.page(messages([3, 4])),
+            Err(TranscriptFault::Gap)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_history_needs_exactly_its_own_items() -> Result<(), TranscriptFault> {
+        // The host starts at the first replaced item (position 6).
+        let mut complete = pages();
+        let mut frames = messages([6, 7]);
+        frames.extend([replaced(8, 2), message(9)]);
+        complete.page(frames)?;
+        assert_eq!(ids(&complete.finish()?), ["m6", "m7", "m9"]);
+
+        // An older replacement on an older page never wins, and what lies
+        // before the newest one is not part of the transcript.
+        let mut twice = pages();
+        let mut frames = messages([6]);
+        frames.extend([replaced(7, 1), message(8)]);
+        twice.page(frames)?;
+        let mut older = messages([1]);
+        older.push(replaced(2, 1));
+        twice.page(older)?;
+        assert_eq!(ids(&twice.finish()?), ["m6", "m8"]);
+
+        let mut missing = pages();
+        let mut frames = messages([7]);
+        frames.push(replaced(8, 2));
+        missing.page(frames)?;
+        assert_eq!(missing.finish().err(), Some(TranscriptFault::Gap));
+
+        let mut beyond = pages();
+        beyond.page(vec![replaced(1, 4)])?;
+        assert_eq!(beyond.finish().err(), Some(TranscriptFault::Gap));
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_newest_frame_is_a_gap() -> Result<(), TranscriptFault> {
+        let mut pages = pages();
+        pages.page(messages([1, 2]))?;
+        for newest in [messages([3]), messages([1]), Vec::new()] {
+            assert_eq!(pages.verify(&newest), Err(TranscriptFault::Gap));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_size_cap_refuses_instead_of_shortening() {
+        let mut limited = TranscriptPages::with_limit(SessionId::from_str(SESSION), GENERATION, 1);
+        assert_eq!(limited.page(messages([1])), Err(TranscriptFault::TooLarge));
+    }
 }
 
 // ---------------------------------------------------------------------------

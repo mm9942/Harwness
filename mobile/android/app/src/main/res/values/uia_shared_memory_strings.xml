@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shared_memory_title">Shared memory for chosen assistants</string>
+    <string name="shared_memory_intro">Only assistants you give access here can use a shared memory. Private memories, chats and personas are never shared by this.</string>
+    <string name="shared_memory_empty">No shared memory yet.</string>
+    <string name="shared_memory_new">New shared memory</string>
+    <string name="shared_memory_id">Name of the shared memory</string>
+    <string name="shared_memory_exists">This name already exists.</string>
+    <string name="shared_memory_create_confirm">Create shared memory %1$s? No assistant gets access by this.</string>
+    <string name="shared_memory_counts">Entries · %1$s\nActive read rights · %2$s\nActive write rights · %3$s</string>
+    <string name="shared_memory_open">Open entries and access</string>
+    <string name="shared_memory_overview">Back to the overview</string>
+    <string name="shared_memory_no_grants">No assistant has access.</string>
+    <string name="shared_memory_recipient">Assistant · %1$s</string>
+    <string name="shared_memory_recipient_inactive">%1$s · not active now</string>
+    <string name="shared_memory_read">Reading</string>
+    <string name="shared_memory_write">Writing</string>
+    <string name="shared_memory_read_only_hint">Reading does not include writing. Later entries are covered too.</string>
+    <string name="shared_memory_write_only_hint">Writing does not include reading. New entries carry the ID of the assistant.</string>
+    <string name="shared_memory_purpose">Purpose · %1$s</string>
+    <string name="shared_memory_purpose_conversation">Conversations</string>
+    <string name="shared_memory_purpose_lessons">Lessons</string>
+    <string name="shared_memory_route">Processed by · %1$s / %2$s</string>
+    <string name="shared_memory_route_unknown">Processing model unknown. Reading cannot be granted now.</string>
+    <string name="shared_memory_days">Days valid · %1$s</string>
+    <string name="shared_memory_no_end">Valid until you take it back</string>
+    <string name="shared_memory_expires">Expires %1$s</string>
+    <string name="shared_memory_grant">Give access to %1$s</string>
+    <string name="shared_memory_no_recipients">No assistant can be chosen.</string>
+    <string name="shared_memory_state">%1$s · permission revision %2$s</string>
+    <string name="shared_memory_active">Active</string>
+    <string name="shared_memory_expired">Expired</string>
+    <string name="shared_memory_paused">Assistant paused</string>
+    <string name="shared_memory_unavailable">Assistant not available</string>
+    <string name="shared_memory_model_changed">Assistant uses another model now</string>
+    <string name="shared_memory_preview">Check exactly what is shared</string>
+    <string name="shared_memory_replaces">Replaces the current access, revision %1$s.</string>
+    <string name="shared_memory_entries">Entries</string>
+    <string name="shared_memory_records_read">Entries this assistant can read</string>
+    <string name="shared_memory_records_write">Existing entries that this right does not let the assistant read</string>
+    <string name="shared_memory_records_none">The shared memory has no entries now.</string>
+    <string name="shared_memory_record">%1$s · revision %2$s</string>
+    <string name="shared_memory_author">Written by %1$s · %2$s · %3$s</string>
+    <string name="shared_memory_withdraw">Take back access</string>
+    <string name="shared_memory_withdraw_confirm">Take back this access? The next recall and the next write stop.</string>
+</resources>

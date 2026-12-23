@@ -45,7 +45,7 @@
       "type": "function"
     },
     {
-      "description": "Present the finished plan to the user for approval (like ExitPlanMode). The TUI shows it with three options: implement in auto mode, implement with per-change approval, or keep planning with feedback. Only works in plan mode, only in the interactive TUI. Call it only after plan.write.",
+      "description": "Present the finished plan to the user for approval. The interactive TUI can implement in auto mode, ask before individual changes, or keep planning. Pass an exact persisted graph reference to offer a separately approved background WorkDriver run. Only works in plan mode after plan.write.",
       "name": "plan.exit",
       "parameters": {
         "additionalProperties": false,
@@ -53,6 +53,24 @@
           "plan_path": {
             "description": "The plan written with plan.write, e.g. .harw/plans/<slug>.md",
             "type": "string"
+          },
+          "work_driver_target": {
+            "additionalProperties": false,
+            "properties": {
+              "plan_id": {
+                "description": "The exact ID of the persisted plan graph.",
+                "type": "string"
+              },
+              "plan_revision": {
+                "description": "The exact positive revision of the persisted plan graph.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "plan_id",
+              "plan_revision"
+            ],
+            "type": "object"
           }
         },
         "required": [

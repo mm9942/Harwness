@@ -4,7 +4,13 @@
 //! Transportdetails bewusst klein: JSON-RPC-Requests, optionale Session-ID,
 //! Bearer-Authentifizierung sowie JSON- und endliche SSE-Antworten.
 
+mod catalog;
+mod endpoint;
+#[cfg(test)]
+mod http_tests;
 pub mod stdio;
+
+pub use endpoint::endpoint_host;
 pub mod tool_bridge;
 
 use std::fmt;
@@ -25,7 +31,6 @@ const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
 pub type McpResult<T> = Result<T, McpError>;
 
-#[derive(Debug)]
 pub enum McpError {
     InvalidEndpoint(String),
     InvalidHeader(&'static str),
@@ -55,52 +60,49 @@ pub enum McpError {
     Transport(String),
 }
 
+// Messages supplied by an endpoint (including protocol failures, tool
+// results, session IDs and response bodies) may contain echoed credentials.
+// Keep structured data accessible to the caller, never to diagnostics.
+impl fmt::Debug for McpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl fmt::Display for McpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidEndpoint(reason) => write!(f, "invalid MCP endpoint: {reason}"),
-            Self::Transport(reason) => write!(f, "MCP transport failed: {reason}"),
+            Self::InvalidEndpoint(_) => write!(f, "invalid or unavailable MCP endpoint"),
+            Self::Transport(_) => write!(f, "MCP transport failed"),
             Self::InvalidHeader(name) => write!(f, "invalid MCP header: {name}"),
-            Self::Http(error) => write!(f, "MCP HTTP request failed: {error}"),
-            Self::UnexpectedStatus { status, body } => {
-                write!(f, "MCP server returned HTTP {status}: {body}")
-            }
+            Self::Http(_) => write!(f, "MCP HTTP request failed"),
+            Self::UnexpectedStatus { status, .. } => write!(f, "MCP server returned HTTP {status}"),
             Self::InvalidSessionId => write!(f, "MCP server returned an invalid session id"),
-            Self::InvalidJsonRpc(reason) => write!(f, "invalid MCP JSON-RPC response: {reason}"),
-            Self::JsonRpcFailure { code, message } => {
-                write!(f, "MCP JSON-RPC error {code}: {message}")
-            }
-            Self::Sse(reason) => write!(f, "invalid MCP SSE response: {reason}"),
+            Self::InvalidJsonRpc(_) => write!(f, "invalid MCP JSON-RPC response"),
+            Self::JsonRpcFailure { code, .. } => write!(f, "MCP JSON-RPC error {code}"),
+            Self::Sse(_) => write!(f, "invalid MCP SSE response"),
             Self::SseResponseMissing => write!(f, "MCP SSE response contained no JSON-RPC result"),
-            Self::NotInitialized => write!(f, "MCP client must initialize before tools/list"),
+            Self::NotInitialized => write!(f, "MCP client is not initialized"),
             Self::ResponseTooLarge { limit } => {
                 write!(f, "MCP response exceeded the maximum size of {limit} bytes")
             }
-            Self::ToolCallFailed(content) => {
-                let text = content
-                    .iter()
-                    .filter_map(|item| match item {
-                        McpContent::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if text.is_empty() {
-                    write!(f, "MCP tool call reported an error")
-                } else {
-                    write!(f, "MCP tool call reported an error: {text}")
-                }
-            }
+            Self::ToolCallFailed(_) => write!(f, "MCP tool call reported an error"),
         }
     }
 }
 
-impl std::error::Error for McpError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Http(error) => Some(error),
-            _ => None,
-        }
+impl std::error::Error for McpError {}
+
+fn http_error(error: reqwest::Error) -> McpError {
+    McpError::Http(error.without_url())
+}
+
+fn protocol_version(result: &Value) -> McpResult<String> {
+    match result.get("protocolVersion").and_then(Value::as_str) {
+        Some(version @ ("2025-03-26" | MCP_PROTOCOL_VERSION)) => Ok(version.to_owned()),
+        _ => Err(McpError::InvalidJsonRpc(
+            "unsupported protocol version".into(),
+        )),
     }
 }
 
@@ -176,8 +178,8 @@ pub struct McpResourceContents {
 /// Session-bound Streamable-HTTP client.
 pub struct McpClient {
     endpoint: Url,
-    token: Option<Vec<u8>>,
-    http: reqwest::Client,
+    authorization: Option<HeaderValue>,
+    http: Option<reqwest::Client>,
     session_id: Option<String>,
     protocol_version: String,
     next_id: u64,
@@ -188,23 +190,42 @@ impl McpClient {
     /// Creates a client. The token is held only in memory and is never part of
     /// `Debug`, error messages, or catalog metadata.
     pub fn new(endpoint: &str, token: Option<Vec<u8>>) -> McpResult<Self> {
-        let endpoint =
-            Url::parse(endpoint).map_err(|error| McpError::InvalidEndpoint(error.to_string()))?;
-        match endpoint.scheme() {
-            "https" => {}
-            "http"
-                if endpoint.host_str() == Some("localhost")
-                    || endpoint.host_str() == Some("127.0.0.1") => {}
-            scheme => {
-                return Err(McpError::InvalidEndpoint(format!(
-                    "scheme '{scheme}' is not allowed"
-                )));
-            }
+        let endpoint = endpoint::parse(endpoint)?;
+        if token.is_some() && endpoint::loopback(&endpoint) {
+            return Err(McpError::InvalidEndpoint(
+                "development endpoints are credential-free".into(),
+            ));
         }
+        Self::from_endpoint(endpoint, token)
+    }
+
+    fn local_listener(address: std::net::SocketAddr, token: Vec<u8>) -> McpResult<Self> {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(McpError::InvalidEndpoint("not a loopback listener".into()));
+        }
+        let endpoint = endpoint::parse(&format!("http://{address}/mcp"))?;
+        Self::from_endpoint(endpoint, Some(token))
+    }
+
+    fn from_endpoint(endpoint: Url, token: Option<Vec<u8>>) -> McpResult<Self> {
+        let authorization = token
+            .map(|token| {
+                if token.is_empty() || token.len() > 8192 || !token.iter().all(u8::is_ascii_graphic)
+                {
+                    return Err(McpError::InvalidHeader("Authorization"));
+                }
+                let mut value = b"Bearer ".to_vec();
+                value.extend_from_slice(&token);
+                let mut auth = HeaderValue::from_bytes(&value)
+                    .map_err(|_| McpError::InvalidHeader("Authorization"))?;
+                auth.set_sensitive(true);
+                Ok(auth)
+            })
+            .transpose()?;
         Ok(Self {
             endpoint,
-            token,
-            http: reqwest::Client::new(),
+            authorization,
+            http: None,
             session_id: None,
             protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             next_id: 1,
@@ -227,6 +248,8 @@ impl McpClient {
         self.session_id = None;
         self.initialized = false;
         self.protocol_version = MCP_PROTOCOL_VERSION.to_owned();
+        self.http = None;
+        self.http = Some(endpoint::client(&self.endpoint).await?);
         let result = self
             .request(
                 "initialize",
@@ -235,18 +258,13 @@ impl McpClient {
                     "capabilities": {},
                     "clientInfo": {"name": client_name, "version": client_version}
                 }),
-                false,
+                true,
             )
             .await?;
-        self.protocol_version = result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                McpError::InvalidJsonRpc("initialize result has no protocolVersion".to_owned())
-            })?
-            .to_owned();
+        self.protocol_version = protocol_version(&result)?;
+        self.notify("notifications/initialized", json!({})).await?;
         self.initialized = true;
-        self.notify("notifications/initialized", json!({})).await
+        Ok(())
     }
 
     /// Fetches one `tools/list` page.
@@ -272,14 +290,13 @@ impl McpClient {
 
     /// Fetches all pages from `tools/list`.
     pub async fn list_all_tools(&mut self) -> McpResult<Vec<McpTool>> {
-        let mut all = Vec::new();
+        let mut catalog = catalog::Catalog::default();
         let mut cursor = None;
         loop {
             let page = self.list_tools(cursor.as_deref()).await?;
-            all.extend(page.tools);
-            cursor = page.next_cursor;
+            cursor = catalog.append(page)?;
             if cursor.is_none() {
-                return Ok(all);
+                return Ok(catalog.finish());
             }
         }
     }
@@ -312,42 +329,42 @@ impl McpClient {
 
     /// Best-effort MCP session teardown.
     pub async fn close(&mut self) -> McpResult<()> {
-        let Some(session) = self.session_id.as_deref() else {
+        self.initialized = false;
+        let (Some(http), Some(session)) = (self.http.take(), self.session_id.take()) else {
             return Ok(());
         };
-        let response = self
-            .http
+        let response = http
             .delete(self.endpoint.clone())
-            .headers(self.headers(true, Some(session))?)
+            .headers(self.headers(true, Some(&session))?)
             .send()
             .await
-            .map_err(McpError::Http)?;
+            .map_err(http_error)?;
         let status = response.status().as_u16();
         if !(response.status().is_success() || status == 404 || status == 405) {
             return Err(McpError::UnexpectedStatus {
                 status,
-                body: safe_body(response.text().await.map_err(McpError::Http)?),
+                body: String::new(),
             });
         }
-        self.session_id = None;
-        self.initialized = false;
         Ok(())
     }
 
     async fn notify(&self, method: &str, params: Value) -> McpResult<()> {
         let response = self
             .http
+            .as_ref()
+            .ok_or(McpError::NotInitialized)?
             .post(self.endpoint.clone())
             .headers(self.headers(true, self.session_id.as_deref())?)
             .json(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
             .send()
             .await
-            .map_err(McpError::Http)?;
+            .map_err(http_error)?;
         if !(response.status().is_success() || response.status().as_u16() == 202) {
             let status = response.status().as_u16();
             return Err(McpError::UnexpectedStatus {
                 status,
-                body: safe_body(response.text().await.map_err(McpError::Http)?),
+                body: String::new(),
             });
         }
         Ok(())
@@ -366,39 +383,57 @@ impl McpClient {
             .ok_or_else(|| McpError::InvalidJsonRpc("request id exhausted".to_owned()))?;
         let response = self
             .http
+            .as_ref()
+            .ok_or(McpError::NotInitialized)?
             .post(self.endpoint.clone())
             .headers(self.headers(!initializing, self.session_id.as_deref())?)
             .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .send()
             .await
-            .map_err(McpError::Http)?;
+            .map_err(http_error)?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
             return Err(McpError::UnexpectedStatus {
                 status,
-                body: safe_body(response.text().await.map_err(McpError::Http)?),
+                body: String::new(),
             });
         }
-        if initializing && let Some(value) = response.headers().get(&MCP_SESSION_HEADER) {
-            let value = value.to_str().map_err(|_| McpError::InvalidSessionId)?;
-            if value.is_empty() || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-                return Err(McpError::InvalidSessionId);
-            }
-            self.session_id = Some(value.to_owned());
-        }
+        let session =
+            if initializing && let Some(value) = response.headers().get(&MCP_SESSION_HEADER) {
+                let value = value.to_str().map_err(|_| McpError::InvalidSessionId)?;
+                if response
+                    .headers()
+                    .get_all(&MCP_SESSION_HEADER)
+                    .iter()
+                    .count()
+                    != 1
+                    || value.is_empty()
+                    || value.len() > 2048
+                    || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+                {
+                    return Err(McpError::InvalidSessionId);
+                }
+                Some(value.to_owned())
+            } else {
+                None
+            };
         let is_sse = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
         let bytes = read_body_capped(response, MAX_RESPONSE_BYTES).await?;
-        if is_sse {
-            return parse_sse_bytes(&bytes, id);
+        let result = if is_sse {
+            parse_sse_bytes(&bytes, id)?
+        } else {
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| McpError::InvalidJsonRpc("response body is not valid JSON".into()))?;
+            parse_json_rpc_response(value, id)?
+        };
+        if initializing {
+            self.session_id = session;
         }
-        let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-            McpError::InvalidJsonRpc(format!("response body is not valid JSON: {error}"))
-        })?;
-        parse_json_rpc_response(value, id)
+        Ok(result)
     }
 
     fn headers(&self, include_protocol: bool, session: Option<&str>) -> McpResult<HeaderMap> {
@@ -416,30 +451,15 @@ impl McpClient {
             );
         }
         if let Some(session) = session {
-            headers.insert(
-                MCP_SESSION_HEADER,
-                HeaderValue::from_str(session)
-                    .map_err(|_| McpError::InvalidHeader("Mcp-Session-Id"))?,
-            );
+            let mut id = HeaderValue::from_str(session)
+                .map_err(|_| McpError::InvalidHeader("Mcp-Session-Id"))?;
+            id.set_sensitive(true);
+            headers.insert(MCP_SESSION_HEADER, id);
         }
-        if let Some(token) = &self.token {
-            let mut value = b"Bearer ".to_vec();
-            value.extend_from_slice(token);
-            let mut auth = HeaderValue::from_bytes(&value)
-                .map_err(|_| McpError::InvalidHeader("Authorization"))?;
-            auth.set_sensitive(true);
-            headers.insert(AUTHORIZATION, auth);
+        if let Some(auth) = &self.authorization {
+            headers.insert(AUTHORIZATION, auth.clone());
         }
         Ok(headers)
-    }
-}
-
-fn safe_body(body: String) -> String {
-    let body = body.trim();
-    if body.is_empty() {
-        "empty response body".to_owned()
-    } else {
-        body.chars().take(512).collect()
     }
 }
 
@@ -490,9 +510,9 @@ async fn read_body_capped(mut response: reqwest::Response, limit: usize) -> McpR
         ensure_within_limit(usize::try_from(len).unwrap_or(usize::MAX), limit)?;
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(McpError::Http)? {
+    while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+        ensure_within_limit(bytes.len().saturating_add(chunk.len()), limit)?;
         bytes.extend_from_slice(&chunk);
-        ensure_within_limit(bytes.len(), limit)?;
     }
     Ok(bytes)
 }
@@ -652,13 +672,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_failed_display_includes_text_content() {
+    fn tool_call_failed_diagnostics_omit_text_content() {
         let error = McpError::ToolCallFailed(vec![McpContent::Text {
             text: "division by zero".to_owned(),
         }]);
-        assert_eq!(
-            error.to_string(),
-            "MCP tool call reported an error: division by zero"
-        );
+        assert_eq!(error.to_string(), "MCP tool call reported an error");
+        assert!(!format!("{error:?}").contains("division"));
     }
 }

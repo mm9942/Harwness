@@ -17,6 +17,18 @@
     <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <queries>
         <package android:name="com.termux" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT" />
+            <data android:mimeType="text/plain" />
+        </intent>
     </queries>
 
     <application
@@ -63,6 +75,31 @@
             android:name=".SessionWindowActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".DodWakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".AccessRequestsActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".HarwVpnService"
+            android:enabled="@bool/harw_vpn_supported"
+            android:exported="true"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs the user-configured Harw VPN and embedded Tor transport." />
+        </service>
 
         <service
             android:name=".HarwConnectionService"
@@ -72,6 +109,15 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the user-started authenticated Harw workspace connection open for live sessions and approvals." />
+        </service>
+        <service
+            android:name=".FleetHubRoleService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Publishes the explicitly started, independently enrolled Fleet Hub role over protected Onion transport." />
         </service>
         <service
             android:name=".PrivateAssistantAttemptService"
@@ -91,6 +137,14 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
+            android:name=".CloudTransferJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".CloudTransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
             android:name=".HarwPushService"
             android:exported="false">
             <intent-filter>
@@ -101,6 +155,23 @@
             android:name=".UpdateCheckJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".AccessRequestCheckJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
+            android:name=".LocalUiaReminderJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <provider
+            android:name=".CloudFileProvider"
+            android:authorities="${applicationId}.cloudfiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/cloud_file_paths" />
+        </provider>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"
@@ -113,5 +184,16 @@
         <receiver
             android:name=".ModelDownloadReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".CloudTransferReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".ConnectionBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

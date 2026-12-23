@@ -5,6 +5,15 @@ use clap::{Subcommand, ValueHint};
 /// Aktionen des `harw jobs`-Subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum JobsAction {
+    /// Zeigt die profilweiten Plätze oder ändert das Limit einer Jobart.
+    Permits {
+        /// Jobart des aktiven Profils.
+        #[arg(value_parser = ["work_driver", "memory"], requires = "limit")]
+        lane: Option<String>,
+        /// Erlaubte parallele Läufe. Laufende Aufträge bleiben aktiv.
+        #[arg(value_parser = clap::value_parser!(u16).range(1..=256), requires = "lane")]
+        limit: Option<u16>,
+    },
     /// Listet Aufträge auf. Ohne `--kind` nur die Übersicht je Art mit Zählern
     /// pro Zustand; mit `--kind work|process` die Zeilen dieser Art.
     List {
@@ -24,7 +33,8 @@ pub enum JobsAction {
     },
     /// Gibt einen wartenden Auftrag frei.
     Approve {
-        /// Auftrags-ID.
+        /// Auftrags-ID. Für persönliche WorkDriver-Pausen die vollständige
+        /// ApprovalId aus `harw jobs show <Auftrags-ID>`.
         #[arg(value_hint = ValueHint::Other)]
         id: String,
         /// Optionale Notiz zur Freigabe.

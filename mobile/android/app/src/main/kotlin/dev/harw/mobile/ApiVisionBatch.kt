@@ -13,7 +13,8 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-internal const val ApiVisionMaxRefs = 50
+/** Bounds parallel requests, not the number of selected images. */
+internal const val ApiVisionMaxParallelism = 50
 internal const val ApiVisionMinParallelism = 5
 private const val ApiVisionDefaultParallelism = 30
 private const val ApiVisionMaxDecodes = 2
@@ -24,26 +25,23 @@ private const val ApiVisionMaxTotalRetryWaitMs = 120_000L
 private val apiVisionDecodeGate = Semaphore(ApiVisionMaxDecodes)
 
 internal fun apiVisionConfiguredParallelism(value: Any?): Int =
-    (value as? Int)?.takeIf { it in ApiVisionMinParallelism..ApiVisionMaxRefs } ?: ApiVisionDefaultParallelism
+    (value as? Int)?.takeIf { it in ApiVisionMinParallelism..ApiVisionMaxParallelism } ?: ApiVisionDefaultParallelism
 
 internal fun apiVisionWorkerCount(parallelism: Int, refCount: Int): Int =
-    minOf(apiVisionConfiguredParallelism(parallelism), refCount.coerceIn(0, ApiVisionMaxRefs))
+    minOf(apiVisionConfiguredParallelism(parallelism), refCount.coerceAtLeast(0))
 
-/** Keep accepted picker order; reject the complete addition rather than silently dropping photos. */
-internal fun <T> appendApiVisionRefs(current: List<T>, picked: List<T>): List<T>? {
-    val combined = LinkedHashSet(current)
-    for (ref in picked) {
-        combined.add(ref)
-        if (combined.size > ApiVisionMaxRefs) return null
-    }
-    return combined.toList().takeIf { it.size <= ApiVisionMaxRefs }
-}
+/** Merge a new selection behind the current one: keeps picker order and removes duplicates. */
+internal fun <T> appendApiVisionRefs(current: List<T>, picked: List<T>): List<T> =
+    LinkedHashSet(current).apply { addAll(picked) }.toList()
 
 /** Only the native provider adapter can positively distinguish billing from temporary throttling. */
 internal sealed interface ApiVisionReply {
     data class Caption(val text: String) : ApiVisionReply
     data class Throttled(val waitMs: ULong?) : ApiVisionReply
     data object BillingBlocked : ApiVisionReply
+    /** The provider answered with an error; [message] is the bounded native detail. */
+    data class Refused(val message: String) : ApiVisionReply
+    /** No usable provider answer. */
     data object Failed : ApiVisionReply
 }
 
@@ -52,6 +50,7 @@ internal sealed interface ApiVisionStatus {
     data object Sending : ApiVisionStatus
     data object Unreadable : ApiVisionStatus
     data object Unavailable : ApiVisionStatus
+    data class Refused(val message: String) : ApiVisionStatus
     data object BillingBlocked : ApiVisionStatus
     data object NotSent : ApiVisionStatus
     data object ThrottleUnresolved : ApiVisionStatus
@@ -135,7 +134,6 @@ internal suspend fun <Ref, Image : Any> runAdaptiveApiVisionBatch(
     update: (Int, ApiVisionStatus) -> Unit,
     progress: (ApiVisionBatchProgress) -> Unit = {},
 ) = coroutineScope {
-    require(refs.size <= ApiVisionMaxRefs)
     val gate = ApiVisionAdmission(parallelism)
     val startedAt = TimeSource.Monotonic.markNow()
     fun now() = startedAt.elapsedNow().inWholeMilliseconds
@@ -143,7 +141,7 @@ internal suspend fun <Ref, Image : Any> runAdaptiveApiVisionBatch(
     val preparing = ArrayDeque<ApiVisionAttempt>()
     val loaded = mutableMapOf<ApiVisionAttempt, Image?>()
     // Each issued worker posts exactly one completion. No unbounded buffering.
-    val events = Channel<ApiVisionEvent<Image>>(ApiVisionMaxRefs + ApiVisionMaxDecodes)
+    val events = Channel<ApiVisionEvent<Image>>(minOf(refs.size, gate.configured) + ApiVisionMaxDecodes)
     var active = 0
     var loading = 0
     var latest: ApiVisionBatchProgress? = null
@@ -160,6 +158,7 @@ internal suspend fun <Ref, Image : Any> runAdaptiveApiVisionBatch(
                 val status = when (val reply = event.reply) {
                     is ApiVisionReply.Caption -> reply.text.trim().takeIf { it.isNotEmpty() }
                         ?.let(ApiVisionStatus::Caption) ?: ApiVisionStatus.Unavailable
+                    is ApiVisionReply.Refused -> ApiVisionStatus.Refused(reply.message)
                     ApiVisionReply.Failed -> ApiVisionStatus.Unavailable
                     ApiVisionReply.BillingBlocked -> {
                         gate.billBlocked()

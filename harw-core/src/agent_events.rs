@@ -272,6 +272,12 @@ impl crate::ModelProvider for UsageReportingProvider {
     fn pacing_wait(&self) -> Option<std::time::Duration> {
         self.inner.pacing_wait()
     }
+
+    /// Reicht die Modellgrenzen des umhüllten Providers durch; die Hülle
+    /// ändert das angesprochene Modell nicht.
+    fn active_model_limits(&self, session: &SessionId) -> Option<crate::model::ActiveModelLimits> {
+        self.inner.active_model_limits(session)
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +348,57 @@ mod tests {
         fn pacing_wait(&self) -> Option<std::time::Duration> {
             Some(self.wait)
         }
+    }
+
+    /// Test-Provider, der Modellgrenzen nur für genau eine Session kennt.
+    struct LimitedProvider {
+        echo: crate::model::EchoModelProvider,
+        session: SessionId,
+        limits: crate::model::ActiveModelLimits,
+    }
+
+    impl crate::ModelProvider for LimitedProvider {
+        fn respond<'a>(&'a self, request: crate::ModelRequest) -> crate::ModelFuture<'a> {
+            crate::ModelProvider::respond(&self.echo, request)
+        }
+
+        fn active_model_limits(
+            &self,
+            session: &SessionId,
+        ) -> Option<crate::model::ActiveModelLimits> {
+            (*session == self.session).then_some(self.limits)
+        }
+    }
+
+    #[test]
+    fn usage_reporting_provider_forwards_active_model_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId::try_from_str("s-6")?;
+        let limits = crate::model::ActiveModelLimits {
+            window_tokens: 16_384,
+            max_output_tokens: Some(2_048),
+            thinking: true,
+        };
+        let provider = UsageReportingProvider::new(
+            std::sync::Arc::new(LimitedProvider {
+                echo: crate::model::EchoModelProvider::new("hi"),
+                session: session.clone(),
+                limits,
+            }),
+            AgentEventHub::new(4),
+            session.clone(),
+            "title",
+        );
+        assert_eq!(
+            crate::ModelProvider::active_model_limits(&provider, &session),
+            Some(limits)
+        );
+        let other = SessionId::try_from_str("s-7")?;
+        assert_eq!(
+            crate::ModelProvider::active_model_limits(&provider, &other),
+            None
+        );
+        Ok(())
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub mod lower_v2;
 pub mod merge;
 pub mod organization;
 pub mod parse;
+pub mod persona;
 pub mod raw;
 pub mod resolve;
 pub mod resolved;

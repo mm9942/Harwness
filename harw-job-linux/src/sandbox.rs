@@ -32,7 +32,10 @@
 //! The result is a per-dimension `SandboxReport`, never a single `bool`:
 //! - Filesystem: `Enforced` only with the full target Landlock ABI (V5,
 //!   Linux 6.10); older ABIs give `Partial`; no Landlock gives
-//!   `Unsupported`.
+//!   `Unsupported`. The state describes the rules of the policy, not its
+//!   intent: rights are inherited, so a read-only workspace must have no
+//!   writable ancestor. [`SandboxPolicy::from_profile`] therefore withholds
+//!   `/tmp` from a `ReadOnlyAnalysis` job whose workspace lies below it.
 //! - Network: Landlock only restricts TCP `bind`/`connect` (ABI ≥ V4). UDP,
 //!   raw and abstract sockets remain possible, so a denying network policy
 //!   is at best `Partial`. Full network isolation needs a network namespace
@@ -60,7 +63,11 @@ const SYSTEM_EXEC: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib3
 /// Paths every profile may read (configuration, kernel interfaces).
 const SYSTEM_READ: &[&str] = &["/etc", "/proc", "/sys", "/dev", "/run"];
 /// Paths every profile may write (scratch space and the null device).
-const SYSTEM_WRITE: &[&str] = &["/tmp", "/dev/null", "/dev/zero", "/dev/tty"];
+/// [`SandboxPolicy::from_profile`] leaves [`SCRATCH`] out for a read-only
+/// workspace it would make writable.
+const SYSTEM_WRITE: &[&str] = &[SCRATCH, "/dev/null", "/dev/zero", "/dev/tty"];
+/// The shared scratch directory in [`SYSTEM_WRITE`].
+const SCRATCH: &str = "/tmp";
 /// TCP ports a network-restricted job may connect to (HTTP/HTTPS).
 const RESTRICTED_CONNECT_PORTS: &[u16] = &[80, 443];
 
@@ -142,20 +149,44 @@ fn paths(list: &[&str]) -> Vec<PathBuf> {
     list.iter().map(PathBuf::from).collect()
 }
 
+/// Whether a write grant on `scratch` reaches `workspace`: the workspace is
+/// `scratch` or lies beneath it, as spelled or after resolving symlinks on
+/// both sides. A path that cannot be resolved counts as reached (fail
+/// closed). Reads the filesystem, changes nothing.
+fn scratch_reaches(scratch: &Path, workspace: &Path) -> bool {
+    if workspace.starts_with(scratch) {
+        return true;
+    }
+    match (scratch.canonicalize(), workspace.canonicalize()) {
+        (Ok(scratch), Ok(workspace)) => workspace.starts_with(scratch),
+        _ => true,
+    }
+}
+
 impl SandboxPolicy {
     /// The policy for a named profile, rooted at `workspace_root`.
     ///
-    /// | profile              | workspace       | network          |
-    /// |----------------------|-----------------|------------------|
-    /// | `WorkspaceBuild`     | read/write/exec | allow            |
-    /// | `ReadOnlyAnalysis`   | read only       | deny             |
-    /// | `NoNetwork`          | read/write/exec | deny             |
-    /// | `NetworkRestricted`  | read/write/exec | TCP connect 80/443 |
+    /// | profile             | workspace       | `/tmp`                     | network            |
+    /// |---------------------|-----------------|----------------------------|--------------------|
+    /// | `WorkspaceBuild`    | read/write/exec | read/write                 | allow              |
+    /// | `ReadOnlyAnalysis`  | read only       | read/write or none (below) | deny               |
+    /// | `NoNetwork`         | read/write/exec | read/write                 | deny               |
+    /// | `NetworkRestricted` | read/write/exec | read/write                 | TCP connect 80/443 |
     ///
     /// All profiles: system paths readable, toolchain paths executable,
-    /// `/tmp` and `/dev/null` writable, all capabilities dropped,
-    /// `NO_NEW_PRIVS`, Landlock best effort. Tool caches outside the
-    /// workspace (e.g. `~/.cargo`) must be added by the caller.
+    /// `/dev/null` writable, all capabilities dropped, `NO_NEW_PRIVS`,
+    /// Landlock best effort. Tool caches outside the workspace (e.g.
+    /// `~/.cargo`) must be added by the caller.
+    ///
+    /// `/tmp` is writable except for `ReadOnlyAnalysis` with a workspace at
+    /// or below `/tmp`: the inherited right would make that workspace
+    /// writable. Symlinks are resolved for this check, so the function reads
+    /// the filesystem; a workspace that cannot be resolved counts as below
+    /// `/tmp`. Such a job has no general scratch space. A caller that owns a
+    /// private directory outside the workspace adds it with
+    /// [`Self::with_read_write`] and points the job at it (`TMPDIR`). A
+    /// workspace that itself contains `/tmp` (the host root) keeps `/tmp` as
+    /// writable scratch.
     #[must_use]
     pub fn from_profile(profile: SandboxProfileName, workspace_root: &Path) -> Self {
         let workspace = workspace_root.to_path_buf();
@@ -171,6 +202,13 @@ impl SandboxPolicy {
                 NetworkPolicy::Allow
             }
             SandboxProfileName::ReadOnlyAnalysis => {
+                // Landlock rights are inherited: a writable `/tmp` above the
+                // workspace would make the whole workspace writable.
+                if scratch_reaches(Path::new(SCRATCH), &workspace) {
+                    filesystem
+                        .read_write
+                        .retain(|path| path != Path::new(SCRATCH));
+                }
                 filesystem.read_only.push(workspace);
                 NetworkPolicy::Deny
             }
@@ -202,6 +240,9 @@ impl SandboxPolicy {
     }
 
     /// Adds a read-write hierarchy (builder style).
+    ///
+    /// Landlock rights are inherited: an entry that contains a read-only
+    /// workspace makes that workspace writable. This is not checked here.
     #[must_use]
     pub fn with_read_write(mut self, path: impl Into<PathBuf>) -> Self {
         self.filesystem.read_write.push(path.into());
@@ -1494,6 +1535,85 @@ mod tests {
     }
 
     #[test]
+    fn test_read_only_analysis_below_tmp_has_no_writable_ancestor() {
+        let scratch = PathBuf::from(SCRATCH);
+        for root in ["/tmp", "/tmp/job/repo"].map(Path::new) {
+            let policy = SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, root);
+            let filesystem = &policy.filesystem;
+            assert!(!filesystem.read_write.contains(&scratch), "{root:?}");
+            assert!(filesystem.read_write.contains(&PathBuf::from("/dev/null")));
+            assert!(filesystem.read_only.iter().any(|path| path == root));
+            let plan = plan_landlock(&policy);
+            assert!(
+                !plan
+                    .rules
+                    .iter()
+                    .any(|(path, access)| access.write && root.starts_with(path)),
+                "{root:?}: {:?}",
+                plan.rules
+            );
+            // A writable workspace gains nothing from a missing `/tmp`.
+            for profile in [
+                SandboxProfileName::WorkspaceBuild,
+                SandboxProfileName::NoNetwork,
+                SandboxProfileName::NetworkRestricted,
+            ] {
+                let policy = SandboxPolicy::from_profile(profile, root);
+                assert!(
+                    policy.filesystem.read_write.contains(&scratch),
+                    "{profile:?}: {root:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_only_analysis_outside_tmp_keeps_scratch() {
+        // `/usr` exists on every host, so it can be resolved.
+        let policy =
+            SandboxPolicy::from_profile(SandboxProfileName::ReadOnlyAnalysis, Path::new("/usr"));
+        assert!(
+            policy
+                .filesystem
+                .read_write
+                .contains(&PathBuf::from(SCRATCH))
+        );
+    }
+
+    #[test]
+    fn test_scratch_reaches_resolves_symlinks() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let root = dir.path().canonicalize().map_err(ctx("canonical"))?;
+        let scratch = root.join("scratch");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(&repo).map_err(ctx("scratch/repo"))?;
+        for outside in ["scratch2", "outside"] {
+            std::fs::create_dir(root.join(outside)).map_err(ctx("outside"))?;
+        }
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&repo, &link).map_err(ctx("link"))?;
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&scratch, &alias).map_err(ctx("alias"))?;
+        for (scratch, workspace, expected) in [
+            (&scratch, scratch.clone(), true),
+            (&scratch, repo.clone(), true),
+            (&scratch, link, true),
+            (&alias, repo, true),
+            // Unresolvable: fail closed.
+            (&scratch, root.join("missing"), true),
+            (&scratch, root.join("outside"), false),
+            (&scratch, root.join("scratch2"), false),
+        ] {
+            assert_eq!(
+                scratch_reaches(scratch, &workspace),
+                expected,
+                "{scratch:?} / {workspace:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_from_profile_no_network_and_restricted() {
         let root = Path::new("/work/repo");
         let no_net = SandboxPolicy::from_profile(SandboxProfileName::NoNetwork, root);
@@ -2038,8 +2158,8 @@ mod tests {
                 Err(WriteScopeConflict::OutsideWorkspace(PathBuf::from(outside)))
             );
         }
-        // `/tmp` stays read-write in every profile: a workspace below it
-        // cannot be narrowed.
+        // `/tmp` stays read-write in every profile that takes a scope: a
+        // workspace below it cannot be narrowed.
         let under_tmp = Path::new("/tmp/job/repo");
         let tmp = SandboxPolicy::from_profile(SandboxProfileName::NoNetwork, under_tmp);
         assert_eq!(

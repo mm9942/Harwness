@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::admin_toml::AdminSection;
 use crate::auth_toml::SecretRef;
 use crate::internal_models::InternalModelsToml;
 use crate::memory_toml::MemorySection;
@@ -8,7 +9,6 @@ use crate::permissions_toml::PermissionsSection;
 use crate::plan_toml::ToolsSection;
 use crate::research_toml::ResearchSection;
 use crate::retention_toml::RetentionSection;
-use crate::admin_toml::AdminSection;
 use crate::session_listener_toml::SessionListenerSection;
 use crate::skills_toml::SkillsSection;
 use crate::uia_worker_models::UiaWorkerModelsToml;

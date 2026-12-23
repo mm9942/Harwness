@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="consent_device_title">Exécuter la commande dans Termux ?</string>
+    <string name="consent_device_intro">L’agent sur ce téléphone veut exécuter cette commande dans Termux :</string>
+    <string name="consent_device_folder">Dossier :</string>
+    <string name="consent_device_allow">Autoriser</string>
+    <string name="consent_device_deny">Refuser</string>
+    <string name="consent_step_up_prompt_title">Confirmer la modification Harw</string>
+    <string name="consent_step_up_title">Confirmer la modification</string>
+    <string name="consent_step_up_no_secure_lock">Configurez la biométrie ou un verrouillage d’écran sécurisé pour confirmer les modifications.</string>
+    <string name="consent_step_up_start_failed">Android n’a pas pu démarrer l’authentification de l’appareil.</string>
+    <string name="consent_step_up_auth_error">Authentification de l’appareil : %1$s</string>
+    <string name="consent_step_up_address">Adresse : %1$s</string>
+    <string name="consent_step_up_key">Clé : %1$s (écriture seule)</string>
+    <string name="consent_step_up_remaining">encore %1$d s</string>
+    <string name="consent_step_up_expired">expiré</string>
+    <string name="consent_step_up_confirm">Confirmer</string>
+    <string name="consent_update_channel">Mises à jour de l’application</string>
+    <string name="consent_update_notification_title">Harw %1$s est disponible</string>
+    <string name="consent_update_notification_text">Touchez pour voir les nouveautés et installer.</string>
+    <string name="consent_update_title">Mise à jour disponible</string>
+    <string name="consent_update_version">La version %1$s est sortie (installée : %2$s).</string>
+    <string name="consent_update_size">Taille : %1$d Mo</string>
+    <string name="consent_update_notes_show">Afficher les notes de version</string>
+    <string name="consent_update_notes_hide">Masquer les notes de version</string>
+    <string name="consent_update_progress">Téléchargement… %1$d %%</string>
+    <string name="consent_update_progress_sized">Téléchargement… %1$d %% sur %2$d Mo</string>
+    <string name="consent_update_install">Installer maintenant</string>
+    <string name="consent_update_later">Plus tard</string>
+    <string name="consent_update_download_failed">Échec du téléchargement ou somme de contrôle incorrecte.</string>
+    <string name="consent_update_verified">L’APK a été vérifié. Touchez à nouveau « %1$s ».</string>
+    <string name="consent_update_permission_needed">Autorisez l’installation, puis touchez à nouveau « %1$s ». L’APK vérifié reste enregistré.</string>
+    <string name="consent_update_installer_missing">Aucun programme d’installation de paquets n’est disponible sur cet appareil.</string>
+    <string name="consent_update_blocked">Android a bloqué l’installation.</string>
+</resources>

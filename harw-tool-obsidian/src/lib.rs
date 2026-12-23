@@ -155,6 +155,7 @@ pub struct ObsidianMapArgs {
 #[harw_macros::tool(
     name = "obsidian.map",
     description = "Lists the vault structure: folders and markdown notes below the vault root, with each note's title (frontmatter or filename) and memory link if present. Use it to see what the project's long-form memory covers before reading or searching.",
+    model_description = "Lists Markdown notes, folders, titles and memory links in the workspace note vault (default docs/planning, relative HARW_OBSIDIAN_VAULT override). Use fs.list or fsread.find for project files.",
     permission = "read_workspace"
 )]
 async fn obsidian_map(
@@ -246,6 +247,7 @@ pub struct ObsidianReadArgs {
 #[harw_macros::tool(
     name = "obsidian.read",
     description = "Reads one vault note: path, frontmatter, body, wikilinks and — when the frontmatter carries `memory: <palace-node-id>` — the linked established palace node. Use `obsidian.map` or `obsidian.search` first to find the path.",
+    model_description = "Reads a vault-relative Markdown note, frontmatter, wikilinks and any established linked palace node. Find notes with obsidian.map/search. Use fs.read for project files.",
     permission = "read_workspace"
 )]
 async fn obsidian_read(
@@ -305,6 +307,7 @@ pub const SEARCH_MAX_LIMIT: usize = 100;
 #[harw_macros::tool(
     name = "obsidian.search",
     description = "Full-text search across all vault notes. Returns matching notes with line numbers and a snippet each. Case-insensitive; plain substring, not regex.",
+    model_description = "Searches workspace Markdown notes only (docs/planning or workspace-relative HARW_OBSIDIAN_VAULT). Literal case-insensitive matches with lines/snippets. For project files or an absent vault, use fs.grep or fsread.find.",
     permission = "read_workspace"
 )]
 async fn obsidian_search(
@@ -412,6 +415,7 @@ pub struct ObsidianLinksArgs {
 #[harw_macros::tool(
     name = "obsidian.links",
     description = "Shows the link neighbourhood of one note: outgoing wikilinks (with the note names they resolve to inside the vault) and backlinks (other notes linking to it). Use it to follow the knowledge graph.",
+    model_description = "Shows outgoing vault wikilinks with resolved vault targets and backlinks for one note.",
     permission = "read_workspace"
 )]
 async fn obsidian_links(
@@ -496,6 +500,7 @@ pub struct ObsidianWriteArgs {
 #[harw_macros::tool(
     name = "obsidian.write",
     description = "Creates or fully replaces one vault note. The content must be complete markdown (frontmatter included when wanted); the tool never merges or rewrites. For small edits prefer reading the note and writing the full new text. Set `memory` to a palace node id (e.g. `palace/code-map`) to wire the note into the agent-readable knowledge graph.",
+    model_description = "Creates or fully replaces a vault note with complete Markdown including desired frontmatter. No merge. Read first for partial edits. Optional memory links to a palace node.",
     permission = "write_workspace"
 )]
 async fn obsidian_write(

@@ -12,7 +12,8 @@
 //!   bzw. `require_permission`-Stellen der Werkzeug-Crates).
 //! - [`AuthorityReducer`]: die Obergrenze, auf die ein Kind verengt wird —
 //!   `reduce_to_read_only`, `reduce_to_read_registry`, `reduce_to_read_network`,
-//!   `reduce_to_read_explore`, `reduce_to_read_workspace_network`.
+//!   `reduce_to_read_explore`, `reduce_to_read_workspace_network`,
+//!   `reduce_to_read_execute`.
 //! - [`authority_reducer_for_role`]: welche Obergrenze eine eingebaute Rolle
 //!   bekommt.
 //!
@@ -99,6 +100,9 @@ pub const REDUCE_TO_READ_EXPLORE: &str = "reduce_to_read_explore";
 /// Kennung des Reducers „Workspace und Netz lesen“ (UIA-Explorer mit
 /// Websuche).
 pub const REDUCE_TO_READ_WORKSPACE_NETWORK: &str = "reduce_to_read_workspace_network";
+/// Kennung des Reducers „Workspace lesen und Prozesse in der Sandbox des
+/// Elternteils ausführen“ (nur `executor`).
+pub const REDUCE_TO_READ_EXECUTE: &str = "reduce_to_read_execute";
 
 /// Die Rechte-Obergrenze, auf die ein Kind-Agent verengt wird.
 ///
@@ -108,10 +112,13 @@ pub const REDUCE_TO_READ_WORKSPACE_NETWORK: &str = "reduce_to_read_workspace_net
 /// ein Recht nicht, bekommt das Kind es auch über den großzügigsten Reducer
 /// nicht (monoton, durch Schnittmenge der beiden Mengen).
 ///
-/// Keine Obergrenze enthält `WriteWorkspace`, `ExecuteProcess`, `ReadSecrets`
-/// oder `ManagePlugins`. `ReadNetwork` enthält bewusst **kein**
-/// `ReadWorkspace` (Annahme A5): wer ins Netz darf, liest keine
-/// Workspace-Daten, die er hinaustragen könnte.
+/// Keine Obergrenze enthält `WriteWorkspace`, `ReadSecrets` oder
+/// `ManagePlugins`. `ExecuteProcess` enthält allein `ExecuteWorkspace`, und
+/// die bekommt allein `executor` (Entscheidung vom 22.12.2026):
+/// Orchestratoren reichen Ausführung an diesen Worker weiter und führen nie
+/// selbst aus. `ReadNetwork` enthält bewusst **kein** `ReadWorkspace` (Annahme
+/// A5): wer ins Netz darf, liest keine Workspace-Daten, die er hinaustragen
+/// könnte.
 ///
 /// **Ausnahme Explorer-Netz** (Nutzerentscheidungen „der Explorer durchsucht
 /// auch das Internet“ und „die UIA-Helfer recherchieren kurz online und
@@ -136,6 +143,7 @@ pub const REDUCE_TO_READ_WORKSPACE_NETWORK: &str = "reduce_to_read_workspace_net
 /// - `ReadNetwork` — `{NetworkAccess}`.
 /// - `ReadExplore` — `{ReadWorkspace, ReadCargoRegistry, NetworkAccess}`.
 /// - `ReadWorkspaceNetwork` — `{ReadWorkspace, NetworkAccess}`.
+/// - `ExecuteWorkspace` — `{ReadWorkspace, ExecuteProcess}`.
 ///
 /// # Nebenläufigkeit
 /// `Copy`, rein; von jedem Thread aus sicher.
@@ -164,6 +172,9 @@ pub enum AuthorityReducer {
     /// Workspace lesen plus ausgehendes Netz über die Egress-Policy
     /// (`uia-explorer`, `dependency-researcher`, `researcher`).
     ReadWorkspaceNetwork,
+    /// Workspace lesen und Prozesse in der Sandbox des Elternteils ausführen
+    /// (`executor`); kein Schreibrecht, kein Netz.
+    ExecuteWorkspace,
 }
 
 impl AuthorityReducer {
@@ -174,14 +185,15 @@ impl AuthorityReducer {
         AuthorityReducer::ReadNetwork,
         AuthorityReducer::ReadExplore,
         AuthorityReducer::ReadWorkspaceNetwork,
+        AuthorityReducer::ExecuteWorkspace,
     ];
 
     /// Liefert die Kennung, unter der `harw-core-bridge` denselben Reducer führt.
     ///
     /// # Rückgabe
     /// [`REDUCE_TO_READ_ONLY`], [`REDUCE_TO_READ_REGISTRY`],
-    /// [`REDUCE_TO_READ_NETWORK`], [`REDUCE_TO_READ_EXPLORE`] oder
-    /// [`REDUCE_TO_READ_WORKSPACE_NETWORK`].
+    /// [`REDUCE_TO_READ_NETWORK`], [`REDUCE_TO_READ_EXPLORE`],
+    /// [`REDUCE_TO_READ_WORKSPACE_NETWORK`] oder [`REDUCE_TO_READ_EXECUTE`].
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
@@ -190,6 +202,7 @@ impl AuthorityReducer {
             AuthorityReducer::ReadNetwork => REDUCE_TO_READ_NETWORK,
             AuthorityReducer::ReadExplore => REDUCE_TO_READ_EXPLORE,
             AuthorityReducer::ReadWorkspaceNetwork => REDUCE_TO_READ_WORKSPACE_NETWORK,
+            AuthorityReducer::ExecuteWorkspace => REDUCE_TO_READ_EXECUTE,
         }
     }
 
@@ -215,6 +228,9 @@ impl AuthorityReducer {
             ]),
             AuthorityReducer::ReadWorkspaceNetwork => {
                 PermissionSet::from_policy([Permission::ReadWorkspace, Permission::NetworkAccess])
+            }
+            AuthorityReducer::ExecuteWorkspace => {
+                PermissionSet::from_policy([Permission::ReadWorkspace, Permission::ExecuteProcess])
             }
         }
     }
@@ -304,6 +320,20 @@ pub fn reduce_to_read_workspace_network(granted: &PermissionSet) -> PermissionSe
     AuthorityReducer::ReadWorkspaceNetwork.reduce(granted)
 }
 
+/// Verengt `granted` auf `{ReadWorkspace, ExecuteProcess}` — der Reducer für
+/// `executor` (Prozesse in der Sandbox des Elternteils).
+///
+/// # Argumente
+/// - `granted` (`&PermissionSet`): Rechte des Elternteils.
+///
+/// # Rückgabe
+/// `granted ∩ {ReadWorkspace, ExecuteProcess}`; `ExecuteProcess` bleibt nur,
+/// wenn der Elternteil es selbst trägt. Nie Schreibrecht, nie Netz.
+#[must_use]
+pub fn reduce_to_read_execute(granted: &PermissionSet) -> PermissionSet {
+    AuthorityReducer::ExecuteWorkspace.reduce(granted)
+}
+
 /// Liefert den Reducer, den eine eingebaute Rolle bekommt.
 ///
 /// # Beschreibung
@@ -336,17 +366,21 @@ pub fn reduce_to_read_workspace_network(granted: &PermissionSet) -> PermissionSe
 ///   Schreiben, nie Exec).
 /// - `memory-steward` → [`AuthorityReducer::ReadRegistry`] (Profil
 ///   `MemoryStewardship`; nächstliegender Reducer gleicher Lese-Reichweite).
-/// - `executor` → [`AuthorityReducer::ReadOnly`] (Profil `ShellExecution`;
-///   engste Kennung des Vokabulars, analog den Triage-Rollen).
+/// - `executor` → [`AuthorityReducer::ExecuteWorkspace`] (Profil
+///   `ShellExecution`: `shell.exec` und `job.start` brauchen
+///   `ExecuteProcess`).
+///   Die einzige Rolle, die Ausführung über den Reducer bekommt, und nur so
+///   weit, wie der Elternteil sie trägt: unter einer nur lesenden Sandbox oder
+///   im Plan-Modus bleibt kein `ExecuteProcess` übrig.
 /// - `uia-worker` → [`AuthorityReducer::ReadExplore`] (Profil
 ///   `UiaQuickHelper`, Addendum I + Nutzerentscheidung „kurz online
 ///   recherchieren, manchmal Abhängigkeiten hinzufügen“): die Obergrenze
 ///   trägt den Workspace-Lesezugriff, den Registry-Quellcache für
 ///   `deps.source_*` und `NetworkAccess` für `web.fetch`/`web.search`/
-///   `browser.open`. `shell.exec` (`ExecuteProcess`) bleibt die
-///   dokumentierte **Ausnahme nach Muster `executor`**, siehe unten.
+///   `browser.open`. `shell.exec` (`ExecuteProcess`) bleibt eine
+///   dokumentierte **Ausnahme**, siehe unten.
 /// - `agent-steward` → [`AuthorityReducer::ReadOnly`] (Profil
-///   `AgentStewardship`, Addendum K; ebenfalls **Muster `executor`** — die
+///   `AgentStewardship`, Addendum K; ebenfalls eine **Ausnahme** — die
 ///   Rolle registriert die schreibenden Agentendefinitions-Werkzeuge, kein
 ///   Reducer trägt je `WriteWorkspace` weiter).
 /// - `uia-explorer` → [`AuthorityReducer::ReadWorkspaceNetwork`] (Profil
@@ -356,17 +390,16 @@ pub fn reduce_to_read_workspace_network(granted: &PermissionSet) -> PermissionSe
 /// - `uia-writer` → [`AuthorityReducer::ReadExplore`] (Profil `UiaWriter`;
 ///   dieselbe Nutzerentscheidung wie `uia-worker`): Workspace lesen,
 ///   `deps.*` inklusive `deps.source_*` und `web.fetch`/`web.search`.
-///   `fs.write` (`WriteWorkspace`) bleibt die dokumentierte **Ausnahme nach
-///   Muster `executor`**, siehe unten.
+///   `fs.write` (`WriteWorkspace`) bleibt eine dokumentierte **Ausnahme**,
+///   siehe unten.
 /// - `uia-shell-worker` → [`AuthorityReducer::ReadOnly`] (Profil
 ///   `UiaShellWorker`; **Muster `uia-worker`**, dieselbe Ausnahme — die
 ///   Rolle registriert `fs.read/list/search/glob/grep` **und** `shell.exec`,
-///   kein Reducer trägt je `ExecuteProcess` gemeinsam mit `ReadWorkspace`
-///   weiter).
+///   ihr Reducer trägt `ExecuteProcess` nicht weiter).
 /// - `uia-latex-writer` → [`AuthorityReducer::ReadOnly`] (Profil
 ///   `UiaLatexWriter`, Runde 4 Teil E): Workspace lesen, nie Netz.
 ///   `fs.write` (`WriteWorkspace`) und `latex.build` (`ExecuteProcess`)
-///   bleiben die dokumentierte **Ausnahme nach Muster `executor`**.
+///   bleiben eine dokumentierte **Ausnahme**, siehe unten.
 ///
 /// Invariante (Test): Für jede eingebaute Rolle gilt
 /// `profile.required_permissions() ⊆ reducer.ceiling()` — keine Rolle bewirbt
@@ -376,12 +409,12 @@ pub fn reduce_to_read_workspace_network(granted: &PermissionSet) -> PermissionSe
 /// (`crate::profile::EXPLORER_WEB_TOOLS`); beide Rollen verbieten sie in ihrer
 /// TOML und bekommen mit `ReadRegistry` bewusst kein `NetworkAccess` — für
 /// sie gilt die Invariante ohne genau diese zwei Werkzeuge. `explorer`
-/// (`ReadExplore`) und `uia-explorer` (`ReadWorkspaceNetwork`) erfüllen sie
-/// vollständig; `uia-worker`/`uia-writer` (`ReadExplore`) bis auf ihr eines
-/// Schreib- bzw. Ausführungsrecht. **Ausnahme:**
-/// `memory-steward` (braucht `WriteWorkspace` für `fs.write`), `executor`
-/// (braucht `ExecuteProcess` für `shell.exec`), `uia-worker` (braucht
-/// über `ReadExplore` hinaus nur noch `ExecuteProcess` für `shell.exec`),
+/// (`ReadExplore`), `uia-explorer` (`ReadWorkspaceNetwork`) und `executor`
+/// (`ExecuteWorkspace`) erfüllen sie vollständig; `uia-worker`/`uia-writer`
+/// (`ReadExplore`) bis auf ihr eines Schreib- bzw. Ausführungsrecht.
+/// **Ausnahme:** `memory-steward` (braucht `WriteWorkspace` für `fs.write`),
+/// `uia-worker` (braucht über `ReadExplore` hinaus nur noch `ExecuteProcess`
+/// für `shell.exec`),
 /// `agent-steward` (Addendum K, braucht
 /// `WriteWorkspace` für `agents.write_definition`/`agents.write_uia`/
 /// `agents.commit_proposal`/`agents.reject_proposal`), `uia-writer` (braucht
@@ -390,12 +423,13 @@ pub fn reduce_to_read_workspace_network(granted: &PermissionSet) -> PermissionSe
 /// zusätzlich zu `ReadWorkspace` auch `ExecuteProcess` für `shell.exec`)
 /// und `uia-latex-writer` (braucht über `ReadOnly` hinaus nur
 /// `WriteWorkspace` für `fs.write` und `ExecuteProcess` für `latex.build`) —
-/// kein Reducer trägt je `WriteWorkspace` oder `ExecuteProcess` weiter
-/// (siehe `test_reduce_never_exceeds_parent_or_ceiling`, das ist Absicht:
-/// Delegation gibt nie Schreib-/Ausführungsrecht weiter), und
+/// kein Reducer trägt je `WriteWorkspace` weiter, und `ExecuteProcess` trägt
+/// nur `ExecuteWorkspace`, der allein `executor` gehört (siehe
+/// `test_reduce_never_exceeds_parent_or_ceiling` und
+/// `test_only_the_executor_gets_execution_and_only_from_its_parent`);
 /// `NetworkAccess` gemeinsam mit `ReadWorkspace` tragen nur `ReadExplore`
 /// und `ReadWorkspaceNetwork` (siehe
-/// `test_only_web_admitting_roles_get_network_access`). Diese sieben Rollen
+/// `test_only_web_admitting_roles_get_network_access`). Diese sechs Rollen
 /// erhalten die fehlenden Rechte nicht über diesen Reducer-Mechanismus,
 /// sondern über ihre feste Profilzuweisung bei der Registry-Montage
 /// ([`crate::profile::assemble_registry_for_sandbox`]); der hier vergebene
@@ -444,8 +478,12 @@ pub fn authority_reducer_for_role(role: &str) -> Option<AuthorityReducer> {
         role_names::SECURITY_EGRESS_TRIAGE
         | role_names::SECURITY_BASELINE_TRIAGE
         | role_names::SECURITY_STRUCTURE_TRIAGE
-        | role_names::SECURITY_ENDPOINT_TRIAGE
-        | role_names::EXECUTOR => Some(AuthorityReducer::ReadOnly),
+        | role_names::SECURITY_ENDPOINT_TRIAGE => Some(AuthorityReducer::ReadOnly),
+        // Entscheidung vom 22.12.2026: Prozessausführung nur in der Sandbox
+        // des Elternteils; der Schnitt mit dessen Rechten entscheidet. Ein nur
+        // lesender Elternteil oder der Plan-Modus trägt kein `ExecuteProcess`,
+        // der `executor` ist dort also weiterhin ungeeignet.
+        role_names::EXECUTOR => Some(AuthorityReducer::ExecuteWorkspace),
         // PL-100 O11: parametergetriebene Envelope-Rollen der
         // Sicherheitsfamilie; `intel-scout` liest über sein rollengebundenes
         // `deps.locked` höchstens den Workspace (`ReadWorkspace`).
@@ -462,10 +500,10 @@ pub fn authority_reducer_for_role(role: &str) -> Option<AuthorityReducer> {
         // Abhängigkeiten hinzufügen“: `UiaQuickHelper` registriert
         // `deps.*` und `web.fetch`/`web.search`, die TOML admittiert sie —
         // Netz nur egress-gebunden und nie weiter als beim Elternteil.
-        // `shell.exec` bleibt die dokumentierte Ausnahme nach dem Muster
-        // `executor` (Addendum I): kein Reducer trägt `ExecuteProcess`.
+        // `shell.exec` bleibt eine dokumentierte Ausnahme (Addendum I):
+        // `ReadExplore` trägt kein `ExecuteProcess`.
         role_names::UIA_WORKER => Some(AuthorityReducer::ReadExplore),
-        // Addendum K: dokumentierte Ausnahme nach dem Muster `executor`/
+        // Addendum K: dokumentierte Ausnahme nach dem Muster
         // `uia-worker` — `AgentStewardship` registriert die schreibenden
         // Agentendefinitions-Werkzeuge (`WriteWorkspace`), die kein Reducer
         // je zusammen mit `ReadWorkspace` weiterträgt.
@@ -476,19 +514,17 @@ pub fn authority_reducer_for_role(role: &str) -> Option<AuthorityReducer> {
         role_names::UIA_EXPLORER => Some(AuthorityReducer::ReadWorkspaceNetwork),
         // Dieselbe Nutzerentscheidung wie `uia-worker`: `UiaWriter`
         // registriert `deps.*` und `web.fetch`/`web.search`. `fs.write`
-        // bleibt die dokumentierte Ausnahme nach dem Muster `executor`:
-        // kein Reducer trägt `WriteWorkspace`.
+        // bleibt eine dokumentierte Ausnahme: kein Reducer trägt
+        // `WriteWorkspace`.
         role_names::UIA_WRITER => Some(AuthorityReducer::ReadExplore),
         // Muster `uia-worker`: `UiaShellWorker` registriert
-        // `fs.read/list/search/glob/grep` **und** `shell.exec`, kein
-        // Reducer trägt je `ExecuteProcess` zusammen mit `ReadWorkspace`
-        // weiter.
+        // `fs.read/list/search/glob/grep` **und** `shell.exec`; `ReadOnly`
+        // trägt kein `ExecuteProcess`.
         role_names::UIA_SHELL_WORKER => Some(AuthorityReducer::ReadOnly),
         // Runde 4, Teil E: `UiaLatexWriter` registriert lesende `fs.*`,
         // `fs.write`, `doc.read_pdf` und `latex.build` — kein Netz.
-        // `fs.write`/`latex.build` bleiben die dokumentierte Ausnahme nach dem
-        // Muster `executor`: kein Reducer trägt `WriteWorkspace` oder
-        // `ExecuteProcess` weiter.
+        // `fs.write`/`latex.build` bleiben eine dokumentierte Ausnahme:
+        // `ReadOnly` trägt weder `WriteWorkspace` noch `ExecuteProcess`.
         role_names::UIA_LATEX_WRITER => Some(AuthorityReducer::ReadOnly),
         // Runde 7, Teil M: der Game Master liest höchstens einen Brief im
         // Workspace (`MatrixReader`) — kein Netz, kein Schreiben, keine
@@ -651,6 +687,10 @@ fn delegation_targets_of(tables: &toml::Table) -> Option<Vec<String>> {
 ///   `gateway.*`: lesende `harw-ops`-Operationen über den Harw-DoD-Export
 ///   außerhalb des Workspace, ohne Sandbox-Recht; ihre Zulassung regeln
 ///   [`crate::profile::dod_tools_for_role`] und die Operations-Registry.
+/// - `agent.grant`, `agent.revoke_grant`
+///   ([`crate::profile::AGENT_GRANT_TOOLS`]) → `None`: sie wirken in der
+///   Laufzeit auf das, was ein Orchestrator weitergeben darf, nicht auf ein
+///   Sandbox-Recht. `None` heißt auch: sie sind selbst nie gewährbar.
 ///
 /// Die Deps- und Lens-Zuordnung prüft ein Test zusätzlich gegen die
 /// `TOOL_PERMISSIONS`-Konstanten der Provider (andere Quelle als diese Tabelle).
@@ -1068,6 +1108,9 @@ mod tests {
         // eigene Hintergrund-Agenten; die Grenze zieht der Spawner.
         assert_eq!(tool_permission("agent.status"), None);
         assert_eq!(tool_permission("agent.cancel"), None);
+        // Befristete Rechte: Sache der Laufzeit, nie selbst gewährbar.
+        assert_eq!(tool_permission("agent.grant"), None);
+        assert_eq!(tool_permission("agent.revoke_grant"), None);
     }
 
     /// PL-100 WP 3.5 (Review 5816599222, Befund C): `job.suspend` und
@@ -1291,13 +1334,65 @@ mod tests {
             assert!(reducer.reduce(&none).iter().next().is_none(), "{reducer:?}");
             for forbidden in [
                 Permission::WriteWorkspace,
-                Permission::ExecuteProcess,
                 Permission::ReadSecrets,
                 Permission::ManagePlugins,
             ] {
                 assert!(!reduced.contains(forbidden), "{reducer:?}: {forbidden:?}");
             }
+            assert_eq!(
+                reduced.contains(Permission::ExecuteProcess),
+                *reducer == AuthorityReducer::ExecuteWorkspace,
+                "{reducer:?}: ExecuteProcess"
+            );
         }
+        assert_eq!(
+            reduce_to_read_execute(&all),
+            PermissionSet::from_policy([Permission::ReadWorkspace, Permission::ExecuteProcess])
+        );
+    }
+
+    /// Entscheidung vom 22.12.2026: Orchestratoren lassen Befehle durch den
+    /// `executor` ausführen. Er bekommt höchstens Ausführung in der Sandbox
+    /// des Elternteils, nie Schreibrecht oder Netz, und nie etwas, das dem
+    /// Elternteil fehlt. Keine andere Rolle bekommt diesen Reducer.
+    #[test]
+    fn test_only_the_executor_gets_execution_and_only_from_its_parent()
+    -> crate::test_support::TestResult {
+        for role in role_names::ALL {
+            assert_eq!(
+                authority_reducer_for_role(role) == Some(AuthorityReducer::ExecuteWorkspace),
+                *role == role_names::EXECUTOR,
+                "{role}"
+            );
+        }
+        let reducer = authority_reducer_for_role(role_names::EXECUTOR).ok_or(
+            crate::test_support::TestError::Missing("executor braucht einen Reducer"),
+        )?;
+        for mask in 0u32..(1u32 << Permission::ALL.len()) {
+            let parent = PermissionSet::from_policy(
+                Permission::ALL
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1u32 << *bit) != 0)
+                    .map(|(_, permission)| *permission),
+            );
+            let child = reducer.reduce(&parent);
+            let expected = PermissionSet::from_policy(
+                [Permission::ReadWorkspace, Permission::ExecuteProcess]
+                    .into_iter()
+                    .filter(|permission| parent.contains(*permission)),
+            );
+            assert_eq!(child, expected, "{parent:?}");
+            let tools = RegistryProfile::ShellExecution.tool_names_for(&child);
+            for tool in ["shell.exec", "job.start"] {
+                assert_eq!(
+                    tools.contains(&tool),
+                    parent.contains(Permission::ExecuteProcess),
+                    "{tool} unter {parent:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1430,8 +1525,8 @@ mod tests {
     fn test_uia_helpers_exceed_their_reducer_only_by_their_one_gated_permission()
     -> crate::test_support::TestResult {
         // `uia-worker`/`uia-writer` bleiben Ausnahmen von der
-        // Untermengen-Invariante — aber nur um genau ein Recht, das kein
-        // Reducer je weiterträgt (`ExecuteProcess` bzw. `WriteWorkspace`).
+        // Untermengen-Invariante — aber nur um genau ein Recht, das ihr
+        // Reducer nicht weiterträgt (`ExecuteProcess` bzw. `WriteWorkspace`).
         // Netz (`web.fetch`/`web.search`/`browser.open`) und
         // Registry-Quellcache (`deps.source_*`) deckt `ReadExplore` ab.
         for (role, gated) in [
@@ -1481,6 +1576,13 @@ mod tests {
             AuthorityReducer::ReadWorkspaceNetwork.id(),
             REDUCE_TO_READ_WORKSPACE_NETWORK
         );
+        assert_eq!(
+            AuthorityReducer::ExecuteWorkspace.id(),
+            REDUCE_TO_READ_EXECUTE
+        );
+        // `harw-core-bridge` und `harw-macros` führen genau diesen String; ein
+        // anderer fiele dort still auf „nur lesen“ zurück.
+        assert_eq!(REDUCE_TO_READ_EXECUTE, "reduce_to_read_execute");
         let mut ids: Vec<&str> = AuthorityReducer::ALL.iter().map(|r| r.id()).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1490,23 +1592,23 @@ mod tests {
     #[test]
     fn test_authority_reducer_for_role_covers_every_role_and_bounds_its_profile()
     -> crate::test_support::TestResult {
-        // `memory-steward` (WriteWorkspace), `executor` (ExecuteProcess),
+        // `memory-steward` (WriteWorkspace),
         // `uia-worker` (ExecuteProcess, Addendum I; Netz trägt seit der
         // Nutzerentscheidung `ReadExplore`), `agent-steward`
         // (WriteWorkspace, Addendum K), `uia-writer` (WriteWorkspace; Netz
         // ebenfalls über `ReadExplore`) und `uia-shell-worker`
         // (ExecuteProcess) und `uia-latex-writer` (WriteWorkspace und
         // ExecuteProcess, ohne Netz) sind dokumentierte Ausnahmen von der
-        // Untermengen-Invariante: kein Reducer trägt je Schreib- oder
+        // Untermengen-Invariante: ihr Reducer trägt weder Schreib- noch
         // Ausführungsrecht weiter (siehe
-        // `test_reduce_never_exceeds_parent_or_ceiling`); alle sieben Rollen
+        // `test_reduce_never_exceeds_parent_or_ceiling`); alle sechs Rollen
         // bekommen diese Rechte über ihre feste Profilzuweisung, nicht über
         // diesen Reducer (siehe Doku bei `authority_reducer_for_role`).
-        // `uia-explorer` ist keine Ausnahme mehr: `ReadWorkspaceNetwork`
-        // trägt sein ganzes Profil.
+        // `uia-explorer` und `executor` sind keine Ausnahme mehr:
+        // `ReadWorkspaceNetwork` bzw. `ExecuteWorkspace` trägt ihr ganzes
+        // Profil.
         let exempt_from_subset_bound = [
             role_names::MEMORY_STEWARD,
-            role_names::EXECUTOR,
             role_names::UIA_WORKER,
             role_names::AGENT_STEWARD,
             role_names::UIA_WRITER,
@@ -1572,7 +1674,7 @@ mod tests {
         );
         assert_eq!(
             authority_reducer_for_role(role_names::EXECUTOR),
-            Some(AuthorityReducer::ReadOnly)
+            Some(AuthorityReducer::ExecuteWorkspace)
         );
         assert_eq!(
             authority_reducer_for_role(role_names::AGENT_STEWARD),

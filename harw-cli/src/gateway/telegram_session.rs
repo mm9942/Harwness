@@ -68,10 +68,12 @@ use harw_core::{
     TurnOutcome, resume_after_approval, run_turn,
 };
 use harw_extension_api::empty_extension_registry;
+use harw_home::{ProjectMemoryState, SessionBinding};
 use harw_protocol::{SessionEvent, TurnEvent};
 use harw_registry_defaults::profile::IdentityOverrides;
 use harw_runtime::{
     EntryKind, ModelSource, RuntimeAssembly, RuntimeNarrowing, RuntimeSpec, RuntimeStores,
+    session_binding,
 };
 use harw_types::{AgentRole, ApprovalActor, PeerId, Principal, SessionId, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
@@ -86,6 +88,7 @@ use super::telegram_commands::telegram_operations::{
 };
 use crate::op_bridge::{ChannelOpTarget, run_channel_operation};
 use crate::runtime_gateway::{GatewayEntry, channel_principal};
+use crate::runtime_jobs::withhold_parts;
 
 /// Mindestabstand zwischen zwei Streaming-Aktualisierungen.
 pub(super) const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(1500);
@@ -553,6 +556,43 @@ fn select_turn_workspace(
     }
 }
 
+/// Antwort auf eine Nachricht oder einen Befehl, der das Gespräch in ein
+/// anderes Gedächtnis führen würde.
+const OTHER_MEMORY_NOTICE: &str = "Dieses Gespräch gehört zu einem anderen Gedächtnis als der \
+     gewählte Arbeitsbereich. Beginne mit /new ein neues Gespräch oder wechsle mit /workspace \
+     zurück.";
+
+/// Ob das Gespräch `session` in `workspace` ein anderes Gedächtnis hätte als
+/// bisher.
+///
+/// # Description
+/// Ein Projekt mit eigenem Gedächtnis hält seine Gespräche getrennt. Ein
+/// begonnenes Gespräch wird deshalb weder in ein solches Projekt mitgenommen
+/// noch daraus heraus; ein neues beginnt dort, wo der Arbeitsbereich ist. Ohne
+/// (auflösbaren) Arbeitsbereich zählt das Gedächtnis des Profils, ebenso wenn
+/// das Projekt des Arbeitsbereichs nicht bestimmbar ist. Eine unlesbare
+/// Zuordnung meldet der Aufbau der Sitzung selbst.
+///
+/// Liest nur.
+fn chat_changes_memory(
+    home: &Path,
+    sessions_root: &Path,
+    session: &SessionId,
+    workspace: Option<&Path>,
+) -> bool {
+    let context =
+        workspace.and_then(|root| crate::runtime_entry::profile_memory_context(home, root).ok());
+    let isolated = context
+        .as_ref()
+        .filter(|context| context.memory.state() == ProjectMemoryState::Isolated)
+        .and_then(|context| context.memory.part());
+    match session_binding(sessions_root, session) {
+        SessionBinding::Part(own) => isolated != Some(&own),
+        SessionBinding::Ordinary => isolated.is_some(),
+        SessionBinding::New | SessionBinding::Unverifiable => false,
+    }
+}
+
 /// Principal eines Turns: der Kanal-Principal der Bindung, verengt auf den
 /// Absender der auslösenden Nachricht (`telegram:<bindung>:<absender>`).
 fn telegram_turn_principal(key: &SessionKey, approver: &PeerId) -> Principal {
@@ -656,6 +696,33 @@ impl Engine {
         }
     }
 
+    /// Weist einen Wechsel des Gedächtnisses ab, bevor das Gespräch berührt
+    /// wird ([`chat_changes_memory`]). `true`: beantwortet, nichts weiter tun.
+    fn refuse_other_memory(
+        &self,
+        runtime: &Runtime,
+        key: &SessionKey,
+        target: TurnTarget,
+        session: &SessionId,
+        workspace: &TurnWorkspace,
+    ) -> bool {
+        let root = match workspace {
+            TurnWorkspace::Bound(root) => Some(root.as_path()),
+            TurnWorkspace::None | TurnWorkspace::Unresolved(_) => None,
+        };
+        let changes = chat_changes_memory(
+            &self.config.home,
+            &self.config.transcript_root,
+            session,
+            root,
+        );
+        if changes {
+            tracing::warn!(channel = %key.channel, peer = %key.peer, "Telegram chat would change its project memory; refused");
+            self.notify(runtime, target, OTHER_MEMORY_NOTICE.to_owned());
+        }
+        changes
+    }
+
     fn process_message(&self, runtime: &Runtime, key: &SessionKey, event: InboundEvent) {
         let Ok(chat_id) = event.peer.as_str().parse::<i64>() else {
             tracing::warn!(channel = %key.channel, peer = %key.peer, "Telegram peer is not a numeric chat id");
@@ -750,6 +817,9 @@ impl Engine {
                 return;
             }
         };
+        if self.refuse_other_memory(runtime, key, target, &session_id, &workspace) {
+            return;
+        }
         let (event_tx, _event_rx) = unbounded_channel();
         let (turn_tx, mut turn_rx) = unbounded_channel();
         let store: Arc<dyn StateStore> = Arc::new(super::build_telegram_state_store(
@@ -875,6 +945,9 @@ impl Engine {
                 return;
             }
         };
+        if self.refuse_other_memory(runtime, key, target, &session_id, &workspace) {
+            return;
+        }
         let root = match workspace {
             TurnWorkspace::Bound(root) => root,
             TurnWorkspace::None => {
@@ -926,7 +999,7 @@ impl Engine {
                     channel = %key.channel,
                     peer = %key.peer,
                     command = %command,
-                    detail = %error.detail(),
+                    detail = %withhold_parts(error.detail()),
                     "Telegram direct operation failed"
                 );
                 self.notify(runtime, target, error.user_message().to_owned());
@@ -975,10 +1048,10 @@ impl Engine {
             .root_session_id(session_id.clone())
             .narrowing(telegram_turn_narrowing(workspace_root))
             .build()
-            .map_err(|error| error.to_string())?;
+            .map_err(withhold_parts)?;
         let root = assembly
             .new_root_session(session_id, event_tx, turn_tx, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(withhold_parts)?;
         Ok(with_channel_approval_actor(
             root.session,
             channel_approval_actor(key, approver),
@@ -1784,6 +1857,56 @@ mod tests {
             with_text,
             format!("{}\nFasse zusammen", report.prompt_preamble())
         );
+        Ok(())
+    }
+
+    /// Ein Gespräch wechselt nie zwischen dem Profil und einem Projekt mit
+    /// eigenem Gedächtnis; die Prüfung selbst schreibt nichts.
+    #[test]
+    fn a_chat_never_moves_between_project_memories() -> TestResult {
+        use crate::runtime_entry::memory_fixture::{World, tree};
+
+        let world = World::new()?;
+        let garden = world.isolated("garden")?;
+        let shop = world.folder("shop")?;
+        let sessions = world.sessions()?;
+        let [fresh, ordinary, bound, foreign] =
+            ["fresh", "ordinary", "bound", "foreign"].map(SessionId::from_str);
+
+        let transcript = harw_session_store::TranscriptStore::new(&sessions)
+            .transcript_path(&ordinary)
+            .map_err(ctx("transcript path"))?;
+        std::fs::write(transcript, "").map_err(ctx("ordinary transcript"))?;
+        // Der Kanal läuft im Namen des Profils, der lokale Chat unter seiner UIA:
+        // zwei Teile desselben Projekts.
+        let profile = crate::runtime_entry::profile_memory_context(&world.home, &garden)
+            .map_err(ctx("resolve project"))?;
+        harw_runtime::prepare_project_home(&profile).map_err(ctx("prepare part"))?;
+        harw_runtime::bind_new_session(&profile, &sessions, &bound).map_err(ctx("bind chat"))?;
+        harw_runtime::bind_new_session(world.memory(&garden)?.context(), &sessions, &foreign)
+            .map_err(ctx("bind local chat"))?;
+
+        let changes = |session: &SessionId, workspace: Option<&Path>| {
+            chat_changes_memory(&world.home, &sessions, session, workspace)
+        };
+        let before = tree(&world.home)?;
+        for (session, in_garden, in_shop, without) in [
+            (&fresh, false, false, false),
+            (&ordinary, true, false, false),
+            (&bound, false, true, true),
+            (&foreign, true, true, true),
+        ] {
+            assert_eq!(changes(session, Some(&garden)), in_garden, "{session}");
+            assert_eq!(changes(session, Some(&shop)), in_shop, "{session}");
+            assert_eq!(changes(session, None), without, "{session}");
+        }
+        assert_eq!(tree(&world.home)?, before);
+
+        // Ist das Projekt nicht bestimmbar, bleibt ein gebundenes Gespräch zu.
+        world.damage_registry()?;
+        assert!(changes(&bound, Some(&garden)));
+        assert!(!changes(&ordinary, Some(&shop)));
+        assert!(!changes(&fresh, Some(&garden)));
         Ok(())
     }
 

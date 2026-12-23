@@ -90,6 +90,25 @@ internal fun readLocalVisionApiFallback(prefs: SharedPreferences, routeSet: AppA
 internal fun sameVisionDestination(a: ApiVisionChoice, b: ApiVisionChoice?): Boolean =
     b != null && a.routeId == b.routeId && a.modelId == b.modelId
 
+/** The chat's own model, only if the verified list has exactly one entry for it. */
+internal fun preferredApiVisionChoice(choices: List<ApiVisionChoice>, preferred: Pair<String, String>?): ApiVisionChoice? =
+    preferred?.let { (route, model) -> choices.singleOrNull { it.routeId == route && it.modelId == model } }
+
+/** A fallback opens only its own unchanged destination. Otherwise the chat's model wins over the saved default. */
+internal fun initialApiVisionChoice(
+    choices: List<ApiVisionChoice>,
+    profileKey: String,
+    fallbackInvite: ConfiguredVisionFallbackInvite?,
+    savedFallback: ApiVisionChoice?,
+    preferred: Pair<String, String>?,
+    savedDefault: ApiVisionChoice?,
+): ApiVisionChoice? =
+    if (fallbackInvite != null) {
+        savedFallback?.takeIf { fallbackInvite.profileKey == profileKey && it == fallbackInvite.choice }
+    } else {
+        preferredApiVisionChoice(choices, preferred) ?: savedDefault
+    }
+
 private fun readSavedApiVisionChoice(
     prefs: SharedPreferences,
     routeSet: AppApiVisionRouteSet,
@@ -289,8 +308,8 @@ private fun ApiVisionDefaultSettings(
         value = parallelism.toFloat(),
         onValueChange = { parallelism = it.roundToInt() },
         onValueChangeFinished = { prefs.edit().putInt(ApiVisionParallelismPref, parallelism).apply() },
-        valueRange = ApiVisionMinParallelism.toFloat()..ApiVisionMaxRefs.toFloat(),
-        steps = ApiVisionMaxRefs - ApiVisionMinParallelism - 1,
+        valueRange = ApiVisionMinParallelism.toFloat()..ApiVisionMaxParallelism.toFloat(),
+        steps = ApiVisionMaxParallelism - ApiVisionMinParallelism - 1,
     )
     Text(stringResource(R.string.harw_vision_settings_api_parallelism_detail), style = MaterialTheme.typography.bodySmall)
     if (!failed && loaded != null) {

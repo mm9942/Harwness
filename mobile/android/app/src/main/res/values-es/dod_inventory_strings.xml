@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_inventory_count">Informes de sensores previstos · %1$d de %2$d presentes</string>
+    <string name="dod_inventory_missing">Informe ausente · %1$s</string>
+    <string name="session_query_server_older">Este servidor es más antiguo que la app y todavía no conoce esta lista. Ejecuta harw update en el servidor. La app está bien.</string>
+    <string name="session_query_unreachable">Ahora mismo no se puede acceder al servidor para esta lista. Comprueba tu conexión a internet e inténtalo de nuevo en un momento.</string>
+    <string name="session_query_unclear">No se pudo cargar esta lista por Onion. Posibles motivos: ahora mismo no se puede acceder al servidor, o es más antiguo que la app y necesita harw update.</string>
+</resources>

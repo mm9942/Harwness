@@ -10,6 +10,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
 /** Dedicated verified archive surface; never accepts device-only versions or live draft rows. */
@@ -29,34 +31,42 @@ internal fun ArchiveForkPanel(
     val verified = state.rowsAreVerified(attachment)
     val canFork = verified && !state.busy && !state.outcomeUnknown
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Server-Archiv")
+        Text(stringResource(R.string.work_panel_archive_title))
         if (state.busy) CircularProgressIndicator()
-        state.notice?.let { Text(it) }
+        state.notice?.let { Text(stringResource(it)) }
         if (state.outcomeUnknown) {
             TextButton(enabled = !state.busy, onClick = onResolveUnknown) {
-                Text("Denselben Abzweig prüfen")
+                Text(stringResource(R.string.work_panel_archive_check_fork))
             }
         }
         if (!verified) {
             if (state.checkpoint != null && !state.outcomeUnknown) {
-                TextButton(enabled = !state.busy, onClick = onNewest) { Text("Archiv neu laden") }
+                TextButton(enabled = !state.busy, onClick = onNewest) { Text(stringResource(R.string.work_panel_archive_reload)) }
             }
             return@Column
         }
         Row {
             if (state.currentBefore != null) {
-                TextButton(enabled = canFork, onClick = onNewest) { Text("Neueste Seite") }
+                TextButton(enabled = canFork, onClick = onNewest) { Text(stringResource(R.string.work_panel_archive_newest)) }
             }
             if (state.nextBefore != null) {
-                TextButton(enabled = canFork, onClick = onOlder) { Text("Ältere Nachrichten") }
+                TextButton(enabled = canFork, onClick = onOlder) { Text(stringResource(R.string.work_panel_archive_older)) }
             }
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.rows, key = { it.locator.sequence.toString() }) { row ->
                 Column {
-                    val author = if (row.role == ArchiveRowRole.USER) "Du" else "Harw"
+                    val author = if (row.role == ArchiveRowRole.USER) {
+                        userMessageLabel(
+                            row.textParts.firstOrNull().orEmpty(), stringResource(R.string.personal_uia_history_you),
+                        )
+                    } else {
+                        "Harw"
+                    }
                     Text("$author · ${row.recordedAt}")
-                    for (part in row.textParts) Text(part)
+                    row.textParts.forEachIndexed { index, part ->
+                        Text(if (index == 0 && row.role == ArchiveRowRole.USER) userMessageText(part) else part)
+                    }
                     if (row.imageCount > 0u) {
                         val checkpoint = state.checkpoint
                         if (checkpoint != null && fetchMedia != null) {
@@ -67,11 +77,12 @@ internal fun ArchiveForkPanel(
                                 fetch = { ordinal, mode -> fetchMedia(row.locator, ordinal, mode) },
                             )
                         } else {
-                            Text("Bilder: ${row.imageCount}")
+                            val count = row.imageCount.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
+                            Text(pluralStringResource(R.plurals.work_panel_archive_images, count, count))
                         }
                     }
                     TextButton(enabled = canFork, onClick = { onFork(row.locator) }) {
-                        Text("Bis hier abzweigen")
+                        Text(stringResource(R.string.work_panel_archive_fork_here))
                     }
                 }
             }

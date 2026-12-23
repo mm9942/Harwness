@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_scheduling">Erinnerungen und Termine verwalten</string>
+    <string name="schedule_snooze_rule">Späteren Zeitpunkt vor Ablauf in %1$s eingeben. Format JJJJ-MM-TT HH:mm verwenden und doppelte Uhrzeiten bei der Zeitumstellung vermeiden.</string>
+    <string name="schedule_when">Fällig am</string>
+    <string name="schedule_expiry">Ablauf am</string>
+    <string name="schedule_grant_end">Freigabe endet %1$s · Uhrzeiten in Gerätezeit</string>
+    <string name="schedule_new_hint">Einmalige Erinnerung aus einer eigenen freigegebenen Textnotiz mit höchstens 4.096 UTF-8-Bytes.</string>
+    <string name="schedule_pick_note">Notiz für Erinnerung auswählen</string>
+    <string name="schedule_busy">Läuft bereits oder wartet auf Veröffentlichung. Änderung derzeit nicht möglich.</string>
+    <string name="schedule_pause">Termin pausieren</string>
+    <string name="schedule_cancel">Termin absagen</string>
+    <string name="schedule_snooze">Erinnerung verschieben</string>
+    <string name="schedule_notebook">Notizbuchfreigabe · Version %1$s</string>
+    <string name="schedule_no_notes">Keine geeigneten Notizen auf dieser Seite.</string>
+    <string name="schedule_use">%1$s verwenden</string>
+    <string name="schedule_id">Neue Termin-ID</string>
+    <string name="schedule_zone">Zeitzone · etwa Europe/Berlin</string>
+    <string name="schedule_times_hint">JJJJ-MM-TT HH:mm in der gewählten Zeitzone verwenden. Der Ablauf muss nach der Erinnerung liegen, innerhalb von 366 Tagen und vor Ende der Freigabe am %1$s.</string>
+    <string name="schedule_times_hint_permanent">JJJJ-MM-TT HH:mm in der gewählten Zeitzone verwenden. Der Ablauf muss nach der Erinnerung und innerhalb von 366 Tagen liegen.</string>
+    <string name="schedule_time_rule">ID und zwei zukünftige Zeitpunkte eingeben. Für doppelte oder übersprungene Stunden UTC wählen.</string>
+    <string name="schedule_create">Erinnerung %1$s erstellen?</string>
+    <string name="schedule_message">Genauer Erinnerungstext</string>
+    <string name="schedule_move">Auf %1$s verschieben?</string>
+    <string name="schedule_pause_confirm">Diesen Termin pausieren? Zum Fortsetzen ist lokaler Zugriff erforderlich.</string>
+    <string name="schedule_cancel_confirm">Diesen Termin und seine künftigen Ausführungen absagen?</string>
+</resources>

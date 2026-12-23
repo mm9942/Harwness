@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="uia_grant_expired">Esta comprobación ha caducado. Vuelve a consultar los permisos actuales.</string>
+    <string name="uia_grant_until">Permiso válido como máximo hasta %1$s. Puede revocarse antes.</string>
+</resources>

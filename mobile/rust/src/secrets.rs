@@ -8,6 +8,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+#[cfg(feature = "local-host")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrecy::SecretString;
 use zeroize::Zeroizing;
@@ -17,6 +19,17 @@ pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 
 /// Slot-name prefix of provider route secrets.
 pub(crate) const ROUTE_SLOT_PREFIX: &str = "route-";
+
+// Settings and the running chat host have separate resolver instances, but
+// they mutate the same app keystore. A non-secret process epoch invalidates
+// cached API headers even when a key change leaves the route file identical.
+#[cfg(feature = "local-host")]
+static ROUTE_CREDENTIAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "local-host")]
+pub(crate) fn route_credential_epoch() -> u64 {
+    ROUTE_CREDENTIAL_EPOCH.load(Ordering::Acquire)
+}
 
 /// Failure reported by the platform keystore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -64,6 +77,52 @@ pub(crate) fn is_valid_slot(slot: &str) -> bool {
 /// Keystore slot that holds the secret of a provider route.
 pub(crate) fn route_slot(route_id: &str) -> String {
     format!("{ROUTE_SLOT_PREFIX}{route_id}")
+}
+
+/// A separate credential namespace for each exact destination.
+pub(crate) fn route_target_slot(route_id: &str, api: &str, base_url: &str) -> String {
+    let mut digest =
+        blake3::Hasher::new_derive_key("Harwness mobile provider credential destination v1");
+    for field in [route_id, api, base_url.trim_end_matches('/')] {
+        digest.update(&(field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    let hex = digest.finalize().to_hex();
+    format!("route-v-{}", &hex.as_str()[..56])
+}
+
+/// Stage a replacement independently of the current credential. A failed
+/// TOML publication must leave the active key usable even for the same URL.
+pub(crate) fn next_route_slot(
+    route_id: &str,
+    api: &str,
+    base_url: &str,
+    active: Option<&str>,
+) -> String {
+    let first = route_target_slot(route_id, api, base_url);
+    if active == Some(first.as_str()) {
+        first.replacen("route-v-", "route-w-", 1)
+    } else {
+        first
+    }
+}
+
+/// Read the exact reference saved with a route, including installed legacy
+/// references. New references are valid only on their bound API and URL.
+pub(crate) fn route_secret_slot<'a>(
+    id: &str,
+    provider: &'a harw_config::ProviderToml,
+) -> Option<&'a str> {
+    let Some(harw_config::SecretRef::Secrets(slot)) = provider.auth.as_ref() else {
+        return None;
+    };
+    // Managed legacy IDs were at most 32 bytes. Keep the two namespaces
+    // disjoint even if layered config supplies a longer provider name.
+    let first = route_target_slot(id, &provider.api, &provider.base_url);
+    ((id.len() <= 32 && slot == &route_slot(id))
+        || slot == &first
+        || slot == &first.replacen("route-v-", "route-w-", 1))
+        .then_some(slot.as_str())
 }
 
 /// Why a secret could not be stored or resolved. Carries no secret material.
@@ -162,6 +221,10 @@ impl KeystoreSecretResolver {
         }
         self.keystore
             .wrap(slot.to_owned(), std::mem::take(&mut *secret))?;
+        #[cfg(feature = "local-host")]
+        if slot.starts_with(ROUTE_SLOT_PREFIX) {
+            ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -170,7 +233,13 @@ impl KeystoreSecretResolver {
             return Err(SecretError::InvalidSlot);
         }
         match self.keystore.delete(slot.to_owned()) {
-            Ok(()) | Err(KeystoreError::Missing) => Ok(()),
+            Ok(()) | Err(KeystoreError::Missing) => {
+                #[cfg(feature = "local-host")]
+                if slot.starts_with(ROUTE_SLOT_PREFIX) {
+                    ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
+                }
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -223,6 +292,10 @@ pub(crate) mod test_support {
         /// Every call returns this error while it is set.
         pub(crate) fn fail_next(&self, e: KeystoreError) {
             *self.fail.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+        }
+
+        pub(crate) fn clear_failure(&self) {
+            *self.fail.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
 
         fn check(&self) -> Result<(), KeystoreError> {

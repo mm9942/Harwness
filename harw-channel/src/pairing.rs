@@ -225,7 +225,7 @@ impl PairingRegistry {
         });
         Ok(TranscriptRecord::new(
             Self::pairing_session_id(channel),
-            ThreadRef::from_str(""),
+            ThreadRef::from_str("channel-command-audit"),
             0,
             now,
             RecordKind::Lifecycle,
