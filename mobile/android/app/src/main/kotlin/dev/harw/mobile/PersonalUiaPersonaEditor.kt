@@ -72,6 +72,8 @@ import uniffi.harw_mobile_ffi.MobilePersonaInitiative as Initiative
 import uniffi.harw_mobile_ffi.MobilePersonaLeapDay as LeapDay
 import uniffi.harw_mobile_ffi.MobilePersonaLearnedDifference as LearnedDifference
 import uniffi.harw_mobile_ffi.MobilePersonaLearnedValue as LearnedValue
+import uniffi.harw_mobile_ffi.MobilePersonaLearningMode as LearningMode
+import uniffi.harw_mobile_ffi.MobilePersonaLearningRule as LearningRule
 import uniffi.harw_mobile_ffi.MobilePersonaMonthDay
 import uniffi.harw_mobile_ffi.MobilePersonaOrigin as Origin
 import uniffi.harw_mobile_ffi.MobilePersonaPage
@@ -251,6 +253,41 @@ private class PersonaForm(row: FieldRow, val revision: ULong, draft: Edit?) {
     }
 }
 
+private enum class PersonaRuleChoice(val label: Int) {
+    FOLLOW(R.string.uia_persona_editor_learning_follow),
+    OFF(R.string.uia_persona_editor_learning_off),
+    PROPOSALS(R.string.uia_persona_editor_learning_proposals),
+    AUTOMATIC(R.string.uia_persona_editor_learning_automatic),
+}
+
+/** The choice on the learning page. It starts from the current one. */
+private class PersonaRule(learning: Result.Learning) {
+    val selectable = learning.selectable
+    /** A definition that forbids learning leaves nothing else to choose. */
+    val choices = listOfNotNull(
+        PersonaRuleChoice.FOLLOW, PersonaRuleChoice.OFF, PersonaRuleChoice.PROPOSALS.takeIf { learning.enabled },
+        PersonaRuleChoice.AUTOMATIC.takeIf { learning.enabled && learning.selectable.isNotEmpty() },
+    )
+    var choice by mutableStateOf(when (learning.chosen?.mode) {
+        null -> PersonaRuleChoice.FOLLOW
+        LearningMode.OFF -> PersonaRuleChoice.OFF
+        LearningMode.PROPOSALS -> PersonaRuleChoice.PROPOSALS
+        LearningMode.AUTOMATIC -> PersonaRuleChoice.AUTOMATIC
+    })
+    var fields by mutableStateOf(
+        learning.chosen?.automaticFields.orEmpty().filter { it in learning.selectable }.toSet(),
+    )
+
+    /** Null while the choice is incomplete or not offered here. */
+    fun command(): Command? = if (choice !in choices) null else when (choice) {
+        PersonaRuleChoice.FOLLOW -> Command.ChooseLearning(null)
+        PersonaRuleChoice.OFF -> Command.ChooseLearning(LearningRule(LearningMode.OFF, emptyList()))
+        PersonaRuleChoice.PROPOSALS -> Command.ChooseLearning(LearningRule(LearningMode.PROPOSALS, emptyList()))
+        PersonaRuleChoice.AUTOMATIC -> selectable.filter { it in fields }.takeIf { it.isNotEmpty() }
+            ?.let { Command.ChooseLearning(LearningRule(LearningMode.AUTOMATIC, it)) }
+    }
+}
+
 /** One entry per line. An empty list is a value of its own: none on purpose. */
 internal fun personaEntries(text: String): List<String> =
     text.lines().map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -274,12 +311,15 @@ internal fun personaLeaps(date: String, birthday: String): Boolean =
     if (birthday.isBlank()) date.trim().endsWith("-02-29") else birthday.trim() == "02-29"
 
 /** What the one dialog shows. A later layer lies above the earlier ones. */
-private enum class PersonaPlace { OVERVIEW, HISTORY, FORM, APPLIED, ATTEMPT, REVIEW, SOURCES, ASK }
+private enum class PersonaPlace { OVERVIEW, HISTORY, LEARNING, FORM, APPLIED, ATTEMPT, REVIEW, SOURCES, ASK }
 
 private class PersonaWindow {
     var view by mutableStateOf<PersonaPage?>(null)
     /** The pages read so far. The last one is shown, and going back removes it. */
     var history by mutableStateOf<List<PersonaPage>>(emptyList())
+    var learning by mutableStateOf<PersonaPage?>(null)
+    /** The choice on exactly this learning page. */
+    var rule by mutableStateOf<PersonaRule?>(null)
     var form by mutableStateOf<PersonaForm?>(null)
     var applied by mutableStateOf<PersonaPage?>(null)
     var undoable by mutableStateOf(false)
@@ -310,6 +350,7 @@ private class PersonaWindow {
         attempt != null -> PersonaPlace.ATTEMPT
         applied != null -> PersonaPlace.APPLIED
         form != null -> PersonaPlace.FORM
+        learning != null -> PersonaPlace.LEARNING
         history.isNotEmpty() -> PersonaPlace.HISTORY
         else -> PersonaPlace.OVERVIEW
     }
@@ -324,6 +365,12 @@ private class PersonaWindow {
     fun dropHistory() {
         history.forEach { it.close() }
         history = emptyList()
+    }
+
+    fun dropLearning() {
+        learning?.close()
+        learning = null
+        rule = null
     }
 
     fun dropApplied() {
@@ -347,6 +394,7 @@ private class PersonaWindow {
         dropReview()
         dropAttempt()
         dropApplied()
+        dropLearning()
         dropHistory()
         form = null
     }
@@ -354,6 +402,7 @@ private class PersonaWindow {
     /** The outcome of a change is open and cannot be looked up here. */
     fun unknown() {
         dropView()
+        dropLearning()
         dropHistory()
         say(R.string.uia_persona_editor_uncertain_reload)
     }
@@ -378,6 +427,10 @@ private class PersonaWindow {
             dropHistory()
             if (running == null && shown == PersonaPlace.HISTORY) say(R.string.uia_persona_editor_expired)
         }
+        if (learning?.live() == false) {
+            dropLearning()
+            if (running == null && shown == PersonaPlace.LEARNING) say(R.string.uia_persona_editor_expired)
+        }
         if (undoable && applied?.live() != true) undoable = false
         if (review?.live() == false) {
             dropReview()
@@ -388,7 +441,8 @@ private class PersonaWindow {
             say(R.string.uia_persona_editor_review_expired)
         }
         return listOfNotNull(
-            view, history.lastOrNull(), review, attempt?.takeUnless { it.sent }, applied?.takeIf { undoable },
+            view, history.lastOrNull(), learning, review, attempt?.takeUnless { it.sent },
+            applied?.takeIf { undoable },
         ).minOfOrNull { it.remaining() }?.coerceIn(1L, 1_000L) ?: 1_000L
     }
 
@@ -468,6 +522,7 @@ private class PersonaEditor(
                 load(window)
             }
             PersonaPlace.FORM -> window.form = null
+            PersonaPlace.LEARNING -> window.dropLearning()
             PersonaPlace.HISTORY -> {
                 window.history.lastOrNull()?.close()
                 window.history = window.history.dropLast(1)
@@ -571,6 +626,7 @@ private class PersonaEditor(
     private fun missing(window: PersonaWindow, status: Status) = window.say(when (status) {
         Status.REFRESH_REQUIRED -> {
             window.dropView()
+            window.dropLearning()
             window.dropHistory()
             R.string.uia_persona_editor_expired
         }
@@ -609,7 +665,7 @@ private class PersonaEditor(
             val result = page.reply.result
             when {
                 page.reply.status != Status.READY -> missing(window, page.reply.status)
-                result !is Result.Review -> answered(window, result)
+                result !is Result.Review && result !is Result.LearningReview -> answered(window, result)
                 !page.live() -> window.say(R.string.uia_persona_editor_review_expired)
                 else -> {
                     window.notice = null
@@ -664,6 +720,41 @@ private class PersonaEditor(
         }
     }
 
+    /** Reads the learning rule. A server that cannot answer says nothing about
+     * it, least of all that learning is off. A saved rule would drop the drafts. */
+    fun learning(window: PersonaWindow) = start(window) {
+        val from = window.view?.takeIf { window.drafts.isEmpty() } ?: return@start
+        val page = ask(window, Command.Learning, from.reply.review)
+        if (page == null) {
+            window.say(R.string.uia_persona_editor_learning_unavailable)
+            return@start
+        }
+        var kept = false
+        try {
+            val status = page.reply.status
+            val result = page.reply.result
+            when {
+                status == Status.DENIED || status == Status.REFRESH_REQUIRED -> missing(window, status)
+                status != Status.READY || result !is Result.Learning ->
+                    window.say(R.string.uia_persona_editor_learning_unavailable)
+                !page.live() -> missing(window, Status.REFRESH_REQUIRED)
+                else -> {
+                    window.dropLearning()
+                    window.rule = PersonaRule(result)
+                    window.learning = page
+                    kept = true
+                }
+            }
+        } finally {
+            if (!kept) page.close()
+        }
+    }
+
+    fun previewRule(window: PersonaWindow) = start(window) {
+        val command = window.rule?.command() ?: return@start
+        window.learning?.let { preview(window, command, it) }
+    }
+
     /** Sends the reviewed change once. [again] repeats the identical request,
      * which the server never stores twice. */
     fun send(window: PersonaWindow, again: Boolean) {
@@ -671,9 +762,12 @@ private class PersonaEditor(
         val page = (if (again) window.attempt else window.review) ?: return
         if (!page.live() && !page.sent) return
         val command = if (again) Command.Retry else {
-            val review = page.reply.result as? Result.Review ?: return
-            window.sharing = review.nameBecomesVisible
-            Command.Confirm(review.nameBecomesVisible)
+            window.sharing = when (val review = page.reply.result) {
+                is Result.Review -> review.nameBecomesVisible
+                is Result.LearningReview -> false
+                else -> return
+            }
+            Command.Confirm(window.sharing)
         }
         start(window, R.string.uia_management_unconfirmed) {
             // The page is used up now and closed after the call has returned.
@@ -892,6 +986,7 @@ private fun PersonaDialog(
             Text(stringResource(when (place) {
                 PersonaPlace.REVIEW -> R.string.uia_persona_editor_review_title
                 PersonaPlace.HISTORY -> R.string.uia_persona_editor_history
+                PersonaPlace.LEARNING -> R.string.uia_persona_editor_learning
                 PersonaPlace.FORM -> form?.field?.personaLabel() ?: R.string.uia_persona_editor_title
                 else -> R.string.uia_persona_editor_title
             }))
@@ -910,7 +1005,11 @@ private fun PersonaDialog(
                     PersonaPlace.ASK -> Text(stringResource(R.string.uia_persona_editor_discard_ask))
                     PersonaPlace.SOURCES -> PersonaSources(enabled, onChoose)
                     PersonaPlace.REVIEW -> {
-                        (window.review?.reply?.result as? Result.Review)?.let { PersonaReviewed(it) }
+                        when (val review = window.review?.reply?.result) {
+                            is Result.Review -> PersonaReviewed(review)
+                            is Result.LearningReview -> PersonaRuleReviewed(review)
+                            else -> Unit
+                        }
                         if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
                     }
                     PersonaPlace.ATTEMPT -> {
@@ -930,6 +1029,11 @@ private fun PersonaDialog(
                         // Without an own value there is only the draft to take back.
                         window.keep(form, if (form.owned) Edit(form.field, null) else null)
                     })
+                    PersonaPlace.LEARNING -> {
+                        val learning = window.learning?.takeIf { it.live() }?.reply?.result as? Result.Learning
+                        val rule = window.rule
+                        if (learning != null && rule != null) PersonaRuleStep(learning, rule, enabled)
+                    }
                     PersonaPlace.HISTORY -> PersonaVersions(
                         window, enabled,
                         onRestore = { editor.restore(window, it) }, onOlder = { editor.history(window, older = true) },
@@ -954,6 +1058,12 @@ private fun PersonaDialog(
                     TextButton(enabled = enabled && value != null, onClick = {
                         if (value != null) window.keep(form, Edit(form.field, value))
                     }) { Text(stringResource(R.string.uia_persona_editor_keep)) }
+                }
+                PersonaPlace.LEARNING -> {
+                    val learning = window.learning?.reply?.result as? Result.Learning
+                    if (learning?.writable == true) TextButton(
+                        enabled = enabled && window.rule?.command() != null, onClick = { editor.previewRule(window) },
+                    ) { Text(stringResource(R.string.uia_persona_editor_learning_preview)) }
                 }
                 PersonaPlace.OVERVIEW -> {
                     if (window.drafts.isNotEmpty() && window.view?.view?.releaseCommand == null && window.legacy == null) {
@@ -1031,6 +1141,9 @@ private fun PersonaOverview(editor: PersonaEditor, window: PersonaWindow, enable
         }
         val free = enabled && drafts.isEmpty()
         if (drafts.isNotEmpty()) PersonaDraftsFirst()
+        OutlinedButton(enabled = free, onClick = { editor.learning(window) }) {
+            Text(stringResource(R.string.uia_persona_editor_learning))
+        }
         OutlinedButton(enabled = free, onClick = onExport) {
             Text(stringResource(R.string.uia_persona_editor_export))
         }
@@ -1162,7 +1275,7 @@ private fun PersonaInput(value: String, label: Int, single: Boolean = true, onCh
 }
 
 @Composable
-private fun <T> PersonaChoice(choices: List<T>, selected: T?, label: (T) -> Int, onChoose: (T) -> Unit) {
+internal fun <T> PersonaChoice(choices: List<T>, selected: T?, label: (T) -> Int, onChoose: (T) -> Unit) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1172,6 +1285,68 @@ private fun <T> PersonaChoice(choices: List<T>, selected: T?, label: (T) -> Int,
                 label = { Text(stringResource(label(choice))) },
             )
         }
+    }
+}
+
+/** What applies now and, for a device that may write, what can be chosen. */
+@Composable
+private fun PersonaRuleStep(learning: Result.Learning, rule: PersonaRule, enabled: Boolean) {
+    Text(stringResource(R.string.uia_persona_editor_learning_hint), style = MaterialTheme.typography.bodySmall)
+    val chosen = learning.chosen
+    Text(stringResource(
+        R.string.uia_persona_editor_learning_current,
+        if (chosen == null) stringResource(R.string.uia_persona_editor_learning_follow) else personaRuleText(chosen),
+    ))
+    Text(stringResource(R.string.uia_persona_editor_learning_installed, personaRuleText(learning.inherited)))
+    if (!learning.enabled) Text(stringResource(R.string.uia_persona_editor_learning_disabled))
+    if (!learning.writable) {
+        Text(stringResource(R.string.uia_learning_control_read_only))
+        return
+    }
+    HorizontalDivider()
+    PersonaChoice(rule.choices, rule.choice, { it.label }) { rule.choice = it }
+    if (rule.choice == PersonaRuleChoice.AUTOMATIC && rule.choice in rule.choices) {
+        PersonaRuleFields(rule, enabled)
+        if (rule.fields.isEmpty()) Text(stringResource(R.string.uia_persona_editor_learning_fields_choose))
+    }
+    if (rule.choice == PersonaRuleChoice.OFF) Text(stringResource(R.string.uia_persona_editor_learning_off_ends))
+    Text(stringResource(R.string.uia_persona_editor_learning_ends))
+}
+
+@Composable
+private fun PersonaRuleFields(rule: PersonaRule, enabled: Boolean) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        rule.selectable.forEach { field ->
+            val chosen = field in rule.fields
+            FilterChip(
+                selected = chosen, enabled = enabled,
+                onClick = { rule.fields = if (chosen) rule.fields - field else rule.fields + field },
+                label = { Text(stringResource(field.personaLabel())) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PersonaRuleReviewed(review: Result.LearningReview) {
+    PersonaChange(
+        stringResource(R.string.uia_persona_editor_learning),
+        personaRuleText(review.previous), personaRuleText(review.next),
+    )
+    if (review.inherits) Text(stringResource(R.string.uia_persona_editor_learning_inherits))
+    if (review.next.mode == LearningMode.OFF) Text(stringResource(R.string.uia_persona_editor_learning_off_ends))
+    Text(stringResource(R.string.uia_persona_editor_learning_ends))
+}
+
+@Composable
+private fun personaRuleText(rule: LearningRule): String = when (rule.mode) {
+    LearningMode.OFF -> stringResource(R.string.uia_persona_editor_learning_off)
+    LearningMode.PROPOSALS -> stringResource(R.string.uia_persona_editor_learning_proposals)
+    LearningMode.AUTOMATIC -> {
+        val fields = rule.automaticFields.map { stringResource(it.personaLabel()) }.joinToString(", ")
+        "${stringResource(R.string.uia_persona_editor_learning_automatic)}: $fields"
     }
 }
 

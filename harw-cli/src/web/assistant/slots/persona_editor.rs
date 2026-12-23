@@ -11,12 +11,14 @@ use std::{
 
 use harw_tui::hosted::HostedConnector as _;
 use harwness_sdk::{
-    AssistantPersonaChange as Change, AssistantPersonaDifference as Difference,
-    AssistantPersonaEditorAction as Call, AssistantPersonaEditorReply as Reply,
-    AssistantPersonaEditorRequest as Request, AssistantPersonaEditorResult as Outcome,
-    AssistantPersonaField as Field, AssistantPersonaFieldEdit as FieldEdit,
-    AssistantPersonaFieldRow as Row, AssistantPersonaHistoryRow as HistoryRow,
-    AssistantPersonaLearnedDifference as LearnedDifference, SdkError,
+    AssistantLearnedField as LearnedField, AssistantPersonaChange as Change,
+    AssistantPersonaDifference as Difference, AssistantPersonaEditorAction as Call,
+    AssistantPersonaEditorReply as Reply, AssistantPersonaEditorRequest as Request,
+    AssistantPersonaEditorResult as Outcome, AssistantPersonaField as Field,
+    AssistantPersonaFieldEdit as FieldEdit, AssistantPersonaFieldRow as Row,
+    AssistantPersonaHistoryRow as HistoryRow,
+    AssistantPersonaLearnedDifference as LearnedDifference, AssistantPersonaLearning as Learning,
+    AssistantPersonaLearningMode as LearningMode, SdkError,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,7 @@ const LEASE: Duration = Duration::from_secs(90);
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Show {},
+    Learning {},
     History {
         before: Option<String>,
     },
@@ -75,6 +78,10 @@ enum Wish {
         identity: Option<String>,
         personality: Option<String>,
         user: Option<String>,
+    },
+    /// The rule for learning. Null follows the installed definition again.
+    Learning {
+        choice: Option<Learning>,
     },
 }
 
@@ -130,6 +137,7 @@ impl Wish {
                 personality,
                 user,
             },
+            Self::Learning { choice } => Change::Learning { choice },
         })
     }
 
@@ -142,6 +150,9 @@ impl Wish {
             }
             Self::ImportToml { .. } | Self::ImportMarkdown { .. } => {
                 "Persönlichkeit: Import".into()
+            }
+            Self::Learning { choice } => {
+                format!("Persönlichkeit: Lernregel {}", rule_name(choice.as_ref()))
             }
         }
     }
@@ -214,6 +225,7 @@ async fn visit(
         .grant_revision;
     let (call, wish, confirm) = match operation {
         Operation::Show {} => (Call::Show {}, None, None),
+        Operation::Learning {} => (Call::ShowLearning {}, None, None),
         Operation::Export {} => (Call::Export {}, None, None),
         Operation::History { before } => {
             let before = before.as_deref().map(number).transpose()?;
@@ -255,6 +267,11 @@ async fn visit(
         call,
         Call::History { before: Some(_) } | Call::Preview { .. }
     );
+    let missing = if matches!(call, Call::ShowLearning {}) {
+        "learning_unavailable"
+    } else {
+        "unavailable"
+    };
     let start = Instant::now();
     let reply = match exchange(session, home, grant, call).await {
         Ok(reply) => reply,
@@ -268,7 +285,8 @@ async fn visit(
             {
                 return Err(lost);
             }
-            return failed(writes, continues, reason).map(|status| json!({"status":status}));
+            return failed(writes, continues, missing, reason)
+                .map(|status| json!({"status":status}));
         }
     };
     match &reply.result {
@@ -298,9 +316,12 @@ async fn visit(
                     fields.push(row.field);
                 }
             }
-            let mut confirm = Confirm {
+            let confirm = Confirm {
                 expected: reply.persona_revision.to_string(),
-                change: wish.ok_or(Failure::Changed)?,
+                // The rule for learning has a review of its own.
+                change: wish
+                    .filter(|wish| !matches!(wish, Wish::Learning { .. }))
+                    .ok_or(Failure::Changed)?,
                 review: review.clone(),
                 review_until: review_until.to_string(),
                 // Made once for this review and never again.
@@ -309,14 +330,56 @@ async fn visit(
                 fields,
                 handle: String::new(),
             };
-            confirm.handle = proof(session, grant, &confirm)?;
-            offer(session, home, &confirm)?;
+            let confirm = sealed(session, home, grant, confirm)?;
             Ok(json!({
                 "status":"review", "valid_ms":left.as_millis(),
                 "changes":changes.iter().map(difference).collect::<Vec<_>>(),
                 "learned_changes":learned_changes.iter().map(learned).collect::<Vec<_>>(),
                 "name_becomes_visible":name_becomes_visible,
                 "unmapped":unmapped, "unmapped_more":unmapped_more, "confirm":confirm,
+            }))
+        }
+        Outcome::Learning {
+            chosen,
+            inherited,
+            enabled,
+            selectable,
+        } => {
+            let left = lease(session, &reply, reply.expires_at, start)?;
+            Ok(json!({
+                "status":"learning", "valid_ms":left.as_millis(), "writable":reply.writable,
+                "revision":reply.persona_revision.to_string(),
+                // Null means that the definition decides.
+                "chosen":chosen.as_ref().map(rule), "inherited":rule(inherited),
+                "enabled":enabled, "selectable":selectable,
+            }))
+        }
+        Outcome::LearningReview {
+            review,
+            review_until,
+            previous,
+            next,
+            inherits,
+        } => {
+            let left = lease(session, &reply, reply.expires_at.min(*review_until), start)?;
+            let confirm = Confirm {
+                expected: reply.persona_revision.to_string(),
+                change: wish
+                    .filter(|wish| matches!(wish, Wish::Learning { .. }))
+                    .ok_or(Failure::Changed)?,
+                review: review.clone(),
+                review_until: review_until.to_string(),
+                // Made once for this review and never again.
+                request_id: token()?,
+                share_name: false,
+                fields: Vec::new(),
+                handle: String::new(),
+            };
+            let confirm = sealed(session, home, grant, confirm)?;
+            Ok(json!({
+                "status":"learning_review", "valid_ms":left.as_millis(),
+                "previous":rule(previous), "next":rule(next), "inherits":inherits,
+                "confirm":confirm,
             }))
         }
         // The change is stored, so a late answer is still the truth.
@@ -335,7 +398,6 @@ async fn visit(
         Outcome::Refused { reason, field } => {
             Ok(json!({"status":"refused", "reason":reason, "field":field}))
         }
-        Outcome::Learning { .. } | Outcome::LearningReview { .. } => Err(Failure::Changed),
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
         Outcome::Conflict {} => Ok(reread(session, home, grant).await),
@@ -429,6 +491,11 @@ fn learned(row: &LearnedDifference) -> Value {
     })
 }
 
+/// The page always gets the fields, also when there are none.
+fn rule(rule: &Learning) -> Value {
+    json!({"mode":rule.mode, "automatic_fields":rule.automatic_fields})
+}
+
 fn entry(row: &HistoryRow) -> Value {
     json!({
         "revision":row.revision.to_string(), "source":row.source,
@@ -471,6 +538,18 @@ fn renew(session: &Session, home: &Path, grant: NonZeroU64, confirm: &Confirm) -
     };
     offer(session, home, confirm)?;
     Ok(json!({"status":"renewed", "valid_ms":left.as_millis(), "confirm":confirm}))
+}
+
+/// Seals a new confirmation and shows it on the enrolled device.
+fn sealed(
+    session: &Session,
+    home: &Path,
+    grant: NonZeroU64,
+    mut confirm: Confirm,
+) -> Result<Confirm> {
+    confirm.handle = proof(session, grant, &confirm)?;
+    offer(session, home, &confirm)?;
+    Ok(confirm)
 }
 
 /// Binds the confirmation to this login, selection, grant and the exact host
@@ -547,14 +626,48 @@ fn field_name(field: Field) -> &'static str {
     }
 }
 
+/// None follows the installed definition.
+fn rule_name(rule: Option<&Learning>) -> String {
+    let Some(rule) = rule else {
+        return "folgt der Definition".into();
+    };
+    match rule.mode {
+        LearningMode::Off => "aus".into(),
+        LearningMode::Proposals => "Vorschläge".into(),
+        LearningMode::Automatic => {
+            let names: Vec<_> = rule
+                .automatic_fields
+                .iter()
+                .map(|field| learned_name(*field))
+                .collect();
+            format!("automatisch für {}", names.join(", "))
+        }
+    }
+}
+
+fn learned_name(field: LearnedField) -> &'static str {
+    field_name(match field {
+        LearnedField::CommunicationStyle => Field::CommunicationStyle,
+        LearnedField::Interests => Field::Interests,
+        LearnedField::SelfDescription => Field::SelfDescription,
+        LearnedField::WorkingStyle => Field::WorkingStyle,
+    })
+}
+
 /// A missing function must neither end the login nor close the conversation,
 /// and a change without an answer may have taken effect. The host refuses a
-/// further step when its state has changed.
-fn failed(writes: bool, continues: bool, reason: Failure) -> Result<&'static str> {
+/// further step when its state has changed. `missing` names the function, so
+/// that a page without an answer never looks like an empty one.
+fn failed(
+    writes: bool,
+    continues: bool,
+    missing: &'static str,
+    reason: Failure,
+) -> Result<&'static str> {
     match reason {
         _ if writes => Ok("uncertain"),
         Failure::Denied if continues => Ok("conflict"),
-        Failure::Denied | Failure::Unsupported | Failure::Invalid => Ok("unavailable"),
+        Failure::Denied | Failure::Unsupported | Failure::Invalid => Ok(missing),
         _ => Err(reason),
     }
 }
@@ -590,6 +703,7 @@ mod tests {
     fn only_known_operations_and_members_are_accepted() {
         for known in [
             json!({"op":"show"}),
+            json!({"op":"learning"}),
             json!({"op":"export"}),
             json!({"op":"history","before":null}),
             json!({"op":"history","before":"7"}),
@@ -598,6 +712,11 @@ mod tests {
             json!({"op":"preview","expected":"3","change":{"kind":"import_toml","text":"x"}}),
             json!({"op":"preview","expected":"3","change":{
                 "kind":"import_markdown","identity":"x","personality":null,"user":null,
+            }}),
+            json!({"op":"preview","expected":"3","change":{"kind":"learning","choice":null}}),
+            json!({"op":"preview","expected":"3","change":{
+                "kind":"learning",
+                "choice":{"mode":"automatic","automatic_fields":["interests"]},
             }}),
             json!({"op":"apply","confirm":confirm()}),
             json!({"op":"renew","confirm":confirm()}),
@@ -609,6 +728,9 @@ mod tests {
         for unknown in [
             json!({"op":"show","all":true}),
             json!({"op":"release"}),
+            json!({"op":"preview","expected":"3","change":{
+                "kind":"learning","choice":{"mode":"always"},
+            }}),
             json!({"op":"history","before":7}),
             json!({"op":"preview","expected":3,"change":name("Mira")}),
             json!({"op":"preview","expected":"3","change":{"kind":"restore","revision":1}}),
@@ -642,7 +764,7 @@ mod tests {
     #[test]
     fn only_the_confirmation_needs_the_enrolled_device() {
         assert!((SLOT.needs_device)(&json!({"op":"apply"})));
-        for op in ["show", "history", "preview", "renew", "export"] {
+        for op in ["show", "learning", "history", "preview", "renew", "export"] {
             assert!(!(SLOT.needs_device)(&json!({"op":op})));
         }
         assert!(!(SLOT.needs_device)(&Value::Null));
@@ -765,17 +887,25 @@ mod tests {
             Failure::Invalid,
             Failure::Busy,
         ] {
-            assert!(matches!(failed(true, false, reason), Ok("uncertain")));
+            assert!(matches!(
+                failed(true, false, "unavailable", reason),
+                Ok("uncertain")
+            ));
         }
         assert!(matches!(
-            failed(false, true, Failure::Denied),
+            failed(false, true, "unavailable", Failure::Denied),
             Ok("conflict")
         ));
         for reason in [Failure::Denied, Failure::Unsupported, Failure::Invalid] {
-            assert!(matches!(failed(false, false, reason), Ok("unavailable")));
+            for missing in ["unavailable", "learning_unavailable"] {
+                assert!(matches!(
+                    failed(false, false, missing, reason),
+                    Ok(status) if status == missing
+                ));
+            }
         }
         assert!(matches!(
-            failed(false, false, Failure::Offline),
+            failed(false, false, "unavailable", Failure::Offline),
             Err(Failure::Offline)
         ));
     }
@@ -802,6 +932,54 @@ mod tests {
         for member in ["restored_revision", "recorded_at", "receipt"] {
             assert_eq!(row.get(member), Some(&Value::Null), "{member}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_learning_rule_is_sealed_and_named_as_chosen() -> TestResult {
+        let chosen = |choice: Value| -> std::result::Result<Confirm, serde_json::Error> {
+            let mut value = confirm();
+            value["change"] = json!({"kind":"learning","choice":choice});
+            value["fields"] = json!([]);
+            value["share_name"] = json!(false);
+            serde_json::from_value(value)
+        };
+        let mut seals = Vec::new();
+        for (choice, name) in [
+            (Value::Null, "folgt der Definition"),
+            (json!({"mode":"off"}), "aus"),
+            (json!({"mode":"proposals"}), "Vorschläge"),
+            (
+                json!({"mode":"automatic","automatic_fields":["interests"]}),
+                "automatisch für Interessen",
+            ),
+            (
+                json!({"mode":"automatic",
+                       "automatic_fields":["communication_style","interests"]}),
+                "automatisch für Kommunikationsstil, Interessen",
+            ),
+        ] {
+            let first = chosen(choice)?;
+            let text = summary("mira-1", &first);
+            assert!(
+                text.contains(&format!("Persönlichkeit: Lernregel {name} · ")),
+                "{text}"
+            );
+            let seal = |confirm: &Confirm| seal(&"login", confirm).map_err(|_| "seal");
+            let sealed = seal(&first)?;
+            assert!(!seals.contains(&sealed), "{name}");
+            // The page returns what it received.
+            let second: Confirm = serde_json::from_value(serde_json::to_value(&first)?)?;
+            assert_eq!(sealed, seal(&second)?);
+            seals.push(sealed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rule_always_names_its_fields() -> TestResult {
+        let off: Learning = serde_json::from_value(json!({"mode":"off"}))?;
+        assert_eq!(rule(&off), json!({"mode":"off","automatic_fields":[]}));
         Ok(())
     }
 }

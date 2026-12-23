@@ -107,4 +107,19 @@
     <string name="uia_persona_editor_learned_checkpoint">Nennt den geprüften Stand der eigenen Arbeit</string>
     <string name="uia_persona_editor_learned_evidence">Berichtet mit Belegen</string>
     <string name="uia_persona_editor_learned_attempt">Berichtet jeden Versuch einzeln</string>
+    <string name="uia_persona_editor_learning">Lernregel</string>
+    <string name="uia_persona_editor_learning_unavailable">Die Lernregel ist auf diesem Server im Moment nicht verfügbar. Das heißt nicht, dass das Lernen aus ist.</string>
+    <string name="uia_persona_editor_learning_hint">Die Regel legt fest, wie weit sich diese UIA selbst anpassen darf. Für sich allein gibt sie keine Freigabe zum Lernen.</string>
+    <string name="uia_persona_editor_learning_follow">Wie in der installierten UIA</string>
+    <string name="uia_persona_editor_learning_off">Aus</string>
+    <string name="uia_persona_editor_learning_proposals">Nur Vorschläge</string>
+    <string name="uia_persona_editor_learning_automatic">Automatisch für ausgewählte Felder</string>
+    <string name="uia_persona_editor_learning_fields_choose">Wähle mindestens ein Feld.</string>
+    <string name="uia_persona_editor_learning_current">Deine Wahl: %1$s</string>
+    <string name="uia_persona_editor_learning_installed">Installierte UIA: %1$s</string>
+    <string name="uia_persona_editor_learning_disabled">Die installierte UIA verbietet das Lernen. Keine Wahl ändert das.</string>
+    <string name="uia_persona_editor_learning_inherits">Es gilt wieder die Regel der installierten UIA.</string>
+    <string name="uia_persona_editor_learning_ends">Mit dieser Änderung endet jede vorher erteilte automatische Freigabe, auch der automatische Modus von Notizfeldern. Wenn du eine weiterhin möchtest, erteile sie danach neu.</string>
+    <string name="uia_persona_editor_learning_off_ends">Mit „Aus“ enden auch die Freigaben mit Vorschlägen.</string>
+    <string name="uia_persona_editor_learning_preview">Diese Regel prüfen</string>
 </resources>

@@ -86,8 +86,10 @@ pub use learning_control::{
     MobileLearningActivityRow, MobileLearningActivityState, MobileLearningChange,
     MobileLearningCommand, MobileLearningConfidence, MobileLearningCopy, MobileLearningCopyState,
     MobileLearningDestination, MobileLearningEvidence, MobileLearningFieldRow, MobileLearningMode,
-    MobileLearningNote, MobileLearningNoteAssertion, MobileLearningNoteSource,
-    MobileLearningNoteState, MobileLearningPage, MobileLearningPolicy, MobileLearningReader,
+    MobileLearningNote, MobileLearningNoteAction, MobileLearningNoteAssertion,
+    MobileLearningNoteEffect, MobileLearningNoteField, MobileLearningNoteMode,
+    MobileLearningNoteRefusal, MobileLearningNoteSource, MobileLearningNoteState,
+    MobileLearningNoteSubject, MobileLearningPage, MobileLearningPolicy, MobileLearningReader,
     MobileLearningRefusal, MobileLearningResult, MobileLearningReview, MobileLearningRow,
     MobileLearningSource, MobileSensitivity,
 };
@@ -106,9 +108,10 @@ pub use persona_editor::{
     MobilePersonaAge, MobilePersonaAnniversary, MobilePersonaCommand, MobilePersonaDifference,
     MobilePersonaDocument, MobilePersonaEdit, MobilePersonaField, MobilePersonaInitiative,
     MobilePersonaLeapDay, MobilePersonaLearnedDifference, MobilePersonaLearnedValue,
-    MobilePersonaMonthDay, MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal,
-    MobilePersonaResult, MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow,
-    MobilePersonaSource, MobilePersonaUnmapped, MobilePersonaValue,
+    MobilePersonaLearningMode, MobilePersonaLearningRule, MobilePersonaMonthDay,
+    MobilePersonaOrigin, MobilePersonaPage, MobilePersonaRefusal, MobilePersonaResult,
+    MobilePersonaReview, MobilePersonaRevision, MobilePersonaRow, MobilePersonaSource,
+    MobilePersonaUnmapped, MobilePersonaValue,
 };
 pub use policy::{
     MobilePolicyBudget, MobilePolicyCommand, MobilePolicyDeletion, MobilePolicyDifference,

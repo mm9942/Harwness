@@ -2,8 +2,9 @@
 //! pause it. Every step carries its own typed input, so nothing is kept here.
 //! A change is previewed, confirmed and sent once. A lost answer is shown as
 //! unconfirmed, and only the owner can send exactly the same change again. A
-//! new permission to learn is given only on the server. A shared lesson leaves
-//! in the wording that the host has stored, and never in another one.
+//! new permission for learned values is given only on the server. Only the
+//! bounded automatic mode of a note field can be given here. A shared lesson
+//! leaves in the wording that the host has stored, and never in another one.
 
 use std::time::Instant;
 
@@ -11,17 +12,22 @@ use harw_config::UiLanguage;
 use harw_protocol::uia::{
     AssistantLearningCopyState as CopyState, AssistantLearningDestination as Destination,
     AssistantLearningNote as Note, AssistantLearningNoteSource as NoteSource,
-    AssistantLearningReader as Reader, AssistantLearningSharedCopy as SharedCopy,
+    AssistantLearningNoteState as NoteState, AssistantLearningReader as Reader,
+    AssistantLearningSharedCopy as SharedCopy,
 };
 use harw_tui::{
-    hosted::personal::slots::{
-        Domain,
-        learning_control::{
-            Action, Choice, Confirmed, activity_reason, activity_state, confidence, mode,
-            note_assertion, note_field, note_source, note_state, reader_state, refusal,
-            sensitivity, source, title,
+    hosted::personal::{
+        NoteEditor, OwnerEditor,
+        slots::{
+            Domain,
+            learning_control::{
+                Action, Choice, Confirmed, Input, NoteChoice, NoteEntry, NoteFieldChoice, NoteForm,
+                Part, activity_reason, activity_state, confidence, mode, note_assertion,
+                note_effect, note_field, note_reach, note_refusal, note_source, note_state,
+                note_subject, part_label, reader_state, refusal, sensitivity, source, title,
+            },
+            persona_editor::{learned_field, learned_scope, learned_value},
         },
-        persona_editor::{learned_field, learned_scope, learned_value},
     },
     i18n::{tr_args_for, tr_for},
 };
@@ -34,9 +40,12 @@ use harwness_sdk::{
     AssistantLearningControlReply as Reply, AssistantLearningControlRequest as Request,
     AssistantLearningControlResult as Outcome, AssistantLearningEvidence as Evidence,
     AssistantLearningFieldRow as FieldRow, AssistantLearningMode as Mode,
+    AssistantLearningNoteChange as NoteChange, AssistantLearningNoteEffect as Effect,
+    AssistantLearningNoteFieldRow as NoteFieldRow, AssistantLearningNoteMode as NoteMode,
     AssistantLearningPolicy as Policy, AssistantLearningRefusal as Refusal,
-    AssistantLearningSlot as Place, AssistantLearningSource as Source, AssistantThreadId,
-    RemoteCallErrorKind, RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
+    AssistantLearningSlot as Place, AssistantLearningSource as Source,
+    AssistantSensitivity as Sensitivity, AssistantThreadId, RemoteCallErrorKind,
+    RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -62,6 +71,11 @@ const INTERVALS: [u32; 3] = [3_600, 21_600, 86_400];
 const ENDS: [u32; 4] = [3_600, 86_400, 604_800, 2_592_000];
 /// Characters of a note that a menu entry shows. The page has all of it.
 const LABEL_CHARS: usize = 40;
+/// Longest text of a note in any field.
+const NOTE_CHARS: u16 = 400;
+/// Start values of an automatic mode. The owner can change both.
+const START_BUDGET: u16 = 8;
+const START_DAYS: u16 = 30;
 
 fn run<'a>(chat: &'a mut Chat, action: Action) -> Handled<'a> {
     Box::pin(chat.learning_control(action))
@@ -132,10 +146,15 @@ fn owner_in(owner: String, thread: Option<&AssistantThreadId>) -> Result<String,
 /// A choice never reaches another assistant or another server.
 fn belongs(action: &Action, owner: &str) -> bool {
     match action {
-        Action::Open | Action::Activity { .. } | Action::Notes { .. } | Action::Sharing { .. } => {
-            true
-        }
+        Action::Open
+        | Action::Activity { .. }
+        | Action::Notes { .. }
+        | Action::Sharing { .. }
+        | Action::NoteFields => true,
         Action::Slot(choice) => choice.owner == owner,
+        Action::NoteField(choice) => choice.owner == owner,
+        Action::Note(choice) => choice.owner == owner,
+        Action::Form(form) | Action::Check(form) => form.owner == owner,
         Action::Preview { owner: of, .. } | Action::ShareTo { owner: of, .. } => of == owner,
         Action::Apply(ready) => ready.owner == owner,
     }
@@ -145,6 +164,18 @@ fn offer(label: impl Into<String>, action: Action) -> OptionRow {
     OptionRow {
         label: label.into(),
         command: Command::Domain(Domain::LearningControl(action)),
+        confirmation: None,
+    }
+}
+
+/// Opens a local editor. It only leads back to the form.
+fn enter(language: UiLanguage, form: &NoteForm, part: Part) -> OptionRow {
+    OptionRow {
+        label: part_label(language, part).into(),
+        command: Command::EditNote(NoteEditor::Owner(OwnerEditor::Learning(Input::new(
+            Box::new(form.clone()),
+            part,
+        )))),
         confirmation: None,
     }
 }
@@ -217,6 +248,23 @@ impl Chat {
                 self.learning_destinations(&owner, expected, note, &text)
                     .await
             }
+            Action::NoteFields => self.learning_note_fields(&owner).await,
+            Action::NoteField(choice) => {
+                let mut report = self.learning_report("note_field")?;
+                note_field_page(self.language, &choice).put(&mut report);
+                Ok(report)
+            }
+            Action::Note(choice) => {
+                let mut report = self.learning_report("note")?;
+                note_page(self.language, &choice).put(&mut report);
+                Ok(report)
+            }
+            Action::Form(form) => {
+                let mut report = self.learning_report("form")?;
+                form_page(self.language, &form).put(&mut report);
+                Ok(report)
+            }
+            Action::Check(form) => self.learning_check(*form).await,
             Action::Preview {
                 owner,
                 expected,
@@ -354,7 +402,7 @@ impl Chat {
         Ok([
             self.label(
                 "uia_learning_control.grant_hint",
-                "A device cannot give a new permission to learn. Run this on the server, check the preview, then repeat it with the --confirm value shown:",
+                "A device cannot give a new permission for learned values. Run this on the server, check the preview, then repeat it with the --confirm value shown:",
             )
             .into(),
             format!(
@@ -422,11 +470,78 @@ impl Chat {
                 return self.learning_notice("unavailable", vec![notice.into()]);
             }
         };
-        let Some(page) = notes_page(self.language, owner, &reply) else {
+        if !matches!(reply.result, Outcome::Notes { .. }) {
+            return self.learning_outcome(&reply.result, None);
+        }
+        // The fields say what can be changed. An older server has none, and
+        // the notes are still shown.
+        let fields = match self.learning_call(Call::NoteFields {}).await? {
+            Answer::Reply(fields, _) => Some(fields),
+            Answer::Missing(_) | Answer::Lost => None,
+        };
+        if fields
+            .as_ref()
+            .is_some_and(|fields| fields.generation != reply.generation)
+        {
+            return self.learning_outcome(&Outcome::Conflict {}, None);
+        }
+        let terms = fields.as_deref().and_then(note_terms);
+        let mut report = self.learning_report("notes")?;
+        notes_page(self.language, owner, &reply, terms)
+            .ok_or(CHANGED)?
+            .put(&mut report);
+        Ok(report)
+    }
+
+    async fn learning_note_fields(&mut self, owner: &str) -> Result<Report, String> {
+        let reply = match self.learning_call(Call::NoteFields {}).await? {
+            Answer::Reply(reply, _) => *reply,
+            Answer::Missing(missing) => return self.learning_missing(missing).await,
+            // An older server and a server that cannot read look the same.
+            Answer::Lost => {
+                let notice = self.label(
+                    "uia_learning_control.note_fields_unavailable",
+                    "The note fields are not available on this server at the moment. That does not mean that there are none.",
+                );
+                return self.learning_notice("unavailable", vec![notice.into()]);
+            }
+        };
+        let Some(page) = note_fields_page(self.language, owner, &reply) else {
             return self.learning_outcome(&reply.result, None);
         };
-        let mut report = self.learning_report("notes")?;
+        let mut report = self.learning_report("note_fields")?;
         page.put(&mut report);
+        Ok(report)
+    }
+
+    /// The host preview of a form. The entries stay available afterwards. After
+    /// a conflict they name the current state, but nothing is sent for them.
+    async fn learning_check(&mut self, mut form: NoteForm) -> Result<Report, String> {
+        let language = self.language;
+        let Some(change) = form.change() else {
+            let mut report = self.learning_report("invalid")?;
+            report.view.rows.push(invalid(language).into());
+            form_page(language, &form).put(&mut report);
+            return Ok(report);
+        };
+        let mut report = self
+            .learning_preview(
+                form.owner.clone(),
+                form.expected,
+                Change::Note { change },
+                None,
+            )
+            .await?;
+        if report.json["data"]["status"] == "conflict"
+            && let Ok(Answer::Reply(reply, _)) = self.learning_call(Call::NoteFields {}).await
+        {
+            form.expected = reply.generation;
+            form.checked_at = reply.checked_at;
+        }
+        report.view.options.push(offer(
+            tr_for(language, "uia_persona_editor.back", "Back to your entries"),
+            Action::Form(Box::new(form)),
+        ));
         Ok(report)
     }
 
@@ -510,12 +625,7 @@ impl Chat {
             change: change.clone(),
         };
         if !self.learning_valid(&call)? {
-            let notice = tr_for(
-                language,
-                "uia_learning_control.invalid",
-                "This change is not possible. Load the current state.",
-            );
-            return self.learning_notice("invalid", vec![notice.into()]);
+            return self.learning_notice("invalid", vec![invalid(language).into()]);
         }
         let (reply, start) = match self.learning_call(call).await? {
             Answer::Reply(reply, start) => (*reply, start),
@@ -547,6 +657,15 @@ impl Chat {
                 review,
                 *review_until,
                 share_rows(language, &change, &reply.result).ok_or(CHANGED)?,
+            ),
+            Outcome::NoteReview {
+                review,
+                review_until,
+                ..
+            } => (
+                review,
+                *review_until,
+                note_review_rows(language, &change, &reply.result).ok_or(CHANGED)?,
             ),
             _ => return self.learning_outcome(&reply.result, Some(&change)),
         };
@@ -622,6 +741,10 @@ impl Chat {
             .view
             .rows
             .push(receipt_text(language, &receipt.to_string()));
+        if matches!(ready.change, Change::Note { .. }) {
+            report.view.options.push(notes(language));
+            report.view.options.push(note_fields(language));
+        }
         report.view.options.push(back(language));
         Ok(report)
     }
@@ -646,6 +769,7 @@ impl Chat {
             Outcome::Protected {} => ("protected", read_only(language)),
             Outcome::Unchanged {} => ("unchanged", unchanged(language, change)),
             Outcome::Refused { reason } => ("refused", refused(language, *reason, change)),
+            Outcome::NoteRefused { reason } => ("refused", note_refusal(language, *reason)),
             Outcome::Status { .. }
             | Outcome::Activity { .. }
             | Outcome::Notes { .. }
@@ -655,15 +779,47 @@ impl Chat {
             | Outcome::Applied { .. }
             | Outcome::Shared { .. }
             | Outcome::NoteFields { .. }
-            | Outcome::NoteReview { .. }
-            | Outcome::NoteRefused { .. } => return Err(CHANGED.into()),
+            | Outcome::NoteReview { .. } => return Err(CHANGED.into()),
         };
         self.learning_notice(status, vec![notice.into()])
     }
 }
 
+fn invalid(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.invalid",
+        "This change is not possible. Load the current state.",
+    )
+}
+
+/// These reasons mean something else for a note than for a learned value.
+fn note_refused(language: UiLanguage, reason: Refusal) -> &'static str {
+    match reason {
+        Refusal::NotPermitted => tr_for(
+            language,
+            "uia_learning_control.refused_note_rule",
+            "The server refused this: the learning rule of this UIA does not allow it. You can check the rule under Identity and personality.",
+        ),
+        Refusal::OutsideTime => tr_for(
+            language,
+            "uia_learning_control.refused_note_time",
+            "The server refused this: the note has expired, or the end does not fit.",
+        ),
+        Refusal::NotSupported => tr_for(
+            language,
+            "uia_learning_control.refused_note_mode",
+            "The server refused this: this field cannot take over notes automatically.",
+        ),
+        other => refusal(language, other),
+    }
+}
+
 /// An older server knows only the switch of the main conversation.
 fn refused(language: UiLanguage, reason: Refusal, change: Option<&Change>) -> &'static str {
+    if matches!(change, Some(Change::Note { .. })) {
+        return note_refused(language, reason);
+    }
     let named = matches!(
         change,
         Some(Change::Conversation {
@@ -984,13 +1140,25 @@ fn overview_page(
         ),
         Action::Activity { from: None },
     ));
-    page.options.push(offer(
-        tr_for(language, "uia_learning_control.notes", "Short notes"),
-        Action::Notes { from: None },
-    ));
+    page.options.push(notes(language));
+    page.options.push(note_fields(language));
     page.options.push(copies(language));
     page.options.push(reload(language));
     Some(page)
+}
+
+fn notes(language: UiLanguage) -> OptionRow {
+    offer(
+        tr_for(language, "uia_learning_control.notes", "Short notes"),
+        Action::Notes { from: None },
+    )
+}
+
+fn note_fields(language: UiLanguage) -> OptionRow {
+    offer(
+        tr_for(language, "uia_learning_control.note_fields", "Note fields"),
+        Action::NoteFields,
+    )
 }
 
 fn copies(language: UiLanguage) -> OptionRow {
@@ -1718,16 +1886,11 @@ fn effect(language: UiLanguage, change: &Change, discards: u16) -> (String, Stri
                 &[("count", &discards.to_string())],
             ),
         ),
-        // Both have their own review, which also names the text and the
-        // recipients.
-        Change::Note { .. } => (
-            tr_for(
-                language,
-                "uia_learning_control.refused_unsupported",
-                "The server does not support this change.",
-            )
-            .into(),
-            String::new(),
+        // These have their own review. It also names the note or the mode, or
+        // the text and its recipients.
+        Change::Note { change } => (
+            note_subject_text(language, change),
+            never_right(language).into(),
         ),
         Change::Share { .. } => (share_label(language).into(), not_sent(language).into()),
         Change::Unshare { .. } => (
@@ -2068,8 +2231,37 @@ pub(super) fn shortened(text: &str) -> String {
     short
 }
 
+/// What the host says about the note fields.
+struct NoteTerms<'a> {
+    rows: &'a [NoteFieldRow],
+    /// Notes that were taken over without a review.
+    automatic: &'a [ContentDigest],
+}
+
+/// None for another result.
+fn note_terms(reply: &Reply) -> Option<NoteTerms<'_>> {
+    let Outcome::NoteFields {
+        rows,
+        automatic_notes,
+    } = &reply.result
+    else {
+        return None;
+    };
+    Some(NoteTerms {
+        rows,
+        automatic: automatic_notes,
+    })
+}
+
 /// None for another result. A share is offered only where the host allows it.
-fn notes_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> {
+/// Without `terms` no other change is offered, and nothing is claimed about
+/// automatic notes.
+fn notes_page(
+    language: UiLanguage,
+    owner: &str,
+    reply: &Reply,
+    terms: Option<NoteTerms<'_>>,
+) -> Option<Page> {
     let Outcome::Notes { rows, next_offset } = &reply.result else {
         return None;
     };
@@ -2092,8 +2284,21 @@ fn notes_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> 
             .into(),
         );
     }
+    if terms.is_none() {
+        page.rows.push(
+            tr_for(
+                language,
+                "uia_learning_control.note_changes_unavailable",
+                "Changes to notes are not available on this server at the moment. It is also unknown which notes were taken over automatically.",
+            )
+            .into(),
+        );
+    }
     for note in rows {
-        page.rows.extend(note_rows(language, note));
+        let automatic = terms
+            .as_ref()
+            .is_some_and(|terms| terms.automatic.contains(&note.id));
+        page.rows.extend(note_rows(language, note, automatic));
         if reply.writable && note.shareable {
             page.options.push(offer(
                 format!("{} · {}", share_label(language), shortened(&note.text)),
@@ -2105,6 +2310,30 @@ fn notes_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> 
                 },
             ));
         }
+        if reply.writable
+            && let Some(terms) = &terms
+        {
+            let change = tr_for(
+                language,
+                "uia_learning_control.note_change",
+                "Change this note",
+            );
+            page.options.push(offer(
+                format!("{change} · {}", shortened(&note.text)),
+                Action::Note(Box::new(NoteChoice {
+                    owner: owner.to_owned(),
+                    expected: reply.generation,
+                    checked_at: reply.checked_at,
+                    note: note.clone(),
+                    automatic,
+                    max_chars: terms
+                        .rows
+                        .iter()
+                        .find(|row| row.field == note.field)
+                        .map_or(NOTE_CHARS, |row| row.max_chars),
+                })),
+            ));
+        }
     }
     if let Some(offset) = next_offset {
         page.options.push(offer(
@@ -2114,12 +2343,33 @@ fn notes_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> 
             },
         ));
     }
+    if terms.is_some() {
+        page.options.push(note_fields(language));
+    }
     page.options.push(copies(language));
     page.options.push(back(language));
     Some(page)
 }
 
-fn note_rows(language: UiLanguage, note: &Note) -> Vec<String> {
+/// One note with the mark that only the host can give and with who can get it.
+fn note_rows(language: UiLanguage, note: &Note, automatic: bool) -> Vec<String> {
+    let mut rows = note_facts(language, note);
+    if automatic {
+        rows.push(format!(
+            "  {}",
+            tr_for(
+                language,
+                "uia_learning_control.note_auto_mark",
+                "Taken over automatically. You have not reviewed it.",
+            )
+        ));
+    }
+    rows.push(format!("  {}", note_effect(language, note_reach(note))));
+    rows
+}
+
+/// Everything that is stored with a note.
+fn note_facts(language: UiLanguage, note: &Note) -> Vec<String> {
     let mut rows = vec![
         note.text.clone(),
         format!(
@@ -2181,22 +2431,6 @@ fn note_rows(language: UiLanguage, note: &Note) -> Vec<String> {
             &[("time", &time_text(time))],
         ),
     });
-    rows.push(
-        if note.for_model {
-            tr_for(
-                language,
-                "uia_learning_control.note_model",
-                "The model may read this note if its field is also released.",
-            )
-        } else {
-            tr_for(
-                language,
-                "uia_learning_control.note_owner_only",
-                "The model does not get this note.",
-            )
-        }
-        .into(),
-    );
     std::iter::once(format!(
         "{} · {}",
         note_field(language, &note.field),
@@ -2204,6 +2438,689 @@ fn note_rows(language: UiLanguage, note: &Note) -> Vec<String> {
     ))
     .chain(rows.into_iter().map(|row| format!("  {row}")))
     .collect()
+}
+
+/// Host preview of a note change that needs no further entry.
+fn ask_note(label: &str, owner: &str, expected: u64, change: NoteChange) -> OptionRow {
+    offer(
+        label,
+        Action::Preview {
+            owner: owner.to_owned(),
+            expected,
+            change: Change::Note { change },
+            before: None,
+        },
+    )
+}
+
+fn accept_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_accept",
+        "Accept this note",
+    )
+}
+
+fn reject_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_reject",
+        "Reject this note",
+    )
+}
+
+fn reach_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_reach_change",
+        "Change who may read it",
+    )
+}
+
+fn replace_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_replace",
+        "Replace this note",
+    )
+}
+
+fn remove_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_remove",
+        "Remove this note",
+    )
+}
+
+fn add_label(language: UiLanguage) -> &'static str {
+    tr_for(language, "uia_learning_control.note_add", "Add a note")
+}
+
+fn automatic_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_auto_on",
+        "Turn on the automatic mode",
+    )
+}
+
+fn stop_label(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_auto_stop",
+        "End the automatic mode",
+    )
+}
+
+fn never_right(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_never_right",
+        "A note never gives a permission, a tool or a budget.",
+    )
+}
+
+fn automatic_rule(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_learning_control.note_auto_rule",
+        "Only your own messages count as evidence, never results of work. Each such note is a guess of low confidence and is marked as automatic. You can review or remove it.",
+    )
+}
+
+/// The kind of the change and its field, without the text.
+fn note_subject_text(language: UiLanguage, change: &NoteChange) -> String {
+    let at = |label: &str, field: &str| format!("{label} · {}", note_field(language, field));
+    match change {
+        NoteChange::Accept { .. } => tr_for(
+            language,
+            "uia_learning_control.note_accept_subject",
+            "Accept this note or change who may read it",
+        )
+        .into(),
+        NoteChange::Reject { .. } => reject_label(language).into(),
+        NoteChange::Remove { .. } => remove_label(language).into(),
+        NoteChange::Add {
+            field,
+            replaces: Some(_),
+            ..
+        } => at(replace_label(language), field),
+        NoteChange::Add { field, .. } => at(add_label(language), field),
+        NoteChange::Automatic { field, .. } => at(automatic_label(language), field),
+        NoteChange::StopAutomatic { field } => at(stop_label(language), field),
+    }
+}
+
+/// The effect as the host reports it. Whether a release exists is not known
+/// here, so that is said as well.
+fn effect_rows(language: UiLanguage, effect: Effect) -> Vec<String> {
+    let mut rows = vec![note_effect(language, effect).to_owned()];
+    if effect == Effect::WhenDisclosed {
+        rows.push(
+            tr_for(
+                language,
+                "uia_learning_control.effect_release_unknown",
+                "Whether its field is released is not shown here.",
+            )
+            .into(),
+        );
+    }
+    rows
+}
+
+/// The whole effect of a note change as the host has previewed it. None for a
+/// review of another change or without the note or the mode that it names.
+fn note_review_rows(
+    language: UiLanguage,
+    change: &Change,
+    result: &Outcome,
+) -> Option<Vec<String>> {
+    let Change::Note { change } = change else {
+        return None;
+    };
+    let Outcome::NoteReview {
+        effect,
+        note,
+        replaces,
+        mode,
+        ..
+    } = result
+    else {
+        return None;
+    };
+    let removed = *effect == Effect::Removed;
+    let mut rows = vec![
+        tr_for(
+            language,
+            "uia_learning_control.review",
+            "This change is applied after your confirmation:",
+        )
+        .to_owned(),
+        note_subject_text(language, change),
+    ];
+    match change {
+        NoteChange::Reject { .. } | NoteChange::Remove { .. } if removed => {
+            rows.extend(effect_rows(language, *effect));
+            rows.extend(note_facts(language, note.as_deref()?));
+        }
+        NoteChange::Accept { .. } if !removed => {
+            rows.extend(effect_rows(language, *effect));
+            rows.extend(note_facts(language, note.as_deref()?));
+        }
+        NoteChange::Add { replaces: old, .. }
+            if !removed && old.is_some() == replaces.is_some() =>
+        {
+            rows.extend(effect_rows(language, *effect));
+            rows.extend(note_facts(language, note.as_deref()?));
+            if let Some(old) = replaces.as_deref() {
+                rows.push(
+                    tr_for(
+                        language,
+                        "uia_learning_control.note_replaced",
+                        "This note is replaced and removed:",
+                    )
+                    .into(),
+                );
+                rows.extend(note_facts(language, old));
+            }
+        }
+        NoteChange::Automatic { .. } if !removed => {
+            rows.push(
+                tr_for(
+                    language,
+                    "uia_learning_control.note_auto_each",
+                    "For each note that is taken over:",
+                )
+                .into(),
+            );
+            rows.extend(effect_rows(language, *effect));
+            rows.extend(mode_rows(language, mode.as_ref()?));
+            rows.push(automatic_rule(language).into());
+        }
+        NoteChange::StopAutomatic { .. } if removed => rows.push(
+            tr_for(
+                language,
+                "uia_learning_control.note_auto_stopped",
+                "The mode ends. Notes that were taken over stay.",
+            )
+            .into(),
+        ),
+        _ => return None,
+    }
+    rows.push(never_right(language).into());
+    Some(rows)
+}
+
+fn left_text(language: UiLanguage, count: u16) -> String {
+    tr_args_for(
+        language,
+        "uia_learning_control.note_auto_left",
+        "Notes left until the mode ends: {count}",
+        &[("count", &count.to_string())],
+    )
+}
+
+fn sensitivity_text(language: UiLanguage, value: &str) -> String {
+    tr_args_for(
+        language,
+        "uia_learning_control.sensitivity",
+        "Sensitivity: {value}",
+        &[("value", value)],
+    )
+}
+
+/// Who a note is meant for. None names the value that `kept` stands for.
+fn meant_for(language: UiLanguage, for_model: Option<bool>, kept: &str) -> String {
+    let value = match for_model {
+        Some(true) => tr_for(language, "uia_learning_control.note_for_model", "the model"),
+        Some(false) => tr_for(language, "uia_learning_control.note_for_owner", "only you"),
+        None => kept,
+    };
+    tr_args_for(
+        language,
+        "uia_learning_control.note_for",
+        "Meant for: {value}",
+        &[("value", value)],
+    )
+}
+
+fn mode_rows(language: UiLanguage, mode: &NoteMode) -> Vec<String> {
+    vec![
+        left_text(language, mode.remaining),
+        tr_args_for(
+            language,
+            "uia_learning_control.note_auto_end",
+            "The mode ends at the latest: {time}",
+            &[("time", &time_text(mode.expires_at))],
+        ),
+        meant_for(language, Some(mode.for_model), ""),
+        sensitivity_text(language, sensitivity(language, mode.sensitivity)),
+    ]
+}
+
+/// One note with everything that this device may ask for. The host decides
+/// again about each step.
+fn note_page(language: UiLanguage, choice: &NoteChoice) -> Page {
+    let note = &choice.note;
+    let ask = |label: &str, change| ask_note(label, &choice.owner, choice.expected, change);
+    let fill = |label: &str, entry| {
+        offer(
+            label,
+            Action::Form(Box::new(NoteForm {
+                owner: choice.owner.clone(),
+                expected: choice.expected,
+                checked_at: choice.checked_at,
+                entry,
+                for_model: None,
+                sensitivity: None,
+            })),
+        )
+    };
+    let accept = || NoteEntry::Accept {
+        note: Box::new(note.clone()),
+    };
+    let mut page = Page {
+        rows: note_rows(language, note, choice.automatic),
+        options: Vec::new(),
+    };
+    match note.state {
+        NoteState::Proposed => {
+            if !note.expired {
+                page.options.push(fill(accept_label(language), accept()));
+            }
+            page.options.push(ask(
+                reject_label(language),
+                NoteChange::Reject { note: note.id },
+            ));
+        }
+        NoteState::Active => {
+            if !note.expired {
+                let label = if choice.automatic {
+                    tr_for(
+                        language,
+                        "uia_learning_control.note_keep",
+                        "Review and keep it",
+                    )
+                } else {
+                    reach_label(language)
+                };
+                page.options.push(fill(label, accept()));
+            }
+            page.options.push(fill(
+                replace_label(language),
+                NoteEntry::Add {
+                    field: note.field.clone(),
+                    max_chars: choice.max_chars,
+                    text: note.text.clone(),
+                    reason: String::new(),
+                    replaces: Some(Box::new(note.clone())),
+                },
+            ));
+            page.options.push(ask(
+                remove_label(language),
+                NoteChange::Remove { note: note.id },
+            ));
+        }
+    }
+    page.options.push(notes(language));
+    page.options.push(back(language));
+    page
+}
+
+/// Every note field with its limits and its automatic mode. None for another
+/// result.
+fn note_fields_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> {
+    let terms = note_terms(reply)?;
+    let mut page = Page::default();
+    page.rows.push(
+        tr_for(
+            language,
+            "uia_learning_control.note_fields_hint",
+            "Without an automatic mode every proposed note waits for you.",
+        )
+        .into(),
+    );
+    if !reply.writable {
+        page.rows.push(read_only(language).into());
+    }
+    for row in terms.rows {
+        page.rows.extend(note_field_rows(language, row));
+        if reply.writable {
+            page.options.push(offer(
+                tr_args_for(
+                    language,
+                    "uia_learning_control.note_field_open",
+                    "Open field: {field}",
+                    &[("field", note_field(language, &row.field))],
+                ),
+                Action::NoteField(Box::new(NoteFieldChoice {
+                    owner: owner.to_owned(),
+                    expected: reply.generation,
+                    checked_at: reply.checked_at,
+                    writable: reply.writable,
+                    row: row.clone(),
+                })),
+            ));
+        }
+    }
+    page.options.push(notes(language));
+    page.options.push(back(language));
+    Some(page)
+}
+
+fn note_field_rows(language: UiLanguage, row: &NoteFieldRow) -> Vec<String> {
+    let mut name = note_field(language, &row.field).to_owned();
+    if !row.built_in {
+        name = format!(
+            "{name} · {}",
+            tr_for(
+                language,
+                "uia_learning_control.note_field_own",
+                "your own field",
+            )
+        );
+    }
+    let mut rows = vec![
+        tr_args_for(
+            language,
+            "uia_learning_control.note_used",
+            "{used} of {max} notes, up to {chars} characters each",
+            &[
+                ("used", &row.used.to_string()),
+                ("max", &row.max_entries.to_string()),
+                ("chars", &row.max_chars.to_string()),
+            ],
+        ),
+        row.max_days.map_or_else(
+            || {
+                tr_for(
+                    language,
+                    "uia_learning_control.note_max_open",
+                    "Notes of this field have no fixed end.",
+                )
+                .to_owned()
+            },
+            |days| {
+                tr_args_for(
+                    language,
+                    "uia_learning_control.note_max_days",
+                    "Longest time of a note in days: {count}",
+                    &[("count", &days.to_string())],
+                )
+            },
+        ),
+        sensitivity_text(language, sensitivity(language, row.sensitivity)),
+        if row.proposals {
+            tr_for(
+                language,
+                "uia_learning_control.note_proposes",
+                "The UIA may propose notes for this field.",
+            )
+        } else {
+            tr_for(
+                language,
+                "uia_learning_control.note_proposes_not",
+                "The UIA does not propose notes for this field.",
+            )
+        }
+        .into(),
+    ];
+    // A pinned field or a pause keeps the mode, which then takes nothing over.
+    let state = match (&row.automatic, row.automatic_allowed) {
+        (Some(_), true) => tr_for(
+            language,
+            "uia_learning_control.note_auto_live",
+            "Automatic mode: on",
+        ),
+        (Some(_), false) => tr_for(
+            language,
+            "uia_learning_control.note_auto_rests",
+            "Automatic mode: rests at the moment. No note is taken over now.",
+        ),
+        (None, true) => tr_for(
+            language,
+            "uia_learning_control.note_auto_off",
+            "Automatic mode: off",
+        ),
+        (None, false) => tr_for(
+            language,
+            "uia_learning_control.note_auto_closed",
+            "Automatic mode: off, and not possible at the moment",
+        ),
+    };
+    rows.push(state.into());
+    if let Some(mode) = &row.automatic {
+        rows.extend(mode_rows(language, mode));
+    }
+    std::iter::once(format!("{name} · {}", note_subject(language, row.subject)))
+        .chain(rows.into_iter().map(|row| format!("  {row}")))
+        .collect()
+}
+
+/// One note field with everything that this device may ask for.
+fn note_field_page(language: UiLanguage, choice: &NoteFieldChoice) -> Page {
+    let row = &choice.row;
+    let mut page = Page {
+        rows: note_field_rows(language, row),
+        options: Vec::new(),
+    };
+    if choice.writable {
+        let fill = |label: &str, entry| {
+            offer(
+                label,
+                Action::Form(Box::new(NoteForm {
+                    owner: choice.owner.clone(),
+                    expected: choice.expected,
+                    checked_at: choice.checked_at,
+                    entry,
+                    for_model: Some(false),
+                    sensitivity: None,
+                })),
+            )
+        };
+        page.options.push(fill(
+            add_label(language),
+            NoteEntry::Add {
+                field: row.field.clone(),
+                max_chars: row.max_chars,
+                text: String::new(),
+                reason: String::new(),
+                replaces: None,
+            },
+        ));
+        if row.automatic_allowed {
+            let label = if row.automatic.is_some() {
+                tr_for(
+                    language,
+                    "uia_learning_control.note_auto_again",
+                    "Choose the automatic mode again",
+                )
+            } else {
+                automatic_label(language)
+            };
+            page.options.push(fill(
+                label,
+                NoteEntry::Automatic {
+                    field: row.field.clone(),
+                    budget: START_BUDGET,
+                    days: START_DAYS,
+                },
+            ));
+        }
+        if row.automatic.is_some() {
+            page.options.push(ask_note(
+                stop_label(language),
+                &choice.owner,
+                choice.expected,
+                NoteChange::StopAutomatic {
+                    field: row.field.clone(),
+                },
+            ));
+        }
+    } else {
+        page.rows.push(read_only(language).into());
+    }
+    page.options.push(note_fields(language));
+    page.options.push(back(language));
+    page
+}
+
+/// The entries for one note change, with the choices that are still open.
+/// Nothing here is sent.
+fn form_page(language: UiLanguage, form: &NoteForm) -> Page {
+    let mut page = Page::default();
+    let given = |text: &str| {
+        if text.is_empty() {
+            tr_for(
+                language,
+                "uia_learning_control.note_missing",
+                "not entered yet",
+            )
+            .to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    let stored = matches!(form.entry, NoteEntry::Accept { .. });
+    match &form.entry {
+        NoteEntry::Accept { note } => {
+            let label = if note.state == NoteState::Proposed {
+                accept_label(language)
+            } else {
+                reach_label(language)
+            };
+            page.rows.push(label.into());
+            page.rows.extend(note_facts(language, note));
+        }
+        NoteEntry::Add {
+            field,
+            text,
+            reason,
+            replaces,
+            ..
+        } => {
+            let label = if replaces.is_some() {
+                replace_label(language)
+            } else {
+                add_label(language)
+            };
+            page.rows
+                .push(format!("{label} · {}", note_field(language, field)));
+            if let Some(old) = replaces {
+                page.rows.push(
+                    tr_for(
+                        language,
+                        "uia_learning_control.note_replaced",
+                        "This note is replaced and removed:",
+                    )
+                    .into(),
+                );
+                page.rows.extend(note_facts(language, old));
+            }
+            page.rows.push(tr_args_for(
+                language,
+                "uia_learning_control.note_text",
+                "Text: {text}",
+                &[("text", &given(text))],
+            ));
+            page.rows.push(tr_args_for(
+                language,
+                "uia_learning_control.note_reason",
+                "Reason: {reason}",
+                &[("reason", &given(reason))],
+            ));
+            page.rows.push(
+                tr_for(
+                    language,
+                    "uia_learning_control.note_add_scope",
+                    "Your own entry applies to the whole UIA and not only to one project or area.",
+                )
+                .into(),
+            );
+            page.options.push(enter(language, form, Part::Text));
+            page.options.push(enter(language, form, Part::Reason));
+        }
+        NoteEntry::Automatic {
+            field,
+            budget,
+            days,
+        } => {
+            page.rows.push(format!(
+                "{} · {}",
+                automatic_label(language),
+                note_field(language, field)
+            ));
+            page.rows.push(left_text(language, *budget));
+            page.rows.push(tr_args_for(
+                language,
+                "uia_learning_control.note_auto_days",
+                "Days until the mode ends: {count}",
+                &[("count", &days.to_string())],
+            ));
+            page.rows.push(automatic_rule(language).into());
+            page.options.push(enter(language, form, Part::Budget));
+            page.options.push(enter(language, form, Part::Days));
+        }
+    }
+    choice_rows(language, form, stored, &mut page);
+    if form.change().is_some() {
+        page.options.push(offer(
+            tr_for(language, "uia_persona_editor.check", "Check this change"),
+            Action::Check(Box::new(form.clone())),
+        ));
+    }
+    page.options.push(notes(language));
+    page.options.push(note_fields(language));
+    page.options.push(back(language));
+    page
+}
+
+/// Who may read the note and its classification. Only a stored note can keep
+/// its value of the first one.
+fn choice_rows(language: UiLanguage, form: &NoteForm, stored: bool, page: &mut Page) {
+    let as_stored = tr_for(language, "uia_learning_control.note_as_stored", "as stored");
+    let as_field = tr_for(
+        language,
+        "uia_learning_control.note_as_field",
+        "as set for the field",
+    );
+    let set = |label: String, form: NoteForm| offer(label, Action::Form(Box::new(form)));
+    // A new entry without a choice stays with the owner.
+    let chosen = if stored {
+        form.for_model
+    } else {
+        Some(form.for_model.unwrap_or(false))
+    };
+    page.rows.push(meant_for(language, chosen, as_stored));
+    for value in [None, Some(false), Some(true)] {
+        if value != chosen && (stored || value.is_some()) {
+            page.options.push(set(
+                meant_for(language, value, as_stored),
+                form.clone().release(value),
+            ));
+        }
+    }
+    let classified = |value: Option<Sensitivity>| {
+        let kept = if stored { as_stored } else { as_field };
+        sensitivity_text(
+            language,
+            value.map_or(kept, |value| sensitivity(language, value)),
+        )
+    };
+    page.rows.push(classified(form.sensitivity));
+    // The host never takes over a sensitive note.
+    let automatic = matches!(form.entry, NoteEntry::Automatic { .. });
+    for value in [
+        None,
+        Some(Sensitivity::Normal),
+        Some(Sensitivity::Sensitive),
+    ] {
+        if value != form.sensitivity && !(automatic && value == Some(Sensitivity::Sensitive)) {
+            page.options
+                .push(set(classified(value), form.clone().classify(value)));
+        }
+    }
 }
 
 /// The own copies in shared spaces. None for another result.
@@ -2348,10 +3265,7 @@ fn destination_page(
     if !reply.writable {
         page.rows.push(read_only(language).into());
     }
-    page.options.push(offer(
-        tr_for(language, "uia_learning_control.notes", "Short notes"),
-        Action::Notes { from: None },
-    ));
+    page.options.push(notes(language));
     page.options.push(back(language));
     Some(page)
 }
@@ -3007,7 +3921,7 @@ mod tests {
         open["id"] = json!("a2".repeat(32));
         let mut notes = reply(json!({"kind":"notes", "next_offset":2,
                                      "rows":[lesson(false), open]}))?;
-        let page = notes_page(LANGUAGE, "owner", &notes).ok_or("notes")?;
+        let page = notes_page(LANGUAGE, "owner", &notes, None).ok_or("notes")?;
         for line in [
             "Lesson from work · everywhere",
             "Check the plan first",
@@ -3032,7 +3946,7 @@ mod tests {
             ]
         ));
         notes.writable = false;
-        let page = notes_page(LANGUAGE, "owner", &notes).ok_or("notes")?;
+        let page = notes_page(LANGUAGE, "owner", &notes, None).ok_or("notes")?;
         assert!(
             !page
                 .options
@@ -3127,7 +4041,7 @@ mod tests {
         // Another answer is never read as an empty list.
         reply.result = serde_json::from_value(json!({"kind":"conflict"}))?;
         assert!(sharing_page(LANGUAGE, "owner", &reply).is_none());
-        assert!(notes_page(LANGUAGE, "owner", &reply).is_none());
+        assert!(notes_page(LANGUAGE, "owner", &reply, None).is_none());
         Ok(())
     }
 
@@ -3201,5 +4115,521 @@ mod tests {
             missing(&SdkError::RemoteCall(RemoteCallErrorKind::Busy)),
             None
         );
+    }
+
+    fn stored(state: &str, expired: bool) -> serde_json::Value {
+        let mut note = lesson(false);
+        note["state"] = json!(state);
+        if expired {
+            note["expired"] = json!(true);
+            note["valid_until"] = json!("2026-01-01T00:00:00Z");
+        }
+        note
+    }
+
+    fn field(automatic: serde_json::Value, allowed: bool) -> serde_json::Value {
+        let mut row = json!({
+            "field":"lessons_learned", "built_in":true, "subject":"assistant", "max_chars":120,
+            "max_entries":6, "used":2, "max_days":30, "sensitivity":"normal", "proposals":true,
+            "automatic_allowed":allowed,
+        });
+        if !automatic.is_null() {
+            row["automatic"] = automatic;
+        }
+        row
+    }
+
+    fn live() -> serde_json::Value {
+        json!({"remaining":5, "expires_at":"2026-01-20T10:00:00Z", "for_model":true,
+               "sensitivity":"normal"})
+    }
+
+    fn fields(row: serde_json::Value, automatic: serde_json::Value) -> serde_json::Result<Reply> {
+        reply(json!({"kind":"note_fields", "rows":[row], "automatic_notes":automatic}))
+    }
+
+    fn labels(page: &Page) -> Vec<&str> {
+        page.options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect()
+    }
+
+    /// The page of the only note, reached through its own option.
+    fn opened(
+        note: serde_json::Value,
+        automatic: bool,
+    ) -> Result<Page, Box<dyn std::error::Error>> {
+        let marked = if automatic {
+            json!([note["id"].clone()])
+        } else {
+            json!([])
+        };
+        let notes = reply(json!({"kind":"notes", "rows":[note]}))?;
+        let terms = fields(field(json!(null), true), marked)?;
+        let page = notes_page(LANGUAGE, "owner", &notes, note_terms(&terms)).ok_or("notes")?;
+        page.options
+            .iter()
+            .filter_map(action)
+            .find_map(|action| match action {
+                Action::Note(choice) => {
+                    assert_eq!((choice.expected, choice.max_chars), (4, 120));
+                    Some(note_page(LANGUAGE, choice))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| "note".into())
+    }
+
+    fn form(entry: NoteEntry) -> Result<NoteForm, jiff::Error> {
+        Ok(NoteForm {
+            owner: "owner".into(),
+            expected: 4,
+            checked_at: "2026-01-02T10:00:00Z".parse()?,
+            entry,
+            for_model: None,
+            sensitivity: None,
+        })
+    }
+
+    #[test]
+    fn a_note_offers_what_fits_its_state() -> TestResult {
+        let mark = "Taken over automatically. You have not reviewed it.";
+        for (state, expired, automatic, offered) in [
+            (
+                "proposed",
+                false,
+                false,
+                vec!["Accept this note", "Reject this note"],
+            ),
+            ("proposed", true, false, vec!["Reject this note"]),
+            (
+                "active",
+                false,
+                false,
+                vec![
+                    "Change who may read it",
+                    "Replace this note",
+                    "Remove this note",
+                ],
+            ),
+            (
+                "active",
+                false,
+                true,
+                vec![
+                    "Review and keep it",
+                    "Replace this note",
+                    "Remove this note",
+                ],
+            ),
+            (
+                "active",
+                true,
+                false,
+                vec!["Replace this note", "Remove this note"],
+            ),
+        ] {
+            let page = opened(stored(state, expired), automatic)?;
+            assert_eq!(has(&page, mark), automatic);
+            let labels = labels(&page);
+            assert_eq!(labels[..labels.len() - 2], offered, "{state} {expired}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_server_still_shows_the_notes_but_offers_no_change() -> TestResult {
+        let notes = reply(json!({"kind":"notes", "rows":[stored("active", false)]}))?;
+        let unavailable = "Changes to notes are not available on this server at the moment. It is also unknown which notes were taken over automatically.";
+        let page = notes_page(LANGUAGE, "owner", &notes, None).ok_or("notes")?;
+        assert!(has(&page, "Check the plan first") && has(&page, unavailable));
+        assert!(
+            !page
+                .options
+                .iter()
+                .filter_map(action)
+                .any(|action| matches!(action, Action::Note(_) | Action::NoteFields))
+        );
+        // Another answer is not read as fields without entries.
+        assert!(note_terms(&notes).is_none());
+        assert!(note_fields_page(LANGUAGE, "owner", &notes).is_none());
+        let terms = fields(field(json!(null), true), json!([]))?;
+        let page = notes_page(LANGUAGE, "owner", &notes, note_terms(&terms)).ok_or("notes")?;
+        assert!(!has(&page, unavailable));
+        assert!(
+            page.options
+                .iter()
+                .filter_map(action)
+                .any(|action| matches!(action, Action::NoteFields))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reading_device_is_offered_no_change_of_a_note() -> TestResult {
+        let mut notes = reply(json!({"kind":"notes", "rows":[stored("proposed", false)]}))?;
+        notes.writable = false;
+        let mut terms = fields(field(live(), true), json!([]))?;
+        terms.writable = false;
+        let page = notes_page(LANGUAGE, "owner", &notes, note_terms(&terms)).ok_or("notes")?;
+        let list = note_fields_page(LANGUAGE, "owner", &terms).ok_or("fields")?;
+        assert!(has(&list, read_only(LANGUAGE)));
+        for page in [&page, &list] {
+            assert!(
+                !page
+                    .options
+                    .iter()
+                    .filter_map(action)
+                    .any(|action| matches!(
+                        action,
+                        Action::Note(_)
+                            | Action::NoteField(_)
+                            | Action::Form(_)
+                            | Action::Preview { .. }
+                    ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_names_its_limits_and_its_automatic_mode() -> TestResult {
+        for (automatic, allowed, line, offered) in [
+            (
+                json!(null),
+                true,
+                "Automatic mode: off",
+                vec!["Add a note", "Turn on the automatic mode"],
+            ),
+            (
+                json!(null),
+                false,
+                "Automatic mode: off, and not possible at the moment",
+                vec!["Add a note"],
+            ),
+            (
+                live(),
+                true,
+                "Automatic mode: on",
+                vec![
+                    "Add a note",
+                    "Choose the automatic mode again",
+                    "End the automatic mode",
+                ],
+            ),
+            (
+                live(),
+                false,
+                "Automatic mode: rests at the moment. No note is taken over now.",
+                vec!["Add a note", "End the automatic mode"],
+            ),
+        ] {
+            let running = !automatic.is_null();
+            let reply = fields(field(automatic, allowed), json!([]))?;
+            let list = note_fields_page(LANGUAGE, "owner", &reply).ok_or("fields")?;
+            for part in [
+                line,
+                "Lesson from work · about the UIA",
+                "2 of 6 notes, up to 120 characters each",
+                "Longest time of a note in days: 30",
+                "The UIA may propose notes for this field.",
+            ] {
+                assert!(has(&list, part), "{part}");
+            }
+            assert_eq!(has(&list, "Notes left until the mode ends: 5"), running);
+            assert_eq!(has(&list, "Meant for: the model"), running);
+            let Some(Action::NoteField(choice)) = list.options.first().and_then(action) else {
+                return Err("field".into());
+            };
+            let page = note_field_page(LANGUAGE, choice);
+            let labels = labels(&page);
+            assert_eq!(labels[..labels.len() - 2], offered, "{line}");
+        }
+        // A missing limit is not shown as zero days.
+        let mut open = field(json!(null), true);
+        open["field"] = json!("garden");
+        open["built_in"] = json!(false);
+        if let Some(row) = open.as_object_mut() {
+            row.remove("max_days");
+        }
+        let list =
+            note_fields_page(LANGUAGE, "owner", &fields(open, json!([]))?).ok_or("fields")?;
+        assert!(has(&list, "Notes of this field have no fixed end."));
+        assert!(has(&list, "garden · your own field · about the UIA"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_form_is_checked_only_when_it_is_complete() -> TestResult {
+        let note: Note = serde_json::from_value(stored("active", false))?;
+        let add = |reason: &str| NoteEntry::Add {
+            field: "lessons_learned".into(),
+            max_chars: 120,
+            text: "Ask first".into(),
+            reason: reason.into(),
+            replaces: Some(Box::new(note.clone())),
+        };
+        let checks = |page: &Page| {
+            page.options
+                .iter()
+                .filter_map(action)
+                .filter(|action| matches!(action, Action::Check(_)))
+                .count()
+        };
+        let editors = |page: &Page| {
+            page.options
+                .iter()
+                .filter(|option| {
+                    matches!(
+                        option.command,
+                        Command::EditNote(NoteEditor::Owner(OwnerEditor::Learning(_)))
+                    )
+                })
+                .count()
+        };
+        let page = form_page(LANGUAGE, &form(add(""))?);
+        assert_eq!((checks(&page), editors(&page)), (0, 2));
+        assert!(has(&page, "Reason: not entered yet"));
+        assert!(has(&page, "This note is replaced and removed:"));
+        let page = form_page(LANGUAGE, &form(add("Two plans had gaps"))?);
+        assert_eq!(checks(&page), 1);
+        // A new note stays with the owner until the owner chooses otherwise.
+        assert!(has(&page, "Meant for: only you"));
+        assert!(labels(&page).contains(&"Sensitivity: sensitive"));
+        let page = form_page(
+            LANGUAGE,
+            &form(NoteEntry::Accept {
+                note: Box::new(note.clone()),
+            })?,
+        );
+        assert_eq!((checks(&page), editors(&page)), (1, 0));
+        assert!(has(&page, "Meant for: as stored"));
+        let page = form_page(
+            LANGUAGE,
+            &form(NoteEntry::Automatic {
+                field: "lessons_learned".into(),
+                budget: START_BUDGET,
+                days: START_DAYS,
+            })?,
+        );
+        assert_eq!((checks(&page), editors(&page)), (1, 2));
+        assert!(has(&page, automatic_rule(LANGUAGE)));
+        assert!(!labels(&page).contains(&"Sensitivity: sensitive"));
+        // Nothing on a form sends a change.
+        assert!(changes(&page).is_empty());
+        Ok(())
+    }
+
+    fn note_change(change: serde_json::Value) -> serde_json::Result<Change> {
+        serde_json::from_value(json!({"kind":"note", "change":change}))
+    }
+
+    /// The six kinds, each with the review that the host gives.
+    fn note_changes() -> serde_json::Result<Vec<(Change, serde_json::Value)>> {
+        let id = "a1".repeat(32);
+        let note = stored("active", false);
+        let review = |effect: &str, more: serde_json::Value| {
+            let mut review = json!({"kind":"note_review", "review":"cd".repeat(32),
+                                    "review_until":REVIEWED, "effect":effect});
+            if let (Some(review), Some(more)) = (review.as_object_mut(), more.as_object()) {
+                review.extend(more.clone());
+            }
+            review
+        };
+        Ok(vec![
+            (
+                note_change(json!({"kind":"accept", "note":id, "for_model":true}))?,
+                review("when_disclosed", json!({"note":note})),
+            ),
+            (
+                note_change(json!({"kind":"reject", "note":id}))?,
+                review("removed", json!({"note":note})),
+            ),
+            (
+                note_change(
+                    json!({"kind":"add", "field":"lessons_learned", "text":"Ask first",
+                                   "reason":"Two plans had gaps", "for_model":false,
+                                   "replaces":id}),
+                )?,
+                review("owner_only", json!({"note":note, "replaces":note})),
+            ),
+            (
+                note_change(json!({"kind":"remove", "note":id}))?,
+                review("removed", json!({"note":note})),
+            ),
+            (
+                note_change(
+                    json!({"kind":"automatic", "field":"lessons_learned", "budget":5,
+                                   "expires_at":"2026-01-20T10:00:00Z", "for_model":true}),
+                )?,
+                review("when_disclosed", json!({"mode":live()})),
+            ),
+            (
+                note_change(json!({"kind":"stop_automatic", "field":"lessons_learned"}))?,
+                review("removed", json!({})),
+            ),
+        ])
+    }
+
+    #[test]
+    fn the_review_of_a_note_shows_the_effect_of_the_host() -> TestResult {
+        let expected = [
+            vec![
+                "Accept this note or change who may read it",
+                "The model may read this note if its field is also released.",
+                "Whether its field is released is not shown here.",
+                "Check the plan first",
+            ],
+            vec![
+                "Reject this note",
+                "The note is removed and has no effect any more.",
+                "Check the plan first",
+            ],
+            vec![
+                "Replace this note · Lesson from work",
+                "The model does not get this note.",
+                "This note is replaced and removed:",
+            ],
+            vec![
+                "Remove this note",
+                "The note is removed and has no effect any more.",
+            ],
+            vec![
+                "Turn on the automatic mode · Lesson from work",
+                "For each note that is taken over:",
+                "Whether its field is released is not shown here.",
+                "Notes left until the mode ends: 5",
+                automatic_rule(LANGUAGE),
+            ],
+            vec![
+                "End the automatic mode · Lesson from work",
+                "The mode ends. Notes that were taken over stay.",
+            ],
+        ];
+        for ((change, review), lines) in note_changes()?.into_iter().zip(expected) {
+            let result: Outcome = serde_json::from_value(review.clone())?;
+            let rows = note_review_rows(LANGUAGE, &change, &result).ok_or("review")?;
+            for line in lines {
+                assert!(rows.iter().any(|row| row.trim_start() == line), "{line}");
+            }
+            assert_eq!(rows.last().map(String::as_str), Some(never_right(LANGUAGE)));
+            // Another change is never confirmed with this review.
+            assert!(note_review_rows(LANGUAGE, &Change::Pause {}, &result).is_none());
+            // What is not shown is never confirmed.
+            for part in ["note", "mode"] {
+                let mut partial = review.clone();
+                if partial
+                    .as_object_mut()
+                    .and_then(|review| review.remove(part))
+                    .is_some()
+                {
+                    let result: Outcome = serde_json::from_value(partial)?;
+                    assert!(
+                        note_review_rows(LANGUAGE, &change, &result).is_none(),
+                        "{part}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_released_field_can_bring_a_note_to_the_model() -> TestResult {
+        let mut unclassified = stored("active", false);
+        unclassified["for_model"] = json!(true);
+        unclassified["sensitivity"] = json!("unspecified");
+        let mut project = stored("active", false);
+        project["for_model"] = json!(true);
+        project["sensitivity"] = json!("normal");
+        project["project"] = json!("House");
+        for (note, line) in [
+            (
+                unclassified,
+                "This note is meant for the model but not marked as normal, so the model does not get it.",
+            ),
+            (
+                project,
+                "This note belongs to one project, so the model does not get it.",
+            ),
+        ] {
+            let note: Note = serde_json::from_value(note)?;
+            let rows = note_rows(LANGUAGE, &note, false).join("\n");
+            assert!(rows.contains(line), "{line}");
+            assert!(!rows.contains("The model may read this note"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_note_names_its_own_reason() -> TestResult {
+        let (note, _) = note_changes()?.into_iter().next().ok_or("change")?;
+        for reason in [
+            Refusal::NotPermitted,
+            Refusal::OutsideTime,
+            Refusal::NotSupported,
+        ] {
+            let text = refused(LANGUAGE, reason, Some(&note));
+            assert_ne!(text, refused(LANGUAGE, reason, Some(&Change::Pause {})));
+            assert_ne!(text, note_refused(UiLanguage::German, reason));
+        }
+        for reason in [Refusal::OwnerSet, Refusal::Pinned, Refusal::Paused] {
+            assert_eq!(
+                refused(LANGUAGE, reason, Some(&note)),
+                refusal(LANGUAGE, reason)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_change_is_repeated_with_the_identical_request() -> TestResult {
+        for (change, _) in note_changes()? {
+            let mut ready = confirmed()?;
+            ready.change = change;
+            let first = serde_json::to_value(apply(&ready))?;
+            let before = ready
+                .review_until
+                .checked_sub(SignedDuration::from_secs(1))?;
+            let page = unconfirmed_page(LANGUAGE, ready, before);
+            let Some(Action::Apply(second)) = page.options.first().and_then(action) else {
+                return Err("no second attempt".into());
+            };
+            assert_eq!(serde_json::to_value(apply(second))?, first);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_page_of_another_owner_is_refused() -> TestResult {
+        let note: Note = serde_json::from_value(stored("active", false))?;
+        let entries = form(NoteEntry::Accept {
+            note: Box::new(note.clone()),
+        })?;
+        let checked_at = entries.checked_at;
+        for action in [
+            Action::NoteField(Box::new(NoteFieldChoice {
+                owner: "owner".into(),
+                expected: 4,
+                checked_at,
+                writable: true,
+                row: serde_json::from_value(field(json!(null), true))?,
+            })),
+            Action::Note(Box::new(NoteChoice {
+                owner: "owner".into(),
+                expected: 4,
+                checked_at,
+                note,
+                automatic: false,
+                max_chars: 120,
+            })),
+            Action::Form(Box::new(entries.clone())),
+            Action::Check(Box::new(entries)),
+        ] {
+            assert!(belongs(&action, "owner") && !belongs(&action, "other"));
+        }
+        assert!(belongs(&Action::NoteFields, "owner"));
+        Ok(())
     }
 }

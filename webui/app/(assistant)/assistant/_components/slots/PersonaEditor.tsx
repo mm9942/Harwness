@@ -49,12 +49,22 @@ type Review = {
   name_becomes_visible: boolean; unmapped: { document: string; text: string }[]; unmapped_more: boolean;
   confirm: Confirm;
 };
+// The fields are only ever set in the automatic mode.
+type Rule = { mode: string; automatic_fields: string[] };
+type Learning = {
+  status: "learning"; valid_ms: number; writable: boolean; revision: string;
+  // null means that the installed definition decides.
+  chosen: Rule | null; inherited: Rule; enabled: boolean; selectable: string[];
+};
+type LearningReview = {
+  status: "learning_review"; valid_ms: number; previous: Rule; next: Rule; inherits: boolean; confirm: Confirm;
+};
 const plain = [
-  "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable",
+  "invalid", "unchanged", "protected", "conflict", "expired", "uncertain", "unavailable", "learning_unavailable",
 ] as const;
 type Plain = (typeof plain)[number];
 type Answer =
-  | View | History | Review
+  | View | History | Review | Learning | LearningReview
   | { status: "renewed"; valid_ms: number; confirm: Confirm }
   | { status: "applied"; revision: string; receipt: string; replayed: boolean }
   | { status: "exported"; toml: string; digest: string }
@@ -138,7 +148,11 @@ const outcomes: Record<Plain, string> = {
     + "prüfe zuerst den Verlauf.",
   uncertain: "Die Änderung ist nicht bestätigt. Sie kann schon gespeichert sein. Prüfe den Verlauf.",
   unavailable: "Der Server bietet diese Ansicht gerade nicht an, oder dieses Gerät ist kein Eigentümergerät.",
+  learning_unavailable: "Die Lernregel ist auf diesem Server im Moment nicht verfügbar. Das heißt nicht, dass keine "
+    + "gilt.",
 };
+const ruleEnds = "Mit dieser Änderung endet jede bisher erteilte automatische Erlaubnis.";
+const ruleNeeds = "Jedes automatische Feld braucht weiterhin eine eigene Erlaubnis.";
 
 // An unknown word of a newer host is never shown as a known one.
 function word(names: Record<string, string>, value: string): string {
@@ -266,6 +280,13 @@ function readHistoryRow(value: unknown): HistoryRow {
   };
 }
 
+function readRule(value: unknown): Rule {
+  const rule = fields(value);
+  const found: Rule = { mode: filled(rule.mode), automatic_fields: list(rule.automatic_fields, filled) };
+  check((found.mode === "automatic") === (found.automatic_fields.length > 0));
+  return found;
+}
+
 function readConfirm(value: unknown): Confirm {
   const raw = fields(value);
   return { raw, handle: token(raw.handle), kind: filled(fields(raw.change).kind) };
@@ -302,6 +323,23 @@ export function readPersona(data: unknown): Answer | undefined {
         }),
         unmapped_more: flag(answer.unmapped_more), confirm: readConfirm(answer.confirm),
       };
+      case "learning": {
+        const selectable = list(answer.selectable, filled);
+        check(new Set(selectable).size === selectable.length);
+        return {
+          status: "learning", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
+          revision: digits(answer.revision), chosen: maybe(answer.chosen, readRule),
+          inherited: readRule(answer.inherited), enabled: flag(answer.enabled), selectable,
+        };
+      }
+      case "learning_review": {
+        const confirm = readConfirm(answer.confirm);
+        check(confirm.kind === "learning");
+        return {
+          status: "learning_review", valid_ms: count(answer.valid_ms, 90_000), previous: readRule(answer.previous),
+          next: readRule(answer.next), inherits: flag(answer.inherits), confirm,
+        };
+      }
       case "renewed": return {
         status: "renewed", valid_ms: count(answer.valid_ms, 90_000), confirm: readConfirm(answer.confirm),
       };
@@ -415,6 +453,32 @@ function ReviewFacts({ review }: { review: Review }) {
       </article>)}
     </>}
     {review.unmapped_more && <p>Weiterer Text wird nicht übernommen.</p>}
+  </>;
+}
+
+function ruleText(rule: Rule): string {
+  switch (rule.mode) {
+    case "off": return "Aus";
+    case "proposals": return "Vorschläge, jede Änderung wartet auf dich";
+    case "automatic": {
+      const names = rule.automatic_fields.map(field => word(fieldNames, field));
+      return `Automatisch für: ${names.join(", ")}`;
+    }
+    default: return unsupported;
+  }
+}
+
+/** The rule before and after, with what ends in any case. */
+function LearningFacts({ review }: { review: LearningReview }) {
+  return <>
+    <dl className="assistant-facts">
+      <div><dt>Lernregel</dt>
+        <dd>Vorher: {ruleText(review.previous)}</dd>
+        <dd>Danach: {ruleText(review.next)}</dd></div>
+    </dl>
+    {review.inherits && <p>Die Definition entscheidet wieder.</p>}
+    <p>{ruleEnds}</p>
+    {review.next.mode === "automatic" && <p>{ruleNeeds}</p>}
   </>;
 }
 
@@ -566,6 +630,40 @@ const forms: Record<Value["kind"], (props: FormProps) => JSX.Element> = {
   text: TextForm, labels: ListForm, age: AgeForm, initiative: ChoiceForm, anniversary: ChoiceForm,
 };
 
+/** Only leads to the preview. The server checks the choice again. */
+function LearningForm({ shown, disabled, onCheck }: {
+  shown: Learning; disabled: boolean; onCheck: (change: Fields) => void;
+}) {
+  const { chosen, enabled, selectable } = shown;
+  const [mode, setMode] = useState(chosen?.mode ?? "definition");
+  const [picked, setPicked] = useState<string[]>(chosen?.automatic_fields ?? []);
+  const automatic = selectable.filter(field => picked.includes(field));
+  const modes: [string, string][] = [["definition", "Der Definition folgen"], ["off", "Aus"]];
+  if (enabled) modes.push(["proposals", "Vorschläge, jede Änderung wartet auf dich"]);
+  if (enabled && selectable.length) modes.push(["automatic", "Automatisch für ausgewählte Felder"]);
+  const ready = modes.some(([value]) => value === mode) && (mode !== "automatic" || automatic.length > 0);
+  return <>
+    <fieldset disabled={disabled}>
+      <legend>Lernregel wählen</legend>
+      {modes.map(([value, name]) => <label key={value}>
+        <input type="radio" checked={mode === value} onChange={() => setMode(value)} />{name}</label>)}
+    </fieldset>
+    {mode === "automatic" && enabled && selectable.length > 0 && <fieldset disabled={disabled}>
+      <legend>Automatische Felder</legend>
+      {selectable.map(field => <label key={field}>
+        <input type="checkbox" checked={picked.includes(field)} onChange={event => {
+          const on = event.currentTarget.checked;
+          setPicked(old => on ? [...old, field] : old.filter(item => item !== field));
+        }} />{word(fieldNames, field)}</label>)}
+    </fieldset>}
+    <p>{ruleEnds}</p>
+    <button className="primary" disabled={disabled || !ready} onClick={() => onCheck({
+      kind: "learning",
+      choice: mode === "definition" ? null : { mode, automatic_fields: mode === "automatic" ? automatic : [] },
+    })}>Vorschau</button>
+  </>;
+}
+
 const importNames = ["identity", "personality", "user"] as const;
 type ImportName = "toml" | (typeof importNames)[number];
 type Chosen = { file: File; text?: string };
@@ -657,8 +755,10 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [open, setOpen] = useState<string>();
   const [importing, setImporting] = useState(false);
-  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review }>();
-  if (answer?.status === "review" && reviewed?.data !== data) setReviewed({ data, review: answer });
+  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review | LearningReview }>();
+  if ((answer?.status === "review" || answer?.status === "learning_review") && reviewed?.data !== data) {
+    setReviewed({ data, review: answer });
+  }
   const inTime = useFresh(reviewed?.data, reviewed?.review.valid_ms);
   // These belong to exactly one answer and end with it.
   const [closed, setClosed] = useState<unknown>();
@@ -700,6 +800,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
 
   const reload = <button disabled={disabled} onClick={show}>Neu laden</button>;
   const older = <button disabled={disabled} onClick={() => history(null)}>Verlauf</button>;
+  const rule = <button disabled={disabled} onClick={() => send({ op: "learning" })}>Lernregel</button>;
 
   if (data === undefined) return <>
     <p>Lege fest, wer deine UIA ist und wie sie mit dir umgeht.</p>
@@ -805,7 +906,7 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         <code>harw uia persona --device &lt;Geräte-ID&gt; --instance &lt;Instanz&gt; remote-edit --access edit</code>
       </>}
       <div className="assistant-bar">
-        {older}
+        {rule}{older}
         {shown.writable && <button disabled={disabled} onClick={() => setImporting(true)}>Import</button>}
         <button disabled={disabled} onClick={() => send({ op: "export" })}>Export</button>
         {reload}
@@ -816,12 +917,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const behind = () => view ? current(view) : <div className="assistant-bar">{reload}</div>;
 
   /** The code form belongs to the facts of the preview above it. */
-  function confirmation(review: Review, confirm: Confirm) {
-    const allowed = !review.name_becomes_visible || agreed === data;
+  function confirmation(review: Review | LearningReview, confirm: Confirm) {
+    const named = review.status === "review" && review.name_becomes_visible;
+    const allowed = !named || agreed === data;
     return <div role="group" aria-label="Änderung bestätigen">
       <h4>Vorschau</h4>
-      <ReviewFacts review={review} />
-      {review.name_becomes_visible && <>
+      {review.status === "review" ? <ReviewFacts review={review} /> : <LearningFacts review={review} />}
+      {named && <>
         <p>Alle, die diese UIA sehen können, sehen dann den neuen Namen.</p>
         <label className="assistant-recovery"><input type="checkbox" checked={agreed === data} disabled={disabled}
           onChange={event => setAgreed(event.currentTarget.checked ? data : undefined)} />
@@ -835,6 +937,26 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           send({ op: "apply", confirm: confirm.raw }, code);
         }} />
     </div>;
+  }
+
+  function learning(shown: Learning) {
+    const { chosen, inherited, enabled, selectable } = shown;
+    return <>
+      <h4>Lernregel</h4>
+      <dl className="assistant-facts">
+        <div><dt>Es gilt</dt><dd>{ruleText(chosen ?? inherited)}</dd>
+          <dd>{chosen ? "Du hast diese Regel gewählt." : "Diese Regel folgt der installierten Definition."}</dd></div>
+        <div><dt>Regel der installierten Definition</dt><dd>{ruleText(inherited)}</dd></div>
+      </dl>
+      {!enabled ? <p>Die installierte Definition verbietet das Lernen. Keine Wahl ändert das.</p>
+        : <p>{selectable.length ? ruleNeeds : "Hier kann kein Feld automatisch lernen."}</p>}
+      {shown.writable ? <LearningForm key={shown.revision} shown={shown} disabled={disabled}
+        onCheck={change => preview(shown.revision, change)} /> : <p>Dieses Gerät darf hier nur lesen.</p>}
+      <div className="assistant-bar">
+        <button disabled={disabled} onClick={() => setClosed(data)}>Zurück</button>
+        {older}
+      </div>
+    </>;
   }
 
   function body(shown: Answer): ReactNode {
@@ -866,7 +988,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           <button disabled={disabled} onClick={show}>Aktueller Stand</button>
         </div>
       </>;
-      case "review": return !fresh ? <>
+      case "learning": return learning(shown);
+      case "review": case "learning_review": return !fresh ? <>
         <p role="status">Die Vorschau ist abgelaufen. Es wurde nichts gespeichert.</p>
         {behind()}
       </> : <>

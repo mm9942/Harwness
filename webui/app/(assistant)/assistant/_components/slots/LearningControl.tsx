@@ -8,8 +8,9 @@ import type { Slot, SlotProps } from "./slot";
 // pause it. Every change is previewed first. One that only takes something
 // away is confirmed here, every other one with a code of the enrolled device.
 // A change without an answer is only sent again when the user asks for it, and
-// then unchanged. A permission is never widened here. A lesson is only shared
-// after a review of its exact text and of every assistant that may read it.
+// then unchanged. A permission for learned values is never widened here. A lesson is only shared
+// after a review of its exact text and of every assistant that may read it. The
+// only automatic mode that starts here is the bounded one of a note field.
 
 type Place = { field: string; scope: string };
 type Evidence = { source: string; observed_at: string | null; message: string | null };
@@ -33,6 +34,16 @@ type Note = {
   project: string | null; confidence: string | null; observed_at: string | null; valid_until: string | null;
   expired: boolean; sensitivity: string; for_model: boolean; state: string; shareable: boolean;
 };
+type NoteMode = { remaining: number; expires_at: string; for_model: boolean; sensitivity: string };
+type NoteField = {
+  field: string; built_in: boolean; subject: string; max_chars: number; max_entries: number; used: number;
+  max_days: number | null; sensitivity: string; proposals: boolean; automatic_allowed: boolean;
+  automatic: NoteMode | null;
+};
+type NoteChange =
+  | { kind: "accept" | "reject" | "remove" }
+  | { kind: "add"; field: string; replaces: boolean }
+  | { kind: "automatic" | "stop_automatic"; field: string };
 type Destination = { space: string; until: string | null; readers: string[]; reader_count: number };
 type Reader = { instance: string; state: string; provider: string | null; model: string | null };
 type Copy = {
@@ -63,8 +74,14 @@ type ShareReview = {
   status: "share_review"; valid_ms: number; change: Change; narrows: boolean; space: string; text: string | null;
   readers: Reader[]; until: string | null; sources: string[]; replaces: boolean; duplicate: boolean; confirm: Confirm;
 };
+type NoteReview = {
+  status: "note_review"; valid_ms: number; change: NoteChange; narrows: boolean; effect: string; note: Note | null;
+  replaces: Note | null; mode: NoteMode | null; confirm: Confirm;
+};
 type Notes = {
-  status: "notes"; valid_ms: number; writable: boolean; generation: string; rows: Note[]; next: number | null;
+  status: "notes"; valid_ms: number; writable: boolean; generation: string; checked_at: string; rows: Note[];
+  // null means unknown, and then nothing can be changed here.
+  fields: NoteField[] | null; automatic: string[] | null; next: number | null;
 };
 type Sharing = {
   status: "sharing"; valid_ms: number; writable: boolean; generation: string; destinations: Destination[];
@@ -76,16 +93,25 @@ const plain = [
 ] as const;
 type Plain = (typeof plain)[number];
 type Answer =
-  | View | Review | ShareReview | Notes | Sharing
+  | View | Review | ShareReview | NoteReview | Notes | Sharing
   | { status: "activity"; valid_ms: number; generation: string; rows: Check[]; next: number | null }
   | { status: "renewed"; valid_ms: number; confirm: Confirm }
   | { status: "applied"; receipt: string; replayed: boolean }
   | { status: "shared"; withdrawn: boolean; receipt: string; replayed: boolean }
-  | { status: "refused"; reason: string }
+  | { status: "refused" | "note_refused"; reason: string }
   | { status: Plain };
 
 /** One field and scope with everything the server has told about it. */
 type Entry = { slot: Place; field?: Field; row?: Row; preference?: Preference };
+
+/** Entries for one note change. They stay in this view until the change is applied. */
+type Draft = {
+  kind: "accept" | "add" | "automatic"; field: string; max_chars: number;
+  // The note that is accepted or replaced.
+  note: Note | null; text: string; reason: string; budget: string; days: string;
+  // null keeps the stored value or uses the one of the field.
+  for_model: boolean | null; sensitivity: string | null;
+};
 
 // Offered steps to a narrower permission. The server decides again.
 const CHECKS = [1, 2, 4, 8, 16, 32];
@@ -141,6 +167,39 @@ const readerStates: Record<string, string> = {
   model_changed: "Assistent nutzt ein anderes Modell",
 };
 const NOTE_CHARS = 400;
+const REASON_CHARS = 200;
+const MODE_NOTES = 64;
+const MODE_DAYS = 90;
+const noteSubjects: Record<string, string> = {
+  assistant: "über die UIA", user: "über dich", interaction: "über die Zusammenarbeit",
+};
+// None of these claims that the model reads a note.
+const noteEffects: Record<string, string> = {
+  removed: "Die Notiz wird entfernt und wirkt nicht mehr.",
+  owner_only: "Das Modell erhält diese Notiz nicht.",
+  unclassified: "Diese Notiz ist für das Modell gedacht, aber nicht als normal eingestuft. Deshalb erhält das Modell "
+    + "sie nicht.",
+  project: "Diese Notiz gehört zu einem Projekt. Deshalb erhält das Modell sie nicht.",
+  when_disclosed: "Das Modell darf diese Notiz lesen, wenn auch ihr Feld freigegeben ist.",
+};
+const noteRefusals: Record<string, string> = {
+  unknown_note: "Diese Notiz gibt es nicht mehr, oder sie wartet nicht mehr auf dich.",
+  unknown_field: "Dieses Notizfeld gibt es nicht.",
+  text: "Der Text oder die Begründung ist leer, zu lang oder keine einfache Zeile.",
+  screened: "Der Text sieht nach privaten Zugangsdaten oder nach einer Anweisung aus.",
+  terms: "Bereich, Zeit oder Sensibilität passen nicht zu diesem Feld.",
+  no_room: "In diesem Feld ist kein Platz für eine weitere Notiz. Entferne oder ersetze zuerst eine.",
+  source_excluded: "Das Gespräch oder eine Nachricht hinter dieser Notiz ist ausgenommen, oder der Zustand ist "
+    + "unbekannt.",
+  not_permitted: "Die Lernregel dieser UIA erlaubt das nicht. Du kannst die Regel unter „Identität und "
+    + "Persönlichkeit“ prüfen.",
+  outside_time: "Die Notiz ist abgelaufen, oder das Ende passt nicht.",
+  not_supported: "Dieses Feld kann keine Notizen automatisch übernehmen.",
+  owner_set: "Du hast dieses Feld selbst festgelegt.", pinned: "Das Feld ist angeheftet.",
+  paused: "Das Lernen ist pausiert.",
+};
+const automaticRule = "Als Beleg zählen nur deine eigenen Nachrichten, nie Ergebnisse von Arbeit. Jede solche Notiz ist "
+  + "eine Vermutung mit niedriger Sicherheit und wird als automatisch markiert. Du kannst sie prüfen oder entfernen.";
 const causes: Record<string, string> = {
   rejected: "der Vorschlag wurde abgelehnt", inconclusive: "kein eindeutiges Ergebnis",
   model_declined: "das Modell hat es nicht bestätigt", model_unavailable: "das Modell war nicht verfügbar",
@@ -223,6 +282,10 @@ function token(value: unknown): string {
 function maybe<T>(value: unknown, read: (item: unknown) => T): T | null {
   return value === null ? null : read(value);
 }
+// A member that a change leaves out does not arrive at all.
+function given<T>(value: unknown, read: (item: unknown) => T): T | null {
+  return value === undefined ? null : maybe(value, read);
+}
 function list<T>(value: unknown, read: (item: unknown) => T): T[] {
   check(Array.isArray(value) && value.length <= 256);
   return value.map(read);
@@ -297,6 +360,38 @@ function readNote(value: unknown): Note {
   };
   check(found.sources.length > 0 && !(found.expired && (found.valid_until === null || found.shareable)));
   return found;
+}
+
+function readNoteMode(value: unknown): NoteMode {
+  const mode = fields(value);
+  return {
+    remaining: count(mode.remaining, MODE_NOTES), expires_at: date(mode.expires_at), for_model: flag(mode.for_model),
+    sensitivity: filled(mode.sensitivity),
+  };
+}
+
+function readNoteField(value: unknown): NoteField {
+  const row = fields(value);
+  return {
+    field: filled(row.field), built_in: flag(row.built_in), subject: filled(row.subject),
+    max_chars: count(row.max_chars, 65_535), max_entries: count(row.max_entries, 255), used: count(row.used, 65_535),
+    max_days: maybe(row.max_days, days => count(days, 65_535)), sensitivity: filled(row.sensitivity),
+    proposals: flag(row.proposals), automatic_allowed: flag(row.automatic_allowed),
+    automatic: maybe(row.automatic, readNoteMode),
+  };
+}
+
+function readNoteChange(value: unknown): NoteChange {
+  const outer = fields(value);
+  check(outer.kind === "note");
+  const change = fields(outer.change);
+  const { kind } = change;
+  switch (kind) {
+    case "accept": case "reject": case "remove": return { kind };
+    case "add": return { kind, field: filled(change.field), replaces: given(change.replaces, filled) !== null };
+    case "automatic": case "stop_automatic": return { kind, field: filled(change.field) };
+    default: throw Error();
+  }
 }
 
 function readDestination(value: unknown): Destination {
@@ -409,13 +504,38 @@ export function readLearning(data: unknown): Answer | undefined {
         check("space" in change && change.space === space);
         return found;
       }
+      case "note_review": {
+        const found: NoteReview = {
+          status: "note_review", valid_ms: count(answer.valid_ms, 90_000), change: readNoteChange(answer.change),
+          narrows: flag(answer.narrows), effect: filled(answer.effect), note: maybe(answer.note, readNote),
+          replaces: maybe(answer.replaces, readNote), mode: maybe(answer.mode, readNoteMode),
+          confirm: readConfirm(answer.confirm),
+        };
+        const { change } = found;
+        check(found.narrows === (found.effect === "removed"));
+        // Nobody confirms a note or a mode that is not shown.
+        switch (change.kind) {
+          case "add":
+            check(found.note !== null && change.replaces === (found.replaces !== null));
+            break;
+          case "automatic": check(found.mode !== null); break;
+          case "stop_automatic": break;
+          default: check(found.note !== null);
+        }
+        return found;
+      }
       case "notes": {
         const found: Notes = {
           status: "notes", valid_ms: count(answer.valid_ms, 90_000), writable: flag(answer.writable),
-          generation: digits(answer.generation), rows: list(answer.rows, readNote),
+          generation: digits(answer.generation), checked_at: date(answer.checked_at),
+          rows: list(answer.rows, readNote), fields: maybe(answer.fields, rows => list(rows, readNoteField)),
+          automatic: maybe(answer.automatic_notes, ids => list(ids, filled)),
           next: maybe(answer.next, value => count(value, 65_535)),
         };
         check(new Set(found.rows.map(row => row.id)).size === found.rows.length);
+        // Both come from one answer and are known or unknown together.
+        check((found.fields === null) === (found.automatic === null));
+        if (found.fields) check(new Set(found.fields.map(row => row.field)).size === found.fields.length);
         return found;
       }
       case "sharing": {
@@ -438,6 +558,7 @@ export function readLearning(data: unknown): Answer | undefined {
         status: "applied", receipt: filled(answer.receipt), replayed: flag(answer.replayed),
       };
       case "refused": return { status: "refused", reason: filled(answer.reason) };
+      case "note_refused": return { status: "note_refused", reason: filled(answer.reason) };
       default: return undefined;
     }
   } catch {
@@ -633,11 +754,181 @@ function WriteEnd({ until }: { until: string | null }) {
     : <>Diese UIA darf dort schreiben bis: <Time value={until} /></>;
 }
 
+/** A field that the owner added keeps its own name. */
+function NoteFieldName({ field }: { field: string }) {
+  return Object.hasOwn(noteFields, field) ? word(noteFields, field) : <bdi>{field}</bdi>;
+}
+
+/** Who can get a stored note, by the same rule as on the server. A review names the effect of the server itself. */
+function reach(note: Note): string {
+  return !note.for_model ? "owner_only" : note.sensitivity !== "normal" ? "unclassified"
+    : note.project !== null ? "project" : "when_disclosed";
+}
+
+function NoteEffect({ effect }: { effect: string }) {
+  return <p>{word(noteEffects, effect)}
+    {effect === "when_disclosed" && " Ob ihr Feld freigegeben ist, wird hier nicht angezeigt."}</p>;
+}
+
+function ModeFacts({ mode }: { mode: NoteMode }) {
+  return <>
+    <p>Notizen, bis der Modus endet: {mode.remaining}</p>
+    <p>Der Modus endet spätestens: <Time value={mode.expires_at} /></p>
+    <p>Gedacht für: {mode.for_model ? "das Modell" : "nur dich"}</p>
+    <p>Sensibilität: {word(sensitivities, mode.sensitivity)}</p>
+  </>;
+}
+
+/** What a note change does, exactly as the server has previewed it. */
+function NoteReviewFacts({ review }: { review: NoteReview }) {
+  const { change, effect, note, replaces, mode } = review;
+  const names: Record<NoteChange["kind"], string> = {
+    accept: "Diese Notiz annehmen oder ändern, wer sie lesen darf", reject: "Diese Notiz ablehnen",
+    remove: "Diese Notiz entfernen", add: replaces ? "Diese Notiz ersetzen" : "Notiz hinzufügen",
+    automatic: "Automatischen Modus einschalten", stop_automatic: "Automatischen Modus beenden",
+  };
+  return <>
+    <h5>{names[change.kind]}{"field" in change && <>{" · "}<NoteFieldName field={change.field} /></>}</h5>
+    {change.kind === "stop_automatic" ? <p>Der Modus endet. Bereits übernommene Notizen bleiben.</p> : <>
+      {change.kind === "automatic" && <p>Für jede Notiz, die übernommen wird:</p>}
+      <NoteEffect effect={effect} />
+    </>}
+    {note && <article><NoteFacts note={note} /></article>}
+    {replaces && <>
+      <p>Diese Notiz wird ersetzt und entfernt:</p>
+      <article><NoteFacts note={replaces} /></article>
+    </>}
+    {mode && <><ModeFacts mode={mode} /><p>{automaticRule}</p></>}
+    <p>Eine Notiz gibt nie eine Berechtigung, ein Werkzeug oder ein Budget.</p>
+  </>;
+}
+
+/** The limits of a field and its automatic mode. */
+function NoteFieldFacts({ row }: { row: NoteField }) {
+  return <>
+    <h5><NoteFieldName field={row.field} />{!row.built_in && " · dein eigenes Feld"}
+      {" · "}{word(noteSubjects, row.subject)}</h5>
+    <p>{row.used} von {row.max_entries} Notizen, je höchstens {row.max_chars} Zeichen</p>
+    <p>{row.max_days === null ? "Notizen dieses Feldes haben kein festes Ende."
+      : `Längste Dauer einer Notiz in Tagen: ${row.max_days}`}</p>
+    <p>Sensibilität: {word(sensitivities, row.sensitivity)}</p>
+    <p>{row.proposals ? "Die UIA darf für dieses Feld Notizen vorschlagen."
+      : "Die UIA schlägt für dieses Feld keine Notizen vor."}</p>
+    <p>Automatischer Modus: {row.automatic === null
+      ? row.automatic_allowed ? "aus" : "aus und im Moment nicht möglich"
+      : row.automatic_allowed ? "ein" : "ruht im Moment. Zurzeit wird keine Notiz übernommen."}</p>
+    {row.automatic && <ModeFacts mode={row.automatic} />}
+  </>;
+}
+
+function within(text: string, max: number): number | undefined {
+  const number = /^\d{1,3}$/.test(text) ? Number(text) : 0;
+  return number >= 1 && number <= max ? number : undefined;
+}
+function line(text: string, max: number): string | undefined {
+  const found = text.trim();
+  return found !== "" && [...found].length <= max ? found : undefined;
+}
+
+/** The change that these entries ask for. The end counts from the time of the server. */
+function noteRequest(draft: Draft, checkedAt: string): Fields | undefined {
+  const { kind, field, note, for_model, sensitivity } = draft;
+  // The model never gets a sensitive note.
+  if (for_model && sensitivity === "sensitive") return undefined;
+  const classified = sensitivity === null ? {} : { sensitivity };
+  switch (kind) {
+    case "accept": return note
+      ? { kind, note: note.id, ...(for_model === null ? {} : { for_model }), ...classified } : undefined;
+    case "add": {
+      const text = line(draft.text, Math.min(draft.max_chars, NOTE_CHARS));
+      const reason = line(draft.reason, REASON_CHARS);
+      return text !== undefined && reason !== undefined ? {
+        kind, field, text, reason, for_model: for_model === true, ...classified, ...(note ? { replaces: note.id } : {}),
+      } : undefined;
+    }
+    case "automatic": {
+      const budget = within(draft.budget, MODE_NOTES);
+      const days = within(draft.days, MODE_DAYS);
+      return budget !== undefined && days !== undefined ? {
+        kind, field, budget, for_model: for_model === true, ...classified,
+        expires_at: new Date(Date.parse(checkedAt) + days * 86_400_000).toISOString(),
+      } : undefined;
+    }
+  }
+}
+
+/** Local entries for one note change. Nothing is sent before the preview. */
+function NoteForm({ draft, disabled, ready, onChange, onCheck, onDrop }: {
+  draft: Draft; disabled: boolean; ready: boolean; onChange: (draft: Draft) => void; onCheck: () => void;
+  onDrop: () => void;
+}) {
+  const { kind, note, for_model, sensitivity } = draft;
+  const stored = kind === "accept";
+  const title = stored ? note?.state === "proposed" ? "Diese Notiz annehmen" : "Ändern, wer die Notiz lesen darf"
+    : kind === "automatic" ? "Automatischen Modus einschalten" : note ? "Diese Notiz ersetzen" : "Notiz hinzufügen";
+  const kept = stored ? "wie gespeichert" : "wie beim Feld festgelegt";
+  return <div role="group" aria-label={title}>
+    <h5>{title}{" · "}<NoteFieldName field={draft.field} /></h5>
+    {note && <blockquote><bdi>{note.text}</bdi></blockquote>}
+    {kind === "add" && <>
+      {note && <p>Die bisherige Notiz wird ersetzt und entfernt.</p>}
+      <label>Text
+        <input type="text" autoComplete="off" value={draft.text} disabled={disabled}
+          onChange={event => onChange({ ...draft, text: event.currentTarget.value })} />
+      </label>
+      <p>Eine Zeile mit höchstens {Math.min(draft.max_chars, NOTE_CHARS)} Zeichen</p>
+      <label>Begründung
+        <input type="text" autoComplete="off" value={draft.reason} disabled={disabled}
+          onChange={event => onChange({ ...draft, reason: event.currentTarget.value })} />
+      </label>
+      <p>Eine Zeile mit höchstens {REASON_CHARS} Zeichen</p>
+      <p>Deine eigene Eingabe gilt für die ganze UIA und nicht nur für ein Projekt oder einen Bereich.</p>
+    </>}
+    {kind === "automatic" && <>
+      <label>Anzahl der Notizen, 1 bis {MODE_NOTES}
+        <input type="text" inputMode="numeric" autoComplete="off" value={draft.budget} disabled={disabled}
+          onChange={event => onChange({ ...draft, budget: event.currentTarget.value })} />
+      </label>
+      <label>Anzahl der Tage, 1 bis {MODE_DAYS}
+        <input type="text" inputMode="numeric" autoComplete="off" value={draft.days} disabled={disabled}
+          onChange={event => onChange({ ...draft, days: event.currentTarget.value })} />
+      </label>
+      <p>{automaticRule}</p>
+    </>}
+    <label>Gedacht für
+      <select value={for_model === null ? "" : for_model ? "model" : "owner"} disabled={disabled} onChange={event => {
+        const { value } = event.currentTarget;
+        const chosen = value === "" ? null : value === "model";
+        onChange({
+          ...draft, for_model: chosen, sensitivity: chosen && sensitivity === "sensitive" ? null : sensitivity,
+        });
+      }}>
+        {stored && <option value="">wie gespeichert</option>}
+        <option value="owner">nur dich</option>
+        <option value="model">das Modell</option>
+      </select>
+    </label>
+    <label>Sensibilität
+      <select value={sensitivity ?? ""} disabled={disabled} onChange={event => {
+        const value = event.currentTarget.value || null;
+        onChange({ ...draft, sensitivity: value, for_model: value === "sensitive" ? false : for_model });
+      }}>
+        <option value="">{kept}</option>
+        <option value="normal">{sensitivities.normal}</option>
+        {kind !== "automatic" && <option value="sensitive">{sensitivities.sensitive}</option>}
+      </select>
+    </label>
+    <div className="assistant-bar">
+      <button className="primary" disabled={disabled || !ready} onClick={onCheck}>Vorschau</button>
+      <button disabled={disabled} onClick={onDrop}>Verwerfen</button>
+    </div>
+  </div>;
+}
+
 /** Nothing unknown gets a friendlier name, and a guess is shown as one. */
 function NoteFacts({ note }: { note: Note }) {
   return <>
-    {/* A field that the owner added keeps its own name. */}
-    <h5>{Object.hasOwn(noteFields, note.field) ? noteFields[note.field] : <bdi>{note.field}</bdi>}
+    <h5><NoteFieldName field={note.field} />
       {" · "}{word(scopes, note.scope)}</h5>
     <blockquote><bdi>{note.text}</bdi></blockquote>
     <p>{word(assertions, note.assertion)} · {word(noteStates, note.state)}</p>
@@ -649,8 +940,6 @@ function NoteFacts({ note }: { note: Note }) {
     <p>Festgehalten: {note.observed_at === null ? untimed : <Time value={note.observed_at} />}</p>
     <p>{note.valid_until === null ? "Kein bekanntes Ende"
       : <>{note.expired ? "Abgelaufen" : "Gilt bis"}: <Time value={note.valid_until} /></>}</p>
-    <p>{note.for_model ? "Das Modell darf diese Notiz lesen, wenn auch ihr Feld freigegeben ist."
-      : "Das Modell erhält diese Notiz nicht."}</p>
   </>;
 }
 
@@ -794,8 +1083,9 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [kept, setKept] = useState<{ data: unknown; view: View }>();
   if (answer?.status === "view" && kept?.data !== data) setKept({ data, view: answer });
   const view = answer?.status === "view" ? answer : kept?.view;
-  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review | ShareReview }>();
-  if ((answer?.status === "review" || answer?.status === "share_review") && reviewed?.data !== data) {
+  const [reviewed, setReviewed] = useState<{ data: unknown; review: Review | ShareReview | NoteReview }>();
+  if ((answer?.status === "review" || answer?.status === "share_review" || answer?.status === "note_review")
+    && reviewed?.data !== data) {
     setReviewed({ data, review: answer });
   }
   const inTime = useFresh(reviewed?.data, reviewed?.review.valid_ms);
@@ -812,6 +1102,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const [excluding, setExcluding] = useState(false);
   // The lesson for which a shared space is chosen, as the owner has seen it.
   const [picked, setPicked] = useState<{ generation: string; note: Note; text: string }>();
+  // The entries survive a refusal, a conflict and a lost answer.
+  const [draft, setDraft] = useState<Draft>();
+  const [settled, setSettled] = useState<unknown>();
+  if (answer?.status === "applied" && settled !== data) {
+    setSettled(data);
+    if (reviewed?.review.status === "note_review" && reviewed.review.change.kind === draft?.kind) setDraft(undefined);
+  }
   const disabled = busy || session.pending;
   const messages = state.history?.messages;
 
@@ -895,8 +1192,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           </dl>
         </section>;
       })}
-      <p>Eine neue Freigabe zum Lernen kann kein Gerät erteilen. Das geht nur auf dem Server. Dort zuerst die Vorschau
-        prüfen:</p>
+      <p>Eine neue Freigabe für gelernte Werte kann kein Gerät erteilen. Das geht nur auf dem Server. Dort zuerst die
+        Vorschau prüfen:</p>
       <code>harw uia persona --device &lt;Geräte-ID&gt; --instance &lt;Instanz&gt; learning configure --field
         &lt;Feld&gt; --scope &lt;Bereich&gt; --learning-mode propose --allow-remote-review</code>
       <div className="assistant-bar">
@@ -911,11 +1208,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const behind = () => view ? current(view) : <div className="assistant-bar">{reload}</div>;
 
   /** The button or code form belongs to the facts of the preview above it. */
-  function confirmation(review: Review | ShareReview, confirm: Confirm) {
+  function confirmation(review: Review | ShareReview | NoteReview, confirm: Confirm) {
     const shares = review.status === "share_review";
     return <div role="group" aria-label="Änderung bestätigen">
       <h4>Vorschau</h4>
-      {shares ? <ShareFacts review={review} /> : <ReviewFacts review={review} view={view} />}
+      {shares ? <ShareFacts review={review} />
+        : review.status === "note_review" ? <NoteReviewFacts review={review} />
+          : <ReviewFacts review={review} view={view} />}
       {review.narrows ? <button className="primary" disabled={disabled} onClick={() => apply(confirm)}>
         {shares ? "Zurücknehmen" : "Anwenden"}</button>
         : <>
@@ -929,20 +1228,77 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
 
   function notes(shown: Notes) {
     const { generation, next } = shown;
+    const changeable = shown.writable && shown.fields !== null;
+    const ask = (change: Fields) => preview(generation, { kind: "note", change });
+    const limit = (field: string) => shown.fields?.find(row => row.field === field)?.max_chars ?? NOTE_CHARS;
+    function begin(kind: Draft["kind"], field: string, note: Note | null) {
+      setDraft({
+        kind, field, note, max_chars: limit(field), text: kind === "add" && note ? note.text : "", reason: "",
+        budget: "8", days: "30", for_model: kind === "accept" ? null : false, sensitivity: null,
+      });
+    }
+    function form() {
+      if (!draft || !changeable) return null;
+      const change = noteRequest(draft, shown.checked_at);
+      return <NoteForm draft={draft} disabled={disabled} ready={change !== undefined} onChange={setDraft}
+        onCheck={() => { if (change) ask(change); }} onDrop={() => setDraft(undefined)} />;
+    }
+    function actions(note: Note) {
+      const automatic = shown.automatic?.includes(note.id) === true;
+      return <>
+        {note.state === "proposed" && <>
+          {!note.expired && <button disabled={disabled} onClick={() => begin("accept", note.field, note)}>
+            Annehmen</button>}
+          <button disabled={disabled} onClick={() => ask({ kind: "reject", note: note.id })}>Ablehnen</button>
+        </>}
+        {note.state === "active" && <>
+          {!note.expired && <button disabled={disabled} onClick={() => begin("accept", note.field, note)}>
+            {automatic ? "Prüfen und behalten" : "Ändern, wer sie lesen darf"}</button>}
+          <button disabled={disabled} onClick={() => begin("add", note.field, note)}>Ersetzen</button>
+          <button disabled={disabled} onClick={() => ask({ kind: "remove", note: note.id })}>Entfernen</button>
+        </>}
+      </>;
+    }
+    // The form stands next to what it changes, or on top if that is not on this page.
+    const noteHere = draft?.note && shown.rows.some(row => row.id === draft.note?.id);
+    const fieldHere = draft && !draft.note && shown.fields?.some(row => row.field === draft.field);
     return <>
       <h4>Kurze Notizen</h4>
       <p>Notizen sind Informationen und geben nie eine Berechtigung. Nur eine bestätigte, gültige Lehre ohne Projekt und
         ohne sensiblen Inhalt lässt sich teilen.</p>
+      {shown.fields === null && <p role="status">Änderungen an Notizen sind auf diesem Server im Moment nicht verfügbar.
+        Es ist auch unbekannt, welche Notizen automatisch übernommen wurden.</p>}
+      {!shown.writable && <p>Dieses Gerät darf hier nur lesen.</p>}
+      {draft && !noteHere && !fieldHere && form()}
       {!shown.rows.length && <p>Es gibt keine Notizen.</p>}
       {shown.rows.map(note => <article key={note.id}>
         <NoteFacts note={note} />
-        {shown.writable && note.shareable && <div className="assistant-bar">
-          <button disabled={disabled} onClick={() => {
+        {shown.automatic?.includes(note.id) && <p>Automatisch übernommen. Du hast sie nicht geprüft.</p>}
+        <NoteEffect effect={reach(note)} />
+        {(changeable || (shown.writable && note.shareable)) && <div className="assistant-bar">
+          {changeable && actions(note)}
+          {shown.writable && note.shareable && <button disabled={disabled} onClick={() => {
             setPicked({ generation, note, text: note.text });
             send({ op: "sharing" });
-          }}>Diese Lehre teilen</button>
+          }}>Diese Lehre teilen</button>}
         </div>}
+        {draft?.note?.id === note.id && form()}
       </article>)}
+      {shown.fields !== null && <section aria-label="Notizfelder">
+        <h4>Notizfelder</h4>
+        <p>Ohne automatischen Modus wartet jede vorgeschlagene Notiz auf dich.</p>
+        {shown.fields.map(row => <article key={row.field}>
+          <NoteFieldFacts row={row} />
+          {changeable && <div className="assistant-bar">
+            <button disabled={disabled} onClick={() => begin("add", row.field, null)}>Notiz hinzufügen</button>
+            {row.automatic_allowed && <button disabled={disabled} onClick={() => begin("automatic", row.field, null)}>
+              {row.automatic ? "Automatischen Modus neu wählen" : "Automatischen Modus einschalten"}</button>}
+            {row.automatic && <button disabled={disabled}
+              onClick={() => ask({ kind: "stop_automatic", field: row.field })}>Automatischen Modus beenden</button>}
+          </div>}
+          {draft && !draft.note && draft.field === row.field && form()}
+        </article>)}
+      </section>}
       <div className="assistant-bar">
         {next !== null && <button disabled={disabled}
           onClick={() => send({ op: "notes", from: { offset: next, expected: generation } })}>Weitere Notizen</button>}
@@ -1047,13 +1403,15 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       }
       case "notes": return notes(shown);
       case "sharing": return picked ? destinations(shown, picked) : copies(shown);
-      case "review": case "share_review": return !fresh ? <>
+      case "review": case "share_review": case "note_review": return !fresh ? <>
         <p role="status">Die Vorschau ist abgelaufen. Prüfe den aktuellen Stand und beginne von vorn.</p>
         {behind()}
       </> : <>
         {confirmation(shown, shown.confirm)}
         <div className="assistant-bar">
-          <button disabled={disabled} onClick={() => setClosed(data)}>Zurück</button>
+          {/* The entries belong to the notes, which are read again. */}
+          <button disabled={disabled}
+            onClick={() => shown.status === "note_review" ? showNotes() : setClosed(data)}>Zurück</button>
         </div>
       </>;
       case "renewed": return fresh && reviewed?.review.confirm.handle === shown.confirm.handle ? <>
@@ -1067,7 +1425,11 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       case "applied": return <>
         <p role="status">{shown.replayed ? "Diese Änderung war bereits angewendet." : "Die Änderung ist angewendet."}</p>
         <p>Beleg <code>{shown.receipt}</code></p>
-        <div className="assistant-bar">{reload}</div>
+        <div className="assistant-bar">
+          {reviewed?.review.status === "note_review" && <button disabled={disabled} onClick={showNotes}>
+            Kurze Notizen</button>}
+          {reload}
+        </div>
       </>;
       case "shared": return <>
         <p role="status">{shown.replayed ? "Diese Änderung war bereits angewendet."
@@ -1081,6 +1443,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
       case "refused": return <>
         <p role="alert">Der Server hat das abgelehnt. {word(refusals, shown.reason)}</p>
         {behind()}
+      </>;
+      case "note_refused": return <>
+        <p role="alert">Der Server hat das abgelehnt. {word(noteRefusals, shown.reason)}</p>
+        <div className="assistant-bar">
+          <button disabled={disabled} onClick={showNotes}>Zurück zu den Notizen</button>
+          {reload}
+        </div>
       </>;
       case "uncertain": return unconfirmed(false);
       default: return <>

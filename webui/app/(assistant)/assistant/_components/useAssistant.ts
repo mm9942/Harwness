@@ -85,10 +85,10 @@ const domainReads: Record<string, readonly string[]> = {
   contact: ["inspect", "preview", "topics", "why"],
   // "start" and "settle" may have had an effect.
   defense: ["ask", "checks", "findings", "learning", "open", "preview", "propose", "state"],
-  learning_control: ["activity", "preview", "renew", "show"],
+  learning_control: ["activity", "notes", "preview", "renew", "sharing", "show"],
   memory_profile: ["preview", "show"],
   notices: ["page"],
-  persona_editor: ["export", "history", "preview", "renew", "show"],
+  persona_editor: ["export", "history", "learning", "preview", "renew", "show"],
   policy: ["open", "preview"],
   projects: ["leave", "list", "open"],
   proposals: ["list", "preview", "status"],

@@ -107,4 +107,19 @@
     <string name="uia_persona_editor_learned_checkpoint">Mentions its verified work status</string>
     <string name="uia_persona_editor_learned_evidence">Reports with evidence</string>
     <string name="uia_persona_editor_learned_attempt">Reports each attempt separately</string>
+    <string name="uia_persona_editor_learning">Learning rule</string>
+    <string name="uia_persona_editor_learning_unavailable">The learning rule is not available on this server at the moment. That does not mean that learning is off.</string>
+    <string name="uia_persona_editor_learning_hint">The rule sets how far this UIA may adapt itself. It gives no permission to learn by itself.</string>
+    <string name="uia_persona_editor_learning_follow">As in the installed UIA</string>
+    <string name="uia_persona_editor_learning_off">Off</string>
+    <string name="uia_persona_editor_learning_proposals">Only proposals</string>
+    <string name="uia_persona_editor_learning_automatic">Automatic for chosen fields</string>
+    <string name="uia_persona_editor_learning_fields_choose">Choose at least one field.</string>
+    <string name="uia_persona_editor_learning_current">Your choice: %1$s</string>
+    <string name="uia_persona_editor_learning_installed">Installed UIA: %1$s</string>
+    <string name="uia_persona_editor_learning_disabled">The installed UIA forbids learning. No choice changes that.</string>
+    <string name="uia_persona_editor_learning_inherits">The rule of the installed UIA applies again.</string>
+    <string name="uia_persona_editor_learning_ends">Every automatic permission given before ends with this change, also the automatic mode of note fields. If you still want one, give it again afterwards.</string>
+    <string name="uia_persona_editor_learning_off_ends">With “Off”, the permissions with proposals end as well.</string>
+    <string name="uia_persona_editor_learning_preview">Check this rule</string>
 </resources>

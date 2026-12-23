@@ -15,7 +15,7 @@ use harw_tui::{
             persona_editor::{
                 Action, AgeMode, Confirmed, Draft, ImportForm, Input, Kind, Target, anniversary,
                 document, field, initiative, kind, learned_field, learned_scope, learned_value,
-                origin, refusal, source, title, value_text,
+                learning_rule, origin, refusal, source, title, value_text,
             },
         },
     },
@@ -23,14 +23,16 @@ use harw_tui::{
 };
 use harw_types::SessionId;
 use harwness_sdk::{
-    AssistantPersonaAge as Age, AssistantPersonaAnniversary as Anniversary,
-    AssistantPersonaChange as Change, AssistantPersonaDifference as Difference,
-    AssistantPersonaDocument as Document, AssistantPersonaEdit as Edit,
-    AssistantPersonaEditorAction as Call, AssistantPersonaEditorReply as Reply,
-    AssistantPersonaEditorRequest as Request, AssistantPersonaEditorResult as Outcome,
-    AssistantPersonaField as Field, AssistantPersonaFieldRow as Row,
-    AssistantPersonaHistoryRow as HistoryRow, AssistantPersonaInitiative as Initiative,
-    AssistantPersonaLearnedDifference as LearnedDifference, AssistantPersonaOrigin as Origin,
+    AssistantLearnedField as LearnedField, AssistantPersonaAge as Age,
+    AssistantPersonaAnniversary as Anniversary, AssistantPersonaChange as Change,
+    AssistantPersonaDifference as Difference, AssistantPersonaDocument as Document,
+    AssistantPersonaEdit as Edit, AssistantPersonaEditorAction as Call,
+    AssistantPersonaEditorReply as Reply, AssistantPersonaEditorRequest as Request,
+    AssistantPersonaEditorResult as Outcome, AssistantPersonaField as Field,
+    AssistantPersonaFieldRow as Row, AssistantPersonaHistoryRow as HistoryRow,
+    AssistantPersonaInitiative as Initiative,
+    AssistantPersonaLearnedDifference as LearnedDifference, AssistantPersonaLearning as Learning,
+    AssistantPersonaLearningMode as LearningMode, AssistantPersonaOrigin as Origin,
     AssistantPersonaUnmapped as Unmapped, AssistantPersonaValue as Value, RemoteCallErrorKind,
     RemoteConnectErrorKind, RemoteConnectStage, RolloverFailure, SdkError,
 };
@@ -141,6 +143,13 @@ fn reload(language: UiLanguage) -> OptionRow {
     )
 }
 
+fn learning_row(language: UiLanguage) -> OptionRow {
+    offer(
+        tr_for(language, "uia_persona_editor.learning", "Learning rule"),
+        Action::Learning,
+    )
+}
+
 fn history_row(language: UiLanguage) -> OptionRow {
     offer(
         tr_for(language, "uia_persona_editor.history", "History"),
@@ -171,7 +180,9 @@ impl Chat {
         let owner = self.persona_owner()?;
         // Entries never reach another assistant or another server.
         let belongs = match &action {
-            Action::Open | Action::History { .. } | Action::Export { .. } => true,
+            Action::Open | Action::Learning | Action::History { .. } | Action::Export { .. } => {
+                true
+            }
             Action::Draft(draft) | Action::Field { draft, .. } => draft.owner == owner,
             Action::Preview { owner: of, .. } => *of == owner,
             Action::Apply(ready) => ready.owner == owner,
@@ -207,6 +218,7 @@ impl Chat {
                     .await
             }
             Action::Apply(ready) => self.persona_apply(*ready).await,
+            Action::Learning => self.persona_learning(owner).await,
             Action::History { before } => self.persona_history(owner, before).await,
             Action::Import { form, check: false } => self.persona_import(&form, Vec::new()),
             Action::Import { form, check: true } => match read_import(self.language, &form) {
@@ -417,12 +429,36 @@ impl Chat {
         } else {
             report.view.rows.extend(self.persona_read_only()?);
         }
+        report.view.options.push(learning_row(language));
         report.view.options.push(history_row(language));
         report.view.options.push(enter(
             tr_for(language, "uia_persona_editor.export", "Export to a file"),
             Target::Export,
         ));
         report.view.options.push(reload(language));
+        Ok(report)
+    }
+
+    async fn persona_learning(&mut self, owner: String) -> Result<Report, String> {
+        let reply = match self.persona_call(Call::ShowLearning {}).await? {
+            Answer::Reply(reply, _) => *reply,
+            Answer::Missing(missing) => return self.persona_missing(missing, None).await,
+            // An older server and a server that cannot read look the same.
+            Answer::Lost => {
+                let notice = self.label(
+                    "uia_persona_editor.learning_unavailable",
+                    "The learning rule is not available on this server at the moment. That does not mean that none applies.",
+                );
+                return self.persona_notice("unavailable", vec![notice.into()]);
+            }
+        };
+        let mut report = self.persona_report("learning")?;
+        learning_page(self.language, &owner, &reply)
+            .ok_or(CHANGED)?
+            .put(&mut report);
+        if !reply.writable {
+            report.view.rows.extend(self.persona_read_only()?);
+        }
         Ok(report)
     }
 
@@ -456,14 +492,22 @@ impl Chat {
         let Some(rows) = review_rows(language, &reply.result) else {
             return self.persona_outcome(reply.result, entries).await;
         };
-        let Outcome::Review {
-            review,
-            review_until,
-            name_becomes_visible,
-            ..
-        } = &reply.result
-        else {
-            return Err(CHANGED.into());
+        // The rule for learning has a review of its own. Neither one stands for
+        // the other.
+        let learning = matches!(change, Change::Learning { .. });
+        let (review, review_until, share_name) = match &reply.result {
+            Outcome::Review {
+                review,
+                review_until,
+                name_becomes_visible,
+                ..
+            } if !learning => (review, review_until, *name_becomes_visible),
+            Outcome::LearningReview {
+                review,
+                review_until,
+                ..
+            } if learning => (review, review_until, false),
+            _ => return Err(CHANGED.into()),
         };
         let Ok(until) =
             projection_deadline(start, reply.checked_at, reply.expires_at.min(*review_until))
@@ -476,7 +520,6 @@ impl Chat {
             Some(Entries::Draft(draft)) => Some(draft),
             Some(Entries::Import(_)) | None => None,
         };
-        let share_name = *name_becomes_visible;
         let label = if share_name {
             tr_for(
                 language,
@@ -1242,8 +1285,223 @@ fn unmapped_rows(language: UiLanguage, unmapped: &[Unmapped], more: bool) -> Vec
     rows
 }
 
+fn ends_text(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_persona_editor.learning_ends",
+        "Every automatic permission given before ends with this change.",
+    )
+}
+
+fn own_permission(language: UiLanguage) -> &'static str {
+    tr_for(
+        language,
+        "uia_persona_editor.learning_own_permission",
+        "Each automatic field still needs its own permission.",
+    )
+}
+
+/// Whether both rules allow the same. The order of the fields has no meaning.
+fn same_rule(one: &Learning, other: &Learning) -> bool {
+    one.mode == other.mode
+        && one.automatic_fields.len() == other.automatic_fields.len()
+        && one
+            .automatic_fields
+            .iter()
+            .all(|field| other.automatic_fields.contains(field))
+}
+
+/// Every rule that the host accepts here.
+fn rules(enabled: bool, selectable: &[LearnedField]) -> Vec<Learning> {
+    let plain = |mode| Learning {
+        mode,
+        automatic_fields: Vec::new(),
+    };
+    let mut rules = vec![plain(LearningMode::Off)];
+    if enabled {
+        rules.push(plain(LearningMode::Proposals));
+        // Only two fields can be learned automatically, so each choice of them
+        // is one row.
+        let fields = &selectable[..selectable.len().min(2)];
+        rules.extend((1_u32..1 << fields.len()).map(|chosen| {
+            Learning {
+                mode: LearningMode::Automatic,
+                automatic_fields: fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| chosen & (1_u32 << *at) != 0)
+                    .map(|(_, field)| *field)
+                    .collect(),
+            }
+        }));
+    }
+    rules
+}
+
+/// The rule in force and every other choice. None for another result.
+fn learning_page(language: UiLanguage, owner: &str, reply: &Reply) -> Option<Page> {
+    let Outcome::Learning {
+        chosen,
+        inherited,
+        enabled,
+        selectable,
+    } = &reply.result
+    else {
+        return None;
+    };
+    let mut page = Page::default();
+    page.rows.push(tr_args_for(
+        language,
+        "uia_persona_editor.learning_now",
+        "In force: {rule}",
+        &[(
+            "rule",
+            &learning_rule(language, chosen.as_ref().unwrap_or(inherited)),
+        )],
+    ));
+    page.rows.push(
+        if chosen.is_some() {
+            tr_for(
+                language,
+                "uia_persona_editor.learning_chosen",
+                "You chose this rule.",
+            )
+        } else {
+            tr_for(
+                language,
+                "uia_persona_editor.learning_inherited",
+                "This rule follows the installed definition.",
+            )
+        }
+        .into(),
+    );
+    page.rows.push(tr_args_for(
+        language,
+        "uia_persona_editor.learning_definition",
+        "Rule of the installed definition: {rule}",
+        &[("rule", &learning_rule(language, inherited))],
+    ));
+    if !enabled {
+        page.rows.push(
+            tr_for(
+                language,
+                "uia_persona_editor.learning_closed",
+                "The installed definition forbids learning. No choice changes that.",
+            )
+            .into(),
+        );
+    } else if selectable.is_empty() {
+        page.rows.push(
+            tr_for(
+                language,
+                "uia_persona_editor.learning_no_fields",
+                "No field can learn automatically here.",
+            )
+            .into(),
+        );
+    } else {
+        page.rows.push(own_permission(language).into());
+    }
+    if reply.writable {
+        page.rows.push(ends_text(language).into());
+        let ask = |label: String, choice| {
+            offer(
+                label,
+                Action::Preview {
+                    owner: owner.to_owned(),
+                    expected: reply.persona_revision,
+                    change: Change::Learning { choice },
+                    draft: None,
+                },
+            )
+        };
+        if chosen.is_some() {
+            page.options.push(ask(
+                tr_for(
+                    language,
+                    "uia_persona_editor.learning_follow",
+                    "Follow the installed definition",
+                )
+                .into(),
+                None,
+            ));
+        }
+        for rule in rules(*enabled, selectable) {
+            if chosen.as_ref().is_some_and(|now| same_rule(now, &rule)) {
+                continue;
+            }
+            page.options.push(ask(
+                tr_args_for(
+                    language,
+                    "uia_persona_editor.learning_choose",
+                    "Choose: {rule}",
+                    &[("rule", &learning_rule(language, &rule))],
+                ),
+                Some(rule),
+            ));
+        }
+    }
+    page.options.push(history_row(language));
+    page.options.push(reload(language));
+    Some(page)
+}
+
+/// The rule before and after, with what ends in any case.
+fn learning_rows(
+    language: UiLanguage,
+    previous: &Learning,
+    next: &Learning,
+    inherits: bool,
+) -> Vec<String> {
+    let mut rows = vec![
+        tr_for(
+            language,
+            "uia_persona_editor.review",
+            "This change is saved after your confirmation:",
+        )
+        .to_owned(),
+        tr_for(language, "uia_persona_editor.learning", "Learning rule").to_owned(),
+        tr_args_for(
+            language,
+            "uia_persona_editor.before",
+            "Before: {value}",
+            &[("value", &learning_rule(language, previous))],
+        ),
+        tr_args_for(
+            language,
+            "uia_persona_editor.after",
+            "After: {value}",
+            &[("value", &learning_rule(language, next))],
+        ),
+    ];
+    if inherits {
+        rows.push(
+            tr_for(
+                language,
+                "uia_persona_editor.learning_inherits",
+                "The installed definition decides again.",
+            )
+            .into(),
+        );
+    }
+    rows.push(ends_text(language).into());
+    if next.mode == LearningMode::Automatic {
+        rows.push(own_permission(language).into());
+    }
+    rows
+}
+
 /// The whole effect as the host has previewed it. None for another result.
 fn review_rows(language: UiLanguage, result: &Outcome) -> Option<Vec<String>> {
+    if let Outcome::LearningReview {
+        previous,
+        next,
+        inherits,
+        ..
+    } = result
+    {
+        return Some(learning_rows(language, previous, next, *inherits));
+    }
     let Outcome::Review {
         changes,
         learned_changes,
@@ -1749,5 +2007,139 @@ mod tests {
             missing(&SdkError::RemoteCall(RemoteCallErrorKind::Busy)),
             None
         );
+    }
+
+    fn learning(chosen: serde_json::Value, enabled: bool) -> serde_json::Result<Reply> {
+        let mut result = json!({"kind":"learning", "inherited":{"mode":"off"},
+                                "enabled":enabled,
+                                "selectable":["communication_style", "interests"]});
+        if !chosen.is_null() {
+            result["chosen"] = chosen;
+        }
+        reply(result)
+    }
+
+    /// The offered rules. None follows the definition again.
+    fn choices(page: &Page) -> Vec<Option<&Learning>> {
+        page.options
+            .iter()
+            .filter_map(action)
+            .filter_map(|action| match action {
+                Action::Preview {
+                    expected: 4,
+                    change: Change::Learning { choice },
+                    draft: None,
+                    ..
+                } => Some(choice.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_learning_rule_that_the_host_accepts_is_offered() -> TestResult {
+        let open = learning(json!(null), true)?;
+        let page = learning_page(LANGUAGE, "owner", &open).ok_or("learning")?;
+        let offered: Vec<_> = choices(&page)
+            .into_iter()
+            .map(|choice| choice.map(|rule| learning_rule(LANGUAGE, rule)))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "off",
+                "proposals, every change waits for you",
+                "automatic for: Communication style",
+                "automatic for: Interests",
+                "automatic for: Communication style, Interests",
+            ]
+            .map(|rule| Some(rule.to_owned()))
+        );
+        for line in [
+            "In force: off",
+            "This rule follows the installed definition.",
+            "Every automatic permission given before ends with this change.",
+            "Each automatic field still needs its own permission.",
+        ] {
+            assert!(page.rows.iter().any(|row| row == line), "{line}");
+        }
+        // The rule in force is not offered again, in whatever order it is.
+        let chosen = learning(
+            json!({"mode":"automatic", "automatic_fields":["interests", "communication_style"]}),
+            true,
+        )?;
+        let page = learning_page(LANGUAGE, "owner", &chosen).ok_or("learning")?;
+        let offered = choices(&page);
+        assert_eq!(offered.len(), 5);
+        assert!(offered[0].is_none());
+        assert!(
+            offered[1..]
+                .iter()
+                .flatten()
+                .all(|rule| rule.automatic_fields.len() < 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_definition_and_a_reading_device_offer_less() -> TestResult {
+        let mut closed = learning(json!(null), false)?;
+        let page = learning_page(LANGUAGE, "owner", &closed).ok_or("learning")?;
+        assert!(matches!(
+            choices(&page).as_slice(),
+            [Some(Learning {
+                mode: LearningMode::Off,
+                ..
+            })]
+        ));
+        assert!(page.rows.iter().any(|row| {
+            row == "The installed definition forbids learning. No choice changes that."
+        }));
+        closed.writable = false;
+        let page = learning_page(LANGUAGE, "owner", &closed).ok_or("learning")?;
+        assert!(choices(&page).is_empty());
+        // Another answer is never read as "no rule".
+        assert!(learning_page(LANGUAGE, "owner", &reply(json!({"kind":"unchanged"}))?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_review_of_a_learning_rule_names_what_ends() -> TestResult {
+        let review = |next: serde_json::Value, inherits: bool| -> serde_json::Result<Outcome> {
+            serde_json::from_value(json!({
+                "kind":"learning_review", "review":"cd".repeat(32), "review_until":REVIEWED,
+                "previous":{"mode":"off"}, "next":next, "inherits":inherits,
+            }))
+        };
+        let ends = "Every automatic permission given before ends with this change.";
+        let rows = review_rows(
+            LANGUAGE,
+            &review(
+                json!({"mode":"automatic", "automatic_fields":["interests"]}),
+                false,
+            )?,
+        )
+        .ok_or("review")?;
+        assert_eq!(
+            rows[2..],
+            [
+                "Before: off",
+                "After: automatic for: Interests",
+                ends,
+                "Each automatic field still needs its own permission.",
+            ]
+        );
+        let rows =
+            review_rows(LANGUAGE, &review(json!({"mode":"proposals"}), true)?).ok_or("review")?;
+        assert_eq!(
+            rows[2..],
+            [
+                "Before: off",
+                "After: proposals, every change waits for you",
+                "The installed definition decides again.",
+                ends,
+            ]
+        );
+        Ok(())
     }
 }

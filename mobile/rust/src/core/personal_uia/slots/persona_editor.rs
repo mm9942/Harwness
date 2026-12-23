@@ -18,9 +18,9 @@ use {
         AssistantPersonaEditorReply, AssistantPersonaEditorRequest, AssistantPersonaEditorResult,
         AssistantPersonaField, AssistantPersonaFieldEdit, AssistantPersonaFieldRow,
         AssistantPersonaHistoryRow, AssistantPersonaInitiative, AssistantPersonaLeapDay,
-        AssistantPersonaLearnedDifference, AssistantPersonaMonthDay, AssistantPersonaOrigin,
-        AssistantPersonaRefusal, AssistantPersonaSource, AssistantPersonaUnmapped,
-        AssistantPersonaValue,
+        AssistantPersonaLearnedDifference, AssistantPersonaLearning, AssistantPersonaLearningMode,
+        AssistantPersonaMonthDay, AssistantPersonaOrigin, AssistantPersonaRefusal,
+        AssistantPersonaSource, AssistantPersonaUnmapped, AssistantPersonaValue,
     },
     harw_types::SessionId,
     jiff::{Timestamp, civil::Date},
@@ -264,6 +264,24 @@ pub enum MobilePersonaRefusal {
     TooLarge,
 }
 
+/// How far the assistant may adapt itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonaLearningMode {
+    Off,
+    /// Every change waits for the owner.
+    Proposals,
+    /// The listed fields may also learn without a review. Each one still needs
+    /// its own permission.
+    Automatic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobilePersonaLearningRule {
+    pub mode: MobilePersonaLearningMode,
+    /// Only with `Automatic`, and then never empty.
+    pub automatic_fields: Vec<MobilePersonaField>,
+}
+
 /// Every step refers to the page of the passed review.
 #[derive(Clone, uniffi::Enum)]
 pub enum MobilePersonaCommand {
@@ -295,6 +313,13 @@ pub enum MobilePersonaCommand {
     },
     /// Sends the same request again. The host never stores it twice.
     Retry,
+    /// The learning rule and what can be chosen.
+    Learning,
+    /// Previews a learning rule from that page. None follows the installed
+    /// definition again.
+    ChooseLearning {
+        choice: Option<MobilePersonaLearningRule>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
@@ -342,6 +367,26 @@ pub enum MobilePersonaResult {
     Changed,
     /// This device may only read.
     Protected,
+    Learning {
+        /// The choice of the owner. None follows the installed definition.
+        chosen: Option<MobilePersonaLearningRule>,
+        /// The rule of the installed definition.
+        inherited: MobilePersonaLearningRule,
+        /// False means that the definition forbids learning. No choice changes
+        /// that.
+        enabled: bool,
+        /// Fields that an automatic choice can list.
+        selectable: Vec<MobilePersonaField>,
+        /// False if this device may only read.
+        writable: bool,
+    },
+    /// Every automatic permission that was given before ends with this change.
+    LearningReview {
+        previous: MobilePersonaLearningRule,
+        next: MobilePersonaLearningRule,
+        /// The installed definition decides again.
+        inherits: bool,
+    },
 }
 
 /// Permission for the next step on one page. A preview and an open change are
@@ -422,6 +467,9 @@ enum Bound {
     },
     Applied {
         revision: u64,
+    },
+    Learning {
+        expected: u64,
     },
     Reviewed(Attempt),
     /// A confirmed change without an answer.
@@ -545,6 +593,13 @@ impl Bound {
                     revision: revision.checked_sub(1).ok_or(Status::RefreshRequired)?,
                 },
             },
+            (Self::View { .. }, Command::Learning) => Action::ShowLearning {},
+            (Self::Learning { expected }, Command::ChooseLearning { choice }) => Action::Preview {
+                expected,
+                change: AssistantPersonaChange::Learning {
+                    choice: choice.map(learning_rule).transpose()?,
+                },
+            },
             (Self::Reviewed(attempt), Command::Confirm { share_name }) => {
                 return Ok(Step::Write {
                     attempt: Attempt {
@@ -639,6 +694,27 @@ fn edit(item: MobilePersonaEdit) -> Result<AssistantPersonaFieldEdit, Stop> {
     })
 }
 
+/// Only two fields can ever learn without a review.
+#[cfg(feature = "onion")]
+fn learning_rule(rule: MobilePersonaLearningRule) -> Result<AssistantPersonaLearning, Stop> {
+    let automatic_fields = rule
+        .automatic_fields
+        .into_iter()
+        .map(|field| match field {
+            MobilePersonaField::CommunicationStyle => Ok(AssistantLearnedField::CommunicationStyle),
+            MobilePersonaField::Interests => Ok(AssistantLearnedField::Interests),
+            field => Err(Stop::Refused(
+                MobilePersonaRefusal::InvalidValue,
+                Some(field),
+            )),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(AssistantPersonaLearning {
+        mode: rule.mode.into(),
+        automatic_fields,
+    })
+}
+
 /// The host expects text without a byte order mark and with plain line ends.
 #[cfg(feature = "onion")]
 fn import(document: MobilePersonaDocument, bytes: Vec<u8>) -> Result<AssistantPersonaChange, Stop> {
@@ -693,9 +769,10 @@ fn invalid(request: &AssistantPersonaEditorRequest) -> Stop {
         | AssistantPersonaChange::ImportMarkdown { .. } => {
             Stop::Refused(MobilePersonaRefusal::UnsupportedImport, None)
         }
-        AssistantPersonaChange::Restore { .. } | AssistantPersonaChange::Learning { .. } => {
-            Status::Denied.into()
+        AssistantPersonaChange::Learning { .. } => {
+            Stop::Refused(MobilePersonaRefusal::InvalidValue, None)
         }
+        AssistantPersonaChange::Restore { .. } => Status::Denied.into(),
     }
 }
 
@@ -740,14 +817,43 @@ fn unsent_millis(until: Instant, started: Instant, now: Instant) -> u64 {
     u64::try_from(until.saturating_duration_since(started).as_millis()).unwrap_or_default()
 }
 
+/// When a page ends. A review can end before its answer.
+#[cfg(feature = "onion")]
+fn ends(result: &AssistantPersonaEditorResult, expires_at: Timestamp) -> Timestamp {
+    use AssistantPersonaEditorResult as Host;
+    match result {
+        Host::Review { review_until, .. } | Host::LearningReview { review_until, .. } => {
+            expires_at.min(*review_until)
+        }
+        _ => expires_at,
+    }
+}
+
+#[cfg(feature = "onion")]
+fn reviewed(
+    (expected, change): (u64, AssistantPersonaChange),
+    review: String,
+    review_until: Timestamp,
+) -> Bound {
+    Bound::Reviewed(Attempt {
+        expected,
+        change,
+        review,
+        review_until,
+        // Made once for this preview and never again.
+        request_id: SessionId::new().as_str().to_owned(),
+        share_name: false,
+    })
+}
+
 /// What the page shows and what may follow it. The reply was already checked
-/// against its request.
+/// against its request. `asked` is the change that was previewed or sent.
 #[cfg(feature = "onion")]
 fn project(
     result: AssistantPersonaEditorResult,
     current: u64,
     release_command: Option<String>,
-    previewed: Option<(u64, AssistantPersonaChange)>,
+    asked: Option<(u64, AssistantPersonaChange)>,
 ) -> Result<(MobilePersonaResult, Option<Bound>), Status> {
     use AssistantPersonaEditorResult as Host;
     use MobilePersonaResult as Shown;
@@ -793,7 +899,7 @@ fn project(
             unmapped,
             unmapped_more,
         } => {
-            let (expected, change) = previewed.ok_or(Status::Unavailable)?;
+            let asked = asked.ok_or(Status::Unavailable)?;
             let shown = Shown::Review {
                 changes: changes.into_iter().map(Into::into).collect(),
                 learned: learned_changes.into_iter().map(Into::into).collect(),
@@ -801,30 +907,24 @@ fn project(
                 unmapped: unmapped.into_iter().map(Into::into).collect(),
                 unmapped_more,
             };
-            let next = Bound::Reviewed(Attempt {
-                expected,
-                change,
-                review,
-                review_until,
-                // Made once for this preview and never again.
-                request_id: SessionId::new().as_str().to_owned(),
-                share_name: false,
-            });
-            (shown, Some(next))
+            (shown, Some(reviewed(asked, review, review_until)))
         }
         Host::Applied {
             revision,
             receipt,
             replayed,
-        } => (
-            Shown::Applied {
+        } => {
+            // A restore keeps the learning rule, so it could not undo this one.
+            let learning = matches!(asked, Some((_, AssistantPersonaChange::Learning { .. })));
+            let shown = Shown::Applied {
                 revision,
                 receipt: receipt.to_string(),
                 replayed,
-            },
+            };
             // A replay can name a change that is no longer the newest one.
-            (current == revision).then_some(Bound::Applied { revision }),
-        ),
+            let undoable = current == revision && !learning;
+            (shown, undoable.then_some(Bound::Applied { revision }))
+        }
         Host::Unchanged {} => (Shown::Unchanged, None),
         Host::Exported { toml, .. } => (
             Shown::Exported {
@@ -839,7 +939,36 @@ fn project(
             },
             None,
         ),
-        Host::Learning { .. } | Host::LearningReview { .. } => return Err(Status::Unavailable),
+        Host::Learning {
+            chosen,
+            inherited,
+            enabled,
+            selectable,
+        } => (
+            Shown::Learning {
+                chosen: chosen.map(Into::into),
+                inherited: inherited.into(),
+                enabled,
+                selectable: selectable.into_iter().map(Into::into).collect(),
+                writable: release_command.is_none(),
+            },
+            Some(Bound::Learning { expected: current }),
+        ),
+        Host::LearningReview {
+            review,
+            review_until,
+            previous,
+            next,
+            inherits,
+        } => {
+            let asked = asked.ok_or(Status::Unavailable)?;
+            let shown = Shown::LearningReview {
+                previous: previous.into(),
+                next: next.into(),
+                inherits,
+            };
+            (shown, Some(reviewed(asked, review, review_until)))
+        }
         Host::Conflict {} => (Shown::Changed, None),
         Host::Protected {} => (Shown::Protected, None),
     })
@@ -1021,10 +1150,11 @@ impl MobilePersonalUiaVisit {
                 MobilePersonaPage::missing(Status::Denied)
             };
         }
+        let asked = Some((attempt.expected, attempt.change.clone()));
         let operation = (true, (!sent).then_some(until));
         match self.exchange_persona_editor(request, operation).await {
             Ok(reply) if settles(&reply.result, sent) => self
-                .persona_page(started, reply, None)
+                .persona_page(started, reply, asked)
                 .unwrap_or_else(|_| open(Status::Unconfirmed, true)),
             Ok(_) => open(Status::Unconfirmed, true),
             Err(status) => match lost(status, sent) {
@@ -1042,7 +1172,7 @@ impl MobilePersonalUiaVisit {
         &self,
         started: Instant,
         reply: AssistantPersonaEditorReply,
-        previewed: Option<(u64, AssistantPersonaChange)>,
+        asked: Option<(u64, AssistantPersonaChange)>,
     ) -> Result<MobilePersonaPage, Status> {
         let AssistantPersonaEditorReply {
             grant_revision,
@@ -1053,14 +1183,9 @@ impl MobilePersonalUiaVisit {
             result,
             ..
         } = reply;
-        let expires = match &result {
-            AssistantPersonaEditorResult::Review { review_until, .. } => {
-                expires_at.min(*review_until)
-            }
-            _ => expires_at,
-        };
+        let expires = ends(&result, expires_at);
         let command = (!writable).then(|| self.persona_release_command());
-        let (result, next) = project(result, persona_revision, command, previewed)?;
+        let (result, next) = project(result, persona_revision, command, asked)?;
         let valid = valid_interval(checked_at, expires).min(LEASE_MILLIS);
         let until = started + Duration::from_millis(valid);
         let live = Instant::now() < until && self.reader.current();
@@ -1164,6 +1289,14 @@ mirrored!(
     MobilePersonaAnniversary,
     Off,
     Notify
+);
+#[cfg(feature = "onion")]
+mirrored!(
+    AssistantPersonaLearningMode,
+    MobilePersonaLearningMode,
+    Off,
+    Proposals,
+    Automatic
 );
 #[cfg(feature = "onion")]
 projection!(
@@ -1337,6 +1470,16 @@ impl From<AssistantPersonaLearnedDifference> for MobilePersonaLearnedDifference 
             scope: item.slot.scope.into(),
             previous: item.previous.map(Into::into),
             current: item.current.map(Into::into),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantPersonaLearning> for MobilePersonaLearningRule {
+    fn from(item: AssistantPersonaLearning) -> Self {
+        Self {
+            mode: item.mode.into(),
+            automatic_fields: item.automatic_fields.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -1793,6 +1936,193 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn rule(mode: MobilePersonaLearningMode, fields: &[MobilePersonaField]) -> Command {
+        Command::ChooseLearning {
+            choice: Some(MobilePersonaLearningRule {
+                mode,
+                automatic_fields: fields.to_vec(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_learning_rule_is_chosen_only_from_its_page() -> TestResult {
+        use MobilePersonaLearningMode as Mode;
+        let page = || Bound::Learning { expected: 3 };
+        assert!(matches!(
+            Bound::View { expected: 3 }.step(Command::Learning),
+            Ok(Step::Read(Action::ShowLearning {}))
+        ));
+        let follow = || Command::ChooseLearning { choice: None };
+        assert!(refreshes(Bound::View { expected: 3 }, follow()));
+        assert!(refreshes(page(), Command::Learning));
+        assert!(refreshes(page(), Command::Undo));
+        for (command, wanted) in [
+            (follow(), json!({"kind": "learning"})),
+            (
+                rule(Mode::Off, &[]),
+                json!({"kind": "learning", "choice": {"mode": "off"}}),
+            ),
+            (
+                rule(Mode::Proposals, &[]),
+                json!({"kind": "learning", "choice": {"mode": "proposals"}}),
+            ),
+            (
+                rule(
+                    Mode::Automatic,
+                    &[
+                        MobilePersonaField::Interests,
+                        MobilePersonaField::CommunicationStyle,
+                    ],
+                ),
+                json!({"kind": "learning", "choice": {"mode": "automatic",
+                       "automatic_fields": ["interests", "communication_style"]}}),
+            ),
+        ] {
+            let Ok(Step::Read(action)) = page().step(command) else {
+                return Err("no preview".into());
+            };
+            assert!(request(action.clone())?.validate().is_ok());
+            let Action::Preview {
+                expected: 3,
+                change,
+            } = action
+            else {
+                return Err("no change".into());
+            };
+            assert_eq!(serde_json::to_value(change)?, wanted);
+        }
+
+        // Nothing is sent for a rule that can never be accepted.
+        let Ok(Step::Read(action)) = page().step(rule(Mode::Automatic, &[])) else {
+            return Err("no preview".into());
+        };
+        let empty = request(action)?;
+        assert!(empty.validate().is_err());
+        assert!(matches!(
+            invalid(&empty),
+            Stop::Refused(MobilePersonaRefusal::InvalidValue, None)
+        ));
+        assert!(matches!(
+            page().step(rule(Mode::Automatic, &[MobilePersonaField::Humor])),
+            Err(Stop::Refused(
+                MobilePersonaRefusal::InvalidValue,
+                Some(MobilePersonaField::Humor)
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_learning_page_keeps_a_missing_choice_apart_from_off() -> TestResult {
+        let shown = json!({
+            "kind": "learning", "inherited": {"mode": "off"}, "enabled": false,
+            "selectable": ["interests"],
+        });
+        for writable in [true, false] {
+            let command = (!writable).then(|| "command".to_owned());
+            let (shown, next) =
+                project(result(shown.clone())?, 3, command, None).map_err(|_| "learning")?;
+            let MobilePersonaResult::Learning {
+                chosen: None,
+                inherited,
+                enabled: false,
+                selectable,
+                writable: found,
+            } = shown
+            else {
+                return Err("no rule".into());
+            };
+            assert_eq!(inherited.mode, MobilePersonaLearningMode::Off);
+            assert_eq!(selectable, [MobilePersonaField::Interests]);
+            assert_eq!(found, writable);
+            assert!(matches!(next, Some(Bound::Learning { expected: 3 })));
+        }
+        Ok(())
+    }
+
+    fn learning_review() -> Value {
+        json!({
+            "kind": "learning_review", "review": "cd".repeat(32),
+            "review_until": "2026-01-02T10:01:00Z", "previous": {"mode": "proposals"},
+            "next": {"mode": "automatic", "automatic_fields": ["interests"]}, "inherits": true,
+        })
+    }
+
+    #[test]
+    fn a_learning_review_is_sent_as_it_is_and_offers_no_undo() -> TestResult {
+        let asked = || Some((3, AssistantPersonaChange::Learning { choice: None }));
+        assert!(project(result(learning_review())?, 3, None, None).is_err());
+        let Ok((
+            MobilePersonaResult::LearningReview {
+                previous,
+                next,
+                inherits: true,
+            },
+            Some(page),
+        )) = project(result(learning_review())?, 3, None, asked())
+        else {
+            return Err("no review".into());
+        };
+        assert_eq!(previous.mode, MobilePersonaLearningMode::Proposals);
+        assert_eq!(next.automatic_fields, [MobilePersonaField::Interests]);
+        let Ok(Step::Write { attempt, .. }) = page.step(Command::Confirm { share_name: false })
+        else {
+            return Err("no change".into());
+        };
+        let first = attempt.action();
+        assert!(matches!(
+            &first,
+            Action::Apply {
+                expected: 3,
+                change: AssistantPersonaChange::Learning { choice: None },
+                share_name: false,
+                ..
+            }
+        ));
+        let open = Bound::Open {
+            attempt,
+            sent: true,
+        };
+        let Ok(Step::Write { attempt, .. }) = open.step(Command::Retry) else {
+            return Err("no retry".into());
+        };
+        assert!(attempt.action() == first);
+
+        // A restore keeps the learning rule, so it cannot take this back.
+        for (asked, undoable) in [
+            (asked(), false),
+            (
+                Some((3, AssistantPersonaChange::Restore { revision: 1 })),
+                true,
+            ),
+        ] {
+            let applied = result(json!({
+                "kind": "applied", "revision": 4, "receipt": "ef".repeat(32), "replayed": false,
+            }))?;
+            let (_, next) = project(applied, 4, None, asked).map_err(|_| "applied")?;
+            assert_eq!(next.is_some(), undoable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_never_lasts_longer_than_its_review() -> TestResult {
+        let expires: Timestamp = "2026-01-02T10:01:30Z".parse()?;
+        let until: Timestamp = "2026-01-02T10:01:00Z".parse()?;
+        let review = json!({
+            "kind": "review", "review": "cd".repeat(32), "review_until": "2026-01-02T10:01:00Z",
+            "changes": [], "learned_changes": [], "name_becomes_visible": false, "unmapped": [],
+            "unmapped_more": false,
+        });
+        for value in [review, learning_review()] {
+            assert_eq!(ends(&result(value)?, expires), until);
+        }
+        let other = result(json!({"kind": "unchanged"}))?;
+        assert_eq!(ends(&other, expires), expires);
         Ok(())
     }
 }

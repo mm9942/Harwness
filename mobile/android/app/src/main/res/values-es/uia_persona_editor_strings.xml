@@ -107,4 +107,19 @@
     <string name="uia_persona_editor_learned_checkpoint">Menciona el estado verificado de su trabajo</string>
     <string name="uia_persona_editor_learned_evidence">Informa con pruebas</string>
     <string name="uia_persona_editor_learned_attempt">Informa de cada intento por separado</string>
+    <string name="uia_persona_editor_learning">Regla de aprendizaje</string>
+    <string name="uia_persona_editor_learning_unavailable">La regla de aprendizaje no está disponible en este servidor en este momento. Eso no significa que el aprendizaje esté desactivado.</string>
+    <string name="uia_persona_editor_learning_hint">La regla fija hasta dónde puede adaptarse esta UIA. Por sí sola no da permiso para aprender.</string>
+    <string name="uia_persona_editor_learning_follow">Como en la UIA instalada</string>
+    <string name="uia_persona_editor_learning_off">Desactivado</string>
+    <string name="uia_persona_editor_learning_proposals">Solo propuestas</string>
+    <string name="uia_persona_editor_learning_automatic">Automático para los campos elegidos</string>
+    <string name="uia_persona_editor_learning_fields_choose">Elige al menos un campo.</string>
+    <string name="uia_persona_editor_learning_current">Tu elección: %1$s</string>
+    <string name="uia_persona_editor_learning_installed">UIA instalada: %1$s</string>
+    <string name="uia_persona_editor_learning_disabled">La UIA instalada prohíbe el aprendizaje. Ninguna elección lo cambia.</string>
+    <string name="uia_persona_editor_learning_inherits">Se aplica de nuevo la regla de la UIA instalada.</string>
+    <string name="uia_persona_editor_learning_ends">Con este cambio termina todo permiso automático dado antes, también el modo automático de los campos de notas. Si todavía quieres alguno, dalo de nuevo después.</string>
+    <string name="uia_persona_editor_learning_off_ends">Con «Desactivado» terminan también los permisos con propuestas.</string>
+    <string name="uia_persona_editor_learning_preview">Comprobar esta regla</string>
 </resources>

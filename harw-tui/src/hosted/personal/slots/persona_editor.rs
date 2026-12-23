@@ -11,8 +11,9 @@ use harw_protocol::uia::{
     AssistantPersonaAnniversary, AssistantPersonaChange, AssistantPersonaDocument,
     AssistantPersonaEdit, AssistantPersonaField, AssistantPersonaFieldEdit,
     AssistantPersonaFieldRow, AssistantPersonaInitiative, AssistantPersonaLeapDay,
-    AssistantPersonaMonthDay, AssistantPersonaOrigin, AssistantPersonaRefusal,
-    AssistantPersonaSource, AssistantPersonaValue, is_safe_display_name,
+    AssistantPersonaLearning, AssistantPersonaLearningMode, AssistantPersonaMonthDay,
+    AssistantPersonaOrigin, AssistantPersonaRefusal, AssistantPersonaSource, AssistantPersonaValue,
+    is_safe_display_name,
 };
 use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
 use std::num::NonZeroU64;
@@ -52,20 +53,15 @@ pub enum Action {
     },
     /// Sends exactly the previewed change once.
     Apply(Box<Confirmed>),
+    /// The rule that decides how the assistant may learn.
+    Learning,
     /// Newest first and strictly older than `before`.
-    History {
-        before: Option<u64>,
-    },
+    History { before: Option<u64> },
     /// Shows the chosen files. With `check` the driver reads them and asks the
     /// host for a preview.
-    Import {
-        form: Box<ImportForm>,
-        check: bool,
-    },
+    Import { form: Box<ImportForm>, check: bool },
     /// Writes the exported persona to this new private file.
-    Export {
-        path: String,
-    },
+    Export { path: String },
 }
 
 /// Entries that are not previewed yet, next to the values that they change.
@@ -285,10 +281,10 @@ impl Draft {
     #[must_use]
     pub fn with_age(&self, mode: AgeMode, text: &str) -> Option<Self> {
         let age = parse_age(mode, text)?;
-        Some(
-            self.clone()
-                .set(AssistantPersonaField::Age, AssistantPersonaValue::Age { age }),
-        )
+        Some(self.clone().set(
+            AssistantPersonaField::Age,
+            AssistantPersonaValue::Age { age },
+        ))
     }
 
     fn text(&self, field: AssistantPersonaField) -> String {
@@ -478,7 +474,10 @@ impl Input {
                 "Enter Accept · Ctrl+J New line",
             )
         } else {
-            tr("uia_persona_editor.input_line", "Single line · Enter Accept")
+            tr(
+                "uia_persona_editor.input_line",
+                "Single line · Enter Accept",
+            )
         }
     }
 
@@ -517,9 +516,7 @@ impl Input {
     const fn hint(&self) -> (&'static str, &'static str) {
         match &self.target {
             Target::Value { field, .. } => match field {
-                AssistantPersonaField::Name => {
-                    ("uia_persona_editor.hint_name", "1–80 characters")
-                }
+                AssistantPersonaField::Name => ("uia_persona_editor.hint_name", "1–80 characters"),
                 AssistantPersonaField::SelfDescription => (
                     "uia_persona_editor.hint_description",
                     "One line with up to 1,024 characters",
@@ -647,7 +644,10 @@ const fn field_text(field: AssistantPersonaField) -> (&'static str, &'static str
         ),
         F::WorkingStyle => ("uia_persona_editor.field_working", "Working style"),
         F::Interests => ("uia_persona_editor.field_interests", "Interests"),
-        F::RelationshipStyle => ("uia_persona_editor.field_relationship", "Relationship style"),
+        F::RelationshipStyle => (
+            "uia_persona_editor.field_relationship",
+            "Relationship style",
+        ),
         F::Initiative => ("uia_persona_editor.field_initiative", "Initiative"),
         F::Anniversary => ("uia_persona_editor.field_anniversary", "Anniversary"),
     }
@@ -671,7 +671,10 @@ pub fn origin(language: UiLanguage, origin: AssistantPersonaOrigin) -> &'static 
 pub fn source(language: UiLanguage, source: AssistantPersonaSource) -> &'static str {
     use AssistantPersonaSource as Source;
     let (key, english) = match source {
-        Source::Installed => ("uia_persona_editor.source_installed", "Installed definition"),
+        Source::Installed => (
+            "uia_persona_editor.source_installed",
+            "Installed definition",
+        ),
         Source::OwnerEdit => ("uia_persona_editor.source_edit", "Changed by you"),
         Source::Learned => ("uia_persona_editor.source_learned", "Value learned"),
         Source::LearnedRemoved => (
@@ -736,13 +739,45 @@ pub fn learned_field(language: UiLanguage, learned: AssistantLearnedField) -> &'
     )
 }
 
+/// A rule for learning in words. It names every automatic field.
+#[must_use]
+pub fn learning_rule(language: UiLanguage, rule: &AssistantPersonaLearning) -> String {
+    match rule.mode {
+        AssistantPersonaLearningMode::Off => {
+            tr_for(language, "uia_persona_editor.learning_off", "off").into()
+        }
+        AssistantPersonaLearningMode::Proposals => tr_for(
+            language,
+            "uia_persona_editor.learning_proposals",
+            "proposals, every change waits for you",
+        )
+        .into(),
+        AssistantPersonaLearningMode::Automatic => {
+            let fields: Vec<_> = rule
+                .automatic_fields
+                .iter()
+                .map(|field| learned_field(language, *field))
+                .collect();
+            tr_args_for(
+                language,
+                "uia_persona_editor.learning_automatic",
+                "automatic for: {fields}",
+                &[("fields", &fields.join(", "))],
+            )
+        }
+    }
+}
+
 #[must_use]
 pub fn learned_value(language: UiLanguage, value: AssistantLearnedValue) -> &'static str {
     use AssistantLearnedValue as Value;
     let (key, english) = match value {
         Value::Concise => ("uia_persona_editor.learned_concise", "concise"),
         Value::Detailed => ("uia_persona_editor.learned_detailed", "detailed"),
-        Value::Conversational => ("uia_persona_editor.learned_conversational", "conversational"),
+        Value::Conversational => (
+            "uia_persona_editor.learned_conversational",
+            "conversational",
+        ),
         Value::Formal => ("uia_persona_editor.learned_formal", "formal"),
         Value::Music => ("uia_persona_editor.learned_music", "music"),
         Value::Science => ("uia_persona_editor.learned_science", "science"),
@@ -1016,8 +1051,13 @@ mod tests {
         let words = |language| {
             let mut words: Vec<&'static str> = Vec::new();
             words.extend(
-                [Origin::Unset, Origin::Inherited, Origin::Owner, Origin::Learned]
-                    .map(|item| origin(language, item)),
+                [
+                    Origin::Unset,
+                    Origin::Inherited,
+                    Origin::Owner,
+                    Origin::Learned,
+                ]
+                .map(|item| origin(language, item)),
             );
             words.extend(
                 [
@@ -1227,7 +1267,11 @@ mod tests {
     #[test]
     fn a_language_row_is_never_the_general_value() {
         let draft = draft();
-        assert!(draft.row(F::Pronouns).is_some_and(|row| row.value.is_none()));
+        assert!(
+            draft
+                .row(F::Pronouns)
+                .is_some_and(|row| row.value.is_none())
+        );
         assert!(draft.value(F::Pronouns).is_none());
         // A field without a row is not editable, which differs from unset.
         assert!(draft.row(F::Humor).is_none());
@@ -1319,5 +1363,32 @@ mod tests {
             assert!(!texts[..index].contains(text), "{text}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_learning_rule_names_every_automatic_field() {
+        use AssistantPersonaLearningMode as Mode;
+        let rule = |mode, automatic_fields| AssistantPersonaLearning {
+            mode,
+            automatic_fields,
+        };
+        let fields = vec![
+            AssistantLearnedField::CommunicationStyle,
+            AssistantLearnedField::Interests,
+        ];
+        assert_eq!(
+            learning_rule(UiLanguage::English, &rule(Mode::Automatic, fields.clone())),
+            "automatic for: Communication style, Interests"
+        );
+        for rule in [
+            rule(Mode::Off, Vec::new()),
+            rule(Mode::Proposals, Vec::new()),
+            rule(Mode::Automatic, fields),
+        ] {
+            let english = learning_rule(UiLanguage::English, &rule);
+            for language in [UiLanguage::German, UiLanguage::Japanese] {
+                assert_ne!(learning_rule(language, &rule), english);
+            }
+        }
     }
 }

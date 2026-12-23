@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -60,9 +61,15 @@ import uniffi.harw_mobile_ffi.MobileLearningEvidence as Evidence
 import uniffi.harw_mobile_ffi.MobileLearningFieldRow as FieldRow
 import uniffi.harw_mobile_ffi.MobileLearningMode as Mode
 import uniffi.harw_mobile_ffi.MobileLearningNote as Note
+import uniffi.harw_mobile_ffi.MobileLearningNoteAction as NoteAction
 import uniffi.harw_mobile_ffi.MobileLearningNoteAssertion as Assertion
+import uniffi.harw_mobile_ffi.MobileLearningNoteEffect as NoteEffect
+import uniffi.harw_mobile_ffi.MobileLearningNoteField as NoteField
+import uniffi.harw_mobile_ffi.MobileLearningNoteMode as NoteMode
+import uniffi.harw_mobile_ffi.MobileLearningNoteRefusal as NoteRefusal
 import uniffi.harw_mobile_ffi.MobileLearningNoteSource as NoteSource
 import uniffi.harw_mobile_ffi.MobileLearningNoteState as NoteState
+import uniffi.harw_mobile_ffi.MobileLearningNoteSubject as NoteSubject
 import uniffi.harw_mobile_ffi.MobileLearningPage
 import uniffi.harw_mobile_ffi.MobileLearningPolicy as Policy
 import uniffi.harw_mobile_ffi.MobileLearningReader as Reader
@@ -85,6 +92,11 @@ private val LearningEnds = listOf(3_600, 86_400, 604_800, 2_592_000)
 
 /** Longest text of a note, as on the server. */
 private const val LearningNoteChars = 400
+private const val LearningReasonChars = 200
+
+/** Limits of one automatic mode, as on the server. */
+private val LearningModeNotes = 1..64
+private val LearningModeDays = 1..90
 
 private val StyleValues =
     listOf(LearnedValue.CONCISE, LearnedValue.DETAILED, LearnedValue.CONVERSATIONAL, LearnedValue.FORMAL)
@@ -107,13 +119,79 @@ private class LearningShare(val note: Note, val index: UInt, val page: LearningP
     var wording by mutableStateOf(wording)
 
     /** Null if the server would not accept this text. */
-    val text get() = wording.trim().takeIf { text ->
-        text.isNotEmpty() && text.codePointCount(0, text.length) <= LearningNoteChars && text.none { it.isISOControl() }
+    val text get() = learningLine(wording, LearningNoteChars)
+}
+
+/** The trimmed text, or null if the server would not accept it as one plain line. */
+internal fun learningLine(text: String, max: Int): String? = text.trim().takeIf { line ->
+    line.isNotEmpty() && line.codePointCount(0, line.length) <= max && line.none {
+        it.isISOControl() || it == '\u061c' || it in '\u200e'..'\u200f' || it in '\u2028'..'\u202e' ||
+            it in '\u2066'..'\u206f'
     }
 }
 
+private enum class LearningNoteKind { ACCEPT, ADD, REPLACE, AUTOMATIC }
+
+/** The open choices of one note change. [page] shows the note or its field. It
+ * belongs to the page below, so the draft never closes it. */
+private class LearningNoteDraft(
+    val kind: LearningNoteKind, val index: UInt, val page: LearningPage, val field: String, val note: Note?,
+    /** Longest text that this field takes. */
+    val limit: Int,
+    val title: Int, typed: Pair<String, String>?,
+) {
+    var text by mutableStateOf(typed?.first ?: note?.text.orEmpty())
+    var reason by mutableStateOf(typed?.second.orEmpty())
+    /** Null keeps the stored value. Only an accepted note has one. */
+    var forModel by mutableStateOf<Boolean?>(if (kind == LearningNoteKind.ACCEPT) null else false)
+    /** Null keeps the stored value or uses the one of the field. */
+    var sensitivity by mutableStateOf<Sensitivity?>(null)
+    var budget by mutableStateOf("10")
+    var days by mutableStateOf("30")
+
+    val written get() = kind == LearningNoteKind.ADD || kind == LearningNoteKind.REPLACE
+    /** A sensitive note never goes to the model. */
+    val conflict get() = forModel == true && sensitivity == Sensitivity.SENSITIVE
+    val validText get() = learningLine(text, limit)
+    val validReason get() = learningLine(reason, LearningReasonChars)
+    val validBudget get() = learningCount(budget, LearningModeNotes)
+    val validDays get() = learningCount(days, LearningModeDays)
+
+    /** Null while something is missing or does not fit. */
+    fun command(): Command? {
+        if (conflict) return null
+        val model = forModel == true
+        return when (kind) {
+            LearningNoteKind.ACCEPT -> Command.AcceptNote(index, forModel, sensitivity)
+            LearningNoteKind.ADD, LearningNoteKind.REPLACE -> {
+                val text = validText ?: return null
+                val reason = validReason ?: return null
+                if (kind == LearningNoteKind.ADD) Command.AddNote(index, text, reason, model, sensitivity)
+                else Command.ReplaceNote(index, text, reason, model, sensitivity)
+            }
+            LearningNoteKind.AUTOMATIC -> {
+                val budget = validBudget ?: return null
+                val days = validDays ?: return null
+                Command.AutomaticNotes(index, budget, days, model, sensitivity)
+            }
+        }
+    }
+}
+
+private fun learningCount(text: String, range: IntRange): UShort? =
+    text.trim().toIntOrNull()?.takeIf { it in range }?.toUShort()
+
+/** Whether the command changes a note or a note field. */
+private fun Command.changesNotes(): Boolean = when (this) {
+    is Command.AcceptNote, is Command.RejectNote, is Command.RemoveNote, is Command.ReplaceNote, is Command.AddNote,
+    is Command.AutomaticNotes, is Command.StopAutomaticNotes -> true
+    else -> false
+}
+
 /** What the one dialog shows. A later layer lies above the earlier ones. */
-private enum class LearningPlace { OVERVIEW, DETAIL, ACTIVITY, NOTES, COPIES, SHARE, APPLIED, ATTEMPT, REVIEW }
+private enum class LearningPlace {
+    OVERVIEW, DETAIL, ACTIVITY, FIELDS, NOTES, COPIES, SHARE, NOTE, APPLIED, ATTEMPT, REVIEW
+}
 
 /** [thread] is the conversation whose switch is shown. Null is the main one. */
 private class LearningWindow(val thread: String?) {
@@ -128,6 +206,16 @@ private class LearningWindow(val thread: String?) {
     var share by mutableStateOf<LearningShare?>(null)
     /** Edited wordings by the text of their note, kept while this window is open. */
     private val wordings = mutableMapOf<String, String>()
+    /** The note fields with their automatic modes. */
+    var fields by mutableStateOf<LearningPage?>(null)
+    /** Longest text by field name, as far as the server reported it. */
+    var limits: Map<String, Int> = emptyMap()
+    /** A note change that is not previewed yet. It refers to the notes or the fields. */
+    var draft by mutableStateOf<LearningNoteDraft?>(null)
+        private set
+    /** Typed text and reason, kept while this window is open. A new note is named
+     * by its field, another one by the text that it replaces. */
+    private val typed = mutableMapOf<Pair<LearningNoteKind, String>, Pair<String, String>>()
     var applied by mutableStateOf<LearningPage?>(null)
     /** A confirmed change without an answer. */
     var attempt by mutableStateOf<LearningPage?>(null)
@@ -138,14 +226,18 @@ private class LearningWindow(val thread: String?) {
     var notice by mutableStateOf<Int?>(null)
     /** The wanted choice of a confirmed change to this conversation. Null for any other change. */
     var switched: Boolean? = null
+    /** The confirmed change concerns a note or a note field. */
+    var noted = false
 
     val place get() = when {
         review != null -> LearningPlace.REVIEW
         attempt != null -> LearningPlace.ATTEMPT
         applied != null -> LearningPlace.APPLIED
+        draft != null -> LearningPlace.NOTE
         share != null -> LearningPlace.SHARE
         copies.isNotEmpty() -> LearningPlace.COPIES
         notes.isNotEmpty() -> LearningPlace.NOTES
+        fields != null -> LearningPlace.FIELDS
         activity.isNotEmpty() -> LearningPlace.ACTIVITY
         detail != null -> LearningPlace.DETAIL
         else -> LearningPlace.OVERVIEW
@@ -168,6 +260,31 @@ private class LearningWindow(val thread: String?) {
         notes.forEach { it.close() }
         notes = emptyList()
     }
+
+    fun dropFields() {
+        fields?.close()
+        fields = null
+    }
+
+    fun openDraft(
+        kind: LearningNoteKind, index: Int, page: LearningPage, field: String, note: Note?, title: Int,
+    ) {
+        dropDraft()
+        notice = null
+        val limit = minOf(limits[field] ?: LearningNoteChars, LearningNoteChars)
+        draft = LearningNoteDraft(
+            kind, index.toUInt(), page, field, note, limit, title, typed[kind to (note?.text ?: field)],
+        )
+    }
+
+    /** The page below stays open. */
+    fun dropDraft() {
+        draft?.let { if (it.written) typed[it.kind to (it.note?.text ?: it.field)] = it.text to it.reason }
+        draft = null
+    }
+
+    /** After a note change the typed text has done its work. */
+    fun forgetTyped() = typed.clear()
 
     fun dropCopies() {
         copies.forEach { it.close() }
@@ -213,9 +330,11 @@ private class LearningWindow(val thread: String?) {
 
     /** Every list above the overview. */
     fun dropPages() {
+        dropDraft()
         dropShare()
         dropCopies()
         dropNotes()
+        dropFields()
         dropActivity()
     }
 
@@ -239,6 +358,14 @@ private class LearningWindow(val thread: String?) {
             dropActivity()
             if (running == null && shown == LearningPlace.ACTIVITY) say(R.string.uia_learning_control_expired)
         }
+        // Its page is dropped below.
+        draft?.takeIf { !it.page.live() }?.let {
+            dropDraft()
+            if (running == null && shown == LearningPlace.NOTE) say(
+                if (it.written) R.string.uia_learning_control_note_draft_expired
+                else R.string.uia_learning_control_expired,
+            )
+        }
         if (share?.page?.live() == false) {
             dropShare()
             if (running == null && shown == LearningPlace.SHARE) say(R.string.uia_learning_control_expired)
@@ -251,6 +378,10 @@ private class LearningWindow(val thread: String?) {
             dropNotes()
             if (running == null && shown == LearningPlace.NOTES) say(R.string.uia_learning_control_expired)
         }
+        if (fields?.live() == false) {
+            dropFields()
+            if (running == null && shown == LearningPlace.FIELDS) say(R.string.uia_learning_control_expired)
+        }
         if (review?.live() == false) {
             dropReview()
             say(R.string.uia_learning_control_review_expired)
@@ -260,7 +391,7 @@ private class LearningWindow(val thread: String?) {
             say(R.string.uia_learning_control_review_expired)
         }
         return listOfNotNull(
-            view, activity.lastOrNull(), notes.lastOrNull(), copies.lastOrNull(), share?.page,
+            view, activity.lastOrNull(), fields, notes.lastOrNull(), copies.lastOrNull(), share?.page,
             review, attempt?.takeUnless { it.sent },
         ).minOfOrNull { it.remaining() }?.coerceIn(1L, 1_000L) ?: 1_000L
     }
@@ -340,6 +471,8 @@ private class LearningControl(
                 window.activity.lastOrNull()?.close()
                 window.activity = window.activity.dropLast(1)
             }
+            LearningPlace.NOTE -> window.dropDraft()
+            LearningPlace.FIELDS -> window.dropFields()
             LearningPlace.SHARE -> window.dropShare()
             LearningPlace.COPIES -> {
                 window.copies.lastOrNull()?.close()
@@ -432,8 +565,10 @@ private class LearningControl(
         else -> managementNotice(status, null)
     })
 
-    /** Every answer without a page to show. [switched] is as in the window. */
-    private suspend fun answered(window: LearningWindow, result: Result?, switched: Boolean?) {
+    /** Every answer without a page to show. [switched] and [noted] are as in the window. */
+    private suspend fun answered(
+        window: LearningWindow, result: Result?, switched: Boolean?, noted: Boolean = false,
+    ) {
         when (result) {
             Result.Unchanged -> window.say(
                 if (switched == false) R.string.uia_learning_control_nothing_left
@@ -445,8 +580,12 @@ private class LearningControl(
                     window.dropShare()
                     window.dropCopies()
                 }
-                window.say(learningRefusal(result.reason, window.thread != null, switched))
+                window.say(
+                    if (noted) learningNoteRefusal(result.reason)
+                    else learningRefusal(result.reason, window.thread != null, switched),
+                )
             }
+            is Result.NoteRefused -> window.say(result.reason.learningLabel())
             Result.Changed -> {
                 window.restart()
                 read(window)
@@ -458,8 +597,8 @@ private class LearningControl(
                 read(window)
             }
             is Result.View, is Result.Activity, is Result.Review, is Result.Applied, is Result.Notes,
-            is Result.Sharing, is Result.ShareReview, is Result.Shared, null ->
-                window.say(R.string.uia_management_unavailable)
+            is Result.Sharing, is Result.ShareReview, is Result.Shared, is Result.NoteFields, is Result.NoteReview,
+            null -> window.say(R.string.uia_management_unavailable)
         }
     }
 
@@ -483,8 +622,8 @@ private class LearningControl(
             val result = page.reply.result
             when {
                 page.reply.status != Status.READY -> missing(window, page.reply.status)
-                result !is Result.Review && result !is Result.ShareReview ->
-                    answered(window, result, (command as? Command.Remember)?.remember)
+                result !is Result.Review && result !is Result.ShareReview && result !is Result.NoteReview ->
+                    answered(window, result, (command as? Command.Remember)?.remember, command.changesNotes())
                 !page.live() -> window.say(R.string.uia_learning_control_review_expired)
                 else -> {
                     window.review = page
@@ -524,11 +663,16 @@ private class LearningControl(
     private fun follow(
         window: LearningWindow, from: LearningPage?, command: Command, unavailable: Int, keep: (LearningPage) -> Boolean,
     ) = start(window) {
-        if (from == null) return@start
+        if (from != null) followed(window, from, command, unavailable, keep)
+    }
+
+    private suspend fun followed(
+        window: LearningWindow, from: LearningPage, command: Command, unavailable: Int, keep: (LearningPage) -> Boolean,
+    ) {
         val page = ask(window, command, from.reply.review)
         if (page == null) {
             window.say(unavailable)
-            return@start
+            return
         }
         var kept = false
         try {
@@ -546,11 +690,45 @@ private class LearningControl(
         }
     }
 
-    fun notes(window: LearningWindow, more: Boolean) = follow(
-        window, if (more) window.notes.lastOrNull() else window.view, if (more) Command.MoreNotes else Command.Notes,
-        R.string.uia_learning_control_notes_unavailable,
+    /** Only a server that knows the note fields can change notes. Without them
+     * the notes stay readable. Both are reads, and nothing is repeated. */
+    fun notes(window: LearningWindow, more: Boolean) = start(window) {
+        val unavailable = R.string.uia_learning_control_notes_unavailable
+        val keep: (LearningPage) -> Boolean = { page ->
+            (page.reply.result is Result.Notes).also { if (it) window.notes += page }
+        }
+        if (more) {
+            window.notes.lastOrNull()?.let { followed(window, it, Command.MoreNotes, unavailable, keep) }
+            return@start
+        }
+        val view = window.view ?: return@start
+        val fields = ask(window, Command.NoteFields, view.reply.review)
+        try {
+            val known = fields?.takeIf {
+                it.reply.status == Status.READY && it.live() && it.reply.result is Result.NoteFields
+            }
+            if (known != null) learnLimits(window, known)
+            followed(window, known ?: view, Command.Notes, unavailable, keep)
+        } finally {
+            fields?.close()
+        }
+    }
+
+    fun fields(window: LearningWindow) = follow(
+        window, window.view, Command.NoteFields, R.string.uia_learning_control_fields_unavailable,
     ) { page ->
-        (page.reply.result is Result.Notes).also { if (it) window.notes += page }
+        (page.reply.result is Result.NoteFields).also {
+            if (it) {
+                learnLimits(window, page)
+                window.dropFields()
+                window.fields = page
+            }
+        }
+    }
+
+    private fun learnLimits(window: LearningWindow, page: LearningPage) {
+        val rows = (page.reply.result as? Result.NoteFields)?.rows ?: return
+        window.limits = rows.associate { it.field to it.maxChars.toInt() }
     }
 
     fun copies(window: LearningWindow, more: Boolean) = follow(
@@ -576,11 +754,13 @@ private class LearningControl(
         val page = (if (again) window.attempt else window.review) ?: return
         if (!page.live() && !page.sent) return
         if (!again) {
-            window.switched = when (val review = page.reply.result) {
+            val review = page.reply.result
+            window.switched = when (review) {
                 is Result.Review -> (review.change as? Change.Remember)?.remember
-                is Result.ShareReview -> null
+                is Result.ShareReview, is Result.NoteReview -> null
                 else -> return
             }
+            window.noted = review is Result.NoteReview
         }
         start(window, R.string.uia_management_unconfirmed) {
             // The page is used up now and closed after the call has returned.
@@ -615,13 +795,14 @@ private class LearningControl(
                 is Result.Applied, is Result.Shared -> {
                     window.restart()
                     window.dropView()
+                    if (window.noted) window.forgetTyped()
                     window.applied = page
                     return true
                 }
-                Result.Unchanged, is Result.Refused, Result.Changed, Result.Protected ->
-                    answered(window, result, window.switched)
+                Result.Unchanged, is Result.Refused, Result.Changed, Result.Protected, is Result.NoteRefused ->
+                    answered(window, result, window.switched, window.noted)
                 is Result.View, is Result.Activity, is Result.Review, is Result.Notes, is Result.Sharing,
-                is Result.ShareReview, null -> window.unknown()
+                is Result.ShareReview, is Result.NoteFields, is Result.NoteReview, null -> window.unknown()
             }
             Status.UNCONFIRMED -> {
                 if (page.reply.review == null) window.unknown()
@@ -647,7 +828,7 @@ private class LearningControl(
 }
 
 /** Every change is previewed first and then confirmed once. A new permission
- * to learn is given only on the server, so the app just shows its command. */
+ * to learn values is given only on the server, so the app just shows its command. */
 @Composable
 private fun PersonalUiaLearningPane(props: PersonalUiaSlotProps) {
     val access = props.access
@@ -692,7 +873,9 @@ private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl
             Text(stringResource(when (place) {
                 LearningPlace.REVIEW -> R.string.uia_persona_editor_review_title
                 LearningPlace.ACTIVITY -> R.string.uia_learning_control_activity
+                LearningPlace.FIELDS -> R.string.uia_learning_control_fields
                 LearningPlace.NOTES -> R.string.uia_learning_control_notes
+                LearningPlace.NOTE -> window.draft?.title ?: R.string.uia_learning_control_notes
                 LearningPlace.COPIES -> R.string.uia_learning_control_copies
                 LearningPlace.SHARE -> R.string.uia_learning_control_share
                 LearningPlace.OVERVIEW, LearningPlace.DETAIL, LearningPlace.APPLIED, LearningPlace.ATTEMPT ->
@@ -714,6 +897,7 @@ private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl
                         when (val review = window.review?.reply?.result) {
                             is Result.Review -> LearningReviewed(review)
                             is Result.ShareReview -> LearningShareReviewed(review)
+                            is Result.NoteReview -> LearningNoteReviewed(review)
                             else -> Unit
                         }
                         if (!props.canChange()) Text(stringResource(R.string.uia_management_pending))
@@ -732,10 +916,15 @@ private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl
                             else -> Unit
                         }
                     LearningPlace.ACTIVITY -> LearningActivity(window, enabled) { control.activity(window, older = true) }
+                    LearningPlace.FIELDS -> LearningNoteFields(window, enabled) {
+                        control.preview(window, it, window.fields)
+                    }
                     LearningPlace.NOTES -> LearningNotes(
                         window, enabled, onShare = { control.share(window, it) },
+                        onChange = { control.preview(window, it, window.notes.lastOrNull()) },
                         onMore = { control.notes(window, more = true) },
                     )
+                    LearningPlace.NOTE -> window.draft?.takeIf { it.page.live() }?.let { LearningNoteStep(it, enabled) }
                     LearningPlace.COPIES -> LearningCopies(
                         window, enabled, onRemove = { control.preview(window, it, window.copies.lastOrNull()) },
                         onMore = { control.copies(window, more = true) },
@@ -758,14 +947,21 @@ private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl
                         review is Result.ShareReview && review.shares -> R.string.uia_learning_control_share_confirm
                         review is Result.ShareReview -> R.string.uia_learning_control_copy_remove
                         review is Result.Review && review.narrows -> R.string.uia_learning_control_apply
+                        review is Result.NoteReview && review.narrows -> R.string.uia_learning_control_apply
                         else -> R.string.uia_learning_control_apply_exact
                     }))
                 }
                 LearningPlace.ATTEMPT -> TextButton(
                     enabled = enabled && props.canChange(), onClick = { control.send(window, again = true) },
                 ) { Text(stringResource(R.string.uia_persona_editor_retry)) }
-                LearningPlace.OVERVIEW, LearningPlace.DETAIL, LearningPlace.ACTIVITY, LearningPlace.NOTES,
-                LearningPlace.COPIES, LearningPlace.SHARE, LearningPlace.APPLIED -> Unit
+                LearningPlace.NOTE -> window.draft?.let { draft ->
+                    val command = draft.command()
+                    TextButton(enabled = enabled && command != null, onClick = {
+                        if (command != null) control.preview(window, command, draft.page)
+                    }) { Text(stringResource(R.string.uia_learning_control_note_check)) }
+                }
+                LearningPlace.OVERVIEW, LearningPlace.DETAIL, LearningPlace.ACTIVITY, LearningPlace.FIELDS,
+                LearningPlace.NOTES, LearningPlace.COPIES, LearningPlace.SHARE, LearningPlace.APPLIED -> Unit
             }
         },
         dismissButton = {
@@ -807,6 +1003,7 @@ private fun LearningOverview(control: LearningControl, window: LearningWindow, e
             Text(stringResource(R.string.uia_learning_control_activity))
         }
         LearningAction(R.string.uia_learning_control_notes, enabled) { control.notes(window, more = false) }
+        LearningAction(R.string.uia_learning_control_fields, enabled) { control.fields(window) }
         LearningAction(R.string.uia_learning_control_copies, enabled) { control.copies(window, more = false) }
     } else if (window.notice == null) {
         Text(stringResource(R.string.uia_learning_control_expired))
@@ -1171,16 +1368,244 @@ private fun LearningCheck(row: ActivityRow) {
 
 /** One page of the short notes. A guess and a waiting proposal are named as such. */
 @Composable
-private fun LearningNotes(window: LearningWindow, enabled: Boolean, onShare: (Int) -> Unit, onMore: () -> Unit) {
-    val page = window.notes.lastOrNull()?.takeIf { it.live() }?.reply?.result as? Result.Notes ?: return
+private fun LearningNotes(
+    window: LearningWindow, enabled: Boolean, onShare: (Int) -> Unit, onChange: (Command) -> Unit, onMore: () -> Unit,
+) {
+    val shown = window.notes.lastOrNull()?.takeIf { it.live() } ?: return
+    val page = shown.reply.result as? Result.Notes ?: return
     if (page.rows.isEmpty()) Text(stringResource(R.string.uia_learning_control_notes_empty))
     else Text(stringResource(R.string.uia_learning_control_notes_hint), style = MaterialTheme.typography.bodySmall)
+    if (!page.manageable) Text(stringResource(R.string.uia_learning_control_notes_change_unavailable))
+    if (page.rows.any { it.state == NoteState.ACTIVE && it.automatic == null }) {
+        Text(stringResource(R.string.uia_learning_control_notes_automatic_unknown))
+    }
     page.rows.forEachIndexed { index, note ->
         HorizontalDivider()
         LearningNote(note)
+        if (note.changeable) LearningNoteActions(note, index, enabled, onChange) { kind, title ->
+            window.openDraft(kind, index, shown, note.field, note, title)
+        }
         if (note.shareable) LearningAction(R.string.uia_learning_control_share, enabled) { onShare(index) }
     }
     if (page.more) LearningAction(R.string.uia_learning_control_notes_more, enabled, onMore)
+}
+
+/** What can follow for one note. An expired one can only be taken away or replaced. */
+@Composable
+private fun LearningNoteActions(
+    note: Note, index: Int, enabled: Boolean, onChange: (Command) -> Unit, onOpen: (LearningNoteKind, Int) -> Unit,
+) {
+    val waiting = note.state == NoteState.PROPOSED
+    val accept = when {
+        waiting -> R.string.uia_learning_control_note_accept
+        note.automatic == true -> R.string.uia_learning_control_note_keep
+        else -> R.string.uia_learning_control_note_release
+    }
+    if (!note.expired) LearningAction(accept, enabled) { onOpen(LearningNoteKind.ACCEPT, accept) }
+    if (waiting) LearningAction(R.string.uia_learning_control_note_reject, enabled) {
+        onChange(Command.RejectNote(index.toUInt()))
+    } else LearningAction(R.string.uia_learning_control_note_remove, enabled) {
+        onChange(Command.RemoveNote(index.toUInt()))
+    }
+    val replace = R.string.uia_learning_control_note_replace
+    LearningAction(replace, enabled) { onOpen(LearningNoteKind.REPLACE, replace) }
+}
+
+/** The limits of every note field and whether notes are taken over there. */
+@Composable
+private fun LearningNoteFields(window: LearningWindow, enabled: Boolean, onChange: (Command) -> Unit) {
+    val shown = window.fields?.takeIf { it.live() } ?: return
+    val page = shown.reply.result as? Result.NoteFields ?: return
+    if (!page.writable) Text(stringResource(R.string.uia_learning_control_read_only))
+    if (page.rows.isEmpty()) Text(stringResource(R.string.uia_learning_control_fields_empty))
+    page.rows.forEachIndexed { index, row ->
+        HorizontalDivider()
+        LearningNoteFieldFacts(row)
+        if (page.writable) LearningNoteFieldActions(row, index, enabled, onChange) { kind, title ->
+            window.openDraft(kind, index, shown, row.field, null, title)
+        }
+    }
+}
+
+@Composable
+private fun LearningNoteFieldFacts(row: NoteField) {
+    val small = MaterialTheme.typography.bodySmall
+    Text(learningNoteField(row.field), style = MaterialTheme.typography.titleMedium)
+    val subject = stringResource(row.subject.learningLabel())
+    Text(
+        if (row.builtIn) subject else "$subject · ${stringResource(R.string.uia_learning_control_field_own)}",
+        style = small,
+    )
+    Text(
+        stringResource(R.string.uia_learning_control_field_used, row.used.toString(), row.maxEntries.toString()),
+        style = small,
+    )
+    Text(stringResource(R.string.uia_learning_control_field_length, row.maxChars.toString()), style = small)
+    val days = row.maxDays
+    Text(
+        if (days == null) stringResource(R.string.uia_learning_control_field_days_open)
+        else stringResource(R.string.uia_learning_control_field_days, days.toString()),
+        style = small,
+    )
+    Text(stringResource(
+        R.string.uia_learning_control_sensitivity, stringResource(row.sensitivity.learningLabel()),
+    ), style = small)
+    Text(stringResource(
+        if (row.proposals) R.string.uia_learning_control_field_proposals_yes
+        else R.string.uia_learning_control_field_proposals_no,
+    ))
+    val mode = row.automatic
+    if (mode == null) Text(stringResource(R.string.uia_learning_control_automatic_off))
+    else {
+        LearningNoteModeFacts(mode)
+        Text(stringResource(learningNoteEffect(mode.forModel, mode.sensitivity, project = null).learningLabel()))
+    }
+}
+
+@Composable
+private fun LearningNoteFieldActions(
+    row: NoteField, index: Int, enabled: Boolean, onChange: (Command) -> Unit, onOpen: (LearningNoteKind, Int) -> Unit,
+) {
+    val add = R.string.uia_learning_control_note_add
+    LearningAction(add, enabled) { onOpen(LearningNoteKind.ADD, add) }
+    val running = row.automatic != null
+    if (row.automaticAllowed) {
+        val automatic = if (running) R.string.uia_learning_control_automatic_change
+        else R.string.uia_learning_control_automatic_start
+        LearningAction(automatic, enabled) { onOpen(LearningNoteKind.AUTOMATIC, automatic) }
+    } else if (!running) {
+        Text(
+            stringResource(R.string.uia_learning_control_automatic_not_allowed),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+    if (running) LearningAction(R.string.uia_learning_control_automatic_stop, enabled) {
+        onChange(Command.StopAutomaticNotes(index.toUInt()))
+    }
+}
+
+/** Notes left, end and classification of an automatic mode. */
+@Composable
+private fun LearningNoteModeFacts(mode: NoteMode) {
+    Text(stringResource(
+        R.string.uia_learning_control_automatic_on, mode.remaining.toString(), personalUiaTimestamp(mode.expiresAt),
+    ))
+    Text(stringResource(
+        R.string.uia_learning_control_sensitivity, stringResource(mode.sensitivity.learningLabel()),
+    ), style = MaterialTheme.typography.bodySmall)
+}
+
+/** The choices of one note change. Nothing is changed before its review. */
+@Composable
+private fun LearningNoteStep(draft: LearningNoteDraft, enabled: Boolean) {
+    Text(learningNoteField(draft.field), style = MaterialTheme.typography.titleSmall)
+    draft.note?.let { Text(it.text) }
+    if (draft.written) {
+        LearningLineInput(
+            draft.text, R.string.uia_learning_control_note_text, draft.validText != null, draft.limit, enabled,
+        ) { draft.text = it }
+        LearningLineInput(
+            draft.reason, R.string.uia_learning_control_note_why, draft.validReason != null, LearningReasonChars,
+            enabled,
+        ) { draft.reason = it }
+    }
+    if (draft.kind == LearningNoteKind.AUTOMATIC) {
+        Text(stringResource(R.string.uia_learning_control_automatic_hint))
+        LearningCountInput(
+            draft.budget, R.string.uia_learning_control_automatic_budget, draft.validBudget != null, enabled,
+        ) { draft.budget = it }
+        LearningCountInput(
+            draft.days, R.string.uia_learning_control_automatic_days, draft.validDays != null, enabled,
+        ) { draft.days = it }
+        if (draft.validBudget == null || draft.validDays == null) {
+            Text(stringResource(R.string.uia_learning_control_automatic_limits))
+        }
+    }
+    HorizontalDivider()
+    val accepts = draft.kind == LearningNoteKind.ACCEPT
+    Text(stringResource(R.string.uia_learning_control_choice_reader), style = MaterialTheme.typography.titleSmall)
+    PersonaChoice(
+        if (accepts) listOf(null, false, true) else listOf<Boolean?>(false, true), draft.forModel,
+        { learningReaderLabel(it) },
+    ) { draft.forModel = it }
+    Text(stringResource(R.string.uia_learning_control_choice_sensitivity), style = MaterialTheme.typography.titleSmall)
+    // The server never takes over sensitive notes on its own.
+    val sensitive = Sensitivity.SENSITIVE.takeIf { draft.kind != LearningNoteKind.AUTOMATIC }
+    PersonaChoice(
+        listOf<Sensitivity?>(null) + listOfNotNull(Sensitivity.NORMAL, Sensitivity.UNSPECIFIED, sensitive),
+        draft.sensitivity,
+        {
+            it?.learningLabel() ?: if (accepts) R.string.uia_learning_control_choice_keep
+            else R.string.uia_learning_control_choice_field
+        },
+    ) { draft.sensitivity = it }
+    if (draft.conflict) Text(stringResource(R.string.uia_learning_control_note_conflict_sensitive))
+}
+
+private fun learningReaderLabel(forModel: Boolean?): Int = when (forModel) {
+    null -> R.string.uia_learning_control_choice_keep
+    false -> R.string.uia_learning_control_choice_owner
+    true -> R.string.uia_learning_control_choice_model
+}
+
+@Composable
+private fun LearningLineInput(
+    value: String, label: Int, valid: Boolean, max: Int, enabled: Boolean, onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value, onValueChange = { onChange(it.replace('\n', ' ')) }, enabled = enabled, maxLines = 10,
+        label = { Text(stringResource(label)) }, isError = !valid && value.isNotBlank(),
+        modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+    )
+    if (!valid) Text(
+        stringResource(R.string.uia_learning_control_share_wording_rule, max.toString()),
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun LearningCountInput(
+    value: String, label: Int, valid: Boolean, enabled: Boolean, onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value, onValueChange = onChange, enabled = enabled, singleLine = true, isError = !valid,
+        label = { Text(stringResource(label)) }, modifier = Modifier.fillMaxWidth(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+}
+
+/** The effect in the words of the server, with everything that it concerns. */
+@Composable
+private fun LearningNoteReviewed(review: Result.NoteReview) {
+    val title = MaterialTheme.typography.titleSmall
+    Text("${stringResource(review.action.learningLabel())} · ${learningNoteField(review.field)}", style = title)
+    val stops = review.action == NoteAction.STOP_AUTOMATIC
+    Text(stringResource(
+        if (stops) R.string.uia_learning_control_effect_automatic_stop else review.effect.learningLabel(),
+    ))
+    review.mode?.let { LearningNoteModeFacts(it) }
+    if (review.action == NoteAction.AUTOMATIC) Text(stringResource(R.string.uia_learning_control_automatic_hint))
+    review.note?.let { note ->
+        HorizontalDivider()
+        Text(stringResource(
+            if (review.effect == NoteEffect.REMOVED) R.string.uia_learning_control_note_removed
+            else R.string.uia_learning_control_note_after,
+        ), style = title)
+        LearningNote(note)
+    }
+    review.replaces?.let { note ->
+        HorizontalDivider()
+        Text(stringResource(R.string.uia_learning_control_note_replaced), style = title)
+        LearningNote(note)
+    }
+}
+
+/** What a stored note does, decided in the order of the server. */
+internal fun learningNoteEffect(forModel: Boolean, sensitivity: Sensitivity, project: String?): NoteEffect = when {
+    !forModel -> NoteEffect.OWNER_ONLY
+    sensitivity != Sensitivity.NORMAL -> NoteEffect.UNCLASSIFIED
+    project != null -> NoteEffect.PROJECT
+    else -> NoteEffect.WHEN_DISCLOSED
 }
 
 @Composable
@@ -1189,6 +1614,7 @@ private fun LearningNote(note: Note) {
     val state = stringResource(note.state.learningLabel())
     Text("${learningNoteField(note.field)} · $state", style = MaterialTheme.typography.titleSmall)
     Text(note.text)
+    if (note.automatic == true) Text(stringResource(R.string.uia_learning_control_note_automatic))
     Text(stringResource(note.assertion.learningLabel()))
     Text(stringResource(R.string.uia_learning_control_note_reason, note.reason), style = small)
     Text(learningNoteSources(note.sources), style = small)
@@ -1215,9 +1641,11 @@ private fun LearningNote(note: Note) {
     Text(stringResource(
         R.string.uia_learning_control_sensitivity, stringResource(note.sensitivity.learningLabel()),
     ), style = small)
-    Text(stringResource(
-        if (note.forModel) R.string.uia_learning_control_note_model else R.string.uia_learning_control_note_owner_only,
-    ), style = small)
+    Text(stringResource(when (val effect = learningNoteEffect(note.forModel, note.sensitivity, project)) {
+        NoteEffect.OWNER_ONLY -> R.string.uia_learning_control_note_owner_only
+        NoteEffect.WHEN_DISCLOSED -> R.string.uia_learning_control_note_model
+        else -> effect.learningLabel()
+    }), style = small)
 }
 
 @Composable
@@ -1441,6 +1869,47 @@ private fun Reason.learningLabel(): Int = when (this) {
 internal fun learningRefusal(reason: Refusal, named: Boolean, switched: Boolean?): Int =
     if (reason == Refusal.NOT_SUPPORTED && named && switched != null) R.string.uia_learning_control_named_refused
     else reason.learningLabel()
+
+/** The refusals that mean something else for a note than for a learned value. */
+internal fun learningNoteRefusal(reason: Refusal): Int = when (reason) {
+    Refusal.NOT_PERMITTED -> R.string.uia_learning_control_note_refused_rule
+    Refusal.NOT_SUPPORTED -> R.string.uia_learning_control_note_refused_field
+    Refusal.OUTSIDE_TIME -> R.string.uia_learning_control_note_refused_time
+    else -> reason.learningLabel()
+}
+
+private fun NoteRefusal.learningLabel(): Int = when (this) {
+    NoteRefusal.UNKNOWN_NOTE -> R.string.uia_learning_control_note_refused_unknown_note
+    NoteRefusal.UNKNOWN_FIELD -> R.string.uia_learning_control_note_refused_unknown_field
+    NoteRefusal.TEXT -> R.string.uia_learning_control_note_refused_text
+    NoteRefusal.SCREENED -> R.string.uia_learning_control_note_refused_screened
+    NoteRefusal.TERMS -> R.string.uia_learning_control_note_refused_terms
+    NoteRefusal.NO_ROOM -> R.string.uia_learning_control_note_refused_no_room
+    NoteRefusal.SOURCE_EXCLUDED -> R.string.uia_learning_control_note_refused_source
+}
+
+private fun NoteAction.learningLabel(): Int = when (this) {
+    NoteAction.ACCEPT -> R.string.uia_learning_control_note_accept
+    NoteAction.REJECT -> R.string.uia_learning_control_note_reject
+    NoteAction.ADD -> R.string.uia_learning_control_note_add
+    NoteAction.REMOVE -> R.string.uia_learning_control_note_remove
+    NoteAction.AUTOMATIC -> R.string.uia_learning_control_automatic_start
+    NoteAction.STOP_AUTOMATIC -> R.string.uia_learning_control_automatic_stop
+}
+
+private fun NoteEffect.learningLabel(): Int = when (this) {
+    NoteEffect.REMOVED -> R.string.uia_learning_control_effect_removed
+    NoteEffect.OWNER_ONLY -> R.string.uia_learning_control_effect_owner_only
+    NoteEffect.UNCLASSIFIED -> R.string.uia_learning_control_effect_unclassified
+    NoteEffect.PROJECT -> R.string.uia_learning_control_effect_project
+    NoteEffect.WHEN_DISCLOSED -> R.string.uia_learning_control_effect_when_disclosed
+}
+
+private fun NoteSubject.learningLabel(): Int = when (this) {
+    NoteSubject.ASSISTANT -> R.string.uia_learning_control_subject_assistant
+    NoteSubject.USER -> R.string.uia_learning_control_subject_user
+    NoteSubject.INTERACTION -> R.string.uia_learning_control_subject_interaction
+}
 
 private fun Refusal.learningLabel(): Int = when (this) {
     Refusal.NOT_PERMITTED -> R.string.uia_learning_control_refused_permission

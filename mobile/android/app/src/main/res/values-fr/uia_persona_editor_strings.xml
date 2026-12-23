@@ -107,4 +107,19 @@
     <string name="uia_persona_editor_learned_checkpoint">Mentionne l’état vérifié de son travail</string>
     <string name="uia_persona_editor_learned_evidence">Rend compte avec des preuves</string>
     <string name="uia_persona_editor_learned_attempt">Rend compte de chaque tentative séparément</string>
+    <string name="uia_persona_editor_learning">Règle d’apprentissage</string>
+    <string name="uia_persona_editor_learning_unavailable">La règle d’apprentissage n’est pas disponible sur ce serveur pour le moment. Cela ne veut pas dire que l’apprentissage est désactivé.</string>
+    <string name="uia_persona_editor_learning_hint">La règle fixe jusqu’où cette UIA peut s’adapter. À elle seule, elle ne donne aucune autorisation d’apprendre.</string>
+    <string name="uia_persona_editor_learning_follow">Comme dans l’UIA installée</string>
+    <string name="uia_persona_editor_learning_off">Désactivé</string>
+    <string name="uia_persona_editor_learning_proposals">Seulement des propositions</string>
+    <string name="uia_persona_editor_learning_automatic">Automatique pour les champs choisis</string>
+    <string name="uia_persona_editor_learning_fields_choose">Choisissez au moins un champ.</string>
+    <string name="uia_persona_editor_learning_current">Votre choix : %1$s</string>
+    <string name="uia_persona_editor_learning_installed">UIA installée : %1$s</string>
+    <string name="uia_persona_editor_learning_disabled">L’UIA installée interdit l’apprentissage. Aucun choix n’y change rien.</string>
+    <string name="uia_persona_editor_learning_inherits">La règle de l’UIA installée s’applique de nouveau.</string>
+    <string name="uia_persona_editor_learning_ends">Avec cette modification, toute autorisation automatique donnée auparavant prend fin, y compris le mode automatique des champs de notes. Si vous en voulez encore une, donnez-la de nouveau ensuite.</string>
+    <string name="uia_persona_editor_learning_off_ends">Avec « Désactivé », les autorisations avec propositions prennent fin aussi.</string>
+    <string name="uia_persona_editor_learning_preview">Vérifier cette règle</string>
 </resources>

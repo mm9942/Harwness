@@ -2,9 +2,11 @@
 //! the state, previews one change and confirms exactly that preview. The app
 //! names a row only by its position on one page and never supplies a revision,
 //! a review token, a record reference or a request ID. It can narrow, correct
-//! or forget. A new permission to learn is given only on the host. A lesson
-//! can be copied to a shared space that the owner prepared before. The app
-//! never names a note, a copy or its revision itself.
+//! or forget. A new permission to learn values is given only on the host. A
+//! short note can be accepted, rejected, added or removed, and a note field can
+//! get a bounded automatic mode here. A lesson can be copied to a shared space
+//! that the owner prepared before. The app never supplies a note ID, a field
+//! name, a copy, a revision or an end time itself.
 
 use super::super::{
     MobileLearningScope, MobilePersonalUiaSettingsStatus as Status, MobileSharedMemoryState,
@@ -17,15 +19,17 @@ use std::sync::Arc;
 use {
     super::super::{PersonalUiaReader, valid_interval},
     harw_protocol::uia::{
-        AssistantCapability, AssistantLearnedField, AssistantLearnedPreference,
-        AssistantLearnedValue, AssistantLearningActivityReason, AssistantLearningActivityRow,
-        AssistantLearningActivityState, AssistantLearningConfidence,
+        ASSISTANT_LEARNING_NOTE_MODE_DAYS, AssistantCapability, AssistantLearnedField,
+        AssistantLearnedPreference, AssistantLearnedValue, AssistantLearningActivityReason,
+        AssistantLearningActivityRow, AssistantLearningActivityState, AssistantLearningConfidence,
         AssistantLearningControlAction, AssistantLearningControlChange,
         AssistantLearningControlReply, AssistantLearningControlRequest,
         AssistantLearningControlResult, AssistantLearningCopyState, AssistantLearningDestination,
         AssistantLearningEvidence, AssistantLearningFieldRow, AssistantLearningMode,
-        AssistantLearningNote, AssistantLearningNoteAssertion, AssistantLearningNoteSource,
-        AssistantLearningNoteState, AssistantLearningPolicy, AssistantLearningReader,
+        AssistantLearningNote, AssistantLearningNoteAssertion, AssistantLearningNoteChange,
+        AssistantLearningNoteEffect, AssistantLearningNoteFieldRow, AssistantLearningNoteMode,
+        AssistantLearningNoteRefusal, AssistantLearningNoteSource, AssistantLearningNoteState,
+        AssistantLearningNoteSubject, AssistantLearningPolicy, AssistantLearningReader,
         AssistantLearningRefusal, AssistantLearningSharedCopy, AssistantLearningSlot,
         AssistantLearningSlotRow, AssistantLearningSource, AssistantPermissionsRequest,
         AssistantSensitivity, AssistantThreadId,
@@ -42,6 +46,10 @@ use {
 /// Longest display of one answer without a new read.
 #[cfg(feature = "onion")]
 const LEASE_MILLIS: u64 = 90_000;
+
+/// Most notes that one automatic mode can take over, as on the host.
+#[cfg(feature = "onion")]
+const NOTE_MODE_BUDGET: u16 = 64;
 
 /// Only the conversation right counts here. The host decides about the device,
 /// and an older host is noticed only on the first read.
@@ -237,6 +245,89 @@ pub enum MobileLearningConfidence {
     High,
 }
 
+/// Whom or what the notes of a field describe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteSubject {
+    Assistant,
+    User,
+    Interaction,
+}
+
+/// What a note does after the change. No effect ever gives a right, a tool or
+/// a budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteEffect {
+    /// Nothing stays in effect.
+    Removed,
+    /// Only the owner reads it. The model never gets it.
+    OwnerOnly,
+    /// Meant for the model but not marked as normal, so it stays away from it.
+    Unclassified,
+    /// It belongs to one project, so it stays away from the model.
+    Project,
+    /// The model may read it only while a disclosure approval names the field.
+    /// Whether one exists is not stated here.
+    WhenDisclosed,
+}
+
+/// Why a note change was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteRefusal {
+    UnknownNote,
+    UnknownField,
+    /// Empty, too long or not one plain line.
+    Text,
+    /// Private data or wording that addresses the model.
+    Screened,
+    /// Scope, time or classification do not fit the field.
+    Terms,
+    NoRoom,
+    /// The conversation or a message behind the note is excluded.
+    SourceExcluded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileLearningNoteAction {
+    Accept,
+    Reject,
+    Add,
+    Remove,
+    Automatic,
+    StopAutomatic,
+}
+
+/// The live automatic mode of one note field.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningNoteMode {
+    /// Notes that can still be taken over.
+    pub remaining: u16,
+    pub expires_at: String,
+    pub for_model: bool,
+    pub sensitivity: MobileSensitivity,
+}
+
+/// One note field. The commands name it by its position.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLearningNoteField {
+    pub field: String,
+    /// Otherwise the owner defined it.
+    pub built_in: bool,
+    pub subject: MobileLearningNoteSubject,
+    pub max_chars: u16,
+    pub max_entries: u16,
+    /// Stored notes of this field, waiting ones included.
+    pub used: u16,
+    /// None means that a note of this field can last without an end.
+    pub max_days: Option<u16>,
+    pub sensitivity: MobileSensitivity,
+    /// Whether the assistant may propose notes for it at all.
+    pub proposals: bool,
+    /// `AutomaticNotes` can follow. The host decides again.
+    pub automatic_allowed: bool,
+    /// None means that each note waits for the owner.
+    pub automatic: Option<MobileLearningNoteMode>,
+}
+
 /// One short note. The commands name it by its position on its page. No
 /// `Debug`, because the text is private.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -262,6 +353,13 @@ pub struct MobileLearningNote {
     pub state: MobileLearningNoteState,
     /// `Share` can follow. The host decides again.
     pub shareable: bool,
+    /// The note was taken over without a review. None means unknown and is
+    /// never shown as reviewed.
+    #[uniffi(default = None)]
+    pub automatic: Option<bool>,
+    /// The note commands can follow. The host decides again.
+    #[uniffi(default = false)]
+    pub changeable: bool,
 }
 
 /// A shared space that this assistant may write lessons to.
@@ -417,6 +515,58 @@ pub enum MobileLearningCommand {
     Unshare {
         index: u32,
     },
+    /// The note fields with their limits and automatic modes. Asked with that
+    /// page, `Notes` can also mark and change the notes.
+    NoteFields,
+    /// Previews accepting a proposed note. On an active one it only changes who
+    /// may read it and ends its automatic mark. None keeps the stored value.
+    AcceptNote {
+        index: u32,
+        #[uniffi(default = None)]
+        for_model: Option<bool>,
+        #[uniffi(default = None)]
+        sensitivity: Option<MobileSensitivity>,
+    },
+    /// Previews discarding a note that still waits for the owner.
+    RejectNote {
+        index: u32,
+    },
+    RemoveNote {
+        index: u32,
+    },
+    /// Previews an own entry in the same field that takes the place of the note.
+    ReplaceNote {
+        index: u32,
+        text: String,
+        reason: String,
+        for_model: bool,
+        /// None uses the value of the field.
+        sensitivity: Option<MobileSensitivity>,
+    },
+    /// Previews an own entry. The field is a position on the fields page.
+    AddNote {
+        field: u32,
+        text: String,
+        reason: String,
+        for_model: bool,
+        /// None uses the value of the field.
+        sensitivity: Option<MobileSensitivity>,
+    },
+    /// Previews taking over later notes of the field without a review.
+    AutomaticNotes {
+        field: u32,
+        /// Number of notes until the mode ends.
+        budget: u16,
+        /// Counted from the time at which the host read the page.
+        days: u16,
+        for_model: bool,
+        /// None uses the value of the field.
+        sensitivity: Option<MobileSensitivity>,
+    },
+    /// Previews the end of that mode. Notes that were taken over stay.
+    StopAutomaticNotes {
+        field: u32,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
@@ -465,6 +615,9 @@ pub enum MobileLearningResult {
     Notes {
         rows: Vec<MobileLearningNote>,
         more: bool,
+        /// False if the note fields were not answered before. Then no note can
+        /// be changed here.
+        manageable: bool,
     },
     Sharing {
         /// Only on the first page.
@@ -494,6 +647,29 @@ pub enum MobileLearningResult {
         replayed: bool,
         /// False if a copy was taken back.
         shares: bool,
+    },
+    NoteFields {
+        rows: Vec<MobileLearningNoteField>,
+        /// False if this device may only read.
+        writable: bool,
+    },
+    /// The whole effect of a note change.
+    NoteReview {
+        action: MobileLearningNoteAction,
+        field: String,
+        /// The change only takes something away.
+        narrows: bool,
+        effect: MobileLearningNoteEffect,
+        /// The note as it is afterwards, or the one that is removed.
+        note: Option<Box<MobileLearningNote>>,
+        /// The note that an added one takes the place of.
+        replaces: Option<Box<MobileLearningNote>>,
+        mode: Option<MobileLearningNoteMode>,
+    },
+    /// Nothing was changed. A text or a choice that can never be accepted is
+    /// refused here without being sent.
+    NoteRefused {
+        reason: MobileLearningNoteRefusal,
     },
 }
 
@@ -570,6 +746,7 @@ enum Bound {
         next: Option<u16>,
     },
     Notes(Notes),
+    NoteFields(NoteFields),
     Sharing(Sharing),
     Reviewed(Attempt),
     /// A confirmed change without an answer.
@@ -598,8 +775,51 @@ struct View {
 struct Notes {
     expected: u64,
     next: Option<u16>,
-    /// One entry per displayed note, with whether it can be shared.
-    rows: Vec<(ContentDigest, bool)>,
+    writable: bool,
+    /// None if the note fields were not answered before.
+    taken: Option<Taken>,
+    /// One entry per displayed note in the same order.
+    rows: Vec<NoteRow>,
+}
+
+/// The host side of one displayed note.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct NoteRow {
+    id: ContentDigest,
+    field: String,
+    state: AssistantLearningNoteState,
+    shareable: bool,
+}
+
+/// Which notes one state took over without a review.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct Taken {
+    generation: u64,
+    automatic: Vec<ContentDigest>,
+}
+
+/// The host side of the page of note fields.
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct NoteFields {
+    expected: u64,
+    checked_at: Timestamp,
+    writable: bool,
+    /// One entry per displayed field in the same order.
+    rows: Vec<FieldState>,
+    automatic: Vec<ContentDigest>,
+}
+
+#[cfg(feature = "onion")]
+#[derive(Clone)]
+struct FieldState {
+    name: String,
+    /// The host permits an automatic mode now.
+    allowed: bool,
+    /// An automatic mode is live.
+    running: bool,
 }
 
 /// One page of copies with the notes page and the destinations before it.
@@ -689,6 +909,8 @@ enum Before {
         change: AssistantLearningControlChange,
     },
     Page(Kept),
+    /// What the notes are marked with. None means that this is unknown.
+    Taken(Option<Taken>),
 }
 
 /// The exchange behind a command.
@@ -700,9 +922,15 @@ enum Step {
         offset: u16,
         kept: Kept,
     },
+    /// A page of notes with the marks for it.
+    Notes {
+        offset: u16,
+        expected: Option<u64>,
+        taken: Option<Taken>,
+    },
     Preview(Proposal),
-    /// Expected generation and change of a share or its withdrawal.
-    PreviewShare {
+    /// Expected generation and a change whose review the host words itself.
+    PreviewChange {
         expected: u64,
         change: AssistantLearningControlChange,
     },
@@ -733,10 +961,20 @@ impl Bound {
                 offset,
                 expected: Some(expected),
             })),
-            (Self::View(_), Command::Notes) => Ok(Step::Read(Action::Notes {
+            (Self::View(_), Command::NoteFields) => Ok(Step::Read(Action::NoteFields {})),
+            (Self::View(_), Command::Notes) => Ok(Step::Notes {
                 offset: 0,
                 expected: None,
-            })),
+                taken: None,
+            }),
+            (Self::NoteFields(page), Command::Notes) => Ok(Step::Notes {
+                offset: 0,
+                expected: None,
+                taken: Some(Taken {
+                    generation: page.expected,
+                    automatic: page.automatic,
+                }),
+            }),
             (Self::View(_), Command::Sharing) => Ok(Step::Follow {
                 offset: 0,
                 kept: Kept::default(),
@@ -745,13 +983,15 @@ impl Bound {
                 Self::Notes(Notes {
                     expected,
                     next: Some(offset),
+                    taken,
                     ..
                 }),
                 Command::MoreNotes,
-            ) => Ok(Step::Read(Action::Notes {
+            ) => Ok(Step::Notes {
                 offset,
                 expected: Some(expected),
-            })),
+                taken,
+            }),
             (Self::Notes(notes), Command::Sharing) => Ok(Step::Follow {
                 offset: 0,
                 kept: Kept {
@@ -767,6 +1007,8 @@ impl Bound {
                 }),
                 Command::MoreCopies,
             ) => Ok(Step::Follow { offset, kept }),
+            (Self::Notes(page), command) => page.propose(command),
+            (Self::NoteFields(page), command) => page.propose(command),
             (Self::Sharing(page), command) => page.propose(command),
             (Self::View(view), command) => view.propose(command).map(Step::Preview),
             (Self::Reviewed(attempt), Command::Confirm) => Ok(Step::Write {
@@ -779,6 +1021,143 @@ impl Bound {
     }
 }
 
+/// The row at a position that the app named.
+#[cfg(feature = "onion")]
+fn at<T>(mut rows: Vec<T>, index: u32) -> Result<T, Status> {
+    let index = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
+    if index >= rows.len() {
+        return Err(Status::RefreshRequired);
+    }
+    Ok(rows.swap_remove(index))
+}
+
+#[cfg(feature = "onion")]
+impl Notes {
+    /// One change of a note of this page. Without the answer about the note
+    /// fields it is unknown which notes were reviewed, so none can be changed.
+    fn propose(self, command: MobileLearningCommand) -> Result<Step, Status> {
+        use AssistantLearningNoteChange as Change;
+        use MobileLearningCommand as Command;
+        let index = match &command {
+            Command::AcceptNote { index, .. }
+            | Command::RejectNote { index }
+            | Command::RemoveNote { index }
+            | Command::ReplaceNote { index, .. } => *index,
+            _ => return Err(Status::RefreshRequired),
+        };
+        if self.taken.is_none() {
+            return Err(Status::RefreshRequired);
+        }
+        if !self.writable {
+            return Err(Status::Denied);
+        }
+        let row = at(self.rows, index)?;
+        let change = match command {
+            Command::AcceptNote {
+                for_model,
+                sensitivity,
+                ..
+            } => Change::Accept {
+                note: row.id,
+                for_model,
+                sensitivity: sensitivity.map(Into::into),
+            },
+            Command::RejectNote { .. } if row.state == AssistantLearningNoteState::Proposed => {
+                Change::Reject { note: row.id }
+            }
+            Command::RemoveNote { .. } => Change::Remove { note: row.id },
+            Command::ReplaceNote {
+                text,
+                reason,
+                for_model,
+                sensitivity,
+                ..
+            } => Change::Add {
+                field: row.field,
+                text,
+                reason,
+                for_model,
+                sensitivity: sensitivity.map(Into::into),
+                valid_until: None,
+                replaces: Some(row.id),
+            },
+            _ => return Err(Status::RefreshRequired),
+        };
+        Ok(Step::PreviewChange {
+            expected: self.expected,
+            change: AssistantLearningControlChange::Note { change },
+        })
+    }
+}
+
+#[cfg(feature = "onion")]
+impl NoteFields {
+    /// An own entry in one field of this page, or its automatic mode. The end
+    /// counts from the time of the host, so it never exceeds the longest one.
+    fn propose(self, command: MobileLearningCommand) -> Result<Step, Status> {
+        use AssistantLearningNoteChange as Change;
+        use MobileLearningCommand as Command;
+        let index = match &command {
+            Command::AddNote { field, .. }
+            | Command::AutomaticNotes { field, .. }
+            | Command::StopAutomaticNotes { field } => *field,
+            _ => return Err(Status::RefreshRequired),
+        };
+        if !self.writable {
+            return Err(Status::Denied);
+        }
+        let row = at(self.rows, index)?;
+        let change = match command {
+            Command::AddNote {
+                text,
+                reason,
+                for_model,
+                sensitivity,
+                ..
+            } => Change::Add {
+                field: row.name,
+                text,
+                reason,
+                for_model,
+                sensitivity: sensitivity.map(Into::into),
+                valid_until: None,
+                replaces: None,
+            },
+            Command::AutomaticNotes {
+                budget,
+                days,
+                for_model,
+                sensitivity,
+                ..
+            } if row.allowed => {
+                if !(1..=ASSISTANT_LEARNING_NOTE_MODE_DAYS).contains(&days)
+                    || !(1..=NOTE_MODE_BUDGET).contains(&budget)
+                {
+                    return Err(Status::Denied);
+                }
+                Change::Automatic {
+                    field: row.name,
+                    budget,
+                    expires_at: self
+                        .checked_at
+                        .checked_add(SignedDuration::from_hours(24 * i64::from(days)))
+                        .map_err(|_| Status::Denied)?,
+                    for_model,
+                    sensitivity: sensitivity.map(Into::into),
+                }
+            }
+            Command::StopAutomaticNotes { .. } if row.running => {
+                Change::StopAutomatic { field: row.name }
+            }
+            _ => return Err(Status::RefreshRequired),
+        };
+        Ok(Step::PreviewChange {
+            expected: self.expected,
+            change: AssistantLearningControlChange::Note { change },
+        })
+    }
+}
+
 #[cfg(feature = "onion")]
 impl Sharing {
     /// A share or its withdrawal. A note comes only from the kept notes page
@@ -786,13 +1165,6 @@ impl Sharing {
     fn propose(self, command: MobileLearningCommand) -> Result<Step, Status> {
         use AssistantLearningControlChange as Change;
         use MobileLearningCommand as Command;
-        fn at<T>(mut rows: Vec<T>, index: u32) -> Result<T, Status> {
-            let index = usize::try_from(index).map_err(|_| Status::RefreshRequired)?;
-            if index >= rows.len() {
-                return Err(Status::RefreshRequired);
-            }
-            Ok(rows.swap_remove(index))
-        }
         let (expected, change) = match command {
             Command::Share {
                 note,
@@ -800,11 +1172,12 @@ impl Sharing {
                 text,
             } => {
                 let notes = self.kept.notes.ok_or(Status::RefreshRequired)?;
-                let (note, shareable) = at(notes.rows, note)?;
-                if !shareable {
+                let note = at(notes.rows, note)?;
+                if !note.shareable {
                     return Err(Status::RefreshRequired);
                 }
                 let space = at(self.kept.destinations, destination)?;
+                let note = note.id;
                 (notes.expected, Change::Share { note, space, text })
             }
             Command::Unshare { index } => {
@@ -827,7 +1200,7 @@ impl Sharing {
         if !self.writable {
             return Err(Status::Denied);
         }
-        Ok(Step::PreviewShare { expected, change })
+        Ok(Step::PreviewChange { expected, change })
     }
 }
 
@@ -948,7 +1321,15 @@ impl View {
             | Command::Sharing
             | Command::MoreCopies
             | Command::Share { .. }
-            | Command::Unshare { .. } => return Err(Status::RefreshRequired),
+            | Command::Unshare { .. }
+            | Command::NoteFields
+            | Command::AcceptNote { .. }
+            | Command::RejectNote { .. }
+            | Command::RemoveNote { .. }
+            | Command::ReplaceNote { .. }
+            | Command::AddNote { .. }
+            | Command::AutomaticNotes { .. }
+            | Command::StopAutomaticNotes { .. } => return Err(Status::RefreshRequired),
         };
         Ok(Proposal {
             expected: self.expected,
@@ -1034,6 +1415,39 @@ fn limit(
             expires_at: expires_at.to_string(),
         },
     )
+}
+
+/// Why a note change that fails its own check is not sent.
+#[cfg(feature = "onion")]
+fn unsendable(action: &AssistantLearningControlAction) -> Option<MobileLearningNoteRefusal> {
+    use AssistantLearningNoteChange as Change;
+    let AssistantLearningControlAction::Preview {
+        change: AssistantLearningControlChange::Note { change },
+        ..
+    } = action
+    else {
+        return None;
+    };
+    match change {
+        // A sensitive text never goes to the model.
+        Change::Accept {
+            for_model: Some(true),
+            sensitivity: Some(AssistantSensitivity::Sensitive),
+            ..
+        }
+        | Change::Add {
+            for_model: true,
+            sensitivity: Some(AssistantSensitivity::Sensitive),
+            ..
+        }
+        | Change::Automatic {
+            for_model: true,
+            sensitivity: Some(AssistantSensitivity::Sensitive),
+            ..
+        } => Some(MobileLearningNoteRefusal::Terms),
+        Change::Add { .. } => Some(MobileLearningNoteRefusal::Text),
+        _ => None,
+    }
 }
 
 /// The permission read just before the first page already ended the view of a
@@ -1296,27 +1710,108 @@ fn project(
             },
             None,
         ),
-        Host::NoteFields { .. } | Host::NoteReview { .. } | Host::NoteRefused { .. } => {
-            return Err(Status::Unavailable);
+        Host::NoteFields {
+            rows,
+            automatic_notes,
+        } => {
+            let next = Bound::NoteFields(NoteFields {
+                expected: source.generation,
+                checked_at: source.checked_at,
+                writable: source.writable,
+                rows: rows
+                    .iter()
+                    .map(|row| FieldState {
+                        name: row.field.clone(),
+                        allowed: row.automatic_allowed,
+                        running: row.automatic.is_some(),
+                    })
+                    .collect(),
+                automatic: automatic_notes,
+            });
+            let shown = Shown::NoteFields {
+                rows: rows.into_iter().map(Into::into).collect(),
+                writable: source.writable,
+            };
+            (shown, Some(next))
         }
+        Host::NoteReview {
+            review,
+            review_until,
+            effect,
+            note,
+            replaces,
+            mode,
+        } => {
+            let Before::Change { expected, change } = before else {
+                return Err(Status::Unavailable);
+            };
+            let AssistantLearningControlChange::Note { change: wanted } = &change else {
+                return Err(Status::Unavailable);
+            };
+            let (action, field) =
+                note_action(wanted, note.as_deref()).ok_or(Status::Unavailable)?;
+            // Nothing can start from a note inside a review.
+            let shown_note = |note: Box<AssistantLearningNote>| {
+                Box::new(displayed_note(*note, false, None, false))
+            };
+            let shown = Shown::NoteReview {
+                action,
+                field,
+                narrows: change.narrows(),
+                effect: effect.into(),
+                note: note.map(shown_note),
+                replaces: replaces.map(shown_note),
+                mode: mode.map(Into::into),
+            };
+            let next = reviewed(expected, change, review, review_until);
+            (shown, Some(next))
+        }
+        Host::NoteRefused { reason } => (
+            Shown::NoteRefused {
+                reason: reason.into(),
+            },
+            None,
+        ),
         Host::Conflict {} => (Shown::Changed, None),
         Host::Protected {} => (Shown::Protected, None),
         Host::Notes { rows, next_offset } => {
-            let next = Bound::Notes(Notes {
-                expected: source.generation,
-                next: next_offset,
-                rows: rows
-                    .iter()
-                    .map(|note| (note.id, note.shareable && source.writable))
-                    .collect(),
-            });
+            let taken = match before {
+                Before::Taken(taken) => taken,
+                _ => None,
+            };
+            let manageable = taken.is_some();
+            // The marks of another state say nothing about these notes.
+            let marks = taken
+                .as_ref()
+                .filter(|taken| taken.generation == source.generation);
+            let kept = rows
+                .iter()
+                .map(|note| NoteRow {
+                    id: note.id,
+                    field: note.field.clone(),
+                    state: note.state,
+                    shareable: note.shareable && source.writable,
+                })
+                .collect();
             let shown = Shown::Notes {
                 rows: rows
                     .into_iter()
-                    .map(|note| displayed_note(note, source.writable))
+                    .map(|note| {
+                        let automatic = marks.map(|taken| taken.automatic.contains(&note.id));
+                        let changeable = source.writable && manageable;
+                        displayed_note(note, source.writable, automatic, changeable)
+                    })
                     .collect(),
                 more: next_offset.is_some(),
+                manageable,
             };
+            let next = Bound::Notes(Notes {
+                expected: source.generation,
+                next: next_offset,
+                writable: source.writable,
+                taken,
+                rows: kept,
+            });
             (shown, Some(next))
         }
         Host::Sharing {
@@ -1421,8 +1916,46 @@ fn shares(change: &AssistantLearningControlChange) -> bool {
     matches!(change, AssistantLearningControlChange::Share { .. })
 }
 
+/// Kind of a note change and the field that it concerns. A change that names a
+/// note takes the field from the reviewed one.
 #[cfg(feature = "onion")]
-fn displayed_note(note: AssistantLearningNote, writable: bool) -> MobileLearningNote {
+fn note_action(
+    change: &AssistantLearningNoteChange,
+    note: Option<&AssistantLearningNote>,
+) -> Option<(MobileLearningNoteAction, String)> {
+    use AssistantLearningNoteChange as Change;
+    use MobileLearningNoteAction as Shown;
+    let named = || note.map(|note| note.field.clone());
+    Some(match change {
+        Change::Accept { .. } => (Shown::Accept, named()?),
+        Change::Reject { .. } => (Shown::Reject, named()?),
+        Change::Remove { .. } => (Shown::Remove, named()?),
+        Change::Add { field, .. } => (Shown::Add, field.clone()),
+        Change::Automatic { field, .. } => (Shown::Automatic, field.clone()),
+        Change::StopAutomatic { field } => (Shown::StopAutomatic, field.clone()),
+    })
+}
+
+/// When a page ends. A review can end before its answer.
+#[cfg(feature = "onion")]
+fn ends(result: &AssistantLearningControlResult, expires_at: Timestamp) -> Timestamp {
+    use AssistantLearningControlResult as Host;
+    match result {
+        Host::Review { review_until, .. }
+        | Host::ShareReview { review_until, .. }
+        | Host::NoteReview { review_until, .. } => expires_at.min(*review_until),
+        _ => expires_at,
+    }
+}
+
+/// `automatic` is None if it is unknown whether the note was reviewed.
+#[cfg(feature = "onion")]
+fn displayed_note(
+    note: AssistantLearningNote,
+    writable: bool,
+    automatic: Option<bool>,
+    changeable: bool,
+) -> MobileLearningNote {
     MobileLearningNote {
         field: note.field,
         text: note.text,
@@ -1439,6 +1972,8 @@ fn displayed_note(note: AssistantLearningNote, writable: bool) -> MobileLearning
         for_model: note.for_model,
         state: note.state.into(),
         shareable: note.shareable && writable,
+        automatic,
+        changeable,
     }
 }
 
@@ -1519,6 +2054,17 @@ impl MobilePersonalUiaVisit {
                 AssistantLearningControlAction::Sharing { offset },
                 Before::Page(kept),
             ),
+            (
+                Ok(Step::Notes {
+                    offset,
+                    expected,
+                    taken,
+                }),
+                _,
+            ) => (
+                AssistantLearningControlAction::Notes { offset, expected },
+                Before::Taken(taken),
+            ),
             (Ok(Step::Preview(proposal)), _) => (
                 AssistantLearningControlAction::Preview {
                     expected: proposal.expected,
@@ -1526,7 +2072,7 @@ impl MobilePersonalUiaVisit {
                 },
                 Before::Proposal(proposal),
             ),
-            (Ok(Step::PreviewShare { expected, change }), _) => (
+            (Ok(Step::PreviewChange { expected, change }), _) => (
                 AssistantLearningControlAction::Preview {
                     expected,
                     change: change.clone(),
@@ -1613,7 +2159,11 @@ impl MobilePersonalUiaVisit {
         let first = matches!(action, AssistantLearningControlAction::Status { .. });
         let request = self.learning_control_request(grant, action);
         if request.validate().is_err() {
-            return Err(Status::Denied);
+            let reason = unsendable(&request.action).ok_or(Status::Denied)?;
+            return Ok(MobileLearningPage {
+                result: Some(MobileLearningResult::NoteRefused { reason }),
+                ..MobileLearningPage::missing(Status::Ready)
+            });
         }
         let reply = self
             .exchange_learning_control(request, (false, Some(until)))
@@ -1694,13 +2244,7 @@ impl MobilePersonalUiaVisit {
             result,
             ..
         } = reply;
-        let expires = match &result {
-            AssistantLearningControlResult::Review { review_until, .. }
-            | AssistantLearningControlResult::ShareReview { review_until, .. } => {
-                expires_at.min(*review_until)
-            }
-            _ => expires_at,
-        };
+        let expires = ends(&result, expires_at);
         let source = Source {
             generation,
             persona_revision,
@@ -1829,6 +2373,14 @@ projection!(
 );
 #[cfg(feature = "onion")]
 projection!(
+    MobileSensitivity,
+    AssistantSensitivity,
+    Unspecified,
+    Normal,
+    Sensitive
+);
+#[cfg(feature = "onion")]
+projection!(
     AssistantLearningActivityState,
     MobileLearningActivityState,
     Running,
@@ -1890,6 +2442,36 @@ projection!(
 );
 #[cfg(feature = "onion")]
 projection!(
+    AssistantLearningNoteSubject,
+    MobileLearningNoteSubject,
+    Assistant,
+    User,
+    Interaction
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningNoteEffect,
+    MobileLearningNoteEffect,
+    Removed,
+    OwnerOnly,
+    Unclassified,
+    Project,
+    WhenDisclosed
+);
+#[cfg(feature = "onion")]
+projection!(
+    AssistantLearningNoteRefusal,
+    MobileLearningNoteRefusal,
+    UnknownNote,
+    UnknownField,
+    Text,
+    Screened,
+    Terms,
+    NoRoom,
+    SourceExcluded
+);
+#[cfg(feature = "onion")]
+projection!(
     AssistantLearningConfidence,
     MobileLearningConfidence,
     Low,
@@ -1903,6 +2485,37 @@ projection!(
     Current,
     SourceChanged
 );
+
+#[cfg(feature = "onion")]
+impl From<AssistantLearningNoteMode> for MobileLearningNoteMode {
+    fn from(item: AssistantLearningNoteMode) -> Self {
+        Self {
+            remaining: item.remaining,
+            expires_at: item.expires_at.to_string(),
+            for_model: item.for_model,
+            sensitivity: item.sensitivity.into(),
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<AssistantLearningNoteFieldRow> for MobileLearningNoteField {
+    fn from(item: AssistantLearningNoteFieldRow) -> Self {
+        Self {
+            field: item.field,
+            built_in: item.built_in,
+            subject: item.subject.into(),
+            max_chars: item.max_chars,
+            max_entries: item.max_entries.into(),
+            used: item.used,
+            max_days: item.max_days,
+            sensitivity: item.sensitivity.into(),
+            proposals: item.proposals,
+            automatic_allowed: item.automatic_allowed,
+            automatic: item.automatic.map(Into::into),
+        }
+    }
+}
 
 #[cfg(feature = "onion")]
 impl From<AssistantLearningDestination> for MobileLearningDestination {
@@ -2581,18 +3194,20 @@ mod tests {
     fn a_share_names_only_a_shown_note_and_a_reported_destination() -> TestResult {
         assert!(matches!(
             view(status())?.step(Command::Notes),
-            Ok(Step::Read(Action::Notes {
+            Ok(Step::Notes {
                 offset: 0,
-                expected: None
-            }))
+                expected: None,
+                taken: None
+            })
         ));
         let page = projected(notes([false, true]), true)?.1.ok_or("no notes")?;
         assert!(matches!(
             page.clone().step(Command::MoreNotes),
-            Ok(Step::Read(Action::Notes {
+            Ok(Step::Notes {
                 offset: 2,
-                expected: Some(3)
-            }))
+                expected: Some(3),
+                taken: None
+            })
         ));
         let share = |note, destination| Command::Share {
             note,
@@ -2611,7 +3226,7 @@ mod tests {
         let later = follow(both, Command::MoreCopies, sharing(false))?
             .1
             .ok_or("no copies")?;
-        let Ok(Step::PreviewShare {
+        let Ok(Step::PreviewChange {
             expected: 3,
             change: Change::Share { note, space, text },
         }) = later.clone().step(share(1, 0))
@@ -2622,7 +3237,7 @@ mod tests {
         assert!(space == "team" && text.is_none());
         assert!(matches!(
             later.clone().step(Command::Unshare { index: 0 }),
-            Ok(Step::PreviewShare {
+            Ok(Step::PreviewChange {
                 expected: 3,
                 change: Change::Unshare { revision: 4, .. },
             })
@@ -2648,14 +3263,17 @@ mod tests {
     #[test]
     fn a_device_that_may_only_read_shares_nothing() -> TestResult {
         let (shown, next) = projected(notes([true, true]), false)?;
-        let MobileLearningResult::Notes { rows, more: true } = shown else {
+        let MobileLearningResult::Notes {
+            rows, more: true, ..
+        } = shown
+        else {
             return Err("no notes".into());
         };
         assert!(rows.iter().all(|row| !row.shareable));
         let Some(Bound::Notes(notes)) = next else {
             return Err("no page".into());
         };
-        assert!(notes.rows.iter().all(|(_, shareable)| !shareable));
+        assert!(notes.rows.iter().all(|row| !row.shareable));
         let (shown, next) = project(
             serde_json::from_value(sharing(true))?,
             source(false)?,
@@ -2764,6 +3382,444 @@ mod tests {
         assert_eq!(destinations[0].reader_count, 9);
         assert!(destinations[0].until.is_none() && copies[0].text.is_none());
         assert_eq!(copies[0].state, MobileLearningCopyState::SourceChanged);
+        Ok(())
+    }
+
+    /// Two fields, of which only the first permits and runs an automatic mode.
+    /// The first note of `notes` was taken over.
+    fn note_fields() -> Value {
+        json!({
+            "kind": "note_fields",
+            "rows": [
+                {"field": "shared_history", "built_in": true, "subject": "interaction",
+                 "max_chars": 300, "max_entries": 8, "used": 2, "max_days": 90,
+                 "sensitivity": "unspecified", "proposals": true, "automatic_allowed": true,
+                 "automatic": {"remaining": 3, "expires_at": "2026-01-20T00:00:00Z",
+                               "for_model": true, "sensitivity": "normal"}},
+                {"field": "my_field", "built_in": false, "subject": "user", "max_chars": 100,
+                 "max_entries": 4, "used": 0, "sensitivity": "sensitive", "proposals": false,
+                 "automatic_allowed": false},
+            ],
+            "automatic_notes": ["a1".repeat(32)],
+        })
+    }
+
+    fn fields_page(writable: bool) -> Result<Bound, Box<dyn std::error::Error>> {
+        projected(note_fields(), writable)?
+            .1
+            .ok_or_else(|| "no fields".into())
+    }
+
+    /// The notes that follow the page of note fields, read at one generation.
+    fn notes_after(
+        state: Bound,
+        command: Command,
+        answer: Value,
+        source: Source,
+    ) -> Result<Projected, Box<dyn std::error::Error>> {
+        let Ok(Step::Notes { taken, .. }) = state.step(command) else {
+            return Err("no notes step".into());
+        };
+        project(
+            serde_json::from_value(answer)?,
+            source,
+            Before::Taken(taken),
+        )
+        .map_err(|status| format!("{status:?}").into())
+    }
+
+    fn marks(shown: MobileLearningResult) -> Result<Vec<Option<bool>>, &'static str> {
+        match shown {
+            MobileLearningResult::Notes {
+                rows,
+                manageable: true,
+                ..
+            } => Ok(rows.iter().map(|row| row.automatic).collect()),
+            _ => Err("no changeable notes"),
+        }
+    }
+
+    fn accept(index: u32) -> Command {
+        Command::AcceptNote {
+            index,
+            for_model: None,
+            sensitivity: None,
+        }
+    }
+
+    fn note_change(step: Result<Step, Status>) -> Result<Value, Box<dyn std::error::Error>> {
+        match step {
+            Ok(Step::PreviewChange {
+                expected: 3,
+                change: Change::Note { change },
+            }) => Ok(serde_json::to_value(change)?),
+            _ => Err("no note change".into()),
+        }
+    }
+
+    #[test]
+    fn automatic_notes_are_marked_only_from_the_same_state() -> TestResult {
+        assert!(matches!(
+            view(status())?.step(Command::NoteFields),
+            Ok(Step::Read(Action::NoteFields {}))
+        ));
+        let (shown, next) = notes_after(
+            fields_page(true)?,
+            Command::Notes,
+            notes([false, true]),
+            source(true)?,
+        )?;
+        assert_eq!(marks(shown)?, [Some(true), Some(false)]);
+        let page = next.ok_or("no notes")?;
+        assert!(page.clone().step(accept(1)).is_ok());
+        let (shown, _) = notes_after(
+            page,
+            Command::MoreNotes,
+            notes([false, true]),
+            source(true)?,
+        )?;
+        assert_eq!(marks(shown)?, [Some(true), Some(false)]);
+
+        // Another state says nothing about the marks.
+        let mut later = source(true)?;
+        later.generation = 4;
+        let (shown, _) = notes_after(
+            fields_page(true)?,
+            Command::Notes,
+            notes([false, true]),
+            later,
+        )?;
+        assert_eq!(marks(shown)?, [None, None]);
+
+        // Without the note fields the notes can only be read.
+        let (shown, next) = projected(notes([false, true]), true)?;
+        assert!(matches!(
+            shown,
+            MobileLearningResult::Notes { rows, manageable: false, .. }
+                if rows.iter().all(|row| row.automatic.is_none() && !row.changeable)
+        ));
+        assert!(refreshes(next.ok_or("no notes")?, accept(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_change_is_built_only_from_a_position() -> TestResult {
+        let mut waiting = notes([false, true]);
+        waiting["rows"][0]["state"] = json!("proposed");
+        let read = |writable| -> Result<Bound, Box<dyn std::error::Error>> {
+            notes_after(
+                fields_page(writable)?,
+                Command::Notes,
+                waiting.clone(),
+                source(writable)?,
+            )?
+            .1
+            .ok_or_else(|| "no notes".into())
+        };
+        let page = read(true)?;
+        let first = "a1".repeat(32);
+        for (command, wanted) in [
+            (accept(0), json!({"kind": "accept", "note": first})),
+            (
+                Command::AcceptNote {
+                    index: 1,
+                    for_model: Some(true),
+                    sensitivity: Some(MobileSensitivity::Normal),
+                },
+                json!({"kind": "accept", "note": "a2".repeat(32), "for_model": true,
+                       "sensitivity": "normal"}),
+            ),
+            (
+                Command::RejectNote { index: 0 },
+                json!({"kind": "reject", "note": first}),
+            ),
+            (
+                Command::RemoveNote { index: 0 },
+                json!({"kind": "remove", "note": first}),
+            ),
+            (
+                Command::ReplaceNote {
+                    index: 0,
+                    text: "Better".into(),
+                    reason: "Clearer".into(),
+                    for_model: false,
+                    sensitivity: None,
+                },
+                json!({"kind": "add", "field": "lessons_learned", "text": "Better",
+                       "reason": "Clearer", "for_model": false, "replaces": first}),
+            ),
+        ] {
+            assert_eq!(note_change(page.clone().step(command))?, wanted);
+        }
+        for command in [
+            Command::RejectNote { index: 1 },
+            Command::RemoveNote { index: 2 },
+            accept(2),
+            Command::StopAutomaticNotes { field: 0 },
+            Command::Pause,
+        ] {
+            assert!(refreshes(page.clone(), command));
+        }
+        assert!(stops(read(false)?, accept(0), Status::Denied));
+        assert!(stops(
+            read(false)?,
+            Command::RemoveNote { index: 0 },
+            Status::Denied
+        ));
+
+        let add = |field| Command::AddNote {
+            field,
+            text: "New".into(),
+            reason: "Mine".into(),
+            for_model: true,
+            sensitivity: Some(MobileSensitivity::Unspecified),
+        };
+        assert_eq!(
+            note_change(fields_page(true)?.step(add(1)))?,
+            json!({"kind": "add", "field": "my_field", "text": "New", "reason": "Mine",
+                   "for_model": true, "sensitivity": "unspecified"})
+        );
+        assert!(refreshes(fields_page(true)?, add(2)));
+        assert!(refreshes(fields_page(true)?, accept(0)));
+        assert!(stops(fields_page(false)?, add(1), Status::Denied));
+        Ok(())
+    }
+
+    #[test]
+    fn an_automatic_mode_stays_inside_its_limits() -> TestResult {
+        let automatic = |field, budget, days| Command::AutomaticNotes {
+            field,
+            budget,
+            days,
+            for_model: false,
+            sensitivity: None,
+        };
+        assert_eq!(
+            note_change(fields_page(true)?.step(automatic(0, 64, 90)))?,
+            json!({"kind": "automatic", "field": "shared_history", "budget": 64,
+                   "expires_at": "2026-04-02T10:00:00Z", "for_model": false})
+        );
+        for (budget, days) in [(1, 0), (1, 91), (0, 1), (65, 1)] {
+            assert!(stops(
+                fields_page(true)?,
+                automatic(0, budget, days),
+                Status::Denied
+            ));
+        }
+        assert!(refreshes(fields_page(true)?, automatic(1, 1, 1)));
+        assert!(stops(
+            fields_page(false)?,
+            automatic(0, 1, 1),
+            Status::Denied
+        ));
+        assert_eq!(
+            note_change(fields_page(true)?.step(Command::StopAutomaticNotes { field: 0 }))?,
+            json!({"kind": "stop_automatic", "field": "shared_history"})
+        );
+        assert!(refreshes(
+            fields_page(true)?,
+            Command::StopAutomaticNotes { field: 1 }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_note_fields_keep_every_limit_and_an_open_end() -> TestResult {
+        let (shown, _) = projected(note_fields(), false)?;
+        let MobileLearningResult::NoteFields {
+            rows,
+            writable: false,
+        } = shown
+        else {
+            return Err("no fields".into());
+        };
+        assert_eq!((rows[0].max_days, rows[1].max_days), (Some(90), None));
+        assert_eq!((rows[0].used, rows[0].max_entries), (2, 8));
+        assert_eq!(rows[1].subject, MobileLearningNoteSubject::User);
+        assert!(!rows[1].built_in && !rows[1].automatic_allowed && rows[1].automatic.is_none());
+        let mode = rows[0].automatic.as_ref().ok_or("mode")?;
+        assert_eq!((mode.remaining, mode.for_model), (3, true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_review_shows_the_reported_effect_and_is_sent_as_it_is() -> TestResult {
+        let row = |index: usize| notes([true, true])["rows"][index].clone();
+        let review = |effect: &str| {
+            json!({"kind": "note_review", "review": "cd".repeat(32), "review_until": CHECKED,
+                   "effect": effect})
+        };
+        let mut added = review("when_disclosed");
+        added["note"] = row(1);
+        added["replaces"] = row(0);
+        let mut mode = review("owner_only");
+        mode["mode"] = json!({"remaining": 3, "expires_at": "2026-01-20T00:00:00Z",
+                              "for_model": false, "sensitivity": "unspecified"});
+        let mut removed = review("removed");
+        removed["note"] = row(0);
+        let first = "a1".repeat(32);
+        for (wanted, answer, action, field, effect, narrows) in [
+            (
+                json!({"kind": "add", "field": "lessons_learned", "text": "Lesson a2",
+                       "reason": "Mine", "for_model": true, "replaces": first}),
+                added,
+                MobileLearningNoteAction::Add,
+                "lessons_learned",
+                MobileLearningNoteEffect::WhenDisclosed,
+                false,
+            ),
+            (
+                json!({"kind": "automatic", "field": "shared_history", "budget": 3,
+                       "expires_at": "2026-01-20T00:00:00Z"}),
+                mode,
+                MobileLearningNoteAction::Automatic,
+                "shared_history",
+                MobileLearningNoteEffect::OwnerOnly,
+                false,
+            ),
+            (
+                json!({"kind": "remove", "note": first}),
+                removed,
+                MobileLearningNoteAction::Remove,
+                "lessons_learned",
+                MobileLearningNoteEffect::Removed,
+                true,
+            ),
+        ] {
+            let change = Change::Note {
+                change: serde_json::from_value(wanted)?,
+            };
+            let before = Before::Change {
+                expected: 3,
+                change: change.clone(),
+            };
+            let result = serde_json::from_value(answer.clone())?;
+            let Ok((
+                MobileLearningResult::NoteReview {
+                    action: shown,
+                    field: name,
+                    narrows: takes,
+                    effect: found,
+                    note,
+                    replaces,
+                    mode,
+                },
+                Some(Bound::Reviewed(attempt)),
+            )) = project(result, source(true)?, before)
+            else {
+                return Err("no review".into());
+            };
+            assert_eq!((shown, found, takes), (action, effect, narrows));
+            assert_eq!(name, field);
+            assert_eq!(note.is_some(), answer.get("note").is_some());
+            assert_eq!(replaces.is_some(), answer.get("replaces").is_some());
+            assert_eq!(mode.is_some(), answer.get("mode").is_some());
+            assert!(
+                [note, replaces]
+                    .iter()
+                    .flatten()
+                    .all(|note| note.automatic.is_none() && !note.changeable && !note.shareable)
+            );
+            assert!(attempt.change == change);
+            let sent = attempt.action();
+            let open = Bound::Open {
+                attempt,
+                sent: true,
+            };
+            let Ok(Step::Write { attempt, .. }) = open.step(Command::Retry) else {
+                return Err("no retry".into());
+            };
+            assert!(attempt.action() == sent);
+        }
+
+        // An answer that belongs to no note change is not shown as one.
+        assert!(projected(review("removed"), true).is_err());
+        let pause = Before::Change {
+            expected: 3,
+            change: Change::Pause {},
+        };
+        assert!(
+            project(
+                serde_json::from_value(review("removed"))?,
+                source(true)?,
+                pause
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_never_lasts_longer_than_its_review() -> TestResult {
+        let expires: Timestamp = "2026-01-02T10:01:30Z".parse()?;
+        let until: Timestamp = CHECKED.parse()?;
+        let review = json!({"kind": "review", "review": "cd".repeat(32), "review_until": CHECKED,
+                            "discards": 0, "preferences_removed": 0});
+        let note = json!({"kind": "note_review", "review": "cd".repeat(32),
+                          "review_until": CHECKED, "effect": "removed"});
+        for value in [review, share_review(), note] {
+            assert_eq!(ends(&serde_json::from_value(value)?, expires), until);
+        }
+        assert_eq!(ends(&serde_json::from_value(status())?, expires), expires);
+        Ok(())
+    }
+
+    #[test]
+    fn an_impossible_note_change_is_refused_without_being_sent() -> TestResult {
+        let reason = |change: Value| -> Result<_, serde_json::Error> {
+            Ok(unsendable(&Action::Preview {
+                expected: 3,
+                change: serde_json::from_value(change)?,
+            }))
+        };
+        let note = |change: Value| json!({"kind": "note", "change": change});
+        let add = |text: &str, sensitivity: &str| {
+            note(
+                json!({"kind": "add", "field": "my_field", "text": text, "reason": "Mine",
+                        "for_model": true, "sensitivity": sensitivity}),
+            )
+        };
+        let accept = note(
+            json!({"kind": "accept", "note": "a1".repeat(32), "for_model": true,
+                                 "sensitivity": "sensitive"}),
+        );
+        let share = json!({"kind": "share", "note": "a1".repeat(32), "space": "Team"});
+        for (change, wanted) in [
+            (
+                add("two\nlines", "normal"),
+                Some(MobileLearningNoteRefusal::Text),
+            ),
+            (
+                add("Fine", "sensitive"),
+                Some(MobileLearningNoteRefusal::Terms),
+            ),
+            (accept, Some(MobileLearningNoteRefusal::Terms)),
+            (share, None),
+        ] {
+            assert_eq!(reason(change)?, wanted);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_note_refusal_keeps_its_reason() -> TestResult {
+        use MobileLearningNoteRefusal as Refusal;
+        for (name, wanted) in [
+            ("unknown_note", Refusal::UnknownNote),
+            ("unknown_field", Refusal::UnknownField),
+            ("text", Refusal::Text),
+            ("screened", Refusal::Screened),
+            ("terms", Refusal::Terms),
+            ("no_room", Refusal::NoRoom),
+            ("source_excluded", Refusal::SourceExcluded),
+        ] {
+            let (shown, next) = projected(json!({"kind": "note_refused", "reason": name}), true)?;
+            assert!(matches!(
+                shown,
+                MobileLearningResult::NoteRefused { reason } if reason == wanted
+            ));
+            assert!(next.is_none());
+        }
         Ok(())
     }
 }

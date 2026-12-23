@@ -4,7 +4,9 @@
 //! takes something away from learning needs no code, every other one needs a
 //! fresh code from the enrolled device. A change without an answer stays
 //! uncertain. Only the owner can send exactly the same change again. Sharing a
-//! lesson needs a code and its review names the exact text and every reader.
+//! lesson needs a code and its review names the exact text and every reader. A
+//! note field can take over notes automatically, within the bounds of the host.
+//! Every other permission for automatic learning is given only on the server.
 
 use std::{
     num::NonZeroU64,
@@ -20,6 +22,8 @@ use harwness_sdk::{
     AssistantLearningControlRequest as Request, AssistantLearningControlResult as Outcome,
     AssistantLearningDestination as Destination, AssistantLearningEvidence as Evidence,
     AssistantLearningMode as Mode, AssistantLearningNote as Note,
+    AssistantLearningNoteChange as NoteChange, AssistantLearningNoteEffect as Effect,
+    AssistantLearningNoteFieldRow as NoteFieldRow, AssistantLearningNoteMode as NoteMode,
     AssistantLearningPolicy as Policy, AssistantLearningReader as Reader,
     AssistantLearningRefusal as Refusal, AssistantLearningSharedCopy as SharedCopy,
     AssistantLearningSlotRow as SlotRow, AssistantThreadId, SdkError,
@@ -122,9 +126,10 @@ fn number(text: &str) -> Result<u64> {
         .ok_or(Failure::Invalid)
 }
 
-/// What a browser may ask for at all. A new permission, automatic learning and
-/// a model are given only on the server. Only the conversation on display can
-/// be switched here, and never that of a project.
+/// What a browser may ask for at all. A new permission for learned values,
+/// their automatic learning and a model are given only on the server. The host
+/// bounds the automatic mode of a note field. Only the conversation on display
+/// can be switched here, and never that of a project.
 fn supported(change: &Change, shown: Option<&AssistantThreadId>) -> bool {
     match change {
         Change::Configure {
@@ -144,8 +149,8 @@ fn supported(change: &Change, shown: Option<&AssistantThreadId>) -> bool {
         | Change::Correct { .. }
         | Change::Forget { .. }
         | Change::Share { .. }
-        | Change::Unshare { .. } => true,
-        Change::Note { .. } => false,
+        | Change::Unshare { .. }
+        | Change::Note { .. } => true,
     }
 }
 
@@ -339,13 +344,43 @@ async fn visit(
             shown["confirm"] = json!(confirm);
             Ok(shown)
         }
+        Outcome::NoteReview {
+            review,
+            review_until,
+            ..
+        } => {
+            let left = lease(session, &reply, reply.expires_at.min(*review_until), start)?;
+            let change = previewed.ok_or(Failure::Changed)?;
+            // The facts come first. Without them no code is offered.
+            let mut shown = note_review(&reply.result, &change).ok_or(Failure::Changed)?;
+            let confirm = reviewed(session, grant, &reply, change, review, *review_until)?;
+            let narrows = confirm.change.narrows();
+            if !narrows {
+                offer(session, home, &confirm)?;
+            }
+            shown["valid_ms"] = json!(left.as_millis());
+            shown["narrows"] = json!(narrows);
+            shown["change"] = json!(confirm.change);
+            shown["confirm"] = json!(confirm);
+            Ok(shown)
+        }
         Outcome::Notes { rows, next_offset } => {
+            // The fields say what can be changed. An older host has none, and
+            // the notes are still shown.
+            let fields = exchange(session, home, grant, Call::NoteFields {})
+                .await
+                .ok();
             let left = lease(session, &reply, reply.expires_at, start)?;
-            Ok(json!({
-                "status":"notes", "valid_ms":left.as_millis(), "writable":reply.writable,
-                "generation":reply.generation.to_string(),
-                "rows":rows.iter().map(note).collect::<Vec<_>>(), "next":next_offset,
-            }))
+            let mut shown = note_terms(&reply, fields.as_ref());
+            shown["status"] = json!("notes");
+            shown["valid_ms"] = json!(left.as_millis());
+            shown["writable"] = json!(reply.writable);
+            shown["generation"] = json!(reply.generation.to_string());
+            // The end of an automatic mode counts from this time.
+            shown["checked_at"] = json!(reply.checked_at.to_string());
+            shown["rows"] = rows.iter().map(note).collect();
+            shown["next"] = json!(next_offset);
+            Ok(shown)
         }
         Outcome::Sharing {
             destinations,
@@ -378,17 +413,20 @@ async fn visit(
             let sent = confirm.as_ref().map(|confirm| &confirm.change);
             Ok(refused(*reason, previewed.as_ref().or(sent)))
         }
-        Outcome::NoteFields { .. } | Outcome::NoteReview { .. } | Outcome::NoteRefused { .. } => {
-            Err(Failure::Changed)
-        }
+        Outcome::NoteRefused { reason } => Ok(json!({"status":"note_refused", "reason":reason})),
+        Outcome::NoteFields { .. } => Err(Failure::Changed),
         Outcome::Unchanged {} => Ok(json!({"status":"unchanged"})),
         Outcome::Protected {} => Ok(json!({"status":"protected"})),
         Outcome::Conflict {} => Ok(reread(session, home, grant, thread).await),
     }
 }
 
-/// An older host knows only the switch of the main conversation.
+/// An older host knows only the switch of the main conversation. For a note
+/// the same reasons mean something else, so it has a status of its own.
 fn refused(reason: Refusal, change: Option<&Change>) -> Value {
+    if matches!(change, Some(Change::Note { .. })) {
+        return json!({"status":"note_refused", "reason":reason});
+    }
     let named = matches!(
         change,
         Some(Change::Conversation {
@@ -608,6 +646,76 @@ fn note(row: &Note) -> Value {
     })
 }
 
+fn note_field(row: &NoteFieldRow) -> Value {
+    json!({
+        "field":row.field, "built_in":row.built_in, "subject":row.subject,
+        "max_chars":row.max_chars, "max_entries":row.max_entries, "used":row.used,
+        "max_days":row.max_days, "sensitivity":row.sensitivity, "proposals":row.proposals,
+        "automatic_allowed":row.automatic_allowed,
+        "automatic":row.automatic.as_ref().map(note_mode),
+    })
+}
+
+fn note_mode(mode: &NoteMode) -> Value {
+    json!({
+        "remaining":mode.remaining, "expires_at":mode.expires_at.to_string(),
+        "for_model":mode.for_model, "sensitivity":mode.sensitivity,
+    })
+}
+
+/// The fields and the automatic notes that belong to exactly this state of the
+/// notes. Null means that both are unknown and never that there are none.
+fn note_terms(notes: &Reply, fields: Option<&Reply>) -> Value {
+    let known = fields
+        .filter(|fields| fields.generation == notes.generation)
+        .and_then(|fields| match &fields.result {
+            Outcome::NoteFields {
+                rows,
+                automatic_notes,
+            } => Some((rows, automatic_notes)),
+            _ => None,
+        });
+    json!({
+        "fields":known.map(|(rows, _)| rows.iter().map(note_field).collect::<Vec<_>>()),
+        "automatic_notes":known.map(|(_, notes)| notes),
+    })
+}
+
+/// What a note change does. None for another result, and without the note or
+/// the mode, because nobody confirms what is not shown.
+fn note_review(result: &Outcome, change: &Change) -> Option<Value> {
+    let Outcome::NoteReview {
+        effect,
+        note: shown,
+        replaces,
+        mode,
+        ..
+    } = result
+    else {
+        return None;
+    };
+    let Change::Note { change: asked } = change else {
+        return None;
+    };
+    let complete = match asked {
+        NoteChange::Accept { .. } | NoteChange::Reject { .. } | NoteChange::Remove { .. } => {
+            shown.is_some()
+        }
+        NoteChange::Add { replaces: old, .. } => {
+            shown.is_some() && old.is_some() == replaces.is_some()
+        }
+        NoteChange::Automatic { .. } => mode.is_some(),
+        NoteChange::StopAutomatic { .. } => true,
+    };
+    if !complete || change.narrows() != (*effect == Effect::Removed) {
+        return None;
+    }
+    Some(json!({
+        "status":"note_review", "effect":effect, "note":shown.as_deref().map(note),
+        "replaces":replaces.as_deref().map(note), "mode":mode.as_ref().map(note_mode),
+    }))
+}
+
 fn destination(row: &Destination) -> Value {
     json!({
         "space":row.space, "until":row.until.map(|time| time.to_string()),
@@ -742,7 +850,7 @@ fn offer(session: &Session, home: &Path, confirm: &Confirm) -> Result<()> {
 }
 
 /// The kind of the change and its field only, never a value, a text or the
-/// name of a shared space or a conversation.
+/// name of a shared space, a conversation or a field that the owner defined.
 fn summary(instance: &str, confirm: &Confirm) -> String {
     let change = match &confirm.change {
         Change::Configure { slot, .. } => {
@@ -762,7 +870,7 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
             remember: true,
         } => "Gespräch wieder für Lernen und Gedächtnis zulassen".into(),
         Change::Share { .. } => "Lernen: Lehre teilen".into(),
-        Change::Note { .. } => "Lernen: Notiz ändern".into(),
+        Change::Note { change } => note_summary(change),
         // These need no code and are never offered to the device.
         Change::SetManual { .. }
         | Change::Pause {}
@@ -774,6 +882,62 @@ fn summary(instance: &str, confirm: &Confirm) -> String {
         } => "Lernen: weniger zulassen".into(),
     };
     format!("UIA {instance} · {change} · Prüfsumme {}", confirm.handle)
+}
+
+fn note_summary(change: &NoteChange) -> String {
+    let (mut text, for_model) = match change {
+        NoteChange::Accept { for_model, .. } => (
+            "Lernen: Notiz annehmen oder ihre Freigabe ändern".to_owned(),
+            *for_model == Some(true),
+        ),
+        NoteChange::Add {
+            replaces,
+            for_model,
+            ..
+        } => {
+            let text = if replaces.is_some() {
+                "Lernen: Notiz ersetzen"
+            } else {
+                "Lernen: Notiz hinzufügen"
+            };
+            (text.to_owned(), *for_model)
+        }
+        NoteChange::Automatic {
+            field, for_model, ..
+        } => (
+            format!(
+                "Lernen: Notizen automatisch übernehmen, {}",
+                note_field_name(field)
+            ),
+            *for_model,
+        ),
+        // These need no code and are never offered to the device.
+        NoteChange::Reject { .. }
+        | NoteChange::Remove { .. }
+        | NoteChange::StopAutomatic { .. } => ("Lernen: weniger zulassen".to_owned(), false),
+    };
+    if for_model {
+        text.push_str(", für das Modell gedacht");
+    }
+    text
+}
+
+/// A name that the owner gave stays private.
+fn note_field_name(field: &str) -> &'static str {
+    match field {
+        "personality_profile" => "Persönlichkeit",
+        "identity_narrative" => "Identität",
+        "user_understanding" => "Bild von dir",
+        "strengths" => "Stärken",
+        "limitations" => "Grenzen",
+        "lessons_learned" => "Lehre aus der Arbeit",
+        "development_goals" => "Entwicklungsziele",
+        "open_questions" => "Offene Fragen",
+        "current_focus" => "Aktueller Schwerpunkt",
+        "shared_history" => "Gemeinsame Geschichte",
+        "cooperation_preferences" => "Zusammenarbeit",
+        _ => "eigenes Feld",
+    }
 }
 
 fn field_name(field: Field) -> &'static str {
@@ -852,6 +1016,40 @@ mod tests {
         json!({"kind":"unshare", "space":"team", "fact":"lesson-1", "revision":2})
     }
 
+    fn note_change(change: Value) -> Value {
+        json!({"kind":"note", "change":change})
+    }
+
+    fn accept() -> Value {
+        note_change(json!({"kind":"accept", "note":"a1".repeat(32), "for_model":true}))
+    }
+
+    fn add() -> Value {
+        note_change(json!({
+            "kind":"add", "field":"lessons_learned", "text":"Check it first",
+            "reason":"Two plans had gaps", "for_model":false, "replaces":"a1".repeat(32),
+        }))
+    }
+
+    fn automatic(field: &str) -> Value {
+        note_change(json!({
+            "kind":"automatic", "field":field, "budget":8, "expires_at":UNTIL, "for_model":true,
+        }))
+    }
+
+    fn stop() -> Value {
+        note_change(json!({"kind":"stop_automatic", "field":"lessons_learned"}))
+    }
+
+    fn lesson() -> Value {
+        json!({
+            "id":"a1".repeat(32), "field":"lessons_learned", "text":"Check it first",
+            "reason":"Two plans had gaps", "sources":["owner_entry"], "assertion":"stated",
+            "scope":"instance", "expired":false, "sensitivity":"normal", "for_model":false,
+            "state":"active", "shareable":true,
+        })
+    }
+
     /// Every kind of change, and whether it needs a code.
     fn changes() -> Vec<(Value, bool)> {
         vec![
@@ -861,6 +1059,18 @@ mod tests {
             (json!({"kind":"forget","slot":style()}), false),
             (json!({"kind":"conversation","remember":false}), false),
             (unshare(), false),
+            (
+                note_change(json!({"kind":"reject", "note":"a1".repeat(32)})),
+                false,
+            ),
+            (
+                note_change(json!({"kind":"remove", "note":"a1".repeat(32)})),
+                false,
+            ),
+            (stop(), false),
+            (accept(), true),
+            (add(), true),
+            (automatic("lessons_learned"), true),
             (json!({"kind":"resume"}), true),
             (json!({"kind":"unpin","field":"interests"}), true),
             (correct(), true),
@@ -998,7 +1208,8 @@ mod tests {
             let shown = shown.map(AssistantThreadId::parse).transpose()?;
             assert_eq!(supported(&switch(named)?, shown.as_ref()), accepted);
         }
-        // Every other change belongs to the assistant.
+        // Every other change belongs to the assistant. The bounded automatic
+        // mode of a note field is no permission for learned values.
         let shown = AssistantThreadId::parse(&project)?;
         assert!(supported(&Change::Pause {}, Some(&shown)));
         Ok(())
@@ -1221,7 +1432,14 @@ mod tests {
 
     #[test]
     fn a_repeated_share_is_the_identical_request() -> TestResult {
-        for change in [share(), unshare()] {
+        for change in [
+            share(),
+            unshare(),
+            accept(),
+            add(),
+            automatic("lessons_learned"),
+            stop(),
+        ] {
             let first: Confirm = serde_json::from_value(confirm(change.clone()))?;
             let second: Confirm = serde_json::from_value(serde_json::to_value(&first)?)?;
             let calls = [first.call(), second.call()]
@@ -1305,12 +1523,7 @@ mod tests {
             assert_eq!(row.get(member), Some(&Value::Null), "{member}");
         }
         assert_eq!(row["evidence"].get("observed_at"), Some(&Value::Null));
-        let row = note(&serde_json::from_value(json!({
-            "id":"a1".repeat(32), "field":"lessons_learned", "text":"Check it first",
-            "reason":"Two plans had gaps", "sources":["owner_entry"], "assertion":"stated",
-            "scope":"instance", "expired":false, "sensitivity":"normal", "for_model":false,
-            "state":"active", "shareable":true,
-        }))?);
+        let row = note(&serde_json::from_value(lesson())?);
         for member in ["project", "confidence", "observed_at", "valid_until"] {
             assert_eq!(row.get(member), Some(&Value::Null), "{member}");
         }
@@ -1318,6 +1531,114 @@ mod tests {
             "space":"team", "fact":"lesson-1", "revision":2, "updated":UNTIL, "state":"current",
         }))?);
         assert_eq!(row.get("text"), Some(&Value::Null));
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_of_the_owner_is_not_named_on_the_device() -> TestResult {
+        let named = |field: &str| -> serde_json::Result<String> {
+            let confirm: Confirm = serde_json::from_value(confirm(automatic(field)))?;
+            Ok(summary("mira-1", &confirm))
+        };
+        let own = named("secret_garden")?;
+        assert!(
+            own.contains("eigenes Feld") && !own.contains("garden"),
+            "{own}"
+        );
+        let known = named("lessons_learned")?;
+        assert!(known.contains("Lehre aus der Arbeit, für das Modell gedacht"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_note_has_its_own_status() -> TestResult {
+        let note: Change = serde_json::from_value(accept())?;
+        assert_eq!(
+            refused(Refusal::NotPermitted, Some(&note)),
+            json!({"status":"note_refused", "reason":"not_permitted"})
+        );
+        assert_eq!(
+            refused(Refusal::NotPermitted, Some(&Change::Pause {})),
+            json!({"status":"refused", "reason":"not_permitted"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn note_fields_count_only_for_the_state_of_the_notes() -> TestResult {
+        let notes = reply(json!({"kind":"notes", "rows":[lesson()]}))?;
+        let mut fields = reply(json!({
+            "kind":"note_fields", "automatic_notes":["a1".repeat(32)], "rows":[{
+                "field":"lessons_learned", "built_in":true, "subject":"assistant",
+                "max_chars":120, "max_entries":6, "used":1, "sensitivity":"normal",
+                "proposals":true, "automatic_allowed":true,
+            }],
+        }))?;
+        let shown = note_terms(&notes, Some(&fields));
+        assert_eq!(shown["automatic_notes"], json!(["a1".repeat(32)]));
+        for member in ["max_days", "automatic"] {
+            assert_eq!(
+                shown["fields"][0].get(member),
+                Some(&Value::Null),
+                "{member}"
+            );
+        }
+        fields.generation -= 1;
+        for unknown in [None, Some(&fields), Some(&notes)] {
+            assert_eq!(
+                note_terms(&notes, unknown),
+                json!({"fields":null, "automatic_notes":null})
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_review_is_complete_or_not_offered() -> TestResult {
+        let review = |effect: &str, members: Value| -> serde_json::Result<Outcome> {
+            let mut review = json!({
+                "kind":"note_review", "review":"cd".repeat(32), "review_until":UNTIL,
+                "effect":effect,
+            });
+            if let (Some(review), Some(members)) = (review.as_object_mut(), members.as_object()) {
+                review.extend(members.clone());
+            }
+            serde_json::from_value(review)
+        };
+        let mode = json!({"remaining":8, "expires_at":UNTIL, "for_model":true,
+                          "sensitivity":"normal"});
+        for (change, effect, members) in [
+            (accept(), "when_disclosed", json!({"note":lesson()})),
+            (
+                add(),
+                "owner_only",
+                json!({"note":lesson(), "replaces":lesson()}),
+            ),
+            (
+                automatic("lessons_learned"),
+                "when_disclosed",
+                json!({"mode":mode}),
+            ),
+        ] {
+            let change: Change = serde_json::from_value(change)?;
+            let shown = note_review(&review(effect, members.clone())?, &change).ok_or("review")?;
+            assert_eq!(shown["effect"], json!(effect));
+            // The page never has to guess about a missing member.
+            for member in ["note", "replaces", "mode"] {
+                let given = members.get(member).is_some();
+                assert_eq!(
+                    shown.get(member).map(Value::is_null),
+                    Some(!given),
+                    "{member}"
+                );
+            }
+            assert!(note_review(&review(effect, json!({}))?, &change).is_none());
+            assert!(note_review(&review("removed", members)?, &change).is_none());
+        }
+        let stop: Change = serde_json::from_value(stop())?;
+        let ended = review("removed", json!({}))?;
+        assert!(note_review(&ended, &stop).is_some());
+        assert!(note_review(&ended, &Change::Pause {}).is_none());
         Ok(())
     }
 }
