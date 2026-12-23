@@ -54,6 +54,8 @@ function ProjectList({ projects, thread, busy, send, onOpen }: {
         <div className="assistant-bar">
           {writable && row.state === "isolated" && row.thread !== thread
             && <button disabled={busy} onClick={() => onOpen(row.project)}>Öffnen</button>}
+          {row.state === "deleted" && row.thread !== thread
+            && <button disabled={busy} onClick={() => onOpen(row.project)}>Lesen</button>}
           {writable && row.state === "deleted" && asked !== row.project
             && <button disabled={busy} onClick={() => setAsked(row.project)}>Mit leerem Gedächtnis beginnen</button>}
           {row.pending && row.thread !== thread

@@ -2680,7 +2680,8 @@ impl RuntimeAssemblyBuilder {
         //     Fakten, Erfassung, Wissen, Ledger und Kind-Fabrik hängen alle an
         //     diesem einen Kontext. Erst hier, weil seine Identität die UIA der
         //     Wurzel braucht. Die Sitzung wird gebunden, bevor irgendein
-        //     Datensatz, Titel oder Lease von ihr entsteht.
+        //     Datensatz, Titel oder Lease von ihr entsteht, bei einem isolierten
+        //     Projekt in der Session-Wurzel, in der der Aufrufer Transkripte ablegt.
         let root_session_id = root_session_id.unwrap_or_else(SessionId::new);
         let home = std::path::absolute(&spec.home).map_err(|error| RuntimeError::Config {
             detail: error.to_string(),
@@ -2689,10 +2690,16 @@ impl RuntimeAssemblyBuilder {
             profile_dir(&home, &profile_name).map_err(|error| RuntimeError::Config {
                 detail: error.to_string(),
             })?;
-        let sessions_root = if spec.embedded.is_some() && !isolated_context {
-            embedded_transcript_root(&home, &part_base)
+        let configured_root = if spec.embedded.is_some() && !isolated_context {
+            caller_transcript_root(&home, &part_base)
         } else {
             crate::dream_run::transcript_root_for_profile(&part_base, &config)
+        };
+        // Wo die Transkripte eines isolierten Projekts wirklich liegen.
+        let part_root = if isolated_context || spec.embedded.is_some() {
+            configured_root.clone()
+        } else {
+            caller_transcript_root(&home, &part_base)
         };
         let memory_principal = match (job_principal, uia_ir.as_ref()) {
             // Oben geprüft: nur ein Job des aktiven Profils bringt sie mit.
@@ -2711,7 +2718,7 @@ impl RuntimeAssemblyBuilder {
         let session_binding = if isolated_context {
             harw_home::SessionBinding::New
         } else {
-            root_session_binding(&sessions_root, &root_session_id)
+            root_binding_in_stores(&part_root, &configured_root, &root_session_id)
         };
         let known_session = !matches!(session_binding, harw_home::SessionBinding::New);
         let home_context = Arc::new(open_assembly_home(
@@ -2728,6 +2735,13 @@ impl RuntimeAssemblyBuilder {
             isolated_context,
             embedded_transport.is_some(),
         )?);
+        let isolated_project =
+            home_context.memory.state() == harw_home::ProjectMemoryState::Isolated;
+        let sessions_root = if isolated_project {
+            part_root
+        } else {
+            configured_root
+        };
         if !isolated_context {
             crate::project_memory::bind_new_session(
                 &home_context,
@@ -2771,8 +2785,6 @@ impl RuntimeAssemblyBuilder {
             None
         };
         let home_project = home_context.project_home.clone();
-        let isolated_project =
-            home_context.memory.state() == harw_home::ProjectMemoryState::Isolated;
         let may_open = |what: &'static str| {
             !isolated_context && crate::project_memory::may_create(&home_context, what)
         };
@@ -7980,20 +7992,22 @@ impl OrchestrationObserver for StateStoreOrchestrationObserver {
     }
 }
 
-/// Session-Wurzel eines eingebetteten Laufs (`spec.embedded`).
+/// Session-Wurzel, in der der Aufrufer (`harw-cli`, `harwness-sdk`, lokaler
+/// Host) Transkripte ablegt: nur nach Home- und Profil-Layer.
 ///
 /// # Beschreibung
-/// Seine Konfiguration kommt nicht aus dem Home und kennt deshalb nur den
-/// Default von `[session].store_dir`. Die Transkripte legt der Aufrufer
-/// (`harw-cli`, `harwness-sdk`) trotzdem dort ab, wo Home- und Profil-Layer es
-/// sagen. Gebunden wird an derselben Stelle, sonst läge das Transkript einer
-/// gebundenen Sitzung außerhalb ihres Teils. Übernommen wird nur dieser Ort,
-/// keine andere Einstellung. Nicht ladbare Layer ergeben wie beim Aufrufer den
-/// Default.
-fn embedded_transcript_root(home: &Path, profile_dir: &Path) -> PathBuf {
+/// Gebraucht wird sie, wo die Konfiguration des Laufs einen anderen Ort nennen
+/// kann: bei einem eingebetteten Lauf, der nur den Default von
+/// `[session].store_dir` kennt, und bei einem isolierten Projekt, dessen
+/// vertrauter Repo-Layer oder gespeicherte Projekt-Einstellungen einen Ort
+/// setzen können, den der Aufrufer nie benutzt. Gebunden wird dort, wo die
+/// Transkripte liegen, sonst läge das Transkript einer gebundenen Sitzung
+/// außerhalb ihres Teils. Übernommen wird nur dieser Ort, keine andere
+/// Einstellung. Nicht ladbare Layer ergeben wie beim Aufrufer den Default.
+fn caller_transcript_root(home: &Path, profile_dir: &Path) -> PathBuf {
     let config = harw_config::discover_config(&[home.to_path_buf(), profile_dir.to_path_buf()])
         .unwrap_or_else(|error| {
-            tracing::warn!(%error, "runtime.embedded_session_store.config_unreadable");
+            tracing::warn!(%error, "runtime.session_store.config_unreadable");
             ResolvedConfig::default()
         });
     crate::dream_run::transcript_root_for_profile(profile_dir, &config)
@@ -8017,6 +8031,30 @@ fn root_session_binding(sessions_root: &Path, session: &SessionId) -> harw_home:
         return harw_home::SessionBinding::New;
     }
     crate::project_memory::session_binding(sessions_root, session)
+}
+
+/// [`root_session_binding`] über die Session-Wurzel der Transkripte
+/// (`part_root`) und die aus der Konfiguration des Laufs (`configured_root`).
+///
+/// # Beschreibung
+/// Es entscheidet die Wurzel, in der die Transkripte liegen. Eine Bindung, die
+/// ein früherer Stand in der konfigurierten hinterlassen hat, zählt weiter:
+/// ein solcher Chat wird nie zu einem gewöhnlichen.
+fn root_binding_in_stores(
+    part_root: &Path,
+    configured_root: &Path,
+    session: &SessionId,
+) -> harw_home::SessionBinding {
+    use harw_home::SessionBinding::{New, Ordinary};
+
+    let held = root_session_binding(part_root, session);
+    if part_root == configured_root || !matches!(held, New | Ordinary) {
+        return held;
+    }
+    match root_session_binding(configured_root, session) {
+        New => held,
+        elsewhere => elsewhere,
+    }
 }
 
 /// Löst das Projektgedächtnis einer Montage auf und legt an, was der Einstieg
@@ -15576,9 +15614,129 @@ mod tests {
         // Nicht ladbare Layer: der Default, wie beim Aufrufer.
         std::fs::write(world.profile_dir().join("config.toml"), "[session\n")?;
         assert_eq!(
-            embedded_transcript_root(&world.home, &world.profile_dir()),
+            caller_transcript_root(&world.home, &world.profile_dir()),
             world.sessions()
         );
+        Ok(())
+    }
+
+    /// Gibt `folder` als Repository mit eigenem `[session] store_dir` frei.
+    fn trust_store_dir(world: &World, folder: &Path, store_dir: &str) -> TestResult {
+        let layer = folder.join(".harw");
+        std::fs::create_dir_all(&layer)?;
+        std::fs::write(
+            layer.join("config.toml"),
+            format!("[session]\nstore_dir = \"{store_dir}\"\n"),
+        )?;
+        harw_home::trust_project(&world.home, folder)
+            .map(|_| ())
+            .map_err(ctx("trust project"))
+    }
+
+    /// Der Aufrufer legt Transkripte nie nach dem Repo-Layer ab; Wurzel und
+    /// Kinder eines isolierten Projekts werden deshalb im Profil gebunden.
+    #[tokio::test]
+    async fn an_isolated_project_binds_where_the_transcripts_are() -> TestResult {
+        let world = World::new()?;
+        write_fixture_uia(&world.home)?;
+        let folder = world.folder("garden")?;
+        world.isolate(&folder, Reads::default())?;
+        trust_store_dir(&world, &folder, "repo-journal")?;
+        let journal = world.profile_dir().join("repo-journal");
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let assembly = builder_at(EntryKind::OneShot, &world.home, &folder)
+            .session_events(events)
+            .build()?;
+        assert_eq!(
+            crate::dream_run::transcript_root_for_profile(&world.profile_dir(), assembly.config()),
+            journal,
+            "the repository layer is in effect"
+        );
+
+        let root = assembly.root_session_id();
+        let child = spawn_hosted_child(&assembly, role_names::ROOT_ORCHESTRATOR, root).await?;
+        for session in [root, &child] {
+            assert!(matches!(
+                crate::project_memory::session_binding(&world.sessions(), session),
+                harw_home::SessionBinding::Part(_)
+            ));
+        }
+        assert!(!journal.exists());
+        Ok(())
+    }
+
+    /// Ein früherer Stand band Chats in der Session-Wurzel des Repo-Layers,
+    /// ihr Transkript lag gewöhnlich im Profil. Sie öffnen nirgends und werden
+    /// weder umgezogen noch umgewandelt.
+    #[test]
+    fn a_chat_bound_in_a_former_store_stays_closed() -> TestResult {
+        use crate::project_memory::{bind_new_session, session_binding};
+        use harw_home::SessionBinding;
+
+        let world = World::new()?;
+        let (_, context) = world.isolated("garden", Reads::default())?;
+        let garden = world.folder("garden")?;
+        let shop = world.folder("shop")?;
+        for folder in [&garden, &shop] {
+            trust_store_dir(&world, folder, "repo-journal")?;
+        }
+        let journal = world.profile_dir().join("repo-journal");
+        let part = part_name(&context)?;
+        let refused = |folder: &Path, session: &SessionId| -> TestResult {
+            let Err(error) = world_builder(&world, folder)
+                .root_session_id(session.clone())
+                .build()
+            else {
+                return Err(TestError::Missing("refusal of the bound chat"));
+            };
+            assert!(!error.to_string().contains(&part));
+            Ok(())
+        };
+
+        let old = SessionId::from_str("old");
+        bind_new_session(&context, &journal, &old)?;
+        world.start_chat(&old)?;
+        refused(&garden, &old)?;
+        refused(&shop, &old)?;
+        assert_eq!(
+            session_binding(&world.sessions(), &old),
+            SessionBinding::Ordinary
+        );
+        assert!(matches!(
+            session_binding(&journal, &old),
+            SessionBinding::Part(_)
+        ));
+
+        // Ohne Transkript steht der alten Bindung nichts im Weg.
+        let unused = SessionId::from_str("unused");
+        bind_new_session(&context, &journal, &unused)?;
+        world_builder(&world, &garden)
+            .root_session_id(unused.clone())
+            .build()?;
+        assert!(matches!(
+            session_binding(&world.sessions(), &unused),
+            SessionBinding::Part(_)
+        ));
+
+        // Der Repo-Layer eines gewöhnlichen Ordners verdeckt keine Bindung.
+        let bound = SessionId::from_str("bound");
+        bind_new_session(&context, &world.sessions(), &bound)?;
+        refused(&shop, &bound)
+    }
+
+    #[test]
+    fn an_ordinary_project_with_its_own_store_dir_binds_nothing() -> TestResult {
+        let world = World::new()?;
+        let folder = world.folder("plain")?;
+        trust_store_dir(&world, &folder, "repo-journal")?;
+        let assembly = world_builder(&world, &folder).build()?;
+        let journal = world.profile_dir().join("repo-journal");
+        assert_eq!(
+            crate::dream_run::transcript_root_for_profile(&world.profile_dir(), assembly.config()),
+            journal
+        );
+        assert!(!world.sessions().join(".isolated").exists());
+        assert!(!journal.join(".isolated").exists());
         Ok(())
     }
 

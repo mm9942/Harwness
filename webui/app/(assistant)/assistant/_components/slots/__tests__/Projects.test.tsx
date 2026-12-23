@@ -80,6 +80,7 @@ describe("Projekte mit eigenem Gedächtnis", () => {
       .forEach((label, index) => expect(rows[index]).toContain("Projekt " + (index + 1) + " · " + label));
     expect(rows.filter(row => row?.includes("Öffnen"))).toHaveLength(1);
     expect(rows.filter(row => row?.includes("Mit leerem Gedächtnis beginnen"))).toHaveLength(1);
+    expect(rows.map(row => !!row?.includes("Lesen"))).toEqual([false, false, false, true, false, false]);
     expect(container.textContent).toContain("Neue Projekte legst du im Terminal oder auf dem Telefon an.");
     run.mockClear();
     await press("Öffnen");
@@ -110,11 +111,27 @@ describe("Projekte mit eigenem Gedächtnis", () => {
     expect(button("Beginnen")).toBeUndefined();
   });
 
+  it("öffnet den Verlauf eines gelöschten Gedächtnisses auch auf einem lesenden Gerät", async () => {
+    const projects = list([project(4, { state: "deleted" })], { writable: false });
+    await show({ projects });
+    await press("Projekte");
+    run.mockClear();
+    await press("Lesen");
+    expect(operations()).toEqual([operation({ op: "open", project: project(4).project })]);
+    expect(button("Projekte")?.getAttribute("aria-expanded")).toBe("false");
+    // Das gezeigte Gespräch wird nicht noch einmal angeboten.
+    await show({ threads: inside(4), projects });
+    await press("Projekte");
+    expect(container.textContent).toContain("Gedächtnis gelöscht · Geöffnet");
+    expect(button("Lesen")).toBeUndefined();
+  });
+
   it("bietet einem lesenden Gerät keine Änderung an", async () => {
     await show({ projects: list([project(1), project(4, { state: "deleted" })], { writable: false }) });
     await press("Projekte");
     expect(button("Öffnen")).toBeUndefined();
     expect(button("Mit leerem Gedächtnis beginnen")).toBeUndefined();
+    expect(button("Lesen")).toBeDefined();
     expect(container.textContent).toContain("Dieses Gerät darf Projekte nur ansehen.");
   });
 
@@ -223,7 +240,7 @@ describe("Projekt in der Webansicht", () => {
   } };
 
   /** A bridge with one project. `closed` answers the history without it. */
-  function bridge() {
+  function bridge(change: Partial<Project> = {}) {
     const host = { current: null as string | null, closed: false, waiting: false };
     const sent: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_: string, init: RequestInit) => {
@@ -234,7 +251,7 @@ describe("Projekt in der Webansicht", () => {
       if (command.action === "domain") {
         if (op === "open") host.current = threadOf(1);
         if (op === "leave") host.current = null;
-        data = { status: "view", writable: true, current: host.current, rows: [project(1)], orphaned: false,
+        data = { status: "view", writable: true, current: host.current, rows: [project(1, change)], orphaned: false,
           outcome: op === "open" ? "opened" : null };
       } else if (command.action === "history") {
         if (host.closed) host.current = null;
@@ -273,6 +290,22 @@ describe("Projekt in der Webansicht", () => {
     expect(sent.slice(6)).toEqual(["leave", "history"]);
     expect(container.textContent).toContain("Aus dem Hauptgespräch");
     expect(draft()).toBe("Entwurf im Hauptgespräch");
+  });
+
+  it("zeigt ein gelöschtes Projekt nur zum Lesen", async () => {
+    const { sent } = bridge({ state: "deleted" });
+    await act(async () => root.render(<AssistantWorkspace />));
+    await press("Sitzung fortsetzen");
+    expect(button("Als Notiz vormerken")).toBeDefined();
+    await press("Projekte");
+    await press("Lesen");
+    expect(sent.slice(3)).toEqual(["list", "open", "history"]);
+    expect(container.textContent).toContain("Aus dem Projekt");
+    expect(container.querySelector("textarea")?.disabled).toBe(true);
+    expect(button("Als Notiz vormerken")).toBeUndefined();
+    await press("Projekt verlassen");
+    expect(container.textContent).toContain("Aus dem Hauptgespräch");
+    expect(container.querySelector("textarea")?.disabled).toBe(false);
   });
 
   it("behält die Ansicht, solange irgendwo ein Empfang offen ist", async () => {

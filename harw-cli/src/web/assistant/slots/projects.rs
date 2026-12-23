@@ -230,12 +230,28 @@ async fn open(session: &mut Session, home: &Path, grant: NonZeroU64, id: &str) -
     let call = Call::Open {
         project_id: row.project_id.clone(),
     };
+    if read_kept(&mut session.chat, id)? {
+        return Ok(view(&session.chat, Some("opened")));
+    }
     let reply = exchange(session, home, grant, call).await;
     match opened(&mut session.chat, reply) {
         Answer::Done => Ok(view(&session.chat, Some("opened"))),
         Answer::Missing => Ok(withdraw(&mut session.chat)),
         Answer::Told(outcome) => relist(session, home, grant, outcome).await,
     }
+}
+
+/// Shows the kept messages of a deleted memory. The host opens no such project
+/// but still serves its history, so nothing is asked here. `false` means that
+/// the project needs the answer of the host.
+fn read_kept(chat: &mut Chat, id: &str) -> Result<bool> {
+    let row = listed(&chat.projects, id)?;
+    if row.state != ProjectMemoryState::Deleted {
+        return Ok(false);
+    }
+    let thread = entry(row)?;
+    chat.enter(Some(thread));
+    Ok(true)
 }
 
 async fn start_empty(
@@ -622,6 +638,38 @@ mod tests {
             Answer::Done
         ));
         assert!(!chat.read_only());
+        Ok(())
+    }
+
+    #[test]
+    fn the_kept_chat_of_a_deleted_memory_opens_only_for_reading() -> TestResult {
+        let mut chat = Chat::default();
+        assert!(matches!(
+            read_kept(&mut chat, &id(1)),
+            Err(Failure::Invalid)
+        ));
+        chat.enter(Some(ThreadId::try_from_str("house")?));
+        // Reading needs no right to change projects.
+        let rows = json!({"kind":"view", "rows":[row(1, "deleted"), row(2, "isolated")]});
+        assert!(adopt(&mut chat, reply(false, rows)?).is_ok());
+        assert!(matches!(
+            read_kept(&mut chat, &id(3)),
+            Err(Failure::Invalid)
+        ));
+        assert!(matches!(read_kept(&mut chat, &id(1)), Ok(true)));
+        assert_eq!(chat.project(), Some(&thread(1)?));
+        assert!(chat.read_only());
+        let state = view(&chat, Some("opened"));
+        assert_eq!(state["current"], json!(thread(1)?.as_str()));
+        assert_eq!(state["rows"][0]["state"], json!("deleted"));
+        chat.leave_project();
+        assert_eq!(chat.thread().map(ThreadId::as_str), Some("house"));
+        // Every other state needs the answer of the host.
+        for state in ["isolated", "locked", "deleting", "unavailable", "newer"] {
+            read(&mut chat, &[row(1, state)])?;
+            assert!(matches!(read_kept(&mut chat, &id(1)), Ok(false)));
+            assert!(chat.project().is_none());
+        }
         Ok(())
     }
 
