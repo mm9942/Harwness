@@ -1970,6 +1970,7 @@ private fun submitPersonalUiaMessage(
     state.conversation.cycle?.close()
     state.conversation.cycle = if (thread == null) PersonalUiaCycle(receipt, text, expected::discardCycle) else null
     state.conversation.send = PersonalUiaSend(expected, attempt, receipt, text, followUp, files)
+    if (thread == null) expected.rememberState.sent(text)
 }
 
 @Composable

@@ -59,7 +59,7 @@ private fun panel(function: Function): PersonalUiaSlot? = when (function) {
     Function.CONTACT -> personalUiaContactSlot
     Function.DEVICES -> personalUiaDevicesSlot
     Function.MEMORY_PROFILE -> personalUiaMemoryProfileSlot
-    Function.REMEMBER -> null
+    Function.REMEMBER -> personalUiaRememberSlot
     Function.RESULT_DECISION -> personalUiaResultDecisionSlot
     Function.PROVISIONING -> personalUiaProvisioningSlot
     Function.TEAMS -> null

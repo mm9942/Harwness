@@ -872,6 +872,7 @@ impl Chat {
         let mut report = self.settle(delivered, None).await?;
         self.load_attachments(&mut report).await;
         self.load_proposals(&mut report, true).await;
+        self.after_remember(text, &mut report).await;
         self.decorate(&mut report);
         self.verify().await?;
         Ok(report.view)

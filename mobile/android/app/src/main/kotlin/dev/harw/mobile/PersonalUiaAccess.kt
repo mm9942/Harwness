@@ -191,6 +191,20 @@ internal class PersonalUiaAccess(
     ): uniffi.harw_mobile_ffi.MobilePersonalUiaTranscriptStep? =
         if (current()) visit.updateTranscript(previous, thread, name) else null
 
+    val rememberState = PersonalUiaRememberState()
+
+    /** Null after the call leaves the outcome of a change unknown. */
+    suspend fun rememberFacts(
+        entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileRememberCommand,
+        review: uniffi.harw_mobile_ffi.MobileRememberReview?,
+    ): uniffi.harw_mobile_ffi.MobileRememberPage? {
+        if (!matchesSelection(entry)) return null
+        val reply = visit.rememberFacts(command, review)
+        if (matchesSelection(entry)) return reply
+        reply.review?.close()
+        return null
+    }
+
     val proposalsState = PersonalUiaProposalsState()
 
     suspend fun proposals(entry: PersonalUiaEntry): uniffi.harw_mobile_ffi.MobileProposalsPage? {
@@ -577,6 +591,7 @@ internal class PersonalUiaAccess(
         requestedSuggestion.value = null
         workPresence.value = null
         memoryPicks.clear()
+        rememberState.clear()
         visit.retire()
     }
 }

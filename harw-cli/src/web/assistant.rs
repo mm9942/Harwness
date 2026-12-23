@@ -149,6 +149,7 @@ struct Session {
     work_control: slots::WorkControlState,
     proposals: slots::ProposalsState,
     sessions: slots::SessionsState,
+    remember: slots::RememberState,
     attachments: slots::AttachmentsState,
     monitor: Option<endpoint::Monitor>,
 }
@@ -216,6 +217,7 @@ impl Bridge {
             work_control: Default::default(),
             proposals: Default::default(),
             sessions: Default::default(),
+            remember: Default::default(),
             attachments: Default::default(),
             monitor: None,
         };
@@ -457,6 +459,8 @@ impl Session {
         self.work_control.retire();
         self.proposals.retire();
         self.sessions = Default::default();
+        // An unconfirmed request has to survive.
+        self.remember.retire();
         self.attachments = Default::default();
         self.questions = Default::default();
     }

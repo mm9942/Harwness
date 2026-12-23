@@ -87,6 +87,7 @@ const domainReads: Record<string, readonly string[]> = {
   persona_editor: ["export", "history", "preview", "renew", "show"],
   policy: ["open", "preview"],
   proposals: ["list", "preview", "status"],
+  remember: ["again", "list", "look", "preview", "start"],
   sessions: ["check", "follow", "history", "list", "notices", "open", "preview", "rights"],
   threads: ["open", "preview", "switch"],
   topics: ["checks", "evidence", "open", "page", "preview", "runs"],

@@ -105,10 +105,7 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
         "uia_memory_profile",
         include_str!("locales/assistant/uia_memory_profile.json"),
     ),
-    (
-        "uia_remember",
-        include_str!("locales/assistant/uia_remember.json"),
-    ),
+    ("uia_remember", include_str!("locales/uia_remember.json")),
     (
         "uia_result_decision",
         include_str!("locales/assistant/uia_result_decision.json"),

@@ -141,6 +141,8 @@ enum Operation {
     OfflineCopy(slots::TranscriptArguments),
     /// Zeigt andere Chats, gibt ihnen nach Vorschau eine Anweisung oder stoppt sie.
     Sessions(slots::SessionsArguments),
+    /// Merkt Nachrichten nach Vorschau, zeigt wartende Texte und nimmt Gemerktes zurück.
+    Remember(slots::RememberArguments),
     /// Lädt eine Seite. --before lädt ältere sichtbare Einträge vor dieser ID.
     History {
         #[arg(long, value_name = "MESSAGE", conflicts_with = "item")]
@@ -637,6 +639,7 @@ struct Chat {
     copy: slots::TranscriptState,
     sessions: slots::SessionsState,
     memory_profile: slots::MemoryProfileState,
+    remember: slots::RememberState,
     attachments: slots::AttachmentsState,
     /// Live view of the selected conversation.
     live: submit::Live,
@@ -731,6 +734,7 @@ impl Chat {
             copy: slots::TranscriptState::default(),
             sessions: slots::SessionsState::default(),
             memory_profile: slots::MemoryProfileState::default(),
+            remember: slots::RememberState::default(),
             attachments: slots::AttachmentsState::default(),
             live: submit::Live::default(),
             threads: Threads::default(),
@@ -809,6 +813,8 @@ impl Chat {
         self.proposals.retire();
         self.sessions = slots::SessionsState::default();
         self.memory_profile = slots::MemoryProfileState::default();
+        // An unconfirmed request has to survive.
+        self.remember.retire();
         self.attachments.retire();
         self.live = submit::Live::default();
         // A changed grant is no reason to leave the conversation on display.
@@ -1134,12 +1140,14 @@ impl Chat {
                 attach,
             } => {
                 let body = read_message()?;
-                if attach.is_empty() {
-                    self.submit(&body, &review, export.as_deref()).await
+                let mut report = if attach.is_empty() {
+                    self.submit(&body, &review, export.as_deref()).await?
                 } else {
                     self.submit_attached(&body, &review, export.as_deref(), &attach)
-                        .await
-                }
+                        .await?
+                };
+                self.after_remember(&body, &mut report).await;
+                Ok(report)
             }
             Operation::Receipt => self.lookup().await,
             Operation::Acknowledge { review } => self.acknowledge(&review),
@@ -1190,6 +1198,11 @@ impl Chat {
                 // Without the probe no function is known yet.
                 self.probe_sessions().await?;
                 self.domain(Domain::Sessions(arguments.action()?)).await
+            }
+            Operation::Remember(arguments) => {
+                // Without the probe no function is known yet.
+                self.probe_remember().await?;
+                self.domain(Domain::Remember(arguments.action()?)).await
             }
             Operation::Results(arguments) => {
                 self.domain(Domain::ResultDecision(arguments.action()?))
@@ -1404,6 +1417,17 @@ impl Chat {
         }
         if !matches!(command, Command::Domain(Domain::Threads(_))) {
             self.open_threads().await?;
+        }
+        if !matches!(
+            command,
+            Command::Domain(
+                Domain::WorkList(_)
+                    | Domain::WorkControl(_)
+                    | Domain::Sessions(_)
+                    | Domain::Threads(_)
+            )
+        ) {
+            self.probe_remember().await?;
         }
         let sent = matches!(command, Command::Submit { .. });
         let mut result = match command {

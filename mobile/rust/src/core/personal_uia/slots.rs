@@ -114,6 +114,11 @@ pub use provisioning::{
     MobileProvisioningUpdate, MobileRetirementArea, MobileRetirementCount,
     MobileRetirementInventory,
 };
+pub use remember::{
+    MobileRememberCommand, MobileRememberDraft, MobileRememberOutcome, MobileRememberPage,
+    MobileRememberReason, MobileRememberReceipt, MobileRememberReview, MobileRememberRow,
+    MobileRememberSubject, MobileRememberTarget, MobileRememberTargetState, MobileRememberView,
+};
 pub use result_decision::{
     MobileResultDecisionCheck, MobileResultDecisionCommand, MobileResultDecisionContent,
     MobileResultDecisionKind, MobileResultDecisionOutcome, MobileResultDecisionOutput,

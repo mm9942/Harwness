@@ -1159,6 +1159,7 @@ internal fun SessionConversation(
             val saveFile = rememberChatFileSaver(window, connection, fileSlot, generation, snapshot?.head?.generation)
             ConversationFeed(
                 agentName = agentName,
+                localSession = sessionId.takeIf { state.local },
                 entries = displayedEntries,
                 mediaScope = listOf(
                     connection, state.profile, state.deviceNodeId, generation, sessionId, mediaProject,
@@ -1868,6 +1869,7 @@ private fun ConversationFeed(
     onFork: ((List<TranscriptEntry>) -> Unit)? = null,
     onHistoricalFork: ((List<TranscriptEntry>) -> Unit)? = null,
     versionsUi: VersionsUi? = null,
+    localSession: String? = null,
     liveText: String?,
     liveReasoning: String?,
     showReasoning: Boolean,
@@ -1958,6 +1960,14 @@ private fun ConversationFeed(
                 TranscriptKind.NOTICE -> stringResource(R.string.live_chat_notice_label)
             }
             val exactRow = entry.id.isNotBlank() && entry.id !in ambiguousIds
+            // Only a complete message of the current version. A local chat saves on this device only.
+            val localAction: (@Composable () -> Unit)? = if (localSession != null && exactRow && index < readOnlyFrom &&
+                (entry.kind == TranscriptKind.USER ||
+                    entry.kind == TranscriptKind.ASSISTANT && incompleteReplyLabel(shown, index) == null)
+            ) {
+                val own = if (entry.kind == TranscriptKind.USER) userMessageText(entry.userTextAndImageCount().first) else entry.text
+                ({ LocalRememberAction(localSession, entry.id, own) })
+            } else null
             val fork = when {
                 !exactRow || entry.kind == TranscriptKind.NOTICE -> null
                 index in 0 until readOnlyFrom && onFork != null -> {
@@ -2020,6 +2030,7 @@ private fun ConversationFeed(
                     onEdit = if (canRewrite && versionsUi != null) ({ newText -> versionsUi.onEdit(entry, anchor, newText) }) else null,
                     nav = nav,
                     oldVersion = viewingIdx != null && index >= 0 && !canAct,
+                    footer = localAction,
                 )
                 return@items
             }
@@ -2027,6 +2038,7 @@ private fun ConversationFeed(
                 label, entry.text, entry.kind,
                 onFork = fork.takeIf { entry.kind == TranscriptKind.ASSISTANT },
                 replyLabel = incompleteReplyLabel(shown, index),
+                footer = localAction,
             )
         }
     }
@@ -2077,6 +2089,7 @@ private fun MessageBlock(
     nav: VersionNav? = null,
     oldVersion: Boolean = false,
     replyLabel: Int? = null,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val user = kind == TranscriptKind.USER
@@ -2114,6 +2127,7 @@ private fun MessageBlock(
                 if (replyLabel != null) {
                     Text(stringResource(replyLabel), style = MaterialTheme.typography.labelMedium)
                 }
+                footer?.invoke()
                 if (!user && onFork != null) {
                     IconButton(onClick = onFork, modifier = Modifier.align(Alignment.End).size(36.dp)) {
                         Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
