@@ -28,7 +28,7 @@ use harw_plan::{
 use harw_plan_bridge::{
     team_contribution::{
         ContributionApproval, ContributionRequest, ContributionStatus, TeamContributionRow,
-        TeamLedgerView, TeamPeer, contribution_handle,
+        TeamLedgerView, TeamPeer, asking_group, contribution_handle,
     },
     team_plan::{
         Drafted, StepEvidence, StepPlan, StepProposal, StepSources, approval, evidence,
@@ -50,7 +50,8 @@ use super::{
     TeamSelection, check_plan_step,
     groups::{
         Asked, Book, Decision, Locked, Owner, Rows, Team, advance, assignment, busy, confirmed,
-        digest, host_error, invalid, message, open_target, print, project_root, requested,
+        digest, host_error, invalid, limit_left, message, open_target, print, project_root,
+        requested,
     },
     plan_location, with_team_epoch,
 };
@@ -368,7 +369,11 @@ fn list(
         named.insert(key(&stored.project, stored.proposal.plan.as_str()));
     }
     let finished = || {
-        views.iter().flat_map(|view| {
+        // Answers under a permission to ask are no evidence for a plan.
+        let teams = views
+            .iter()
+            .filter(|view| asking_group(&view.team_id).is_none());
+        teams.flat_map(|view| {
             view.contributions
                 .iter()
                 .filter(|row| matches!(row.receipt.status, ContributionStatus::Verified { .. }))
@@ -459,7 +464,7 @@ fn proposal_row(
     };
     let contribution = submitted(views, &stored.team, &request_id).map(|row| row.id.to_string());
     let open = contribution.is_none() && stale == Some(false);
-    let blocked = open.then(|| blocked(team, stored, &request_id, views, now));
+    let blocked = open.then(|| blocked(book, team, stored, &request_id, views, now));
     Ok(AssistantStepProposal {
         group: stored.team.clone(),
         project: stored.project.clone(),
@@ -483,6 +488,7 @@ fn proposal_row(
 
 /// Why an open proposal has not become work yet.
 fn blocked(
+    book: &Book,
     team: &Team,
     stored: &StoredProposal,
     request_id: &str,
@@ -515,7 +521,7 @@ fn blocked(
         Blocked::GrantExpired
     } else if work.deadline <= now || team.content.deadline <= now {
         Blocked::DeadlinePassed
-    } else if !team.limit().admits(&view.contributions, &work) {
+    } else if !limit_left(team, book, views, &view.team_id).admits(&view.contributions, &work) {
         Blocked::BudgetExhausted
     } else if step_taken(
         views,
@@ -681,7 +687,7 @@ fn prepare(
         ledger: views.iter().find(|view| view.team_id == team.id),
         coordinator: &coordinator,
         members: &members,
-        limit: team.limit(),
+        limit: limit_left(team, book, &views, &team.id),
         now,
     })
     .map_err(host_error)?;

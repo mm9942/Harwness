@@ -7,10 +7,7 @@
 
 use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::AssistantOwnerWorkReference;
-use harw_session_host::{
-    AssistantAdmission, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
-};
-use harw_session_store::TranscriptStore;
+use harw_session_host::AssistantAdmission;
 
 use super::*;
 
@@ -29,6 +26,9 @@ pub(super) struct Queued {
     /// The end of the policy it waits for. None means no known end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<Timestamp>,
+    /// The conversation of the message. None is the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<AssistantThreadId>,
 }
 
 fn unspecified(sensitivity: &Sensitivity) -> bool {
@@ -40,6 +40,17 @@ impl Queued {
     /// nor approved and blocks nothing.
     pub(super) fn expired(&self, now: Timestamp) -> bool {
         self.valid_until.is_some_and(|until| until <= now)
+    }
+
+    /// Whether the message may still teach. Otherwise the row counts for
+    /// nothing, and the next change of the journal drops it.
+    pub(super) fn teaches(&self, directory: &File, record: &PersonalUiaRecord) -> bool {
+        may_teach(
+            directory,
+            record,
+            self.thread.as_ref(),
+            &self.source.user_message,
+        )
     }
 }
 
@@ -81,7 +92,11 @@ impl Directive {
 
     /// Names the setting in the ledger of the look back, never its value.
     fn slot_key(&self) -> Result<String, HostError> {
-        Ok(format!("{}/{}", key(self.slot.field)?, key(self.slot.scope)?))
+        Ok(format!(
+            "{}/{}",
+            key(self.slot.field)?,
+            key(self.slot.scope)?
+        ))
     }
 }
 
@@ -98,15 +113,26 @@ pub(crate) struct Signal {
     client_request_id: ItemId,
     text_digest: ContentDigest,
     directive: Option<Directive>,
+    /// The conversation of the message. None is the main one.
+    thread: Option<AssistantThreadId>,
 }
 
 impl Signal {
-    /// None only for a message without text.
-    pub(crate) fn parse(text: &str, request: &ItemId) -> Option<Self> {
-        (!text.trim().is_empty()).then(|| Self {
+    /// None for a message without text and for a conversation of a project,
+    /// which has its own rules.
+    pub(crate) fn parse(
+        text: &str,
+        request: &ItemId,
+        thread: Option<&AssistantThreadId>,
+    ) -> Option<Self> {
+        if text.trim().is_empty() || thread.is_some_and(conversation::in_project) {
+            return None;
+        }
+        Some(Self {
             client_request_id: request.clone(),
             text_digest: ContentDigest::of(text.as_bytes()),
             directive: Directive::parse(text),
+            thread: thread.cloned(),
         })
     }
 
@@ -129,9 +155,10 @@ impl Signal {
             }
             target.with_current_work_directory_at_live_epoch(|directory, catalog, record, _| {
                 let slot = signal.slot_key()?;
-                if !target.wants_turn(directory, record, slot.is_some())?
+                let thread = signal.thread.as_ref();
+                if !target.wants_turn(directory, record, (thread, slot.is_some()))?
                     || !catalog.policy(record)?.settings.memory_capture
-                    || !may_remember(directory, &record.canonical_session)
+                    || !may_teach(directory, record, thread, &user_message)
                     || record.config_revision != config_revision
                 {
                     return Ok(());
@@ -140,7 +167,7 @@ impl Signal {
                     directory,
                     record,
                     admission.instance(),
-                    (&signal.client_request_id, &user_message),
+                    (thread, &signal.client_request_id, &user_message),
                     signal.text_digest,
                     slot,
                 )
@@ -180,6 +207,7 @@ impl Signal {
                 text_digest: self.text_digest,
             };
             source.validate().map_err(|_| HostError::Revoked)?;
+            let thread = self.thread.as_ref();
             let device = &admission.member().device;
             let target = if self.directive.is_some() {
                 handle
@@ -195,7 +223,7 @@ impl Signal {
                 let mounted = Target::open_mounted(&home, device, admission.instance())
                     .map_err(|_| HostError::Revoked)?;
                 let wanted = mounted.with_current_work_directory(|directory, record| {
-                    mounted.wants_turn(directory, record, false)
+                    mounted.wants_turn(directory, record, (thread, false))
                 })?;
                 if !wanted {
                     return Ok(());
@@ -218,7 +246,8 @@ impl Signal {
                 }
                 let slot = self.slot_key()?;
                 // A missing mark only means that the turn is no source.
-                if mark(&target, (directory, catalog, record, epoch), &source, slot).is_err() {
+                let held = (directory, catalog, record, epoch);
+                if mark(&target, held, (thread, &source), slot).is_err() {
                     tracing::debug!("Personal UIA turn was not marked as a source.");
                 }
                 let Some(directive) = &self.directive else {
@@ -235,12 +264,11 @@ impl Signal {
                     snapshot,
                     state,
                 };
-                match directive.reconcile(&ctx, &source, false)? {
-                    Reconciled::Settled => {
-                        target.settle_directive(directory, record, &source.user_message)
-                    }
+                let message = (thread, &source.user_message);
+                match directive.reconcile(&ctx, (thread, &source), false)? {
+                    Reconciled::Settled => target.settle_directive(directory, record, message),
                     Reconciled::Waits { opened_gap: true } => {
-                        target.note_gap(directory, record, &source.user_message)
+                        target.note_gap(directory, record, message)
                     }
                     Reconciled::Waits { opened_gap: false } => Ok(()),
                 }
@@ -255,7 +283,8 @@ impl Signal {
 }
 
 /// Mark one completed pair after its receipt was verified once. An excluded
-/// conversation gets no mark. The caller has checked the member and the grant.
+/// conversation or message gets no mark. The caller has checked the member and
+/// the grant.
 fn mark(
     target: &Target,
     (directory, catalog, record, epoch): (
@@ -264,31 +293,26 @@ fn mark(
         &PersonalUiaRecord,
         NonZeroU64,
     ),
-    source: &AssistantOwnerWorkReference,
+    (thread, source): (Option<&AssistantThreadId>, &AssistantOwnerWorkReference),
     slot: Option<String>,
 ) -> Result<(), HostError> {
-    if !target.wants_turn(directory, record, slot.is_some())?
-        || !may_remember(directory, &record.canonical_session)
+    if !target.wants_turn(directory, record, (thread, slot.is_some()))?
+        || !may_teach(directory, record, thread, &source.user_message)
     {
         return Ok(());
     }
     if !crate::personal_uia_memory::matches_source(source, record, epoch) {
         return Err(HostError::Revoked);
     }
-    let receipt = read_persistent_uia_completed_receipt(
-        catalog,
-        record,
-        &TranscriptStore::new(&target.instance_dir().join("transcripts")),
+    let receipt = completed_pair(
+        (catalog, record),
+        &target.instance_dir(),
         target.member(),
-        PersonalUiaReceiptRequest {
-            client_request_id: &source.client_request_id,
-            user_message: &source.user_message,
-            assistant_message: &source.assistant_message,
-            text_digest: source.text_digest,
-        },
+        thread,
+        source,
     )?;
     let done = (receipt.user_sequence(), receipt.witness_digest());
-    target.mark_turn(directory, record, source, slot, done)?;
+    target.mark_turn(directory, record, (thread, source), slot, done)?;
     Ok(())
 }
 
@@ -298,15 +322,20 @@ impl Directive {
     fn reconcile(
         &self,
         ctx: &Context<'_>,
-        source: &AssistantOwnerWorkReference,
+        (thread, source): (Option<&AssistantThreadId>, &AssistantOwnerWorkReference),
         delayed: bool,
     ) -> Result<Reconciled, HostError> {
+        let (directory, record) = (ctx.directory, ctx.record);
         let outcome = ctx.authorized(self.slot, |policy| {
             if self.code != policy.code {
                 return Ok(Some(Reconciled::Settled));
             }
-            let event = ctx.message(source, policy, self.value, self.replaces)?;
-            let due = match ctx.state.preflight(event, policy, Timestamp::now()) {
+            // Refuses an excluded message.
+            let event = ctx.message(thread, source, policy, self.value, self.replaces)?;
+            let now = Timestamp::now();
+            let known =
+                event::preflight(directory, record, &ctx.state, (thread, event), policy, now);
+            let due = match known {
                 Ok(Some(_)) => return Ok(Some(Reconciled::Settled)),
                 Ok(None) => true,
                 Err(HostError::Busy(_)) => false,
@@ -325,7 +354,8 @@ impl Directive {
             }
             let mut next = ctx.state.clone();
             let now = Timestamp::now();
-            next.pending.retain(|row| !row.expired(now));
+            next.pending
+                .retain(|row| !row.expired(now) && row.teaches(directory, record));
             let outcome = if next.pending.len() >= MAX_PENDING {
                 // Coverage is explicitly incomplete. The noted message is
                 // replayed once there is room again.
@@ -340,11 +370,13 @@ impl Directive {
                     revision: ctx.snapshot.revision,
                     sensitivity: Sensitivity::default(),
                     valid_until: (policy.expires_at != Timestamp::MAX).then_some(policy.expires_at),
+                    thread: thread.cloned(),
                 });
                 Reconciled::Settled
             };
             if next != ctx.state {
-                ctx.write(next, ctx.snapshot.fields.clone(), event.id)?;
+                let message = (thread, &source.user_message);
+                ctx.write_from(next, ctx.snapshot.fields.clone(), event.id, message)?;
             }
             Ok(Some(outcome))
         })?;
@@ -354,6 +386,7 @@ impl Directive {
         ctx.observe(
             event::Input::Message {
                 slot: self.slot,
+                thread,
                 source,
                 value: self.value,
                 replaces: self.replaces,
@@ -368,14 +401,14 @@ impl Directive {
 }
 
 impl Target {
-    /// Consume a noted directive later, with its text from the canonical
+    /// Consume a noted directive later, with its text from its own
     /// conversation. `closes_gap` says that no other noted message of this
     /// setting waits and that one of them had made it incomplete. True means
     /// that the message is settled.
     pub(crate) fn replay_directive(
         &self,
         home: &Path,
-        source: &AssistantOwnerWorkReference,
+        (thread, source): (Option<&AssistantThreadId>, &AssistantOwnerWorkReference),
         text: &str,
         closes_gap: bool,
     ) -> Result<bool, HostError> {
@@ -384,17 +417,19 @@ impl Target {
         if ContentDigest::of(text.as_bytes()) != source.text_digest {
             return Err(HostError::Revoked);
         }
-        let settled = self.with_current_work_directory_at_live_epoch(
-            |directory, catalog, record, epoch| {
+        let settled =
+            self.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
                 if !catalog.policy(record)?.settings.memory_capture
                     || !crate::personal_uia_memory::matches_source(source, record, epoch)
+                    || !may_teach(directory, record, thread, &source.user_message)
                 {
                     return Err(HostError::Revoked);
                 }
                 let (snapshot, state) = store::load_learning(directory, record)?;
                 // Before the check of a policy: a known message stays known,
                 // even if its receipt now has another witness.
-                let id = event::message_event(record, &source.user_message)?;
+                let session = session_of(directory, record, thread)?;
+                let id = event::message_event(record, &session, &source.user_message)?;
                 if state.checks.iter().any(|check| check.id == id)
                     || state.pending.iter().any(|row| row.event.id == id)
                 {
@@ -410,12 +445,11 @@ impl Target {
                     snapshot,
                     state,
                 };
-                let outcome = directive.reconcile(&ctx, source, true)?;
+                let outcome = directive.reconcile(&ctx, (thread, source), true)?;
                 Ok(matches!(outcome, Reconciled::Settled))
-            },
-        )?;
+            })?;
         if settled && closes_gap {
-            self.close_gap(home, directive.slot, source)?;
+            self.close_gap(home, directive.slot, (thread, &source.user_message))?;
         }
         Ok(settled)
     }
@@ -425,7 +459,7 @@ impl Target {
         &self,
         home: &Path,
         slot: Slot,
-        source: &AssistantOwnerWorkReference,
+        (thread, message): (Option<&AssistantThreadId>, &ItemId),
     ) -> Result<(), HostError> {
         self.with_current_work_directory_at_live_epoch(|directory, catalog, record, epoch| {
             let (snapshot, state) = store::load_learning(directory, record)?;
@@ -450,8 +484,10 @@ impl Target {
             self.with_current_recall_grant(&send, || {
                 let mut next = ctx.state.clone();
                 next.incomplete.remove(&slot);
-                let receipt = event::message_event(record, &source.user_message)?;
-                ctx.write(next, ctx.snapshot.fields.clone(), receipt)?;
+                let session = session_of(directory, record, thread)?;
+                let receipt = event::message_event(record, &session, message)?;
+                let source = (thread, message);
+                ctx.write_from(next, ctx.snapshot.fields.clone(), receipt, source)?;
                 Ok(())
             })
         })
@@ -471,6 +507,9 @@ impl Context<'_> {
             .iter()
             .find(|row| row.event.id == id)
             .ok_or(HostError::NotFound)?;
+        if !queued.teaches(self.directory, self.record) {
+            return Err(HostError::Revoked);
+        }
         let slot = queued.event.slot;
         // Never auto-apply a delayed change over another owner edit.
         let policy = self
@@ -488,6 +527,7 @@ impl Context<'_> {
         self.observe(
             event::Input::Message {
                 slot,
+                thread: queued.thread.as_ref(),
                 source: &queued.source,
                 value: queued.event.value.ok_or(HostError::Revoked)?,
                 replaces: queued.event.replaces,
@@ -509,7 +549,8 @@ mod tests {
         let id = ItemId::new();
         let code = ContentDigest::of(b"approved");
         let text = format!("/prefer {code} converse communication-style concise");
-        let directive = |text: &str| Signal::parse(text, &id).and_then(|signal| signal.directive);
+        let directive =
+            |text: &str| Signal::parse(text, &id, None).and_then(|signal| signal.directive);
         assert!(directive(&text).is_some_and(|parsed| {
             parsed.code == code && parsed.replaces.is_none() && parsed.slot.valid()
         }));
@@ -525,11 +566,25 @@ mod tests {
         ] {
             assert!(directive(&other).is_none());
             // Still a message that the look back may read.
-            assert!(Signal::parse(&other, &id).is_some_and(|signal| {
+            assert!(Signal::parse(&other, &id, None).is_some_and(|signal| {
                 signal.text_digest == ContentDigest::of(other.as_bytes())
                     && signal.client_request_id == id
             }));
         }
-        assert!(Signal::parse(" \n", &id).is_none());
+        assert!(Signal::parse(" \n", &id, None).is_none());
+    }
+
+    #[test]
+    fn a_message_keeps_its_conversation_and_a_project_teaches_nothing_here()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = ItemId::new();
+        let thread = AssistantThreadId::parse("thread-1")?;
+        let named = Signal::parse("hello", &id, Some(&thread)).ok_or("no signal")?;
+        assert_eq!(named.thread.as_ref(), Some(&thread));
+        assert!(Signal::parse("hello", &id, None).is_some_and(|signal| signal.thread.is_none()));
+        let part = harw_protocol::project_memory::PartId::parse(&"a".repeat(64))?;
+        let project = AssistantThreadId::for_project(&part);
+        assert!(Signal::parse("hello", &id, Some(&project)).is_none());
+        Ok(())
     }
 }

@@ -137,7 +137,8 @@ pub struct AssistantStoredFiles {
 }
 
 /// Uploads and recorded files of one mounted instance. The mount must open
-/// exactly one store, because finished uploads are indexed in memory.
+/// exactly one store, because finished uploads are indexed in memory. Any other
+/// store may only be asked for [`Self::named_file`] and [`Self::file_bytes`].
 pub struct AssistantAttachmentStore {
     instance: AssistantInstanceRef,
     scope: ContentDigest,
@@ -1355,6 +1356,70 @@ impl AssistantAttachmentStore {
             }
         }
         Ok(true)
+    }
+
+    /// The newest file with exactly this name that a message of the main
+    /// conversation carries, also one of a turn that still runs. It only reads
+    /// message records. Blocks.
+    ///
+    /// # Errors
+    /// An unreadable or foreign record.
+    pub fn named_file(
+        &self,
+        name: &str,
+    ) -> Result<Option<(ItemId, AssistantAttachmentInfo)>, HostError> {
+        let Some(folder) = self.folder()? else {
+            return Ok(None);
+        };
+        let mut newest: Option<(Timestamp, ItemId, AssistantAttachmentInfo)> = None;
+        for entry in names(&folder)? {
+            if !entry.ends_with(MESSAGE) {
+                continue;
+            }
+            let Some(record) = self.read_record::<MessageRecord>(&folder, &entry)? else {
+                continue;
+            };
+            if !valid_message(&record) || message_name(&record.item) != entry {
+                return Err(files_unavailable());
+            }
+            if newest
+                .as_ref()
+                .is_some_and(|(at, ..)| *at >= record.bound_at)
+            {
+                continue;
+            }
+            if let Some(row) = record.files.iter().rev().find(|row| row.file.name == name) {
+                newest = Some((record.bound_at, record.item.clone(), row.file.clone()));
+            }
+        }
+        Ok(newest.map(|(_, item, file)| (item, file)))
+    }
+
+    /// The complete and verified content of one recorded file. None if it is
+    /// gone. Blocks.
+    ///
+    /// # Errors
+    /// An unreadable record, or content that does not match its digest.
+    pub fn file_bytes(
+        &self,
+        item: &ItemId,
+        digest: ContentDigest,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, HostError> {
+        let files = self
+            .message(item)?
+            .map_or_else(Vec::new, |record| record.files);
+        let Some(row) = files.into_iter().find(|row| row.file.digest == digest) else {
+            return Ok(None);
+        };
+        let bytes = match self.clear(&row, Part::Content, row.file.bytes, row.file.bytes) {
+            Ok(bytes) => bytes,
+            Err(AssistantAttachmentMissing::Removed) => return Ok(None),
+            Err(AssistantAttachmentMissing::Unreadable) => return Err(files_unavailable()),
+        };
+        if ContentDigest::of(&bytes) != digest {
+            return Err(files_unavailable());
+        }
+        Ok(Some(bytes))
     }
 
     fn message(&self, item: &ItemId) -> Result<Option<MessageRecord>, HostError> {

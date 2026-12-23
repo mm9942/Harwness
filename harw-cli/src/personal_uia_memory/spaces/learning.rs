@@ -10,17 +10,14 @@
 
 use harw_memory::learning_gate::looks_like_instruction;
 use harw_protocol::uia::{
-    ASSISTANT_MEMORY_CANDIDATES, AssistantHistoryRole, AssistantMemoryCandidateDraft as Draft,
-    AssistantMemoryCandidateReason as Reason, AssistantMemoryCandidateState as Standing,
-    AssistantMemoryLearning as Learning, AssistantOwnerWorkReference,
-    AssistantSensitivity as Sensitivity, assistant_fact_name,
+    ASSISTANT_MEMORY_CANDIDATES, AssistantHistoryRole, AssistantInstanceKey,
+    AssistantMemoryCandidateDraft as Draft, AssistantMemoryCandidateReason as Reason,
+    AssistantMemoryCandidateState as Standing, AssistantMemoryLearning as Learning,
+    AssistantOwnerWorkReference, AssistantSensitivity as Sensitivity, AssistantThreadId,
+    assistant_fact_name,
 };
 use harw_secrets::SecretRecord;
-use harw_session_host::{
-    AssistantAdmission, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
-    uia_catalog::PersonalUiaCatalog,
-};
-use harw_session_store::TranscriptStore;
+use harw_session_host::{AssistantAdmission, uia_catalog::PersonalUiaCatalog};
 use harw_types::ItemId;
 use jiff::SignedDuration;
 use std::{path::PathBuf, time::Duration};
@@ -30,7 +27,11 @@ use super::{
     clients::{Enrollment, WriteTarget},
     *,
 };
-use crate::{personal_uia_lifecycle::hosted_here, personal_uia_persona::learning::may_remember};
+use crate::{
+    personal_uia_intents,
+    personal_uia_lifecycle::hosted_here,
+    personal_uia_persona::learning::{completed_pair, may_remember, may_teach},
+};
 
 const MAX_SAVED: usize = 64;
 const MAX_TERMS: usize = 2 * model::MAX_RECORDS;
@@ -617,7 +618,7 @@ impl State {
     }
 }
 
-/// Current place of one conversation, inside the locks of its caller.
+/// Current place of one assistant, inside the locks of its caller.
 struct Place<'a> {
     home: &'a Path,
     target: &'a Target,
@@ -628,7 +629,8 @@ struct Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    /// Whether the owner lets this conversation be remembered at all.
+    /// Whether the owner lets the assistant remember at all. That ends with
+    /// the main conversation.
     fn remembers(&self) -> Result<bool, HostError> {
         self.recheck()?;
         Ok(self.catalog.policy(self.record)?.settings.memory_capture
@@ -695,6 +697,25 @@ pub(crate) struct RememberDirective {
     text_digest: ContentDigest,
     text: Zeroizing<String>,
     quoted: bool,
+    /// The conversation of the message. None is the main one.
+    thread: Option<AssistantThreadId>,
+}
+
+/// How a remembered message is named. The same message ID can stand in two
+/// conversations, so one of a named conversation gets a name of its own.
+fn message_item(
+    key: &AssistantInstanceKey,
+    thread: Option<&AssistantThreadId>,
+    message: &ItemId,
+) -> Result<ItemId, HostError> {
+    match thread {
+        None => Ok(message.clone()),
+        Some(thread) => personal_uia_intents::source_of(
+            "harw.uia-memory.thread-message/v1",
+            key,
+            &(thread, message),
+        ),
+    }
 }
 
 impl RememberDirective {
@@ -714,7 +735,21 @@ impl RememberDirective {
             text_digest: ContentDigest::of(text.as_bytes()),
             text: Zeroizing::new(rest.trim().to_owned()),
             quoted,
+            thread: None,
         })
+    }
+
+    /// The conversation it was written in, None for the main one. A
+    /// conversation of a project keeps its own memory, so nothing of it is
+    /// remembered here.
+    pub(crate) fn in_thread(self, thread: Option<AssistantThreadId>) -> Option<Self> {
+        if thread
+            .as_ref()
+            .is_some_and(|thread| thread.project_part().is_some())
+        {
+            return None;
+        }
+        Some(Self { thread, ..self })
     }
 
     /// The caller already committed the pair, so a failure here cannot make
@@ -775,7 +810,9 @@ impl RememberDirective {
                 record,
                 epoch,
             };
-            if !place.remembers()? {
+            let thread = self.thread.as_ref();
+            let teaches = || may_teach(directory, record, thread, &source.user_message);
+            if !place.remembers()? || !teaches() {
                 return Ok(());
             }
             let send = target.current_send_grant()?;
@@ -787,22 +824,20 @@ impl RememberDirective {
                 return Err(HostError::Revoked);
             }
             // The stored message proves that the owner wrote exactly this.
-            read_persistent_uia_completed_receipt(
-                catalog,
-                record,
-                &TranscriptStore::new(&target.instance_dir().join("transcripts")),
+            completed_pair(
+                (catalog, record),
+                &target.instance_dir(),
                 target.member(),
-                PersonalUiaReceiptRequest {
-                    client_request_id: &source.client_request_id,
-                    user_message: &source.user_message,
-                    assistant_message: &source.assistant_message,
-                    text_digest: source.text_digest,
-                },
+                thread,
+                source,
             )?;
+            let item = message_item(&record.instance, thread, &source.user_message)?;
             let binding = place.binding()?;
             target.with_current_recall_grant(&send, || {
-                self.record(&place.context(&send), binding, &source.user_message, || {
-                    place.recheck()
+                self.record(&place.context(&send), binding, &item, || {
+                    place.recheck()?;
+                    // The owner may have excluded the message since.
+                    teaches().then_some(()).ok_or(HostError::Revoked)
                 })
                 .map(|_| ())
             })
@@ -963,6 +998,9 @@ pub(crate) struct Finding<'a> {
     pub(crate) epoch: NonZeroU64,
     pub(crate) text: &'a str,
     pub(crate) sources: &'a [ContentDigest],
+    /// Whether every message behind it may still teach. Asked directly before
+    /// the write, because the owner may exclude one at any time.
+    pub(crate) teaches: &'a dyn Fn() -> bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -999,7 +1037,10 @@ pub(crate) fn keep_finding(finding: &Finding<'_>) -> Result<Kept, HostError> {
             binding,
             finding.text,
             finding.sources,
-            || place.recheck(),
+            || {
+                place.recheck()?;
+                (finding.teaches)().then_some(()).ok_or(HostError::Revoked)
+            },
         )
     })
 }
@@ -1082,6 +1123,60 @@ fn found(
     )?;
     store.commit(&state, until, recheck)?;
     Ok(Kept::Waiting)
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use harw_protocol::{project_memory::PartId, uia::AssistantInstanceId};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn the_same_message_in_another_conversation_is_another_one() -> TestResult {
+        let node = harw_types::NodeId::try_from_str("owner")?;
+        let key = AssistantInstanceKey {
+            scope: harw_protocol::uia::AssistantScope {
+                issuer: node,
+                issuer_key_fingerprint: [1; 32],
+                tenant: harw_types::TenantId::try_from_str("tenant")?,
+                user_id: "maria".into(),
+            },
+            instance_id: AssistantInstanceId::parse("assistant-a")?,
+        };
+        let message = ItemId::try_from_str("message")?;
+        let first = AssistantThreadId::parse("thread-1")?;
+        let second = AssistantThreadId::parse("thread-2")?;
+        let named = message_item(&key, Some(&first), &message)?;
+        assert_eq!(message_item(&key, None, &message)?, message);
+        assert_eq!(message_item(&key, Some(&first), &message)?, named);
+        assert_ne!(named, message);
+        assert_ne!(message_item(&key, Some(&second), &message)?, named);
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_keeps_its_conversation_but_a_project_has_its_own_memory() -> TestResult {
+        let parse = || {
+            RememberDirective::parse("/remember I like tea.", &ItemId::from_str("request"))
+                .ok_or("no command")
+        };
+        let thread = AssistantThreadId::parse("thread-1")?;
+        assert!(
+            parse()?
+                .in_thread(None)
+                .is_some_and(|row| row.thread.is_none())
+        );
+        assert!(
+            parse()?
+                .in_thread(Some(thread.clone()))
+                .is_some_and(|row| row.thread == Some(thread))
+        );
+        let project = AssistantThreadId::for_project(&PartId::parse(&"a".repeat(64))?);
+        assert!(parse()?.in_thread(Some(project)).is_none());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Files of the mounted personal conversations: keys, PDF text and the calls.
 
-use std::{fs::File, sync::Arc};
+use std::{fs::File, path::Path, sync::Arc};
 
 use harw_protocol::{
     PortError, PortFuture,
@@ -71,6 +71,17 @@ impl AssistantAttachmentVault for Vault {
         }
         Ok(AssistantDocumentText { text, cut })
     }
+}
+
+/// A view that only reads the recorded files of an instance, by the path of its
+/// private directory. Never upload through it: the mount has the only store for
+/// that.
+pub(crate) fn open_stored_files(
+    instance: &AssistantInstanceRef,
+    directory: &Path,
+) -> Result<Arc<AssistantAttachmentStore>, HostError> {
+    let directory = crate::personal_uia_provision::open_private(directory)?;
+    open(instance, &Arc::new(directory))
 }
 
 pub(super) fn open(

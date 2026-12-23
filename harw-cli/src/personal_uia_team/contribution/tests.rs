@@ -6,14 +6,17 @@ use std::{
 
 use harw_fsutil::open_dir_nofollow;
 use harw_plan::{PlanId, RevisionId, TaskId};
-use harw_plan_bridge::team_contribution::{ApprovedArtifact, ReturnSchema, TeamPeer};
+use harw_plan_bridge::team_contribution::{
+    ApprovedArtifact, PeerReadGrant, ReturnSchema, TeamPeer, WorkTerms,
+};
 use harw_protocol::{
     TurnItem,
     uia::{AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef},
 };
-use harw_types::{NodeId, TenantId};
+use harw_types::{Clock, NodeId, SystemClock, TenantId};
 
 use super::*;
+use crate::personal_uia_team::with_team_epoch;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -188,10 +191,7 @@ fn a_reply_must_answer_exactly_the_numbered_criteria() -> TestResult {
             .collect();
         assert_eq!(
             checks,
-            [
-                ("Names agree", None),
-                ("Dates agree", Some("May and June"))
-            ]
+            [("Names agree", None), ("Dates agree", Some("May and June"))]
         );
     }
     let met = |number: usize| json!({"criterion": number, "outcome": "met"});
@@ -218,6 +218,126 @@ fn a_reply_must_answer_exactly_the_numbered_criteria() -> TestResult {
     answer.stop = StopReason::EndTurn;
     answer.message = None;
     assert!(accepted(spec, &answer).is_none());
+    Ok(())
+}
+
+/// The epoch rules of the local owner, without its assistants.
+struct Epochs<'a> {
+    remote: &'a Path,
+    records: RecordStore,
+    /// Whether this only acts for work which the ledger already has.
+    admitted: bool,
+}
+
+impl TeamAuthority for Epochs<'_> {
+    fn with_current_owner<T>(
+        &self,
+        grant: &PeerReadGrant,
+        operation: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        let epoch = grant.issuer.instance.coordinator.epoch;
+        with_team_epoch(self.remote, &self.records, epoch, false, || Ok(()))
+            .map_err(|_| TeamError::Denied)?;
+        operation(&SystemClock)
+    }
+
+    fn with_current_peer<T>(
+        &self,
+        request: &ContributionRequest,
+        operation: impl FnOnce(&dyn Clock) -> TeamResult<T>,
+    ) -> TeamResult<T> {
+        let epoch = request.issuer.instance.coordinator.epoch;
+        with_team_epoch(self.remote, &self.records, epoch, self.admitted, || Ok(()))
+            .map_err(|_| TeamError::Denied)?;
+        operation(&SystemClock)
+    }
+}
+
+#[test]
+fn accepted_work_begins_once_after_a_restart_and_new_work_does_not() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("evidence");
+    fs::create_dir(&workspace)?;
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+    let authority = |admitted| Epochs {
+        remote: temp.path(),
+        records: RecordStore::new(&temp.path().join("host")),
+        admitted,
+    };
+    let epoch = NonZeroU64::new(authority(false).records.next_epoch()?).ok_or("epoch")?;
+    let store = TeamContributionStore::open(&temp.path().join("ledger"))?;
+
+    // Two approved requests, of which only the first is accepted.
+    let expires_at = Timestamp::now().checked_add(SignedDuration::from_secs(600))?;
+    let mut asked = Vec::new();
+    for number in 1..=2 {
+        let mut request = request(&[b"first note"], 5000)?;
+        request.occurrence = NonZeroU64::new(number).ok_or("occurrence")?;
+        for peer in [&mut request.issuer, &mut request.recipient] {
+            peer.instance.coordinator.epoch = epoch;
+        }
+        let spec = request.work.as_deref_mut().ok_or("work")?;
+        spec.request_id = format!("request-{number}");
+        spec.dependencies.clear();
+        spec.deadline = expires_at;
+        let grant = PeerReadGrant {
+            team_id: request.team_id.clone(),
+            project: request.project.clone(),
+            plan_id: request.plan_id.clone(),
+            plan_revision: request.plan_revision,
+            step: request.step.clone(),
+            contribution_revision: request.contribution_revision,
+            occurrence: request.occurrence,
+            issuer: request.issuer.clone(),
+            recipient: request.recipient.clone(),
+            artifact: request.artifact,
+            revision: request.grant_revision,
+            expires_at,
+            team_bytes: NonZeroU64::new(256).ok_or("bytes")?,
+            revoked: false,
+            work: Some(WorkTerms {
+                kind: spec.kind,
+                artifacts: Vec::new(),
+                max_tokens: spec.max_tokens,
+                wall_secs: spec.wall_secs,
+            }),
+        };
+        store.replace_grant(&authority(false), None, &grant)?;
+        asked.push(request);
+    }
+    let submit = |request, admitted| {
+        let authority = authority(admitted);
+        store.submit_work(&authority, &workspace, request, None)
+    };
+    submit(&asked[0], false)?;
+
+    authority(false).records.next_epoch()?;
+    assert!(matches!(submit(&asked[1], false), Err(TeamError::Denied)));
+    let begin = |admitted| {
+        store.begin_work(&authority(admitted), &asked[0], || {
+            Ok(ContentDigest::of(b"destination"))
+        })
+    };
+    assert!(matches!(begin(false), Err(TeamError::Denied)));
+    assert!(begin(true)?.is_some());
+    // The model call may have happened now, so it never starts again.
+    authority(false).records.next_epoch()?;
+    assert!(!matches!(begin(true), Ok(Some(_))));
+    let scope = &asked[0].issuer.instance.key.scope;
+    let views = store.ledgers(scope, Timestamp::now())?;
+    let rows = &views[0].contributions;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].receipt.status == ContributionStatus::Pending);
+    Ok(())
+}
+
+#[test]
+fn only_a_brief_that_leaves_room_for_an_answer_is_accepted() -> TestResult {
+    let note = "first note";
+    let mut request = request(&[note.as_bytes()], 5000)?;
+    assert!(leaves_room(&request, note));
+    request.work.as_deref_mut().ok_or("work")?.brief = "x".repeat(20_000);
+    assert!(!leaves_room(&request, note));
     Ok(())
 }
 

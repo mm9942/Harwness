@@ -3,9 +3,10 @@
 
 use harw_protocol::uia::{
     AssistantLearningProposal as Proposal, AssistantLearningScope as Scope,
-    AssistantLearningValue as Value,
+    AssistantLearningValue as Value, AssistantThreadId,
 };
 
+use super::super::may_teach;
 use super::*;
 
 type Outcome = (ResultRow, Snapshot, u64, Deadline);
@@ -41,6 +42,7 @@ struct Pending {
     binding: ContentDigest,
     policy: Policy,
     event: Observation,
+    thread: Option<AssistantThreadId>,
     message: ItemId,
     verdict: Verdict,
     proposal: Proposal,
@@ -99,11 +101,17 @@ impl Review<'_> {
                 .iter()
                 .filter(|row| row.event.slot == policy.slot && row.policy == policy.code)
                 .filter(|row| !row.expired(Timestamp::now()))
+                // Before any check, because one refused row fails the whole list.
+                .filter(|row| row.teaches(&self.source.directory, self.record))
             {
-                match self
-                    .state
-                    .preflight(queued.event, current, Timestamp::now())
-                {
+                match event::preflight(
+                    &self.source.directory,
+                    self.record,
+                    &self.state,
+                    (queued.thread.as_ref(), queued.event),
+                    current,
+                    Timestamp::now(),
+                ) {
                     Err(HostError::Busy(_)) => continue,
                     Ok(None) => {}
                     _ => return Err(HostError::Revoked),
@@ -124,9 +132,11 @@ impl Review<'_> {
         let source = event::MessageSource {
             catalog: &self.source.catalog,
             record: self.record,
+            directory: &self.source.directory,
             path: &self.source.path,
             member: self.admission.member(),
             epoch: self.admission.instance().coordinator.epoch,
+            thread: queued.thread.as_ref(),
         };
         let event = source.message(&queued.source, policy, candidate, observation.replaces)?;
         if event != observation {
@@ -168,6 +178,7 @@ impl Review<'_> {
             binding,
             policy,
             event,
+            thread: queued.thread.clone(),
             message: queued.source.user_message.clone(),
             verdict,
             proposal,
@@ -207,6 +218,7 @@ impl Review<'_> {
         let Pending {
             policy,
             event,
+            thread,
             message,
             verdict,
             ..
@@ -240,14 +252,23 @@ impl Review<'_> {
             receipt,
             reservation: None,
             processor: None,
-            message: Some(message),
+            message: Some(message.clone()),
         };
         let mut next = self.state.clone();
+        next.pending
+            .retain(|row| row.teaches(&self.source.directory, self.record));
         let fields = next.record(&self.snapshot, event, policy, check, false)?;
         validate_all(&self.base, &fields, now)?;
         let generation = next.generation.checked_add(1).ok_or(HostError::Revoked)?;
+        // This runs under the lock that an exclusion of the message takes.
         let current = || {
             self.source.current(self.record).is_ok()
+                && may_teach(
+                    &self.source.directory,
+                    self.record,
+                    thread.as_ref(),
+                    &message,
+                )
                 && require_delegate_owner(&self.source.remote, self.admission.member()).is_ok()
                 && attached()
                 && deadline.active()

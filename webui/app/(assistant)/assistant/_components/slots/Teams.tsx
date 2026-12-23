@@ -17,6 +17,8 @@ type Content = {
 type Team = {
   team: string; revision: string; archived: boolean; content: Content;
   used_tokens: string | null; used_wall_secs: string | null; editable: boolean; plannable: boolean;
+  /** "ready", or why the selected assistant cannot get a permission to ask here. */
+  ask: string;
 };
 type Step = { project: string; plan: string; plan_revision: string; step: string };
 type Grant = Step & {
@@ -40,13 +42,23 @@ type Proposal = Step & {
 type Evidence = Step & {
   team: string | null; work: string; result: string; linked: boolean | null; stale: boolean | null;
 };
+/** The owner's permission for one assistant to ask another by itself. */
+type Permission = {
+  id: string; revision: string; team: string; issuer: Who; recipient: Who; kind: string; mode: string;
+  max_requests: number; max_tokens: string; used: number | null;
+  /** Null stands until it is withdrawn. */
+  expires_at: string | null; revoked: boolean; expired: boolean; withdrawable: boolean;
+  /** The number counts per 24 hours, and no request needs a grant of its own. */
+  daily: boolean;
+};
 type Named<T> = T & { row: string };
 type Rows =
   | { section: "teams"; rows: Named<Team>[] }
   | { section: "grants"; rows: Named<Grant>[] }
   | { section: "contributions"; rows: Named<Contribution>[] }
   | { section: "proposals"; rows: Named<Proposal>[] }
-  | { section: "evidence"; rows: Named<Evidence>[] };
+  | { section: "evidence"; rows: Named<Evidence>[] }
+  | { section: "permissions"; rows: Named<Permission>[] };
 type Person = { person: string; name: string; own: boolean };
 type Page = Rows & {
   status: "page"; archived: boolean; team: string | null; writable: boolean; valid_ms: number;
@@ -83,6 +95,14 @@ type Change =
     kind: "assign"; team: string; work: string; brief: string; criteria: string[]; dependencies: string[];
     recipients: { recipient: Who; revision: string; max_tokens: string; wall_secs: number; deadline: string }[];
     total_tokens: string; total_secs: string;
+  }
+  | {
+    kind: "allow_requests"; id: string; team: string; issuer: Who; recipient: Who; purpose: string; mode: string;
+    max_requests: number; max_tokens: string; expires_at: string | null; daily: boolean;
+  }
+  | {
+    kind: "withdraw_requests"; id: string; revision: string; team: string | null; issuer: Who | null;
+    recipient: Who | null; purpose: string | null;
   };
 type Review = {
   status: "review"; review: string; device: boolean; change: Change;
@@ -92,6 +112,7 @@ type Review = {
 type Saved = {
   status: "saved"; what: string; replay: boolean; team: Team | null; contribution: Contribution | null;
   count: number | null; plan_revision: string | null; answers: TaskAnswer[] | null;
+  permission: Permission | null;
 };
 type Answer =
   | Page | Review | Saved
@@ -109,7 +130,7 @@ type Wish =
   | { kind: "create"; id: string | null; form: TeamForm }
   | { kind: "update"; row: string; form: TeamForm }
   | { kind: "reassign"; row: string; member: string }
-  | { kind: "archive" | "propose" | "link" | "revoke" | "cancel" | "approve"; row: string }
+  | { kind: "archive" | "propose" | "link" | "revoke" | "cancel" | "approve" | "withdraw"; row: string }
   | {
     kind: "request"; row: string; brief: string; criteria: string[]; dependencies: string[]; artifacts: string[];
     max_tokens: string; wall_secs: number; lifetime_secs: number | null;
@@ -117,12 +138,18 @@ type Wish =
   | {
     kind: "assign"; rows: { row: string; max_tokens: string; wall_secs: number }[]; brief: string;
     criteria: string[]; dependencies: string[]; artifacts: string[]; lifetime_secs: number | null;
+  }
+  | {
+    kind: "allow"; row: string; member: string; purpose: string; mode: string; max_requests: number;
+    max_tokens: string; lifetime_secs: number | null;
   };
-type Section = "teams" | "archived" | "grants" | "contributions" | "proposals" | "evidence";
+type Section = "teams" | "archived" | "grants" | "contributions" | "proposals" | "evidence" | "permissions";
 
 const MEMBERS = 8;
 const LINES = 8;
 const RECIPIENTS = 8;
+const MAX_REQUESTS = 100;
+const MAX_REQUEST_TOKENS = "1000000";
 const MAX_U32 = 4_294_967_295;
 const HOUR = 3_600;
 const DAY = 86_400;
@@ -141,11 +168,12 @@ const de = {
   own: "dieser Assistent",
   sections: {
     teams: "Teams", archived: "Auch archivierte", grants: "Freigaben", contributions: "Beiträge",
-    proposals: "Vorgeschlagene Schritte", evidence: "Ergebnisse zum Plan",
+    proposals: "Vorgeschlagene Schritte", evidence: "Ergebnisse zum Plan", permissions: "Erlaubte Anfragen",
   } satisfies Record<Section, string> as Record<Section, string>,
   empty: {
     teams: "Keine Teams.", grants: "Keine Freigaben.", contributions: "Keine Beiträge.",
     proposals: "Keine vorgeschlagenen Schritte.", evidence: "Keine Ergebnisse zu Planschritten.",
+    permissions: "Noch keine Erlaubnisse. Du kannst eine in einem Team geben.",
   },
   onlyTeam: "Nur Team",
   more: "Nächste Seite",
@@ -230,6 +258,38 @@ const de = {
   critique: "Kritik eines Ergebnisses",
   critiqueHint: "Mit diesen ungenutzten Freigaben kann ein anderer Assistent eines der Ergebnisse prüfen.",
   critiqueCommand: "Mit keiner ungenutzten Freigabe kann ein anderer Assistent eines dieser Ergebnisse prüfen. Dieser Befehl auf dem Server entwirft eine und erlaubt noch nichts:",
+  allow: "Anfragen an einen anderen Assistenten erlauben",
+  withdraw: "Erlaubnis zurückziehen",
+  permissionName: "Name der Erlaubnis",
+  asks: "Fragt von selbst",
+  asked: "Darf gefragt werden",
+  purpose: "Zweck",
+  mode: "Umfang",
+  requests: "Höchstens Anfragen",
+  requestsHint: "Ganze Zahl von 2 bis 100",
+  requestsUsed: "Anfragen",
+  ofAtMost: "von höchstens",
+  tokensEach: "Höchstens Tokens je Anfrage",
+  tokensEachHint: "Ganze Zahl von 1 bis 1000000",
+  end: "Ende",
+  untilWithdrawn: "Gilt, bis du sie zurückziehst",
+  given: "erteilt",
+  withdrawn: "zurückgezogen",
+  ended: "abgelaufen",
+  withdrawElsewhere: "Zum Zurückziehen wähle zuerst diesen Assistenten aus:",
+  askShares: "Der andere Assistent und sein Modell erhalten die Frage und die Inhalte der verwendeten Freigabe. Die Antwort kommt in das Gespräch dieses Assistenten.",
+  askDaily: (count: number) => `Höchstens ${count} Anfragen in 24 Stunden. Es ist keine weitere Freigabe nötig.`,
+  askSharesDaily: "Der andere Assistent und sein Modell erhalten nur die Frage, außer es wird eine Freigabe mit Inhalten verwendet. Die Antwort kommt in das Gespräch dieses Assistenten.",
+  dailyCount: "Die Anzahl gilt je 24 Stunden.",
+  askHint: "Eine Erlaubnis wirkt nicht, solange ihr Team archiviert oder dessen Frist abgelaufen ist, oder nachdem einer der beiden Assistenten anders eingerichtet wurde.",
+  askProtected: "Nicht erlaubt. Beide Assistenten müssen aktive Mitglieder eines laufenden Teams sein, und der gefragte braucht ein eigenes Modell. Für dieselben Assistenten und denselben Zweck kann nur eine Erlaubnis offen sein.",
+  askReasons: {
+    archived: "Keine neue Erlaubnis möglich, weil dieses Team archiviert ist.",
+    late: "Keine neue Erlaubnis möglich, weil die Frist dieses Teams abgelaufen ist.",
+    not_member: "Keine neue Erlaubnis möglich, weil dieser Assistent kein Mitglied dieses Teams ist.",
+    alone: "Keine neue Erlaubnis möglich, weil dieses Team kein weiteres Mitglied hat.",
+  } as Record<string, string>,
+  modes: { standing: "Mehrere Anfragen", one_task: "Eine einzige Anfrage" } as Record<string, string>,
   incomplete: "Es fehlen Angaben, oder sie passen noch nicht.",
   create: "Neues Team",
   edit: "Bearbeiten",
@@ -284,6 +344,8 @@ const de = {
     cancel: "Ein Abbruch kann zu spät kommen. Die Antwort zeigt den erreichten Stand.",
     request: "Der Empfänger kann die Arbeit nach der Bestätigung beginnen.",
     assign: "Jeder dieser Assistenten kann die Arbeit nach der Bestätigung beginnen.",
+    allow_requests: "Jede Anfrage verbraucht eine ungenutzte Freigabe für diese beiden Assistenten, dieses Team und diesen Zweck. Ohne eine solche ist keine Anfrage möglich.",
+    withdraw_requests: "Danach ist keine neue Anfrage mehr möglich. Bereits angenommene Arbeit mit eigener Freigabe läuft weiter.",
   } satisfies Record<Change["kind"], string> as Record<Change["kind"], string>,
   roles: { contributor: "Arbeitet mit", reviewer: "Prüft" } as Record<string, string>,
   kinds: {
@@ -388,6 +450,7 @@ function readTeam(value: unknown): Team {
     team: filled(row.team), revision: digits(row.revision), archived: flag(row.archived),
     content: readContent(row.content), used_tokens: maybe(row.used_tokens, digits),
     used_wall_secs: maybe(row.used_wall_secs, digits), editable: flag(row.editable), plannable: flag(row.plannable),
+    ask: filled(row.ask),
   };
 }
 function readStep(row: Fields): Step {
@@ -438,6 +501,17 @@ function readEvidence(value: unknown): Evidence {
     linked: maybe(row.linked, flag), stale: maybe(row.stale, flag),
   };
 }
+function readPermission(value: unknown): Permission {
+  const row = fields(value);
+  return {
+    id: filled(row.id), revision: digits(row.revision), team: filled(row.team), issuer: readWho(row.issuer),
+    recipient: readWho(row.recipient), kind: filled(row.kind), mode: filled(row.mode),
+    max_requests: count(row.max_requests, MAX_REQUESTS), max_tokens: digits(row.max_tokens),
+    used: maybe(row.used, item => count(item, MAX_U32)), expires_at: maybe(row.expires_at, date),
+    revoked: flag(row.revoked), expired: flag(row.expired), withdrawable: flag(row.withdrawable),
+    daily: flag(row.daily),
+  };
+}
 function readNamed<T>(read: (item: unknown) => T): (item: unknown) => Named<T> {
   return item => ({ ...read(item), row: handle(fields(item).row) });
 }
@@ -449,6 +523,7 @@ function readRows(section: unknown, value: unknown): Rows {
     case "contributions": return { section, rows: named(readContribution) };
     case "proposals": return { section, rows: named(readProposal) };
     case "evidence": return { section, rows: named(readEvidence) };
+    case "permissions": return { section, rows: named(readPermission) };
     default: throw Error();
   }
 }
@@ -541,12 +616,25 @@ function readChange(value: unknown): Change {
         }),
         total_tokens: sum(change.total_tokens), total_secs: sum(change.total_secs),
       };
+    case "allow_requests":
+      return {
+        kind, id: filled(change.id), team: filled(change.team), issuer: readWho(change.issuer),
+        recipient: readWho(change.recipient), purpose: filled(change.purpose), mode: filled(change.mode),
+        max_requests: count(change.max_requests, MAX_REQUESTS), max_tokens: digits(change.max_tokens),
+        expires_at: maybe(change.expires_at, date), daily: flag(change.daily),
+      };
+    case "withdraw_requests":
+      return {
+        kind, id: filled(change.id), revision: digits(change.revision), team: maybe(change.team, filled),
+        issuer: maybe(change.issuer, readWho), recipient: maybe(change.recipient, readWho),
+        purpose: maybe(change.purpose, filled),
+      };
     default: throw Error();
   }
 }
 // The bridge decides. A disagreement means that the answer is unreadable.
 function needsDevice(kind: Change["kind"]): boolean {
-  return kind !== "archive" && kind !== "revoke" && kind !== "cancel";
+  return kind !== "archive" && kind !== "revoke" && kind !== "cancel" && kind !== "withdraw_requests";
 }
 
 /** `undefined` means unreadable. This never throws. */
@@ -589,6 +677,7 @@ export function readTeams(value: unknown): Answer | undefined {
           count: maybe(answer.count, item => count(item, 65_535)),
           plan_revision: maybe(answer.plan_revision, digits),
           answers: maybe(answer.answers, rows => list(rows, RECIPIENTS, readAnswer)),
+          permission: maybe(answer.permission, readPermission),
         };
       case "conflict": return { status, current_revision: maybe(answer.current_revision, digits) };
       case "not_shared": return { status, instance: filled(answer.instance) };
@@ -816,10 +905,10 @@ function Command({ instance }: { instance: string }) {
   return <code>harw uia team --device {de.deviceId} share --instance {target} --access manage</code>;
 }
 
-function Lifetime({ value, spans, none, onChange }: {
-  value: number | null; spans: number[]; none?: string; onChange: (value: number | null) => void;
+function Lifetime({ value, spans, none, label = de.deadline, onChange }: {
+  value: number | null; spans: number[]; none?: string; label?: string; onChange: (value: number | null) => void;
 }) {
-  return <label>{de.deadline}
+  return <label>{label}
     <select value={value ?? "none"} onChange={event => {
       const next = event.currentTarget.value;
       onChange(next === "none" ? null : Number(next));
@@ -1101,6 +1190,86 @@ function RequestEditor({ row, disabled, onCheck }: {
   </>;
 }
 
+function AllowEditor({ row, disabled, onCheck }: {
+  row: Named<Team>; disabled: boolean; onCheck: (wish: Wish) => void;
+}) {
+  const others = row.content.members.flatMap(({ who }) => who.own || who.person === null ? []
+    : [{ person: who.person, name: who.name }]);
+  const [member, setMember] = useState(others[0]?.person ?? "");
+  const [purpose, setPurpose] = useState("analysis");
+  const [mode, setMode] = useState("standing");
+  const [requests, setRequests] = useState(NaN);
+  const [tokens, setTokens] = useState("");
+  // Without a chosen end the permission stands until it is withdrawn.
+  const [lifetime, setLifetime] = useState<number | null>(null);
+  const most = mode === "standing" ? requests : 1;
+  const ready = others.some(who => who.person === member) && whole(tokens) && within(tokens, MAX_REQUEST_TOKENS)
+    && (mode !== "standing" || (Number.isInteger(most) && most >= 2 && most <= MAX_REQUESTS));
+  return <>
+    <p>{de.id} <bdi>{row.team}</bdi></p>
+    <fieldset disabled={disabled}>
+      <label>{de.asked}
+        <select value={member} onChange={event => setMember(event.currentTarget.value)}>
+          {others.map(who => <option key={who.person} value={who.person}>{who.name}</option>)}
+        </select>
+      </label>
+      <label>{de.purpose}
+        <select value={purpose} onChange={event => setPurpose(event.currentTarget.value)}>
+          {["analysis", "review"].map(name => <option key={name} value={name}>{word(de.kinds, name)}</option>)}
+        </select>
+      </label>
+      <label>{de.mode}
+        <select value={mode} onChange={event => setMode(event.currentTarget.value)}>
+          {Object.keys(de.modes).map(name => <option key={name} value={name}>{word(de.modes, name)}</option>)}
+        </select>
+      </label>
+      {mode === "standing" && <>
+        <label>{de.requests}
+          <input type="number" inputMode="numeric" min={2} max={MAX_REQUESTS}
+            value={Number.isNaN(requests) ? "" : requests}
+            onChange={event => setRequests(event.currentTarget.valueAsNumber)} />
+        </label>
+        <small>{de.requestsHint}</small>
+      </>}
+      <label>{de.tokensEach}
+        <input inputMode="numeric" autoComplete="off" maxLength={7} value={tokens}
+          onChange={event => setTokens(event.currentTarget.value)} />
+      </label>
+      <small>{de.tokensEachHint}</small>
+      <Lifetime value={lifetime} spans={teamSpans} none={de.untilWithdrawn} label={de.end} onChange={setLifetime} />
+    </fieldset>
+    {mode === "one_task" ? <p>{de.effect.allow_requests}</p>
+      : Number.isInteger(requests) && requests >= 2 && requests <= MAX_REQUESTS && <p>{de.askDaily(requests)}</p>}
+    <p>{de.askHint}</p>
+    {!ready && <p role="status">{de.incomplete}</p>}
+    <button className="primary" disabled={disabled || !ready} onClick={() => onCheck({
+      kind: "allow", row: row.row, member, purpose, mode, max_requests: most, max_tokens: tokens,
+      lifetime_secs: lifetime,
+    })}>{de.check}</button>
+  </>;
+}
+
+function End({ value }: { value: string | null }) {
+  return <Fact label={de.end}>{value === null ? de.untilWithdrawn : <>{de.expires} <Time value={value} /></>}</Fact>;
+}
+/** An older permission has no daily number, so its count states no time span. */
+function PermissionFacts({ row }: { row: Permission }) {
+  return <dl className="assistant-facts">
+    <Fact label={de.id}><bdi>{row.team}</bdi></Fact>
+    <Fact label={de.state}>{row.revoked ? de.withdrawn : row.expired ? de.ended : de.given}</Fact>
+    <Fact label={de.asks}><Name who={row.issuer} /></Fact>
+    <Fact label={de.asked}><Name who={row.recipient} /></Fact>
+    <Fact label={de.purpose}>{word(de.kinds, row.kind)}</Fact>
+    <Fact label={de.mode}>{word(de.modes, row.mode)}</Fact>
+    <Fact label={de.requestsUsed}>
+      {row.used ?? de.unknown} {de.ofAtMost} {row.max_requests}{row.daily && <> · {de.dailyCount}</>}
+    </Fact>
+    <Fact label={de.tokensEach}>{row.max_tokens}</Fact>
+    <End value={row.expires_at} />
+    <Fact label={de.permissionName}><bdi>{row.id}</bdi> · {de.revision} {row.revision}</Fact>
+  </dl>;
+}
+
 function GrantFacts({ row }: { row: Grant }) {
   return <dl className="assistant-facts">
     <Fact label={de.id}><bdi>{row.team}</bdi>{row.revoked && ` · ${de.revoked}`}</Fact>
@@ -1118,6 +1287,7 @@ function GrantFacts({ row }: { row: Grant }) {
 const titles: Record<Change["kind"], string> = {
   create: de.create, update: de.edit, reassign: de.reassign, archive: de.archive, propose: de.propose,
   link: de.link, revoke: de.revoke, cancel: de.cancel, request: de.request, assign: de.assign,
+  allow_requests: de.allow, withdraw_requests: de.withdraw,
 };
 
 /** Only what the server has previewed, never the form. */
@@ -1127,8 +1297,9 @@ function ChangeFacts({ review }: { review: Review }) {
     <h4>{titles[change.kind]}</h4>
     <dl className="assistant-facts">
       {change.team !== null && <Fact label={de.id}><bdi>{change.team}</bdi></Fact>}
-      {change.kind !== "create" && change.kind !== "assign" && <Fact label={change.kind === "propose" || change.kind === "link"
-        ? de.planRevision : de.revision}>{change.revision}</Fact>}
+      {change.kind !== "create" && change.kind !== "assign" && change.kind !== "allow_requests"
+        && <Fact label={change.kind === "propose" || change.kind === "link"
+          ? de.planRevision : de.revision}>{change.revision}</Fact>}
       {(change.kind === "create" || change.kind === "update") && <>
         <Fact label={de.name}><bdi>{change.content.name}</bdi></Fact>
         <ContentFacts content={change.content} />
@@ -1157,8 +1328,23 @@ function ChangeFacts({ review }: { review: Review }) {
           {de.usedTokens}: {change.total_tokens} · {de.usedSeconds}: {change.total_secs}
         </Fact>
       </>}
+      {(change.kind === "allow_requests" || change.kind === "withdraw_requests") && <>
+        {change.issuer && <Fact label={de.asks}><Name who={change.issuer} /></Fact>}
+        {change.recipient && <Fact label={de.asked}><Name who={change.recipient} /></Fact>}
+        {change.purpose !== null && <Fact label={de.purpose}>{word(de.kinds, change.purpose)}</Fact>}
+        <Fact label={de.permissionName}><bdi>{change.id}</bdi></Fact>
+      </>}
+      {change.kind === "allow_requests" && <>
+        <Fact label={de.mode}>{word(de.modes, change.mode)}</Fact>
+        <Fact label={de.requests}>{change.max_requests}</Fact>
+        <Fact label={de.tokensEach}>{change.max_tokens}</Fact>
+        <End value={change.expires_at} />
+      </>}
     </dl>
-    {de.effect[change.kind] && <p>{de.effect[change.kind]}</p>}
+    {change.kind === "allow_requests" && change.daily ? <p>{de.askDaily(change.max_requests)}</p>
+      : de.effect[change.kind] && <p>{de.effect[change.kind]}</p>}
+    {change.kind === "allow_requests"
+      && <><p>{change.daily ? de.askSharesDaily : de.askShares}</p><p>{de.askHint}</p></>}
     {(change.kind === "request" || change.kind === "assign") && (review.shared.length === 0 ? <p>{de.sharesNothing}</p> : <>
       <p>{change.kind === "assign" ? de.taskShares : de.shares}</p>
       <ul>{review.shared.map(item => <li key={item.digest}>
@@ -1188,7 +1374,8 @@ type Form =
   | { kind: "team"; row?: Named<Team> }
   | { kind: "reassign"; row: Named<Team> }
   | { kind: "request"; row: Named<Grant> }
-  | { kind: "assign"; grants: Named<Grant>[] };
+  | { kind: "assign"; grants: Named<Grant>[] }
+  | { kind: "allow"; row: Named<Team> };
 
 function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
   const data = state.domains?.teams;
@@ -1274,6 +1461,8 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
           {row.plannable && act(de.link, () => preview({ kind: "link", row: row.row }))}
           {act(de.archive, () => preview({ kind: "archive", row: row.row }))}
         </div>}
+        {row.ask === "ready" ? act(de.allow, () => setForm({ kind: "allow", row }))
+          : row.ask !== "read_only" && <p>{word(de.askReasons, row.ask)}</p>}
       </article>);
       case "grants": return <>
         {shown.rows.map(row => <article key={row.row}>
@@ -1328,6 +1517,14 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
             {act(de.receipt, () => send({ op: "receipt", row: row.row }))}
             {act(de.compare, () => compare(row.row))}
           </div>
+        </article>)}
+      </>;
+      case "permissions": return <>
+        <p>{de.askHint}</p>
+        {shown.rows.map(row => <article key={row.row}>
+          <PermissionFacts row={row} />
+          {row.withdrawable ? act(de.withdraw, () => preview({ kind: "withdraw", row: row.row }))
+            : !row.revoked && !row.issuer.own && <p>{de.withdrawElsewhere} <Name who={row.issuer} /></p>}
         </article>)}
       </>;
     }
@@ -1385,12 +1582,15 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
         </p>}
         {shown.team && <TeamFacts row={shown.team} />}
         {shown.contribution && <ContributionFacts row={shown.contribution} />}
+        {shown.permission && <PermissionFacts row={shown.permission} />}
         {shown.answers && <TaskAnswers rows={shown.answers} disabled={disabled} onCompare={compare} />}
         {again}
       </>;
       case "conflict": return <><p role="alert">{shown.current_revision === null
         ? de.gone : `${de.conflict} ${shown.current_revision}.`}</p>{again}</>;
-      case "protected": return <><p role="alert">{de.protected}</p>{next}</>;
+      case "protected": return <>
+        <p role="alert">{wish?.kind === "allow" ? de.askProtected : de.protected}</p>{next}
+      </>;
       case "not_shared": return <>
         <p>{de.notShared}</p>
         <Command instance={shown.instance} />
@@ -1409,11 +1609,13 @@ function Panel({ session, state, busy, run }: SlotProps): JSX.Element {
     {body(answer)}
     {form && <div hidden={!editing}>
       <h4>{form.kind === "request" ? de.request : form.kind === "assign" ? de.assign
-        : form.kind === "reassign" ? de.reassign : form.row ? de.edit : de.create}</h4>
+        : form.kind === "reassign" ? de.reassign : form.kind === "allow" ? de.allow
+          : form.row ? de.edit : de.create}</h4>
       {form.kind === "request" ? <RequestEditor row={form.row} disabled={disabled} onCheck={preview} />
         : form.kind === "assign" ? <TaskEditor grants={form.grants} disabled={disabled} onCheck={preview} />
           : form.kind === "reassign" ? <CoordinatorEditor row={form.row} disabled={disabled} onCheck={preview} />
-            : page && <TeamEditor page={page} row={form.row} disabled={disabled} onCheck={preview} />}
+            : form.kind === "allow" ? <AllowEditor row={form.row} disabled={disabled} onCheck={preview} />
+              : page && <TeamEditor page={page} row={form.row} disabled={disabled} onCheck={preview} />}
       <button disabled={disabled} onClick={() => open()}>{de.back}</button>
     </div>}
   </>;

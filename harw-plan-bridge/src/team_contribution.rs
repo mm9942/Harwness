@@ -52,7 +52,8 @@ pub use work::*;
 const VERSION: u8 = 1;
 const LEDGERS: &str = "contributions";
 const MAX_ENTRIES: usize = 256;
-const MAX_TEAMS: usize = 64;
+/// Ledgers of one owner. One more fails the listing of all of them.
+pub const MAX_TEAMS: usize = 256;
 const MAX_LEDGER_BYTES: usize = 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u32 = 256 * 1024;
 pub const MAX_TEAM_BYTES: u64 = 16 * 1024 * 1024;
@@ -66,6 +67,15 @@ const INCIDENT_PROJECT: &str = "dod-review-";
 pub const MAX_INCIDENT_EVIDENCE_BYTES: u32 = 32 * 1024;
 /// For one owner in total. A ledger never drops an entry.
 pub const MAX_INCIDENT_REVIEWS: usize = MAX_ENTRIES;
+
+/// The reserved ledgers, plan and step for requests which one assistant sends
+/// to another under a standing permission of their owner.
+const ASKING_TEAM: &str = "harw-ask-";
+const ASKING_PROJECT: &str = "uia-ask-";
+pub const ASKING_PLAN: &str = "uia-ask";
+pub const ASKING_STEP: &str = "ask";
+/// For one such ledger. Even full briefs stay below [`MAX_LEDGER_BYTES`].
+pub const MAX_ASKS_PER_LEDGER: usize = 64;
 
 const WORKER: &str = "personal-uia-local-verify-v1";
 const FAILED: &str = "approved artifact could not be verified";
@@ -126,6 +136,45 @@ pub fn incident_owner(project: &str) -> Option<ContentDigest> {
 /// project are only valid together.
 pub fn incident_review(team_id: &str, project: &str) -> TeamResult<bool> {
     match (team_id == INCIDENT_TEAM, incident_owner(project).is_some()) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(TeamError::Denied),
+    }
+}
+
+/// The reserved ledger for the requests inside one group. A ledger never
+/// drops an entry, so a full one is followed by the next in the series.
+pub fn asking_team(group: ContentDigest, series: u32) -> String {
+    format!("{ASKING_TEAM}{group}-{series}")
+}
+
+/// The group and series in a name of [`asking_team`]. None for every other
+/// name.
+pub fn asking_group(team_id: &str) -> Option<(ContentDigest, u32)> {
+    let (group, series) = team_id.strip_prefix(ASKING_TEAM)?.split_once('-')?;
+    let found: (ContentDigest, u32) = (group.parse().ok()?, series.parse().ok()?);
+    (asking_team(found.0, found.1) == team_id).then_some(found)
+}
+
+/// The reserved project label for the requests of one owner's assistants.
+pub fn asking_project(owner: ContentDigest) -> String {
+    format!("{ASKING_PROJECT}{owner}")
+}
+
+/// The owner in a label of [`asking_project`]. None for every other label.
+pub fn asking_owner(project: &str) -> Option<ContentDigest> {
+    let text = project.strip_prefix(ASKING_PROJECT)?;
+    let owner: ContentDigest = text.parse().ok()?;
+    (owner.to_string() == text).then_some(owner)
+}
+
+/// Whether this is work under a standing permission. The reserved team and
+/// the reserved project are only valid together.
+pub fn asking(team_id: &str, project: &str) -> TeamResult<bool> {
+    match (
+        asking_group(team_id).is_some(),
+        asking_owner(project).is_some(),
+    ) {
         (true, true) => Ok(true),
         (false, false) => Ok(false),
         _ => Err(TeamError::Denied),
@@ -892,7 +941,9 @@ impl TeamContributionStore {
             if views.len() == MAX_TEAMS {
                 return Err(TeamError::InvalidLedger);
             }
-            let ledger = self.read_ledger(selector)?.ok_or(TeamError::InvalidLedger)?;
+            let ledger = self
+                .read_ledger(selector)?
+                .ok_or(TeamError::InvalidLedger)?;
             if ledger.owner != *owner {
                 return Err(TeamError::Denied);
             }
@@ -1329,8 +1380,7 @@ fn project_job(
         (JobState::Completed, Some(JobOutcome::Succeeded { result })) => {
             let evidence: ArtifactRead =
                 serde_json::from_value(result.clone()).map_err(|_| TeamError::Conflict)?;
-            if evidence.digest != row.request.artifact.digest
-                || evidence.bytes > row.reserved_bytes
+            if evidence.digest != row.request.artifact.digest || evidence.bytes > row.reserved_bytes
             {
                 return Err(TeamError::Conflict);
             }
@@ -1777,6 +1827,63 @@ mod incident_tests {
                 incident_review(team, project),
                 Err(TeamError::Denied)
             ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod asking_tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn only_the_exact_name_leads_to_a_group() {
+        let group = ContentDigest::of(b"group");
+        for series in [0, 1, u32::MAX] {
+            let team = asking_team(group, series);
+            assert!(label(&team), "{team}");
+            assert_eq!(asking_group(&team), Some((group, series)));
+        }
+        let digest = group.to_string();
+        for other in [
+            "travel".to_owned(),
+            "harw-ask-".to_owned(),
+            format!("harw-ask-{digest}"),
+            format!("harw-ask-{digest}-"),
+            format!("harw-ask-{digest}-01"),
+            format!("harw-ask-{digest}-+1"),
+            format!("harw-ask-{digest}-1-1"),
+            format!("harw-ask-{}-1", "AB".repeat(32)),
+            format!("xharw-ask-{digest}-1"),
+            INCIDENT_TEAM.to_owned(),
+        ] {
+            assert_eq!(asking_group(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn only_the_exact_label_names_an_owner() {
+        let owner = ContentDigest::of(b"owner");
+        let project = asking_project(owner);
+        assert!(label(&project) && label(ASKING_PLAN) && label(ASKING_STEP));
+        assert_eq!(asking_owner(&project), Some(owner));
+        assert_eq!(incident_owner(&project), None);
+        assert_eq!(asking_owner(&incident_project(owner)), None);
+        for other in ["uia-ask-", "uia-ask", "uia-ask-../../etc", "harw"] {
+            assert_eq!(asking_owner(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_reserved_team_and_project_belong_together() -> TestResult {
+        let digest = ContentDigest::of(b"owner");
+        let (team, project) = (asking_team(digest, 0), asking_project(digest));
+        assert!(asking(&team, &project)?);
+        assert!(!asking("travel", "harw")?);
+        for (team, project) in [(team.as_str(), "harw"), ("travel", project.as_str())] {
+            assert!(matches!(asking(team, project), Err(TeamError::Denied)));
         }
         Ok(())
     }

@@ -116,6 +116,7 @@ impl Files {
             hub,
             scope: sender_scope(&sender.peer),
             own: machine.map(|machine| Arc::new(own_host(&machine, sender))),
+            attached: None,
         }
     }
 }

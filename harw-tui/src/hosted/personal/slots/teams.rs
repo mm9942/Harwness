@@ -13,12 +13,12 @@ use crate::i18n::{tr, tr_for};
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
     ASSISTANT_BRIEF_BYTES, ASSISTANT_CONTRIBUTION_ARTIFACTS, ASSISTANT_CONTRIBUTION_CRITERIA,
-    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, ASSISTANT_TASK_RECIPIENTS,
-    AssistantBlockedReason, AssistantCheckOutcome, AssistantContributionKind,
-    AssistantContributionSpec, AssistantContributionState, AssistantCooperationAction,
-    AssistantCooperationGrant, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
-    AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
-    AssistantTask, AssistantTaskRecipient,
+    ASSISTANT_CONTRIBUTION_DEPENDENCIES, ASSISTANT_GROUP_MEMBERS, ASSISTANT_REQUESTS_MAX,
+    ASSISTANT_TASK_RECIPIENTS, AssistantBlockedReason, AssistantCheckOutcome,
+    AssistantContributionKind, AssistantContributionSpec, AssistantContributionState,
+    AssistantCooperationAction, AssistantCooperationGrant, AssistantGroup, AssistantGroupBudget,
+    AssistantGroupContent, AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole,
+    AssistantInstanceId, AssistantRequestMode, AssistantTask, AssistantTaskRecipient,
 };
 use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
@@ -34,6 +34,10 @@ const WORK_BYTES: usize = 192;
 const DIGEST_CHARS: usize = 64;
 /// How many assistants one task has.
 const TASK_RECIPIENTS: std::ops::RangeInclusive<usize> = 2..=ASSISTANT_TASK_RECIPIENTS;
+/// How many requests a permission for several of them has.
+const STANDING_REQUESTS: std::ops::RangeInclusive<u32> = 2..=ASSISTANT_REQUESTS_MAX;
+/// Most tokens that the protocol allows for one request of an assistant.
+const REQUEST_TOKENS: u64 = 1_000_000;
 
 /// Typed inputs of this function. The driver checks each one against its
 /// live selection.
@@ -75,6 +79,7 @@ pub enum Form {
     Coordinator(CoordinatorForm),
     Request(RequestForm),
     Task(TaskForm),
+    Ask(AskForm),
 }
 
 #[derive(Clone)]
@@ -167,6 +172,42 @@ pub struct TaskPart {
     pub token_limit: Option<u64>,
     pub wall_limit: Option<u64>,
     grant_end: Timestamp,
+}
+
+/// The owner's permission for this assistant to ask another one by itself.
+#[derive(Clone)]
+pub struct AskForm {
+    pub group: String,
+    /// The other members of the team, never empty.
+    pub others: Vec<AssistantInstanceId>,
+    at: usize,
+    pub purpose: AssistantContributionKind,
+    pub mode: AssistantRequestMode,
+    /// Only for a standing permission.
+    pub count: Option<NonZeroU32>,
+    /// Limit of each request.
+    pub tokens: Option<NonZeroU64>,
+    /// None stands until it is withdrawn.
+    pub lifetime: Option<u32>,
+    checked: Timestamp,
+}
+
+/// Why no permission to ask can be drafted for a team.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AskRefusal {
+    Archived,
+    /// The deadline of the team has passed.
+    Late,
+    NotMember,
+    /// The team has no other member.
+    Alone,
+}
+
+/// The end of a permission to ask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AskEnd {
+    Withdrawn,
+    At(Timestamp),
 }
 
 /// Whole seconds after the check of the host. The local clock never counts.
@@ -620,6 +661,109 @@ impl TaskForm {
     }
 }
 
+impl AskForm {
+    /// `own` is always the assistant that may ask.
+    pub fn new(
+        row: &AssistantGroup,
+        own: &AssistantInstanceId,
+        checked: Timestamp,
+    ) -> Result<Self, AskRefusal> {
+        let content = &row.content;
+        if row.archived {
+            return Err(AskRefusal::Archived);
+        }
+        if content.deadline <= checked {
+            return Err(AskRefusal::Late);
+        }
+        if !content.members.iter().any(|member| member.instance == *own) {
+            return Err(AskRefusal::NotMember);
+        }
+        let others: Vec<_> = content
+            .members
+            .iter()
+            .filter(|member| member.instance != *own)
+            .map(|member| member.instance.clone())
+            .collect();
+        if others.is_empty() {
+            return Err(AskRefusal::Alone);
+        }
+        Ok(Self {
+            group: row.id.clone(),
+            others,
+            at: 0,
+            purpose: AssistantContributionKind::Analysis,
+            mode: AssistantRequestMode::Standing,
+            count: None,
+            tokens: None,
+            lifetime: None,
+            checked,
+        })
+    }
+
+    #[must_use]
+    pub fn recipient(&self) -> Option<&AssistantInstanceId> {
+        self.others.get(self.at)
+    }
+
+    #[must_use]
+    pub fn turn_recipient(mut self) -> Self {
+        self.at = if self.at + 1 < self.others.len() {
+            self.at + 1
+        } else {
+            0
+        };
+        self
+    }
+
+    /// Comparing a file is no work that an assistant can ask for.
+    #[must_use]
+    pub fn turn_purpose(mut self) -> Self {
+        use AssistantContributionKind as Kind;
+        self.purpose = next(self.purpose, &[Kind::Analysis, Kind::Review]);
+        self
+    }
+
+    #[must_use]
+    pub fn turn_mode(mut self) -> Self {
+        use AssistantRequestMode as Mode;
+        self.mode = next(self.mode, &[Mode::Standing, Mode::OneTask]);
+        self
+    }
+
+    #[must_use]
+    pub fn turn_end(mut self) -> Self {
+        let mut offered = vec![None];
+        offered.extend(TEAM_SPANS.map(Some));
+        self.lifetime = next(self.lifetime, &offered);
+        self
+    }
+
+    /// None while the number of a standing permission is missing.
+    #[must_use]
+    pub fn requests(&self) -> Option<NonZeroU32> {
+        match self.mode {
+            AssistantRequestMode::OneTask => Some(NonZeroU32::MIN),
+            AssistantRequestMode::Standing => self.count,
+        }
+    }
+
+    /// None if the chosen end cannot be stated. That is never the same as a
+    /// permission without an end.
+    #[must_use]
+    pub fn end(&self) -> Option<AskEnd> {
+        match self.lifetime {
+            None => Some(AskEnd::Withdrawn),
+            Some(lifetime) => end(self.checked, lifetime).map(AskEnd::At),
+        }
+    }
+
+    /// Time of the page that opened this draft, on the clock of the host.
+    #[must_use]
+    pub const fn checked(&self) -> Timestamp {
+        self.checked
+    }
+}
+
 /// Whether two grants allow the same task: one team, one issuer, one kind and
 /// exactly the same content.
 fn same_terms(a: &AssistantCooperationGrant, b: &AssistantCooperationGrant) -> bool {
@@ -650,6 +794,9 @@ pub enum Field {
     /// Limits of one assistant of a task, by its place in the draft.
     TokensOf(u8),
     TimeOf(u8),
+    /// Number and token limit of the requests of a permission to ask.
+    Requests,
+    TokensEach,
 }
 
 impl Field {
@@ -723,6 +870,12 @@ impl Form {
                 .part(field)
                 .and_then(|part| part.wall_secs)
                 .map_or_else(String::new, |secs| secs.to_string()),
+            (Self::Ask(form), Field::Requests) => form
+                .count
+                .map_or_else(String::new, |count| count.to_string()),
+            (Self::Ask(form), Field::TokensEach) => form
+                .tokens
+                .map_or_else(String::new, |tokens| tokens.to_string()),
             _ => String::new(),
         }
     }
@@ -791,6 +944,16 @@ impl Form {
             (Self::Task(form), Field::TimeOf(at)) => {
                 let part = form.parts.get_mut(usize::from(at))?;
                 part.wall_secs = Some(wall_within(line, part.wall_limit)?);
+            }
+            (Self::Ask(form), Field::Requests) if form.mode == AssistantRequestMode::Standing => {
+                let count: NonZeroU32 = line.parse().ok()?;
+                if !STANDING_REQUESTS.contains(&count.get()) {
+                    return None;
+                }
+                form.count = Some(count);
+            }
+            (Self::Ask(form), Field::TokensEach) => {
+                form.tokens = Some(tokens_within(line, Some(REQUEST_TOKENS))?);
             }
             (Self::Request(RequestForm { brief, .. }), Field::Brief)
             | (Self::Task(TaskForm { brief, .. }), Field::Brief) => {
@@ -869,7 +1032,12 @@ impl Input {
             Field::Name => 320,
             Field::Goal => 1_024,
             Field::Plan => 96 + WORK_BYTES + 32,
-            Field::Tokens | Field::Time | Field::TokensOf(_) | Field::TimeOf(_) => 24,
+            Field::Tokens
+            | Field::Time
+            | Field::TokensOf(_)
+            | Field::TimeOf(_)
+            | Field::Requests
+            | Field::TokensEach => 24,
             Field::Brief => ASSISTANT_BRIEF_BYTES,
             Field::Criteria => ASSISTANT_CONTRIBUTION_CRITERIA * (CRITERION_BYTES + 1),
             Field::Dependencies => ASSISTANT_CONTRIBUTION_DEPENDENCIES * (WORK_BYTES + 1),
@@ -930,6 +1098,8 @@ const fn field_text(field: Field) -> (&'static str, &'static str) {
             "Work that must finish first",
         ),
         Field::Artifacts => ("uia_teams.field_artifacts", "Shared content"),
+        Field::Requests => ("uia_teams.field_requests", "Number of requests"),
+        Field::TokensEach => ("uia_teams.field_each", "Tokens for each request"),
     }
 }
 
@@ -966,6 +1136,8 @@ fn hint(field: Field) -> &'static str {
             "uia_teams.hint_artifacts",
             "One digest with 64 hex digits per line. List exactly the content that the grant approves. The server does not show the digests here.",
         ),
+        Field::Requests => ("uia_teams.hint_requests", "Whole number from 2 to 100"),
+        Field::TokensEach => ("uia_teams.hint_each", "Whole number from 1 to 1000000"),
     };
     tr(key, english)
 }
@@ -987,6 +1159,39 @@ pub fn kind(language: UiLanguage, kind: AssistantContributionKind) -> &'static s
         Kind::VerifyArtifact => ("uia_teams.kind_verify", "Compare a file"),
         Kind::Analysis => ("uia_teams.kind_analysis", "Analyze"),
         Kind::Review => ("uia_teams.kind_review", "Check a result"),
+    };
+    tr_for(language, key, english)
+}
+
+/// How often an assistant can ask under one permission.
+#[must_use]
+pub fn request_mode(language: UiLanguage, mode: AssistantRequestMode) -> &'static str {
+    let (key, english) = match mode {
+        AssistantRequestMode::Standing => ("uia_teams.mode_standing", "Several requests"),
+        AssistantRequestMode::OneTask => ("uia_teams.mode_one", "One single request"),
+    };
+    tr_for(language, key, english)
+}
+
+#[must_use]
+pub fn ask_refusal(language: UiLanguage, reason: AskRefusal) -> &'static str {
+    let (key, english) = match reason {
+        AskRefusal::Archived => (
+            "uia_teams.asks_archived",
+            "No new permission is possible, because this team is archived.",
+        ),
+        AskRefusal::Late => (
+            "uia_teams.asks_late",
+            "No new permission is possible, because the deadline of this team has passed.",
+        ),
+        AskRefusal::NotMember => (
+            "uia_teams.asks_not_member",
+            "No new permission is possible, because this assistant is not a member of this team.",
+        ),
+        AskRefusal::Alone => (
+            "uia_teams.asks_alone",
+            "No new permission is possible, because this team has no other member.",
+        ),
     };
     tr_for(language, key, english)
 }
@@ -1141,6 +1346,22 @@ mod tests {
                     AssistantCheckOutcome::Unresolved,
                 ]
                 .map(|item| outcome(language, item)),
+            );
+            words.extend(
+                [
+                    AssistantRequestMode::Standing,
+                    AssistantRequestMode::OneTask,
+                ]
+                .map(|item| request_mode(language, item)),
+            );
+            words.extend(
+                [
+                    AskRefusal::Archived,
+                    AskRefusal::Late,
+                    AskRefusal::NotMember,
+                    AskRefusal::Alone,
+                ]
+                .map(|item| ask_refusal(language, item)),
             );
             words
         };
@@ -1355,6 +1576,98 @@ mod tests {
                 .is_none()
         );
         assert_ne!(stored.turn_deadline().deadline(), Some(deadline));
+        Ok(())
+    }
+
+    /// A stored team of the first and further assistants.
+    fn team(others: &[&str]) -> TestResult<AssistantGroup> {
+        let mut form = group()?;
+        for other in others {
+            form = form.add(AssistantInstanceId::parse(other)?);
+        }
+        form.tokens = NonZeroU64::new(5);
+        form.wall_secs = NonZeroU32::new(5);
+        Ok(AssistantGroup {
+            id: "travel".into(),
+            revision: NonZeroU64::MIN,
+            content: form.content().ok_or("content")?,
+            archived: false,
+            used_tokens: None,
+            used_wall_secs: None,
+        })
+    }
+
+    #[test]
+    fn a_permission_to_ask_keeps_to_its_bounds() -> TestResult {
+        let own = AssistantInstanceId::parse("one")?;
+        let checked = Timestamp::from_second(100)?;
+        let open = AskForm::new(&team(&["two", "three"])?, &own, checked)
+            .map_err(|_| "a permission is possible")?;
+        assert_eq!(open.others.len(), 2);
+        assert_eq!(open.requests(), None);
+        // Without a chosen end it stands until it is withdrawn.
+        assert_eq!(open.end(), Some(AskEnd::Withdrawn));
+        assert_eq!(
+            open.clone().turn_end().end(),
+            Some(AskEnd::At(Timestamp::from_second(100 + i64::from(DAY))?))
+        );
+        let mut last = open.clone().turn_end();
+        last.checked = Timestamp::MAX;
+        assert_eq!(last.end(), None);
+
+        let form = Form::Ask(open.clone());
+        for (field, fits, refused) in [
+            (Field::Requests, ["2", "100"], ["1", "101", "0", ""]),
+            (
+                Field::TokensEach,
+                ["1", "1000000"],
+                ["0", "1000001", "-1", "many"],
+            ),
+        ] {
+            for draft in fits {
+                let kept = form.with(field, draft).ok_or("fits")?;
+                assert_eq!(kept.value(field), draft);
+            }
+            for draft in refused {
+                assert!(form.with(field, draft).is_none(), "{draft}");
+            }
+            // Another kind of draft has no such entry.
+            assert!(request()?.with(field, "2").is_none());
+        }
+        let once = open.clone().turn_mode();
+        assert_eq!(once.requests(), Some(NonZeroU32::MIN));
+        assert!(Form::Ask(once).with(Field::Requests, "2").is_none());
+
+        let name = |form: &AskForm| form.recipient().map(|to| to.as_str().to_owned());
+        assert_eq!(name(&open).as_deref(), Some("two"));
+        let turned = open.clone().turn_recipient();
+        assert_eq!(name(&turned).as_deref(), Some("three"));
+        assert_eq!(name(&turned.turn_recipient()), name(&open));
+        let review = open.turn_purpose();
+        assert_eq!(review.purpose, AssistantContributionKind::Review);
+        assert_eq!(
+            review.turn_purpose().purpose,
+            AssistantContributionKind::Analysis
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_permission_to_ask_names_its_reason() -> TestResult {
+        let own = AssistantInstanceId::parse("one")?;
+        let stranger = AssistantInstanceId::parse("four")?;
+        let checked = Timestamp::from_second(100)?;
+        let open = team(&["two"])?;
+        let mut archived = open.clone();
+        archived.archived = true;
+        for (row, own, checked, reason) in [
+            (&archived, &own, checked, AskRefusal::Archived),
+            (&open, &own, open.content.deadline, AskRefusal::Late),
+            (&open, &stranger, checked, AskRefusal::NotMember),
+            (&team(&[])?, &own, checked, AskRefusal::Alone),
+        ] {
+            assert_eq!(AskForm::new(row, own, checked).err(), Some(reason));
+        }
         Ok(())
     }
 }

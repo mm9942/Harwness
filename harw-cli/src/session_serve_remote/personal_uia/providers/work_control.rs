@@ -54,6 +54,7 @@ use crate::{
     personal_uia_grant::{Target, grant_inventory, require_delegate_owner},
     personal_uia_tasks::{
         self, Admission, MessageSource, TaskReceipt, TaskSpec, TaskState, WorkRequest,
+        starting_session,
     },
     personal_uia_workbench::setup::{Source, identity},
 };
@@ -718,12 +719,19 @@ impl Visit<'_> {
         })
     }
 
+    /// Whether new work may start from this conversation, None for the main one.
+    /// An unreadable list means no.
+    fn starts_from(&self, thread: Option<&str>) -> bool {
+        starting_session(&self.mounted.source.directory, self.record, thread).is_ok()
+    }
+
     fn preview(&self, change: &Change, grant: &WorkControlGrant) -> Result<Answer, HostError> {
         if let Change::Admit {
             thread, workspace, ..
         } = change
         {
-            let start = chosen(&grant.start, workspace.as_deref()).filter(|_| thread.is_none());
+            let start = chosen(&grant.start, workspace.as_deref())
+                .filter(|_| self.starts_from(thread.as_deref()));
             let Some(start) = start else {
                 return Ok(Answer::Known(Outcome::Protected));
             };
@@ -971,7 +979,7 @@ impl Visit<'_> {
         let Change::Admit {
             source,
             source_digest,
-            thread: None,
+            thread,
             objective,
             workspace,
         } = order.change
@@ -985,12 +993,16 @@ impl Visit<'_> {
         if receipts.read(&order.request)?.is_some() {
             return Ok(Outcome::Conflict);
         }
-        if !reviewed(&self.binding(), order, None)? || !timely(Timestamp::now(), order.review_until)
+        // An archived conversation starts nothing new, but its earlier request
+        // still has its answer.
+        if !reviewed(&self.binding(), order, None)?
+            || !timely(Timestamp::now(), order.review_until)
+            || !self.starts_from(thread.as_deref())
         {
             let known = WorkRequest::read(&self.mounted.source.directory, order.request_id)?;
             return if known.is_some_and(|known| {
                 let content = &known.content;
-                content.thread.is_none()
+                content.thread == *thread
                     && content.source == *source
                     && content.source_digest == *source_digest
                     && content.objective == ContentDigest::of(objective.as_bytes())
@@ -1009,7 +1021,7 @@ impl Visit<'_> {
             &MessageSource {
                 message: source.clone(),
                 digest: *source_digest,
-                thread: None,
+                thread: thread.clone(),
             },
             &TaskSpec {
                 objective: objective.clone(),

@@ -6,8 +6,8 @@ use std::{num::NonZeroU64, time::Instant};
 
 use harw_config::UiLanguage;
 use harw_protocol::uia::{
-    AssistantContributionResult, AssistantResultComparison, AssistantStepEvidence,
-    AssistantStepProposal, AssistantTaskOutcome,
+    AssistantContributionResult, AssistantRequestGrant, AssistantRequestMode,
+    AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTaskOutcome,
 };
 use harw_tui::{
     hosted::personal::{
@@ -15,8 +15,9 @@ use harw_tui::{
         slots::{
             Domain,
             teams::{
-                Action, CoordinatorForm, Field, Form, GroupForm, Input, RequestForm, TaskForm,
-                blocked, field, kind, outcome, role, state, title,
+                Action, AskEnd, AskForm, CoordinatorForm, Field, Form, GroupForm, Input,
+                RequestForm, TaskForm, ask_refusal, blocked, field, kind, outcome, request_mode,
+                role, state, title,
             },
         },
     },
@@ -203,6 +204,41 @@ fn change(form: &Form) -> Result<Option<Change>, String> {
                 kind: form.kind,
                 recipients,
                 task: Box::new(task),
+            }
+        }
+        Form::Ask(form) => {
+            let (Some(to), Some(max_requests), Some(max_tokens), Some(end)) =
+                (form.recipient(), form.requests(), form.tokens, form.end())
+            else {
+                return Ok(None);
+            };
+            let expires_at = match end {
+                AskEnd::Withdrawn => None,
+                AskEnd::At(time) => Some(time),
+            };
+            // A name is never used twice, not even after a withdrawal. With the
+            // time of its page a later permission gets a new one.
+            let name = digest(&(
+                "harw.cli.personal.teams.ask.v1",
+                form.checked(),
+                &form.group,
+                to,
+                form.purpose,
+                form.mode,
+                max_requests,
+                max_tokens,
+                expires_at,
+            ))?;
+            Change::AllowRequests {
+                id: format!("ask-{}", &name[..32]),
+                group: form.group.clone(),
+                to: to.clone(),
+                purpose: form.purpose,
+                mode: form.mode,
+                max_requests,
+                max_tokens,
+                expires_at,
+                daily: form.mode == AssistantRequestMode::Standing,
             }
         }
         // Each member is its own change, see `coordinators`.
@@ -455,6 +491,27 @@ impl Context<'_> {
             .collect()
     }
 
+    /// The permissions of every team, because the host lists them together.
+    fn asks_open(&self) -> OptionRow {
+        let label = self.text("uia_teams.asks_open", "Permissions to ask other assistants");
+        self.call(label.into(), Call::Requests { offset: 0 }, None)
+    }
+
+    fn asks_read_only(&self) -> [String; 2] {
+        [
+            self.text(
+                "uia_teams.asks_read_only",
+                "This device can only view. To allow or withdraw requests, run this on the server and confirm the preview:",
+            )
+            .into(),
+            format!(
+                "  harw uia team --device {} share --instance {} --access manage",
+                self.device,
+                self.own.as_str()
+            ),
+        ]
+    }
+
     fn groups(&self, rows: &[Group], next: Option<u16>, archived: bool) -> Shown {
         let (mut text, mut options) = (Vec::new(), Vec::new());
         if rows.is_empty() {
@@ -484,6 +541,7 @@ impl Context<'_> {
             ));
         }
         options.extend(self.sections(None));
+        options.push(self.asks_open());
         let label = if archived {
             self.text("uia_teams.hide_archived", "Hide archived teams")
         } else {
@@ -502,12 +560,28 @@ impl Context<'_> {
     }
 
     fn team(&self, row: &Group) -> Shown {
+        let mut text = self.group(row);
         let mut options = self.sections(Some(&row.id));
+        options.push(self.asks_open());
         if self.writable && !row.archived {
             options.extend(self.team_changes(row));
         }
+        if self.writable {
+            match AskForm::new(row, self.own, self.checked) {
+                Ok(form) => options.push(
+                    self.draft(
+                        self.text("uia_teams.asks_new", "Let this assistant ask another one")
+                            .into(),
+                        Form::Ask(form),
+                    ),
+                ),
+                Err(reason) => text.push(ask_refusal(self.language, reason).into()),
+            }
+        } else {
+            text.extend(self.asks_read_only());
+        }
         options.push(self.reload());
-        (self.group(row), options)
+        (text, options)
     }
 
     fn team_changes(&self, row: &Group) -> Vec<OptionRow> {
@@ -653,6 +727,168 @@ impl Context<'_> {
         }
         let group = group.map(str::to_owned);
         options.extend(self.more(next, |offset| Call::Grants { group, offset }));
+        options.push(self.reload());
+        (text, options)
+    }
+
+    /// One permission as the host states it. An older one has no daily number.
+    fn permission(&self, row: &AssistantRequestGrant) -> Vec<String> {
+        let state = if row.revoked {
+            self.text("uia_teams.asks_withdrawn", "withdrawn")
+        } else if row.expires_at.is_some_and(|end| end <= self.checked) {
+            self.text("uia_teams.asks_ended", "ended")
+        } else {
+            self.text("uia_teams.asks_given", "given")
+        };
+        let mut lines = vec![
+            format!(
+                "{} · {} → {} · {} · {state}",
+                row.group,
+                self.assistant(&row.from),
+                self.assistant(&row.to),
+                kind(self.language, row.purpose)
+            ),
+            self.with(
+                "uia_teams.asks_name_line",
+                "  Name: {id}, revision {revision}",
+                &[("id", &row.id), ("revision", &row.revision.to_string())],
+            ),
+            self.ask_mode(row.mode),
+            self.with(
+                "uia_teams.asks_used_line",
+                "  Requests: {used} of at most {count}, tokens for each at most {tokens}",
+                &[
+                    ("used", &self.number(row.used.map(u64::from))),
+                    ("count", &row.max_requests.to_string()),
+                    ("tokens", &row.max_tokens.to_string()),
+                ],
+            ),
+        ];
+        if row.daily {
+            lines.push(
+                self.text(
+                    "uia_teams.asks_daily_line",
+                    "  The number counts for any 24 hours",
+                )
+                .into(),
+            );
+        }
+        lines.push(self.ask_end(row.expires_at));
+        lines
+    }
+
+    fn ask_mode(&self, mode: AssistantRequestMode) -> String {
+        self.with(
+            "uia_teams.ask_mode",
+            "  Scope: {mode}",
+            &[("mode", request_mode(self.language, mode))],
+        )
+    }
+
+    fn ask_purpose(&self, purpose: Kind) -> String {
+        self.with(
+            "uia_teams.ask_purpose",
+            "  Purpose: {kind}",
+            &[("kind", kind(self.language, purpose))],
+        )
+    }
+
+    fn ask_end(&self, end: Option<Timestamp>) -> String {
+        end.map_or_else(
+            || {
+                self.text(
+                    "uia_teams.asks_until_withdrawn",
+                    "  Stands until you withdraw it",
+                )
+                .into()
+            },
+            |time| {
+                self.with(
+                    "uia_teams.expires_line",
+                    "  Valid until: {time}",
+                    &[("time", &time.to_string())],
+                )
+            },
+        )
+    }
+
+    fn ask_grants(&self) -> String {
+        self.text(
+            "uia_teams.ask_grants",
+            "Each request uses up one unused grant for these two assistants, this team and this purpose. Without one nothing can be asked.",
+        )
+        .into()
+    }
+
+    fn ask_daily(&self, count: &str) -> String {
+        self.with(
+            "uia_teams.ask_daily",
+            "At most {count} requests in any 24 hours. No further grant is needed.",
+            &[("count", count)],
+        )
+    }
+
+    fn asks_hint(&self) -> String {
+        self.text(
+            "uia_teams.asks_hint",
+            "A permission has no effect while its team is archived or past its deadline, or after one of the two assistants was set up differently.",
+        )
+        .into()
+    }
+
+    /// All permissions of the owner. The host withdraws one only over the
+    /// assistant that may ask.
+    fn requests(&self, rows: &[AssistantRequestGrant], next: Option<u16>) -> Shown {
+        let (mut text, mut options) = (Vec::new(), Vec::new());
+        if rows.is_empty() {
+            text.push(
+                self.text(
+                    "uia_teams.asks_none",
+                    "No permissions yet. You can give one in a team.",
+                )
+                .into(),
+            );
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let number = (index + 1).to_string();
+            let mut lines = self.permission(row);
+            lines[0].insert_str(0, &format!("{number} · "));
+            text.extend(lines);
+            if row.revoked {
+                continue;
+            }
+            if row.from != *self.own {
+                text.push(self.with(
+                    "uia_teams.asks_foreign",
+                    "  To withdraw it, first select {member}.",
+                    &[("member", row.from.as_str())],
+                ));
+            } else if self.writable {
+                options.push(self.preview(
+                    self.with(
+                        "uia_teams.asks_withdraw",
+                        "Withdraw permission {number}",
+                        &[("number", &number)],
+                    ),
+                    Change::WithdrawRequests {
+                        id: row.id.clone(),
+                        expected: row.revision.get(),
+                    },
+                    format!(
+                        "{} · {} → {} · {}",
+                        row.group,
+                        row.from.as_str(),
+                        row.to.as_str(),
+                        kind(self.language, row.purpose)
+                    ),
+                ));
+            }
+        }
+        text.push(self.asks_hint());
+        if !self.writable {
+            text.extend(self.asks_read_only());
+        }
+        options.extend(self.more(next, |offset| Call::Requests { offset }));
         options.push(self.reload());
         (text, options)
     }
@@ -1352,25 +1588,64 @@ impl Context<'_> {
                 id,
                 group,
                 to,
+                purpose,
+                mode,
                 max_requests,
                 max_tokens,
+                expires_at,
+                daily,
                 ..
-            } => vec![self.with(
-                "uia_teams.do_allow_requests",
-                "Allow requests {id} to {member} in team {group}: at most {count}, tokens each {tokens}",
-                &[
-                    ("id", id),
-                    ("member", &self.assistant(to)),
-                    ("group", group),
-                    ("count", &max_requests.to_string()),
-                    ("tokens", &max_tokens.to_string()),
-                ],
-            )],
-            Change::WithdrawRequests { id, expected } => vec![self.with(
-                "uia_teams.do_withdraw_requests",
-                "Withdraw the permission for requests {id}, revision {revision}",
-                &[("id", id), ("revision", &expected.to_string())],
-            )],
+            } => vec![
+                self.with(
+                    "uia_teams.do_allow_requests",
+                    "Allow requests {id} to {member} in team {group}: at most {count}, tokens each {tokens}",
+                    &[
+                        ("id", id),
+                        ("member", &self.assistant(to)),
+                        ("group", group),
+                        ("count", &max_requests.to_string()),
+                        ("tokens", &max_tokens.to_string()),
+                    ],
+                ),
+                self.with(
+                    "uia_teams.ask_from",
+                    "  Asks by itself: {member}",
+                    &[("member", &self.assistant(self.own))],
+                ),
+                self.ask_purpose(*purpose),
+                self.ask_mode(*mode),
+                self.ask_end(*expires_at),
+                if *daily {
+                    self.ask_daily(&max_requests.to_string())
+                } else {
+                    self.ask_grants()
+                },
+                if *daily {
+                    self.text(
+                        "uia_teams.ask_shares_daily",
+                        "The other assistant and its model get only the question, unless a grant with content is used. The answer enters the conversation of this assistant.",
+                    )
+                } else {
+                    self.text(
+                        "uia_teams.ask_shares",
+                        "The other assistant and its model get the question and the content of the grant used. The answer enters the conversation of this assistant.",
+                    )
+                }
+                .into(),
+                self.asks_hint(),
+            ],
+            Change::WithdrawRequests { id, expected } => vec![
+                self.with(
+                    "uia_teams.do_withdraw_requests",
+                    "Withdraw the permission for requests {id}, revision {revision}",
+                    &[("id", id), ("revision", &revision(expected))],
+                ),
+                self.text(
+                    "uia_teams.withdraw_hint",
+                    "No new request is possible afterwards. Work already accepted under a separate grant goes on.",
+                )
+                .into(),
+            ],
         }
     }
 
@@ -1475,7 +1750,11 @@ impl Context<'_> {
                 rows
             }
             Outcome::TaskAssigned { rows, replay } => self.assigned(rows, saved(replay)),
-            Outcome::RequestsSaved { replay, .. } => vec![saved(replay)],
+            Outcome::RequestsSaved { grant, replay } => {
+                let mut rows = vec![saved(replay)];
+                rows.extend(self.permission(grant));
+                rows
+            }
             Outcome::StepsProposed { proposals, .. } => vec![self.with(
                 "uia_teams.steps_proposed",
                 "Open suggestions for this plan revision: {count}",
@@ -1782,6 +2061,97 @@ impl Context<'_> {
         (text, options)
     }
 
+    fn ask_form(&self, form: &AskForm, ready: bool) -> Shown {
+        let whole = Form::Ask(form.clone());
+        let member = form.recipient().map_or_else(
+            || self.text("uia_teams.unknown", "unknown").to_owned(),
+            |to| self.assistant(to),
+        );
+        let mut fields = vec![Field::TokensEach];
+        if form.mode == AssistantRequestMode::Standing {
+            fields.insert(0, Field::Requests);
+        }
+        let mut text = vec![
+            self.with(
+                "uia_teams.form_ask",
+                "Draft: {from} may ask {member} in team {id} by itself. Nothing is allowed yet.",
+                &[
+                    ("from", &self.assistant(self.own)),
+                    ("member", &member),
+                    ("id", &form.group),
+                ],
+            ),
+            self.ask_purpose(form.purpose),
+            self.ask_mode(form.mode),
+        ];
+        self.values(&whole, &fields, &mut text);
+        let open = self.text(
+            "uia_teams.ask_end_open",
+            "Change the end: stands until you withdraw it",
+        );
+        let turn_end = match form.end() {
+            Some(AskEnd::Withdrawn) => {
+                text.push(self.ask_end(None));
+                open.to_owned()
+            }
+            Some(AskEnd::At(time)) => {
+                text.push(self.ask_end(Some(time)));
+                self.ask_end_at(&time.to_string())
+            }
+            // The draft stays incomplete until another end is chosen.
+            None => self.ask_end_at(self.text("uia_teams.unknown", "unknown")),
+        };
+        match (form.mode, form.requests()) {
+            (AssistantRequestMode::OneTask, _) => text.push(self.ask_grants()),
+            (AssistantRequestMode::Standing, Some(count)) => {
+                text.push(self.ask_daily(&count.to_string()));
+            }
+            // Without a number there is nothing true to say yet.
+            (AssistantRequestMode::Standing, None) => {}
+        }
+        text.push(self.asks_hint());
+        let mut options = Vec::new();
+        options.extend(self.check(&whole, ready, &mut text));
+        options.extend(fields.iter().map(|entry| self.input(&whole, *entry)));
+        if form.others.len() > 1 {
+            options.push(self.draft(
+                self.with(
+                    "uia_teams.ask_turn_member",
+                    "Choose the next assistant. Now: {member}",
+                    &[("member", &member)],
+                ),
+                Form::Ask(form.clone().turn_recipient()),
+            ));
+        }
+        options.push(self.draft(
+            self.with(
+                "uia_teams.ask_turn_purpose",
+                "Change the purpose: {kind}",
+                &[("kind", kind(self.language, form.purpose))],
+            ),
+            Form::Ask(form.clone().turn_purpose()),
+        ));
+        options.push(self.draft(
+            self.with(
+                "uia_teams.ask_turn_mode",
+                "Change the scope: {mode}",
+                &[("mode", request_mode(self.language, form.mode))],
+            ),
+            Form::Ask(form.clone().turn_mode()),
+        ));
+        options.push(self.draft(turn_end, Form::Ask(form.clone().turn_end())));
+        options.push(self.discard());
+        (text, options)
+    }
+
+    fn ask_end_at(&self, time: &str) -> String {
+        self.with(
+            "uia_teams.ask_end_at",
+            "Change the end: {time}",
+            &[("time", time)],
+        )
+    }
+
     fn listed_hint(&self) -> String {
         self.text(
             "uia_teams.artifacts_listed",
@@ -2013,6 +2383,7 @@ impl Chat {
             Form::Group(form) => context.group_form(form, ready, &known),
             Form::Request(form) => context.request_form(form, ready),
             Form::Task(form) => context.task_form(form, ready),
+            Form::Ask(form) => context.ask_form(form, ready),
             Form::Coordinator(form) => context.coordinators(form),
         };
         self.teams_page(json!({ "status": "draft" }), shown)
@@ -2230,6 +2601,9 @@ fn teams_shown(
         (Call::Evidence { group, .. }, Outcome::Evidence { rows, next_offset }) => {
             context.evidence(rows, *next_offset, group.as_deref())
         }
+        (Call::Requests { .. }, Outcome::Requests { rows, next_offset }) => {
+            context.requests(rows, *next_offset)
+        }
         (Call::Receipt { .. }, Outcome::Receipt { receipt }) => context.receipt(receipt),
         (Call::Compare { .. }, Outcome::Comparison { comparison }) => {
             context.comparison(comparison)
@@ -2268,6 +2642,22 @@ fn teams_shown(
             };
             (summary, vec![apply, context.discard()])
         }
+        (
+            Call::Preview {
+                change: Change::AllowRequests { .. },
+            }
+            | Call::Apply {
+                change: Change::AllowRequests { .. },
+                ..
+            },
+            Outcome::Protected {},
+        ) => {
+            let text = context.text(
+                "uia_teams.asks_protected",
+                "Not allowed. Both assistants must be active members of a current team, and the asked one needs its own model. Only one permission for the same assistants and purpose can be open.",
+            );
+            (vec![text.into()], vec![context.reload()])
+        }
         (Call::Preview { .. } | Call::Apply { .. }, result) => {
             let text = context.answered(result)?;
             let mut options = Vec::new();
@@ -2298,6 +2688,9 @@ fn at_limit(action: &Call, result: &Outcome) -> bool {
             (offset, rows.len(), next_offset)
         }
         (Call::Evidence { offset, .. }, Outcome::Evidence { rows, next_offset }) => {
+            (offset, rows.len(), next_offset)
+        }
+        (Call::Requests { offset }, Outcome::Requests { rows, next_offset }) => {
             (offset, rows.len(), next_offset)
         }
         _ => return false,
@@ -2467,7 +2860,8 @@ mod tests {
             text.iter()
                 .any(|row| row.contains("tokens unknown, seconds 0"))
         );
-        assert_eq!(drafts(&options), 2);
+        // Editing, another coordinator and a permission to ask.
+        assert_eq!(drafts(&options), 3);
         assert!(matches!(
             previews(options).as_slice(),
             [
@@ -2487,11 +2881,12 @@ mod tests {
         assert_eq!(previews(options).len(), 1);
         let mut archived = team.clone();
         archived.archived = true;
-        for (context, team) in [
-            (context(&one, false), &team),
-            (context(&one, true), &archived),
+        for (context, team, reason) in [
+            (context(&one, false), &team, "can only view"),
+            (context(&one, true), &archived, "is archived"),
         ] {
-            let (_, options) = context.team(team);
+            let (text, options) = context.team(team);
+            assert!(text.iter().any(|row| row.contains(reason)), "{reason}");
             assert_eq!(drafts(&options), 0);
             assert!(previews(options).is_empty());
         }
@@ -2522,6 +2917,179 @@ mod tests {
         assert_ne!(first, asked("Compare three routes")?);
         let empty = RequestForm::new(&grant(true)?, Timestamp::UNIX_EPOCH).ok_or("grant")?;
         assert!(change(&Form::Request(empty))?.is_none());
+        Ok(())
+    }
+
+    fn permission(
+        from: &str,
+        revoked: bool,
+        used: Option<u32>,
+    ) -> TestResult<AssistantRequestGrant> {
+        Ok(serde_json::from_value(json!({
+            "id": "reviews", "revision": 3, "group": "travel", "from": from, "to": "two",
+            "purpose": "review", "mode": "standing", "max_requests": 5, "max_tokens": 400,
+            "revoked": revoked, "used": used
+        }))?)
+    }
+
+    #[test]
+    fn a_listed_permission_is_withdrawn_only_over_its_own_assistant() -> TestResult {
+        let one = id("one")?;
+        let mut ended = permission("one", false, Some(0))?;
+        ended.expires_at = Some(Timestamp::UNIX_EPOCH);
+        let action = Call::Requests { offset: 0 };
+        for (row, writable, offered, reason) in [
+            (permission("one", false, None)?, true, true, "given"),
+            // An ended one can still be withdrawn.
+            (ended, true, true, "ended"),
+            (permission("one", true, None)?, true, false, "withdrawn"),
+            (
+                permission("three", false, None)?,
+                true,
+                false,
+                "first select three",
+            ),
+            (
+                permission("one", false, None)?,
+                false,
+                false,
+                "can only view",
+            ),
+        ] {
+            let used = row.used;
+            let result = Outcome::Requests {
+                rows: vec![row],
+                next_offset: None,
+            };
+            let context = context(&one, writable);
+            let (text, options) =
+                teams_shown(&context, &action, &result, None, Instant::now()).ok_or("page")?;
+            let text = text.join("\n");
+            assert!(text.contains(reason), "{reason}");
+            let expected = match used {
+                None => "Requests: unknown of at most 5",
+                Some(_) => "Requests: 0 of at most 5",
+            };
+            assert!(text.contains(expected), "{expected}");
+            let changes = previews(options);
+            assert_eq!(changes.len(), usize::from(offered), "{reason}");
+            assert!(changes.iter().all(|change| {
+                matches!(change, Change::WithdrawRequests { id, expected: 3 } if id == "reviews")
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_daily_permission_says_that_its_number_counts_per_day() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        for daily in [false, true] {
+            let mut row = permission("one", false, Some(0))?;
+            row.daily = daily;
+            let text = context.permission(&row).join("\n");
+            assert_eq!(text.contains("The number counts for any 24 hours"), daily);
+        }
+        Ok(())
+    }
+
+    fn ask(checked: Timestamp) -> TestResult<AskForm> {
+        let form = AskForm::new(&group("one")?, &id("one")?, checked);
+        Ok(form.map_err(|_| "a permission is possible")?)
+    }
+
+    fn filled(form: AskForm) -> TestResult<Form> {
+        Ok(Form::Ask(form)
+            .with(Field::Requests, "5")
+            .and_then(|form| form.with(Field::TokensEach, "400"))
+            .ok_or("entries")?)
+    }
+
+    #[test]
+    fn the_same_permission_keeps_its_name_until_a_later_page() -> TestResult {
+        let first = ask(Timestamp::UNIX_EPOCH)?;
+        assert!(change(&Form::Ask(first.clone()))?.is_none());
+        let name = |form: AskForm| -> TestResult<String> {
+            match change(&filled(form)?)?.ok_or("complete")? {
+                Change::AllowRequests {
+                    id,
+                    to,
+                    expires_at: None,
+                    daily: true,
+                    ..
+                } if to.as_str() == "two" => Ok(id),
+                _ => Err("permission".into()),
+            }
+        };
+        let known = name(first.clone())?;
+        assert_eq!(known.len(), 36);
+        assert_eq!(known, name(first.clone())?);
+        assert_ne!(known, name(ask(Timestamp::from_second(1)?)?)?);
+        // A single request needs no number.
+        let once = Form::Ask(first.turn_mode())
+            .with(Field::TokensEach, "400")
+            .ok_or("tokens")?;
+        assert!(matches!(
+            change(&once)?,
+            Some(Change::AllowRequests {
+                max_requests,
+                daily: false,
+                ..
+            }) if max_requests.get() == 1
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_permission_is_confirmed_with_everything_it_allows() -> TestResult {
+        let own = id("one")?;
+        let context = context(&own, true);
+        let form = filled(ask(Timestamp::UNIX_EPOCH)?.turn_purpose())?;
+        let action = Call::Preview {
+            change: change(&form)?.ok_or("change")?,
+        };
+        let result = Outcome::Review {
+            review: "ef".repeat(32),
+            review_until: Timestamp::from_second(60)?,
+            shared: Vec::new(),
+            invalidated: 0,
+        };
+        let shown = |result: &Outcome| teams_shown(&context, &action, result, None, Instant::now());
+        let (_, options) = shown(&result).ok_or("review")?;
+        let summary = options
+            .iter()
+            .find_map(|row| row.confirmation.as_deref())
+            .ok_or("summary")?;
+        for expected in [
+            "to two in team travel",
+            "at most 5, tokens each 400",
+            "Asks by itself: one (this assistant)",
+            "Purpose: Check a result",
+            "Scope: Several requests",
+            "until you withdraw it",
+            "in any 24 hours",
+            "No further grant is needed",
+            "get only the question",
+        ] {
+            assert!(summary.contains(expected), "{expected}");
+        }
+        // A permission for one task still needs its grant.
+        let once = Form::Ask(ask(Timestamp::UNIX_EPOCH)?.turn_mode())
+            .with(Field::TokensEach, "400")
+            .ok_or("tokens")?;
+        let action_once = Call::Preview {
+            change: change(&once)?.ok_or("change")?,
+        };
+        let (_, options) =
+            teams_shown(&context, &action_once, &result, None, Instant::now()).ok_or("review")?;
+        let summary = options
+            .iter()
+            .find_map(|row| row.confirmation.as_deref())
+            .ok_or("summary")?;
+        assert!(summary.contains("uses up one unused grant"));
+        assert!(!summary.contains("in any 24 hours"));
+        let (text, _) = shown(&Outcome::Protected {}).ok_or("refusal")?;
+        assert!(text[0].contains("needs its own model"));
         Ok(())
     }
 

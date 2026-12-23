@@ -417,6 +417,9 @@ internal class AndroidCloudFilesSources(
         send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.restore(changeId, entry, to) }
     override suspend fun purge(sourceId: String, changeId: String, entry: MobileTrashEntry) =
         send(sourceId, CloudFileIssue.NotAllowedHere) { it.source.purge(changeId, entry) }
+    // An older host does not know this operation.
+    override suspend fun emptyTrash(sourceId: String, changeId: String, newest: MobileTrashEntry, count: Int) =
+        send(sourceId, CloudFileIssue.Unsupported) { it.source.emptyTrash(changeId, newest, count.toULong()) }
     override suspend fun allowWriting(sourceId: String, export: CloudFileExport) =
         send(sourceId, CloudFileIssue.Unsupported) { it.source.allowWriting(export.id) }
     override suspend fun newChangeId(sourceId: String) = useSource(sourceId) { it.source.newChangeId() }

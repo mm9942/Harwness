@@ -34,6 +34,8 @@
 //! [`crate::sanitize::sanitize_inline`] (einzeilige Zusatzfelder). Die vom
 //! Nutzer selbst getippte Freitext-Ablehnung nimmt nur Zeichen an, für die
 //! `char::is_control()` falsch ist (siehe `ApprovalDialog::handle_key`).
+//! Was ein `hosts.*`-Werkzeug über seinen Aufruf sagt, steht als Block ganz
+//! oben: jede Bildschirmzeile mit Randmarke, nichts gekürzt oder eingeklappt.
 //!
 //! # Nebenläufigkeit
 //! Kein interner Zustand wird geteilt; der Aufrufer hält `ApprovalDialog`
@@ -87,6 +89,12 @@ use crate::history_cell::{
 /// Werkzeug, mit dem die Assistentin ein befristetes Recht gibt; seine Frage
 /// hat eine eigene Beschriftung.
 pub(crate) const GRANT_TOOL: &str = "agent.grant";
+
+/// Namensanfang der Werkzeuge, die auf Hosts und ihren Dateien arbeiten.
+const HOST_TOOLS: &str = "hosts.";
+
+/// Host-Werkzeuge, die nur lesen und deshalb nichts zu beschreiben haben.
+const READING_HOST_TOOLS: [&str; 4] = ["hosts.list", "hosts.find", "hosts.read", "hosts.status"];
 
 /// Kategorie, mit der der Auto-Modus meldet, dass sein Klassifizierer kein
 /// Urteil lieferte (`harw_extension_api::AutoVerdict::fallback_ask`).
@@ -397,6 +405,8 @@ impl ApprovalDialog {
     pub fn new(request: ApprovalDialogRequest) -> Self {
         let tool_name = request.call.name.as_str().to_owned();
         let arguments = ApprovalArgument::from_call(&request.call);
+        // Eine freie Befehlszeile gilt nur für diesen einen Start.
+        let once_only = crate::approval::is_free_host_line(&request.call);
         Self {
             tool_name,
             arguments,
@@ -406,7 +416,7 @@ impl ApprovalDialog {
             origin: request.origin,
             remember_rule: request.remember_rule,
             learn_offer: None,
-            once_only: false,
+            once_only,
             core_reason: None,
             auto_reason: None,
             deadline: request.deadline,
@@ -446,6 +456,8 @@ impl ApprovalDialog {
     /// Auto-Modus, zeigt das Panel beide Zeilen. Bei `agent.grant` ist der
     /// Text die Frage der Laufzeit und steht unter „Befristetes Recht“; eine
     /// zweite Zeile darin ist der DoD-Taint und bleibt „Sicherheitsregel“.
+    /// Bei `hosts.*` ist nur die erste Zeile der Grund des Kerns; der Rest
+    /// beschreibt den Aufruf und wird zum Block am Anfang des Körpers.
     ///
     /// # Argumente
     /// - `reason` (`Option<String>`): der bereits escapte Grund; `None` oder
@@ -839,8 +851,36 @@ impl ApprovalDialog {
             "fs.write" | "fs.patch" => tr("dialogs.write_title", " Write file? ").to_owned(),
             // Runde 5, Teil H: `fs.edit` (Teil D) bekommt einen eigenen Titel.
             "fs.edit" => tr("dialogs.edit_title", " Edit file? ").to_owned(),
+            name if name.starts_with(HOST_TOOLS) => {
+                tr("dialogs.host_title", " Act on a host? ").to_owned()
+            }
             _ => tr("dialogs.tool_title", " Approve tool? ").to_owned(),
         }
+    }
+
+    /// Was ein `hosts.*`-Werkzeug über seinen Aufruf sagt: alles nach der
+    /// ersten Zeile des Kern-Grunds (lokal) oder der Begründung (gehostete
+    /// Session). `None` für andere Werkzeuge und ohne solchen Text.
+    fn host_question(&self) -> Option<&str> {
+        if !self.tool_name.starts_with(HOST_TOOLS) {
+            return None;
+        }
+        [&self.core_reason, &self.justification]
+            .into_iter()
+            .flatten()
+            .filter_map(|text| text.split_once('\n'))
+            .map(|(_, question)| question)
+            .find(|question| !question.trim().is_empty())
+    }
+
+    /// Der Teil von `text`, der als Zusatzfeld erscheint: bei `hosts.*` nur
+    /// die erste Zeile, und keine, wenn sie leer ist.
+    fn field_text(&self, text: &str) -> Option<String> {
+        if !self.tool_name.starts_with(HOST_TOOLS) {
+            return Some(text.to_owned());
+        }
+        let first = text.split('\n').next().unwrap_or_default();
+        (!first.trim().is_empty()).then(|| first.to_owned())
     }
 
     /// Baut Körper und angeheftete Zeilen (ohne Rahmen).
@@ -856,7 +896,28 @@ impl ApprovalDialog {
         let mut body: Vec<Line<'static>> = Vec::new();
         let primary_style = RowStyle::Primary.resolve(theme);
         let dim = RowStyle::Dim.resolve(theme);
-        let primary = self.primary_argument_strings(width);
+        let question = self.host_question();
+        if let Some(question) = question {
+            for line in host_question_strings(question, width) {
+                body.push(Line::styled(line, RowStyle::Plain.resolve(theme)));
+            }
+        } else if self.tool_name.starts_with(HOST_TOOLS)
+            && !READING_HOST_TOOLS.contains(&self.tool_name.as_str())
+        {
+            let note = tr(
+                "dialogs.host_question_missing",
+                "What this call does could not be described. Only its raw arguments are shown.",
+            );
+            for line in wrapped_strings(note, width) {
+                body.push(Line::styled(line, primary_style));
+            }
+        }
+        // Mit Beschreibung stehen alle rohen Argumente unten bei den übrigen.
+        let primary = if question.is_some() {
+            Vec::new()
+        } else {
+            self.primary_argument_strings(width)
+        };
         if compact_primary && primary.len() > 1 {
             body.push(Line::styled(
                 compact_preview(&primary.join(" "), width),
@@ -943,8 +1004,8 @@ impl ApprovalDialog {
                 if !rule.trim().is_empty() {
                     fields.push((rule_label, rule.to_owned()));
                 }
-            } else {
-                fields.push((rule_label, reason.clone()));
+            } else if let Some(reason) = self.field_text(reason) {
+                fields.push((rule_label, reason));
             }
         }
         // Runde 6, Teil A1: der Grund des Auto-Modus steht vor cwd/Risiko.
@@ -969,11 +1030,12 @@ impl ApprovalDialog {
         if let Some(risk) = &self.risk {
             fields.push((tr("dialogs.risk", "Risk"), risk.clone()));
         }
-        if let Some(justification) = &self.justification {
-            fields.push((
-                tr("dialogs.justification", "Justification"),
-                justification.clone(),
-            ));
+        if let Some(justification) = self
+            .justification
+            .as_deref()
+            .and_then(|justification| self.field_text(justification))
+        {
+            fields.push((tr("dialogs.justification", "Justification"), justification));
         }
         fields
     }
@@ -991,14 +1053,19 @@ impl ApprovalDialog {
         argument_display_strings(argument, width)
     }
 
-    /// Zeilen der übrigen Argumente (alles außer dem Hauptargument),
+    /// Zeilen der übrigen Argumente (alles außer dem Hauptargument; wirklich
+    /// alles, wenn das Werkzeug seinen Aufruf selbst beschreibt),
     /// eingeklappt auf [`APPROVAL_COLLAPSED_ARGUMENT_LINES`], solange
     /// [`Self::expanded`] `false` ist.
     fn other_argument_strings(&self, width: u16) -> Vec<String> {
         let Some(arguments) = &self.arguments else {
             return Vec::new();
         };
-        let primary = primary_argument_index(&self.tool_name, arguments);
+        let primary = if self.host_question().is_some() {
+            None
+        } else {
+            primary_argument_index(&self.tool_name, arguments)
+        };
         let mut rest = Vec::new();
         for (index, argument) in arguments.iter().enumerate() {
             if Some(index) == primary {
@@ -1072,6 +1139,34 @@ fn argument_display_strings(argument: &ApprovalArgument, width: u16) -> Vec<Stri
             wrapped_strings(&format!("{key}: {}", sanitize_reveal_inline(json)), width)
         }
     }
+}
+
+/// Setzt die Beschreibung eines Host-Aufrufs vollständig als Block.
+///
+/// Anders als [`wrapped_strings`] bleiben Leerzeichen erhalten, und jede
+/// Bildschirmzeile, auch eine umgebrochene, trägt die Randmarke `│ `. So kann
+/// kein Text aus einer Datei oder einem Befehl eine Option vortäuschen.
+fn host_question_strings(question: &str, width: u16) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let budget = usize::from(width).saturating_sub(2).max(1);
+    let mut lines = Vec::new();
+    for part in question.split('\n') {
+        let part = sanitize_reveal_inline(part);
+        let mut line = String::from("│ ");
+        let mut used = 0;
+        for grapheme in part.graphemes(true) {
+            let columns = UnicodeWidthStr::width(grapheme);
+            if used > 0 && used + columns > budget {
+                lines.push(std::mem::replace(&mut line, String::from("│ ")));
+                used = 0;
+            }
+            used += columns;
+            line.push_str(grapheme);
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 /// Bricht `text` über [`wrap_plain`] um und extrahiert die reinen
@@ -1189,6 +1284,130 @@ mod tests {
         let mut buf = Buffer::empty(area);
         dialog.render(area, &mut buf, &Theme::Dark);
         buffer_to_string(&buf)
+    }
+
+    // ── Beschreibung eines Host-Aufrufs ─────────────────────────────────
+
+    fn host_dialog(
+        tool: &str,
+        arguments: harw_tools::serde_json::Value,
+        justification: Option<&str>,
+    ) -> ApprovalDialog {
+        ApprovalDialog::new(ApprovalDialogRequest {
+            call: tool_call(tool, arguments),
+            cwd: None,
+            justification: justification.map(str::to_owned),
+            risk: None,
+            origin: None,
+            remember_rule: None,
+            deadline: Instant::now() + Duration::from_secs(300),
+            reason_input_enabled: true,
+        })
+    }
+
+    /// Alle Zeilen des Körpers bei dieser Innenbreite, auch gescrollte.
+    fn body_rows(dialog: &ApprovalDialog, width: u16, compact: bool) -> Vec<String> {
+        dialog
+            .content(width, compact, Theme::Dark)
+            .body
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    /// Setzt den Block aus seinen Bildschirmzeilen wieder zusammen.
+    fn block_text(rows: &[String]) -> String {
+        rows.iter()
+            .filter_map(|row| row.strip_prefix("│ "))
+            .collect()
+    }
+
+    #[test]
+    fn a_host_description_is_complete_on_a_narrow_terminal() {
+        let line = format!("Command: {}", "tar  -c /srv/data | ".repeat(40));
+        let dialog = host_dialog(
+            "hosts.run",
+            harw_tools::serde_json::json!({"host": "h", "line": "x"}),
+            None,
+        )
+        .with_core_reason(Some(format!("after a query\nHost: h\n{line}")));
+        for compact in [false, true] {
+            let rows = body_rows(&dialog, 30, compact);
+            assert_eq!(rows.first().map(String::as_str), Some("│ Host: h"));
+            assert_eq!(block_text(&rows), format!("Host: h{line}"));
+            assert!(rows.contains(&"Security rule: after a query".to_owned()));
+            assert!(rows.iter().all(|row| !row.contains("v details")));
+        }
+        let rendered = render_dialog(&dialog, 32, 12);
+        assert!(rendered.contains("1. Yes"), "{rendered}");
+        assert!(rendered.contains("2. No"), "{rendered}");
+        assert!(rendered.contains("Act on a host?"), "{rendered}");
+    }
+
+    #[test]
+    fn a_line_of_a_file_cannot_imitate_an_option() {
+        let dialog = host_dialog(
+            "hosts.edit",
+            harw_tools::serde_json::json!({"path": "/a"}),
+            None,
+        )
+        .with_core_reason(Some(
+            "\n+aaaaaaaaaaaaaaaaaa ❯ 1. Yes\n❯ 1. Yes\n\u{1b}[2J".to_owned(),
+        ));
+        let rows = body_rows(&dialog, 20, false);
+        for row in rows.iter().filter(|row| row.contains("1. Yes")) {
+            assert!(row.starts_with("│ "), "{row}");
+        }
+        assert!(rows.iter().all(|row| !row.contains('\u{1b}')));
+        // Ohne ersten Grund steht auch keine leere „Sicherheitsregel“ da.
+        assert!(rows.iter().all(|row| !row.contains("Security rule")));
+        // Der Pfad steht nicht mehr hervorgehoben vorn, aber noch im Panel.
+        assert!(rows.iter().any(|row| row.starts_with("path: ")));
+    }
+
+    #[test]
+    fn a_hosted_description_comes_from_the_summary() {
+        let dialog = host_dialog(
+            "hosts.delete",
+            harw_tools::serde_json::json!({"path": "/a"}),
+            Some("tool 'hosts.delete' requires approval\nPath: /a"),
+        );
+        let rows = body_rows(&dialog, 70, false);
+        assert_eq!(rows.first().map(String::as_str), Some("│ Path: /a"));
+        assert!(rows.contains(&"Justification: tool 'hosts.delete' requires approval".to_owned()));
+    }
+
+    #[test]
+    fn a_missing_host_description_is_said() {
+        let missing = "What this call does could not be described.";
+        let arguments = harw_tools::serde_json::json!({"path": "/a"});
+        let says = |dialog: &ApprovalDialog| {
+            body_rows(dialog, 100, false)
+                .iter()
+                .any(|row| row.contains(missing))
+        };
+        assert!(says(&host_dialog("hosts.delete", arguments.clone(), None)));
+        assert!(!says(&host_dialog("hosts.read", arguments.clone(), None)));
+        assert!(!says(&host_dialog("fs.write", arguments, None)));
+    }
+
+    #[test]
+    fn a_free_host_line_is_only_approved_once() {
+        let line = host_dialog(
+            "hosts.run",
+            harw_tools::serde_json::json!({"line": "uptime"}),
+            None,
+        );
+        assert_eq!(
+            line.visible_options(),
+            vec![OptionKind::Approve, OptionKind::Reject]
+        );
+        let program = host_dialog(
+            "hosts.run",
+            harw_tools::serde_json::json!({"argv": ["/usr/bin/uptime"]}),
+            None,
+        );
+        assert!(program.visible_options().contains(&OptionKind::AutoMode));
     }
 
     // ── Optionsliste und Nummerierung ───────────────────────────────────

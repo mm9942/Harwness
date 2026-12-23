@@ -78,7 +78,13 @@ fn learning_phrases_are_the_whole_message() -> TestResult {
         "Ne généralise pas cela",
     ] {
         let found = read(text)?;
-        assert!(found.kind == Kind::Unsupported && found.body.is_none());
+        assert!(found.kind == Kind::Change);
+        assert!(matches!(
+            found.body,
+            Some(Body::LearningWish {
+                wish: Wish::DoNotGeneralize {}
+            })
+        ));
     }
     assert!(
         parse(

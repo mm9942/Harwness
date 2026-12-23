@@ -18,7 +18,7 @@ use harw_fsutil::{
 use harw_protocol::uia::{
     AssistantInstanceKey, AssistantIntentBlock, AssistantIntentBody, AssistantIntentQuestion,
     AssistantIntentReceipt, AssistantIntentRow, AssistantIntentSource, AssistantIntentState,
-    AssistantIntentTarget, AssistantIntentTargetKind,
+    AssistantIntentTarget, AssistantIntentTargetKind, AssistantIntentWish, AssistantThreadId,
 };
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, ItemId};
@@ -147,6 +147,12 @@ pub(super) struct Row {
     pub(super) evidence: Option<String>,
     /// Present from the confirmation on.
     pub(super) effect: Option<Effect>,
+    /// None is the main conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thread: Option<AssistantThreadId>,
+    /// The message that a DoNotGeneralize proposal keeps out of learning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) about: Option<ItemId>,
 }
 
 /// The same proposal of the same message always has the same ID. The question
@@ -163,8 +169,19 @@ pub(super) fn row_id(
         .map_err(|_| unavailable())
 }
 
+/// Whether this proposal keeps one message out of learning.
+pub(super) fn excludes(body: &AssistantIntentBody) -> bool {
+    matches!(
+        body,
+        AssistantIntentBody::LearningWish {
+            wish: AssistantIntentWish::DoNotGeneralize {}
+        }
+    )
+}
+
 impl Row {
-    /// A staged row. The committed reply makes it visible.
+    /// A staged row of the main conversation. The committed reply makes it
+    /// visible.
     pub(super) fn new(
         key: &AssistantInstanceKey,
         message: &ItemId,
@@ -193,7 +210,38 @@ impl Row {
             expires_at: now.checked_add(LIFETIME).map_err(|_| unavailable())?,
             evidence,
             effect: None,
+            thread: None,
+            about: None,
         })
+    }
+
+    /// The same row in its conversation. Message IDs repeat between
+    /// conversations, so a named one is part of the ID. A project with its own
+    /// memory makes no proposals.
+    pub(super) fn within(
+        mut self,
+        key: &AssistantInstanceKey,
+        thread: Option<&AssistantThreadId>,
+        about: Option<&ItemId>,
+    ) -> Result<Self, HostError> {
+        if thread.is_some_and(|thread| thread.project_part().is_some()) {
+            return Err(unavailable());
+        }
+        if let Some(thread) = thread {
+            let named = (
+                "harw.personal-uia.intent/v2",
+                key,
+                thread,
+                &self.message,
+                &self.body,
+                self.question,
+            );
+            let bytes = serde_json::to_vec(&named).map_err(|_| unavailable())?;
+            self.id = ContentDigest::of(&bytes).to_string();
+        }
+        self.thread = thread.cloned();
+        self.about = about.cloned();
+        Ok(self)
     }
 
     /// What this proposal shall end. Before the owner's answer only the
@@ -215,6 +263,14 @@ impl Row {
             && (self.revision == 0) == staged
             && self.head.is_none() == staged
             && self.message.as_str().len() <= MAX_MESSAGE_BYTES
+            && self
+                .thread
+                .as_ref()
+                .is_none_or(|thread| thread.project_part().is_none())
+            // A row without it stays readable, but nobody can confirm it.
+            && self.about.as_ref().is_none_or(|message| {
+                excludes(&self.body) && message.as_str().len() <= MAX_MESSAGE_BYTES
+            })
             && self.body.valid()
             && (self.body.complete()
                 || self.question.is_some()
@@ -256,7 +312,7 @@ impl Row {
             source: AssistantIntentSource {
                 message: self.message.clone(),
                 digest: self.digest,
-                thread: None,
+                thread: self.thread.clone(),
             },
             body: self.body.clone(),
             state: self.phase.wire()?,
@@ -361,10 +417,15 @@ impl Journal {
         self.marks.iter().find(|mark| mark.id == id)
     }
 
-    pub(super) fn staged<'a>(&'a self, message: &'a ItemId) -> impl Iterator<Item = &'a Row> {
-        self.rows
-            .iter()
-            .filter(move |row| row.phase == Phase::Staged && row.message == *message)
+    /// What the tool noted for this message of exactly this conversation.
+    pub(super) fn staged<'a>(
+        &'a self,
+        thread: Option<&'a AssistantThreadId>,
+        message: &'a ItemId,
+    ) -> impl Iterator<Item = &'a Row> {
+        self.rows.iter().filter(move |row| {
+            row.phase == Phase::Staged && row.thread.as_ref() == thread && row.message == *message
+        })
     }
 
     /// Drops what has ended. Nothing asks or tells the owner about it.
@@ -398,7 +459,7 @@ impl Journal {
         let same = self
             .rows
             .iter()
-            .filter(|other| other.message == row.message)
+            .filter(|other| other.thread == row.thread && other.message == row.message)
             .count();
         if open >= MAX_OPEN || same >= MAX_PER_MESSAGE || size(&row) > MAX_NEW_ROW_BYTES {
             return Added::Full;

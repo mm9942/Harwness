@@ -1,4 +1,5 @@
-//! Copies between hosts and the workspace, as one stored transfer each.
+//! Copies between hosts, the workspace and the files of the personal chat, as
+//! one stored transfer each.
 
 use harw_protocol::cloud_files::EntryKind;
 use harw_protocol::cloud_files_v2::{FileOrigin, valid_path};
@@ -11,6 +12,11 @@ use harw_tool_hosts::{CopyFrom, CopyOrder, CopyTo, HostFail, LocalPlace, is_prot
 
 use super::workspace::{WorkspaceFiles, local_tree, place_text};
 use super::{Files, Host, blocking, engine_fail, notice};
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(super) use attached::{ATTACHMENT, SealedSource};
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) use attached::{AttachedFile, attached_file};
 
 const INCOMPLETE_FOLDER: &str = "The folder holds entries that this computer cannot see or name. \
                                  Nothing was started. Copy the wanted files or subfolders one by \
@@ -251,7 +257,29 @@ impl Files {
                 involved.push(to);
                 Planned::Upload(upload)
             }
-            (CopyFrom::Attachment(_), _) => return Err(notice(NO_ATTACHMENTS)),
+            (CopyFrom::Attachment(name), CopyTo::Host { host, target, rule }) => {
+                let (place, size) = self
+                    .attachment(&name)
+                    .ok_or_else(|| notice(NO_ATTACHMENTS))?;
+                let to = self.host(&host).await?;
+                to.require_writable(&target.export)?;
+                let upload = NewUpload {
+                    host: to.key.clone(),
+                    name,
+                    folders: Vec::new(),
+                    files: vec![UploadFile {
+                        place,
+                        size,
+                        target,
+                        rule,
+                    }],
+                };
+                involved.push(to);
+                Planned::Upload(upload)
+            }
+            (CopyFrom::Attachment(_), CopyTo::Workspace { .. }) => {
+                return Err(notice(NO_ATTACHMENTS));
+            }
             (CopyFrom::Workspace(_), CopyTo::Workspace { .. }) => {
                 return Err(LocalError::Failed.into());
             }
@@ -277,5 +305,178 @@ impl Files {
         }
         self.hub.run_transfers();
         Ok(id)
+    }
+}
+
+/// Files that were attached to the personal chat. They stay sealed in their
+/// store; the content is only decrypted into the memory of a running transfer.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod attached {
+    use std::path::Path;
+
+    use harw_protocol::uia::AssistantInstanceRef;
+    use harw_sealed_files::transfer::{LocalError, Source};
+    use harw_types::{ContentDigest, ItemId};
+    use serde::{Deserialize, Serialize};
+    use zeroize::Zeroizing;
+
+    use super::Files;
+    use crate::session_serve_remote::personal_uia::open_stored_files;
+
+    /// Start of the stored text of a place in the store of a chat.
+    pub(in super::super) const ATTACHMENT: &str = "harw-attachment:";
+
+    /// One file that a message of the chat holds. No `Debug`: name and digest
+    /// are private.
+    #[derive(Clone)]
+    pub(crate) struct AttachedFile {
+        name: String,
+        size: u64,
+        digest: ContentDigest,
+        place: String,
+    }
+
+    impl AttachedFile {
+        pub(crate) fn size(&self) -> u64 {
+            self.size
+        }
+
+        pub(crate) fn digest(&self) -> ContentDigest {
+            self.digest
+        }
+
+        #[cfg(test)]
+        pub(crate) fn for_test(name: &str, content: &[u8]) -> Self {
+            Self {
+                name: name.to_owned(),
+                size: content.len() as u64,
+                digest: ContentDigest::of(content),
+                place: format!("{ATTACHMENT}test"),
+            }
+        }
+    }
+
+    /// Everything that is needed to read the file again, also after a restart.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SealedPlace {
+        directory: String,
+        instance: AssistantInstanceRef,
+        item: ItemId,
+        digest: ContentDigest,
+        size: u64,
+    }
+
+    /// The newest file with exactly this name in the conversation whose private
+    /// directory this is. `None` also if the store cannot be read. Blocks.
+    pub(crate) fn attached_file(
+        instance: &AssistantInstanceRef,
+        directory: &Path,
+        name: &str,
+    ) -> Option<AttachedFile> {
+        let store = open_stored_files(instance, directory).ok()?;
+        let (item, file) = store.named_file(name).ok()??;
+        let place = SealedPlace {
+            directory: directory.to_str()?.to_owned(),
+            instance: instance.clone(),
+            item,
+            digest: file.digest,
+            size: file.bytes,
+        };
+        let place = serde_json::to_string(&place).ok()?;
+        Some(AttachedFile {
+            name: file.name,
+            size: file.bytes,
+            digest: file.digest,
+            place: format!("{ATTACHMENT}{place}"),
+        })
+    }
+
+    impl Files {
+        /// Place and size of the attachment that the sender of the message
+        /// confirmed. A place is never accepted as a name.
+        pub(super) fn attachment(&self, name: &str) -> Option<(String, u64)> {
+            let file = self.attached.as_ref().filter(|file| file.name == name)?;
+            Some((file.place.clone(), file.size))
+        }
+    }
+
+    /// The whole content, at most as large as one attachment.
+    pub(in super::super) struct SealedSource {
+        bytes: Zeroizing<Vec<u8>>,
+        read: usize,
+    }
+
+    impl SealedSource {
+        pub(in super::super) fn open(place: &str) -> Result<Self, LocalError> {
+            let place: SealedPlace = place
+                .strip_prefix(ATTACHMENT)
+                .and_then(|json| serde_json::from_str(json).ok())
+                .ok_or(LocalError::Failed)?;
+            let directory = Path::new(&place.directory);
+            if !directory.is_absolute() {
+                return Err(LocalError::Failed);
+            }
+            let store =
+                open_stored_files(&place.instance, directory).map_err(|_| LocalError::Failed)?;
+            let bytes = store
+                .file_bytes(&place.item, place.digest)
+                .map_err(|_| LocalError::Failed)?
+                .ok_or(LocalError::Gone)?;
+            if bytes.len() as u64 != place.size {
+                return Err(LocalError::Failed);
+            }
+            Ok(Self { bytes, read: 0 })
+        }
+    }
+
+    impl Source for SealedSource {
+        fn size(&mut self) -> Result<u64, LocalError> {
+            Ok(self.bytes.len() as u64)
+        }
+
+        fn read(&mut self, buffer: &mut [u8]) -> Result<usize, LocalError> {
+            let rest = self.bytes.get(self.read..).unwrap_or_default();
+            let count = rest.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&rest[..count]);
+            self.read += count;
+            Ok(count)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_sealed_source_gives_every_byte_once() {
+            let mut source = SealedSource {
+                bytes: Zeroizing::new(b"abcde".to_vec()),
+                read: 0,
+            };
+            assert!(matches!(source.size(), Ok(5)));
+            let mut buffer = [0; 3];
+            assert!(matches!(source.read(&mut buffer), Ok(3)));
+            assert_eq!(&buffer, b"abc");
+            assert!(matches!(source.read(&mut buffer), Ok(2)));
+            assert_eq!(&buffer[..2], b"de");
+            assert!(matches!(source.read(&mut buffer), Ok(0)));
+        }
+
+        #[test]
+        fn only_a_complete_place_can_be_opened() {
+            for place in ["photo.jpg", "harw-attachment:", "harw-attachment:{}"] {
+                let opened = SealedSource::open(place);
+                assert!(matches!(opened, Err(LocalError::Failed)), "{place}");
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+impl Files {
+    /// Only the personal chat of a gateway has attachments that can be read.
+    fn attachment(&self, _name: &str) -> Option<(String, u64)> {
+        None
     }
 }

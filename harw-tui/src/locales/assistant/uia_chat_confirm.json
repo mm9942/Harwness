@@ -586,5 +586,65 @@
     "ko": "나중에 복원하려면 ID {id}을(를) 사용하세요.",
     "vi": "Để khôi phục sau này, hãy dùng ID {id}.",
     "hi": "बाद में वापस लाने के लिए ID {id} का उपयोग करें।"
+  },
+  "uia_chat_confirm.all_places": {
+    "en": "Every occurrence is replaced: {count}",
+    "de": "Jedes Vorkommen wird ersetzt: {count}",
+    "es": "Se reemplazan todas las apariciones: {count}",
+    "fr": "Toutes les occurrences sont remplacées : {count}",
+    "pt": "Todas as ocorrências são substituídas: {count}",
+    "ja": "すべての出現箇所を置き換えます: {count}",
+    "zh-CN": "将替换所有匹配项：{count}",
+    "ko": "일치하는 모든 항목을 바꿉니다: {count}",
+    "vi": "Mọi chỗ khớp đều được thay thế: {count}",
+    "hi": "हर मिलान बदला जाएगा: {count}"
+  },
+  "uia_chat_confirm.all_unknown": {
+    "en": "Every occurrence is replaced. How many there are is not known.",
+    "de": "Jedes Vorkommen wird ersetzt. Wie viele es sind, ist nicht bekannt.",
+    "es": "Se reemplazan todas las apariciones. No se sabe cuántas son.",
+    "fr": "Toutes les occurrences sont remplacées. Leur nombre n’est pas connu.",
+    "pt": "Todas as ocorrências são substituídas. Não se sabe quantas são.",
+    "ja": "すべての出現箇所を置き換えます。件数は不明です。",
+    "zh-CN": "将替换所有匹配项。具体数量未知。",
+    "ko": "일치하는 모든 항목을 바꿉니다. 개수는 알 수 없습니다.",
+    "vi": "Mọi chỗ khớp đều được thay thế. Không rõ có bao nhiêu chỗ.",
+    "hi": "हर मिलान बदला जाएगा। उनकी संख्या ज्ञात नहीं है।"
+  },
+  "uia_chat_confirm.cut": {
+    "en": "The change is too large to be shown completely. Only its beginning follows.",
+    "de": "Die Änderung ist zu groß, um sie vollständig zu zeigen. Es folgt nur ihr Anfang.",
+    "es": "El cambio es demasiado grande para mostrarlo completo. Solo sigue el principio.",
+    "fr": "La modification est trop longue pour être affichée en entier. Seul le début suit.",
+    "pt": "A alteração é grande demais para ser mostrada por completo. Segue apenas o início.",
+    "ja": "変更が大きすぎるため全体を表示できません。以下は冒頭部分だけです。",
+    "zh-CN": "更改过大，无法完整显示。以下仅为开头部分。",
+    "ko": "변경 내용이 너무 커서 전부 표시할 수 없습니다. 아래는 앞부분뿐입니다.",
+    "vi": "Thay đổi quá lớn nên không thể hiển thị đầy đủ. Dưới đây chỉ là phần đầu.",
+    "hi": "बदलाव इतना बड़ा है कि पूरा नहीं दिखाया जा सकता। आगे केवल उसका आरंभ है।"
+  },
+  "uia_chat_confirm.attachment": {
+    "en": "Attachment",
+    "de": "Anhang",
+    "es": "Archivo adjunto",
+    "fr": "Pièce jointe",
+    "pt": "Anexo",
+    "ja": "添付ファイル",
+    "zh-CN": "附件",
+    "ko": "첨부 파일",
+    "vi": "Tệp đính kèm",
+    "hi": "अटैचमेंट"
+  },
+  "uia_chat_confirm.size": {
+    "en": "Size in bytes",
+    "de": "Größe in Byte",
+    "es": "Tamaño en bytes",
+    "fr": "Taille en octets",
+    "pt": "Tamanho em bytes",
+    "ja": "サイズ（バイト）",
+    "zh-CN": "大小（字节）",
+    "ko": "크기(바이트)",
+    "vi": "Kích thước (byte)",
+    "hi": "आकार (बाइट)"
   }
 }

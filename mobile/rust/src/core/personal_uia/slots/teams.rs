@@ -19,8 +19,9 @@ use {
         AssistantCooperationGrant, AssistantCooperationReply, AssistantCooperationRequest,
         AssistantCooperationResult, AssistantGroup, AssistantGroupBudget, AssistantGroupContent,
         AssistantGroupGoal, AssistantGroupMember, AssistantGroupRole, AssistantInstanceId,
-        AssistantPermissionsRequest, AssistantResultComparison, AssistantStepEvidence,
-        AssistantStepProposal, AssistantTask, AssistantTaskRecipient,
+        AssistantPermissionsRequest, AssistantRequestGrant, AssistantRequestMode,
+        AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
+        AssistantTaskRecipient,
     },
     harw_types::{ContentDigest, WorkId},
     jiff::Timestamp,
@@ -88,6 +89,24 @@ pub enum MobileCheckOutcome {
     Met,
     NotMet,
     Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAskingMode {
+    /// Several requests up to the limit.
+    Standing,
+    /// Exactly one request.
+    OneTask,
+}
+
+/// As far as the host tells it. Allowed does not mean that a request is
+/// possible now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileAskingState {
+    Allowed,
+    UsedUp,
+    Expired,
+    Withdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -160,6 +179,21 @@ pub struct MobileTaskDraft {
     pub lifetime_secs: Option<u32>,
 }
 
+/// Local entries for one permission. The selected assistant is the one that
+/// asks.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAskingDraft {
+    pub recipient: String,
+    pub kind: MobileContributionKind,
+    pub mode: MobileAskingMode,
+    pub max_requests: u32,
+    /// Limit of each request.
+    pub max_tokens: u64,
+    /// None stands until it is withdrawn.
+    #[uniffi(default = None)]
+    pub lifetime_secs: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct MobileTeamContent {
     pub name: String,
@@ -183,6 +217,40 @@ pub struct MobileTeam {
     pub editable: bool,
     /// The selected assistant coordinates this team and its goal is a plan.
     pub plannable: bool,
+    /// The selected assistant can be allowed to ask another member of this
+    /// team.
+    #[uniffi(default = false)]
+    pub askable: bool,
+}
+
+/// The owner's permission for one assistant to ask another by itself.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MobileAskingPermission {
+    pub id: String,
+    pub team: String,
+    /// The assistant that may ask.
+    pub issuer: String,
+    /// The assistant that may be asked.
+    pub recipient: String,
+    pub kind: MobileContributionKind,
+    pub mode: MobileAskingMode,
+    pub max_requests: u32,
+    /// Limit of each request.
+    pub max_tokens: u64,
+    /// None stands until it is withdrawn.
+    #[uniffi(default = None)]
+    pub expires_at: Option<String>,
+    pub state: MobileAskingState,
+    /// None is unknown, which is distinct from zero.
+    #[uniffi(default = None)]
+    pub used: Option<u32>,
+    /// Only over the asking assistant, and only on a device that may write.
+    #[uniffi(default = false)]
+    pub withdrawable: bool,
+    /// `max_requests` and `used` count per 24 hours, and no request needs a
+    /// grant of its own.
+    #[uniffi(default = false)]
+    pub daily: bool,
 }
 
 /// One step of an exact plan revision.
@@ -358,7 +426,7 @@ pub struct MobileTeamSharedItem {
 /// Every position refers to the page of the passed review.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileTeamsCommand {
-    /// These five start without a review.
+    /// These six start without a review.
     Teams {
         archived: bool,
     },
@@ -366,7 +434,9 @@ pub enum MobileTeamsCommand {
     Contributions,
     Proposals,
     Evidence,
-    /// The same sections for one shown team.
+    /// The permissions of all assistants of the owner to ask another one.
+    Requests,
+    /// The other sections for one shown team.
     TeamGrants {
         index: u32,
     },
@@ -425,6 +495,15 @@ pub enum MobileTeamsCommand {
         index: u32,
     },
     PreviewCancel {
+        index: u32,
+    },
+    /// The position names the team.
+    PreviewAllow {
+        index: u32,
+        draft: MobileAskingDraft,
+    },
+    /// The position names a permission.
+    PreviewWithdraw {
         index: u32,
     },
     /// Sends exactly the previewed change once.
@@ -486,6 +565,24 @@ pub enum MobileTeamsChange {
         contribution: MobileContribution,
         revision: u64,
     },
+    AllowRequests {
+        id: String,
+        team: String,
+        issuer: String,
+        recipient: String,
+        kind: MobileContributionKind,
+        mode: MobileAskingMode,
+        max_requests: u32,
+        max_tokens: u64,
+        /// None stands until it is withdrawn.
+        expires_at: Option<String>,
+        /// The number counts per 24 hours, and no request needs a grant of its own.
+        daily: bool,
+    },
+    WithdrawRequests {
+        permission: MobileAskingPermission,
+        revision: u64,
+    },
 }
 
 /// Facts of one listed page.
@@ -522,6 +619,10 @@ pub enum MobileTeamsResult {
         rows: Vec<MobileTeamEvidence>,
         section: MobileTeamsSection,
     },
+    Requests {
+        rows: Vec<MobileAskingPermission>,
+        section: MobileTeamsSection,
+    },
     /// The contribution is row 0 of this page.
     Receipt {
         receipt: MobileContributionReceipt,
@@ -552,6 +653,10 @@ pub enum MobileTeamsResult {
     TaskAssigned {
         rows: Vec<MobileTaskAnswer>,
         /// Every part had been accepted before.
+        replay: bool,
+    },
+    RequestsSaved {
+        permission: MobileAskingPermission,
         replay: bool,
     },
     StepsProposed {
@@ -658,6 +763,7 @@ enum Rows {
     Contributions(Vec<AssistantContribution>),
     Proposals(Vec<AssistantStepProposal>),
     Evidence(Vec<AssistantStepEvidence>),
+    Requests(Vec<AssistantRequestGrant>),
     Comparison {
         answers: Vec<AssistantContribution>,
         critiques: Vec<AssistantCooperationGrant>,
@@ -696,6 +802,7 @@ fn first(command: &MobileTeamsCommand) -> Option<AssistantCooperationAction> {
         }
         MobileTeamsCommand::Proposals => AssistantCooperationAction::Proposals { group, offset },
         MobileTeamsCommand::Evidence => AssistantCooperationAction::Evidence { group, offset },
+        MobileTeamsCommand::Requests => AssistantCooperationAction::Requests { offset },
         _ => return None,
     })
 }
@@ -748,9 +855,13 @@ fn listing(
             });
             (*offset, group.clone(), next)
         }
+        Action::Requests { offset } => (
+            *offset,
+            None,
+            next.map(|offset| Action::Requests { offset }),
+        ),
         Action::Receipt { .. }
         | Action::Compare { .. }
-        | Action::Requests { .. }
         | Action::Preview { .. }
         | Action::Apply { .. } => return None,
     })
@@ -915,6 +1026,23 @@ impl Shown {
             && row.contribution.is_none()
             && row.grant.is_some()
             && row.blocked == Some(AssistantBlockedReason::AwaitingApproval)
+    }
+
+    /// Whether the selected assistant can be allowed to ask here. The host
+    /// still checks both assistants.
+    fn askable(&self, row: &AssistantGroup) -> bool {
+        let members = &row.content.members;
+        self.writable
+            && !row.archived
+            && row.content.deadline > self.checked
+            && members.len() > 1
+            && members.iter().any(|member| member.instance == self.own)
+    }
+
+    /// The host lists the permissions of every assistant, but ends one only
+    /// over the assistant that asks. An expired one can still be withdrawn.
+    fn withdrawable(&self, row: &AssistantRequestGrant) -> bool {
+        self.writable && !row.revoked && row.from == self.own
     }
 
     fn step(&self, command: MobileTeamsCommand) -> Result<Step, Status> {
@@ -1101,11 +1229,28 @@ impl Shown {
                 };
                 self.assign(rows, draft)?
             }
+            MobileTeamsCommand::PreviewAllow { index, draft } => {
+                self.allow(self.active(index)?, draft)?
+            }
+            MobileTeamsCommand::PreviewWithdraw { index } => {
+                let Rows::Requests(rows) = &self.rows else {
+                    return Err(Status::RefreshRequired);
+                };
+                let row = at(rows, index)?;
+                if !self.withdrawable(row) {
+                    return Err(Status::Denied);
+                }
+                Change::WithdrawRequests {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                }
+            }
             MobileTeamsCommand::Teams { .. }
             | MobileTeamsCommand::Grants
             | MobileTeamsCommand::Contributions
             | MobileTeamsCommand::Proposals
             | MobileTeamsCommand::Evidence
+            | MobileTeamsCommand::Requests
             | MobileTeamsCommand::TeamGrants { .. }
             | MobileTeamsCommand::TeamContributions { .. }
             | MobileTeamsCommand::TeamProposals { .. }
@@ -1220,6 +1365,62 @@ impl Shown {
         })
     }
 
+    /// Permission for the selected assistant to ask another member of a shown
+    /// team. The bounds of its numbers are checked with the whole change.
+    fn allow(
+        &self,
+        row: &AssistantGroup,
+        draft: MobileAskingDraft,
+    ) -> Result<AssistantCooperationChange, Status> {
+        let to = instance(&draft.recipient)?;
+        let members = &row.content.members;
+        if !self.askable(row)
+            || to == self.own
+            || !members.iter().any(|member| member.instance == to)
+        {
+            return Err(Status::Denied);
+        }
+        let purpose = match draft.kind {
+            MobileContributionKind::Analysis => AssistantContributionKind::Analysis,
+            MobileContributionKind::Review => AssistantContributionKind::Review,
+            // Nobody can be asked to compare a file.
+            MobileContributionKind::VerifyArtifact => return Err(Status::Denied),
+        };
+        let mode = AssistantRequestMode::from(draft.mode);
+        let max_requests = NonZeroU32::new(draft.max_requests).ok_or(Status::Denied)?;
+        let max_tokens = NonZeroU64::new(draft.max_tokens).ok_or(Status::Denied)?;
+        let expires_at = draft
+            .lifetime_secs
+            .map(|lifetime| end(self.checked, lifetime))
+            .transpose()?;
+        // The host never accepts a name again, also not after a withdrawal.
+        // The time of its check makes a new one for each page, and a repeat on
+        // the same page keeps it.
+        let name = named(&(
+            "mobile/teams/allow/v1",
+            &self.own,
+            self.checked,
+            &row.id,
+            &to,
+            purpose,
+            mode,
+            max_requests,
+            max_tokens,
+            expires_at,
+        ))?;
+        Ok(AssistantCooperationChange::AllowRequests {
+            id: format!("ask-{}", &name[..32]),
+            group: row.id.clone(),
+            to,
+            purpose,
+            mode,
+            max_requests,
+            max_tokens,
+            expires_at,
+            daily: mode == AssistantRequestMode::Standing,
+        })
+    }
+
     fn display(&self, change: &AssistantCooperationChange) -> Result<MobileTeamsChange, Status> {
         use AssistantCooperationChange as Change;
         Ok(match change {
@@ -1263,9 +1464,39 @@ impl Shown {
                 id: group.clone(),
                 plan_revision: *plan_revision,
             },
-            // The app never creates these changes.
-            Change::AllowRequests { .. } | Change::WithdrawRequests { .. } => {
-                return Err(Status::Unavailable);
+            Change::AllowRequests {
+                id,
+                group,
+                to,
+                purpose,
+                mode,
+                max_requests,
+                max_tokens,
+                expires_at,
+                daily,
+                ..
+            } => MobileTeamsChange::AllowRequests {
+                id: id.clone(),
+                team: group.clone(),
+                // The host always means the assistant of the request.
+                issuer: self.own.as_str().to_owned(),
+                recipient: to.as_str().to_owned(),
+                kind: (*purpose).into(),
+                mode: (*mode).into(),
+                max_requests: max_requests.get(),
+                max_tokens: max_tokens.get(),
+                expires_at: expires_at.map(|end| end.to_string()),
+                daily: *daily,
+            },
+            Change::WithdrawRequests { id, expected } => {
+                let Rows::Requests(rows) = &self.rows else {
+                    return Err(Status::RefreshRequired);
+                };
+                let row = rows.iter().find(|row| row.id == *id);
+                MobileTeamsChange::WithdrawRequests {
+                    permission: self.asking(row.ok_or(Status::RefreshRequired)?),
+                    revision: *expected,
+                }
             }
             Change::RevokeGrant { id, expected } => {
                 let Rows::Grants(rows) = &self.rows else {
@@ -1347,6 +1578,35 @@ impl Shown {
             used_wall_secs: row.used_wall_secs,
             editable: self.writable && !row.archived,
             plannable: self.plan(row).is_some(),
+            askable: self.askable(row),
+        }
+    }
+
+    fn asking(&self, row: &AssistantRequestGrant) -> MobileAskingPermission {
+        let state = if row.revoked {
+            MobileAskingState::Withdrawn
+        } else if row.expires_at.is_some_and(|end| end <= self.checked) {
+            MobileAskingState::Expired
+        } else if row.used.is_some_and(|used| used >= row.max_requests.get()) {
+            MobileAskingState::UsedUp
+        } else {
+            // Unknown use is not used up.
+            MobileAskingState::Allowed
+        };
+        MobileAskingPermission {
+            id: row.id.clone(),
+            team: row.group.clone(),
+            issuer: row.from.as_str().to_owned(),
+            recipient: row.to.as_str().to_owned(),
+            kind: row.purpose.into(),
+            mode: row.mode.into(),
+            max_requests: row.max_requests.get(),
+            max_tokens: row.max_tokens.get(),
+            expires_at: row.expires_at.map(|end| end.to_string()),
+            state,
+            used: row.used,
+            withdrawable: self.withdrawable(row),
+            daily: row.daily,
         }
     }
 
@@ -1456,6 +1716,10 @@ impl Shown {
                 rows: rows.iter().map(Into::into).collect(),
                 section,
             },
+            Rows::Requests(rows) => MobileTeamsResult::Requests {
+                rows: rows.iter().map(|row| self.asking(row)).collect(),
+                section,
+            },
             Rows::Comparison { .. } => return None,
         })
     }
@@ -1470,6 +1734,7 @@ impl Rows {
             Self::Contributions(rows) => rows.len(),
             Self::Proposals(rows) => rows.len(),
             Self::Evidence(rows) => rows.len(),
+            Self::Requests(rows) => rows.len(),
             Self::Comparison { answers, .. } => answers.len(),
         }
     }
@@ -1514,6 +1779,7 @@ fn project(
         Outcome::Contributions { rows, next_offset } => (Rows::Contributions(rows), next_offset),
         Outcome::Proposals { rows, next_offset } => (Rows::Proposals(rows), next_offset),
         Outcome::Evidence { rows, next_offset } => (Rows::Evidence(rows), next_offset),
+        Outcome::Requests { rows, next_offset } => (Rows::Requests(rows), next_offset),
         Outcome::Receipt { receipt } => {
             let result = MobileTeamsResult::Receipt {
                 receipt: (&*receipt).into(),
@@ -1631,8 +1897,11 @@ fn project(
         Outcome::Conflict { current_revision } => {
             return Ok(answer(MobileTeamsResult::Conflict { current_revision }));
         }
-        Outcome::Requests { .. } | Outcome::RequestsSaved { .. } => {
-            return Err(Status::Unavailable);
+        Outcome::RequestsSaved { grant, replay } => {
+            return Ok(answer(MobileTeamsResult::RequestsSaved {
+                permission: shown.asking(&grant),
+                replay,
+            }));
         }
     };
     let (offset, team, following) = listing(action, next).ok_or(Status::Unavailable)?;
@@ -1936,6 +2205,8 @@ shown_as!(
     NotMet,
     Unresolved
 );
+#[cfg(feature = "onion")]
+shown_as!(AssistantRequestMode, MobileAskingMode, Standing, OneTask);
 
 #[cfg(feature = "onion")]
 impl From<MobileTeamRole> for AssistantGroupRole {
@@ -1943,6 +2214,16 @@ impl From<MobileTeamRole> for AssistantGroupRole {
         match role {
             MobileTeamRole::Contributor => Self::Contributor,
             MobileTeamRole::Reviewer => Self::Reviewer,
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl From<MobileAskingMode> for AssistantRequestMode {
+    fn from(mode: MobileAskingMode) -> Self {
+        match mode {
+            MobileAskingMode::Standing => Self::Standing,
+            MobileAskingMode::OneTask => Self::OneTask,
         }
     }
 }
@@ -2441,6 +2722,246 @@ mod tests {
         read_only.writable = false;
         let cancel = read_only.step(MobileTeamsCommand::PreviewCancel { index: 0 });
         assert_eq!(cancel.err(), Some(Status::Denied));
+        Ok(())
+    }
+
+    fn permission(from: &str, revoked: bool) -> TestResult<AssistantRequestGrant> {
+        let to = if from == "two" { "one" } else { "two" };
+        Ok(serde_json::from_value(json!({
+            "id":"reviews", "revision":3, "group":"travel", "from":from, "to":to,
+            "purpose":"review", "mode":"standing", "max_requests":3, "max_tokens":400,
+            "revoked":revoked,
+        }))?)
+    }
+
+    fn asking() -> MobileAskingDraft {
+        MobileAskingDraft {
+            recipient: "two".into(),
+            kind: MobileContributionKind::Review,
+            mode: MobileAskingMode::Standing,
+            max_requests: 3,
+            max_tokens: 400,
+            lifetime_secs: None,
+        }
+    }
+
+    fn allow(draft: MobileAskingDraft) -> MobileTeamsCommand {
+        MobileTeamsCommand::PreviewAllow { index: 0, draft }
+    }
+
+    #[test]
+    fn a_permission_to_ask_names_the_shown_team_and_stands_until_withdrawn() -> TestResult {
+        let mut teams = shown(Rows::Groups(vec![group()?]))?;
+        assert!(teams.team(&group()?).askable);
+        let step = teams.step(allow(asking())).map_err(|_| "allow")?;
+        let Some((change, display)) = step.preview else {
+            return Err("preview".into());
+        };
+        assert!(matches!(
+            step.action,
+            AssistantCooperationAction::Preview { change: sent } if sent == change
+        ));
+        let AssistantCooperationChange::AllowRequests {
+            id,
+            group: team,
+            to,
+            expires_at,
+            ..
+        } = &change
+        else {
+            return Err("change".into());
+        };
+        assert_eq!((team.as_str(), to.as_str()), ("travel", "two"));
+        assert!(expires_at.is_none());
+        assert_eq!(id.len(), 36);
+        assert_eq!(
+            display,
+            MobileTeamsChange::AllowRequests {
+                id: id.clone(),
+                team: "travel".into(),
+                issuer: "one".into(),
+                recipient: "two".into(),
+                kind: MobileContributionKind::Review,
+                mode: MobileAskingMode::Standing,
+                max_requests: 3,
+                max_tokens: 400,
+                expires_at: None,
+                daily: true,
+            }
+        );
+        let again = teams.change(allow(asking()));
+        assert!(again.is_ok_and(|again| again == change));
+        let limited = MobileAskingDraft {
+            lifetime_secs: Some(60),
+            ..asking()
+        };
+        let end = Timestamp::from_second(7_060)?;
+        assert!(matches!(
+            teams.change(allow(limited)),
+            Ok(AssistantCooperationChange::AllowRequests { expires_at: Some(at), .. }) if at == end
+        ));
+        // A withdrawn name is never accepted again, so a later page has another.
+        teams.checked = Timestamp::from_second(7_010)?;
+        assert!(matches!(
+            teams.change(allow(asking())),
+            Ok(AssistantCooperationChange::AllowRequests { id: other, .. }) if other != *id
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_permission_to_ask_is_refused_outside_of_its_bounds() -> TestResult {
+        let teams = shown(Rows::Groups(vec![group()?]))?;
+        let one = MobileAskingDraft {
+            mode: MobileAskingMode::OneTask,
+            max_requests: 1,
+            ..asking()
+        };
+        assert!(teams.step(allow(one.clone())).is_ok());
+        assert!(matches!(
+            teams.change(allow(one.clone())),
+            Ok(AssistantCooperationChange::AllowRequests { daily: false, .. })
+        ));
+        let requests = |max_requests| MobileAskingDraft {
+            max_requests,
+            ..asking()
+        };
+        let tokens = |max_tokens| MobileAskingDraft {
+            max_tokens,
+            ..asking()
+        };
+        let to = |recipient: &str| MobileAskingDraft {
+            recipient: recipient.into(),
+            ..asking()
+        };
+        for draft in [
+            MobileAskingDraft {
+                kind: MobileContributionKind::VerifyArtifact,
+                ..asking()
+            },
+            MobileAskingDraft {
+                max_requests: 2,
+                ..one
+            },
+            requests(0),
+            requests(1),
+            requests(101),
+            tokens(0),
+            tokens(1_000_001),
+            MobileAskingDraft {
+                lifetime_secs: Some(0),
+                ..asking()
+            },
+            to("one"),
+            to("three"),
+        ] {
+            assert_eq!(teams.step(allow(draft)).err(), Some(Status::Denied));
+        }
+        for refused in [
+            MobileTeamsCommand::PreviewAllow {
+                index: 1,
+                draft: asking(),
+            },
+            MobileTeamsCommand::PreviewWithdraw { index: 0 },
+        ] {
+            assert_eq!(teams.step(refused).err(), Some(Status::RefreshRequired));
+        }
+        let grants = shown(Rows::Grants(vec![grant()?]))?;
+        assert_eq!(
+            grants.step(allow(asking())).err(),
+            Some(Status::RefreshRequired)
+        );
+
+        let mut archived = group()?;
+        archived.archived = true;
+        let archived = shown(Rows::Groups(vec![archived]))?;
+        let mut late = shown(Rows::Groups(vec![group()?]))?;
+        late.checked = Timestamp::from_second(9_000)?;
+        let mut read_only = shown(Rows::Groups(vec![group()?]))?;
+        read_only.writable = false;
+        let mut outside = shown(Rows::Groups(vec![group()?]))?;
+        outside.own = AssistantInstanceId::parse("three")?;
+        for page in [archived, late, read_only, outside] {
+            assert_eq!(page.step(allow(asking())).err(), Some(Status::Denied));
+            let row = page.group(0).map_err(|_| "row")?;
+            assert!(!page.team(row).askable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_asking_assistant_withdraws_an_open_permission() -> TestResult {
+        let withdraw = MobileTeamsCommand::PreviewWithdraw { index: 0 };
+        let mut expired = permission("one", false)?;
+        expired.expires_at = Some(Timestamp::from_second(6_000)?);
+        for row in [permission("one", false)?, expired] {
+            let page = shown(Rows::Requests(vec![row]))?;
+            let step = page.step(withdraw.clone()).map_err(|_| "withdraw")?;
+            let Some((
+                AssistantCooperationChange::WithdrawRequests { id, expected: 3 },
+                MobileTeamsChange::WithdrawRequests {
+                    permission,
+                    revision: 3,
+                },
+            )) = step.preview
+            else {
+                return Err("preview".into());
+            };
+            assert_eq!(
+                (id.as_str(), permission.id.as_str()),
+                ("reviews", "reviews")
+            );
+            assert!(permission.withdrawable);
+        }
+        let foreign = shown(Rows::Requests(vec![permission("two", false)?]))?;
+        let withdrawn = shown(Rows::Requests(vec![permission("one", true)?]))?;
+        let mut read_only = shown(Rows::Requests(vec![permission("one", false)?]))?;
+        read_only.writable = false;
+        for page in [foreign, withdrawn, read_only] {
+            assert_eq!(page.step(withdraw.clone()).err(), Some(Status::Denied));
+            let Rows::Requests(rows) = &page.rows else {
+                return Err("rows".into());
+            };
+            assert!(!page.asking(&rows[0]).withdrawable);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_use_of_a_permission_is_neither_zero_nor_used_up() -> TestResult {
+        let page = shown(Rows::Requests(Vec::new()))?;
+        let mut row = permission("one", false)?;
+        for (used, state) in [
+            (None, MobileAskingState::Allowed),
+            (Some(0), MobileAskingState::Allowed),
+            (Some(3), MobileAskingState::UsedUp),
+        ] {
+            row.used = used;
+            let display = page.asking(&row);
+            assert_eq!((display.used, display.state), (used, state));
+        }
+        row.expires_at = Some(page.checked);
+        assert_eq!(page.asking(&row).state, MobileAskingState::Expired);
+        row.revoked = true;
+        assert_eq!(page.asking(&row).state, MobileAskingState::Withdrawn);
+        assert!(!page.asking(&row).daily);
+        row.daily = true;
+        assert!(page.asking(&row).daily);
+        Ok(())
+    }
+
+    #[test]
+    fn the_permissions_are_listed_page_by_page() -> TestResult {
+        let action = first(&MobileTeamsCommand::Requests).ok_or("requests")?;
+        assert!(matches!(
+            listing(&action, Some(8)),
+            Some((
+                0,
+                None,
+                Some(AssistantCooperationAction::Requests { offset: 8 })
+            ))
+        ));
+        assert!(matches!(listing(&action, None), Some((0, None, None))));
         Ok(())
     }
 

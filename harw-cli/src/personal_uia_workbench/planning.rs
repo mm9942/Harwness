@@ -36,6 +36,9 @@ pub(super) struct Args {
     /// Aktiven Plan und Aufgabentexte dieses Mandanten freigeben.
     #[arg(long)]
     plan: bool,
+    /// Bestätigte Vorschläge aus dem Gespräch dürfen neue, nur vorgeschlagene Pläne anlegen. Braucht --plan und --access edit.
+    #[arg(long)]
+    new_plans: bool,
     /// Bestätigt die Vorschau einschließlich Projekt und aller Revisionen.
     #[arg(long)]
     confirm: Option<String>,
@@ -47,6 +50,9 @@ pub(super) struct Grant {
     pub(super) binding: Binding,
     pub(super) revision: NonZeroU64,
     pub(super) writable: bool,
+    /// Whether a confirmed proposal may create a new plan in this project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) new_plans: bool,
     pub(super) config_revision: NonZeroU64,
     pub(super) epoch: NonZeroU64,
     pub(super) selection: Selection,
@@ -101,6 +107,9 @@ pub(super) fn manage(
             "Für read oder edit mindestens --goal oder --plan wählen. Zum Entziehen nur --access off verwenden.",
         ));
     }
+    if args.new_plans && !(args.plan && args.access == Some(Access::Edit)) {
+        return Err(denied("--new-plans braucht --plan und --access edit."));
+    }
     let Some(next) = args.access else {
         return Ok(json!({
             "state":"unchanged", "configured_access":prior, "sharing_revision":previous.map(|row| row.revision),
@@ -129,6 +138,7 @@ pub(super) fn manage(
         revision,
         next,
         &selection,
+        args.new_plans,
     ))?;
     if !confirmed(args.confirm.as_deref(), token)? {
         let preview = selection
@@ -141,6 +151,7 @@ pub(super) fn manage(
             "project":preview, "only_reviewed_revisions":true,
             "allow_edit_draft_goal_or_unassigned_proposed_draft_task":next==Access::Edit,
             "allow_block_active_goal_or_unassigned_ready_or_draft_task":next==Access::Edit,
+            "allow_create_proposed_plan":args.new_plans,
             "allow_start_or_approve":false, "model_access":false
         }));
     }
@@ -155,6 +166,7 @@ pub(super) fn manage(
             binding: binding.clone(),
             revision,
             writable: next == Access::Edit,
+            new_plans: args.new_plans,
             config_revision: owner.record.config_revision,
             epoch: owner.epoch,
             selection: selected.clone(),

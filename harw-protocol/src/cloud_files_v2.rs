@@ -529,6 +529,13 @@ pub enum ChangeOp {
     Purge {
         trash_id: String,
     },
+    /// Everything in the trash of the export from `trash_id`, the newest entry
+    /// that the person saw, to the oldest. `count` is how many entries that
+    /// were. Newer entries stay.
+    EmptyTrash {
+        trash_id: String,
+        count: u64,
+    },
 }
 
 impl ChangeOp {
@@ -541,6 +548,7 @@ impl ChangeOp {
             Self::Rename { name } => valid_component(name),
             Self::Move { to } => valid_path(to),
             Self::Restore { trash_id } | Self::Purge { trash_id } => valid_id(trash_id),
+            Self::EmptyTrash { trash_id, count } => valid_id(trash_id) && *count > 0,
         }
     }
 
@@ -576,13 +584,14 @@ impl ChangeOp {
     }
 }
 
-/// One change of one file or folder. The host stores the result under
-/// `change_id`; the same ID with other content is a conflict.
+/// One change of one file or folder, or of the trash. The host stores the
+/// result under `change_id`; the same ID with other content is a conflict.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     pub change_id: String,
     /// `Restore`: where the item returns. `Purge`: its recorded origin.
+    /// `EmptyTrash`: the recorded origin of the entry `trash_id`.
     pub origin: FileOrigin,
     pub expected: Expected,
     pub op: ChangeOp,
@@ -602,7 +611,8 @@ impl Change {
                 ChangeOp::EditText(_)
                 | ChangeOp::Rename { .. }
                 | ChangeOp::Delete { .. }
-                | ChangeOp::Purge { .. } => self.expected != Expected::Absent,
+                | ChangeOp::Purge { .. }
+                | ChangeOp::EmptyTrash { .. } => self.expected != Expected::Absent,
                 ChangeOp::Move { to } => {
                     self.expected != Expected::Absent && *to != self.origin.path
                 }
@@ -1654,6 +1664,13 @@ mod tests {
                 },
                 known(),
             ),
+            change(
+                ChangeOp::EmptyTrash {
+                    trash_id: "trash-1".into(),
+                    count: 70,
+                },
+                known(),
+            ),
             HostRequest::ListTrash {
                 export: "export-1".into(),
                 after: None,
@@ -2259,6 +2276,13 @@ mod tests {
                 },
                 false,
             ),
+            (
+                ChangeOp::EmptyTrash {
+                    trash_id: trash_id(),
+                    count: 1,
+                },
+                false,
+            ),
         ] {
             let without = change(op.clone(), Expected::Absent);
             let with = change(op, known());
@@ -2273,6 +2297,11 @@ mod tests {
         assert!(!change(same, known()).is_valid());
         let nested = ChangeOp::Rename { name: "a/b".into() };
         assert!(!change(nested, known()).is_valid());
+        let nothing = ChangeOp::EmptyTrash {
+            trash_id: trash_id(),
+            count: 0,
+        };
+        assert!(!change(nothing, known()).is_valid());
         assert!(!edit(exact("", "new")).is_valid());
         assert!(
             !edit(TextChange::Patch {

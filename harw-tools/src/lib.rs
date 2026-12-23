@@ -42,8 +42,9 @@ pub use context_load::{
 };
 pub use error::{ToolsError, ToolsResult};
 pub use executor::{
-    EXECUTED_ON_FIELD, ExecutionPlacement, PlacedToolExecutor, PlacedToolExecutorFuture,
-    PlacedToolOutput, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, TracedToolExecutor,
+    ApprovalQuestionFuture, EXECUTED_ON_FIELD, ExecutionPlacement, PlacedToolExecutor,
+    PlacedToolExecutorFuture, PlacedToolOutput, ToolExecutionContext, ToolExecutor,
+    ToolExecutorFuture, TracedToolExecutor,
 };
 pub use lifetime_guard::ToolLifetimeGuard;
 pub use output::ToolOutput;

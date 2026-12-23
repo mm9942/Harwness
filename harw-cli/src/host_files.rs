@@ -7,6 +7,10 @@
 //! Nothing here gives, asks for or widens a right, and an uncertain change or
 //! command is never sent twice.
 //!
+//! A chat at this computer asks for each change with the complete text of
+//! [`question_text`]. A free shell line runs only if exactly this text was
+//! approved in its own window.
+//!
 //! One [`Hub`] per profile and process holds the keys, the records of started
 //! commands and the resumable transfers. Only one process at a time writes
 //! them; the others can still read and change files on the hosts.
@@ -18,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use harw_config::UiLanguage;
 use harw_protocol::cloud_files_v2::{
     Change, ChangeResult, FileOrigin, FileRow, HostExport, HostRefusal, RunProfile,
 };
@@ -30,13 +35,17 @@ use harw_sealed_files::client::{
 use harw_sealed_files::keys::{FileEnd, FileKeys, FileRoute};
 use harw_sealed_files::store::{KeyWrap, StoreError, TransferStore};
 use harw_sealed_files::transfer::{
-    EngineError, EngineOptions, Hosts, LocalError, TransferEngine, TransferState,
+    EngineError, EngineOptions, Hosts, LocalError, LocalFiles, LocalRule, Sink, Source,
+    TransferEngine, TransferState,
 };
 use harw_tool_hosts::{
-    CopyOrder, HostEntry, HostFail, HostFiles, HostFuture, HostJob, HostQuery, HostToolProvider,
-    RunOrder,
+    Confirmation, CopyOrder, EditPlaces, HOSTS_COPY_TOOL, HostAction, HostEntry, HostFail,
+    HostFiles, HostFuture, HostJob, HostQuery, HostReview, HostToolProvider, PlaceKind,
+    QuestionPlace, RunOrder, confirming, expression_question, shown_diff,
 };
-use harw_tools::ToolExecutionContext;
+use harw_tools::{ToolCall, ToolExecutionContext};
+use harw_tui::approval::take_shown_line;
+use harw_tui::i18n::{tr_args_for, tr_for};
 use harw_types::NodeId;
 use harwness_sdk::SealedFilesHome;
 use tokio::time::{sleep, timeout_at};
@@ -50,6 +59,8 @@ mod remote;
 mod tests;
 mod workspace;
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) use copies::{AttachedFile, attached_file};
 #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
 pub(crate) use own_machine::install_own_commands;
 #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -504,6 +515,32 @@ fn store_fail(error: StoreError) -> HostFail {
     }
 }
 
+/// Every local place of a transfer. Only reading knows the attachments of a
+/// chat; everything else belongs to the workspace.
+struct Places;
+
+impl LocalFiles for Places {
+    fn check(&self, place: &str, rule: LocalRule, size: Option<u64>) -> Result<(), LocalError> {
+        workspace::WorkspaceFiles.check(place, rule, size)
+    }
+
+    fn folder(&self, place: &str) -> Result<(), LocalError> {
+        workspace::WorkspaceFiles.folder(place)
+    }
+
+    fn source(&self, place: &str) -> Result<Box<dyn Source>, LocalError> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if place.starts_with(copies::ATTACHMENT) {
+            return Ok(Box::new(copies::SealedSource::open(place)?));
+        }
+        workspace::WorkspaceFiles.source(place)
+    }
+
+    fn sink(&self, place: &str, rule: LocalRule) -> Result<Box<dyn Sink>, LocalError> {
+        workspace::WorkspaceFiles.sink(place, rule)
+    }
+}
+
 fn open_work(
     dir: &Path,
     keys: &Arc<SealedFilesHome>,
@@ -514,12 +551,7 @@ fn open_work(
     let options = EngineOptions {
         memory_bytes: TRANSFER_MEMORY,
     };
-    let engine = TransferEngine::new(
-        Arc::clone(&store),
-        hosts.clone(),
-        Arc::new(workspace::WorkspaceFiles),
-        options,
-    )?;
+    let engine = TransferEngine::new(Arc::clone(&store), hosts.clone(), Arc::new(Places), options)?;
     Ok(Work {
         store,
         engine: Arc::new(engine),
@@ -790,7 +822,12 @@ fn has_host(home: &Path) -> Result<bool, String> {
 /// enrolled host. It uses no network.
 pub(crate) fn contributor(home: &Path) -> Option<Arc<dyn AssemblyContributor>> {
     match has_host(home).and_then(|found| found.then(|| Hub::of(home)).transpose()) {
-        Ok(hub) => hub.map(|hub| Arc::new(HostTools { hub }) as Arc<dyn AssemblyContributor>),
+        Ok(hub) => hub.map(|hub| {
+            Arc::new(HostTools {
+                hub,
+                home: home.to_owned(),
+            }) as Arc<dyn AssemblyContributor>
+        }),
         Err(_) => {
             tracing::warn!("the tools for enrolled hosts are not available: enrolment unusable");
             None
@@ -800,6 +837,8 @@ pub(crate) fn contributor(home: &Path) -> Option<Arc<dyn AssemblyContributor>> {
 
 struct HostTools {
     hub: Arc<Hub>,
+    /// Holds the language of the user.
+    home: PathBuf,
 }
 
 impl AssemblyContributor for HostTools {
@@ -808,13 +847,179 @@ impl AssemblyContributor for HostTools {
         _inputs: &AssemblyInputs<'_>,
         parts: &mut AssemblyParts,
     ) -> RuntimeResult<()> {
-        let files = Arc::new(Files::local(Arc::clone(&self.hub)));
-        let provider = HostToolProvider::new(files).with_note(NOTE);
+        // Read for each question, because the user can change it meanwhile.
+        let language = |home: &Path| crate::onboarding::setup_language(home).unwrap_or_default();
+        let home = self.home.clone();
+        let files = confirming(
+            Arc::new(Files::local(Arc::clone(&self.hub))),
+            Arc::new(move |context, proposal| {
+                let review = HostReview {
+                    question: expression_question(proposal),
+                    places: EditPlaces::Single,
+                };
+                // The same function made the text of the window.
+                let text = question_text(language(&home), &review, None);
+                if take_shown_line(context.session_id(), &text) {
+                    Confirmation::Confirmed
+                } else {
+                    Confirmation::NoPerson
+                }
+            }),
+        );
+        let home = self.home.clone();
+        let provider = HostToolProvider::new(files)
+            .with_note(NOTE)
+            .with_question(Arc::new(move |review, call| {
+                question_text(language(&home), review, Some(call))
+            }));
         let registry = std::mem::take(&mut parts.registry);
         parts.registry = registry.tool_provider(Arc::new(provider));
         self.hub.resume();
         Ok(())
     }
+}
+
+fn action_name(language: UiLanguage, action: HostAction) -> &'static str {
+    let (key, english) = match action {
+        HostAction::EditFile => ("uia_chat_confirm.edit_file", "Change a file"),
+        HostAction::CreateFile => ("uia_chat_confirm.create_file", "Create a file"),
+        HostAction::CreateFolder => ("uia_chat_confirm.create_folder", "Create a folder"),
+        HostAction::Rename => ("uia_chat_confirm.rename", "Rename"),
+        HostAction::Move => ("uia_chat_confirm.move", "Move"),
+        HostAction::Delete => ("uia_chat_confirm.delete", "Move to the trash"),
+        HostAction::Restore => ("uia_chat_confirm.restore", "Restore from the trash"),
+        HostAction::Purge => ("uia_chat_confirm.purge", "Delete for good"),
+        HostAction::Copy => ("uia_chat_confirm.copy", "Copy"),
+        HostAction::Run => ("uia_chat_confirm.run", "Run a command"),
+    };
+    tr_for(language, key, english)
+}
+
+/// Everything that a person needs to decide about this call, one fact in each
+/// line and with the words of the personal chat. Only what a copy does with a
+/// taken name comes from `call`, so the text of a command needs none.
+fn question_text(language: UiLanguage, review: &HostReview, call: Option<&ToolCall>) -> String {
+    let question = &review.question;
+    let say = |key, english| tr_for(language, key, english);
+    let mut lines = Vec::new();
+    let mut row = |label: &str, value: Option<&str>| {
+        lines.extend(value.map(|value| format!("{label}: {value}")));
+    };
+    row(
+        say("uia_chat_confirm.action", "Action"),
+        Some(action_name(language, question.action)),
+    );
+    let named = |name: &str, id: &str| format!("{name} (ID {id})");
+    let host = match (&question.host, &question.host_id) {
+        (Some(name), Some(id)) => Some(named(name, id)),
+        (name, id) => name.clone().or_else(|| id.clone()),
+    };
+    row(say("uia_chat_confirm.host", "Host"), host.as_deref());
+    // The names of both hosts of a copy differ, so each place says its own.
+    let export = |place: &QuestionPlace| match &place.kind {
+        PlaceKind::Host { name, id, export } => Some(format!("{export} @ {}", named(name, id))),
+        PlaceKind::Workspace | PlaceKind::Attachment => None,
+    };
+    if let Some(place) = &question.path {
+        row(
+            say("uia_chat_confirm.export", "Shared folder"),
+            export(place).as_deref(),
+        );
+        row(say("uia_chat_confirm.path", "Path"), Some(&place.path));
+    }
+    if let Some(place) = &question.target {
+        row(
+            say(
+                "uia_chat_confirm.target_export",
+                "Shared folder of the target",
+            ),
+            export(place).as_deref(),
+        );
+        row(say("uia_chat_confirm.target", "Target"), Some(&place.path));
+    }
+    row(
+        say("uia_chat_confirm.account", "Account"),
+        question.account.as_deref(),
+    );
+    row(
+        say("uia_chat_confirm.profile", "Profile"),
+        question.profile.as_deref(),
+    );
+    row(
+        say("uia_chat_confirm.folder", "Folder"),
+        question.folder.as_deref(),
+    );
+    row(
+        say("uia_chat_confirm.command", "Command"),
+        question.command.as_deref(),
+    );
+    match review.places {
+        EditPlaces::Single => {}
+        EditPlaces::All(count) => lines.push(tr_args_for(
+            language,
+            "uia_chat_confirm.all_places",
+            "Every occurrence is replaced: {count}",
+            &[("count", &count.to_string())],
+        )),
+        EditPlaces::AllUnknown => lines.push(
+            say(
+                "uia_chat_confirm.all_unknown",
+                "Every occurrence is replaced. How many there are is not known.",
+            )
+            .to_owned(),
+        ),
+    }
+    let if_taken = call
+        .filter(|call| call.name.as_str() == HOSTS_COPY_TOOL)
+        .and_then(|call| call.arguments.get("if_exists")?.as_str());
+    let notes = [
+        question.replaces.then_some((
+            "uia_chat_confirm.replaces",
+            "This replaces what is at the target.",
+        )),
+        question.include_hidden.then_some((
+            "uia_chat_confirm.include_hidden",
+            "This also deletes hidden entries that this device cannot see.",
+        )),
+        question
+            .permanent
+            .then_some(("uia_chat_confirm.permanent", "This cannot be undone.")),
+        match if_taken {
+            Some("skip") => Some((
+                "uia_chat_confirm.if_skip",
+                "Anything whose name is already taken at the target is not copied.",
+            )),
+            Some("keep_both") => Some((
+                "uia_chat_confirm.if_keep_both",
+                "If a name is already taken at the target, the copy gets another name.",
+            )),
+            _ => None,
+        },
+    ];
+    let notes = notes.into_iter().flatten();
+    lines.extend(notes.map(|(key, english)| say(key, english).to_owned()));
+    if let Some(changes) = &question.changes {
+        lines.push(tr_args_for(
+            language,
+            "uia_chat_confirm.changes",
+            "Changed lines (+{added}, -{removed})",
+            &[
+                ("added", &changes.added.to_string()),
+                ("removed", &changes.removed.to_string()),
+            ],
+        ));
+        if changes.shortened {
+            lines.push(
+                say(
+                    "uia_chat_confirm.cut",
+                    "The change is too large to be shown completely. Only its beginning follows.",
+                )
+                .to_owned(),
+            );
+        }
+        lines.push(shown_diff(changes));
+    }
+    lines.join("\n")
 }
 
 impl Hub {
@@ -855,11 +1060,19 @@ pub(crate) fn install_own_machine(home: &Path, own: OwnMachine) {
 
 /// The hosts for one message of an enrolled device: the enrolled ones with the
 /// right of this computer, and this machine itself with the right of `sender`.
-/// `None` if the profile cannot be used.
+/// Of the attachments only `attached` can be copied. `None` if the profile
+/// cannot be used.
 #[cfg(all(target_os = "linux", feature = "onion"))]
-pub(crate) fn for_sender(home: &Path, sender: Sender) -> Option<Arc<dyn HostFiles>> {
+pub(crate) fn for_sender(
+    home: &Path,
+    sender: Sender,
+    attached: Option<AttachedFile>,
+) -> Option<Arc<dyn HostFiles>> {
     let hub = Hub::of(home).ok()?;
-    Some(Arc::new(Files::of_sender(hub, sender)))
+    Some(Arc::new(Files {
+        attached,
+        ..Files::of_sender(hub, sender)
+    }))
 }
 
 /// What the tool descriptions say about the rights behind [`for_sender`].
@@ -877,6 +1090,9 @@ struct Files {
     scope: String,
     /// This machine itself, with the right of the device that sent the message.
     own: Option<Arc<Host>>,
+    /// The one attachment of the personal chat that this call may copy.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    attached: Option<AttachedFile>,
 }
 
 impl Files {
@@ -886,6 +1102,8 @@ impl Files {
             hub,
             scope: LOCAL_SCOPE.to_owned(),
             own: None,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            attached: None,
         }
     }
 
@@ -1049,5 +1267,80 @@ fn engine_fail(error: EngineError) -> HostFail {
     match error {
         EngineError::ReadOnly => notice(OTHER_PROCESS),
         error => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use harw_sealed_files::change::preview;
+    use harw_tool_hosts::{HostQuestion, ShellProposal};
+    use harw_types::ToolCallId;
+    use serde_json::json;
+
+    use super::*;
+
+    fn run() -> HostQuestion {
+        expression_question(&ShellProposal {
+            host_id: "h1".to_owned(),
+            host_name: "server".to_owned(),
+            account: "worker".to_owned(),
+            profile: "shell".to_owned(),
+            folder: "/srv".to_owned(),
+            line: "echo one\nPath: b\u{202e}".to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_command_has_the_same_text_in_the_window_and_at_its_start() {
+        let review = HostReview {
+            question: run(),
+            places: EditPlaces::Single,
+        };
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name: harw_tools::ToolName::new("hosts.run"),
+            arguments: json!({"line": "echo one", "if_exists": "skip"}),
+        };
+        for language in [UiLanguage::English, UiLanguage::German] {
+            assert_eq!(
+                question_text(language, &review, Some(&call)),
+                question_text(language, &review, None)
+            );
+        }
+        assert_eq!(
+            question_text(UiLanguage::English, &review, None),
+            "Action: Run a command\nHost: server (ID h1)\nAccount: worker\nProfile: shell\n\
+             Folder: /srv\nCommand: echo one\\u{000a}Path: b\\u{202e}"
+        );
+    }
+
+    #[test]
+    fn an_edit_shows_its_places_and_says_what_is_missing() {
+        let text = |question: &HostQuestion, places| {
+            let review = HostReview {
+                question: question.clone(),
+                places,
+            };
+            question_text(UiLanguage::English, &review, None)
+        };
+        let mut question = HostQuestion {
+            action: HostAction::EditFile,
+            command: None,
+            changes: Some(preview("a\n", "b\n")),
+            ..run()
+        };
+        let all = text(&question, EditPlaces::All(12));
+        assert!(all.contains("Every occurrence is replaced: 12"));
+        assert!(all.ends_with("Changed lines (+1, -1)\n@@ -1 +1 @@\n-a\n+b"));
+        assert!(!all.contains("Only its beginning follows"));
+        let unknown = text(&question, EditPlaces::AllUnknown);
+        assert!(unknown.contains("How many there are is not known."));
+        assert!(!text(&question, EditPlaces::Single).contains("Every occurrence"));
+
+        if let Some(changes) = &mut question.changes {
+            changes.shortened = true;
+        }
+        let cut = text(&question, EditPlaces::Single);
+        assert!(cut.contains("Only its beginning follows.\n@@ -1"));
     }
 }

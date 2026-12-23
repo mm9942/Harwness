@@ -6,6 +6,9 @@
 //! whether the change happened. A change whose outcome cannot be told is never
 //! run again. An uploaded file goes the same way, once all of it is here.
 //!
+//! Only emptying the trash removes several items, one after the other. The
+//! journal then names no object, so an interrupted run has an unknown outcome.
+//!
 //! One limit remains: a local program can still write between the last check
 //! and the move. The locks here hold only within one process, so only one host
 //! process may serve a state directory.
@@ -14,6 +17,7 @@ use crate::{
     browse::root_identity,
     policy::{
         ChangeEntry, ChangeOutcome, ChangeState, Expired, Export, FileIdentity, Policy, Recipient,
+        TrashItem,
     },
 };
 use harw_fsutil::{
@@ -204,6 +208,7 @@ fn action(op: &ChangeOp) -> &'static str {
         } => "delete-permanently",
         ChangeOp::Restore { .. } => "restore",
         ChangeOp::Purge { .. } => "purge",
+        ChangeOp::EmptyTrash { .. } => "empty-trash",
     }
 }
 fn empty_result(change_id: &str) -> ChangeResult {
@@ -613,6 +618,7 @@ impl<'a> Run<'a> {
             } => self.delete(change, *permanent, *include_hidden),
             ChangeOp::Restore { trash_id } => self.restore(change, trash_id),
             ChangeOp::Purge { trash_id } => self.purge(change, trash_id),
+            ChangeOp::EmptyTrash { trash_id, count } => self.empty_trash(change, trash_id, *count),
         }
     }
 
@@ -953,8 +959,101 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Whether everything is still as it was when the step was prepared.
-    fn unchanged(&self, step: &Step, object: FileIdentity) -> Result<()> {
+    /// Removes the entry `newest` and every older one of the export for good,
+    /// if these are still exactly the `count` entries that the person saw.
+    fn empty_trash(&self, change: &Change, newest: &str, count: u64) -> Result<ChangeResult> {
+        let Expected::Revision {
+            revision: expected,
+            digest: None,
+        } = &change.expected
+        else {
+            return Err(HostRefusal::Unsupported);
+        };
+        let policy = self.host.policy;
+        let mut items: Vec<TrashItem> = Vec::new();
+        let mut after = None;
+        loop {
+            let (page, next) = policy.list_trash(
+                self.device,
+                (self.owner)(),
+                &self.export.id,
+                after.as_deref(),
+            )?;
+            for item in page {
+                let entry = &item.entry;
+                if items.is_empty() {
+                    if entry.trash_id != newest {
+                        continue;
+                    }
+                    // As with `purge`, the recorded revision counts.
+                    if entry.origin != change.origin || entry.revision != *expected {
+                        return Err(HostRefusal::Changed);
+                    }
+                }
+                items.push(item);
+            }
+            if next.is_none() {
+                break;
+            }
+            after = next;
+        }
+        if items.is_empty() || u64::try_from(items.len()) != Ok(count) {
+            return Err(HostRefusal::Changed);
+        }
+        self.still_writable()?;
+        let entry = ChangeEntry {
+            change_id: self.change_id,
+            export: &self.export.id,
+            action: self.action,
+            digest: &self.digest,
+            // There is no single object whose place could tell the outcome.
+            temporary: None,
+        };
+        match policy.begin_change(self.device, (self.owner)(), &entry)? {
+            None => {}
+            // Another process works on this change.
+            Some(_) => return Err(HostRefusal::Busy),
+        }
+        let mut removed = false;
+        for item in &items {
+            if let Err(refusal) = self.remove_item(item, &mut removed) {
+                if removed {
+                    return Err(self.give_up());
+                }
+                // If this is not stored, a repeat has an unknown outcome.
+                let _ =
+                    policy.finish_change(self.device, self.change_id, ChangeOutcome::NotCommitted);
+                return Err(refusal);
+            }
+        }
+        let result = empty_result(self.change_id);
+        let outcome = ChangeOutcome::Done {
+            result: result.clone(),
+            bytes: 0,
+        };
+        policy
+            .finish_change(self.device, self.change_id, outcome)
+            .map_err(unavailable)?;
+        Ok(result)
+    }
+    /// `removed` is set as soon as the item has left its place, also if a later
+    /// step fails.
+    fn remove_item(&self, item: &TrashItem, removed: &mut bool) -> Result<()> {
+        self.still_writable()?;
+        // Takes `COMMIT` itself.
+        if !expire_item(self.host.policy, self.account, item) {
+            return Err(HostRefusal::Unavailable);
+        }
+        *removed = true;
+        self.host
+            .policy
+            .take_trash(self.device, (self.owner)(), &item.entry.trash_id)?
+            .map(|_| ())
+            .ok_or(HostRefusal::Changed)
+    }
+
+    /// Whether the device still has the grant that the change started with.
+    fn still_shared(&self) -> Result<()> {
         if self.host.enrolled.is_some_and(|enrolled| !enrolled()) {
             return Err(HostRefusal::Revoked);
         }
@@ -968,6 +1067,15 @@ impl<'a> Run<'a> {
         if export.generation != self.export.generation {
             return Err(HostRefusal::Reload);
         }
+        Ok(())
+    }
+    fn still_writable(&self) -> Result<()> {
+        self.still_shared()?;
+        self.may_write()
+    }
+    /// Whether everything is still as it was when the step was prepared.
+    fn unchanged(&self, step: &Step, object: FileIdentity) -> Result<()> {
+        self.still_shared()?;
         let root = open_root(self.account, &self.prefix, &self.export.identity)?;
         for place in [&step.from, &step.to] {
             let folder = self.open_source(&root, &place.source).map_err(changed)?;
@@ -1117,7 +1225,8 @@ impl<'a> Run<'a> {
             | ChangeOp::Move { .. }
             | ChangeOp::Delete {
                 permanent: false, ..
-            } => {}
+            }
+            | ChangeOp::EmptyTrash { .. } => {}
             ChangeOp::Delete {
                 permanent: true, ..
             } => {
@@ -1242,6 +1351,7 @@ impl<'a> Run<'a> {
                 trash(OsStr::new(trash_id))?,
                 trash(&self.hidden_name(GONE))?,
             ),
+            ChangeOp::EmptyTrash { .. } => (None, None),
         })
     }
     fn place(&self, source: Source, name: &OsStr) -> Result<Option<Place>> {
@@ -1266,7 +1376,7 @@ impl<'a> Run<'a> {
                 result.trash_id = (!permanent).then(|| self.tag.clone());
                 return (result, 0);
             }
-            ChangeOp::Purge { .. } => return (result, 0),
+            ChangeOp::Purge { .. } | ChangeOp::EmptyTrash { .. } => return (result, 0),
             ChangeOp::Rename { name } => renamed(&change.origin.path, name),
             ChangeOp::Move { to } => to.clone(),
             ChangeOp::CreateFile { .. }

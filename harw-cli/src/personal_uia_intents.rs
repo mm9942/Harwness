@@ -28,7 +28,7 @@ use std::{fs::File, path::Path};
 
 use harw_protocol::uia::{
     AssistantInstanceKey, AssistantIntentBody, AssistantIntentQuestion, AssistantIntentTarget,
-    personal_author_item_id,
+    AssistantThreadId, personal_author_item_id,
 };
 use harw_session_host::{
     HostError,
@@ -40,8 +40,8 @@ use serde::Serialize;
 
 pub(crate) use follow_up::sink as follow_up_sink;
 pub(crate) use promote::{Reply, promote};
-pub(crate) use remote::{Served, install};
-pub(crate) use rules::{Kind, due, parse, zone_name};
+pub(crate) use remote::{Served, install, withdraw};
+pub(crate) use rules::{Kind, discusses, due, parse, takes_back, zone_name};
 
 pub(crate) use targets::label;
 
@@ -63,6 +63,8 @@ pub(crate) struct Draft {
 pub(crate) struct Origin<'a> {
     pub(crate) directory: &'a File,
     pub(crate) key: &'a AssistantInstanceKey,
+    /// None is the main conversation.
+    pub(crate) thread: Option<&'a AssistantThreadId>,
     pub(crate) message: &'a ItemId,
     pub(crate) digest: ContentDigest,
 }
@@ -102,7 +104,8 @@ pub(crate) fn note(
             draft,
             Some(evidence.to_owned()),
             now,
-        )?;
+        )?
+        .within(origin.key, origin.thread, None)?;
         let added = journal.add(row);
         Ok::<_, HostError>((writer, journal, added))
     })();
@@ -117,14 +120,16 @@ pub(crate) fn note(
     }
 }
 
-/// Whether the tool noted something for this message. Takes no lock.
+/// Whether the tool noted something for this message of the conversation.
+/// Takes no lock.
 pub(crate) fn has_noted(
     directory: &File,
     key: &AssistantInstanceKey,
+    thread: Option<&AssistantThreadId>,
     message: &ItemId,
 ) -> Result<bool, HostError> {
     Ok(storage::read(directory, key)?
-        .staged(message)
+        .staged(thread, message)
         .next()
         .is_some())
 }
@@ -168,9 +173,10 @@ pub(crate) enum Filed {
 }
 
 /// Stores a proposal of the host itself, which belongs to no reply. It is
-/// shown at once and has no effect. What it lacks must be its question. The
-/// same source, body and question always give the same row. `authorized` is
-/// checked directly before the write and must ask no store.
+/// always one of the main conversation. It is shown at once and has no effect.
+/// What it lacks must be its question. The same source, body and question
+/// always give the same row. `authorized` is checked directly before the write
+/// and must ask no store.
 pub(crate) fn file(
     directory: &File,
     key: &AssistantInstanceKey,

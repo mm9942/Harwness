@@ -73,6 +73,13 @@
     <string name="cloud_edit_restore_as">Am alten Platz von %1$s liegt schon etwas. Als %2$s wiederherstellen?</string>
     <string name="cloud_edit_purge">Endgültig löschen</string>
     <string name="cloud_edit_purge_body">%1$s endgültig löschen? Das lässt sich nicht rückgängig machen.</string>
+    <string name="cloud_edit_empty_trash">Papierkorb leeren</string>
+    <string name="cloud_edit_empty_trash_done">Der Papierkorb wurde geleert.</string>
+    <string name="cloud_edit_empty_trash_unsupported">Dieses Gerät kann seinen Papierkorb noch nicht leeren. Es braucht eine neuere Version von harw.</string>
+    <plurals name="cloud_edit_empty_trash_body">
+        <item quantity="one">%1$d Element im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.</item>
+        <item quantity="other">Alle %1$d Elemente im Papierkorb endgültig löschen? Das lässt sich nicht rückgängig machen.</item>
+    </plurals>
     <string name="cloud_edit_move_to">Verschieben nach</string>
     <string name="cloud_edit_copy_to">Kopieren nach</string>
     <string name="cloud_edit_move_here">Hierher verschieben</string>

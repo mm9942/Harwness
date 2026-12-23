@@ -1,7 +1,7 @@
 //! Bounded reading of the turns that may be a source of the daily look back or
-//! of a preference that was not consumed yet. Only the canonical conversation
-//! is opened. A turn is returned only if the caller names its message, because
-//! the transcript does not tell which turns may teach.
+//! of a preference that was not consumed yet. One read opens one conversation.
+//! A turn is returned only if the caller names its message, because the
+//! transcript does not tell which turns may teach.
 
 use std::{
     collections::HashSet,
@@ -24,7 +24,7 @@ const MARKER: &str = "personal_uia_submit_complete";
 const EPISODE_GAP: SignedDuration = SignedDuration::from_hours(2);
 const EPISODE_TURNS: usize = 16;
 
-/// One completed pair of the canonical conversation. No `Debug`, because both
+/// One completed pair of one conversation. No `Debug`, because both
 /// texts are private.
 pub(crate) struct MarkedTurn {
     pub(crate) user: ItemId,
@@ -156,49 +156,62 @@ fn scan(
     Ok(turns)
 }
 
+/// Read the wanted pairs of one session of the instance, oldest first.
+pub(super) fn read_pairs(
+    dir: &File,
+    instance_dir: &Path,
+    session: &SessionId,
+    wanted: &HashSet<ItemId>,
+) -> Result<Vec<MarkedTurn>, HostError> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = instance_dir.join("transcripts");
+    let pinned = open_dir_at(dir.as_fd(), Path::new("transcripts"))?.metadata()?;
+    let same_directory = || -> Result<(), HostError> {
+        let actual = open_private(&path)?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino()) {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    };
+    same_directory()?;
+    let store = TranscriptStore::new(&path);
+    let turns = match store.snapshot_reader(session, MAX_TRANSCRIPT_BYTES) {
+        Ok(mut snapshot) => {
+            let turns = scan(session, snapshot.by_ref(), wanted)?;
+            if !store.confirm_snapshot_durable(session, &snapshot)? {
+                // An append during the read. The next pass sees all of it.
+                return Err(HostError::Busy(
+                    "Personal UIA conversation is changing".into(),
+                ));
+            }
+            turns
+        }
+        Err(SessionStoreError::NotFound { .. })
+            if harw_session_store::head(&store, session)?.next_sequence == 0 =>
+        {
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    same_directory()?;
+    Ok(turns)
+}
+
 impl Target {
-    /// Read the wanted pairs of the canonical conversation, oldest first. No
-    /// other conversation can be named. The caller holds the instance and has
-    /// checked that this conversation may be remembered.
+    /// Read the wanted pairs of one conversation, None for the main one. The
+    /// caller holds the instance and has checked that this conversation may be
+    /// remembered. An unlisted one and one of a project are not found.
     pub(crate) fn read_marked_turns(
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
+        thread: Option<&AssistantThreadId>,
         wanted: &HashSet<ItemId>,
     ) -> Result<Vec<MarkedTurn>, HostError> {
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
-        let path = self.instance_dir().join("transcripts");
-        let pinned = open_dir_at(dir.as_fd(), Path::new("transcripts"))?.metadata()?;
-        let same_directory = || -> Result<(), HostError> {
-            let actual = open_private(&path)?.metadata()?;
-            if (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino()) {
-                return Err(HostError::Revoked);
-            }
-            Ok(())
-        };
-        same_directory()?;
-        let store = TranscriptStore::new(&path);
-        let session = &record.canonical_session;
-        let turns = match store.snapshot_reader(session, MAX_TRANSCRIPT_BYTES) {
-            Ok(mut snapshot) => {
-                let turns = scan(session, snapshot.by_ref(), wanted)?;
-                if !store.confirm_snapshot_durable(session, &snapshot)? {
-                    // An append during the read. The next pass sees all of it.
-                    return Err(HostError::Busy("Personal UIA conversation is changing".into()));
-                }
-                turns
-            }
-            Err(SessionStoreError::NotFound { .. })
-                if harw_session_store::head(&store, session)?.next_sequence == 0 =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error.into()),
-        };
-        same_directory()?;
-        Ok(turns)
+        let session = session_of(dir, record, thread)?;
+        read_pairs(dir, &self.instance_dir(), &session, wanted)
     }
 
     /// Consecutive turns of one episode, by the times of the turns in order.

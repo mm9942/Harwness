@@ -1,26 +1,52 @@
-//! Proof that the named message stands in the canonical conversation.
+//! Proof that the named message stands in the conversation it names.
+
+use std::fs::File;
 
 use harw_protocol::items::{ContentPart, TurnItem};
-use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
+use harw_session_host::{
+    HostError,
+    uia_catalog::{PersonalUiaRecord, ThreadKey},
+};
 use harw_session_store::{RecordKind, SessionStoreError, TranscriptRecord, TranscriptStore};
-use harw_types::{ContentDigest, SessionId};
+use harw_types::{ContentDigest, SessionId, ThreadId};
 
-use super::MessageSource;
-use crate::{personal_uia_grant::Target, personal_uia_provision::open_private};
+use super::{MessageSource, named};
+use crate::{
+    personal_uia_grant::Target, personal_uia_provision::open_private, personal_uia_threads,
+};
 
 /// The limit of the transcript writer, which stops growth beyond it.
 const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Require exactly one durable owner message with this ID and text.
+/// The session of a conversation that may start work, None for the main one. A
+/// named one must be listed and open, and one of a project is never found.
+pub(crate) fn starting_session(
+    directory: &File,
+    record: &PersonalUiaRecord,
+    thread: Option<&str>,
+) -> Result<SessionId, HostError> {
+    let Some(id) = thread else {
+        return Ok(record.canonical_session.clone());
+    };
+    let thread = ThreadId::from_str(named(id).ok_or(HostError::NotFound)?.as_str());
+    personal_uia_threads::find(directory, &record.instance, &thread)?
+        .filter(|found| !found.archived)
+        .ok_or(HostError::NotFound)?;
+    Ok(ThreadKey::of(record, &thread)?.session())
+}
+
+/// Require exactly one durable owner message with this ID and text in its own
+/// conversation.
 pub(super) fn verify(
     target: &Target,
+    directory: &File,
     record: &PersonalUiaRecord,
     source: &MessageSource,
 ) -> Result<(), HostError> {
+    let session = &starting_session(directory, record, source.thread.as_deref())?;
     let root = target.instance_dir().join("transcripts");
     let _private = open_private(&root)?;
     let store = TranscriptStore::new(&root);
-    let session = &record.canonical_session;
     let mut snapshot = match store.snapshot_reader(session, MAX_TRANSCRIPT_BYTES) {
         Ok(snapshot) => snapshot,
         Err(SessionStoreError::NotFound { .. }) => return Err(HostError::NotFound),

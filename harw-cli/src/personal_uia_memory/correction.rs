@@ -232,6 +232,13 @@ pub(super) fn review_json(
                 directory,
                 &record.canonical_session,
             )?;
+            if !crate::personal_uia_persona::learning::may_learn_from(
+                directory,
+                None,
+                &source.user_message,
+            ) {
+                return Err(HostError::Revoked);
+            }
             let transcripts = TranscriptStore::new(&target.instance_dir().join("transcripts"));
             let receipt = read_persistent_uia_completed_receipt(
                 catalog,

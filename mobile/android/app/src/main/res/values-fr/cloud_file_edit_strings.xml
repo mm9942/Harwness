@@ -73,6 +73,13 @@
     <string name="cloud_edit_restore_as">Il y a déjà quelque chose à l’ancien emplacement de %1$s. Le restaurer sous le nom %2$s ?</string>
     <string name="cloud_edit_purge">Supprimer définitivement</string>
     <string name="cloud_edit_purge_body">Supprimer définitivement %1$s ? Cette action est irréversible.</string>
+    <string name="cloud_edit_empty_trash">Vider la corbeille</string>
+    <string name="cloud_edit_empty_trash_done">La corbeille a été vidée.</string>
+    <string name="cloud_edit_empty_trash_unsupported">Cet appareil ne peut pas encore vider sa corbeille. Il lui faut une version plus récente de harw.</string>
+    <plurals name="cloud_edit_empty_trash_body">
+        <item quantity="one">Supprimer définitivement %1$d élément de la corbeille ? Cette action est irréversible.</item>
+        <item quantity="other">Supprimer définitivement les %1$d éléments de la corbeille ? Cette action est irréversible.</item>
+    </plurals>
     <string name="cloud_edit_move_to">Déplacer vers</string>
     <string name="cloud_edit_copy_to">Copier vers</string>
     <string name="cloud_edit_move_here">Déplacer ici</string>

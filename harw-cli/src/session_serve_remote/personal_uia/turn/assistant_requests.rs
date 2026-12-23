@@ -1,5 +1,6 @@
-//! Answers of other own assistants to earlier requests of this one. They are
-//! untrusted evidence in a data section.
+//! Answers of other own assistants to earlier requests of this one, and what
+//! they did for it because the owner asked. They are untrusted evidence in a
+//! data section.
 
 use std::sync::Arc;
 

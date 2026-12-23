@@ -7,7 +7,8 @@
 //!
 //! [`submit_contribution`] admits the work, [`launch`] starts its detached
 //! worker. The worker holds no lock while it waits for the owner budget or for
-//! the model, and it never repeats a call.
+//! the model, and it never repeats a call. Accepted work that has not begun
+//! outlives a restart of the gateway, see `groups::resume`.
 
 use std::{
     cell::Cell,
@@ -30,9 +31,9 @@ use harw_job_store::StoreError;
 use harw_plan::FilePlanStore;
 use harw_plan_bridge::team_contribution::{
     ApprovedArtifactReader, ArtifactRead, ContributionReceipt, ContributionRequest,
-    ContributionResult, ContributionSpec, ContributionStatus, StartedWork, TeamAuthority,
-    TeamContributionRow, TeamContributionStore, TeamError, TeamLimit, TeamResult, WorkReport,
-    check_result,
+    ContributionResult, ContributionSpec, ContributionStatus, INCIDENT_TEAM, StartedWork,
+    TeamAuthority, TeamContributionRow, TeamContributionStore, TeamError, TeamLimit, TeamResult,
+    WorkReport, check_result,
 };
 use harw_protocol::uia::{
     AssistantCheckOutcome, AssistantContributionCheck, AssistantContributionKind, AssistantScope,
@@ -77,7 +78,7 @@ pub(crate) struct Submission<'a, A> {
     pub(super) authority: &'a A,
     pub(super) storage: &'a TeamStorage,
     pub(super) open: &'a dyn Fn() -> bool,
-    /// Limits of the team with the ledger's name, if there is one.
+    /// What the ledger can still use of the limits of its team, if it has one.
     pub(super) limit: Option<TeamLimit>,
 }
 
@@ -174,11 +175,6 @@ pub(super) fn prompt(
     evidence: &EvidenceDirectory<'_>,
 ) -> TeamResult<Prompt> {
     let spec = request.work.as_deref().ok_or(TeamError::Denied)?;
-    let role = match spec.kind {
-        AssistantContributionKind::Analysis => ANALYSIS,
-        AssistantContributionKind::Review => REVIEW,
-        AssistantContributionKind::VerifyArtifact => return Err(TeamError::Denied),
-    };
     let artifacts = request
         .artifacts()
         .map(|artifact| {
@@ -187,6 +183,24 @@ pub(super) fn prompt(
             Ok(json!({"digest": artifact.digest, "text": text}))
         })
         .collect::<TeamResult<Vec<_>>>()?;
+    compose(spec, &artifacts)
+}
+
+/// Whether the request with only this artifact leaves room for an answer.
+pub(super) fn leaves_room(request: &ContributionRequest, artifact: &str) -> bool {
+    let artifacts = [json!({"digest": ContentDigest::of(artifact.as_bytes()), "text": artifact})];
+    request
+        .work
+        .as_deref()
+        .is_some_and(|spec| compose(spec, &artifacts).is_ok())
+}
+
+fn compose(spec: &ContributionSpec, artifacts: &[serde_json::Value]) -> TeamResult<Prompt> {
+    let role = match spec.kind {
+        AssistantContributionKind::Analysis => ANALYSIS,
+        AssistantContributionKind::Review => REVIEW,
+        AssistantContributionKind::VerifyArtifact => return Err(TeamError::Denied),
+    };
     let criteria: Vec<_> = spec
         .criteria
         .iter()
@@ -453,6 +467,10 @@ impl Attempt {
             selection: (&self.request).into(),
             starting,
             receipt_only: false,
+            // Only the present permission decides, and no new work starts here.
+            asking: true,
+            // The approval of an incident review names the current epoch.
+            admitted: self.request.team_id != INCIDENT_TEAM,
         }
     }
 

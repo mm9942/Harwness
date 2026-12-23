@@ -15,7 +15,7 @@
 //! in the report.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map},
     fs::File,
     num::NonZeroU64,
     os::fd::AsFd as _,
@@ -30,13 +30,12 @@ use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
 use harw_protocol::uia::{
     AssistantBackgroundMode, AssistantCapability, AssistantInstanceKey, AssistantInstanceRef,
     AssistantIntentBody, AssistantIntentQuestion, AssistantNoticeKind, AssistantOwnerWorkReference,
-    AssistantWorkState,
+    AssistantThreadId, AssistantWorkState,
 };
 use harw_runtime::PersonalUiaComposer;
 use harw_session_host::{
-    AssistantInteractionCheck, HostError, PersonalUiaReceiptRequest, SessionHost,
+    AssistantInteractionCheck, HostError, SessionHost,
     membership::VerifiedUserMembership,
-    read_persistent_uia_completed_receipt,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantState,
 };
@@ -61,7 +60,9 @@ use crate::{
     personal_uia_intents::{self, Draft, Filed},
     personal_uia_lifecycle::hosted_here,
     personal_uia_memory::{Finding, keep_finding},
-    personal_uia_persona::learning::{may_remember, require_remembered},
+    personal_uia_persona::learning::{
+        MarkedTurn, completed_pair, kept_out, may_remember, may_teach, require_remembered,
+    },
     personal_uia_policy::{
         self, Bound, Budget, Decision, Demand, EffectivePolicy, Reservation, Usage, Want,
     },
@@ -112,6 +113,23 @@ const FOLLOW_UP: &str = "follow_up";
 const REMINDER: &str = "reminder";
 const RESEARCH: &str = "research";
 
+/// One message in its conversation, None for the main one. The same message ID
+/// can stand in two conversations.
+type Message<'a> = (Option<&'a AssistantThreadId>, &'a ItemId);
+/// The same, kept beyond the ledger.
+type MessageKey = (Option<AssistantThreadId>, ItemId);
+
+fn message((thread, user): &MessageKey) -> Message<'_> {
+    (thread.as_ref(), user)
+}
+
+/// Conversations of a project have their own rules and never stand here.
+fn ordinary(thread: &Option<AssistantThreadId>) -> bool {
+    thread
+        .as_ref()
+        .is_none_or(|thread| thread.project_part().is_none())
+}
+
 /// The standing choice of the owner. It has no end date and is bound to
 /// neither a grant nor a configuration revision. If the device, its owner
 /// tier or the destination no longer fits, it waits.
@@ -127,6 +145,20 @@ struct Approval {
     at: Timestamp,
     /// Whether the topics allowed for contact may be sources too.
     topics: bool,
+    /// Whether the named conversations may be sources too. An older approval
+    /// did not name them, so it does not cover them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    threads: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Approval {
+    fn covers(&self, thread: Option<&AssistantThreadId>) -> bool {
+        thread.is_none() || self.threads
+    }
 }
 
 /// The completed pair of a noted message.
@@ -144,6 +176,9 @@ struct Done {
 struct Turn {
     source_instance: AssistantInstanceRef,
     config_revision: NonZeroU64,
+    /// The conversation of the message. None is the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<AssistantThreadId>,
     request: ItemId,
     user: ItemId,
     digest: ContentDigest,
@@ -165,20 +200,36 @@ struct Turn {
 }
 
 impl Turn {
-    fn reference(&self, done: &Done) -> AssistantOwnerWorkReference {
+    fn message(&self) -> Message<'_> {
+        (self.thread.as_ref(), &self.user)
+    }
+
+    fn key(&self) -> MessageKey {
+        (self.thread.clone(), self.user.clone())
+    }
+
+    fn reference(&self, assistant: &ItemId) -> AssistantOwnerWorkReference {
         AssistantOwnerWorkReference {
             version: AssistantOwnerWorkReference::VERSION,
             instance: self.source_instance.clone(),
             config_revision: self.config_revision,
             client_request_id: self.request.clone(),
             user_message: self.user.clone(),
-            assistant_message: done.assistant.clone(),
+            assistant_message: assistant.clone(),
             text_digest: self.digest,
         }
     }
 
+    /// The position in its own conversation. Positions of two conversations
+    /// say nothing about each other.
     fn sequence(&self) -> Option<u64> {
         self.done.as_ref().map(|done| done.sequence)
+    }
+
+    /// Each conversation by itself, the main one first.
+    fn order(&self) -> (Option<&str>, Option<u64>) {
+        let thread = self.thread.as_ref().map(AssistantThreadId::as_str);
+        (thread, self.sequence())
     }
 }
 
@@ -186,6 +237,9 @@ impl Turn {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Episode {
+    /// All turns are from one conversation. None is the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<AssistantThreadId>,
     first: ItemId,
     last: ItemId,
     first_sequence: u64,
@@ -267,6 +321,9 @@ struct Run {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Ref {
     Turn {
+        /// None is the main conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<AssistantThreadId>,
         user: ItemId,
         at: Timestamp,
         witness: ContentDigest,
@@ -329,12 +386,13 @@ struct Report {
 #[serde(default, deny_unknown_fields)]
 struct Ledger {
     revision: u64,
-    /// The conversation of all rows.
+    /// The main conversation of the assistant that all rows belong to.
     session: Option<SessionId>,
     /// None means off.
     approval: Option<Approval>,
     turns: Vec<Turn>,
-    /// The next position of the conversation that was not looked at yet.
+    /// The next position of the main conversation that was not looked at yet.
+    /// Turns of the others leave the list one by one instead.
     through: u64,
     /// Verified results that were looked at, oldest first.
     works: Vec<ContentDigest>,
@@ -359,10 +417,12 @@ impl Journal for Ledger {
         self.turns.len() <= MAX_TURNS
             && self.works.len() <= MAX_WORKS
             && self.episodes.len() <= MAX_EPISODES
-            && self
-                .turns
-                .iter()
-                .all(|turn| users.insert(&turn.user) && turn.slot.as_deref().is_none_or(name))
+            && self.turns.iter().all(|turn| {
+                users.insert(turn.message())
+                    && ordinary(&turn.thread)
+                    && turn.slot.as_deref().is_none_or(name)
+            })
+            && self.episodes.iter().all(|row| ordinary(&row.thread))
             && self
                 .approval
                 .as_ref()
@@ -376,10 +436,21 @@ impl Journal for Ledger {
 }
 
 impl Report {
+    /// Every message that the report rests on.
+    fn messages(&self) -> impl Iterator<Item = Message<'_>> {
+        self.sources
+            .iter()
+            .chain(self.candidates.iter().flat_map(|row| &row.sources))
+            .filter_map(Ref::message)
+    }
+
     fn valid(&self) -> bool {
         let within = |text: &str, limit: usize| !text.trim().is_empty() && text.len() <= limit;
         self.candidates.len() <= MAX_CANDIDATES
             && self.sources.len() <= MAX_SOURCES
+            && self
+                .messages()
+                .all(|(thread, _)| thread.is_none_or(|thread| thread.project_part().is_none()))
             && self
                 .summary
                 .as_deref()
@@ -418,13 +489,13 @@ impl Ledger {
         self.session = Some(session.clone());
     }
 
-    fn position(&self, user: &ItemId) -> Option<usize> {
-        self.turns.iter().position(|turn| &turn.user == user)
+    fn position(&self, message: Message<'_>) -> Option<usize> {
+        self.turns.iter().position(|turn| turn.message() == message)
     }
 
     /// Add or complete one row. A full list first gives up the oldest source.
     fn put(&mut self, turn: Turn) {
-        if let Some(index) = self.position(&turn.user) {
+        if let Some(index) = self.position(turn.message()) {
             let known = &mut self.turns[index];
             known.reflect |= turn.reflect;
             known.done = turn.done.or_else(|| known.done.take());
@@ -458,28 +529,28 @@ impl Ledger {
         }
     }
 
-    fn lose(&mut self, user: &ItemId) {
-        if let Some(index) = self.position(user) {
+    fn lose(&mut self, message: Message<'_>) {
+        if let Some(index) = self.position(message) {
             self.remove(index);
         }
     }
 
     /// Whether settling this row makes its setting complete again.
-    fn closes_gap(&self, user: &ItemId) -> bool {
-        self.position(user).is_some_and(|index| {
+    fn closes_gap(&self, message: Message<'_>) -> bool {
+        self.position(message).is_some_and(|index| {
             let turn = &self.turns[index];
             turn.opened_gap
                 && !self
                     .turns
                     .iter()
-                    .any(|other| other.user != turn.user && other.slot == turn.slot)
+                    .any(|other| other.message() != turn.message() && other.slot == turn.slot)
         })
     }
 
     /// The preference is consumed. An open gap passes to the next message
     /// that still waits for the same setting.
-    fn settle(&mut self, user: &ItemId) {
-        let Some(index) = self.position(user) else {
+    fn settle(&mut self, message: Message<'_>) {
+        let Some(index) = self.position(message) else {
             return;
         };
         let turn = &mut self.turns[index];
@@ -497,13 +568,13 @@ impl Ledger {
     }
 
     /// Record a pair that was found later. A look back that already passed it
-    /// does not go back.
-    fn complete(&mut self, user: &ItemId, done: Done) {
-        let Some(index) = self.position(user) else {
+    /// in the main conversation does not go back.
+    fn complete(&mut self, message: Message<'_>, done: Done) {
+        let Some(index) = self.position(message) else {
             return;
         };
         let turn = &mut self.turns[index];
-        if turn.reflect && done.sequence < self.through {
+        if turn.reflect && turn.thread.is_none() && done.sequence < self.through {
             turn.reflect = false;
             self.left_out = self.left_out.saturating_add(1);
         }
@@ -514,7 +585,7 @@ impl Ledger {
     }
 
     /// Rows whose outcome nobody recorded, the longest untried ones first.
-    fn unsettled(&self, now: Timestamp) -> Vec<ItemId> {
+    fn unsettled(&self, now: Timestamp) -> Vec<MessageKey> {
         let passed =
             |at: Timestamp, wait: SignedDuration| at > now || now.duration_since(at) >= wait;
         let mut rows: Vec<&Turn> = self
@@ -527,22 +598,63 @@ impl Ledger {
             })
             .collect();
         rows.sort_by_key(|turn| turn.tried_at);
-        rows.into_iter()
-            .take(MAX_HEALED)
-            .map(|turn| turn.user.clone())
-            .collect()
+        rows.into_iter().take(MAX_HEALED).map(Turn::key).collect()
     }
 
-    /// Completed turns after the cursor, oldest first.
+    /// Completed turns that were not looked at, conversation by conversation
+    /// and each oldest first.
     fn fresh(&self) -> Vec<Turn> {
+        let new = |turn: &Turn, at: u64| turn.thread.is_some() || at >= self.through;
         let mut rows: Vec<Turn> = self
             .turns
             .iter()
-            .filter(|turn| turn.reflect && turn.sequence().is_some_and(|at| at >= self.through))
+            .filter(|turn| turn.reflect && turn.sequence().is_some_and(|at| new(turn, at)))
             .cloned()
             .collect();
-        rows.sort_by_key(Turn::sequence);
+        rows.sort_by(|a, b| a.order().cmp(&b.order()));
         rows
+    }
+
+    /// Every message that something stored here rests on.
+    fn messages(&self) -> impl Iterator<Item = Message<'_>> {
+        let episodes = self.episodes.iter().flat_map(|row| {
+            let thread = row.thread.as_ref();
+            [(thread, &row.first), (thread, &row.last)]
+        });
+        self.turns
+            .iter()
+            .map(Turn::message)
+            .chain(episodes)
+            .chain(self.report.iter().flat_map(Report::messages))
+    }
+
+    /// Drop everything that rests on one of these messages and nothing else. A
+    /// report that cites one goes as a whole.
+    fn exclude(&mut self, out: impl Fn(Message<'_>) -> bool) {
+        while let Some(index) = self.turns.iter().position(|turn| out(turn.message())) {
+            self.remove(index);
+        }
+        self.episodes.retain(|row| {
+            let thread = row.thread.as_ref();
+            !out((thread, &row.first)) && !out((thread, &row.last))
+        });
+        if self
+            .report
+            .as_ref()
+            .is_some_and(|report| report.messages().any(&out))
+        {
+            self.report = None;
+            self.interrupt();
+        }
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(run) = &mut self.run
+            && run.stage != Stage::Done
+        {
+            run.stage = Stage::Done;
+            run.outcome = Some(Outcome::Interrupted);
+        }
     }
 
     fn holds_memory(&self) -> bool {
@@ -560,12 +672,7 @@ impl Ledger {
         self.turns.retain(|turn| turn.slot.is_some());
         self.episodes.clear();
         self.report = None;
-        if let Some(run) = &mut self.run
-            && run.stage != Stage::Done
-        {
-            run.stage = Stage::Done;
-            run.outcome = Some(Outcome::Interrupted);
-        }
+        self.interrupt();
     }
 
     fn withdraw(&mut self) {
@@ -621,7 +728,8 @@ impl Ledger {
         }
     }
 
-    /// Take a valid answer. Only here does the cursor move.
+    /// Take a valid answer. Only here does the cursor move and do the turns of
+    /// the named conversations end.
     fn accept(
         &mut self,
         job: &WorkId,
@@ -648,7 +756,14 @@ impl Ledger {
         self.through = self.through.max(read.through);
         let mut passed = 0_u64;
         for turn in &mut self.turns {
-            if turn.reflect && turn.sequence().is_some_and(|at| at < self.through) {
+            let looked_at = match turn.thread {
+                None => turn.sequence().is_some_and(|at| at < self.through),
+                Some(_) => read
+                    .finished
+                    .iter()
+                    .any(|key| message(key) == turn.message()),
+            };
+            if turn.reflect && looked_at {
                 turn.reflect = false;
                 passed = passed.saturating_add(1);
             }
@@ -696,8 +811,11 @@ impl Ledger {
 
 /// What a valid answer consumed.
 struct Read {
-    /// The next position after every turn that was considered.
+    /// The next position after every turn of the main conversation that was
+    /// considered.
     through: u64,
+    /// The turns of the named conversations that were considered.
+    finished: Vec<MessageKey>,
     /// Turns that were part of the request.
     turns: u64,
     works: Vec<ContentDigest>,
@@ -768,12 +886,39 @@ impl Target {
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
-        directive: bool,
+        (thread, directive): (Option<&AssistantThreadId>, bool),
     ) -> Result<bool, HostError> {
         Ok(directive
             || storage::read::<Ledger>(dir, &record.instance)?
                 .approval
-                .is_some())
+                .is_some_and(|approval| approval.covers(thread)))
+    }
+
+    /// Whether anything of a named conversation is stored here.
+    pub(crate) fn holds_conversation_turns(
+        dir: &File,
+        record: &PersonalUiaRecord,
+        thread: &AssistantThreadId,
+    ) -> Result<bool, HostError> {
+        Ok(storage::read::<Ledger>(dir, &record.instance)?
+            .messages()
+            .any(|(known, _)| known == Some(thread)))
+    }
+
+    /// The owner excluded a named conversation. The others keep everything. The
+    /// caller holds the persona lock, so this must stay the inner one.
+    pub(crate) fn forget_conversation_turns(
+        dir: &File,
+        record: &PersonalUiaRecord,
+        thread: &AssistantThreadId,
+    ) -> Result<(), HostError> {
+        if !Self::holds_conversation_turns(dir, record, thread)? {
+            return Ok(());
+        }
+        let mut store = Transaction::<Ledger>::begin(dir, &record.instance)?;
+        store.data.exclude(|(known, _)| known == Some(thread));
+        store.data.advance()?;
+        store.save()
     }
 
     /// Note a message before it is sent.
@@ -782,7 +927,7 @@ impl Target {
         dir: &File,
         record: &PersonalUiaRecord,
         instance: &AssistantInstanceRef,
-        (request, user): (&ItemId, &ItemId),
+        (thread, request, user): (Option<&AssistantThreadId>, &ItemId, &ItemId),
         text_digest: ContentDigest,
         slot: Option<String>,
     ) -> Result<(), HostError> {
@@ -792,6 +937,7 @@ impl Target {
             Turn {
                 source_instance: instance.clone(),
                 config_revision: record.config_revision,
+                thread: thread.cloned(),
                 request: request.clone(),
                 user: user.clone(),
                 digest: text_digest,
@@ -813,7 +959,7 @@ impl Target {
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
-        source: &AssistantOwnerWorkReference,
+        (thread, source): (Option<&AssistantThreadId>, &AssistantOwnerWorkReference),
         slot: Option<String>,
         (sequence, witness): (u64, ContentDigest),
     ) -> Result<bool, HostError> {
@@ -823,6 +969,7 @@ impl Target {
             Turn {
                 source_instance: source.instance.clone(),
                 config_revision: source.config_revision,
+                thread: thread.cloned(),
                 request: source.client_request_id.clone(),
                 user: source.user_message.clone(),
                 digest: source.text_digest,
@@ -846,9 +993,9 @@ impl Target {
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
-        user: &ItemId,
+        message: Message<'_>,
     ) -> Result<(), HostError> {
-        change_turn(dir, record, user, |ledger| ledger.settle(user))
+        change_turn(dir, record, message, |ledger| ledger.settle(message))
     }
 
     /// This message made its setting incomplete and waits for room.
@@ -856,20 +1003,24 @@ impl Target {
         &self,
         dir: &File,
         record: &PersonalUiaRecord,
-        user: &ItemId,
+        message: Message<'_>,
     ) -> Result<(), HostError> {
-        change_turn(dir, record, user, |ledger| {
-            if let Some(index) = ledger.position(user) {
+        change_turn(dir, record, message, |ledger| {
+            if let Some(index) = ledger.position(message) {
                 ledger.turns[index].opened_gap = true;
             }
         })
     }
 }
 
-/// Only an approval makes a turn a source. An explicit preference is noted
+/// Only an approval of its conversation makes a turn a source. An explicit preference is noted
 /// without one, and then only to consume it.
 fn note_turn(dir: &File, record: &PersonalUiaRecord, mut turn: Turn) -> Result<bool, HostError> {
-    let wanted = |ledger: &Ledger| ledger.approval.is_some() || turn.slot.is_some();
+    let approved = |ledger: &Ledger| {
+        let approval = ledger.approval.as_ref();
+        approval.is_some_and(|approval| approval.covers(turn.thread.as_ref()))
+    };
+    let wanted = |ledger: &Ledger| approved(ledger) || turn.slot.is_some();
     if !wanted(&storage::read::<Ledger>(dir, &record.instance)?) {
         return Ok(false);
     }
@@ -878,7 +1029,8 @@ fn note_turn(dir: &File, record: &PersonalUiaRecord, mut turn: Turn) -> Result<b
         return Ok(false);
     }
     store.data.align(&record.canonical_session);
-    turn.reflect = store.data.approval.is_some();
+    let reflect = approved(&store.data);
+    turn.reflect = reflect;
     store.data.put(turn);
     store.data.advance()?;
     store.save()?;
@@ -888,11 +1040,11 @@ fn note_turn(dir: &File, record: &PersonalUiaRecord, mut turn: Turn) -> Result<b
 fn change_turn(
     dir: &File,
     record: &PersonalUiaRecord,
-    user: &ItemId,
+    message: Message<'_>,
     edit: impl FnOnce(&mut Ledger),
 ) -> Result<(), HostError> {
     if storage::read::<Ledger>(dir, &record.instance)?
-        .position(user)
+        .position(message)
         .is_none()
     {
         return Ok(());
@@ -981,6 +1133,8 @@ struct Footing {
     approval: Approval,
     grant: (NonZeroU64, Timestamp),
     topics: Vec<Authorization>,
+    /// Every message that is part of the request.
+    messages: Vec<MessageKey>,
     job: WorkId,
 }
 
@@ -998,6 +1152,7 @@ impl Footing {
                 || !reserved
                 || (grant.revision, grant.expires_at) != self.grant
                 || route.destination != self.approval.destination
+                || !teach(dir, record, self.messages.iter().map(message))
             {
                 return Err(HostError::Revoked);
             }
@@ -1042,8 +1197,10 @@ struct Gathered {
     fields: Vec<(&'static str, u16)>,
     topics: Vec<Authorization>,
     entries: Vec<Entry>,
-    /// Rows that the conversation does not confirm.
-    unknown: Vec<ItemId>,
+    /// Rows that their conversation does not confirm.
+    unknown: Vec<MessageKey>,
+    /// Whether a named conversation could not be read this time.
+    postponed: bool,
     /// Turns that did not fit.
     left_out: u64,
     read: Read,
@@ -1184,10 +1341,31 @@ impl Pass<'_> {
                 Ok(())
             })?;
         }
-        // An unread preference and the look back do not wait for each other.
+        let pruned = self.prune();
+        // An unread preference and the look back do not wait for each other. As
+        // long as it is unknown what is excluded, nothing is looked at.
         let healed = self.heal(Timestamp::now());
-        let looked = self.look(Timestamp::now());
+        let looked = pruned.and_then(|()| self.look(Timestamp::now()));
         looked.and(healed)
+    }
+
+    /// Drop what rests on a message or a named conversation that the owner
+    /// excluded since. An excluded main conversation ends everything, and the
+    /// two steps after this one see to that.
+    fn prune(&self) -> Result<(), HostError> {
+        let dir: &File = &self.source.directory;
+        if !may_remember(dir, &self.record.canonical_session) {
+            return Ok(());
+        }
+        let ledger = self.read()?;
+        let out = kept_out(dir, self.record, ledger.messages())?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.change(|ledger| {
+            ledger.exclude(|(thread, user)| out.contains(&(thread.cloned(), user.clone())));
+            Ok(())
+        })
     }
 
     /// Finish what a stop between a reply and its receipt left open. This does
@@ -1202,29 +1380,30 @@ impl Pass<'_> {
             Ok(ledger
                 .turns
                 .iter_mut()
-                .filter(|turn| due.contains(&turn.user))
+                .filter(|turn| due.iter().any(|key| message(key) == turn.message()))
                 .map(|turn| {
                     turn.tried_at = Some(now);
                     turn.clone()
                 })
                 .collect::<Vec<Turn>>())
         })?;
-        let wanted: HashSet<ItemId> = due.into_iter().collect();
-        let lose = |user: &ItemId| {
+        let lose = |row: &Turn| {
             self.change(|ledger| {
-                ledger.lose(user);
+                ledger.lose(row.message());
                 Ok(())
             })
         };
         let mut devices: HashMap<DeviceId, Option<Mounted>> = HashMap::new();
-        let mut found = None;
+        // The wanted pairs of each conversation that was read.
+        let mut found: HashMap<Option<&AssistantThreadId>, Vec<MarkedTurn>> = HashMap::new();
         for row in &rows {
+            let thread = row.thread.as_ref();
             if !self.live() {
                 return Err(HostError::Revoked);
             }
             // Its receipt can no longer be verified.
             if row.config_revision != self.record.config_revision {
-                lose(&row.user)?;
+                lose(row)?;
                 continue;
             }
             let old = now.duration_since(row.noted_at) >= GIVE_UP;
@@ -1233,37 +1412,60 @@ impl Pass<'_> {
                 .or_insert_with(|| self.open(&row.device).ok());
             let Some(mounted) = mounted else {
                 if old {
-                    lose(&row.user)?;
+                    lose(row)?;
                 }
                 continue;
             };
-            if found.is_none() {
+            if let hash_map::Entry::Vacant(place) = found.entry(thread) {
+                let wanted: HashSet<ItemId> = rows
+                    .iter()
+                    .filter(|other| other.thread == row.thread)
+                    .map(|other| other.user.clone())
+                    .collect();
                 let turns = mounted.enter(|dir, _, record, _| {
                     if !may_remember(dir, &record.canonical_session) {
                         return Ok(None);
                     }
                     mounted
                         .target
-                        .read_marked_turns(dir, record, &wanted)
+                        .read_marked_turns(dir, record, thread, &wanted)
                         .map(Some)
                 });
                 match turns {
                     // An excluded conversation teaches nothing.
                     Ok(None) => {
                         return self.change(|ledger| {
-                            rows.iter().for_each(|row| ledger.lose(&row.user));
+                            rows.iter().for_each(|row| ledger.lose(row.message()));
                             Ok(())
                         });
                     }
-                    Ok(turns) => found = turns,
+                    Ok(Some(turns)) => {
+                        place.insert(turns);
+                    }
                     Err(error) if gone(&error) => continue,
+                    // One named conversation does not hold up the others. One
+                    // that stays unreadable does not keep its rows forever.
+                    Err(error) if thread.is_some() => {
+                        if old && !matches!(error, HostError::Busy(_)) {
+                            lose(row)?;
+                        }
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            let turn = found.iter().flatten().find(|turn| turn.user == row.user);
+            // An excluded message waits for the next pass, which drops it.
+            if !may_teach(&self.source.directory, self.record, thread, &row.user) {
+                continue;
+            }
+            let turn = found
+                .get(&thread)
+                .into_iter()
+                .flatten()
+                .find(|turn| turn.user == row.user);
             let Some(turn) = turn else {
                 if old {
-                    lose(&row.user)?;
+                    lose(row)?;
                 }
                 continue;
             };
@@ -1272,7 +1474,7 @@ impl Pass<'_> {
                     done.assistant == turn.assistant && done.sequence == turn.sequence
                 });
             if !same {
-                lose(&row.user)?;
+                lose(row)?;
                 continue;
             }
             let done = match &row.done {
@@ -1280,14 +1482,14 @@ impl Pass<'_> {
                 None => match self.verify(mounted, row, &turn.assistant) {
                     Ok(done) => {
                         self.change(|ledger| {
-                            ledger.complete(&row.user, done.clone());
+                            ledger.complete(row.message(), done.clone());
                             Ok(())
                         })?;
                         done
                     }
                     Err(_) => {
                         if old {
-                            lose(&row.user)?;
+                            lose(row)?;
                         }
                         continue;
                     }
@@ -1296,19 +1498,21 @@ impl Pass<'_> {
             if row.slot.is_none() {
                 continue;
             }
-            let closes = self.read()?.closes_gap(&row.user);
-            let source = row.reference(&done);
-            match mounted
-                .target
-                .replay_directive(&self.source.home, &source, &turn.asked, closes)
-            {
+            let closes = self.read()?.closes_gap(row.message());
+            let source = row.reference(&done.assistant);
+            match mounted.target.replay_directive(
+                &self.source.home,
+                (thread, &source),
+                &turn.asked,
+                closes,
+            ) {
                 Ok(true) => self.change(|ledger| {
-                    ledger.settle(&row.user);
+                    ledger.settle(row.message());
                     Ok(())
                 })?,
                 // It waits for room or for another writer.
                 Ok(false) | Err(HostError::Busy(_)) => {}
-                Err(_) if old => lose(&row.user)?,
+                Err(_) if old => lose(row)?,
                 Err(_) => {}
             }
         }
@@ -1317,17 +1521,12 @@ impl Pass<'_> {
 
     fn verify(&self, mounted: &Mounted, row: &Turn, assistant: &ItemId) -> Result<Done, HostError> {
         mounted.enter(|_, catalog, record, _| {
-            let receipt = read_persistent_uia_completed_receipt(
-                catalog,
-                record,
-                &TranscriptStore::new(&mounted.target.instance_dir().join("transcripts")),
+            let receipt = completed_pair(
+                (catalog, record),
+                &mounted.target.instance_dir(),
                 mounted.target.member(),
-                PersonalUiaReceiptRequest {
-                    client_request_id: &row.request,
-                    user_message: &row.user,
-                    assistant_message: assistant,
-                    text_digest: row.digest,
-                },
+                row.thread.as_ref(),
+                &row.reference(assistant),
             )?;
             Ok(Done {
                 assistant: assistant.clone(),
@@ -1502,11 +1701,19 @@ impl Pass<'_> {
         if !gathered.unknown.is_empty() {
             // The next pass starts again without these rows.
             return self.change(|ledger| {
-                gathered.unknown.iter().for_each(|user| ledger.lose(user));
+                gathered
+                    .unknown
+                    .iter()
+                    .for_each(|key| ledger.lose(message(key)));
                 Ok(())
             });
         }
         if gathered.entries.len() == gathered.topics.len() {
+            // What could not be read now is no known state. A later pass tries
+            // it again.
+            if gathered.postponed {
+                return Ok(());
+            }
             // No result could be verified. Wait for something new.
             return self.change(|ledger| {
                 ledger.last_state = Some(state);
@@ -1597,6 +1804,11 @@ impl Pass<'_> {
             approval: approval.clone(),
             grant,
             topics,
+            messages: entries
+                .iter()
+                .filter_map(|entry| entry.reference.message())
+                .map(|(thread, user)| (thread.cloned(), user.clone()))
+                .collect(),
             job: id.clone(),
         };
         let current: Arc<dyn Fn() -> bool + Send + Sync> = {
@@ -1801,6 +2013,17 @@ impl Pass<'_> {
                 return Ok(Err(Dropped::SourceGone));
             }
         }
+        // What waits afterwards belongs to one conversation or to none.
+        let mut threads = proposal
+            .sources
+            .iter()
+            .filter_map(Ref::message)
+            .map(|(thread, _)| thread);
+        if let Some(first) = threads.next()
+            && threads.any(|thread| thread != first)
+        {
+            return Ok(Err(Dropped::Unsupported));
+        }
         let topics: Vec<Topic> = proposal.sources.iter().filter_map(Ref::topic).collect();
         match (proposal.kind.as_str(), proposal.field.as_deref()) {
             (NOTE, Some(field)) => {
@@ -1811,7 +2034,12 @@ impl Pass<'_> {
                 let (mut turns, mut works) = (Vec::new(), Vec::new());
                 for source in &proposal.sources {
                     match source {
-                        Ref::Turn { user, witness, .. } => turns.push((user.clone(), *witness)),
+                        Ref::Turn {
+                            thread,
+                            user,
+                            witness,
+                            ..
+                        } => turns.push((thread.clone(), user.clone(), *witness)),
                         Ref::Work { work, receipt, .. } => works.push((work.clone(), *receipt)),
                         Ref::Topic { .. } => {}
                     }
@@ -1870,6 +2098,10 @@ impl Pass<'_> {
                         epoch,
                         text: &proposal.text,
                         sources: &sources,
+                        teaches: &|| {
+                            let messages = proposal.sources.iter().filter_map(Ref::message);
+                            teach(directory, record, messages)
+                        },
                     })
                 });
                 match kept {
@@ -1995,6 +2227,10 @@ impl Pass<'_> {
         };
         let target = &mounted.target;
         let written = mounted.authorized(approval, |dir, _, record, epoch| {
+            // The next pass drops a report of an excluded message.
+            if !teach(dir, record, report.messages()) {
+                return Err(HostError::Revoked);
+            }
             require_local_writer(target)?;
             let grant = target.current_send_grant()?;
             target.with_current_work_grant(epoch, grant.revision, grant.expires_at, || {
@@ -2070,10 +2306,27 @@ fn close_budget(budget: Option<Reservation>, sent: bool, started: Instant, token
     }
 }
 
-/// Names exactly the turns and results that would be a reason for a run.
+/// Whether all of these messages may still teach.
+fn teach<'a>(
+    dir: &File,
+    record: &PersonalUiaRecord,
+    messages: impl IntoIterator<Item = Message<'a>>,
+) -> bool {
+    kept_out(dir, record, messages).is_ok_and(|out| out.is_empty())
+}
+
+/// Names exactly the turns and results that would be a reason for a run. The
+/// conversation is part of it only if one of them is a named one.
 fn source_state(turns: &[Turn], works: &[Finished]) -> Result<ContentDigest, HostError> {
-    let turns: Vec<_> = turns.iter().map(|turn| (&turn.user, turn.digest)).collect();
     let works: Vec<_> = works.iter().map(|row| row.key).collect();
+    if turns.iter().any(|turn| turn.thread.is_some()) {
+        let turns: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.message(), turn.digest))
+            .collect();
+        return digest(&("harw.personal-uia.look-back/v2", turns, works));
+    }
+    let turns: Vec<_> = turns.iter().map(|turn| (&turn.user, turn.digest)).collect();
     digest(&("harw.personal-uia.look-back/v1", turns, works))
 }
 
@@ -2097,6 +2350,13 @@ fn open_topics<'a>(
 }
 
 impl Ref {
+    fn message(&self) -> Option<Message<'_>> {
+        match self {
+            Self::Turn { thread, user, .. } => Some((thread.as_ref(), user)),
+            Self::Work { .. } | Self::Topic { .. } => None,
+        }
+    }
+
     fn topic(&self) -> Option<Topic> {
         match self {
             Self::Topic { space, fact, .. } => Some(Topic {
@@ -2111,13 +2371,19 @@ impl Ref {
 /// What the owner would decide about this proposal. None stays only in the
 /// report. The answer has no field for a time or an address, so a reminder
 /// and a research always ask for it. A remembered topic would lose its scope
-/// and its origin here.
+/// and its origin here. A named conversation too, because what waits here is
+/// always decided in the main one.
 fn draft(proposal: &Proposal, zone: &str) -> Option<Draft> {
-    if proposal
-        .sources
-        .iter()
-        .any(|source| matches!(source, Ref::Topic { .. }))
-    {
+    if proposal.sources.iter().any(|source| {
+        matches!(
+            source,
+            Ref::Topic { .. }
+                | Ref::Turn {
+                    thread: Some(_),
+                    ..
+                }
+        )
+    }) {
         return None;
     }
     let text = proposal.text.clone();
@@ -2151,14 +2417,15 @@ fn draft(proposal: &Proposal, zone: &str) -> Option<Draft> {
     })
 }
 
-/// The first cited message of the owner with its digest. Without one the cited
-/// sources together name the proposal.
+/// The first cited message of the owner in the main conversation with its
+/// digest. Without one the cited sources together name the proposal.
 fn origin(
     key: &AssistantInstanceKey,
     proposal: &Proposal,
 ) -> Result<(ItemId, ContentDigest), HostError> {
     let message = proposal.sources.iter().find_map(|source| match source {
         Ref::Turn {
+            thread: None,
             user,
             digest: Some(digest),
             ..
@@ -2174,10 +2441,10 @@ fn origin(
 }
 
 /// Whether a cited source is still what the model read. A turn never changes,
-/// and the caller has checked that its conversation may be remembered.
+/// but the owner may have excluded it or its conversation since.
 fn stands(mounted: &Mounted, approval: &Approval, source: &Ref) -> Result<bool, HostError> {
     let found = mounted.authorized(approval, |dir, _, record, _| match source {
-        Ref::Turn { .. } => Ok(true),
+        Ref::Turn { thread, user, .. } => Ok(may_teach(dir, record, thread.as_ref(), user)),
         Ref::Work {
             trigger,
             work,
@@ -2295,34 +2562,21 @@ fn gather(
         ));
     }
 
-    let wanted = turns.iter().map(|turn| turn.user.clone()).collect();
-    let found = target.read_marked_turns(dir, record, &wanted)?;
+    let mut unknown = Vec::new();
+    let (turns, postponed) = confirmed(target, (dir, record), turns, &mut unknown)?;
     let mut room = entries
         .iter()
         .chain(dated.iter().map(|(_, entry)| entry))
         .fold(MAX_REQUEST_BYTES, |room, entry| {
             room.saturating_sub(weight(&entry.text))
         });
-    let mut unknown = Vec::new();
     let mut read_turns = Vec::new();
     let mut full = false;
     let mut left_out = 0;
-    for turn in turns.iter().rev() {
-        let pair = turn.done.as_ref().and_then(|done| {
-            found
-                .iter()
-                .find(|pair| {
-                    pair.user == turn.user
-                        && pair.digest == turn.digest
-                        && pair.assistant == done.assistant
-                        && pair.sequence == done.sequence
-                })
-                .map(|pair| (done, pair))
-        });
-        let Some((done, pair)) = pair else {
-            unknown.push(turn.user.clone());
-            continue;
-        };
+    for Confirmed {
+        turn, done, pair, ..
+    } in turns.iter().rev()
+    {
         let text = format!(
             "owner: {}\nassistant: {}",
             quoted(&pair.asked, ASKED_BYTES),
@@ -2335,13 +2589,14 @@ fn gather(
             continue;
         }
         room -= size;
-        read_turns.push((pair.recorded_at, turn, done.sequence));
+        read_turns.push((pair.recorded_at, *turn, done.sequence));
         dated.push((
             pair.recorded_at,
             Entry {
                 kind: "conversation",
                 text,
                 reference: Ref::Turn {
+                    thread: turn.thread.clone(),
                     user: turn.user.clone(),
                     at: pair.recorded_at,
                     witness: done.witness,
@@ -2355,7 +2610,8 @@ fn gather(
     read_turns.reverse();
     let through = turns
         .iter()
-        .filter_map(Turn::sequence)
+        .filter(|row| row.turn.thread.is_none())
+        .map(|row| row.done.sequence)
         .max()
         .map_or(0, |last| last.saturating_add(1));
     Ok(Gathered {
@@ -2364,9 +2620,15 @@ fn gather(
         topics,
         entries,
         unknown,
+        postponed,
         left_out,
         read: Read {
             through,
+            finished: turns
+                .iter()
+                .filter(|row| row.turn.thread.is_some())
+                .map(|row| row.turn.key())
+                .collect(),
             turns: read_turns.len() as u64,
             works: read_works,
             episodes: episodes(&read_turns)?,
@@ -2374,12 +2636,98 @@ fn gather(
     })
 }
 
+/// One turn that its conversation confirms.
+struct Confirmed<'a> {
+    /// Its time, but never before an earlier turn of the same conversation.
+    at: Timestamp,
+    turn: &'a Turn,
+    done: &'a Done,
+    pair: MarkedTurn,
+}
+
+/// Read the turns, which come conversation by conversation, each from its own
+/// one, and put them into the order of time. Within a conversation its own
+/// order stays, whatever the clock did. A named conversation that cannot be
+/// read now is left for a later pass, and its turns stay. The second value says
+/// whether there was one.
+fn confirmed<'a>(
+    target: &Target,
+    (dir, record): (&File, &PersonalUiaRecord),
+    turns: &'a [Turn],
+    unknown: &mut Vec<MessageKey>,
+) -> Result<(Vec<Confirmed<'a>>, bool), HostError> {
+    let mut rows: Vec<Confirmed<'a>> = Vec::new();
+    let mut postponed = false;
+    for part in turns.chunk_by(|a, b| a.thread == b.thread) {
+        let thread = part.first().and_then(|turn| turn.thread.as_ref());
+        let wanted = part.iter().map(|turn| turn.user.clone()).collect();
+        let mut found = match target.read_marked_turns(dir, record, thread, &wanted) {
+            Ok(found) => found,
+            Err(HostError::Busy(reason)) => return Err(HostError::Busy(reason)),
+            Err(_) if thread.is_some() => {
+                postponed = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut latest = Timestamp::MIN;
+        for turn in part {
+            let pair = turn.done.as_ref().and_then(|done| {
+                let index = found.iter().position(|pair| {
+                    pair.user == turn.user
+                        && pair.digest == turn.digest
+                        && pair.assistant == done.assistant
+                        && pair.sequence == done.sequence
+                })?;
+                Some((done, found.swap_remove(index)))
+            });
+            let Some((done, pair)) = pair else {
+                unknown.push(turn.key());
+                continue;
+            };
+            latest = latest.max(pair.recorded_at);
+            rows.push(Confirmed {
+                at: latest,
+                turn,
+                done,
+                pair,
+            });
+        }
+    }
+    // Stable, so one conversation alone keeps its order.
+    rows.sort_by_key(|row| row.at);
+    Ok((rows, postponed))
+}
+
 /// The size of a text inside the request, with its escapes.
 fn weight(text: &str) -> usize {
     serde_json::to_string(text).map_or(usize::MAX, |text| text.len().saturating_add(64))
 }
 
+/// An episode never crosses from one conversation into another.
 fn episodes(turns: &[(Timestamp, &Turn, u64)]) -> Result<Vec<Episode>, HostError> {
+    let mut threads: Vec<Option<&AssistantThreadId>> = Vec::new();
+    for (_, turn, _) in turns {
+        if !threads.contains(&turn.thread.as_ref()) {
+            threads.push(turn.thread.as_ref());
+        }
+    }
+    let mut rows = Vec::new();
+    for thread in threads {
+        let own: Vec<_> = turns
+            .iter()
+            .filter(|(_, turn, _)| turn.thread.as_ref() == thread)
+            .copied()
+            .collect();
+        rows.extend(episodes_of(thread, &own)?);
+    }
+    Ok(rows)
+}
+
+fn episodes_of(
+    thread: Option<&AssistantThreadId>,
+    turns: &[(Timestamp, &Turn, u64)],
+) -> Result<Vec<Episode>, HostError> {
     let times: Vec<Timestamp> = turns.iter().map(|(at, ..)| *at).collect();
     let mut rows = Vec::new();
     for range in Target::group_turns(&times) {
@@ -2394,6 +2742,7 @@ fn episodes(turns: &[(Timestamp, &Turn, u64)]) -> Result<Vec<Episode>, HostError
             .map(|(_, turn, _)| (&turn.user, turn.digest))
             .collect();
         rows.push(Episode {
+            thread: thread.cloned(),
             first: first.user.clone(),
             last: last.user.clone(),
             first_sequence: *first_sequence,
@@ -2401,7 +2750,10 @@ fn episodes(turns: &[(Timestamp, &Turn, u64)]) -> Result<Vec<Episode>, HostError
             started_at: *started_at,
             ended_at: *ended_at,
             turns: u16::try_from(part.len()).map_err(|_| invalid())?,
-            digest: digest(&("harw.personal-uia.episode/v1", pairs))?,
+            digest: match thread {
+                None => digest(&("harw.personal-uia.episode/v1", pairs))?,
+                Some(thread) => digest(&("harw.personal-uia.thread-episode/v1", thread, pairs))?,
+            },
         });
     }
     Ok(rows)
@@ -2695,6 +3047,7 @@ fn turn_on(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError
             from,
             at: Timestamp::now(),
             topics: args.with_topics,
+            threads: true,
         };
         let revision = storage::read::<Ledger>(dir, &record.instance)?.revision;
         let token = digest(&(
@@ -2705,7 +3058,12 @@ fn turn_on(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError
             &record.instance,
             revision,
             (&approval.device, approval.owner, approval.destination),
-            (&approval.zone, approval.from, approval.topics),
+            (
+                &approval.zone,
+                approval.from,
+                approval.topics,
+                approval.threads,
+            ),
         ))?
         .to_string();
         let applied = accepted(args.confirm.as_deref(), &token)?;
@@ -2719,7 +3077,11 @@ fn turn_on(home: &Path, target: &Target, args: &Args) -> Result<Value, HostError
             store.data.advance()?;
             store.save()?;
         }
-        let mut sources = vec!["conversation_after_approval", "verified_results"];
+        let mut sources = vec![
+            "conversation_after_approval",
+            "named_conversations_after_approval",
+            "verified_results",
+        ];
         if args.with_topics {
             sources.push("allowed_topics");
         }
@@ -2790,6 +3152,8 @@ fn status(ledger: &Ledger, waiting: Option<&'static str>, now: Timestamp) -> Val
         "not_before": ledger.approval.as_ref().map(|approval| approval.from),
         "time_zone": ledger.approval.as_ref().map(|approval| &approval.zone),
         "with_topics": ledger.approval.as_ref().map(|approval| approval.topics),
+        // False until the owner confirms an older approval once more.
+        "with_named_conversations": ledger.approval.as_ref().map(|approval| approval.threads),
         "waiting_for": waiting, "last_run": run,
         "left_out": ledger.left_out, "episodes": ledger.episodes.len(),
         "open_turns": ledger.turns.iter().filter(open).count(),
@@ -2821,6 +3185,7 @@ mod tests {
             from: "04:00".parse()?,
             at,
             topics: false,
+            threads: false,
         })
     }
 
@@ -2845,6 +3210,7 @@ mod tests {
                 },
             },
             config_revision: record.config_revision,
+            thread: None,
             request: ItemId::try_from_str(format!("request-{id}"))?,
             user: ItemId::try_from_str(id)?,
             digest: ContentDigest::of(id.as_bytes()),
@@ -2860,6 +3226,7 @@ mod tests {
 
     fn report(at: Timestamp) -> TestResult<Report> {
         let source = Ref::Turn {
+            thread: None,
             user: ItemId::try_from_str("private-message-id")?,
             at,
             witness: ContentDigest::of(b"witness"),
@@ -2898,6 +3265,7 @@ mod tests {
     fn read_until(through: u64, turns: u64) -> Read {
         Read {
             through,
+            finished: Vec::new(),
             turns,
             works: Vec::new(),
             episodes: Vec::new(),
@@ -3002,12 +3370,11 @@ mod tests {
         assert_eq!((ledger.turns.len(), ledger.left_out), (MAX_TURNS, 0));
         ledger.put(turn("last", Some(9999), None)?);
         assert_eq!((ledger.turns.len(), ledger.left_out), (MAX_TURNS, 1));
-        assert!(ledger.position(&ItemId::try_from_str("turn-1")?).is_none());
-        assert!(
-            ledger
-                .position(&ItemId::try_from_str("preference")?)
-                .is_some()
-        );
+        let known = |id: &str| -> TestResult<bool> {
+            let id = ItemId::try_from_str(id)?;
+            Ok(ledger.position((None, &id)).is_some())
+        };
+        assert!(!known("turn-1")? && known("preference")?);
         Ok(())
     }
 
@@ -3120,18 +3487,18 @@ mod tests {
             ledger.put(turn(name, Some(1), slot)?);
         }
         ledger.turns[0].opened_gap = true;
-        assert!(!ledger.closes_gap(&id("one")?));
-        ledger.settle(&id("one")?);
-        assert!(ledger.closes_gap(&id("two")?));
+        assert!(!ledger.closes_gap((None, &id("one")?)));
+        ledger.settle((None, &id("one")?));
+        assert!(ledger.closes_gap((None, &id("two")?)));
 
         // A lost message leaves the setting incomplete for good.
         ledger.put(turn("three", Some(2), slot)?);
-        ledger.lose(&id("three")?);
-        assert!(!ledger.closes_gap(&id("two")?));
+        ledger.lose((None, &id("three")?));
+        assert!(!ledger.closes_gap((None, &id("two")?)));
         // So does a gap that no noted message opened.
         ledger.turns.clear();
         ledger.put(turn("four", Some(3), slot)?);
-        assert!(!ledger.closes_gap(&id("four")?));
+        assert!(!ledger.closes_gap((None, &id("four")?)));
         Ok(())
     }
 
@@ -3151,7 +3518,7 @@ mod tests {
         // Found behind the cursor, it is no source any more.
         ledger.through = 5;
         let done = turn("open", Some(3), None)?.done.ok_or("done")?;
-        ledger.complete(&ItemId::try_from_str("open")?, done);
+        ledger.complete((None, &ItemId::try_from_str("open")?), done);
         assert_eq!((ledger.turns.len(), ledger.left_out), (1, 1));
         Ok(())
     }
@@ -3375,6 +3742,199 @@ mod tests {
         // What an older version wrote stays as it was.
         let kept = serde_json::to_value(&report)?;
         assert!(kept["sources"][0].get("digest").is_none());
+        Ok(())
+    }
+
+    fn thread(id: &str) -> TestResult<AssistantThreadId> {
+        Ok(AssistantThreadId::parse(id)?)
+    }
+
+    fn named(place: &str, id: &str, sequence: u64) -> TestResult<Turn> {
+        Ok(Turn {
+            thread: Some(thread(place)?),
+            ..turn(id, Some(sequence), None)?
+        })
+    }
+
+    #[test]
+    fn the_same_message_id_stands_once_in_each_conversation() -> TestResult {
+        let mut ledger = Ledger::default();
+        ledger.put(turn("one", Some(7), None)?);
+        ledger.put(named("a", "one", 0)?);
+        ledger.put(named("a", "one", 0)?);
+        assert_eq!(ledger.turns.len(), 2);
+        assert!(ledger.valid());
+        ledger.turns.push(named("a", "one", 0)?);
+        assert!(!ledger.valid());
+
+        ledger.turns.pop();
+        ledger.lose((None, &ItemId::try_from_str("one")?));
+        assert_eq!(ledger.turns.len(), 1);
+        let part = harw_protocol::project_memory::PartId::parse(&"a".repeat(64))?;
+        ledger.turns[0].thread = Some(AssistantThreadId::for_project(&part));
+        assert!(!ledger.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn each_conversation_keeps_its_own_order_and_its_own_end() -> TestResult {
+        let (mut ledger, job) = reserved(time("2026-05-02T02:00:00Z")?)?;
+        ledger.through = 5;
+        ledger.turns = vec![
+            named("b", "b-low", 1)?,
+            turn("main-late", Some(9), None)?,
+            named("a", "a-late", 8)?,
+            turn("main-old", Some(4), None)?,
+            named("a", "a-low", 0)?,
+            turn("main-new", Some(5), None)?,
+        ];
+        let users = |rows: &[Turn]| -> Vec<String> {
+            rows.iter().map(|row| row.user.to_string()).collect()
+        };
+        assert_eq!(
+            users(&ledger.fresh()),
+            ["main-new", "main-late", "a-low", "a-late", "b-low"]
+        );
+
+        // The cursor of the main conversation says nothing about the others.
+        let read = Read {
+            finished: vec![named("a", "a-low", 0)?.key()],
+            ..read_until(10, 3)
+        };
+        ledger.accept(&job, read, None, BTreeMap::new(), None)?;
+        assert_eq!(users(&ledger.turns), ["b-low", "a-late"]);
+        assert_eq!((ledger.through, ledger.left_out), (10, 1));
+        // A pair found behind the cursor is still new in a named one.
+        let done = ledger.turns[0].done.clone().ok_or("done")?;
+        let key = ledger.turns[0].key();
+        ledger.complete(message(&key), done);
+        assert_eq!(ledger.fresh().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_approval_covers_no_named_conversation() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let record = fixture()?.0;
+        let older = approval(Timestamp::now())?;
+        let stored = serde_json::to_value(&older)?;
+        assert!(stored.get("threads").is_none());
+        assert!(serde_json::from_value::<Approval>(stored)? == older);
+
+        let mut store = Transaction::<Ledger>::begin(&dir, &record.instance)?;
+        store.data.approval = Some(older);
+        store.save()?;
+        drop(store);
+        assert!(!note_turn(&dir, &record, named("a", "one", 0)?)?);
+        let mut preference = named("a", "two", 2)?;
+        preference.slot = Some("tone/instance".into());
+        assert!(note_turn(&dir, &record, preference)?);
+        let ledger = storage::read::<Ledger>(&dir, &record.instance)?;
+        assert!(ledger.turns.len() == 1 && ledger.fresh().is_empty());
+
+        let mut store = Transaction::<Ledger>::begin(&dir, &record.instance)?;
+        store.data.approval.as_mut().ok_or("approval")?.threads = true;
+        store.save()?;
+        drop(store);
+        assert!(note_turn(&dir, &record, named("a", "one", 0)?)?);
+        let ledger = storage::read::<Ledger>(&dir, &record.instance)?;
+        assert_eq!(ledger.fresh().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_excluded_source_takes_only_what_rests_on_it() -> TestResult {
+        let at = time("2026-05-02T02:00:00Z")?;
+        let (mut ledger, _) = reserved(at)?;
+        ledger.report = Some(report(at)?);
+        ledger.turns = vec![
+            turn("one", Some(1), None)?,
+            named("a", "one", 0)?,
+            named("b", "one", 0)?,
+        ];
+        let rows: Vec<Turn> = ledger.turns.clone();
+        let read: Vec<_> = rows.iter().map(|row| (at, row, 0)).collect();
+        ledger.episodes = episodes(&read)?;
+        assert_eq!(ledger.episodes.len(), 3);
+
+        let place = thread("a")?;
+        ledger.exclude(|(known, _)| known == Some(&place));
+        assert_eq!((ledger.turns.len(), ledger.episodes.len()), (2, 2));
+        assert!(ledger.report.is_some());
+        assert_eq!(ledger.run.as_ref().and_then(|run| run.outcome), None);
+
+        // The report rests on this message of the main conversation.
+        let cited = ItemId::try_from_str("private-message-id")?;
+        ledger.exclude(|out| out == (Some(&place), &cited));
+        assert!(ledger.report.is_some());
+        ledger.exclude(|out| out == (None, &cited));
+        assert!(ledger.report.is_none() && ledger.turns.len() == 2);
+        assert_eq!(
+            ledger.run.as_ref().and_then(|run| run.outcome),
+            Some(Outcome::Interrupted)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forgetting_a_named_conversation_leaves_the_others() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let record = fixture()?.0;
+        let place = thread("a")?;
+        // Nothing is created for a missing ledger.
+        Target::forget_conversation_turns(&dir, &record, &place)?;
+        let mut store = Transaction::<Ledger>::begin(&dir, &record.instance)?;
+        store.data.through = 4;
+        store.data.turns = vec![turn("one", Some(9), None)?, named("a", "one", 0)?];
+        store.save()?;
+        drop(store);
+        assert!(Target::holds_conversation_turns(&dir, &record, &place)?);
+        Target::forget_conversation_turns(&dir, &record, &place)?;
+        assert!(!Target::holds_conversation_turns(&dir, &record, &place)?);
+        let ledger = storage::read::<Ledger>(&dir, &record.instance)?;
+        assert_eq!((ledger.turns.len(), ledger.through), (1, 4));
+        assert!(ledger.turns[0].thread.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_named_conversations_change_a_digest_or_a_stored_row() -> TestResult {
+        let main = turn("one", Some(1), None)?;
+        let other = named("a", "one", 1)?;
+        let old = digest(&(
+            "harw.personal-uia.look-back/v1",
+            vec![(&main.user, main.digest)],
+            Vec::<ContentDigest>::new(),
+        ))?;
+        assert_eq!(source_state(std::slice::from_ref(&main), &[])?, old);
+        assert_ne!(source_state(std::slice::from_ref(&other), &[])?, old);
+        assert!(serde_json::to_value(&main)?.get("thread").is_none());
+
+        let at = time("2026-05-02T02:00:00Z")?;
+        let rows = episodes(&[(at, &main, 1), (at, &other, 1), (at, &main, 2)])?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].turns, rows[1].turns), (2, 1));
+        assert!(rows[0].thread.is_none() && rows[1].thread == other.thread);
+        let old = digest(&(
+            "harw.personal-uia.episode/v1",
+            vec![(&main.user, main.digest), (&main.user, main.digest)],
+        ))?;
+        assert_eq!(rows[0].digest, old);
+        assert!(serde_json::to_value(&rows[0])?.get("thread").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_from_a_named_conversation_stays_in_the_report() -> TestResult {
+        let key = fixture()?.0.instance;
+        let mut row = report(time("2026-05-02T02:00:00Z")?)?.candidates.remove(0);
+        assert!(draft(&row, "UTC").is_some());
+        if let Ref::Turn { thread: place, .. } = &mut row.sources[0] {
+            *place = Some(thread("a")?);
+        }
+        assert!(draft(&row, "UTC").is_none());
+        // Its message would mean another one in the main conversation.
+        assert_ne!(origin(&key, &row)?.0.as_str(), "private-message-id");
         Ok(())
     }
 

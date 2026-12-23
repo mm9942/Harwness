@@ -117,6 +117,7 @@ pub use core::endpoint::{
     MobileEndpointVisit,
 };
 pub use core::personal_uia::{
+    MobileAskingDraft, MobileAskingMode, MobileAskingPermission, MobileAskingState,
     MobileAssistantProjectRefusal, MobileAssistantProjectRow, MobileAssistantProjectsCommand,
     MobileAssistantProjectsPage, MobileAssistantProjectsResult, MobileAssistantSessionChange,
     MobileAssistantSessionChat, MobileAssistantSessionMessage, MobileAssistantSessionOperation,

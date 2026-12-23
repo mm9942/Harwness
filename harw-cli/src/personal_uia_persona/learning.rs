@@ -4,8 +4,12 @@ mod access;
 pub(crate) use access::review_access;
 mod catalog;
 mod conversation;
-pub(crate) use conversation::{may_remember, require_remembered};
+pub(crate) use conversation::{
+    exclude_message, kept_out, may_learn_from, may_remember, may_teach, require_remembered,
+    session_of,
+};
 mod episodes;
+pub(crate) use episodes::MarkedTurn;
 mod event;
 mod ingest;
 pub(crate) mod lessons;
@@ -24,6 +28,7 @@ use std::{
 
 use clap::{Args, Subcommand, ValueEnum};
 use harw_config::UiLanguage;
+use harw_protocol::uia::AssistantThreadId;
 use harw_runtime::{
     personal_persona::{
         PersonalPersonaOverrides, PersonalPersonaProjection, PreferenceField, PreferenceScope,
@@ -46,6 +51,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{Snapshot, Target, installed_persona_base, language, store};
+pub(crate) use event::completed_pair;
 pub(super) use event::validate_all;
 pub(crate) use ingest::Signal;
 pub(super) use state::State;
@@ -351,6 +357,40 @@ impl Context<'_> {
         )
     }
 
+    /// Commit what one message taught. An exclusion takes the same lock, so it
+    /// is either seen here or comes after this commit.
+    fn write_from(
+        &self,
+        state: State,
+        fields: PersonalPersonaOverrides,
+        token: ContentDigest,
+        (thread, message): (Option<&AssistantThreadId>, &ItemId),
+    ) -> Result<Snapshot, HostError> {
+        self.write_guarded(state, fields, token, &|| {
+            may_teach(self.directory, self.record, thread, message)
+        })
+    }
+
+    /// `live` runs under the write lock and must not take it.
+    fn write_guarded(
+        &self,
+        state: State,
+        fields: PersonalPersonaOverrides,
+        token: ContentDigest,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, HostError> {
+        store::commit_learning_guarded(
+            self.directory,
+            &self.target.instance_dir(),
+            self.record,
+            &self.snapshot,
+            state,
+            fields,
+            token,
+            live,
+        )
+    }
+
     fn edit_policy(&self, action: &Action) -> Result<Value, HostError> {
         let mut next = self.state.clone();
         let mut fields = self.snapshot.fields.clone();
@@ -500,6 +540,8 @@ impl Context<'_> {
             directory: self.directory,
             path: &path,
             record: self.record,
+            thread: None,
+            session: &self.record.canonical_session,
             language: language(self.home),
         };
         let changed = match remember {
@@ -653,7 +695,7 @@ pub(crate) fn run(
                 Ok(json!({"scope":scope, "style":style, "temporary":once.is_some(), "projection":projection, "persona_revision":ctx.snapshot.revision}))
             }
             Action::Observe { slot, value, replaces, reject, confirm, .. } => ctx.observe(
-                event::Input::Message { slot:*slot, value:*value, replaces:*replaces, source:source.as_ref().ok_or(HostError::Revoked)? },
+                event::Input::Message { slot:*slot, thread:None, value:*value, replaces:*replaces, source:source.as_ref().ok_or(HostError::Revoked)? },
                 *reject, false, confirm.as_deref(), &mut job),
             Action::Evaluate { slot, trigger, work, outcome, model, reject, confirm } => ctx.observe(
                 event::Input::Work { slot:*slot, trigger, work, outcome:*outcome }, *reject, *model, confirm.as_deref(), &mut job),
@@ -873,9 +915,8 @@ mod approved_note_tests {
     #[test]
     fn only_a_known_note_field_can_be_named() -> TestResult {
         let stored = Stored::new(&[])?;
-        let exist = |fields: &[&str]| {
-            note_fields_exist(&stored.instance, &stored.record, &names(fields))
-        };
+        let exist =
+            |fields: &[&str]| note_fields_exist(&stored.instance, &stored.record, &names(fields));
         assert!(exist(&[])? && exist(&["strengths", "current_focus"])?);
         for unknown in ["", "name", "strength", "own_travel"] {
             assert!(!exist(&["strengths", unknown])?, "{unknown}");

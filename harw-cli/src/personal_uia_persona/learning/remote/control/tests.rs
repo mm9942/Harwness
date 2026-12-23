@@ -258,6 +258,7 @@ gender = "female"
             revision: 0,
             sensitivity: Default::default(),
             valid_until: Some(policy.expires_at),
+            thread: None,
         })
     }
 }
@@ -323,10 +324,7 @@ fn a_status_names_what_is_known_and_nothing_of_another_device() -> TestResult {
     let evidence = preferences[0].evidence.clone().ok_or("expected evidence")?;
     assert_eq!(preferences[0].reference, message(3).id);
     assert_eq!(evidence.message, Some(ItemId::try_from_str("message-3")?));
-    assert_eq!(
-        preferences[0].sensitivity,
-        AssistantSensitivity::Normal
-    );
+    assert_eq!(preferences[0].sensitivity, AssistantSensitivity::Normal);
 
     // The approval belongs to another enrolment.
     let mut other = Fixture::new()?;
@@ -881,9 +879,11 @@ fn notes_continue_on_one_generation_without_the_shared_store() -> TestResult {
     assert_eq!(rows.len(), ASSISTANT_LEARNING_NOTES_PAGE);
     assert!(rows[0].state == AssistantLearningNoteState::Proposed && !rows[0].shareable);
     assert!(rows[1].observed_at.is_none() && rows[1].shareable);
-    assert!(rows[2..].windows(2).all(|pair| {
-        pair[0].observed_at >= pair[1].observed_at
-    }));
+    assert!(
+        rows[2..]
+            .windows(2)
+            .all(|pair| { pair[0].observed_at >= pair[1].observed_at })
+    );
     assert!(rows.iter().all(|row| {
         row.sources == [AssistantLearningNoteSource::VerifiedWork]
             && row.for_model
@@ -983,8 +983,14 @@ fn an_excluded_conversation_keeps_its_lessons_but_not_an_owner_entry() -> TestRe
             remembered
         );
     }
-    assert_eq!(fixture.refusal(share(ids[0], None))?, Refusal::SourceExcluded);
-    assert_eq!(fixture.refusal(share(ids[1], None))?, Refusal::SourceExcluded);
+    assert_eq!(
+        fixture.refusal(share(ids[0], None))?,
+        Refusal::SourceExcluded
+    );
+    assert_eq!(
+        fixture.refusal(share(ids[1], None))?,
+        Refusal::SourceExcluded
+    );
     assert!(fixture.control()?.lesson(ids[2], None)?.is_ok());
     assert_eq!(
         fixture.refusal(share(ContentDigest::of(b"unknown"), None))?,
@@ -998,7 +1004,10 @@ fn an_excluded_conversation_keeps_its_lessons_but_not_an_owner_entry() -> TestRe
         ".personal-conversation-memory.json",
         b"damaged",
     )?;
-    assert_eq!(fixture.refusal(share(ids[0], None))?, Refusal::SourceExcluded);
+    assert_eq!(
+        fixture.refusal(share(ids[0], None))?,
+        Refusal::SourceExcluded
+    );
     Ok(())
 }
 
@@ -1017,9 +1026,7 @@ fn a_share_names_its_destination_and_corrects_its_own_copy() -> TestResult {
         fact_name(&fixture.record, ContentDigest::of(b"other"))?
     );
     let plan = |text: Option<&str>, space: &str, lessons: &SharedLessons| {
-        let lesson = control
-            .lesson(id, text)?
-            .map_err(|_| "expected a lesson")?;
+        let lesson = control.lesson(id, text)?.map_err(|_| "expected a lesson")?;
         assert_eq!(lesson.text, text.unwrap_or(LESSON));
         TestResult::Ok(control.plan_share(lesson, space, lessons)?)
     };
@@ -1052,9 +1059,7 @@ fn a_share_names_its_destination_and_corrects_its_own_copy() -> TestResult {
 
     // A copy that was taken back keeps its revision.
     let mut withdrawn = lessons(&fixture, Vec::new())?;
-    withdrawn.destinations[0]
-        .revisions
-        .insert(fact.clone(), 4);
+    withdrawn.destinations[0].revisions.insert(fact.clone(), 4);
     let again = plan(None, "team", &withdrawn)?.map_err(|_| "expected a plan")?;
     assert!(again.expected == 4 && !again.replaces);
 

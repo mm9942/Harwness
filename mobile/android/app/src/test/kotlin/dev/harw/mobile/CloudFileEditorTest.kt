@@ -479,6 +479,7 @@ class CloudFileEditorTest {
         override suspend fun tree(sourceId: String, path: MobileFilePath): MobileFolderFiles = error("unused")
         override suspend fun restore(sourceId: String, changeId: String, entry: MobileTrashEntry, to: String?): MobileFileChangeResult = error("unused")
         override suspend fun purge(sourceId: String, changeId: String, entry: MobileTrashEntry): MobileFileChangeResult = error("unused")
+        override suspend fun emptyTrash(sourceId: String, changeId: String, newest: MobileTrashEntry, count: Int): MobileFileChangeResult = error("unused")
         override suspend fun allowWriting(sourceId: String, export: CloudFileExport): Unit = error("unused")
         override fun close() = Unit
     }

@@ -1,19 +1,20 @@
 //! The desk on a real store with fake target features. The host tests cover
 //! admission and carrier.
 
-use std::cell::Cell;
+use std::{cell::Cell, fs, path::PathBuf};
 
 use harw_protocol::uia::{
     AssistantAutomationAccess, AssistantAutomationAction, AssistantAutomationReply,
     AssistantAutomationResult, AssistantIntentSource, AssistantIntentState as State,
     AssistantIntentTarget, AssistantIntentTargetKind, AssistantLearningControlAction,
-    AssistantLearningControlReply, AssistantMemoryAction, AssistantMemoryReply,
-    AssistantNotebook2Action, AssistantNotebook2Reply, AssistantNotebook2Result,
-    AssistantPersonaEditorAction, AssistantPersonaEditorReply, AssistantSchedulingAction,
-    AssistantSchedulingReply, AssistantWatchesAction, AssistantWatchesReply,
-    AssistantWorkControlAction, AssistantWorkControlReply, AssistantWorkControlResult,
-    AssistantWorkControlTarget, AssistantWorkKind, AssistantWorkOperation, AssistantWorkOutcome,
-    AssistantWorkReceipt, AssistantWorkRights, AssistantWorkState, CoordinatorRef,
+    AssistantLearningControlReply, AssistantLearningControlResult, AssistantMemoryAction,
+    AssistantMemoryReply, AssistantNotebook2Action, AssistantNotebook2Reply,
+    AssistantNotebook2Result, AssistantPersonaEditorAction, AssistantPersonaEditorReply,
+    AssistantSchedulingAction, AssistantSchedulingReply, AssistantWatchesAction,
+    AssistantWatchesReply, AssistantWorkControlAction, AssistantWorkControlReply,
+    AssistantWorkControlResult, AssistantWorkControlTarget, AssistantWorkKind,
+    AssistantWorkOperation, AssistantWorkOutcome, AssistantWorkReceipt, AssistantWorkRights,
+    AssistantWorkState, CoordinatorRef,
 };
 use harw_types::{DeviceId, ItemId, NodeId};
 
@@ -27,7 +28,7 @@ use crate::{
 const KEY: [u8; 32] = [7; 32];
 const WORK: &str = "job-1";
 
-/// What the target features do. Only work, notes and reminders exist.
+/// What the target features do. Only work, notes and reminders exist at first.
 struct Fake {
     instance: AssistantInstanceRef,
     record: PersonalUiaRecord,
@@ -37,6 +38,8 @@ struct Fake {
     loses: Cell<bool>,
     /// The work feature can tell its receipt.
     tells: Cell<bool>,
+    /// Learning exists and this device may change it.
+    learns: Cell<bool>,
     changes: Cell<u32>,
     notes: Cell<u32>,
 }
@@ -76,8 +79,33 @@ impl Ports for Fake {
         Err(Failure::Missing)
     }
 
-    fn learning(&self, _: AssistantLearningControlAction) -> Asked<AssistantLearningControlReply> {
-        Err(Failure::Missing)
+    fn learning(
+        &self,
+        action: AssistantLearningControlAction,
+    ) -> Asked<AssistantLearningControlReply> {
+        // Only its state is asked. The desk itself keeps a message out.
+        if !self.learns.get() || !matches!(action, AssistantLearningControlAction::Status { .. }) {
+            return Err(Failure::Missing);
+        }
+        Ok(AssistantLearningControlReply {
+            instance: self.instance.clone(),
+            definition: self.record.definition.clone(),
+            config_revision: self.record.config_revision,
+            grant_revision: NonZeroU64::MIN,
+            generation: 1,
+            persona_revision: 1,
+            checked_at: self.now,
+            expires_at: self.soon(),
+            writable: true,
+            result: AssistantLearningControlResult::Status {
+                paused: false,
+                fields: Vec::new(),
+                slots: Vec::new(),
+                preferences: Vec::new(),
+                pending: 0,
+                conversation: None,
+            },
+        })
     }
 
     fn memory(
@@ -236,6 +264,7 @@ impl Ports for Fake {
 struct Fixture {
     _root: tempfile::TempDir,
     directory: File,
+    path: PathBuf,
     fake: Fake,
     running: Running,
     now: Timestamp,
@@ -245,8 +274,10 @@ impl Fixture {
     fn new() -> TestResult<Self> {
         let (root, remote, record) = instance()?;
         let now = Timestamp::now();
+        let path = remote.join(STORE);
         Ok(Self {
-            directory: open_private(&remote.join(STORE))?,
+            directory: open_private(&path)?,
+            path,
             _root: root,
             fake: Fake {
                 instance: AssistantInstanceRef {
@@ -262,6 +293,7 @@ impl Fixture {
                 title: Cell::new("Garden"),
                 loses: Cell::new(false),
                 tells: Cell::new(false),
+                learns: Cell::new(false),
                 changes: Cell::new(0),
                 notes: Cell::new(0),
             },
@@ -345,7 +377,7 @@ impl Fixture {
 
     /// Stores a shown proposal and returns its ID.
     fn proposed(&self, body: Body, created: Timestamp) -> TestResult<String> {
-        let mut row = Row::new(
+        self.show(Row::new(
             self.key(),
             &ItemId::new(),
             ContentDigest::of(b"message"),
@@ -356,7 +388,24 @@ impl Fixture {
             },
             None,
             created,
-        )?;
+        )?)
+    }
+
+    /// Asks to keep one message out of learning.
+    fn kept_out(&self) -> TestResult<String> {
+        let draft = Draft {
+            body: Body::LearningWish {
+                wish: Wish::DoNotGeneralize {},
+            },
+            question: None,
+            candidates: Vec::new(),
+        };
+        let digest = ContentDigest::of(b"message");
+        let row = Row::new(self.key(), &ItemId::new(), digest, draft, None, self.now)?;
+        self.show(row.within(self.key(), None, Some(&ItemId::new()))?)
+    }
+
+    fn show(&self, mut row: Row) -> TestResult<String> {
         let id = row.id.clone();
         self.change(|journal| {
             journal.add(row.clone());
@@ -644,6 +693,92 @@ fn an_expired_or_unsupported_proposal_is_refused() -> TestResult {
     }
     let rows = fixture.list(true)?;
     assert!(rows.len() == 1 && rows[0].block == Some(Block::NotSupported));
+    Ok(())
+}
+
+#[test]
+fn a_message_is_kept_out_of_learning_once_with_a_receipt() -> TestResult {
+    let fixture = Fixture::new()?;
+    let id = fixture.kept_out()?;
+    // Without the right for learning there is nothing to confirm.
+    assert_eq!(fixture.list(false)?[0].block, Some(Block::NotSupported));
+    fixture.fake.learns.set(true);
+    assert!(fixture.list(false)?[0].block.is_none());
+    let apply = fixture.reviewed(&id, Decision::Confirm, "one")?;
+    assert_eq!(fixture.applied(&apply)?, (State::Applied, false));
+    let rows = fixture.list(true)?;
+    let receipt = rows[0].receipt.clone().ok_or("no receipt")?;
+    let message = fixture.journal()?.rows[0].about.clone().ok_or("message")?;
+    assert!(receipt.target.kind == AssistantIntentTargetKind::Conversation);
+    assert_eq!(receipt.target.id, message.as_str());
+
+    // The same request finds this result. Without asking for the right again
+    // nothing can act a second time.
+    let asked = Cell::new(0);
+    let live = || {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let (outcome, _) = fixture.desk("phone", true)?.run(&apply, &live)?;
+    let Outcome::Applied { row, replayed } = outcome else {
+        return Err("expected the stored result".into());
+    };
+    assert!(replayed && row.state == State::Applied && row.receipt == Some(receipt));
+    assert_eq!(asked.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_right_withdrawn_before_the_exclusion_ends_it_as_failed() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.fake.learns.set(true);
+    let id = fixture.kept_out()?;
+    let apply = fixture.reviewed(&id, Decision::Confirm, "one")?;
+    let asked = Cell::new(0);
+    // The start is still stored, and then the right is gone.
+    let live = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+    };
+    let (outcome, _) = fixture.desk("phone", true)?.run(&apply, &live)?;
+    let Outcome::Applied { row, replayed } = outcome else {
+        return Err("expected a stored decision".into());
+    };
+    assert!(!replayed && row.state == State::Failed && row.receipt.is_none());
+    assert!(asked.get() > 1);
+    // It is not tried again.
+    assert_eq!(fixture.applied(&apply)?, (State::Failed, true));
+    Ok(())
+}
+
+#[test]
+fn an_exclusion_that_may_be_stored_stays_uncertain() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.fake.learns.set(true);
+    let id = fixture.kept_out()?;
+    let apply = fixture.reviewed(&id, Decision::Confirm, "one")?;
+    let asked = Cell::new(0);
+    // The second question comes directly before the write, which then fails.
+    let live = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+            || fs::create_dir(fixture.path.join(".personal-conversation-memory.json")).is_ok()
+    };
+    let (outcome, _) = fixture.desk("phone", true)?.run(&apply, &live)?;
+    let Outcome::Applied { row, replayed } = outcome else {
+        return Err("expected a stored decision".into());
+    };
+    assert_eq!(asked.get(), 2);
+    assert!(!replayed && row.state == State::Uncertain && row.receipt.is_none());
+    // Nothing repeats it, also not when it could be stored again.
+    fs::remove_dir(fixture.path.join(".personal-conversation-memory.json"))?;
+    assert_eq!(fixture.applied(&apply)?, (State::Uncertain, true));
+    assert!(
+        !fixture
+            .path
+            .join(".personal-conversation-memory.json")
+            .exists()
+    );
     Ok(())
 }
 

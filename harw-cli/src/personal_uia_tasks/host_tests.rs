@@ -4,6 +4,7 @@
 use std::{cell::RefCell, collections::HashSet};
 
 use harw_plan::{FileGoalStore, GoalStore as _};
+use harw_session_host::uia_catalog::ThreadKey;
 
 use super::*;
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
         Admission, MessageSource, Right, TaskReceipt, TaskSpec, TaskState, admit_with, receipt,
         unfinished,
     },
+    personal_uia_threads::store_test_threads,
 };
 
 const REQUEST: &str = "work-1";
@@ -248,7 +250,7 @@ fn an_unproven_message_or_right_is_refused_before_any_write() -> TestResult {
     assert!(matches!(refused(assistant)?, HostError::Protocol(_)));
     let mut thread = host.source();
     thread.thread = Some("side".into());
-    assert!(matches!(refused(thread)?, HostError::Denied(_)));
+    assert!(matches!(refused(thread)?, HostError::NotFound));
 
     let rights: [Right<'_>; 2] = [&revoked, &silent];
     for right in rights {
@@ -260,6 +262,67 @@ fn an_unproven_message_or_right_is_refused_before_any_write() -> TestResult {
     assert!(host.untouched());
     assert_eq!(host.job_count()?, 0);
     assert!(host.started.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_listed_and_open_conversation_starts_its_own_work() -> TestResult {
+    let host = Host::new()?;
+    let record = &host.owner.record;
+    let threads = store_test_threads(
+        &open_private(&host.target.instance_dir())?,
+        &record.instance,
+        &[("open", false), ("archived", true), ("empty", false)],
+    )?;
+    // The same message ID stands in the main conversation and in two others.
+    for thread in &threads[..2] {
+        let mut place = record.clone();
+        place.canonical_session = ThreadKey::of(record, thread)?.session();
+        let turn = write_completed_turn(
+            &host.owner.remote.join(STORE),
+            &place,
+            instance(record, NonZeroU64::MIN),
+            host.target.member(),
+        )?;
+        assert_eq!(turn.user_message, host.message);
+    }
+    let admit = |index: usize, id: &str| {
+        let source = MessageSource {
+            thread: Some(threads[index].as_str().to_owned()),
+            ..host.source()
+        };
+        host.call(&host.target, &source, &host.spec(), id, &granted)
+    };
+    for refused in [1, 2] {
+        assert!(matches!(
+            admit(refused, "refused"),
+            Err(HostError::NotFound)
+        ));
+    }
+    assert!(host.untouched());
+
+    let Admission::Receipt(named) = admit(0, REQUEST)? else {
+        return Err("unexpected conflict".into());
+    };
+    // One request ID never stands for two conversations.
+    let main = host.call(
+        &host.target,
+        &host.source(),
+        &host.spec(),
+        REQUEST,
+        &granted,
+    )?;
+    assert!(matches!(main, Admission::Conflict));
+    assert_ne!(host.admit("work-2")?.work, named.work);
+    assert_eq!(host.job_count()?, 2);
+
+    // The conversation left the list, and the earlier receipt still answers.
+    let directory = open_private(&host.target.instance_dir())?;
+    store_test_threads(&directory, &record.instance, &[("other", false)])?;
+    let Admission::Receipt(again) = admit(0, REQUEST)? else {
+        return Err("unexpected conflict".into());
+    };
+    assert!(again.replay && again.work == named.work);
     Ok(())
 }
 

@@ -2081,6 +2081,7 @@ mod tests {
                 key: [7; 32],
                 automation_reminders: false,
                 automation_research: false,
+                automation_thinking: false,
                 watches: true,
             });
             Ok(state)

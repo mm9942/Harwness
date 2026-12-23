@@ -29,6 +29,11 @@
 //! `summary` show the reason; `harw_session_client::describe` keeps it, and the
 //! remote SDK passes it on as the reason.
 //!
+//! What the parked tool says about its call
+//! ([`CoreRuntime::approval_question`]) follows from the second line of
+//! `summary` on. It is asked for once, when the request is first saved, and
+//! never while the session is locked.
+//!
 //! # Settings
 //! [`HarwCoreRuntime`] records an operator's model, mode or effort selection
 //! and applies it at the start of the next `run_turn`, never to a running or
@@ -89,7 +94,8 @@ use harw_core::dod_taint::pending_ask_reason;
 use harw_core::mode::InteractionMode;
 use harw_core::model::ModelRetryProgress;
 use harw_core::turn_loop::{
-    TurnControl, TurnLimits, resume_after_resolved_approval, resume_after_resolved_question,
+    TurnControl, TurnLimits, find_executor, resume_after_resolved_approval,
+    resume_after_resolved_question,
 };
 use harw_core::{
     AgentEvent, AgentEventKind, AgentSession, ApprovalResolution, AutoCompactPolicy, CoreError,
@@ -270,6 +276,15 @@ pub trait CoreRuntime: Send + Sync + 'static {
         &'a self,
         session_id: &'a SessionId,
     ) -> CoreFuture<'a, Option<ParkedApproval>>;
+
+    /// What the tool of the parked call says about it, complete, for the
+    /// person who decides. `None` when it says nothing.
+    fn approval_question<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> CoreFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Apply a setting at a turn boundary.
     fn apply_setting<'a>(
@@ -769,6 +784,7 @@ impl CoreTurnDriver {
             ));
         }
         wire.id = ApprovalId::from_str(request.as_str());
+        let mut reused = false;
         match self.approvals.pending(session, request) {
             Ok(record) => {
                 if record.call_id != *call_id || record.actor != parked.actor {
@@ -779,6 +795,7 @@ impl CoreTurnDriver {
                 if let Some(saved) = self.stored_wire(session, request)? {
                     require_same_wire_request(&saved, &wire)?;
                     wire = saved;
+                    reused = true;
                 }
                 Ok(())
             }
@@ -795,6 +812,10 @@ impl CoreTurnDriver {
             Err(error) => Err(error),
         }
         .map_err(|error| DriverBridgeError::Store(error.to_string()))?;
+        // A saved request is shown again as it was; its text never changes.
+        if !reused && let Some(question) = self.question(session, &wire).await {
+            wire.summary = format!("{}\n{question}", wire.summary);
+        }
         let payload = wire_value(&wire)?;
         self.approvals
             .mark_hosted_turn(session, request)
@@ -806,6 +827,20 @@ impl CoreTurnDriver {
         self.remember_parked(session, request)?;
         sink.emit(DriverEvent::ApprovalRequested(wire));
         Ok(())
+    }
+
+    /// The text of the parked tool about its call. A failure only means that
+    /// there is none; the request is shown without it.
+    async fn question(&self, session: &SessionId, wire: &ApprovalRequest) -> Option<String> {
+        // These two have a question of their own.
+        if matches!(
+            &wire.kind,
+            ApprovalKind::DynamicTool { tool_name, .. }
+                if tool_name == "ask_user" || tool_name == "agent.grant"
+        ) {
+            return None;
+        }
+        self.runtime.approval_question(session).await.ok().flatten()
     }
 
     /// The durable decision of the approval `session` is parked on.
@@ -977,6 +1012,21 @@ pub(crate) fn approval_summary(tool: &str, reason: Option<&str>) -> String {
         Some(reason) => format!("tool '{tool}' requires approval; {reason}"),
         None => format!("tool '{tool}' requires approval"),
     }
+}
+
+/// How long a tool may take to describe its parked call.
+const QUESTION_WAIT: Duration = Duration::from_secs(20);
+
+/// Longest description a request carries. A longer one is left out, never cut.
+const MAX_QUESTION_BYTES: usize = 64 * 1024;
+
+/// Wait for the text of a tool about its call: what it does, or why it cannot
+/// be done.
+async fn bounded_question(
+    question: impl Future<Output = Result<String, String>>,
+) -> Option<String> {
+    let (Ok(text) | Err(text)) = tokio::time::timeout(QUESTION_WAIT, question).await.ok()?;
+    (text.len() <= MAX_QUESTION_BYTES).then_some(text)
 }
 
 fn resolution_of(record: &ApprovalResolutionRecord) -> ApprovalResolution {
@@ -3013,6 +3063,31 @@ impl CoreRuntime for HarwCoreRuntime {
                 },
                 actor: pending.actor.clone(),
             }))
+        })
+    }
+
+    fn approval_question<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> CoreFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let slot = self.existing_slot(session_id).await?;
+            let (executor, call) = {
+                let guard = slot.lock().await;
+                let session = &guard.core.session;
+                let Some(pending) = session.pending_approval() else {
+                    return Ok(None);
+                };
+                let Some(executor) = find_executor(session, &pending.call.name) else {
+                    return Ok(None);
+                };
+                (executor, pending.call.clone())
+            };
+            // The tool may have to ask another device: the session is free.
+            let Some(question) = executor.approval_question(&call) else {
+                return Ok(None);
+            };
+            Ok(bounded_question(question).await)
         })
     }
 
@@ -5864,5 +5939,222 @@ mod live_events {
             assert_eq!(started(&prompts).len(), expected);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_questions {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<DriverEvent>>);
+
+    impl EventSink for Recorder {
+        fn emit(&self, event: DriverEvent) {
+            if let Ok(mut events) = self.0.lock() {
+                events.push(event);
+            }
+        }
+    }
+
+    impl Recorder {
+        fn summaries(&self) -> Vec<String> {
+            self.0.lock().map_or_else(
+                |_| Vec::new(),
+                |events| {
+                    events
+                        .iter()
+                        .filter_map(|event| match event {
+                            DriverEvent::ApprovalRequested(wire) => Some(wire.summary.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                },
+            )
+        }
+    }
+
+    fn operator() -> ApprovalActor {
+        ApprovalActor::Operator {
+            id: "op".to_owned(),
+        }
+    }
+
+    /// Parked on one call of `tool`; counts how often its text is asked for.
+    struct Parked {
+        request: ApprovalRequest,
+        text: Option<String>,
+        asked: AtomicUsize,
+    }
+
+    impl Parked {
+        fn on(tool: &str, text: Option<&str>) -> Arc<Self> {
+            let now = harw_types::Clock::now(&harw_types::SystemClock);
+            Arc::new(Self {
+                request: ApprovalRequest {
+                    id: ApprovalId::new(),
+                    work_id: WorkId::new(),
+                    kind: ApprovalKind::DynamicTool {
+                        turn_id: TurnId::new(),
+                        tool_name: tool.to_owned(),
+                        arguments: serde_json::json!({"path": "/a"}),
+                    },
+                    summary: approval_summary(tool, None),
+                    risk: RiskLevel::Medium,
+                    requested_at: now,
+                    timeout_at: ApprovalRequest::default_timeout_at(now),
+                    decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+                },
+                text: text.map(str::to_owned),
+                asked: AtomicUsize::new(0),
+            })
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CoreRuntime for Parked {
+        fn open_session<'a>(&'a self, _: &'a SessionId, _: Option<&'a str>) -> CoreFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn run_turn<'a>(
+            &'a self,
+            _: &'a SessionId,
+            _: CoreTurnInput,
+            _: CoreEvents,
+        ) -> CoreFuture<'a, CoreOutcome> {
+            Box::pin(async { Ok(CoreOutcome::Completed) })
+        }
+
+        fn resume_after_approval<'a>(
+            &'a self,
+            _: &'a SessionId,
+            _: ApprovalActor,
+            _: ApprovalResolution,
+            _: CoreEvents,
+        ) -> CoreFuture<'a, CoreOutcome> {
+            Box::pin(async { Ok(CoreOutcome::Completed) })
+        }
+
+        fn parked_approval<'a>(
+            &'a self,
+            _: &'a SessionId,
+        ) -> CoreFuture<'a, Option<ParkedApproval>> {
+            Box::pin(async move {
+                Ok(Some(ParkedApproval {
+                    request: self.request.clone(),
+                    actor: operator(),
+                }))
+            })
+        }
+
+        fn approval_question<'a>(&'a self, _: &'a SessionId) -> CoreFuture<'a, Option<String>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(self.text.clone()) })
+        }
+
+        fn apply_setting<'a>(&'a self, _: &'a SessionId, _: Setting) -> CoreFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn model_name(&self, _: &SessionId) -> Option<String> {
+            None
+        }
+    }
+
+    fn driver(root: &std::path::Path, core: &Arc<Parked>) -> Result<CoreTurnDriver, String> {
+        CoreTurnDriver::with_runtime(
+            CoreDriverConfig::new(root.to_path_buf()),
+            Arc::clone(core) as Arc<dyn CoreRuntime>,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_text_of_the_tool_follows_the_summary_and_is_asked_once() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let core = Parked::on("hosts.delete", Some("Path: /a\nThis cannot be undone."));
+        let sink = Arc::new(Recorder::default());
+        let events: Arc<dyn EventSink> = Arc::clone(&sink) as _;
+        let session = SessionId::new();
+        let (call, request) = (ToolCallId::new(), ItemId::new());
+        // The second driver has only the store, like a restarted host.
+        for _ in 0..2 {
+            driver(dir.path(), &core)?
+                .park(&session, &events, &call, &request)
+                .await?;
+        }
+        let shown = "tool 'hosts.delete' requires approval\nPath: /a\nThis cannot be undone.";
+        assert_eq!(sink.summaries(), [shown, shown]);
+        assert_eq!(core.asked(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resuming_never_asks_the_tool() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let core = Parked::on("hosts.delete", Some("Path: /a"));
+        let first = driver(dir.path(), &core)?;
+        let session = SessionId::new();
+        let request = ItemId::new();
+        let events: Arc<dyn EventSink> = Arc::new(Recorder::default());
+        first
+            .park(&session, &events, &ToolCallId::new(), &request)
+            .await?;
+        first.approvals.resolve(
+            &session,
+            &request,
+            ReviewDecision::Approved,
+            None,
+            &operator(),
+            &harw_types::SystemClock,
+        )?;
+        let cancel = tokio::sync::watch::channel(false).1;
+        let outcome =
+            TurnDriver::resume_after_approval(&first, &session, cancel, Arc::clone(&events))
+                .await?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        assert_eq!(core.asked(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_text_keep_their_summary() -> TestResult {
+        for (tool, text, asked) in [
+            ("job.stop", None, 1),
+            ("ask_user", Some("unused"), 0),
+            ("agent.grant", Some("unused"), 0),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let core = Parked::on(tool, text);
+            let sink = Arc::new(Recorder::default());
+            let events: Arc<dyn EventSink> = Arc::clone(&sink) as _;
+            let request = ItemId::from_str(core.request.id.as_str());
+            driver(dir.path(), &core)?
+                .park(&SessionId::new(), &events, &ToolCallId::new(), &request)
+                .await?;
+            assert_eq!(sink.summaries(), [approval_summary(tool, None)]);
+            assert_eq!(core.asked(), asked);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_text_is_complete_or_left_out() {
+        let full = "x".repeat(MAX_QUESTION_BYTES);
+        let text = full.clone();
+        assert_eq!(bounded_question(async { Ok(text) }).await, Some(full));
+        let long = "x".repeat(MAX_QUESTION_BYTES + 1);
+        assert_eq!(bounded_question(async { Ok(long) }).await, None);
+        // Why a call cannot be done is a text too.
+        let refused = bounded_question(async { Err("unknown host".to_owned()) }).await;
+        assert_eq!(refused.as_deref(), Some("unknown host"));
+        assert_eq!(bounded_question(std::future::pending()).await, None);
     }
 }

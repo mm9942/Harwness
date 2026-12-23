@@ -8,10 +8,11 @@ use super::{FollowUp, Submission};
 use crate::personal_uia_memory::RememberDirective;
 
 pub(super) fn listen(
-    _submission: &Submission,
+    submission: &Submission,
     message: &PersonalForegroundMessage,
 ) -> Option<FollowUp> {
-    let directive = RememberDirective::parse(&message.text, &message.client_message_id)?;
+    let directive = RememberDirective::parse(&message.text, &message.client_message_id)?
+        .in_thread(submission.thread.clone())?;
     Some(Box::new(move |committed| {
         Box::pin(directive.after_commit(
             committed.home,

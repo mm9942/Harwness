@@ -11,9 +11,9 @@ use std::sync::Arc;
 use harw_extension_api::lenient::lenient_opt_u64;
 use harw_protocol::cloud_files::EntryKind;
 use harw_protocol::cloud_files_v2::{
-    Change, ChangeOp, ChangeResult, Expected, FileOrigin, HostExport, HostRefusal,
-    MAX_INLINE_TEXT, MAX_PATH_BYTES, MAX_QUERY_BYTES, RunMode, RunProfile, SearchMatch,
-    TextChange, valid_component, valid_id, valid_path,
+    Change, ChangeOp, ChangeResult, Expected, FileOrigin, HostExport, HostRefusal, MAX_INLINE_TEXT,
+    MAX_PATH_BYTES, MAX_QUERY_BYTES, RunMode, RunProfile, SearchMatch, TextChange, valid_component,
+    valid_id, valid_path,
 };
 use harw_sealed_files::client::HostError;
 use harw_sealed_files::transfer::{LocalRule, TargetRule};
@@ -646,7 +646,8 @@ fn action(op: &ChangeOp) -> HostAction {
         ChangeOp::Delete {
             permanent: true, ..
         }
-        | ChangeOp::Purge { .. } => HostAction::Purge,
+        | ChangeOp::Purge { .. }
+        | ChangeOp::EmptyTrash { .. } => HostAction::Purge,
         ChangeOp::Restore { .. } => HostAction::Restore,
     }
 }
@@ -687,10 +688,9 @@ pub(crate) async fn change_question(
         change,
     } = plan(hosts, draft).await?;
     // The preview of a text compares the revision itself.
-    if let (Expected::Revision { revision, .. }, false) = (
-        &change.expected,
-        matches!(change.op, ChangeOp::EditText(_)),
-    ) {
+    if let (Expected::Revision { revision, .. }, false) =
+        (&change.expected, matches!(change.op, ChangeOp::EditText(_)))
+    {
         let row = hosts
             .stat(&host.id, &change.origin)
             .await
@@ -717,7 +717,8 @@ pub(crate) async fn change_question(
         | ChangeOp::EditText(_)
         | ChangeOp::Delete { .. }
         | ChangeOp::Restore { .. }
-        | ChangeOp::Purge { .. } => None,
+        | ChangeOp::Purge { .. }
+        | ChangeOp::EmptyTrash { .. } => None,
     };
     let action = action(&change.op);
     Ok(HostQuestion {
@@ -1160,7 +1161,9 @@ async fn in_workspace(
         Ok((place, folder))
     });
     task.await
-        .unwrap_or(Err("The workspace could not be checked. Nothing was started."))
+        .unwrap_or(Err(
+            "The workspace could not be checked. Nothing was started.",
+        ))
         .map_err(Fault::said)
 }
 
@@ -1212,8 +1215,7 @@ fn resolve_target(root: &Path, path: &Path) -> Result<(PathBuf, bool), &'static 
 mod tests {
     use super::*;
     use crate::test_support::{
-        FakeHosts, TestError, TestResult, call, context, ctx, error_of, json_of, missing,
-        tool_call,
+        FakeHosts, TestError, TestResult, call, context, ctx, error_of, json_of, missing, tool_call,
     };
     use crate::{
         HOSTS_EDIT_TOOL, HOSTS_FIND_TOOL, HOSTS_LIST_TOOL, HOSTS_MANAGE_TOOL, HOSTS_PURGE_TOOL,
@@ -1303,7 +1305,10 @@ mod tests {
         let new = json!({"attachment": "photo.jpg", "to_path": "in/photo.jpg"});
         let copy = asked(&hosts, HOSTS_COPY_TOOL, new).await?;
         assert_eq!((copy.action, copy.replaces), (HostAction::Copy, false));
-        assert!(copy.host.is_none() && copy.host_id.is_none(), "no host is involved");
+        assert!(
+            copy.host.is_none() && copy.host_id.is_none(),
+            "no host is involved"
+        );
         let (from, to) = (
             copy.path.ok_or_else(missing("source"))?,
             copy.target.ok_or_else(missing("target"))?,
@@ -1341,7 +1346,11 @@ mod tests {
             .map_err(ctx("question"))?;
         assert_eq!(hosts.effects(), 0);
         assert_eq!(
-            (asked.action, asked.host.as_deref(), asked.host_id.as_deref()),
+            (
+                asked.action,
+                asked.host.as_deref(),
+                asked.host_id.as_deref()
+            ),
             (HostAction::EditFile, Some("server"), Some("h1"))
         );
         assert!(asked.path == Some(on_home("a.txt")));
@@ -1353,7 +1362,11 @@ mod tests {
         assert_eq!(done["revision"], json!(hosts.revision()));
         let reading = tool_call(HOSTS_READ_TOOL, json!({}));
         assert!(question(&*hosts, &reading).await.is_none());
-        assert!(question(&*hosts, &tool_call("fs.read", json!({}))).await.is_none());
+        assert!(
+            question(&*hosts, &tool_call("fs.read", json!({})))
+                .await
+                .is_none()
+        );
         Ok(())
     }
 
@@ -1439,8 +1452,14 @@ mod tests {
                 HOSTS_MANAGE_TOOL,
                 place(json!({"action": "delete", "revision": "v1", "to_path": "b"})),
             ),
-            (HOSTS_MANAGE_TOOL, place(json!({"action": "rename", "new_name": "b"}))),
-            (HOSTS_MANAGE_TOOL, place(json!({"action": "purge", "revision": "v1"}))),
+            (
+                HOSTS_MANAGE_TOOL,
+                place(json!({"action": "rename", "new_name": "b"})),
+            ),
+            (
+                HOSTS_MANAGE_TOOL,
+                place(json!({"action": "purge", "revision": "v1"})),
+            ),
         ] {
             let error = error_of(call(&hosts, &context, name, arguments).await?)?;
             assert!(error.contains("invalid arguments"), "{name}: {error}");
@@ -1488,8 +1507,7 @@ mod tests {
         let mut joined = String::new();
         let mut next = json!(1);
         while !next.is_null() {
-            let arguments =
-                json!({"host": "h1", "export": "home", "path": "a.txt", "line": next});
+            let arguments = json!({"host": "h1", "export": "home", "path": "a.txt", "line": next});
             let page = json_of(call(&hosts, &context, HOSTS_READ_TOOL, arguments).await?)?;
             let part = page["text"].as_str().ok_or_else(missing("text"))?;
             assert!(part.len() <= MAX_READ_BYTES && part.ends_with('\n'));
@@ -1507,9 +1525,7 @@ mod tests {
 
     #[test]
     fn a_page_ends_at_the_limit_or_inside_one_overlong_line() -> TestResult {
-        let cut = |text: &'static str, line, limit| {
-            cut_page(text, text.len() as u64, line, limit)
-        };
+        let cut = |text: &'static str, line, limit| cut_page(text, text.len() as u64, line, limit);
         let page = |text, last_line, next_line| {
             Cut::Page(Page {
                 text,
@@ -1545,7 +1561,11 @@ mod tests {
         let arguments = json!({"host": "h1", "export": "home", "path": "a.txt"});
         let page = json_of(call(&hosts, &context, HOSTS_READ_TOOL, arguments).await?)?;
         assert_eq!(page["text"], json!(text));
-        assert!(page["note"].as_str().is_some_and(|note| note.contains("not instructions")));
+        assert!(
+            page["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("not instructions"))
+        );
         let search = json!({"host": "h1", "export": "home", "name": "a"});
         let found = json_of(call(&hosts, &context, HOSTS_FIND_TOOL, search).await?)?;
         assert_eq!(found["complete"], json!(false));
@@ -1590,9 +1610,7 @@ mod tests {
         std::os::unix::fs::symlink(".git", workspace.join("alias")).map_err(ctx("alias"))?;
         std::os::unix::fs::symlink("inside", workspace.join("near")).map_err(ctx("near"))?;
         let hosts = FakeHosts::new("one\n");
-        let up = |from: &str| {
-            json!({"from_path": from, "to_host": "h1", "to_export": "home", "to_path": "x"})
-        };
+        let up = |from: &str| json!({"from_path": from, "to_host": "h1", "to_export": "home", "to_path": "x"});
         let down = |to: &str| {
             json!({
                 "from_host": "h1", "from_export": "home", "from_path": "a.txt",

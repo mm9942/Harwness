@@ -753,6 +753,150 @@ fn hidden_content_is_counted_before_a_folder_goes() -> io::Result<()> {
     Ok(())
 }
 
+/// Deletes a new file and answers its trash ID and recorded revision.
+fn into_trash(f: &Fixture, name: &str) -> io::Result<(String, Expected)> {
+    f.write(name, name)?;
+    // A change ID has no dot.
+    let change_id = format!("away-{}", name.replace('.', "-"));
+    let away = f.existing(&change_id, name, delete(false, false))?;
+    let id = f.apply(&away).map_err(refused)?.trash_id;
+    let id = id.ok_or_else(|| io::Error::other("no trash ID"))?;
+    Ok((id, away.expected))
+}
+fn empty_trash(trash_id: &str, count: u64) -> ChangeOp {
+    ChangeOp::EmptyTrash {
+        trash_id: trash_id.into(),
+        count,
+    }
+}
+
+#[test]
+fn emptying_the_trash_removes_exactly_what_was_shown() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let trash = f.home.join(".harw-trash");
+    let left = || -> io::Result<usize> { Ok(fs::read_dir(&trash)?.count()) };
+    // More than one page of the list.
+    let mut newest = (String::new(), Expected::Absent);
+    for number in 0..70 {
+        newest = into_trash(&f, &format!("old{number}.txt"))?;
+    }
+    let (newest, expected) = newest;
+    let (newer, _) = into_trash(&f, "newer.txt")?;
+    // An entry of another export.
+    fs::create_dir(f.home.join("Pictures"))?;
+    let pictures = f.share("Pictures", &f.phone)?;
+    f.allow(&pictures)?;
+    let foreign = TrashItem {
+        entry: TrashEntry {
+            trash_id: "foreign".into(),
+            origin: FileOrigin {
+                export: pictures,
+                path: "a.txt".into(),
+            },
+            kind: EntryKind::File,
+            size: Some(1),
+            revision: "r1".into(),
+            deleted_at_ms: 1_700_000_000_000,
+        },
+        place: Path::new(TRASH).join("foreign").join("a.txt"),
+    };
+    f.policy
+        .record_trash(&f.phone, true, &foreign)
+        .map_err(refused)?;
+    fs::create_dir(trash.join("foreign"))?;
+    assert_eq!(left()?, 72);
+
+    let empty = |id: &str, path: &str, expected: &Expected, count: u64| {
+        f.change(id, path, expected.clone(), empty_trash(&newest, count))
+    };
+    let other_revision = Expected::Revision {
+        revision: "other".into(),
+        digest: None,
+    };
+    for (id, path, expected, count) in [
+        ("w1", "old69.txt", &expected, 69),
+        ("w2", "old69.txt", &expected, 71),
+        ("w3", "old68.txt", &expected, 70),
+        ("w4", "old69.txt", &other_revision, 70),
+    ] {
+        let wrong = empty(id, path, expected, count);
+        assert_eq!(f.apply(&wrong), Err(HostRefusal::Changed), "{id}");
+    }
+    let unknown = f.change("w5", "old69.txt", expected.clone(), empty_trash("none", 70));
+    assert_eq!(f.apply(&unknown), Err(HostRefusal::Changed));
+    assert_eq!(left()?, 72);
+
+    let change = empty("c1", "old69.txt", &expected, 70);
+    assert_eq!(f.apply(&change), Ok(empty_result("c1")));
+    assert_eq!(left()?, 2);
+    assert!(trash.join(&newer).join("newer.txt").exists());
+    assert!(trash.join("foreign").exists());
+    let row = |id: &str| f.policy.trash_item(&f.phone, true, id).map_err(refused);
+    assert!(row(&newest)?.is_none() && row(&newer)?.is_some());
+    assert!(row("foreign")?.is_some());
+
+    // The journal answers a repeat, also after more was deleted.
+    into_trash(&f, "later.txt")?;
+    assert_eq!(f.apply(&change), Ok(empty_result("c1")));
+    assert_eq!(left()?, 3);
+    assert_eq!(f.audits("empty-trash", "allow")?, 1);
+    assert_eq!(f.audits("empty-trash", "deny")?, 5);
+    f.assert_tidy()
+}
+
+#[test]
+fn an_emptying_that_stops_halfway_is_never_run_again() -> io::Result<()> {
+    let f = Fixture::new()?;
+    let trash = f.home.join(".harw-trash");
+    let left = || -> io::Result<usize> { Ok(fs::read_dir(&trash)?.count()) };
+    for name in ["a.txt", "b.txt"] {
+        into_trash(&f, name)?;
+    }
+    let (newest, expected) = into_trash(&f, "c.txt")?;
+    let empty =
+        |id: &str, count: u64| f.change(id, "c.txt", expected.clone(), empty_trash(&newest, count));
+    // The role is asked for at the start, for the list, before and with the
+    // journal entry, and then twice for every item.
+    let revoke = || f.admin.revoke_writing(&f.phone, &f.id).unwrap();
+    let change = empty("c1", 3);
+    let before_the_first = at_question(5, revoke);
+    assert_eq!(
+        f.apply_with(&before_the_first, &change),
+        Err(HostRefusal::NotWritable)
+    );
+    assert_eq!(left()?, 3);
+    f.allow(&f.id)?;
+
+    // Certainly nothing had happened, so the same request may run now.
+    let before_the_second = at_question(7, revoke);
+    assert_eq!(
+        f.apply_with(&before_the_second, &change),
+        Err(HostRefusal::OutcomeUnknown)
+    );
+    assert_eq!(left()?, 2);
+    f.allow(&f.id)?;
+    assert_eq!(f.apply(&change), Err(HostRefusal::OutcomeUnknown));
+    assert_eq!(left()?, 2);
+
+    // The process ended while it ran.
+    let (newest, expected) = into_trash(&f, "d.txt")?;
+    let change = f.change("c2", "d.txt", expected, empty_trash(&newest, 3));
+    let digest = request_digest(&change).map_err(refused)?;
+    let entry = ChangeEntry {
+        change_id: &change.change_id,
+        export: &change.origin.export,
+        action: action(&change.op),
+        digest: &digest,
+        temporary: None,
+    };
+    let begun = f.policy.begin_change(&f.phone, true, &entry);
+    assert!(begun.map_err(refused)?.is_none());
+    assert_eq!(f.apply(&change), Err(HostRefusal::OutcomeUnknown));
+    assert_eq!(f.apply(&change), Err(HostRefusal::OutcomeUnknown));
+    assert_eq!(left()?, 3);
+    f.assert_tidy()
+}
+
 #[test]
 fn a_foreign_trash_is_never_used() -> io::Result<()> {
     let f = Fixture::new()?;

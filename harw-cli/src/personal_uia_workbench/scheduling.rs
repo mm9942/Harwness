@@ -1,9 +1,10 @@
 //! Device authority for remote scheduling is separate from sharing notes.
 //! Replacing the underlying share revokes controls and the schedules it
 //! authorized. The base grant only covers one-shot reminders. Recurring
-//! reminders, unattended research and read-only watches each need their own
-//! enrollment on top of it. All three are off by default and none implies
-//! another.
+//! reminders, unattended research, read-only watches and later reflections with
+//! overviews each need their own enrollment on top of it. All four are off by
+//! default and none implies another. A topic research needs two of them, the
+//! one for research and the one for reflections, and ends with either.
 use harw_ops::workbench::agenda::{Action, Binding, Entry, Status};
 use harw_session_host::HostError;
 use harw_types::WorkId;
@@ -30,6 +31,8 @@ enum Enrollment {
     AutomationReminders,
     /// Unbeaufsichtigte Abrufe genau geprüfter öffentlicher HTTPS-Seiten.
     AutomationResearch,
+    /// Spätere Überlegungen und regelmäßige Überblicke. Eine Themenrecherche braucht zusätzlich automation-research.
+    AutomationThinking,
     /// Lesende Beobachtungen von Sitzungen, Projekten, Aufträgen und Zielen anlegen und entfernen.
     Watches,
 }
@@ -39,6 +42,7 @@ impl Enrollment {
         match self {
             Self::AutomationReminders => grant.automation_reminders,
             Self::AutomationResearch => grant.automation_research,
+            Self::AutomationThinking => grant.automation_thinking,
             Self::Watches => grant.watches,
         }
     }
@@ -48,7 +52,11 @@ impl Enrollment {
     fn ends(self, row: &Entry) -> bool {
         match (self, &row.plan.action) {
             (Self::AutomationReminders, Action::Reminder) => row.plan.recurrence.is_some(),
-            (Self::AutomationResearch, Action::Research { .. }) => true,
+            (Self::AutomationResearch, Action::Research { .. } | Action::Survey { .. }) => true,
+            (
+                Self::AutomationThinking,
+                Action::Briefing { .. } | Action::Reflect { .. } | Action::Survey { .. },
+            ) => true,
             _ => false,
         }
     }
@@ -82,6 +90,9 @@ pub(super) struct Grant {
     pub(super) automation_reminders: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) automation_research: bool,
+    /// Reflections and overviews. A topic research also needs automation_research.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) automation_thinking: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) watches: bool,
 }
@@ -129,6 +140,12 @@ pub(super) fn valid(state: &State, revision: u64) -> bool {
                                 && match row.plan.action {
                                     Action::Reminder => true,
                                     Action::Research { .. } => grant.automation_research,
+                                    Action::Briefing { .. } | Action::Reflect { .. } => {
+                                        grant.automation_thinking
+                                    }
+                                    Action::Survey { .. } => {
+                                        grant.automation_thinking && grant.automation_research
+                                    }
                                     _ => false,
                                 }
                         })
@@ -158,6 +175,8 @@ pub(super) fn withdraw(
             }
         }
     }
+    // The progress of an ended topic research must not outlive it.
+    session.state.agenda.settle_surveys();
     end_watches(&mut session.state, binding);
     session
         .state
@@ -251,6 +270,7 @@ pub(super) fn manage(
             key,
             automation_reminders: false,
             automation_research: false,
+            automation_thinking: false,
             watches: false,
         });
         key.zeroize();
@@ -289,7 +309,8 @@ fn enroll(
     let answer = |state: &str, grant: &Grant| {
         json!({
             "state":state,"automation_reminders":grant.automation_reminders,
-            "automation_research":grant.automation_research,"watches":grant.watches,
+            "automation_research":grant.automation_research,
+            "automation_thinking":grant.automation_thinking,"watches":grant.watches,
             "sharing_revision":grant.revision,
             "expires_at":owner.grant.expires_at,
         })
@@ -353,6 +374,10 @@ fn enroll(
                 "edit_or_resume_research",
                 "allow_or_refuse_websites_asked_for_by_a_topic_research",
             ],
+            (Access::On, Enrollment::AutomationThinking) => vec![
+                "create_reflections_and_recurring_overviews_from_plain_owner_notes",
+                "create_topic_research_together_with_automation_research",
+            ],
             (Access::On, Enrollment::Watches) => {
                 vec!["create_and_remove_read_only_watches_reported_to_the_own_inbox"]
             }
@@ -361,7 +386,12 @@ fn enroll(
             Enrollment::AutomationReminders => {
                 "recurring_reminders_approved_through_this_device_grant"
             }
-            Enrollment::AutomationResearch => "research_approved_through_this_device_grant",
+            Enrollment::AutomationResearch => {
+                "research_and_topic_research_approved_through_this_device_grant"
+            }
+            Enrollment::AutomationThinking => {
+                "reflections_overviews_and_topic_research_approved_through_this_device_grant"
+            }
             Enrollment::Watches => "watches_created_through_this_device_grant",
         };
         return Ok(json!({
@@ -371,6 +401,10 @@ fn enroll(
             "independent_of":match enrollment {
                 Enrollment::AutomationReminders => json!(Enrollment::AutomationResearch),
                 Enrollment::AutomationResearch => json!(Enrollment::AutomationReminders),
+                // A topic research needs both this right and the one for research.
+                Enrollment::AutomationThinking => {
+                    json!([Enrollment::AutomationReminders, Enrollment::Watches])
+                }
                 Enrollment::Watches => {
                     json!([Enrollment::AutomationReminders, Enrollment::AutomationResearch])
                 }
@@ -378,7 +412,8 @@ fn enroll(
             "switching_off_revokes":off_revokes,
             "revokes_now":ended.iter().chain(&ended_watches).collect::<Vec<_>>(),
             "each_change_requires_device_review":true,
-            "model_access":false,"allow_other_recipients":false,
+            "model_access":matches!(enrollment, Enrollment::AutomationThinking),
+            "allow_other_recipients":false,
         }));
     }
     for id in &ended {
@@ -391,6 +426,7 @@ fn enroll(
             scheduler::invalidate(owner, row, Status::Revoked)?;
         }
     }
+    session.state.agenda.settle_surveys();
     if !ended_watches.is_empty() {
         end_watches(&mut session.state, binding);
     }
@@ -409,6 +445,7 @@ fn enroll(
     match enrollment {
         Enrollment::AutomationReminders => grant.automation_reminders = next == Access::On,
         Enrollment::AutomationResearch => grant.automation_research = next == Access::On,
+        Enrollment::AutomationThinking => grant.automation_thinking = next == Access::On,
         Enrollment::Watches => grant.watches = next == Access::On,
     }
     let applied = answer("applied", grant);
@@ -428,7 +465,7 @@ mod tests {
     use harw_knowledge::workbench::assistant::{
         AssistantScope, Author, NoteChange, NoteContent, Notebook,
     };
-    use harw_ops::workbench::agenda::{Agenda, Plan};
+    use harw_ops::workbench::agenda::{Agenda, Plan, Question};
     use harw_types::{ContentDigest, DeviceId};
     use jiff::{SignedDuration, Timestamp};
 
@@ -453,6 +490,7 @@ mod tests {
             key: [7; 32],
             automation_reminders: false,
             automation_research: false,
+            automation_thinking: false,
             watches: false,
         })
     }
@@ -473,6 +511,10 @@ mod tests {
         watching.watches = true;
         let loaded: Grant = serde_json::from_str(&serde_json::to_string(&watching)?)?;
         assert!(!loaded.automation_reminders && !loaded.automation_research && loaded.watches);
+        let mut thinking = grant()?;
+        thinking.automation_thinking = true;
+        let loaded: Grant = serde_json::from_str(&serde_json::to_string(&thinking)?)?;
+        assert!(loaded.automation_thinking && !loaded.automation_research && !loaded.watches);
         Ok(())
     }
 
@@ -584,6 +626,125 @@ mod tests {
         grant.automation_research = true;
         assert!(valid(&state, 3));
         assert!(!valid(&state, 2));
+        Ok(())
+    }
+
+    /// An approved schedule with this action.
+    fn entry(action: Action) -> Result<Entry, Box<dyn std::error::Error>> {
+        let now = Timestamp::now();
+        let expires_at = now.checked_add(SignedDuration::from_hours(24))?;
+        let create = NoteChange::Create {
+            author: Author::Owner,
+            content: NoteContent {
+                title: None,
+                text: "Which offer is best?".into(),
+                tags: Vec::new(),
+                checklist: Vec::new(),
+            },
+        };
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        let source = Notebook::new(scope)
+            .apply(&WorkId::try_from_str("note")?, 0, create, now)?
+            .note;
+        Ok(Entry {
+            plan: Plan {
+                id: WorkId::try_from_str("later")?,
+                source,
+                action,
+                due_at: expires_at,
+                timezone: "UTC".into(),
+                expires_at,
+                recurrence: None,
+                quiet_hours: None,
+            },
+            binding: binding()?,
+            approval: ContentDigest::of(b"approval"),
+            approved_at: now,
+            revision: 1,
+            status: Status::Scheduled,
+            next_due: Some(expires_at),
+            reservation: None,
+            runs: Vec::new(),
+            anchor: None,
+            detached: None,
+        })
+    }
+
+    fn reflection() -> Action {
+        Action::Reflect {
+            about: Question::Note {},
+            memories: Vec::new(),
+            processor: ContentDigest::of(b"route"),
+        }
+    }
+
+    fn overview() -> Action {
+        Action::Briefing {
+            processor: ContentDigest::of(b"route"),
+        }
+    }
+
+    fn topic() -> Result<Action, Box<dyn std::error::Error>> {
+        Ok(Action::Survey {
+            topic: WorkId::try_from_str("offers")?,
+            search_host: "search.example.org".into(),
+            processor: ContentDigest::of(b"route"),
+            only_changes: false,
+            records: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn thinking_and_topic_research_are_only_listed_with_their_rights() -> TestResult {
+        let scope = AssistantScope::from_catalog_digest(ContentDigest::of(b"instance"));
+        for (action, both) in [(reflection(), false), (overview(), false), (topic()?, true)] {
+            let row = entry(action)?;
+            let mut listed = grant()?;
+            listed.reminders.push(row.plan.id.clone());
+            let mut state = State {
+                notes: Notebook::new(scope),
+                setup_proposal: None,
+                setup_steps: Vec::new(),
+                agenda: Agenda::default(),
+                enrolled: vec![binding()?],
+                sharing: vec![Sharing {
+                    binding: binding()?,
+                    revision: NonZeroU64::new(2).ok_or("revision")?,
+                    writable: false,
+                }],
+                planning: Vec::new(),
+                scheduling: vec![listed],
+                diagnosis: Default::default(),
+                watches: Vec::new(),
+            };
+            state.agenda.entries.push(row);
+            for (research, thinking, expected) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, !both),
+                (true, true, true),
+            ] {
+                let grant = state.scheduling.first_mut().ok_or("grant")?;
+                grant.automation_reminders = true;
+                grant.watches = true;
+                grant.automation_research = research;
+                grant.automation_thinking = thinking;
+                assert_eq!(valid(&state, 3), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_topic_research_ends_with_either_of_its_rights() -> TestResult {
+        for (action, research) in [(reflection(), false), (overview(), false), (topic()?, true)] {
+            let row = entry(action)?;
+            assert!(Enrollment::AutomationThinking.ends(&row));
+            assert_eq!(Enrollment::AutomationResearch.ends(&row), research);
+            assert!(!Enrollment::AutomationReminders.ends(&row));
+            assert!(!Enrollment::Watches.ends(&row));
+        }
+        assert!(!Enrollment::AutomationThinking.ends(&entry(Action::Reminder)?));
         Ok(())
     }
 

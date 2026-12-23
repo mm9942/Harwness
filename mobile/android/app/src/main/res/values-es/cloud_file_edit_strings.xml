@@ -73,6 +73,13 @@
     <string name="cloud_edit_restore_as">Ya hay algo en el lugar original de %1$s. ¿Restaurarlo como %2$s?</string>
     <string name="cloud_edit_purge">Eliminar definitivamente</string>
     <string name="cloud_edit_purge_body">¿Eliminar %1$s definitivamente? No se puede deshacer.</string>
+    <string name="cloud_edit_empty_trash">Vaciar papelera</string>
+    <string name="cloud_edit_empty_trash_done">Se ha vaciado la papelera.</string>
+    <string name="cloud_edit_empty_trash_unsupported">Este dispositivo aún no puede vaciar su papelera. Necesita una versión más reciente de harw.</string>
+    <plurals name="cloud_edit_empty_trash_body">
+        <item quantity="one">¿Eliminar definitivamente %1$d elemento de la papelera? No se puede deshacer.</item>
+        <item quantity="other">¿Eliminar definitivamente los %1$d elementos de la papelera? No se puede deshacer.</item>
+    </plurals>
     <string name="cloud_edit_move_to">Mover a</string>
     <string name="cloud_edit_copy_to">Copiar a</string>
     <string name="cloud_edit_move_here">Mover aquí</string>

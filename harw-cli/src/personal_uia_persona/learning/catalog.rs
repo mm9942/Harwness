@@ -11,8 +11,6 @@ use harw_runtime::personal_persona::{
     },
     claim::{Assertion, Claim, ClaimRefusal, ClaimSource, ClaimState, Confidence, Destination},
 };
-use harw_session_host::{PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt};
-use harw_session_store::TranscriptStore;
 use harw_types::WorkId;
 
 use super::{
@@ -305,18 +303,16 @@ impl Context<'_> {
             return Err(HostError::Revoked);
         }
         self.require_note_conversation()?;
-        let transcripts = TranscriptStore::new(&self.target.instance_dir().join("transcripts"));
-        let receipt = read_persistent_uia_completed_receipt(
-            self.catalog,
-            self.record,
-            &transcripts,
+        // A note names no conversation, so the message must be open in all.
+        if conversation::kept_out_anywhere(self.directory, &source.user_message) {
+            return Err(HostError::Revoked);
+        }
+        let receipt = completed_pair(
+            (self.catalog, self.record),
+            &self.target.instance_dir(),
             self.target.member(),
-            PersonalUiaReceiptRequest {
-                client_request_id: &source.client_request_id,
-                user_message: &source.user_message,
-                assistant_message: &source.assistant_message,
-                text_digest: source.text_digest,
-            },
+            None,
+            source,
         )?;
         Ok(ClaimSource::OwnerMessage {
             message: source.user_message.clone(),
@@ -469,10 +465,18 @@ impl Context<'_> {
             if claim.from_conversation() {
                 self.require_note_conversation()?;
             }
+            if self.cites_kept_out(claim) {
+                return Err(HostError::Revoked);
+            }
             let row = note_row(&next, id, claim, now);
             let token = self.token(&("accept-note", id))?;
             self.settle_note("accept-note", ("note", row), next, token, &input.confirm)
         })
+    }
+
+    fn cites_kept_out(&self, claim: &Claim) -> bool {
+        conversation::cited_messages(claim)
+            .any(|message| conversation::kept_out_anywhere(self.directory, message))
     }
 
     /// Works while learning is paused, the conversation is excluded or the
@@ -561,7 +565,16 @@ impl Context<'_> {
             Some(used) if *used != token.to_string() => return Err(HostError::Revoked),
             _ if !changed => "unchanged",
             Some(_) => {
-                self.write(next, self.snapshot.fields.clone(), token)?;
+                let added: Vec<Claim> = next
+                    .claims()
+                    .iter()
+                    .filter(|(id, claim)| self.state.claims().get(*id) != Some(*claim))
+                    .map(|(_, claim)| claim.clone())
+                    .collect();
+                // A cited message may be excluded since the preview.
+                self.write_guarded(next, self.snapshot.fields.clone(), token, &|| {
+                    !added.iter().any(|claim| self.cites_kept_out(claim))
+                })?;
                 "stored"
             }
             None => "preview",

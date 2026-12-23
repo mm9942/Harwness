@@ -44,6 +44,7 @@ impl Fixture {
         Origin {
             directory: &self.directory,
             key: self.key(),
+            thread: None,
             message,
             digest: ContentDigest::of(text.as_bytes()),
         }
@@ -114,7 +115,7 @@ fn a_missing_file_is_empty_and_a_damaged_one_an_error() -> TestResult {
     fs::set_permissions(fixture.path.join(FILE), fs::Permissions::from_mode(0o600))?;
     assert!(fixture.journal().is_err());
     let message = ItemId::new();
-    assert!(has_noted(&fixture.directory, fixture.key(), &message).is_err());
+    assert!(has_noted(&fixture.directory, fixture.key(), None, &message).is_err());
     let noted = note(
         &fixture.origin(&message, "note it"),
         draft(note_of("Tomaten")),
@@ -199,7 +200,12 @@ fn a_noted_proposal_stays_hidden_until_the_reply() -> TestResult {
     let evidence = "put tomatoes on my list";
     let refused = note(&origin, draft(note_of("tomatoes")), evidence, || false);
     assert_eq!(refused, Noted::Unknown);
-    assert!(!has_noted(&fixture.directory, fixture.key(), &message)?);
+    assert!(!has_noted(
+        &fixture.directory,
+        fixture.key(),
+        None,
+        &message
+    )?);
     for _ in 0..2 {
         // The same proposal is there only once.
         let noted = note(&origin, draft(note_of("tomatoes")), evidence, || true);
@@ -208,12 +214,19 @@ fn a_noted_proposal_stays_hidden_until_the_reply() -> TestResult {
     let journal = fixture.journal()?;
     assert_eq!((journal.rows.len(), journal.revision), (1, 0));
     assert!(journal.rows[0].shown(fixture.now, None).is_none());
-    assert!(has_noted(&fixture.directory, fixture.key(), &message)?);
+    assert!(has_noted(
+        &fixture.directory,
+        fixture.key(),
+        None,
+        &message
+    )?);
 
     let committed = Reply {
         message: &message,
         reply: &reply,
         text,
+        thread: None,
+        about: None,
     };
     let key = fixture.key();
     promote(&fixture.directory, key, &committed, None, true, || true)?;
@@ -274,6 +287,8 @@ fn only_the_owners_own_words_can_show_a_noted_proposal() -> TestResult {
             message: &message,
             reply: &reply,
             text,
+            thread: None,
+            about: None,
         };
         settle(
             &mut journal,
@@ -321,6 +336,8 @@ fn a_fixed_phrase_wins_and_an_answer_ends_the_older_question() -> TestResult {
         message: &message,
         reply: &reply,
         text,
+        thread: None,
+        about: None,
     };
     // The class does not matter for what the host reads itself.
     let local = Some(draft(remind(Some(later))));
@@ -381,6 +398,8 @@ fn ending_a_schedule_and_ending_work_do_not_replace_each_other() -> TestResult {
             message: &message,
             reply: &reply,
             text,
+            thread: None,
+            about: None,
         };
         let key = fixture.key();
         Ok(settle(
@@ -479,5 +498,165 @@ fn too_many_proposals_of_one_message_are_refused() -> TestResult {
         note(&origin, draft(wish(98)), "it", || true),
         Noted::Refused
     );
+    Ok(())
+}
+
+fn thread(name: &str) -> TestResult<AssistantThreadId> {
+    Ok(AssistantThreadId::parse(name).map_err(|_| "thread")?)
+}
+
+#[test]
+fn two_conversations_with_the_same_message_id_do_not_meet() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (thread, message) = (thread("holiday")?, ItemId::new());
+    let text = "Could you put tomatoes on my list";
+    let evidence = "put tomatoes on my list";
+    let main = fixture.origin(&message, text);
+    let named = Origin {
+        thread: Some(&thread),
+        ..fixture.origin(&message, text)
+    };
+    let noted = |thread| has_noted(&fixture.directory, fixture.key(), thread, &message);
+    let stored = note(&main, draft(note_of("tomatoes")), evidence, || true);
+    assert_eq!(stored, Noted::Stored);
+    assert!(noted(None)? && !noted(Some(&thread))?);
+    let stored = note(&named, draft(note_of("tomatoes")), evidence, || true);
+    assert_eq!(stored, Noted::Stored);
+    let mut journal = fixture.journal()?;
+    assert_eq!(journal.rows.len(), 2);
+    let (first, second) = (journal.rows[0].id.clone(), journal.rows[1].id.clone());
+    assert_ne!(first, second);
+    assert_eq!(journal.rows[1].thread.as_ref(), Some(&thread));
+
+    // An open question in the main conversation about the same kind.
+    let mut asked = fixture.row(note_of("which one"), fixture.now)?;
+    asked.question = Some(AssistantIntentQuestion::Target);
+    let question = asked.id.clone();
+    shown(&mut journal, asked, Phase::NeedsAnswer)?;
+
+    let reply = ItemId::new();
+    let settled = |thread| Reply {
+        message: &message,
+        reply: &reply,
+        text,
+        thread,
+        about: None,
+    };
+    let (key, now) = (fixture.key(), fixture.now);
+    settle(&mut journal, key, &settled(Some(&thread)), None, true, now)?;
+    let phase = |journal: &Journal, id: &str| journal.row(id).map(|row| row.phase);
+    assert_eq!(phase(&journal, &second), Some(Phase::Pending));
+    assert_eq!(phase(&journal, &first), Some(Phase::Staged));
+    assert_eq!(phase(&journal, &question), Some(Phase::NeedsAnswer));
+    let row = journal
+        .row(&second)
+        .and_then(|row| row.shown(now, None))
+        .ok_or("not shown")?;
+    assert_eq!(row.source.thread.as_ref(), Some(&thread));
+
+    settle(&mut journal, key, &settled(None), None, true, now)?;
+    assert_eq!(phase(&journal, &first), Some(Phase::Pending));
+    assert_eq!(phase(&journal, &second), Some(Phase::Pending));
+    assert_eq!(phase(&journal, &question), Some(Phase::Dismissed));
+    fixture.save(&journal)?;
+    Ok(())
+}
+
+#[test]
+fn a_row_of_the_main_conversation_keeps_its_id_and_its_bytes() -> TestResult {
+    let fixture = Fixture::new()?;
+    let row = fixture.row(note_of("tomatoes"), fixture.now)?;
+    let named = serde_json::to_vec(&(
+        "harw.personal-uia.intent/v1",
+        fixture.key(),
+        &row.message,
+        &row.body,
+        row.question,
+    ))?;
+    assert_eq!(row.id, ContentDigest::of(&named).to_string());
+    let same = row.clone().within(fixture.key(), None, None)?;
+    assert!(same == row);
+    let stored = serde_json::to_value(&same)?;
+    assert!(stored.get("thread").is_none() && stored.get("about").is_none());
+
+    let thread = thread("holiday")?;
+    let named = row.clone().within(fixture.key(), Some(&thread), None)?;
+    assert_ne!(named.id, row.id);
+    assert_eq!(serde_json::to_value(&named)?["thread"], "holiday");
+    Ok(())
+}
+
+#[test]
+fn an_isolated_project_gets_no_proposal() -> TestResult {
+    let fixture = Fixture::new()?;
+    let project = thread(&format!("project-{}", "b2".repeat(32)))?;
+    assert!(project.project_part().is_some());
+    let row = fixture.row(note_of("tomatoes"), fixture.now)?;
+    assert!(
+        row.clone()
+            .within(fixture.key(), Some(&project), None)
+            .is_err()
+    );
+    let message = ItemId::new();
+    let origin = Origin {
+        thread: Some(&project),
+        ..fixture.origin(&message, "note it")
+    };
+    let noted = note(&origin, draft(note_of("tomatoes")), "note it", || true);
+    assert_eq!(noted, Noted::Refused);
+    // A stored one makes the file invalid.
+    let mut journal = Journal::default();
+    let foreign = Row {
+        thread: Some(project),
+        ..row
+    };
+    shown(&mut journal, foreign, Phase::Pending)?;
+    assert!(fixture.save(&journal).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_the_wish_not_to_generalize_names_another_message() -> TestResult {
+    let fixture = Fixture::new()?;
+    let wish = || AssistantIntentBody::LearningWish {
+        wish: AssistantIntentWish::DoNotGeneralize {},
+    };
+    let before = ItemId::new();
+    for (body, about, valid) in [
+        (wish(), Some(&before), true),
+        // It stays readable, although nobody can confirm it.
+        (wish(), None, true),
+        (note_of("tomatoes"), Some(&before), false),
+    ] {
+        let row = fixture
+            .row(body, fixture.now)?
+            .within(fixture.key(), None, about)?;
+        let mut journal = Journal::default();
+        shown(&mut journal, row, Phase::Pending)?;
+        assert_eq!(fixture.save(&journal).is_ok(), valid);
+    }
+
+    let (message, reply) = (ItemId::new(), ItemId::new());
+    for (body, about, rows) in [
+        (wish(), None, 0),
+        (wish(), Some(&before), 1),
+        (note_of("tomatoes"), Some(&before), 1),
+    ] {
+        let named = body == wish();
+        let mut journal = Journal::default();
+        let committed = Reply {
+            message: &message,
+            reply: &reply,
+            text: "Don't generalize that",
+            thread: None,
+            about,
+        };
+        let (key, now) = (fixture.key(), fixture.now);
+        settle(&mut journal, key, &committed, Some(draft(body)), true, now)?;
+        assert_eq!(journal.rows.len(), rows);
+        if let Some(row) = journal.rows.first() {
+            assert_eq!(row.about.as_ref(), about.filter(|_| named));
+        }
+    }
     Ok(())
 }

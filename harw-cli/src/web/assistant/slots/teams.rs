@@ -10,8 +10,9 @@ use std::{
 };
 
 use harw_protocol::uia::{
-    AssistantContributionResult, AssistantResultComparison, AssistantStepEvidence,
-    AssistantStepProposal, AssistantTask, AssistantTaskOutcome, AssistantTaskRecipient,
+    AssistantContributionResult, AssistantRequestGrant, AssistantRequestMode,
+    AssistantResultComparison, AssistantStepEvidence, AssistantStepProposal, AssistantTask,
+    AssistantTaskOutcome, AssistantTaskRecipient,
 };
 use harw_tui::hosted::HostedConnector as _;
 use harw_types::{ContentDigest, WorkId};
@@ -101,6 +102,7 @@ enum Row {
     Contribution(AssistantContribution),
     Proposal(Box<AssistantStepProposal>),
     Evidence(AssistantStepEvidence),
+    Permission(AssistantRequestGrant),
 }
 
 /// One host preview. It is sent at most once.
@@ -151,6 +153,8 @@ enum Section {
     Contributions,
     Proposals,
     Evidence,
+    /// Permissions to ask, always of all teams.
+    Permissions,
 }
 
 /// A change in the words of the browser. Counts are decimal strings, because
@@ -210,6 +214,20 @@ enum Wish {
     Approve {
         row: String,
     },
+    /// Let the selected assistant ask a member of a shown team by itself.
+    Allow {
+        row: String,
+        member: String,
+        purpose: Kind,
+        mode: AssistantRequestMode,
+        max_requests: u32,
+        max_tokens: String,
+        /// Without a duration it stands until it is withdrawn.
+        lifetime_secs: Option<u32>,
+    },
+    Withdraw {
+        row: String,
+    },
 }
 
 /// One assistant of a task, named by its grant, with its own limits.
@@ -265,8 +283,12 @@ impl Wish {
             | Self::Assign { .. }
             | Self::Approve { .. }
             | Self::Propose { .. }
-            | Self::Link { .. } => true,
-            Self::Archive { .. } | Self::Revoke { .. } | Self::Cancel { .. } => false,
+            | Self::Link { .. }
+            | Self::Allow { .. } => true,
+            Self::Archive { .. }
+            | Self::Revoke { .. }
+            | Self::Cancel { .. }
+            | Self::Withdraw { .. } => false,
         }
     }
 }
@@ -332,7 +354,12 @@ async fn handle(
                     }
                 }
             };
-            if group.is_some() && matches!(section, Section::Teams | Section::Archived) {
+            if group.is_some()
+                && matches!(
+                    section,
+                    Section::Teams | Section::Archived | Section::Permissions
+                )
+            {
                 return Err(Failure::Invalid);
             }
             page(session, home, first(section, group), None).await
@@ -370,6 +397,7 @@ fn first(section: Section, group: Option<String>) -> Call {
         Section::Contributions => Call::Contributions { group, offset },
         Section::Proposals => Call::Proposals { group, offset },
         Section::Evidence => Call::Evidence { group, offset },
+        Section::Permissions => Call::Requests { offset },
     }
 }
 
@@ -396,11 +424,10 @@ fn at(call: &Call, offset: u16) -> Option<Call> {
             group: group.clone(),
             offset,
         },
-        Call::Receipt { .. }
-        | Call::Compare { .. }
-        | Call::Preview { .. }
-        | Call::Requests { .. }
-        | Call::Apply { .. } => return None,
+        Call::Requests { .. } => Call::Requests { offset },
+        Call::Receipt { .. } | Call::Compare { .. } | Call::Preview { .. } | Call::Apply { .. } => {
+            return None;
+        }
     })
 }
 
@@ -648,6 +675,11 @@ async fn page(
             rows.into_iter().map(Row::Evidence).collect(),
             next_offset,
         ),
+        Outcome::Requests { rows, next_offset } => (
+            "permissions",
+            rows.into_iter().map(Row::Permission).collect(),
+            next_offset,
+        ),
         _ => return Err(Failure::Changed),
     };
     let own = session
@@ -664,11 +696,10 @@ async fn page(
         | Call::Contributions { group, offset }
         | Call::Proposals { group, offset }
         | Call::Evidence { group, offset } => (*offset, false, group.clone()),
-        Call::Receipt { .. }
-        | Call::Compare { .. }
-        | Call::Preview { .. }
-        | Call::Requests { .. }
-        | Call::Apply { .. } => return Err(Failure::Changed),
+        Call::Requests { offset } => (*offset, false, None),
+        Call::Receipt { .. } | Call::Compare { .. } | Call::Preview { .. } | Call::Apply { .. } => {
+            return Err(Failure::Changed);
+        }
     };
     let mut visit = Visit {
         grant: reply.grant_revision,
@@ -993,9 +1024,11 @@ fn summary(change: &Change) -> String {
         Change::AllowRequests {
             max_requests,
             max_tokens,
+            expires_at,
             ..
         } => format!(
-            "Team, Anfragen zwischen Assistenten erlauben: höchstens {max_requests} · je {max_tokens} Tokens"
+            "Team, Anfragen zwischen Assistenten erlauben: höchstens {max_requests} · je {max_tokens} Tokens · bis {}",
+            expires_at.map_or_else(|| "zum Zurückziehen".to_owned(), |end| end.to_string())
         ),
         Change::WithdrawRequests { .. } => "Team, Erlaubnis für Anfragen zurückziehen".to_owned(),
     }
@@ -1118,6 +1151,30 @@ impl Visit {
             }
             _ => None,
         }
+    }
+
+    /// Whether the selected assistant can get a permission to ask in this team,
+    /// or the reason why not.
+    fn asking(&self, row: &Group) -> &'static str {
+        let members = &row.content.members;
+        if !self.writable {
+            "read_only"
+        } else if row.archived {
+            "archived"
+        } else if row.content.deadline <= self.checked {
+            "late"
+        } else if !members.iter().any(|member| member.instance == self.own) {
+            "not_member"
+        } else if members.iter().all(|member| member.instance == self.own) {
+            "alone"
+        } else {
+            "ready"
+        }
+    }
+
+    /// The host withdraws a permission only over the assistant that may ask.
+    fn withdrawable(&self, row: &AssistantRequestGrant) -> bool {
+        self.writable && !row.revoked && row.from == self.own
     }
 
     fn named(&self, handle: &str) -> Result<AssistantInstanceId> {
@@ -1255,6 +1312,62 @@ impl Visit {
                 }
                 _ => return Err(Failure::Invalid),
             },
+            Wish::Withdraw { row } => match self.row(row) {
+                Some(Row::Permission(row)) if self.withdrawable(row) => Change::WithdrawRequests {
+                    id: row.id.clone(),
+                    expected: row.revision.get(),
+                },
+                _ => return Err(Failure::Invalid),
+            },
+            Wish::Allow {
+                row,
+                member,
+                purpose,
+                mode,
+                max_requests,
+                max_tokens,
+                lifetime_secs,
+            } => {
+                let row = group(row)?;
+                let to = self.named(member)?;
+                let members = &row.content.members;
+                if self.asking(row) != "ready"
+                    || to == self.own
+                    || !members.iter().any(|member| member.instance == to)
+                {
+                    return Err(Failure::Invalid);
+                }
+                let max_requests = NonZeroU32::new(*max_requests).ok_or(Failure::Invalid)?;
+                let max_tokens = NonZeroU64::new(decimal(max_tokens)?).ok_or(Failure::Invalid)?;
+                let expires_at = lifetime_secs
+                    .map(|lifetime| end(self.checked, lifetime))
+                    .transpose()?;
+                // A name is never used twice, not even after a withdrawal. With
+                // the time of its page a later permission gets a new one.
+                let name = hashed(&(
+                    "web/teams/ask/v1",
+                    self.checked,
+                    &row.id,
+                    &to,
+                    purpose,
+                    mode,
+                    max_requests,
+                    max_tokens,
+                    expires_at,
+                ))?
+                .to_hex();
+                Change::AllowRequests {
+                    id: format!("ask-{}", &name.as_str()[..32]),
+                    group: row.id.clone(),
+                    to,
+                    purpose: *purpose,
+                    mode: *mode,
+                    max_requests,
+                    max_tokens,
+                    expires_at,
+                    daily: *mode == AssistantRequestMode::Standing,
+                }
+            }
             Wish::Request {
                 row,
                 brief,
@@ -1452,6 +1565,25 @@ impl Visit {
             "content":self.show_content(&row.content),
             "used_tokens":count(row.used_tokens), "used_wall_secs":count(row.used_wall_secs),
             "editable":self.writable && !row.archived, "plannable":self.plan(row).is_some(),
+            "ask":self.asking(row),
+        })
+    }
+
+    /// The id is only shown. A withdrawal names the row.
+    fn show_permission(&self, row: &AssistantRequestGrant) -> Value {
+        json!({
+            "id":row.id, "revision":row.revision.to_string(), "team":row.group,
+            "issuer":self.who(&row.from), "recipient":self.who(&row.to), "kind":row.purpose,
+            "mode":row.mode, "max_requests":row.max_requests,
+            "max_tokens":row.max_tokens.to_string(),
+            // Null is unknown, which is not zero.
+            "used":row.used,
+            "daily":row.daily,
+            // Null stands until it is withdrawn.
+            "expires_at":row.expires_at.map(|end| end.to_string()),
+            "revoked":row.revoked,
+            "expired":row.expires_at.is_some_and(|end| end <= self.checked),
+            "withdrawable":self.withdrawable(row),
         })
     }
 
@@ -1520,6 +1652,7 @@ impl Visit {
                 "plan_revision":row.plan_revision.to_string(), "step":row.step,
                 "result":row.result, "linked":row.linked, "stale":row.stale,
             }),
+            Row::Permission(row) => self.show_permission(row),
         }
     }
 
@@ -1623,13 +1756,26 @@ impl Visit {
                 max_requests,
                 max_tokens,
                 expires_at,
+                daily,
+                ..
             } => json!({
-                "kind":"allow_requests", "id":id, "team":group, "recipient":self.who(to),
-                "purpose":purpose, "mode":mode, "max_requests":max_requests,
-                "max_tokens":max_tokens.to_string(), "expires_at":expires_at,
+                "kind":"allow_requests", "id":id, "team":group, "issuer":self.who(&self.own),
+                "recipient":self.who(to), "purpose":purpose, "mode":mode,
+                "max_requests":max_requests, "max_tokens":max_tokens.to_string(),
+                "expires_at":expires_at.map(|end| end.to_string()),
+                "daily":daily,
             }),
             Change::WithdrawRequests { id, expected } => {
-                json!({"kind":"withdraw_requests", "id":id, "revision":expected.to_string()})
+                let row = self.rows.iter().find_map(|(_, row)| match row {
+                    Row::Permission(row) if row.id == *id => Some(row),
+                    _ => None,
+                });
+                json!({
+                    "kind":"withdraw_requests", "id":id, "revision":expected.to_string(),
+                    "team":row.map(|row| &row.group), "purpose":row.map(|row| row.purpose),
+                    "issuer":row.map(|row| self.who(&row.from)),
+                    "recipient":row.map(|row| self.who(&row.to)),
+                })
             }
         }
     }
@@ -1670,9 +1816,10 @@ impl Visit {
                 "status":"saved", "what":"evidence", "replay":false, "count":linked,
                 "plan_revision":plan_revision.to_string(),
             }),
-            Outcome::RequestsSaved { replay, .. } => {
-                json!({"status":"saved", "what":"requests", "replay":replay})
-            }
+            Outcome::RequestsSaved { grant, replay } => json!({
+                "status":"saved", "what":"requests", "replay":replay,
+                "permission":self.show_permission(grant),
+            }),
             // Null means that the entry no longer exists.
             Outcome::Conflict { current_revision } => {
                 json!({"status":"conflict", "current_revision":count(*current_revision)})
@@ -1800,6 +1947,21 @@ mod tests {
         Ok(row)
     }
 
+    fn allow(member: &str, mode: &str, count: u32, lifetime: Value) -> Value {
+        json!({
+            "kind":"allow", "row":"g", "member":member, "purpose":"analysis", "mode":mode,
+            "max_requests":count, "max_tokens":"400", "lifetime_secs":lifetime,
+        })
+    }
+
+    fn permission(from: &str, revoked: bool, used: Option<u32>) -> TestResult<Row> {
+        Ok(Row::Permission(serde_json::from_value(json!({
+            "id":"reviews", "revision":3, "group":"travel", "from":from, "to":"two",
+            "purpose":"review", "mode":"standing", "max_requests":5, "max_tokens":400,
+            "revoked":revoked, "used":used,
+        }))?))
+    }
+
     fn planned(visit: &Visit, wish: Value) -> TestResult<Option<Change>> {
         Ok(visit.change(&serde_json::from_value(wish)?).ok())
     }
@@ -1827,6 +1989,8 @@ mod tests {
             (with("archive"), false),
             (with("revoke"), false),
             (with("cancel"), false),
+            (allow("p2", "standing", 5, Value::Null), true),
+            (with("withdraw"), false),
         ] {
             let apply = json!({"op":"apply", "review":"r", "change":change});
             assert!(
@@ -1855,9 +2019,15 @@ mod tests {
             json!({"op":"preview", "change":{"kind":"archive", "row":"g", "expected":"5"}}),
             json!({"op":"preview", "change":{"kind":"grant", "row":"g"}}),
             json!({"op":"preview", "change":{"kind":"create", "form":{"name":"x"}}}),
+            json!({"op":"preview", "change":{"kind":"withdraw", "row":"g", "expected":"1"}}),
         ] {
             assert!(serde_json::from_value::<Operation>(operation).is_err());
         }
+        // The bridge names a permission, never the browser.
+        let mut named = allow("p2", "standing", 5, Value::Null);
+        assert!(serde_json::from_value::<Wish>(named.clone()).is_ok());
+        named["id"] = json!("x");
+        assert!(serde_json::from_value::<Wish>(named).is_err());
         let section = json!({"op":"section", "section":"grants", "team":"t"});
         assert!(serde_json::from_value::<Operation>(section).is_ok());
     }
@@ -2087,6 +2257,141 @@ mod tests {
         ));
         read_only.writable = false;
         assert!(planned(&read_only, revoke())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_permission_to_ask_keeps_to_the_team_and_its_bounds() -> TestResult {
+        let mut page = visit(vec![("g", Row::Group(group()?))])?;
+        page.people.push(Person {
+            handle: "p3".into(),
+            instance: AssistantInstanceId::parse("three")?,
+            name: "THREE".into(),
+        });
+        let wish = || allow("p2", "standing", 5, Value::Null);
+        let change = planned(&page, wish())?.ok_or("allow")?;
+        let Change::AllowRequests {
+            id,
+            group: team,
+            to,
+            expires_at: None,
+            daily: true,
+            ..
+        } = &change
+        else {
+            return Err("allow".into());
+        };
+        assert_eq!(
+            (id.len(), team.as_str(), to.as_str()),
+            (36, "travel", "two")
+        );
+        assert!(planned(&page, wish())?.is_some_and(|again| again == change));
+        let shown = page.show_change(&change);
+        assert_eq!(shown["issuer"]["own"], json!(true));
+        assert_eq!(shown["recipient"]["name"], json!("TWO"));
+        assert_eq!(shown["max_requests"], json!(5));
+        assert_eq!(shown["expires_at"], Value::Null);
+        assert_eq!(shown["daily"], json!(true));
+        assert!(summary(&change).ends_with("bis zum Zurückziehen"));
+
+        let limited = planned(&page, allow("p2", "one_task", 1, json!(60)))?;
+        assert!(matches!(
+            limited,
+            Some(Change::AllowRequests { expires_at: Some(end), daily: false, .. })
+                if end == Timestamp::from_second(7_060)?
+        ));
+        for refused in [
+            allow("p1", "standing", 5, Value::Null),
+            allow("p3", "standing", 5, Value::Null),
+            allow("p9", "standing", 5, Value::Null),
+            allow("p2", "one_task", 2, Value::Null),
+            allow("p2", "standing", 1, Value::Null),
+            allow("p2", "standing", 101, Value::Null),
+            allow("p2", "standing", 0, Value::Null),
+            allow("p2", "standing", 5, json!(0)),
+        ] {
+            assert!(planned(&page, refused.clone())?.is_none(), "{refused}");
+        }
+        let mut file = wish();
+        file["purpose"] = json!("verify_artifact");
+        assert!(planned(&page, file)?.is_none());
+
+        // The page of a later read names a new permission.
+        page.checked = Timestamp::from_second(7_001)?;
+        assert!(matches!(
+            planned(&page, wish())?,
+            Some(Change::AllowRequests { id: later, .. }) if later != *id
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_team_names_why_no_permission_is_possible() -> TestResult {
+        let open = group()?;
+        let mut archived = open.clone();
+        archived.archived = true;
+        let mut late = open.clone();
+        late.content.deadline = Timestamp::from_second(7_000)?;
+        let mut foreign = open.clone();
+        foreign.content.members.remove(0);
+        let mut alone = open.clone();
+        alone.content.members.truncate(1);
+        for (row, writable, reason) in [
+            (open.clone(), true, "ready"),
+            (open, false, "read_only"),
+            (archived, true, "archived"),
+            (late, true, "late"),
+            (foreign, true, "not_member"),
+            (alone, true, "alone"),
+        ] {
+            let mut page = visit(vec![("g", Row::Group(row.clone()))])?;
+            page.writable = writable;
+            assert_eq!(page.show_group(&row)["ask"], json!(reason));
+            let allowed = planned(&page, allow("p2", "standing", 5, Value::Null))?;
+            assert_eq!(allowed.is_some(), reason == "ready", "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_open_permission_of_the_selected_assistant_is_withdrawn() -> TestResult {
+        for (from, revoked, writable, offered) in [
+            ("one", false, true, true),
+            ("one", true, true, false),
+            ("three", false, true, false),
+            ("one", false, false, false),
+        ] {
+            let mut page = visit(vec![("g", permission(from, revoked, None)?)])?;
+            page.writable = writable;
+            let shown = page.show(&page.rows[0].1);
+            assert_eq!(shown["withdrawable"], json!(offered));
+            assert_eq!(shown["used"], Value::Null);
+            assert_eq!(shown["daily"], json!(false));
+            assert_eq!(shown["expires_at"], Value::Null);
+            let change = planned(&page, json!({"kind":"withdraw", "row":"g"}))?;
+            assert_eq!(change.is_some(), offered);
+            let Some(change) = change else { continue };
+            assert!(matches!(
+                change,
+                Change::WithdrawRequests { expected: 3, .. }
+            ));
+            let shown = page.show_change(&change);
+            assert_eq!(shown["team"], json!("travel"));
+            assert_eq!(shown["recipient"]["name"], json!("TWO"));
+        }
+        let page = visit(vec![("g", permission("one", false, Some(0))?)])?;
+        assert_eq!(page.show(&page.rows[0].1)["used"], json!(0));
+        let mut daily = permission("one", false, None)?;
+        if let Row::Permission(row) = &mut daily {
+            row.daily = true;
+        }
+        let shown = visit(vec![("g", daily)])?;
+        assert_eq!(shown.show(&shown.rows[0].1)["daily"], json!(true));
+        // A permission is no team, and a team is no permission.
+        let wrong = allow("p2", "standing", 5, Value::Null);
+        assert!(planned(&page, wrong)?.is_none());
+        let page = visit(vec![("g", Row::Group(group()?))])?;
+        assert!(planned(&page, json!({"kind":"withdraw", "row":"g"}))?.is_none());
         Ok(())
     }
 

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.UUID
@@ -344,11 +345,14 @@ internal sealed interface CloudAct {
     ) : CloudAct
     data class Restore(val entry: MobileTrashEntry, val to: String? = null) : CloudAct
     data class Purge(val entry: MobileTrashEntry) : CloudAct
+    /** Everything from [newest], the first of [count] entries that the person saw, to the oldest. */
+    data class EmptyTrash(val newest: MobileTrashEntry, val count: Int) : CloudAct
 
     val path: String get() = when (this) {
         is Change -> target.path
         is Restore -> entry.origin.path
         is Purge -> entry.origin.path
+        is EmptyTrash -> newest.origin.path
     }
 }
 
@@ -375,6 +379,8 @@ internal sealed interface CloudQuestion {
     /** [reason]: why even asking again brought no answer. */
     data class Again(val batch: CloudBatch, val send: CloudSend, val reason: CloudFileIssue) : CloudQuestion
     data class RestoreAs(val batch: CloudBatch, val to: String) : CloudQuestion
+    /** [count]: all entries that are in the trash. */
+    data class EmptyTrash(val export: CloudFileExport, val batch: CloudBatch, val count: Int) : CloudQuestion
 }
 
 /** Asks for all exports of a device at once. The answer covers exactly these. */
@@ -1188,6 +1194,36 @@ internal class CloudFileBrowser(
         }
     }
 
+    /** Devices that answered that they cannot empty the trash. */
+    private val noEmptyTrash = mutableStateListOf<String>()
+
+    fun canEmptyTrash(pane: CloudPane.Trash): Boolean =
+        !pane.entries.isNullOrEmpty() && pane.source.id !in noEmptyTrash
+
+    /** Loads the whole list first, so that the question names the exact number. */
+    fun askEmptyTrash() {
+        val shown = pane as? CloudPane.Trash ?: return
+        if (busy || !canEmptyTrash(shown)) return
+        perform(keep = true, pane = true) { token ->
+            val entries = mutableListOf<MobileTrashEntry>()
+            val known = HashSet<String>()
+            var next: String? = null
+            do {
+                val result = port.trash(shown.source.id, shown.export, next)
+                checkCurrent(token)
+                val more = result.entries.filter { known.add(it.trashId) }
+                entries += more
+                next = result.nextCursor
+                // Such a list would never end, and a smaller number must not be shown for it.
+                if (next != null && more.isEmpty()) throw CloudFileException(CloudFileIssue.Reload)
+            } while (next != null)
+            pane = shown.copy(entries = entries, next = null)
+            val newest = entries.firstOrNull() ?: return@perform
+            val act = CloudAct.EmptyTrash(newest, entries.size)
+            question = CloudQuestion.EmptyTrash(shown.export, CloudBatch(shown.source.id, listOf(act)), entries.size)
+        }
+    }
+
     // ---- the right to change something ----
 
     /** Asks once for everything on this device that may be allowed. */
@@ -1351,11 +1387,19 @@ internal class CloudFileBrowser(
         is CloudAct.Change -> port.change(source, MobileFileChange(send.id, act.target, act.expected, act.operation))
         is CloudAct.Restore -> port.restore(source, send.id, act.entry, act.to)
         is CloudAct.Purge -> port.purge(source, send.id, act.entry)
+        is CloudAct.EmptyTrash -> port.emptyTrash(source, send.id, act.newest, act.count)
     }
 
     /** Returns whether the right to write has to be read again. */
     private fun refused(batch: CloudBatch, send: CloudSend, again: Boolean, failure: Exception): Boolean {
         val reason = failure.cloudIssue()
+        if (send.act is CloudAct.EmptyTrash && reason == CloudFileIssue.Unsupported) {
+            // An older host does not know this request, so it has never done it either.
+            if (batch.source !in noEmptyTrash) noEmptyTrash += batch.source
+            question = null
+            say(CloudNotice(R.string.cloud_edit_empty_trash_unsupported))
+            return false
+        }
         val next = if (again && !cloudAnswersRepeat(reason)) CloudChangeNext.AskAgain else cloudChangeNext(reason)
         if (batch.total > 1) say(CloudNotice(R.string.cloud_edit_batch_stopped, listOf(batch.done, batch.total)))
         val ask = when (next) {
@@ -1393,6 +1437,7 @@ internal class CloudFileBrowser(
     private fun changed(act: CloudAct, result: MobileFileChangeResult): Int? = when (act) {
         is CloudAct.Restore -> R.string.cloud_edit_restored
         is CloudAct.Purge -> R.string.cloud_edit_deleted
+        is CloudAct.EmptyTrash -> R.string.cloud_edit_empty_trash_done
         is CloudAct.Change -> when (act.operation) {
             is MobileFileOperation.CreateFile, is MobileFileOperation.EditText -> null
             is MobileFileOperation.CreateFolder -> R.string.cloud_edit_folder_created
@@ -1427,6 +1472,7 @@ internal class CloudFileBrowser(
             is CloudQuestion.Hidden -> asked.batch.first { it.copy(includeHidden = true) }?.let { carryOut(it) }
             is CloudQuestion.Permanent -> asked.batch.first { it.copy(permanent = true) }?.let { carryOut(it) }
             is CloudQuestion.Again -> carryOut(asked.batch, asked.send)
+            is CloudQuestion.EmptyTrash -> carryOut(asked.batch)
             is CloudQuestion.RestoreAs -> {
                 val act = asked.batch.acts.first() as? CloudAct.Restore ?: return
                 carryOut(asked.batch.copy(acts = listOf(act.copy(to = asked.to))))

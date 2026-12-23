@@ -144,6 +144,7 @@ pub use sessions::{
     MobileAssistantSessionsReview,
 };
 pub use teams::{
+    MobileAskingDraft, MobileAskingMode, MobileAskingPermission, MobileAskingState,
     MobileBlockedReason, MobileCheckOutcome, MobileComparison, MobileComparisonRow,
     MobileContribution, MobileContributionCheck, MobileContributionDraft, MobileContributionKind,
     MobileContributionOutput, MobileContributionReceipt, MobileContributionSpec,

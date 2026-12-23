@@ -362,6 +362,21 @@ fn wire_purge(change_id: String, entry: MobileTrashEntry) -> Change {
     }
 }
 
+fn wire_empty_trash(change_id: String, newest: MobileTrashEntry, count: u64) -> Change {
+    Change {
+        change_id,
+        origin: newest.origin.into(),
+        expected: Expected::Revision {
+            revision: newest.revision,
+            digest: None,
+        },
+        op: ChangeOp::EmptyTrash {
+            trash_id: newest.trash_id,
+            count,
+        },
+    }
+}
+
 fn check_texts(texts: &[&str]) -> Result<()> {
     if texts.iter().any(|text| text.len() > MAX_TEXT_FILE) {
         return Err(CloudBrowseError::TooLarge);
@@ -685,6 +700,20 @@ impl MobileFileSource {
         self.send_change(wire_purge(change_id, entry)).await
     }
 
+    /// Deletes `newest` and every older entry of its export's trash for good. `count` is the
+    /// number of entries that the person confirmed. If the trash holds another number of them
+    /// the host answers [`CloudBrowseError::Changed`] and removes nothing. The outcome is as
+    /// with [`Self::change`].
+    pub async fn empty_trash(
+        self: Arc<Self>,
+        change_id: String,
+        newest: MobileTrashEntry,
+        count: u64,
+    ) -> Result<MobileFileChangeResult> {
+        self.send_change(wire_empty_trash(change_id, newest, count))
+            .await
+    }
+
     /// Allows this device to write in an export. Only for a person's own confirmation in the
     /// user interface, never registered as a tool. It is sent once: after
     /// [`CloudBrowseError::Unanswered`] read [`Self::exports_v2`] again.
@@ -993,6 +1022,28 @@ mod tests {
                     trash_id: "t-1".into()
                 }
         );
+    }
+
+    #[test]
+    fn emptying_the_trash_names_the_newest_entry_and_the_shown_number() {
+        let empty = wire_empty_trash("c-1".into(), trash_entry(), 70);
+        assert!(empty.is_valid());
+        assert_eq!(empty.origin.path, "docs/a.txt");
+        assert!(
+            empty.expected
+                == Expected::Revision {
+                    revision: "r-1".into(),
+                    digest: None,
+                }
+        );
+        assert!(
+            empty.op
+                == ChangeOp::EmptyTrash {
+                    trash_id: "t-1".into(),
+                    count: 70,
+                }
+        );
+        assert!(!wire_empty_trash("c-1".into(), trash_entry(), 0).is_valid());
     }
 
     #[test]

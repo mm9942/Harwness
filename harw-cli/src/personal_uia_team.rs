@@ -24,12 +24,12 @@ use harw_plan::{
     PlanResult, PlanStore as _, PlanToolConfig, RevisionId, TaskId,
 };
 use harw_plan_bridge::team_contribution::{
-    ApprovedArtifact, ApprovedArtifactReader, ArtifactRead, ContributionReceipt,
-    ContributionRequest, ContributionSpec, ContributionStatus, INCIDENT_PLAN, INCIDENT_STEP,
-    INCIDENT_TEAM, IncidentEvidence, MAX_ARTIFACT_BYTES, MAX_INCIDENT_REVIEWS, MAX_TEAM_BYTES,
-    PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow, TeamContributionStore,
-    TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer, TeamResult, WorkTerms,
-    incident_owner, incident_project, incident_review,
+    ASKING_PLAN, ASKING_STEP, ApprovedArtifact, ApprovedArtifactReader, ArtifactRead,
+    ContributionReceipt, ContributionRequest, ContributionSpec, ContributionStatus, INCIDENT_PLAN,
+    INCIDENT_STEP, INCIDENT_TEAM, IncidentEvidence, MAX_ARTIFACT_BYTES, MAX_INCIDENT_REVIEWS,
+    MAX_TEAM_BYTES, PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow,
+    TeamContributionStore, TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer, TeamResult,
+    WorkTerms, asking, asking_owner, incident_owner, incident_project, incident_review,
 };
 use harw_protocol::uia::{
     AssistantContributionKind, AssistantInstanceRef, AssistantScope, CoordinatorRef,
@@ -47,6 +47,7 @@ use crate::{
     personal_uia_grant::Target,
     personal_uia_provision::{open_private, private_child},
 };
+use requests::AskUse;
 
 const MAX_SPEC_BYTES: u32 = 24 * 1024;
 const WORK_PAUSED: &str = "New work is paused for one of the selected assistants, or its state is unreadable. Nothing was started.";
@@ -54,6 +55,42 @@ const WORK_PAUSED: &str = "New work is paused for one of the selected assistants
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// The plan store for incident reviews, beside the ledger of the owner.
 const INCIDENT_PLANS: &str = "incidents";
+/// The one for requests under a standing permission, see `requests`.
+const ASKING_PLANS: &str = "requests";
+
+/// A private plan of one owner with a single fixed step. It belongs to no
+/// project.
+struct PrivatePlan {
+    directory: &'static str,
+    plan: &'static str,
+    step: &'static str,
+    kind: PlanNodeKind,
+    goal: &'static str,
+    objective: &'static str,
+    missing: &'static str,
+}
+
+const REVIEWING: PrivatePlan = PrivatePlan {
+    directory: INCIDENT_PLANS,
+    plan: INCIDENT_PLAN,
+    step: INCIDENT_STEP,
+    kind: PlanNodeKind::Verification,
+    goal: "Zweitprüfung von Vorfällen",
+    objective: "Freigegebene Belege eines Vorfalls unabhängig prüfen",
+    missing: "There is no plan for incident reviews.",
+};
+
+/// The step never changes, because a higher revision would clear the grants of
+/// every ledger that names it.
+const ASKING: PrivatePlan = PrivatePlan {
+    directory: ASKING_PLANS,
+    plan: ASKING_PLAN,
+    step: ASKING_STEP,
+    kind: PlanNodeKind::Analysis,
+    goal: "Requests between assistants under a standing permission",
+    objective: "Answer one request from its brief alone",
+    missing: "There is no plan for requests between assistants.",
+};
 
 mod compare;
 pub(crate) mod contribution;
@@ -81,7 +118,7 @@ enum TeamCommand {
     Group(groups::GroupArgs),
     /// Release team management to this enrolled device, or withdraw it.
     Share(groups::ShareArgs),
-    /// Let one assistant ask another by itself, within existing grants.
+    /// Let one assistant ask another by itself.
     Request(requests::RequestArgs),
     /// Suggest, approve and prove the steps of a team's shared plan.
     Plan(planning::PlanArgs),
@@ -375,17 +412,22 @@ fn perform(
             TeamOperation::Contribute(..) | TeamOperation::Run(_)
         ),
         receipt_only: matches!(&operation, TeamOperation::Receipt(_)),
+        asking: false,
+        admitted: false,
     };
     let creates_ledger = matches!(&operation, TeamOperation::Grant(..));
     // An admitted contribution can still be stopped after a coordinator
     // restart. Each effect checks its own epoch again.
-    let earlier_epoch = authority.receipt_only || matches!(&operation, TeamOperation::Cancel(..));
+    let epoch = if authority.receipt_only || matches!(&operation, TeamOperation::Cancel(..)) {
+        EpochRule::Earlier
+    } else {
+        EpochRule::Current
+    };
     // Only called while the authority holds the catalog lock on both records.
     let open = || issuer.require_new_work().is_ok() && recipient.require_new_work().is_ok();
     let mut output = with_retry(operation.attempts(), || {
-        let storage = authority.with_epoch(false, earlier_epoch, || {
-            team_storage(&issuer, creates_ledger)
-        })?;
+        let storage =
+            authority.with_epoch(false, epoch, || team_storage(&issuer, creates_ledger))?;
         run(&operation, &storage, &authority, device, &open)
     })
     .map_err(|error| error.to_string())?
@@ -464,20 +506,24 @@ fn open_team_plan(
     profile: &str,
     required_project: &str,
 ) -> Result<FilePlanStore, String> {
-    // The review of an incident belongs to no project directory.
+    // Neither the review of an incident nor a request under a standing
+    // permission belongs to a project directory.
     if let Some(owner) = incident_owner(required_project) {
-        return open_incident_plan(home, profile, owner);
+        return open_private_plan(home, profile, owner, &REVIEWING);
+    }
+    if let Some(owner) = asking_owner(required_project) {
+        return open_private_plan(home, profile, owner, &ASKING);
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     open_plan_at(home, profile, &cwd, required_project)
 }
 
-/// The private plan for incident reviews of this owner. It is never created
-/// here.
-fn open_incident_plan(
+/// The private plan of this owner. It is never created here.
+fn open_private_plan(
     home: &Path,
     profile: &str,
     owner: ContentDigest,
+    fixed: &PrivatePlan,
 ) -> Result<FilePlanStore, String> {
     let path = harw_home::profile_dir(home, profile)
         .map_err(|error| error.to_string())?
@@ -485,8 +531,8 @@ fn open_incident_plan(
         .join("remote")
         .join("personal-uia-teams")
         .join(owner.to_string())
-        .join(INCIDENT_PLANS);
-    open_private(&path).map_err(|_| "There is no plan for incident reviews.")?;
+        .join(fixed.directory);
+    open_private(&path).map_err(|_| fixed.missing)?;
     FilePlanStore::open_existing(&path, PlanToolConfig::enabled_defaults())
         .map_err(|error| error.to_string())
 }
@@ -547,6 +593,22 @@ struct LocalOwner<'a> {
     selection: TeamSelection,
     starting: bool,
     receipt_only: bool,
+    /// Whether this may use the names reserved for a standing permission.
+    asking: bool,
+    /// Whether this only acts for work which the ledger already has. New work
+    /// stays bound to the current epoch.
+    admitted: bool,
+}
+
+/// Which epoch of the coordinator the selected peers may name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EpochRule {
+    Current,
+    /// Also an earlier one, for what starts and shows nothing new.
+    Earlier,
+    /// Also an earlier one that both assistants still cover. A restart keeps
+    /// accepted work, a restore or a handover ends it.
+    Accepted,
 }
 
 impl LocalOwner<'_> {
@@ -555,13 +617,18 @@ impl LocalOwner<'_> {
         starting: bool,
         operation: impl FnOnce() -> TeamResult<T>,
     ) -> TeamResult<T> {
-        self.with_epoch(starting, self.receipt_only, operation)
+        let epoch = if self.receipt_only {
+            EpochRule::Earlier
+        } else {
+            EpochRule::Current
+        };
+        self.with_epoch(starting, epoch, operation)
     }
 
     fn with_epoch<T>(
         &self,
         starting: bool,
-        earlier_epoch: bool,
+        rule: EpochRule,
         operation: impl FnOnce() -> TeamResult<T>,
     ) -> TeamResult<T> {
         let selection = &self.selection;
@@ -575,11 +642,15 @@ impl LocalOwner<'_> {
                 {
                     return Err(HostError::Revoked);
                 }
+                let epoch = selection.issuer.instance.coordinator.epoch;
+                if rule == EpochRule::Accepted && !still_covered(epoch, [issuer, recipient]) {
+                    return Err(HostError::Revoked);
+                }
                 with_team_epoch(
                     self.issuer.remote_dir(),
                     &self.records,
-                    selection.issuer.instance.coordinator.epoch,
-                    earlier_epoch,
+                    epoch,
+                    rule != EpochRule::Current,
                     || {
                         catalog.with_exact_records(&[issuer, recipient], || {
                             let status = self
@@ -611,6 +682,69 @@ impl LocalOwner<'_> {
         }
         Ok(())
     }
+
+    /// The same for the reserved names of a standing permission. It needs the
+    /// permission itself, as it is stored now.
+    fn require_asking(&self, project: &str, usage: Option<AskUse<'_>>) -> TeamResult<()> {
+        let Some(usage) = usage.filter(|_| !self.receipt_only) else {
+            return Ok(());
+        };
+        let scope = &self.selection.issuer.instance.key.scope;
+        if !self.asking
+            || asking_owner(project) != Some(owner_digest(scope)?)
+            || !requests::stands(self.issuer, self.recipient, &usage)
+        {
+            return Err(TeamError::Denied);
+        }
+        Ok(())
+    }
+}
+
+/// Whether neither assistant was restored or handed over after this epoch.
+fn still_covered(epoch: NonZeroU64, records: [&PersonalUiaRecord; 2]) -> bool {
+    records
+        .iter()
+        .all(|record| record.lifecycle.visible_at(epoch))
+}
+
+/// What the grant would use of a standing permission. None for other work.
+fn granted_asking(grant: &PeerReadGrant) -> TeamResult<Option<AskUse<'_>>> {
+    if !asking(&grant.team_id, &grant.project)? {
+        return Ok(None);
+    }
+    let terms = grant
+        .work
+        .as_ref()
+        .filter(|terms| terms.artifacts.is_empty() && requests::is_statement(&grant.artifact))
+        .ok_or(TeamError::Denied)?;
+    Ok(Some(AskUse {
+        team: &grant.team_id,
+        request: None,
+        kind: terms.kind,
+        max_tokens: terms.max_tokens,
+    }))
+}
+
+/// The same for a request, which also has to name its permission.
+fn requested_asking(request: &ContributionRequest) -> TeamResult<Option<AskUse<'_>>> {
+    if !asking(&request.team_id, &request.project)? {
+        return Ok(None);
+    }
+    let spec = request
+        .work
+        .as_deref()
+        .filter(|spec| {
+            spec.artifacts.is_empty()
+                && spec.dependencies.is_empty()
+                && requests::is_statement(&request.artifact)
+        })
+        .ok_or(TeamError::Denied)?;
+    Ok(Some(AskUse {
+        team: &request.team_id,
+        request: Some(&spec.request_id),
+        kind: spec.kind,
+        max_tokens: spec.max_tokens,
+    }))
 }
 
 /// What the grant would use of an incident approval. None for ordinary work.
@@ -671,8 +805,10 @@ impl TeamAuthority for LocalOwner<'_> {
             return Err(TeamError::Denied);
         }
         let review = granted_review(grant)?;
+        let asked = granted_asking(grant)?;
         self.with_current(false, || {
             self.require_review(&grant.project, review)?;
+            self.require_asking(&grant.project, asked)?;
             operation(&SystemClock)
         })
     }
@@ -686,11 +822,18 @@ impl TeamAuthority for LocalOwner<'_> {
             return Err(TeamError::Denied);
         }
         let review = requested_review(request)?;
+        let asked = requested_asking(request)?;
         // This is the authenticated local owner acting for the selected pair.
-        self.with_current(self.starting, || {
+        let operation = || {
             self.require_review(&request.project, review)?;
+            self.require_asking(&request.project, asked)?;
             operation(&SystemClock)
-        })
+        };
+        if self.admitted {
+            self.with_epoch(self.starting, EpochRule::Accepted, operation)
+        } else {
+            self.with_current(self.starting, operation)
+        }
     }
 
     fn with_settling_owner<T>(
@@ -703,7 +846,7 @@ impl TeamAuthority for LocalOwner<'_> {
         }
         // Both instances must still be active and current. Only the epoch of
         // the original admission may be older, and nothing is started here.
-        self.with_epoch(false, true, || operation(&SystemClock))
+        self.with_epoch(false, EpochRule::Earlier, || operation(&SystemClock))
     }
 
     fn with_running_peer<T>(
@@ -715,10 +858,17 @@ impl TeamAuthority for LocalOwner<'_> {
             return Err(TeamError::Denied);
         }
         let review = requested_review(request)?;
+        let asked = requested_asking(request)?;
         // The lease proves the attempt. A restarted gateway or a plan step
         // that moved on meanwhile does not void it, a changed plan does.
-        self.with_epoch(false, true, || {
+        let epoch = if request.team_id == INCIDENT_TEAM {
+            EpochRule::Earlier
+        } else {
+            EpochRule::Accepted
+        };
+        self.with_epoch(false, epoch, || {
             self.require_review(&request.project, review)?;
+            self.require_asking(&request.project, asked)?;
             operation(&SystemClock)
         })
     }
@@ -1021,7 +1171,7 @@ pub(crate) fn start_incident_review(task: &IncidentTask<'_>) -> TeamResult<&'sta
     // The worker runs in another directory, where a relative path would miss.
     let home = std::path::absolute(task.home).map_err(|_| TeamError::Evidence)?;
     let storage = team_storage(issuer, true)?;
-    let (plans, plan_revision) = incident_plan(issuer)?;
+    let (plans, plan_revision) = private_plan(issuer, &REVIEWING)?;
     let peer = |record: &PersonalUiaRecord| TeamPeer {
         instance: AssistantInstanceRef {
             key: record.instance.clone(),
@@ -1078,6 +1228,8 @@ pub(crate) fn start_incident_review(task: &IncidentTask<'_>) -> TeamResult<&'sta
         selection: TeamSelection::from(&grant),
         starting: true,
         receipt_only: false,
+        asking: false,
+        admitted: false,
     };
     let store = &storage.store;
     // Each step on its own, because a second grant of the same number would
@@ -1168,33 +1320,42 @@ fn end_review(
     Ok(())
 }
 
-/// The one plan for incident reviews of this owner, created on first use.
-fn incident_plan(target: &Target) -> TeamResult<(FilePlanStore, RevisionId)> {
+/// The private plan of this owner, created on first use.
+fn private_plan(target: &Target, fixed: &PrivatePlan) -> TeamResult<(FilePlanStore, RevisionId)> {
     let identity = target
         .directory_identity()
         .map_err(|_| TeamError::Evidence)?;
     let scope = &target.record().instance.scope;
     let (root, path) =
         owner_root(target.remote_dir(), identity, scope, true)?.ok_or(TeamError::Evidence)?;
-    let directory = private_child(&root, INCIDENT_PLANS).map_err(|_| TeamError::Evidence)?;
-    let path = path.join(INCIDENT_PLANS);
+    let directory = private_child(&root, fixed.directory).map_err(|_| TeamError::Evidence)?;
+    let path = path.join(fixed.directory);
     require_pinned(&directory, &path)?;
     FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())
         .and_then(|plans| {
-            let revision = ensure_review_step(&plans, &scope.tenant)?;
+            let revision = ensure_step(&plans, &scope.tenant, fixed)?;
             Ok((plans, revision))
         })
         .map_err(|_| TeamError::Denied)
 }
 
+/// The plan for requests under a standing permission of this owner.
+fn asking_plan(target: &Target) -> TeamResult<(FilePlanStore, RevisionId)> {
+    private_plan(target, &ASKING)
+}
+
 /// Creates what is missing after a first or interrupted start. A finished plan
 /// is never changed again, so its revision stays the one of the ledger.
-fn ensure_review_step(plans: &FilePlanStore, tenant: &TenantId) -> PlanResult<RevisionId> {
-    let id = PlanId::new(INCIDENT_PLAN);
-    let step = TaskId::new(INCIDENT_STEP);
+fn ensure_step(
+    plans: &FilePlanStore,
+    tenant: &TenantId,
+    fixed: &PrivatePlan,
+) -> PlanResult<RevisionId> {
+    let id = PlanId::new(fixed.plan);
+    let step = TaskId::new(fixed.step);
     let plan = match plans.plan_by_id(&id) {
         Err(PlanError::PlanUnknown { .. }) => {
-            let goal = "Zweitprüfung von Vorfällen".to_owned();
+            let goal = fixed.goal.to_owned();
             plans.create_for_tenant(id.clone(), goal, Some(tenant.clone()), "harw")?;
             plans.plan_by_id(&id)?
         }
@@ -1208,7 +1369,7 @@ fn ensure_review_step(plans: &FilePlanStore, tenant: &TenantId) -> PlanResult<Re
     let actions = match plan.nodes.iter().find(|node| node.id == step) {
         None => vec![
             PlanAction::AddNode {
-                node: review_step(step),
+                node: fixed_step(fixed),
             },
             ready,
         ],
@@ -1220,11 +1381,11 @@ fn ensure_review_step(plans: &FilePlanStore, tenant: &TenantId) -> PlanResult<Re
         .map(|applied| applied.revision)
 }
 
-fn review_step(id: TaskId) -> PlanNode {
+fn fixed_step(fixed: &PrivatePlan) -> PlanNode {
     let now = time::OffsetDateTime::now_utc();
     PlanNode {
-        id,
-        objective: "Freigegebene Belege eines Vorfalls unabhängig prüfen".to_owned(),
+        id: TaskId::new(fixed.step),
+        objective: fixed.objective.to_owned(),
         dependencies: Vec::new(),
         input_contracts: Vec::new(),
         output_contracts: Vec::new(),
@@ -1235,7 +1396,7 @@ fn review_step(id: TaskId) -> PlanNode {
         invalidation_conditions: Vec::new(),
         status: PlanNodeStatus::Draft,
         evidence: Vec::new(),
-        kind: PlanNodeKind::Verification,
+        kind: fixed.kind,
         wave: None,
         assignment: None,
         parent: None,
@@ -1515,7 +1676,7 @@ mod tests {
     };
 
     use harw_fsutil::open_dir_nofollow;
-    use harw_plan_bridge::team_contribution::TeamGrantRow;
+    use harw_plan_bridge::team_contribution::{TeamGrantRow, asking_project, asking_team};
     use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey};
     use harw_types::NodeId;
     use jiff::SignedDuration;
@@ -1954,6 +2115,20 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_or_handover_ends_accepted_work_and_a_restart_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let epoch = |value| NonZeroU64::new(value).ok_or("epoch");
+        let first = requests::tests::record("one")?;
+        let mut second = requests::tests::record("two")?;
+        assert!(still_covered(epoch(1)?, [&first, &second]));
+        second.lifecycle.minimum_epoch = Some(epoch(3)?);
+        assert!(!still_covered(epoch(2)?, [&first, &second]));
+        assert!(!still_covered(epoch(2)?, [&second, &first]));
+        assert!(still_covered(epoch(3)?, [&first, &second]));
+        Ok(())
+    }
+
+    #[test]
     fn shares_and_verifies_only_an_approved_digest_under_the_pinned_root()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -2045,7 +2220,7 @@ mod tests {
 
         let plans = FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())?;
         let tenant = TenantId::try_from_str("tenant")?;
-        let revision = ensure_review_step(&plans, &tenant)?;
+        let revision = ensure_step(&plans, &tenant, &REVIEWING)?;
         let found = open_team_plan(home.path(), "owner", &project)?;
         let plan = found.plan_by_id(&PlanId::new(INCIDENT_PLAN))?;
         assert_eq!(plan.revision, revision);
@@ -2062,7 +2237,7 @@ mod tests {
         grant.step = TaskId::new(INCIDENT_STEP);
         let selection = TeamSelection::from(&grant);
         let draft = || PlanAction::AddNode {
-            node: review_step(TaskId::new(INCIDENT_STEP)),
+            node: fixed_step(&REVIEWING),
         };
         for (created, added) in [(false, false), (true, false), (true, true)] {
             let temp = tempfile::tempdir()?;
@@ -2075,8 +2250,8 @@ mod tests {
                 let revision = plans.plan_by_id(&id)?.revision;
                 plans.apply_batch(&id, vec![draft()], "harw", revision)?;
             }
-            let revision = ensure_review_step(&plans, &tenant)?;
-            assert_eq!(ensure_review_step(&plans, &tenant)?, revision);
+            let revision = ensure_step(&plans, &tenant, &REVIEWING)?;
+            assert_eq!(ensure_step(&plans, &tenant, &REVIEWING)?, revision);
             let plan = plans.plan_by_id(&id)?;
             assert_eq!((plan.revision, plan.nodes.len()), (revision, 1));
             check_plan_step(&plan, &selection, true)?;
@@ -2116,6 +2291,65 @@ mod tests {
         grant.work = None;
         request.work = None;
         assert!(granted_review(&grant).is_err() && requested_review(&request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_standing_permission_has_its_own_plan_and_names() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut grant, mut request) = review(b"first note", b"second note")?;
+        assert!(granted_asking(&grant)?.is_none());
+        assert!(requested_asking(&request)?.is_none());
+
+        let owner = owner_digest(&grant.issuer.instance.key.scope)?;
+        let team = asking_team(ContentDigest::of(b"group"), 0);
+        let project = asking_project(owner);
+        // One reserved name alone is never valid.
+        grant.team_id.clone_from(&team);
+        request.project.clone_from(&project);
+        assert!(matches!(granted_asking(&grant), Err(TeamError::Denied)));
+        assert!(matches!(requested_asking(&request), Err(TeamError::Denied)));
+
+        // Nothing but the fixed statement can be shared, and no evidence.
+        grant.project.clone_from(&project);
+        request.team_id.clone_from(&team);
+        assert!(matches!(granted_asking(&grant), Err(TeamError::Denied)));
+        if let (Some(terms), Some(spec)) = (&mut grant.work, &mut request.work) {
+            terms.artifacts.clear();
+            spec.artifacts.clear();
+        }
+        assert!(matches!(granted_asking(&grant), Err(TeamError::Denied)));
+        assert!(matches!(requested_asking(&request), Err(TeamError::Denied)));
+
+        // Neither is an incident review, and the reverse.
+        assert!(granted_review(&grant)?.is_none());
+        grant.team_id = INCIDENT_TEAM.into();
+        grant.project = incident_project(owner);
+        assert!(granted_asking(&grant)?.is_none());
+
+        // The plan is found by its reserved name, and never created here.
+        let home = tempfile::tempdir()?;
+        assert!(open_team_plan(home.path(), "owner", &project).is_err());
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        let path = home
+            .path()
+            .join("profiles/owner/session-host/remote/personal-uia-teams")
+            .join(owner.to_string())
+            .join(ASKING_PLANS);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)?;
+        let plans = FilePlanStore::with_config(&path, PlanToolConfig::enabled_defaults())?;
+        let tenant = TenantId::try_from_str("tenant")?;
+        let revision = ensure_step(&plans, &tenant, &ASKING)?;
+        assert_eq!(ensure_step(&plans, &tenant, &ASKING)?, revision);
+        let found = open_team_plan(home.path(), "owner", &project)?;
+        let plan = found.plan_by_id(&PlanId::new(ASKING_PLAN))?;
+        assert_eq!((plan.revision, plan.nodes.len()), (revision, 1));
+        request.plan_id = plan.id.clone();
+        request.step = TaskId::new(ASKING_STEP);
+        check_plan_step(&plan, &TeamSelection::from(&request), true)?;
         Ok(())
     }
 

@@ -14,6 +14,7 @@ mod submission;
 mod turn;
 mod work_driver_activity;
 pub(super) use assigned::AssignedRead;
+pub(crate) use attachments::open_stored_files;
 
 pub(super) use events::EventDrivers;
 pub(super) use follow::RunningWatch;

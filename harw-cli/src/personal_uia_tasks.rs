@@ -20,7 +20,8 @@ use std::{
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::mechanics::is_terminal;
 use harw_protocol::uia::{
-    ASSISTANT_WORK_INSTRUCTION_BYTES, AssistantInstanceKey, is_personal_author_item_id,
+    ASSISTANT_WORK_INSTRUCTION_BYTES, AssistantInstanceKey, AssistantThreadId,
+    is_personal_author_item_id,
 };
 use harw_runtime::EntryKind;
 use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
@@ -40,6 +41,7 @@ use crate::{
 
 mod job;
 mod source;
+pub(crate) use source::starting_session;
 
 const MAX_REQUEST_ID_BYTES: usize = 96;
 /// Requests read at once when a restarted host looks for unfinished work.
@@ -369,7 +371,7 @@ impl Call<'_> {
         {
             return Ok((Admission::Conflict, false));
         }
-        match source::verify(self.target, record, self.source) {
+        match source::verify(self.target, directory, record, self.source) {
             // A proposal of a wake belongs to no message. Its stored decision
             // proves it.
             Err(HostError::NotFound)
@@ -562,16 +564,26 @@ fn validate(source: &MessageSource, spec: &TaskSpec, request_id: &str) -> Result
     {
         return Err(invalid_request());
     }
-    // Threads have no transcript yet, so the message could not be verified.
-    if source.thread.is_some() {
+    if source
+        .thread
+        .as_deref()
+        .is_some_and(|id| named(id).is_none())
+    {
         return Err(HostError::Denied(
-            "Work can be started only from the main conversation.".into(),
+            "Work cannot be started from this conversation.".into(),
         ));
     }
     if !spec.workspace.is_absolute() {
         return Err(unavailable_workspace());
     }
     Ok(())
+}
+
+/// A named conversation outside the projects, which have their own rules.
+fn named(id: &str) -> Option<AssistantThreadId> {
+    AssistantThreadId::parse(id)
+        .ok()
+        .filter(|thread| thread.project_part().is_none())
 }
 
 fn invalid_request() -> HostError {
@@ -621,10 +633,19 @@ mod tests {
         assert!(validate(&other, &spec("Compare"), "once").is_err());
         let mut thread = message()?;
         thread.thread = Some("side".into());
-        assert!(matches!(
-            validate(&thread, &spec("Compare"), "once"),
-            Err(HostError::Denied(_))
-        ));
+        assert!(validate(&thread, &spec("Compare"), "once").is_ok());
+        let part = harw_protocol::project_memory::PartId::parse(&"a".repeat(64))?;
+        let project = AssistantThreadId::for_project(&part);
+        for refused in [project.as_str(), "", "not a thread"] {
+            thread.thread = Some(refused.to_owned());
+            assert!(
+                matches!(
+                    validate(&thread, &spec("Compare"), "once"),
+                    Err(HostError::Denied(_))
+                ),
+                "{refused}"
+            );
+        }
         let mut relative = spec("Compare");
         relative.workspace = "fixture".into();
         assert!(validate(&message()?, &relative, "once").is_err());

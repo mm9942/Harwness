@@ -268,19 +268,36 @@ the app, the web page or the full-screen view, see the
 `tasks` and `activity --follow` only read. They need an Owner device with the
 `Discover`, `ReadConversation`, `SendMessage` and `ObserveActivity` permissions.
 
-`automation` needs a release on the gateway. The two rights are separate and
-off by default. Both require the base release. Repeat each command with the
+`automation` needs a release on the gateway. The three rights are separate and
+off by default. Each requires the base release. Repeat each command with the
 `--confirm` value of its preview.
 
 ```sh
 harw uia notebook --device D --instance UIA scheduling --access on
 harw uia notebook --device D --instance UIA scheduling --enrollment automation-reminders --access on
 harw uia notebook --device D --instance UIA scheduling --enrollment automation-research --access on
+harw uia notebook --device D --instance UIA scheduling --enrollment automation-thinking --access on
 ```
 
-Switching one right off revokes only the schedules that depended on it. The
-preview lists them under `revokes_now`. One-time reminders stay under the base
-release.
+`automation-thinking` lets this device confirm later reflections and regular
+overviews that the conversation proposes. Each run calls the model of the
+assistant. A topic research needs `automation-research` as well.
+
+Switching one right off revokes only the schedules that depended on it. A topic
+research ends with either of its two rights. The preview lists the schedules
+under `revokes_now`. One-time reminders stay under the base release.
+
+A device can also be allowed to turn a proposal of the conversation into a new
+plan. This needs its own right in the planning release of the project:
+
+```sh
+harw uia notebook --device D --instance UIA planning --workspace PATH --plan --access edit --new-plans
+```
+
+A confirmed proposal then creates a plan that is only proposed. It has no tasks,
+nothing starts it, and the active plan stays active. A new plan changes the list
+of plans that the planning release covers, so run the `planning` command again
+afterwards to view or edit the project from the device.
 
 `remind`, `research` and `edit` take `--time-zone ZONE` and one `--timing` value:
 
@@ -352,7 +369,8 @@ harw uia outreach --device DEVICE --instance UIA reflection off
 
 - `--at` is the earliest local time, `04:00` by default. `--time-zone` defaults to the zone of this system. `--with-topics` also reads the topics that are allowed for the personal contact mode.
 - It runs at most once a day, only while the gateway runs and only if there is something new. It makes one model request without tools. A day that was started stays used, also after an unclear answer.
-- It reads messages sent after you turned it on. It also reads verified results if the device may observe activity. A conversation excluded from memory is never read.
+- It reads messages sent after you turned it on. It also reads verified results if the device may observe activity. An excluded message or conversation is never read.
+- It also reads ordinary named conversations, but never those of an isolated project. A look back that you turned on before this version reads only the main conversation until you confirm `on` once more.
 - The [assistant policy](#limit-one-assistant) must allow memory capture and background observation.
 - The result is one report in the notices inbox (`harw uia chat ... notices`) with at most five proposals. The report changes nothing by itself. Proposed notes wait in `learning list`. Whether the assistant writes to you first about a topic is still decided by your contact rules.
 
@@ -718,9 +736,16 @@ harw uia team --device DEVICE request list --instance I
 ```
 
 This lets assistant I ask assistant J for one bounded piece of work by itself. It
-is off by default and lasts until you withdraw it. Each request uses up one
-unused `grant` with `work` terms for the same two assistants, team and purpose.
-After a gateway start new work grants are needed before anything is offered.
+is off by default.
+
+- `--mode standing` allows up to `--max-requests` requests in any 24 hours
+  without a further grant, also after a gateway start, until you withdraw it or
+  it expires. The other assistant gets the question alone. The budget and the
+  deadline of the team still apply.
+- `--mode one-task` allows a single request. It uses up one unused `grant` with
+  `work` terms for the same two assistants, team and purpose.
+- A permission from before this version still needs such a grant for each
+  request. To change that, withdraw it and allow it again.
 
 ### Share a plan between personal assistants
 
@@ -737,7 +762,7 @@ team plan. A proposal is stored data and starts nothing.
 
 These commands manage the devices that may use the gateway of the active
 profile. Run them on the gateway with the account that owns its state.
-`requests`, `approve`, `refuse` and `add` need a Linux build with `onion`.
+`requests`, `approve`, `refuse`, `add` and `join` need a Linux build with `onion`.
 
 | Command after `harw device` | Effect |
 |---|---|
@@ -749,6 +774,7 @@ profile. Run them on the gateway with the account that owns its state.
 | `approve ID --for 30d` | Preview one approval for a script. `--until-revoked` replaces `--for`. |
 | `refuse ID` | Refuse one request. The present access stays as it is. |
 | `add [--file FILE]` | Add a new device with the code it shows. |
+| `join [--name ALIAS] [--label NAME] [--file FILE]` | Run on the new computer: connect it to an existing server. |
 
 With `--json`, `list` keeps `status` as `active` or `revoked`. The separate
 fields `ended`, `role_end` and `assistant_access` describe the ends.
@@ -792,6 +818,20 @@ in effect, and then raises it to `owner`. Owner devices are permanent until you
 revoke them. If a step stays open, the command names the one that finishes it.
 You can also run `harw device add` again. It continues an open request and never
 decides twice.
+
+### Connect a computer as a client
+
+1. Run `harw device join` on the new computer. It prints its own code. The key
+   stays in the AuthHub of its profile, so `auth_socket` must be set there.
+2. Run `harw device add` on the server and paste that code.
+3. Paste the `HARW:PROFILE:` code of the server on the new computer, or enter
+   the path of a file with the code or the JSON profile.
+4. Compare the key code of the server. Only then are its key and its alias
+   saved. An alias that means another server is replaced only if you say so.
+5. Connect with `harw attach --host ALIAS`.
+
+If you stop in between, run `harw device join` again. It shows the same code.
+The first start in a terminal and `harw setup start` offer this as well.
 
 ### Without a running gateway
 

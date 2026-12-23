@@ -12,7 +12,7 @@ use harw_protocol::uia::{
     AssistantIntentRule as Rule, AssistantIntentTarget as Target,
     AssistantIntentTargetKind as TargetKind, AssistantIntentWeekday, AssistantIntentWish,
     AssistantPersonaEdit, AssistantPersonaField, AssistantPersonaFieldEdit, AssistantPersonaValue,
-    AssistantWorkFilter, AssistantWorkState,
+    AssistantThreadId, AssistantWatchSource, AssistantWorkFilter, AssistantWorkState,
 };
 use harw_session_host::{AssistantAdmission, HostError, uia_catalog::PersonalUiaRecord};
 use harw_tools::{
@@ -57,27 +57,35 @@ enum Kind {
     Checklist,
     Remind,
     Research,
+    Reflect,
+    Briefing,
+    Survey,
     Watch,
     Execute,
     Correct,
     CancelSchedule,
     CancelWork,
+    CancelWatch,
     Persona,
     Remember,
     SkipLearning,
 }
 
 impl Kind {
-    const NAMES: [&'static str; 12] = [
+    const NAMES: [&'static str; 16] = [
         "note",
         "checklist",
         "remind",
         "research",
+        "reflect",
+        "briefing",
+        "survey",
         "watch",
         "execute",
         "correct",
         "cancel_schedule",
         "cancel_work",
+        "cancel_watch",
         "persona",
         "remember",
         "skip_learning",
@@ -89,12 +97,13 @@ impl Kind {
         match self {
             Self::Note => (&["text"], &[]),
             Self::Checklist => (&["items"], &["title"]),
-            Self::Remind => (&["text"], &["due_at", "repeat"]),
+            Self::Remind | Self::Reflect | Self::Briefing => (&["text"], &["due_at", "repeat"]),
             Self::Research => (&["text"], &["url", "due_at", "repeat"]),
+            Self::Survey => (&["text"], &["which", "due_at", "repeat"]),
             Self::Watch => (&["condition"], &["which"]),
             Self::Execute => (&["text"], &["project"]),
             Self::Correct => (&["text", "fact", "fact_revision"], &[]),
-            Self::CancelSchedule | Self::CancelWork => (&[], &["which"]),
+            Self::CancelSchedule | Self::CancelWork | Self::CancelWatch => (&[], &["which"]),
             Self::Persona => (&["field", "value"], &[]),
             Self::Remember => (&["text"], &["context"]),
             Self::SkipLearning => (&[], &[]),
@@ -275,6 +284,14 @@ trait Finder {
     fn schedules(&self) -> Result<Vec<Target>, Refusal>;
     fn work(&self) -> Result<Vec<Target>, Refusal>;
     fn projects(&self) -> Result<Vec<String>, Refusal>;
+    /// The running watches of this device.
+    fn watches(&self) -> Result<Vec<Target>, Refusal> {
+        Err(Refusal::NotNow)
+    }
+    /// The research topics that are not closed.
+    fn topics(&self) -> Result<Vec<Target>, Refusal> {
+        Err(Refusal::NotNow)
+    }
 }
 
 enum Picked {
@@ -366,6 +383,48 @@ fn draft(order: Order, finder: &dyn Finder, now: &Zoned) -> Result<Draft, Refusa
                 })
             }
         }
+        Kind::Reflect => {
+            let (due_at, repeat) = when(order.due_at.as_deref(), order.repeat, now)?;
+            Draft {
+                question: due_at.is_none().then_some(Question::Time),
+                ..complete(Body::Reflect {
+                    text: trimmed(order.text)?,
+                    due_at,
+                    time_zone: zone_name(now),
+                    repeat,
+                })
+            }
+        }
+        Kind::Briefing => {
+            let (due_at, repeat) = when(order.due_at.as_deref(), order.repeat, now)?;
+            Draft {
+                question: (due_at.is_none() || repeat.is_none()).then_some(Question::Time),
+                ..complete(Body::Briefing {
+                    text: trimmed(order.text)?,
+                    due_at,
+                    time_zone: zone_name(now),
+                    repeat,
+                })
+            }
+        }
+        Kind::Survey => {
+            let (due_at, repeat) = when(order.due_at.as_deref(), order.repeat, now)?;
+            let text = trimmed(order.text)?;
+            let picked = pick(which, finder.topics()?)?;
+            let draft = aimed(picked, Question::Target, |target| Body::Survey {
+                target,
+                text,
+                due_at,
+                time_zone: zone_name(now),
+                repeat,
+            });
+            // One question at a time, and the topic comes first.
+            let time = due_at.is_none().then_some(Question::Time);
+            Draft {
+                question: draft.question.or(time),
+                ..draft
+            }
+        }
         Kind::Watch => {
             let condition = order.condition.ok_or(Refusal::Arguments)?;
             let picked = pick(which, finder.work()?)?;
@@ -405,6 +464,10 @@ fn draft(order: Order, finder: &dyn Finder, now: &Zoned) -> Result<Draft, Refusa
         }
         Kind::CancelWork => {
             let picked = pick(which, finder.work()?)?;
+            aimed(picked, Question::Target, |target| Body::Cancel { target })
+        }
+        Kind::CancelWatch => {
+            let picked = pick(which, finder.watches()?)?;
             aimed(picked, Question::Target, |target| Body::Cancel { target })
         }
         Kind::Persona => {
@@ -539,6 +602,63 @@ fn targets(context: &Context, kind: TargetKind, zone: &TimeZone) -> Result<Vec<T
     Ok(targets)
 }
 
+/// The running watches of this device. One on background work gets the title
+/// of that work, also when it has ended. Any other keeps its ID.
+fn watches(context: &Context) -> Result<Vec<Target>, HostError> {
+    permitted(context)?;
+    let watches = context.source.own_watches(
+        &context.member,
+        &context.record,
+        context.revision,
+        context.expires_at,
+    )?;
+    let on_work = watches
+        .iter()
+        .any(|(source, _)| matches!(source, AssistantWatchSource::Work { .. }));
+    let found = if on_work {
+        Some(listed(context)?.found)
+    } else {
+        None
+    };
+    let title = |source: &AssistantWatchSource| {
+        let AssistantWatchSource::Work { work } = source else {
+            return None;
+        };
+        let items = &found.as_ref()?.items;
+        let item = items.iter().find(|item| item.row.work == *work)?;
+        item.row.title.clone()
+    };
+    let targets = watches
+        .into_iter()
+        .map(|(source, target)| match title(&source) {
+            Some(title) => Target {
+                label: label(&title, &target.id),
+                ..target
+            },
+            None => target,
+        })
+        .filter(Target::valid)
+        .collect();
+    if let Some(found) = &found {
+        settled_work(found)?;
+    }
+    permitted(context)?;
+    Ok(targets)
+}
+
+/// The research topics, if this device may start a research on one.
+fn topics(context: &Context) -> Result<Vec<Target>, HostError> {
+    permitted(context)?;
+    let topics = context.source.open_topics(
+        &context.member,
+        &context.record,
+        context.revision,
+        context.expires_at,
+    )?;
+    permitted(context)?;
+    Ok(topics.into_iter().filter(Target::valid).collect())
+}
+
 struct Found<'a> {
     context: &'a Context,
     zone: &'a TimeZone,
@@ -561,6 +681,14 @@ impl Finder for Found<'_> {
 
     fn projects(&self) -> Result<Vec<String>, Refusal> {
         names(self.context).ok_or(Refusal::NotNow)
+    }
+
+    fn watches(&self) -> Result<Vec<Target>, Refusal> {
+        watches(self.context).map_err(|_| Refusal::NotNow)
+    }
+
+    fn topics(&self) -> Result<Vec<Target>, Refusal> {
+        topics(self.context).map_err(|_| Refusal::NotNow)
     }
 }
 
@@ -623,6 +751,7 @@ impl Proposals {
         let origin = Origin {
             directory: &context.source.directory,
             key: &context.record.instance,
+            thread: self.message.thread.as_ref(),
             message: &self.message.id,
             digest: self.message.digest,
         };
@@ -692,7 +821,9 @@ fn spec(now: &Zoned, projects: &[String]) -> ToolSpec {
         ..property(JsonSchemaType::Array, "Only for weekdays.")
     };
     let repeat = JsonSchema {
-        description: Some("Only if the owner wants a repetition.".to_owned()),
+        description: Some(
+            "Only if the owner wants a repetition. A briefing always needs one.".to_owned(),
+        ),
         ..object_schema(
             BTreeMap::from([
                 (
@@ -710,7 +841,13 @@ fn spec(now: &Zoned, projects: &[String]) -> ToolSpec {
     };
     let text = |description: &str| string_property(description);
     let mut properties = BTreeMap::from([
-        ("kind".to_owned(), choices(kinds, "What to propose.")),
+        (
+            "kind".to_owned(),
+            choices(
+                kinds,
+                "What to propose. reflect: think about the owner's question again later. briefing: a regular short overview of new results, always with a repetition. survey: research on an existing research topic over several sources. cancel_watch: stop reporting about something.",
+            ),
+        ),
         (
             "evidence".to_owned(),
             text(
@@ -720,7 +857,7 @@ fn spec(now: &Zoned, projects: &[String]) -> ToolSpec {
         (
             "text".to_owned(),
             text(
-                "note, remind, remember, correct: the text. research: the short topic. execute: what to do and when it is done.",
+                "note, remind, remember, correct: the text. research: the short topic. reflect: the question to think about. briefing: what the overview is about. survey: what to find out. execute: what to do and when it is done.",
             ),
         ),
         ("title".to_owned(), text("checklist: its title, if named.")),
@@ -734,7 +871,7 @@ fn spec(now: &Zoned, projects: &[String]) -> ToolSpec {
         (
             "due_at".to_owned(),
             text(
-                "remind, research: the local time as YYYY-MM-DDTHH:MM, for a repetition the first one. Leave it out if the owner named no exact time.",
+                "remind, research, reflect, briefing, survey: the local time as YYYY-MM-DDTHH:MM, for a repetition the first one. Leave it out if the owner named no exact time.",
             ),
         ),
         ("repeat".to_owned(), repeat),
@@ -752,7 +889,7 @@ fn spec(now: &Zoned, projects: &[String]) -> ToolSpec {
         (
             "which".to_owned(),
             text(
-                "watch, cancel_schedule, cancel_work: words of the owner from the title. The host finds the target.",
+                "watch, survey, cancel_schedule, cancel_work, cancel_watch: words of the owner from the title. The host finds the target.",
             ),
         ),
         (
@@ -916,15 +1053,18 @@ pub(crate) fn zoned(
     Some(local(&context))
 }
 
-/// Whether the tool noted something for this message. Blocks and only reads.
+/// Whether the tool noted something for this message of the conversation.
+/// Blocks and only reads.
 pub(crate) fn noted(
     home: &Path,
     admission: &AssistantAdmission,
     record: &PersonalUiaRecord,
+    thread: Option<&AssistantThreadId>,
     message: &ItemId,
 ) -> bool {
     Context::open(home, admission, record).is_ok_and(|context| {
-        has_noted(&context.source.directory, &context.record.instance, message).unwrap_or(false)
+        let key = &context.record.instance;
+        has_noted(&context.source.directory, key, thread, message).unwrap_or(false)
     })
 }
 
@@ -949,3 +1089,193 @@ pub(crate) fn running_schedule(
 
 #[cfg(test)]
 mod tests;
+
+/// The kinds that need a topic, a watch or a second look later.
+#[cfg(test)]
+mod later {
+    use jiff::civil::date;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// None means that this device lacks the right.
+    struct Fake {
+        watches: Option<Vec<Target>>,
+        topics: Option<Vec<Target>>,
+    }
+
+    impl Finder for Fake {
+        fn schedules(&self) -> Result<Vec<Target>, Refusal> {
+            Err(Refusal::NotNow)
+        }
+
+        fn work(&self) -> Result<Vec<Target>, Refusal> {
+            Err(Refusal::NotNow)
+        }
+
+        fn projects(&self) -> Result<Vec<String>, Refusal> {
+            Err(Refusal::NotNow)
+        }
+
+        fn watches(&self) -> Result<Vec<Target>, Refusal> {
+            self.watches.clone().ok_or(Refusal::NotNow)
+        }
+
+        fn topics(&self) -> Result<Vec<Target>, Refusal> {
+            self.topics.clone().ok_or(Refusal::NotNow)
+        }
+    }
+
+    /// The rights that a finder without them has.
+    struct Without;
+
+    impl Finder for Without {
+        fn schedules(&self) -> Result<Vec<Target>, Refusal> {
+            Ok(Vec::new())
+        }
+
+        fn work(&self) -> Result<Vec<Target>, Refusal> {
+            Ok(Vec::new())
+        }
+
+        fn projects(&self) -> Result<Vec<String>, Refusal> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn target(kind: TargetKind, id: &str, label: &str) -> Target {
+        Target {
+            kind,
+            id: id.to_owned(),
+            revision: Some(1),
+            label: label.to_owned(),
+        }
+    }
+
+    fn fake() -> Fake {
+        Fake {
+            watches: Some(vec![target(TargetKind::Watch, "watch-1", "Site build")]),
+            topics: Some(vec![
+                target(TargetKind::Topic, "topic-1", "Tomatoes"),
+                target(TargetKind::Topic, "topic-2", "Tomato soil"),
+                target(TargetKind::Topic, "topic-3", "Taxes"),
+            ]),
+        }
+    }
+
+    fn made(mut order: Value, finder: &dyn Finder) -> TestResult<Result<Draft, Refusal>> {
+        order["evidence"] = json!("the words");
+        let now = date(2026, 1, 6)
+            .at(10, 0, 0, 0)
+            .to_zoned(TimeZone::get("Europe/Berlin")?)?;
+        Ok(draft(serde_json::from_value(order)?, finder, &now))
+    }
+
+    fn good(order: Value) -> TestResult<Draft> {
+        made(order, &fake())?.map_err(|refusal| format!("{refusal:?}").into())
+    }
+
+    fn refused(order: Value, finder: &dyn Finder) -> TestResult<Refusal> {
+        made(order, finder)?.err().ok_or_else(|| "accepted".into())
+    }
+
+    #[test]
+    fn a_whole_order_becomes_a_complete_proposal() -> TestResult {
+        let at = "2026-01-07T09:00";
+        let daily = json!({"every": "day"});
+        for order in [
+            json!({"kind": "reflect", "text": "is it enough?", "due_at": at}),
+            json!({"kind": "reflect", "text": "is it enough?", "due_at": at, "repeat": daily}),
+            json!({"kind": "briefing", "text": "the garden", "due_at": at, "repeat": daily}),
+            json!({"kind": "survey", "text": "prices", "which": "taxes", "due_at": at}),
+        ] {
+            let draft = good(order)?;
+            assert!(draft.question.is_none() && draft.candidates.is_empty());
+            assert!(draft.body.complete() && !draft.body.in_first_view());
+        }
+        let order = json!({"kind": "survey", "text": "prices", "which": "taxes", "due_at": at});
+        let survey = good(order)?;
+        assert!(matches!(
+            &survey.body,
+            Body::Survey { target: Some(target), .. } if target.id == "topic-3"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_first_missing_part_is_asked() -> TestResult {
+        let at = "2026-01-07T09:00";
+        for order in [
+            json!({"kind": "reflect", "text": "is it enough?"}),
+            json!({"kind": "briefing", "text": "the garden"}),
+            json!({"kind": "briefing", "text": "the garden", "due_at": at}),
+            json!({"kind": "survey", "text": "prices", "which": "taxes"}),
+        ] {
+            assert_eq!(good(order)?.question, Some(Question::Time));
+        }
+        // The topic comes before the time.
+        let survey = good(json!({"kind": "survey", "text": "prices", "which": "tomato"}))?;
+        assert_eq!(survey.question, Some(Question::Target));
+        assert!(matches!(survey.body, Body::Survey { target: None, .. }));
+        let ids: Vec<_> = survey
+            .candidates
+            .iter()
+            .map(|one| one.id.as_str())
+            .collect();
+        assert_eq!(ids, ["topic-1", "topic-2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_watch_is_found_or_the_owner_chooses() -> TestResult {
+        let only = good(json!({"kind": "cancel_watch"}))?;
+        assert!(only.question.is_none());
+        assert!(matches!(
+            &only.body,
+            Body::Cancel { target: Some(target) }
+                if target.kind == TargetKind::Watch && target.id == "watch-1"
+        ));
+        let mut finder = fake();
+        if let Some(watches) = &mut finder.watches {
+            watches.push(target(TargetKind::Watch, "watch-2", "Site test"));
+        }
+        let several = made(json!({"kind": "cancel_watch", "which": "site"}), &finder)?
+            .map_err(|_| "refused")?;
+        assert_eq!(several.question, Some(Question::Target));
+        assert!(matches!(several.body, Body::Cancel { target: None }));
+        assert_eq!(several.candidates.len(), 2);
+        assert!(
+            several
+                .candidates
+                .iter()
+                .all(|target| target.kind == TargetKind::Watch)
+        );
+        assert_eq!(
+            refused(json!({"kind": "cancel_watch", "which": "garden"}), &finder)?,
+            Refusal::NoTarget
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn other_arguments_and_a_missing_right_are_refused() -> TestResult {
+        for order in [
+            json!({"kind": "reflect"}),
+            json!({"kind": "reflect", "text": "x", "which": "taxes"}),
+            json!({"kind": "briefing", "text": "x", "url": "https://example.org"}),
+            json!({"kind": "survey", "which": "taxes"}),
+            json!({"kind": "survey", "text": "x", "project": "site"}),
+            json!({"kind": "cancel_watch", "text": "x"}),
+        ] {
+            assert_eq!(refused(order, &fake())?, Refusal::Arguments);
+        }
+        for order in [
+            json!({"kind": "survey", "text": "x"}),
+            json!({"kind": "cancel_watch"}),
+        ] {
+            assert_eq!(refused(order, &Without)?, Refusal::NotNow);
+        }
+        Ok(())
+    }
+}

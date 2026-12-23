@@ -893,6 +893,7 @@ mod watch_tests {
             key: [7; 32],
             automation_reminders: true,
             automation_research: true,
+            automation_thinking: false,
             watches: false,
         });
         assert!(!state.valid_sharing(5));

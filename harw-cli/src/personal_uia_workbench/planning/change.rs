@@ -1,16 +1,18 @@
 //! Only four mutations can be represented. Both inspection and Apply use
 //! the same row policy. A review names one exact change within one grant.
 //! The durable store revision consumes it even across a lost response.
-//! The local owner can also add one draft task from a note.
+//! The local owner can also add one draft task from a note. With its own right
+//! a confirmed proposal of the conversation can also create one plan, which is
+//! only proposed there.
 
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, path::Path, thread, time::Duration};
 
 use super::super::RejectedChange;
 use harw_knowledge::workbench::assistant::{NoteRef, link::Target};
 use harw_memory::facts::redact;
 use harw_plan::{
     GoalAction, GoalPatch, GoalStatus, NodePatch, PlanAction, PlanApproval, PlanError, PlanId,
-    PlanNode, PlanNodeKind, PlanNodeStatus, PlanResult, RevisionId, TaskId,
+    PlanNode, PlanNodeKind, PlanNodeStatus, PlanResult, PlanStore as _, RevisionId, TaskId,
 };
 use harw_plan_bridge::offset_from_timestamp;
 use harw_protocol::uia::{
@@ -46,6 +48,20 @@ pub(in crate::personal_uia_workbench) struct Added {
     pub(in crate::personal_uia_workbench) review: ContentDigest,
 }
 
+/// How often a step after the creation of a plan is tried while another
+/// writer holds the lock, and the time between two of them.
+const STEP_ATTEMPTS: usize = 4;
+const STEP_PAUSE: Duration = Duration::from_millis(25);
+
+/// One reviewed plan that does not exist yet.
+struct NewPlan {
+    stores: Stores,
+    id: PlanId,
+    /// The active plan, which stays the active one.
+    former: PlanId,
+    seen: ContentDigest,
+}
+
 /// The project side of one local owner call.
 struct Place<'a> {
     home: &'a Path,
@@ -59,6 +75,19 @@ fn renew() -> HostError {
     denied(
         "Die Planung hat sich seit der Freigabe geändert. Planning-Freigabe erneuern und den Befehl wiederholen.",
     )
+}
+
+/// Whether one step after a creation took effect. Only a lock that another
+/// writer holds is tried again, because then nothing was written.
+fn settled<T>(step: impl Fn() -> PlanResult<T>) -> bool {
+    for attempt in 1..=STEP_ATTEMPTS {
+        match step() {
+            Ok(_) => return true,
+            Err(PlanError::StoreContended) if attempt < STEP_ATTEMPTS => thread::sleep(STEP_PAUSE),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A plain draft. It names no scope, dependency, worker or criterion.
@@ -200,6 +229,128 @@ impl Grant {
             Reply::Protected => Err(denied("Der Plan nimmt diese Aufgabe nicht an.")),
             _ => Err(renew()),
         }
+    }
+
+    /// Reviews one new plan, and creates it with the reviewed digest. None
+    /// means that nothing was written. Any error of a confirmed call means
+    /// that something may have been, so nobody may repeat it.
+    ///
+    /// The store has no single step for a proposed plan. It creates the plan
+    /// as the active one, so the two steps after that make it a proposal and
+    /// return to the former plan.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::personal_uia_workbench) fn create_plan(
+        &self,
+        home: &Path,
+        profile: &str,
+        tenant: &TenantId,
+        id: &str,
+        objective: &str,
+        confirmed: Option<ContentDigest>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Option<(ContentDigest, u64)>, HostError> {
+        let reviewed = self.review_plan(home, profile, tenant, id, objective);
+        let Some(expected) = confirmed else {
+            return Ok(reviewed?.map(|new| (new.seen, 0)));
+        };
+        let Ok(Some(new)) = reviewed else {
+            return Ok(None);
+        };
+        let Some(plans) = &new.stores.plans else {
+            return Ok(None);
+        };
+        if new.seen != expected || !self.selection.context_current(home, profile) || !live() {
+            return Ok(None);
+        }
+        let actor = self.actor();
+        // Only this event names the former plan. If a later step is lost, the
+        // owner can see there which plan was active.
+        let creator = format!("{actor};former-plan={}", new.former.as_str());
+        let created = plans.create_for_tenant(
+            new.id.clone(),
+            objective.to_owned(),
+            Some(tenant.clone()),
+            &creator,
+        );
+        let event = match created {
+            Ok(event) => event,
+            // The store refuses these before it writes.
+            Err(
+                PlanError::PlanExists { .. }
+                | PlanError::StoreContended
+                | PlanError::Config(_)
+                | PlanError::InvalidId { .. },
+            ) => return Ok(None),
+            Err(_) => return Err(unavailable()),
+        };
+        // Both run in any case, so that one failure leaves as little as possible.
+        let proposed = settled(|| plans.set_approval(&new.id, PlanApproval::Proposed, &actor));
+        let returned = settled(|| plans.switch_plan(&new.former, &actor));
+        if !(proposed && returned) {
+            return Err(unavailable());
+        }
+        Ok(Some((new.seen, event.revision.value())))
+    }
+
+    /// Reads only. None if a plan with this ID is already there.
+    fn review_plan(
+        &self,
+        home: &Path,
+        profile: &str,
+        tenant: &TenantId,
+        id: &str,
+        objective: &str,
+    ) -> Result<Option<NewPlan>, HostError> {
+        if !self.writable
+            || !self.new_plans
+            || !Change::valid_text(objective)
+            || redact(objective) != objective
+        {
+            return Err(denied("Dieser Plan kann hier nicht angelegt werden."));
+        }
+        let id = PlanId::parse(id).map_err(|_| unavailable())?;
+        let stores = self.selection.stores(home, profile).map_err(|_| renew())?;
+        // An earlier new plan already changed the catalogue, and that alone
+        // must not prevent the next one.
+        let former = self
+            .selection
+            .observe(&stores, tenant, |records| {
+                records.plan.map(|(plan, _)| plan.id.clone())
+            })
+            .map_err(|_| renew())?
+            .ok_or_else(renew)?;
+        let known = stores
+            .plans
+            .as_ref()
+            .ok_or_else(renew)?
+            .list_plans()
+            .map_err(|_| renew())?;
+        if known.iter().any(|plan| plan.id == id) {
+            return Ok(None);
+        }
+        let seen = digest(&(
+            "harw.personal-uia.new-plan.review/v1",
+            &self.binding,
+            self.revision,
+            &self.selection,
+            former.as_str(),
+            id.as_str(),
+            objective,
+        ))?;
+        Ok(Some(NewPlan {
+            stores,
+            id,
+            former,
+            seen,
+        }))
+    }
+
+    /// Names the device in the history of a store without its real ID.
+    fn actor(&self) -> String {
+        format!(
+            "owner-device:{}",
+            self.alias("owner", &self.binding.digest.to_string())
+        )
     }
 
     fn prepare(&self, records: Records<'_>, change: &Change) -> Result<Mutation, RejectedChange> {
@@ -401,10 +552,7 @@ impl Grant {
             }
             Ok(())
         };
-        let actor = format!(
-            "owner-device:{}",
-            self.alias("owner", &self.binding.digest.to_string())
-        );
+        let actor = self.actor();
         // Hold the other released store's exact snapshot too. File locks
         // reject contention instead of waiting for a competing writer.
         let result = match mutation {
@@ -470,7 +618,7 @@ mod tests {
 
     use harw_knowledge::workbench::assistant::link::Standing;
     use harw_ops::workbench::agenda::Binding;
-    use harw_plan::{FilePlanStore, PlanStore};
+    use harw_plan::FilePlanStore;
     use harw_types::{DeviceId, WorkId};
 
     use super::{super::Selection, *};
@@ -545,6 +693,7 @@ mod tests {
                 },
                 revision: NonZeroU64::MIN,
                 writable,
+                new_plans: writable,
                 config_revision: NonZeroU64::MIN,
                 epoch: NonZeroU64::MIN,
                 selection: Selection::fixture(
@@ -568,6 +717,114 @@ mod tests {
             };
             grant.place_task(&place, &self.note, objective, confirm)
         }
+
+        /// Reviews one new plan or creates it.
+        fn create(
+            &self,
+            grant: &Grant,
+            objective: &str,
+            confirmed: Option<ContentDigest>,
+            live: bool,
+        ) -> Result<Option<(ContentDigest, u64)>, HostError> {
+            grant.create_plan(
+                &self.home(),
+                &self.profile,
+                &self.tenant,
+                NEW,
+                objective,
+                confirmed,
+                &|| live,
+            )
+        }
+
+        fn known(&self) -> TestResult<usize> {
+            Ok(self.plans()?.list_plans()?.len())
+        }
+    }
+
+    const NEW: &str = "chat-0123456789abcdef";
+
+    #[test]
+    fn a_confirmed_plan_is_created_once_and_only_proposed() -> TestResult {
+        let f = Fixture::new()?;
+        let grant = f.grant(true)?;
+        let objective = "Plant the garden";
+        let (seen, revision) = f
+            .create(&grant, objective, None, true)?
+            .ok_or("no review")?;
+        assert_eq!((revision, f.known()?), (0, 1));
+        // The review does not depend on the time.
+        assert_eq!(f.create(&grant, objective, None, true)?, Some((seen, 0)));
+        let made = f.create(&grant, objective, Some(seen), true)?;
+        assert!(made.is_some_and(|(same, revision)| same == seen && revision > 0));
+
+        let plans = f.plans()?;
+        let (id, former) = (PlanId::new(NEW), PlanId::new("plan"));
+        assert_eq!(plans.current()?.id, former);
+        assert_eq!(plans.plan_meta(&former)?.approval, PlanApproval::Proposed);
+        let plan = plans.plan_by_id(&id)?;
+        assert_eq!(plan.goal_statement, objective);
+        assert!(plan.nodes.is_empty() && plan.tenant.as_ref() == Some(&f.tenant));
+        let meta = plans.plan_meta(&id)?;
+        assert!(meta.approval == PlanApproval::Proposed && !meta.archived);
+
+        // A repeat finds the plan and writes nothing.
+        assert!(f.create(&grant, objective, Some(seen), true)?.is_none());
+        assert!(f.create(&grant, objective, None, true)?.is_none());
+        assert_eq!(f.known()?, 2);
+
+        // Only the first event of the new plan names the former one.
+        plans.switch_plan(&id, "human:fixture")?;
+        let events = plans.history(None)?;
+        let first = events.first().ok_or("no event")?;
+        assert!(first.actor.starts_with("owner-device:"));
+        assert!(first.actor.ends_with(";former-plan=plan"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_that_is_not_the_reviewed_one_is_not_created() -> TestResult {
+        let f = Fixture::new()?;
+        let grant = f.grant(true)?;
+        let objective = "Plant the garden";
+        let (seen, _) = f
+            .create(&grant, objective, None, true)?
+            .ok_or("no review")?;
+        let mut closed = f.grant(true)?;
+        closed.new_plans = false;
+        assert!(f.create(&closed, objective, None, true).is_err());
+        // A confirmed call that wrote nothing is never an error.
+        assert!(f.create(&closed, objective, Some(seen), true)?.is_none());
+        for (text, live) in [
+            ("Plant the garden twice", true),
+            ("Plant the garden\nand water it", true),
+            (objective, false),
+        ] {
+            assert!(f.create(&grant, text, Some(seen), live)?.is_none());
+        }
+        assert_eq!(f.known()?, 1);
+
+        // Another active plan is another review.
+        f.plans()?.create_for_tenant(
+            PlanId::new("other"),
+            "Another purpose".into(),
+            Some(f.tenant.clone()),
+            "human:fixture",
+        )?;
+        assert!(f.create(&grant, objective, Some(seen), true)?.is_none());
+        assert_eq!(f.known()?, 2);
+        assert_eq!(f.plans()?.current()?.id, PlanId::new("other"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_without_new_plans_keeps_its_stored_form() -> TestResult {
+        let f = Fixture::new()?;
+        let stored = serde_json::to_string(&f.grant(false)?)?;
+        assert!(!stored.contains("new_plans"));
+        let loaded: Grant = serde_json::from_str(&stored)?;
+        assert!(!loaded.new_plans);
+        Ok(())
     }
 
     #[test]

@@ -51,6 +51,8 @@ internal interface CloudFilesSources : AutoCloseable {
     suspend fun change(sourceId: String, change: MobileFileChange): MobileFileChangeResult
     suspend fun restore(sourceId: String, changeId: String, entry: MobileTrashEntry, to: String?): MobileFileChangeResult
     suspend fun purge(sourceId: String, changeId: String, entry: MobileTrashEntry): MobileFileChangeResult
+    /** Deletes [newest] and everything older in the trash of its export, if these are exactly [count] entries. */
+    suspend fun emptyTrash(sourceId: String, changeId: String, newest: MobileTrashEntry, count: Int): MobileFileChangeResult
     /** Only after a person's own confirmation, and once for each. */
     suspend fun allowWriting(sourceId: String, export: CloudFileExport)
     suspend fun newChangeId(sourceId: String): String

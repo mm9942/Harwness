@@ -4,7 +4,7 @@
 
 use std::{fs::File, mem::discriminant};
 
-use harw_protocol::uia::{AssistantInstanceKey, AssistantIntentBody as Body};
+use harw_protocol::uia::{AssistantInstanceKey, AssistantIntentBody as Body, AssistantThreadId};
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, ItemId};
 use jiff::Timestamp;
@@ -12,14 +12,18 @@ use jiff::Timestamp;
 use super::{
     Draft,
     rules::{GAP, own_words},
-    storage::{Added, Journal, MAX_PER_MESSAGE, Phase, Row, Writer},
+    storage::{Added, Journal, MAX_PER_MESSAGE, Phase, Row, Writer, excludes},
 };
 
-/// One stored pair of the canonical conversation.
+/// One stored pair of the main or of a named conversation.
 pub(crate) struct Reply<'a> {
     pub(crate) message: &'a ItemId,
     pub(crate) reply: &'a ItemId,
     pub(crate) text: &'a str,
+    /// None is the main conversation.
+    pub(crate) thread: Option<&'a AssistantThreadId>,
+    /// The message that a DoNotGeneralize proposal means.
+    pub(crate) about: Option<&'a ItemId>,
 }
 
 /// `local` is the change that a fixed phrase of the message names. `enabled`
@@ -56,16 +60,26 @@ pub(super) fn settle(
     let digest = ContentDigest::of(reply.text.as_bytes());
     let own: Vec<_> = own_words(reply.text).split(GAP).map(squeezed).collect();
     let local = local
-        .map(|draft| Row::new(key, reply.message, digest, draft, None, now))
+        // Without the message that it means there is nothing to exclude.
+        .filter(|draft| reply.about.is_some() || !excludes(&draft.body))
+        .map(|draft| {
+            let about = reply.about.filter(|_| excludes(&draft.body));
+            Row::new(key, reply.message, digest, draft, None, now)
+                .and_then(|row| row.within(key, reply.thread, about))
+        })
         .transpose()?;
     let noted: Vec<Row> = journal
-        .staged(reply.message)
+        .staged(reply.thread, reply.message)
         .filter(|row| enabled && row.digest == digest && said(row, &own))
         .filter(|row| local.as_ref().is_none_or(|local| !same_kind(local, row)))
         .cloned()
         .collect();
     // Every noted row of this message ends here, shown or not.
-    journal.remove(|row| row.phase == Phase::Staged && row.message == *reply.message);
+    journal.remove(|row| {
+        row.phase == Phase::Staged
+            && row.thread.as_ref() == reply.thread
+            && row.message == *reply.message
+    });
     for mut row in local.into_iter().chain(noted).take(MAX_PER_MESSAGE) {
         row.evidence = None;
         let complete = row.question.is_none();
@@ -86,13 +100,17 @@ pub(super) fn settle(
     Ok(())
 }
 
-/// A complete proposal answers the older question about the same kind.
+/// A complete proposal answers the older question about the same kind in the
+/// same conversation.
 fn answered(journal: &mut Journal, new: &Row) -> Result<(), HostError> {
     let old: Vec<Row> = journal
         .rows
         .iter()
         .filter(|row| {
-            row.phase == Phase::NeedsAnswer && row.message != new.message && same_kind(row, new)
+            row.phase == Phase::NeedsAnswer
+                && row.thread == new.thread
+                && row.message != new.message
+                && same_kind(row, new)
         })
         .cloned()
         .collect();

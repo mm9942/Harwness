@@ -181,6 +181,7 @@ fn for_device(hub: &Arc<Hub>, own: Arc<Host>, device: &str) -> TestResult<Files>
         hub: Arc::clone(hub),
         scope: sender_scope(&peer(device)?),
         own: Some(own),
+        attached: None,
     })
 }
 

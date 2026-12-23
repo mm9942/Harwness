@@ -1,4 +1,4 @@
-//! The owner's hosts: approved files and fixed commands, as two classes.
+//! The owner's hosts: approved files and commands, as two classes.
 //!
 //! Every right is the one of the device that sent the message. Who that is
 //! comes only from its authenticated membership, and each message gets a port
@@ -6,8 +6,9 @@
 //!
 //! Reading runs at once. Each change, copy and command is only prepared, and
 //! the owner confirms it after a complete preview, whatever approval mode
-//! another client uses. A free shell line has no way through this file, and the
-//! workspace and the attachments of a chat are not reachable either.
+//! another client uses. A free shell line starts only as exactly the one that
+//! the owner confirmed. A copy can also take a file that is attached to the main
+//! conversation; the workspace is not reachable.
 //!
 //! Beyond the rules of the host, no name that starts with a dot or looks like a
 //! credential is accepted or shown here.
@@ -27,9 +28,10 @@ use harw_config::UiLanguage;
 use harw_extension_api::contributors::ToolProvider as _;
 use harw_protocol::uia::AssistantChatToolClass as Class;
 use harw_tool_hosts::{
-    HOSTS_COPY_TOOL, HOSTS_EDIT_TOOL, HOSTS_FIND_TOOL, HOSTS_LIST_TOOL, HOSTS_MANAGE_TOOL,
-    HOSTS_PURGE_TOOL, HOSTS_READ_TOOL, HOSTS_RUN_TOOL, HOSTS_STATUS_TOOL, HOSTS_WRITE_TOOL,
-    HostAction, HostFiles, HostQuestion, HostToolProvider, PlaceKind, QuestionPlace, question,
+    Confirmation, HOSTS_COPY_TOOL, HOSTS_EDIT_TOOL, HOSTS_FIND_TOOL, HOSTS_LIST_TOOL,
+    HOSTS_MANAGE_TOOL, HOSTS_PURGE_TOOL, HOSTS_READ_TOOL, HOSTS_RUN_TOOL, HOSTS_STATUS_TOOL,
+    HOSTS_WRITE_TOOL, HostAction, HostFiles, HostQuestion, HostToolProvider, PlaceKind,
+    QuestionPlace, confirming, expression_question, question,
 };
 use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, ToolSpec};
 use harw_tui::i18n::{tr_args_for, tr_for};
@@ -44,18 +46,18 @@ use super::{
     fitting,
 };
 use crate::{
-    host_files::{Sender, for_sender, own_commands, sender_note},
+    host_files::{AttachedFile, Sender, attached_file, for_sender, own_commands, sender_note},
     personal_uia_grant::active_device,
 };
 
 /// Lines of one read, at most.
 const MAX_LINES: u64 = 200;
-/// Every argument that names a place on a host.
-const PATHS: [&str; 4] = ["path", "from_path", "to_path", "new_name"];
+/// Every argument that names a file or a folder.
+const PATHS: [&str; 5] = ["path", "from_path", "to_path", "new_name", "attachment"];
 const PREPARES: &str = "Here a call only prepares this. Nothing happens until the owner saw all of it and confirmed it in a new message. Prepare one action at a time.";
-const NO_LINE: &str =
-    "Only a profile with a fixed command can be used here, and never a line. Nothing was prepared.";
-const TWO_HOSTS: &str = "Here a copy goes only from one host to another or to the same one: give from_host and to_host, and no attachment. Nothing was prepared.";
+const ONE_SOURCE: &str = "Here a copy always goes to a host: give to_host, and either from_host or attachment. The workspace is not available here. Nothing was prepared.";
+const NO_FILE: &str =
+    "No file with this name is attached to this conversation. Nothing was prepared.";
 const HIDDEN: &str = "Names that start with a dot or look like a credential are not available here. Nothing was done.";
 const SHORTENED: &str = "The change is too large to show it to the owner completely. Nothing was prepared. Make smaller changes.";
 const LONG_LINES: &str =
@@ -73,9 +75,18 @@ trait Access: Send + Sync {
     /// Reads files only.
     fn current(&self) -> bool;
 
+    /// The newest file with exactly this name in the main conversation.
+    fn attached(&self, name: &str) -> Option<AttachedFile>;
+
     /// A new view of the hosts with the right of the device. `commands` also
-    /// asks for its commands, which waits, so the offer never does it.
-    fn hosts(&self, class: Class, commands: bool) -> Option<Arc<dyn HostFiles>>;
+    /// asks for its commands, which waits, so the offer never does it. A copy
+    /// can take only `attached` from the conversation.
+    fn hosts(
+        &self,
+        class: Class,
+        commands: bool,
+        attached: Option<AttachedFile>,
+    ) -> Option<Arc<dyn HostFiles>>;
 
     /// A place without any right in a workspace.
     fn place(&self) -> Option<ToolExecutionContext>;
@@ -96,7 +107,20 @@ impl Access for Own {
             && context.owner().is_ok()
     }
 
-    fn hosts(&self, class: Class, commands: bool) -> Option<Arc<dyn HostFiles>> {
+    fn attached(&self, name: &str) -> Option<AttachedFile> {
+        // A project conversation never reaches the files of the main one.
+        if self.0.thread.is_some() {
+            return None;
+        }
+        attached_file(&self.0.source.instance, &self.0.instance_dir, name)
+    }
+
+    fn hosts(
+        &self,
+        class: Class,
+        commands: bool,
+        attached: Option<AttachedFile>,
+    ) -> Option<Arc<dyn HostFiles>> {
         let (home, member) = (&self.0.source.home, &self.0.member);
         // Without a key nobody can say whose right it would be.
         if member.key_fingerprint == [0; 32] {
@@ -128,6 +152,7 @@ impl Access for Own {
                 owner: Arc::new(move || owner.owner().is_ok()),
                 commands: port,
             },
+            attached,
         )
     }
 
@@ -250,7 +275,7 @@ impl Hosts {
         let mixed = matches!(call.name.as_str(), HOSTS_LIST_TOOL | HOSTS_STATUS_TOOL);
         let before = self.shows();
         let commands = mixed && before.1;
-        let Some(hosts) = self.access.hosts(self.part.class(), commands) else {
+        let Some(hosts) = self.access.hosts(self.part.class(), commands, None) else {
             return Reply::refused(NOT_NOW);
         };
         let run = |call: &ToolCall| self.execute(&hosts, call);
@@ -295,8 +320,28 @@ impl Hosts {
         execute(hosts, &place, call)
     }
 
+    /// The attachment that a copy names. An error if there is no such file.
+    fn attached(&self, call: &ToolCall) -> Result<Option<AttachedFile>, &'static str> {
+        if call.name.as_str() != HOSTS_COPY_TOOL {
+            return Ok(None);
+        }
+        match call.arguments.get("attachment") {
+            None | Some(Value::Null) => Ok(None),
+            Some(name) => name
+                .as_str()
+                .and_then(|name| self.access.attached(name))
+                .map(Some)
+                .ok_or(NO_FILE),
+        }
+    }
+
     fn prepare(&self, call: &ToolCall) -> Reply {
-        let Some(hosts) = self.access.hosts(self.part.class(), self.runs()) else {
+        let attached = match self.attached(call) {
+            Ok(attached) => attached,
+            Err(text) => return Reply::refused(text),
+        };
+        let class = self.part.class();
+        let Some(hosts) = self.access.hosts(class, self.runs(), attached.clone()) else {
             return Reply::refused(NOT_NOW);
         };
         let question = match asked(&hosts, call) {
@@ -310,17 +355,17 @@ impl Hosts {
         {
             return Reply::refused(SHORTENED);
         }
-        if !self.access.allows(self.part.class()) {
+        if !self.access.allows(class) {
             return Reply::refused(ENDED);
         }
         let language = self.confirm.language();
-        let mut preview = preview(language, &question);
+        let mut preview = preview(language, &question, attached.as_ref());
         preview.notes.extend(if_taken(language, call));
         self.confirm.prepare(
             Action::Host {
                 tool: call.name.as_str().to_owned(),
                 arguments: call.arguments.clone(),
-                question: digest(&question),
+                question: digest(&question, attached.as_ref()),
             },
             &preview,
         )
@@ -344,15 +389,29 @@ impl Hosts {
         if !allowed() || refusal(&call).is_some() {
             return Err(not_possible());
         }
+        // Of the same name another file can be the newest one by now.
+        let attached = self.attached(&call).map_err(|_| confirm::ended(language))?;
         let hosts = self
             .access
-            .hosts(class, self.runs())
+            .hosts(class, self.runs(), attached.clone())
             .ok_or_else(not_possible)?;
         let place = self.access.place().ok_or_else(not_possible)?;
         let question = asked(&hosts, &call).map_err(|text| refused(language, &text))?;
-        if digest(&question) != shown {
+        if digest(&question, attached.as_ref()) != shown {
             return Err(confirm::ended(language));
         }
+        // The owner confirmed this line on this host, with this account and
+        // folder, and no other one.
+        let hosts = confirming(
+            hosts,
+            Arc::new(move |_, proposal| {
+                if expression_question(proposal) == question {
+                    Confirmation::Confirmed
+                } else {
+                    Confirmation::Declined
+                }
+            }),
+        );
         if !allowed() {
             return Err(not_possible());
         }
@@ -394,7 +453,7 @@ impl Adapter for Hosts {
             return Vec::new();
         }
         // This view only describes the tools and is never asked.
-        let Some(hosts) = self.access.hosts(class, false) else {
+        let Some(hosts) = self.access.hosts(class, false, None) else {
             return Vec::new();
         };
         let specs = HostToolProvider::new(hosts)
@@ -483,13 +542,10 @@ fn refusal(call: &ToolCall) -> Option<&'static str> {
             .get(name)
             .is_some_and(|value| !value.is_null())
     };
-    if call.name.as_str() == HOSTS_RUN_TOOL && given("line") {
-        return Some(NO_LINE);
-    }
     if call.name.as_str() == HOSTS_COPY_TOOL
-        && (!given("from_host") || !given("to_host") || given("attachment"))
+        && (!given("to_host") || given("from_host") == given("attachment"))
     {
-        return Some(TWO_HOSTS);
+        return Some(ONE_SOURCE);
     }
     PATHS
         .into_iter()
@@ -774,9 +830,9 @@ fn found(mut value: Value) -> Result<Value, String> {
     Ok(value)
 }
 
-/// Of everything that a preview can show. A field that is added later must be
-/// named here.
-fn digest(question: &HostQuestion) -> ContentDigest {
+/// Of everything that a preview can show, and of the content of the attachment.
+/// A field that is added later must be named here.
+fn digest(question: &HostQuestion, attached: Option<&AttachedFile>) -> ContentDigest {
     let HostQuestion {
         action,
         host,
@@ -821,6 +877,7 @@ fn digest(question: &HostQuestion) -> ContentDigest {
             "folder": folder,
             "command": command,
             "permanent": permanent,
+            "attached": attached.map(|file| json!([file.digest(), file.size()])),
         })
         .to_string()
         .as_bytes(),
@@ -843,8 +900,13 @@ fn action_name(language: UiLanguage, action: HostAction) -> &'static str {
     tr_for(language, key, english)
 }
 
-/// Everything that the question holds, for the owner.
-fn preview(language: UiLanguage, question: &HostQuestion) -> Preview {
+/// Everything that the question holds, for the owner, and how large the
+/// attachment is.
+fn preview(
+    language: UiLanguage,
+    question: &HostQuestion,
+    attached: Option<&AttachedFile>,
+) -> Preview {
     let say = |key, english| tr_for(language, key, english).to_owned();
     let mut rows = vec![(
         say("uia_chat_confirm.action", "Action"),
@@ -867,10 +929,19 @@ fn preview(language: UiLanguage, question: &HostQuestion) -> Preview {
         ),
         PlaceKind::Workspace | PlaceKind::Attachment => (place.path.clone(), None),
     };
-    if let Some((path, export)) = question.path.as_ref().map(place) {
+    if let Some(from) = &question.path {
+        let (path, export) = place(from);
         row(say("uia_chat_confirm.export", "Shared folder"), export);
-        row(say("uia_chat_confirm.path", "Path"), Some(path));
+        let label = match from.kind {
+            PlaceKind::Attachment => say("uia_chat_confirm.attachment", "Attachment"),
+            PlaceKind::Host { .. } | PlaceKind::Workspace => say("uia_chat_confirm.path", "Path"),
+        };
+        row(label, Some(path));
     }
+    row(
+        say("uia_chat_confirm.size", "Size in bytes"),
+        attached.map(|file| file.size().to_string()),
+    );
     if let Some((path, export)) = question.target.as_ref().map(place) {
         row(
             say(
@@ -1022,6 +1093,12 @@ mod tests {
 
     /// One file on one host, or the same on a second one.
     struct State {
+        /// The account of each profile, for one list of the hosts after the
+        /// other. The last one stays.
+        accounts: Vec<&'static str>,
+        attachments: Vec<(&'static str, &'static str)>,
+        /// The size of the attachment that the last view got.
+        given: Option<u64>,
         text: String,
         version: u32,
         fail: bool,
@@ -1046,6 +1123,9 @@ mod tests {
         fn new(text: &str) -> TestResult<Self> {
             Ok(Self(Arc::new(Fake {
                 state: Mutex::new(State {
+                    accounts: vec!["worker"],
+                    attachments: Vec::new(),
+                    given: None,
                     text: text.to_owned(),
                     version: 1,
                     fail: false,
@@ -1088,8 +1168,21 @@ mod tests {
             self.state().current
         }
 
-        fn hosts(&self, class: Class, commands: bool) -> Option<Arc<dyn HostFiles>> {
-            self.state().opened.push((class, commands));
+        fn attached(&self, name: &str) -> Option<AttachedFile> {
+            let state = self.state();
+            let (name, content) = state.attachments.iter().find(|(known, _)| *known == name)?;
+            Some(AttachedFile::for_test(name, content.as_bytes()))
+        }
+
+        fn hosts(
+            &self,
+            class: Class,
+            commands: bool,
+            attached: Option<AttachedFile>,
+        ) -> Option<Arc<dyn HostFiles>> {
+            let mut state = self.state();
+            state.opened.push((class, commands));
+            state.given = attached.map(|file| file.size());
             Some(Arc::new(self.clone()))
         }
 
@@ -1116,7 +1209,14 @@ mod tests {
         }
     }
 
-    fn entry(id: &str, name: &str) -> HostEntry {
+    fn entry(id: &str, name: &str, account: &str) -> HostEntry {
+        let profile = |id: &str, mode| RunProfile {
+            id: id.to_owned(),
+            account: account.to_owned(),
+            folders: vec!["project".to_owned()],
+            mode,
+            interpreter: None,
+        };
         HostEntry {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -1128,21 +1228,34 @@ mod tests {
                 writable: true,
                 may_allow_writing: false,
             }]),
-            profiles: Some(vec![RunProfile {
-                id: "disk".to_owned(),
-                account: "worker".to_owned(),
-                folders: vec!["project".to_owned()],
-                mode: RunMode::Argv {
-                    argv: vec!["/usr/bin/df".to_owned(), "-h".to_owned()],
-                },
-                interpreter: None,
-            }]),
+            profiles: Some(vec![
+                profile(
+                    "disk",
+                    RunMode::Argv {
+                        argv: vec!["/usr/bin/df".to_owned(), "-h".to_owned()],
+                    },
+                ),
+                profile("shell", RunMode::Shell),
+            ]),
         }
     }
 
     impl HostFiles for View {
         fn hosts(&self) -> HostFuture<'_, Vec<HostEntry>> {
-            Box::pin(async { Ok(vec![entry("h1", "server"), entry("h2", "laptop")]) })
+            let account = {
+                let mut state = self.state();
+                if state.accounts.len() > 1 {
+                    state.accounts.remove(0)
+                } else {
+                    state.accounts.first().copied().unwrap_or_default()
+                }
+            };
+            Box::pin(async move {
+                Ok(vec![
+                    entry("h1", "server", account),
+                    entry("h2", "laptop", account),
+                ])
+            })
         }
 
         fn find<'a>(&'a self, _: &'a str, _: &'a HostQuery) -> HostFuture<'a, SearchResult> {
@@ -1418,41 +1531,42 @@ mod tests {
     }
 
     #[test]
-    fn a_line_the_workspace_and_hidden_names_are_refused_first() -> TestResult {
+    fn the_workspace_and_hidden_names_are_refused_first() -> TestResult {
         let runtime = runtime()?;
         let _inside = runtime.enter();
         let (view, chat) = (View::new("One\n")?, Chat::new()?);
         let turn = chat.turn(&ItemId::new(), "Do it")?;
         for (kind, name, arguments, text) in [
             (
-                Part::Commands,
-                HOSTS_RUN_TOOL,
-                json!({"host": "server", "profile": "shell", "line": "id"}),
-                NO_LINE,
-            ),
-            (
-                Part::Commands,
-                HOSTS_RUN_TOOL,
-                json!({"host": "server", "profile": "disk", "argv": [], "line": ""}),
-                NO_LINE,
-            ),
-            (
                 Part::Changes,
                 HOSTS_COPY_TOOL,
                 json!({"from_host": "server", "from_path": "a", "to_path": "b"}),
-                TWO_HOSTS,
+                ONE_SOURCE,
             ),
             (
                 Part::Changes,
                 HOSTS_COPY_TOOL,
                 json!({"from_path": "a", "to_host": "server", "to_path": "b"}),
-                TWO_HOSTS,
+                ONE_SOURCE,
             ),
             (
                 Part::Changes,
                 HOSTS_COPY_TOOL,
-                json!({"attachment": "a", "to_host": "server", "to_path": "b"}),
-                TWO_HOSTS,
+                json!({"attachment": "a", "to_path": "b"}),
+                ONE_SOURCE,
+            ),
+            (
+                Part::Changes,
+                HOSTS_COPY_TOOL,
+                json!({"from_host": "server", "from_path": "a", "attachment": "a",
+                       "to_host": "server", "to_path": "b"}),
+                ONE_SOURCE,
+            ),
+            (
+                Part::Changes,
+                HOSTS_COPY_TOOL,
+                json!({"attachment": ".env", "to_host": "server", "to_path": "b"}),
+                HIDDEN,
             ),
             (
                 Part::Changes,
@@ -1494,6 +1608,98 @@ mod tests {
         for path in ["notes/a.txt", "a.b/c", "authors.md", "keys.md", "Zürich"] {
             assert!(!hidden(path), "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_free_line_runs_once_and_only_as_it_was_shown() -> TestResult {
+        let runtime = runtime()?;
+        let _inside = runtime.enter();
+        let line = "du -sh /srv | sort\necho done";
+        let run = call(
+            HOSTS_RUN_TOOL,
+            json!({"host": "server", "profile": "shell", "line": line}),
+        );
+        for (accounts, done) in [
+            (vec!["worker"], true),
+            // Another account since the preview, or only at the start itself.
+            (vec!["root"], false),
+            (vec!["worker", "root"], false),
+        ] {
+            let (view, chat) = (View::new("")?, Chat::new()?);
+            let turn = chat.turn(&ItemId::new(), "Run it")?;
+            let reply = part(&view, &turn, Part::Commands).call(&run);
+            assert!(reply.result.is_success(), "{:?}", reply.result);
+            let notice = turn.notice().ok_or("no notice")?;
+            for text in [
+                "Account: worker",
+                "Profile: shell",
+                r"Command: du -sh /srv | sort\u{000a}echo done",
+            ] {
+                assert!(notice.contains(text), "{text}");
+            }
+            let phrase = chat.phrase()?;
+            view.state().accounts = accounts;
+            let id = ItemId::new();
+            for _ in 0..2 {
+                let (_, outcome) =
+                    answered(&view, &chat, Part::Commands, &id, &phrase)?.ok_or("no answer")?;
+                assert_eq!(outcome == UsedOutcome::Done, done);
+            }
+            let effects: &[&str] = if done { &["run"] } else { &[] };
+            assert_eq!(view.state().effects, effects);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_takes_exactly_the_attachment_that_was_shown() -> TestResult {
+        let runtime = runtime()?;
+        let _inside = runtime.enter();
+        let copy = call(
+            HOSTS_COPY_TOOL,
+            json!({"attachment": "photo.jpg", "to_host": "server", "to_path": "in/photo.jpg"}),
+        );
+        for (now, done) in [
+            (vec![("photo.jpg", "abcde")], true),
+            // The same name and size, but another content.
+            (vec![("photo.jpg", "edcba")], false),
+            (Vec::new(), false),
+        ] {
+            let (view, chat) = (View::new("")?, Chat::new()?);
+            view.state().attachments = vec![("photo.jpg", "abcde")];
+            let turn = chat.turn(&ItemId::new(), "Copy it")?;
+            let reply = part(&view, &turn, Part::Changes).call(&copy);
+            assert!(reply.result.is_success(), "{:?}", reply.result);
+            let notice = turn.notice().ok_or("no notice")?;
+            for text in [
+                "Attachment: photo.jpg",
+                "Size in bytes: 5",
+                "Target: in/photo.jpg",
+            ] {
+                assert!(notice.contains(text), "{text}");
+            }
+            let phrase = chat.phrase()?;
+            view.state().attachments = now;
+            let (text, outcome) = answered(&view, &chat, Part::Changes, &ItemId::new(), &phrase)?
+                .ok_or("no answer")?;
+            if done {
+                assert_eq!(outcome, UsedOutcome::Done);
+                assert_eq!(view.state().given, Some(5));
+                assert_eq!(view.state().effects, ["copy"]);
+            } else {
+                assert_eq!(outcome, UsedOutcome::Refused);
+                assert_eq!(text, confirm::ended(UiLanguage::English));
+                assert!(view.state().effects.is_empty());
+            }
+        }
+
+        // An unknown name opens no view of a host.
+        let (view, chat) = (View::new("")?, Chat::new()?);
+        let turn = chat.turn(&ItemId::new(), "Copy it")?;
+        let reply = part(&view, &turn, Part::Changes).call(&copy);
+        assert_eq!(reply.result, ToolCallResult::error(NO_FILE));
+        assert!(view.state().opened.is_empty() && chat.action()?.is_none());
         Ok(())
     }
 

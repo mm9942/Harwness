@@ -291,6 +291,7 @@ fn a_full_calendar_drops_only_the_oldest_settled_rows_and_their_grant_references
             key: [7; 32],
             automation_reminders: false,
             automation_research: false,
+            automation_thinking: false,
             watches: false,
         });
     store.revision = 3;

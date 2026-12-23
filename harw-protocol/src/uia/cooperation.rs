@@ -6,7 +6,9 @@
 //! that creates a cooperation grant.
 //!
 //! `AllowRequests` lets an assistant use such grants by itself, within its
-//! limits. It creates none, so without an unused one nothing can be asked.
+//! limits. A daily permission carries its terms once instead: the host derives
+//! authority for one use from it for each request. Any other permission creates
+//! none, so without an unused grant nothing can be asked.
 //!
 //! A proposal for a plan step is data and grants nothing. It is approved by the
 //! same `RequestContribution` that a hand-written request uses.
@@ -720,8 +722,8 @@ pub enum AssistantRequestMode {
     OneTask,
 }
 
-/// The owner's permission for one assistant to ask another by itself. It only
-/// selects among existing cooperation grants and never adds to them.
+/// The owner's permission for one assistant to ask another by itself. Unless it
+/// is daily, it only selects among existing cooperation grants.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistantRequestGrant {
@@ -738,6 +740,9 @@ pub struct AssistantRequestGrant {
     /// None means until revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+    /// The number counts per 24 hours, and no request needs a grant of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daily: bool,
     pub revoked: bool,
     /// None if the team ledger could not be read, which is not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -844,8 +849,8 @@ pub enum AssistantCooperationChange {
         group: String,
         plan_revision: u64,
     },
-    /// Let the assistant of this request ask `to` by itself. It uses up
-    /// existing cooperation grants and creates none.
+    /// Let the assistant of this request ask `to` by itself. Without `daily` it
+    /// uses up existing cooperation grants and creates none.
     AllowRequests {
         id: String,
         group: String,
@@ -858,8 +863,13 @@ pub enum AssistantCooperationChange {
         /// None means until revoked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<Timestamp>,
+        /// Only for `Standing`: the number counts per 24 hours, and no request
+        /// needs a grant of its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        daily: bool,
     },
-    /// Ends the permission. Work that was already accepted goes on.
+    /// Ends the permission. Accepted work under a grant of the owner goes on.
+    /// Work that only this permission carried does not start any more.
     WithdrawRequests {
         id: String,
         expected: u64,
@@ -960,8 +970,12 @@ impl AssistantCooperationChange {
                 mode,
                 max_requests,
                 max_tokens,
+                daily,
                 ..
-            } => request_terms_valid(id, group, *purpose, *mode, *max_requests, *max_tokens),
+            } => {
+                request_terms_valid(id, group, *purpose, *mode, *max_requests, *max_tokens)
+                    && (!*daily || *mode == AssistantRequestMode::Standing)
+            }
             Self::WithdrawRequests { id, expected } => label(id) && current(expected),
         }
     }
@@ -1064,8 +1078,10 @@ impl AssistantCooperationChange {
                     max_requests,
                     max_tokens,
                     expires_at,
+                    daily,
                 } => {
                     !grant.revoked
+                        && grant.daily == *daily
                         && grant.id == *id
                         && grant.group == *group
                         && grant.to == *to
@@ -2783,12 +2799,12 @@ mod tests {
         unbound.sharing_revision = None;
         assert!(unbound.validate().is_err());
 
-        let accepted = |change: &dyn Fn(&mut AssistantResultComparison) -> TestResult|
-         -> TestResult<bool> {
-            let mut changed = base.clone();
-            change(&mut changed)?;
-            Ok(reply(changed)?.validate_for(&request).is_ok())
-        };
+        let accepted =
+            |change: &dyn Fn(&mut AssistantResultComparison) -> TestResult| -> TestResult<bool> {
+                let mut changed = base.clone();
+                change(&mut changed)?;
+                Ok(reply(changed)?.validate_for(&request).is_ok())
+            };
         assert!(accepted(&|row| {
             row.rows[0].output = None;
             row.rows[0].omitted = true;
@@ -2802,7 +2818,12 @@ mod tests {
         let mut plain = base.clone();
         plain.task.criteria.clear();
         plain.rows[0].outcomes.clear();
-        plain.rows[0].output.as_mut().ok_or("output")?.checks.clear();
+        plain.rows[0]
+            .output
+            .as_mut()
+            .ok_or("output")?
+            .checks
+            .clear();
         assert_eq!(plain.missing(), 1);
         reply(plain)?.validate_for(&request)?;
 

@@ -2542,5 +2542,29 @@
     "ko": "호스트가 거부했습니다: {reason}",
     "vi": "Máy chủ đã từ chối: {reason}",
     "hi": "होस्ट ने इसे अस्वीकार किया: {reason}"
+  },
+  "dialogs.host_title": {
+    "en": " Act on a host? ",
+    "de": " Auf einem Host ausführen? ",
+    "es": " ¿Actuar en un equipo? ",
+    "fr": " Agir sur une machine ? ",
+    "pt": " Agir em um host? ",
+    "ja": " ホストで実行しますか？ ",
+    "zh-CN": " 在主机上执行？ ",
+    "ko": " 호스트에서 실행할까요? ",
+    "vi": " Thực hiện trên máy? ",
+    "hi": " होस्ट पर करें? "
+  },
+  "dialogs.host_question_missing": {
+    "en": "What this call does could not be described. Only its raw arguments are shown.",
+    "de": "Was dieser Aufruf tut, konnte nicht beschrieben werden. Es stehen nur seine rohen Argumente da.",
+    "es": "No se pudo describir qué hace esta llamada. Solo se muestran sus argumentos sin procesar.",
+    "fr": "L’effet de cet appel n’a pas pu être décrit. Seuls ses arguments bruts sont affichés.",
+    "pt": "Não foi possível descrever o que esta chamada faz. Só são mostrados os argumentos brutos.",
+    "ja": "この呼び出しの内容を説明できませんでした。元の引数だけを表示しています。",
+    "zh-CN": "无法说明此调用的作用。仅显示其原始参数。",
+    "ko": "이 호출이 하는 일을 설명할 수 없습니다. 원본 인수만 표시됩니다.",
+    "vi": "Không thể mô tả lệnh gọi này làm gì. Chỉ hiển thị các đối số gốc.",
+    "hi": "यह कॉल क्या करती है, यह बताया नहीं जा सका। केवल मूल आर्ग्युमेंट दिखाए गए हैं।"
   }
 }

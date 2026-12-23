@@ -23,12 +23,14 @@ use harw_protocol::{
 };
 use harw_runtime::personal_persona::{PersonalPersonaOverrides, PreferenceField};
 use harw_session_host::AssistantLearningControlProvider;
+use harw_types::SessionId;
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use super::super::{
     Evidence,
     conversation::{Conversation, remembered},
+    session_of,
     state::Request as Mark,
 };
 use super::*;
@@ -198,8 +200,15 @@ struct Control<'a> {
 struct Candidate {
     state: State,
     fields: PersonalPersonaOverrides,
-    /// Set only by the switch of the conversation.
-    remember: Option<bool>,
+    /// Set only by the switch of a conversation.
+    switch: Option<Switch>,
+}
+
+struct Switch {
+    /// None is the main conversation.
+    thread: Option<AssistantThreadId>,
+    session: SessionId,
+    remember: bool,
 }
 
 struct Apply<'a> {
@@ -293,11 +302,13 @@ impl Control<'_> {
         (outcome, self.snapshot.clone(), self.state.generation)
     }
 
-    fn conversation(&self) -> Conversation<'_> {
+    fn conversation<'b>(&'b self, switch: &'b Switch) -> Conversation<'b> {
         Conversation {
             directory: self.directory,
             path: self.path,
             record: self.device.record,
+            thread: switch.thread.as_ref(),
+            session: &switch.session,
             // A remote answer carries no text of an error.
             language: harw_config::UiLanguage::English,
         }
@@ -364,6 +375,7 @@ impl Control<'_> {
             .pending
             .iter()
             .filter(|row| !row.expired(self.now))
+            .filter(|row| row.teaches(self.directory, self.device.record))
             .count();
         Ok(Outcome::Status {
             paused: self.state.paused,
@@ -371,17 +383,15 @@ impl Control<'_> {
             slots,
             preferences,
             pending: position(pending)?,
-            // Only the canonical conversation is known here. For any other one
-            // and for an unreadable choice the answer stays open.
-            conversation: match thread {
-                None => remembered(self.directory, &self.device.record.canonical_session)
-                    .ok()
-                    .map(|remember| AssistantConversationMemory {
-                        thread: None,
-                        remember,
-                    }),
-                Some(_) => None,
-            },
+            // For one that is not listed, for one of a project and for an
+            // unreadable choice the answer stays open.
+            conversation: session_of(self.directory, self.device.record, thread)
+                .and_then(|session| remembered(self.directory, &session))
+                .ok()
+                .map(|remember| AssistantConversationMemory {
+                    thread: thread.cloned(),
+                    remember,
+                }),
         })
     }
 
@@ -432,11 +442,16 @@ impl Control<'_> {
         })
     }
 
+    /// The answer has no place for a conversation, so a message of a named one
+    /// is left out.
     fn evidence(&self, check: &Check) -> AssistantLearningEvidence {
         AssistantLearningEvidence {
             source: source_of(check.slot),
             observed_at: self.past(check.checked_at),
-            message: check.message.clone(),
+            message: check
+                .message
+                .clone()
+                .filter(|_| event::of_main(self.directory, self.device.record, check)),
         }
     }
 
@@ -467,7 +482,7 @@ impl Control<'_> {
     fn waiting(&self, queued: &ingest::Queued, included: bool) -> AssistantLearningActivityRow {
         let slot = queued.event.slot;
         let policy = self.policy(slot);
-        let reason = if !included {
+        let reason = if !included || !queued.teaches(self.directory, self.device.record) {
             Some(Reason::NotRemembered)
         } else if self.state.pins.contains(&slot.field) {
             Some(Reason::Pinned)
@@ -492,7 +507,10 @@ impl Control<'_> {
             evidence: Some(AssistantLearningEvidence {
                 source: source_of(slot),
                 observed_at: None,
-                message: Some(queued.source.user_message.clone()),
+                message: queued
+                    .thread
+                    .is_none()
+                    .then(|| queued.source.user_message.clone()),
             }),
             checked_at: None,
             before: queued.revision,
@@ -550,8 +568,7 @@ impl Control<'_> {
                     .any(|new| new.scope == old.scope && new.value.field() == old.value.field())
             })
             .count();
-        let discards = self.state.pending.len() - next.state.pending.len()
-            + self.state.proposals()
+        let discards = self.state.pending.len() - next.state.pending.len() + self.state.proposals()
             - next.state.proposals();
         Ok(Outcome::Review {
             review: self.review(change, self.until, None)?,
@@ -685,11 +702,14 @@ impl Control<'_> {
         let live = || live() && Timestamp::now() < request.review_until;
         // An uncertain write is an error here and is never repeated. The
         // request ID finds its result later.
-        let stored = match next.remember {
-            Some(remember) => {
-                self.conversation()
-                    .commit(remember, &self.snapshot, next.state, receipt, &live)?
-            }
+        let stored = match &next.switch {
+            Some(switch) => self.conversation(switch).commit(
+                switch.remember,
+                &self.snapshot,
+                next.state,
+                receipt,
+                &live,
+            )?,
             None => store::commit_learning_guarded(
                 self.directory,
                 self.path,
@@ -719,7 +739,7 @@ impl Control<'_> {
     ) -> Result<Result<Candidate, Outcome>, HostError> {
         let mut state = self.state.clone();
         let mut fields = self.snapshot.fields.clone();
-        let mut remember = None;
+        let mut switch = None;
         match change {
             Change::Configure { .. } => {
                 if let Some(reason) = self.configure(&mut state, change)? {
@@ -765,28 +785,38 @@ impl Control<'_> {
             Change::Forget { slot } => {
                 fields = state.forget(&self.snapshot, slot_from_wire(*slot));
             }
-            Change::Conversation {
-                thread: Some(_), ..
-            } => {
-                return Ok(Err(Outcome::Refused {
-                    reason: Refusal::NotSupported,
-                }));
-            }
-            Change::Conversation {
-                thread: None,
-                remember: included,
-            } => {
-                if !included {
-                    state.exclude_conversation();
+            Change::Conversation { thread, remember } => {
+                let session = match session_of(self.directory, self.device.record, thread.as_ref())
+                {
+                    Ok(session) => session,
+                    // Not listed, or of a project, which has its own rules.
+                    Err(HostError::NotFound) => {
+                        return Ok(Err(Outcome::Refused {
+                            reason: Refusal::NotSupported,
+                        }));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let chosen = Switch {
+                    thread: thread.clone(),
+                    session,
+                    remember: *remember,
+                };
+                match &chosen.thread {
+                    _ if chosen.remember => {}
+                    None => state.exclude_conversation(),
+                    Some(thread) => self.conversation(&chosen).discard(thread, &mut state)?,
                 }
-                remember = Some(*included);
+                switch = Some(chosen);
             }
             // These have their own path and never touch the learning state.
             Change::Share { .. } | Change::Unshare { .. } => return Err(HostError::Revoked),
         }
-        let changed = match remember {
-            Some(included) => {
-                self.conversation().changes(&self.state, included)? || state != self.state
+        let changed = match &switch {
+            Some(switch) => {
+                self.conversation(switch)
+                    .changes(&self.state, switch.remember)?
+                    || state != self.state
             }
             None => state != self.state,
         };
@@ -796,7 +826,7 @@ impl Control<'_> {
         Ok(Ok(Candidate {
             state,
             fields,
-            remember,
+            switch,
         }))
     }
 
@@ -1036,5 +1066,223 @@ fn value_from_wire(value: AssistantLearnedValue) -> PreferenceValue {
         AssistantLearnedValue::VerifiedCheckpoint => PreferenceValue::VerifiedCheckpoint,
         AssistantLearnedValue::EvidenceFirst => PreferenceValue::EvidenceFirst,
         AssistantLearnedValue::AttemptAware => PreferenceValue::AttemptAware,
+    }
+}
+
+#[cfg(test)]
+mod named_tests {
+    use harw_protocol::{
+        project_memory::PartId,
+        uia::{AssistantOwnerWorkReference, CoordinatorRef},
+    };
+    use harw_types::{DeviceId, NodeId, TenantId};
+
+    use super::*;
+    use crate::{
+        personal_uia_persona::store::tests::{fixture, private_fixture_dir},
+        personal_uia_threads::store_test_threads,
+    };
+
+    #[test]
+    fn a_named_conversation_has_its_own_switch() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = private_fixture_dir()?;
+        let (record, directory) = (&fixture()?, &open_private(folder.path())?);
+        let listed = store_test_threads(directory, &record.instance, &[("one", false)])?;
+        let thread = &AssistantThreadId::parse(listed[0].as_str())?;
+        let member = &VerifiedUserMembership {
+            user_id: "u_10000000000000000000000000000000".to_owned(),
+            tenant: TenantId::try_from_str("persona-tenant")?,
+            device: DeviceId::try_from_str("phone")?,
+            node: NodeId::try_from_str("phone-node")?,
+            key_fingerprint: [3; 32],
+            issued_revision: 1,
+        };
+        let instance = &AssistantInstanceRef {
+            key: record.instance.clone(),
+            coordinator: CoordinatorRef {
+                epoch: NonZeroU64::MIN,
+                node: record.coordinator_node.clone(),
+                key_fingerprint: record.coordinator_key,
+            },
+        };
+        let base = &PersonalPersonaProjection::compile_local(
+            r#"
+schema = "harwness.agent/v1"
+id = "user.agent.local@1"
+version = "1.0.0"
+role = "user-interface"
+specialization = "terminal-ui"
+name = "Sage"
+[persona.identity]
+gender = "female"
+"#,
+        )?
+        .ok_or("expected a persona")?;
+        let now = Timestamp::now();
+        let until = now.checked_add(SignedDuration::from_secs(ASSISTANT_REVIEW_SECS))?;
+        let run = |action: Action| -> Result<Outcome, Box<dyn std::error::Error>> {
+            let (snapshot, state) = store::peek_learning(directory, record)?;
+            let control = Control {
+                device: Device {
+                    profile: "default",
+                    identity: (1, 2),
+                    member,
+                    record,
+                    grant: NonZeroU64::MIN,
+                    expires_at: Timestamp::MAX,
+                },
+                instance,
+                home: folder.path(),
+                directory,
+                path: folder.path(),
+                base,
+                snapshot,
+                state,
+                key: &[7; 32],
+                now,
+                until,
+            };
+            let request = Request {
+                instance: instance.clone(),
+                definition: record.definition.clone(),
+                config_revision: record.config_revision,
+                grant_revision: NonZeroU64::MIN,
+                action,
+            };
+            request.validate().map_err(|_| "invalid request")?;
+            Ok(control.reply(&request, &|| true)?.0.result)
+        };
+        let shown = |thread: Option<&AssistantThreadId>| -> Result<
+            Option<AssistantConversationMemory>,
+            Box<dyn std::error::Error>,
+        > {
+            let thread = thread.cloned();
+            match run(Action::Status { thread })? {
+                Outcome::Status { conversation, .. } => Ok(conversation),
+                _ => Err("expected a status".into()),
+            }
+        };
+        let choice = |thread: Option<&AssistantThreadId>, remember| {
+            Some(AssistantConversationMemory {
+                thread: thread.cloned(),
+                remember,
+            })
+        };
+
+        // The same message waits in both conversations.
+        let (snapshot, mut state) = store::load_learning(directory, record)?;
+        let slot = Slot {
+            field: PreferenceField::CommunicationStyle,
+            scope: PreferenceScope::Converse,
+        };
+        let code = ContentDigest::of(b"code");
+        state.policies.push(Policy {
+            slot,
+            binding: ContentDigest::of(b"binding"),
+            code,
+            mode: Mode::Propose,
+            expires_at: until,
+            remaining: 5,
+            interval_seconds: 60,
+            allow_model: false,
+            processor: None,
+            remote: None,
+        });
+        let user_message = ItemId::try_from_str("message")?;
+        for thread in [None, Some(thread)] {
+            let session = session_of(directory, record, thread)?;
+            let message = event::message_event(record, &session, &user_message)?;
+            state.pending.push(ingest::Queued {
+                event: Observation {
+                    id: message,
+                    witness: ContentDigest::of(b"witness"),
+                    slot,
+                    evidence: Evidence::OwnerMessage {
+                        sequence: 1,
+                        message,
+                    },
+                    value: Some(PreferenceValue::Concise),
+                    replaces: None,
+                },
+                source: AssistantOwnerWorkReference {
+                    version: AssistantOwnerWorkReference::VERSION,
+                    instance: instance.clone(),
+                    config_revision: record.config_revision,
+                    client_request_id: ItemId::try_from_str("request")?,
+                    user_message: user_message.clone(),
+                    assistant_message: ItemId::try_from_str("answer")?,
+                    text_digest: ContentDigest::of(b"text"),
+                },
+                policy: code,
+                revision: 0,
+                sensitivity: Default::default(),
+                valid_until: None,
+                thread: thread.cloned(),
+            });
+        }
+        let fields = snapshot.fields.clone();
+        store::commit_learning(
+            directory,
+            folder.path(),
+            record,
+            &snapshot,
+            state,
+            fields,
+            ContentDigest::of(b"fixture"),
+        )?;
+
+        assert!(shown(Some(thread))? == choice(Some(thread), true));
+        let project = AssistantThreadId::for_project(&PartId::parse(&"a".repeat(64))?);
+        let expected = store::peek_learning(directory, record)?.1.generation;
+        for unknown in [AssistantThreadId::parse("unlisted")?, project] {
+            assert!(shown(Some(&unknown))?.is_none());
+            let change = Change::Conversation {
+                thread: Some(unknown),
+                remember: false,
+            };
+            assert!(matches!(
+                run(Action::Preview { expected, change })?,
+                Outcome::Refused {
+                    reason: Refusal::NotSupported
+                }
+            ));
+        }
+
+        let change = Change::Conversation {
+            thread: Some(thread.clone()),
+            remember: false,
+        };
+        let Outcome::Review {
+            review,
+            review_until,
+            discards: 1,
+            ..
+        } = run(Action::Preview {
+            expected,
+            change: change.clone(),
+        })?
+        else {
+            return Err("expected a review that discards one row".into());
+        };
+        let applied = run(Action::Apply {
+            expected,
+            change,
+            review,
+            review_until,
+            request_id: "request-1".to_owned(),
+        })?;
+        assert!(matches!(
+            applied,
+            Outcome::Applied {
+                replayed: false,
+                ..
+            }
+        ));
+        assert!(shown(Some(thread))? == choice(Some(thread), false));
+        assert!(shown(None)? == choice(None, true));
+        let state = store::peek_learning(directory, record)?.1;
+        assert_eq!(state.pending.len(), 1);
+        assert!(state.pending[0].thread.is_none());
+        Ok(())
     }
 }

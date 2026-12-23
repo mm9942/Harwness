@@ -40,6 +40,18 @@
 //! die das entscheiden, sind [`TuiApprovalHandler::await_resolution`] und
 //! [`TuiApprovalHandler::open_prompt`]; beide tragen den Hinweis erneut.
 //!
+//! # Was ein Werkzeug über seinen Aufruf sagt
+//! Vor der Frage liest [`ApprovalDriver::drive_to_completion`] den Text, mit
+//! dem das Werkzeug den Aufruf beschreibt
+//! (`ToolExecutor::approval_question`). Er steht im Grund der Frage ab der
+//! zweiten Zeile; die erste Zeile gehört dem Kern und kann leer sein.
+//!
+//! Eine freie Befehlszeile für einen Host (`hosts.run` mit `line`) braucht in
+//! **jedem** Freigabemodus einen Menschen, der sie vollständig gesehen hat.
+//! `review` fragt dafür immer, ohne vollständigen Text wird gar nicht gefragt
+//! und abgelehnt, und nur die Freigabe genau dieses Textes ist über
+//! [`take_shown_line`] einmal abrufbar, solange der Aufruf läuft.
+//!
 //! # Vertrag: `review` ist seiteneffektfrei (docs/design/runtime-contracts.md §extension, W0B-07)
 //! [`ApprovalHandler::review`] **stellt keine Frage**. Es meldet nur, ob der
 //! Aufruf eine Nutzerentscheidung braucht ([`ApprovalDecision::AskUser`]),
@@ -101,16 +113,20 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harw_core::dod_taint::pending_ask_reason;
+use harw_core::turn_loop::find_executor;
 use harw_core::{
     AgentSession, ApprovalResolution, CoreError, LiveEmitter, ManagedAgentSpawner, ModelProvider,
     PendingApproval, StateStore, ToolCallResult, TurnInput, TurnOutcome, resume_after_approval,
     resume_after_child,
 };
-use harw_extension_api::{AgentSpawnError, ApprovalDecision, ApprovalHandler, ExtFuture, ToolCall};
+use harw_extension_api::{
+    AgentSpawnError, ApprovalDecision, ApprovalHandler, ExtFuture, ToolCall, ToolExecutor,
+};
 use harw_types::{ItemId, SessionId, ToolCallId, TurnId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -155,6 +171,87 @@ const REASON_ANSWER_DROPPED: &str = "the terminal UI closed the approval prompt 
 
 /// Begründung, die eine wegen eines vergifteten Mutex erzwungene Ablehnung trägt.
 const REASON_REGISTRY_POISONED: &str = "the approval prompt registry is unusable";
+
+/// Begründung der Ablehnung einer freien Befehlszeile, die niemand vollständig
+/// sehen konnte.
+const REASON_LINE_NOT_SHOWN: &str =
+    "the complete shell line could not be shown; nothing was started";
+
+/// So lange darf ein Werkzeug seinen Aufruf beschreiben. Danach wird ohne
+/// Beschreibung gefragt.
+const QUESTION_WAIT: Duration = Duration::from_secs(20);
+
+// ── Freie Befehlszeilen ──────────────────────────────────────────────────────
+
+/// Ob der Aufruf eine freie Befehlszeile auf einem Host startet.
+pub(crate) fn is_free_host_line(call: &ToolCall) -> bool {
+    call.name.as_str() == "hosts.run"
+        && call
+            .arguments
+            .get("line")
+            .is_some_and(|line| !line.is_null())
+}
+
+/// Der Text einer freien Befehlszeile, den ein Mensch gesehen und freigegeben
+/// hat. Ohne `Debug`: er enthält den Befehl.
+struct ShownLine {
+    id: u64,
+    session: SessionId,
+    text: String,
+}
+
+/// Nur so lange gefüllt, wie die freigegebenen Aufrufe laufen.
+static SHOWN_LINES: Mutex<Vec<ShownLine>> = Mutex::new(Vec::new());
+
+/// Hält einen Eintrag in [`SHOWN_LINES`]; `Drop` entfernt genau diesen.
+struct ShownLineGuard(u64);
+
+impl ShownLineGuard {
+    fn register(session: &SessionId, text: String) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut lines) = SHOWN_LINES.lock() {
+            lines.push(ShownLine {
+                id,
+                session: session.clone(),
+                text,
+            });
+        }
+        Self(id)
+    }
+}
+
+impl Drop for ShownLineGuard {
+    fn drop(&mut self) {
+        if let Ok(mut lines) = SHOWN_LINES.lock() {
+            lines.retain(|line| line.id != self.0);
+        }
+    }
+}
+
+/// Löst die Freigabe einer freien Befehlszeile ein, höchstens einmal.
+///
+/// # Description
+/// `true` nur, wenn ein Mensch in dieser Session gerade genau den Text `shown`
+/// im Dialog freigegeben hat und der freigegebene Aufruf noch läuft. Jeder
+/// andere Text und jede andere Session zählen nicht.
+///
+/// # Arguments
+/// - `session` (`&SessionId`): die Session des laufenden Aufrufs.
+/// - `shown` (`&str`): der vollständige Text, den der Mensch gesehen haben muss.
+///
+/// # Returns
+/// `true` für genau eine passende Freigabe, die damit verbraucht ist.
+#[must_use]
+pub fn take_shown_line(session: &SessionId, shown: &str) -> bool {
+    let Ok(mut lines) = SHOWN_LINES.lock() else {
+        return false;
+    };
+    let found = lines
+        .iter()
+        .position(|line| line.session == *session && line.text == shown);
+    found.map(|index| lines.swap_remove(index)).is_some()
+}
 
 // ── ApprovalPrompt ───────────────────────────────────────────────────────────
 
@@ -247,6 +344,10 @@ impl ApprovalPrompt {
     /// Gibt den vom Kern zugeschriebenen Grund der Rückfrage zurück.
     ///
     /// # Description
+    /// Die erste Zeile ist der Grund des Kerns und kann leer sein. Ab der
+    /// zweiten Zeile steht, was das Werkzeug über diesen Aufruf sagt; ohne
+    /// zweite Zeile sagt es nichts.
+    ///
     /// Heute nur der DoD-Taint (PL-100 Entscheidung O1): hat ein `dod.*`-
     /// Werkzeug im selben Turn Sensordaten in den Kontext gebracht und
     /// fragt deshalb ein Eingriffswerkzeug nach, steht hier der Text aus
@@ -381,10 +482,14 @@ impl fmt::Debug for ApprovalPrompt {
 /// Handler antwortet immer `Allow` und dient nur als Frage-/Antwortkanal. Der
 /// [`ApprovalDriver`] stellt die Frage dann anhand des vom Kern festgehaltenen
 /// [`PendingApproval`], egal welcher Handler die Pause ausgelöst hat.
+///
+/// Eine Ausnahme gilt in jedem Scope: eine freie Befehlszeile für einen Host
+/// hält der Handler immer an, auch wenn die Politik sonst alles erlaubt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalScope {
-    /// Hält nichts von sich aus an; beantwortet nur Pausen, die ein anderer
-    /// registrierter Handler geöffnet hat. **Default.**
+    /// Hält außer einer freien Befehlszeile für einen Host nichts von sich aus
+    /// an; beantwortet nur Pausen, die ein anderer registrierter Handler
+    /// geöffnet hat. **Default.**
     Deferred,
     /// Hält genau die benannten Werkzeuge an, alles andere passiert.
     NamedTools(BTreeSet<String>),
@@ -816,7 +921,8 @@ impl ApprovalHandler for TuiApprovalHandler {
     /// # Description
     /// Liegt der Aufruf außerhalb von [`Self::scope`], lautet die Antwort
     /// [`ApprovalDecision::Allow`] — andere registrierte Handler entscheiden
-    /// dann weiter. Andernfalls wird eine Anfrage-ID vergeben und
+    /// dann weiter. Eine freie Befehlszeile für einen Host liegt nie außerhalb.
+    /// Andernfalls wird eine Anfrage-ID vergeben und
     /// [`ApprovalDecision::AskUser`] gemeldet, was den Turn im Kern sauber
     /// pausiert. **Es wird keine Frage geöffnet, nichts gesendet und nichts
     /// in der Rückkanal-Tabelle abgelegt**; das erledigt der
@@ -830,7 +936,8 @@ impl ApprovalHandler for TuiApprovalHandler {
     /// # Concurrency
     /// Das zurückgegebene Future ist sofort fertig; es nimmt keinen Lock.
     fn review<'a>(&'a self, call: &'a ToolCall) -> ExtFuture<'a, ApprovalDecision> {
-        let decision = if !self.scope.requires_approval(call.name.as_str()) {
+        let asks = self.scope.requires_approval(call.name.as_str()) || is_free_host_line(call);
+        let decision = if !asks {
             ApprovalDecision::Allow
         } else if self.prompt_tx.is_closed() {
             ApprovalDecision::Deny(REASON_PROMPT_UNDELIVERABLE.to_owned())
@@ -1329,14 +1436,40 @@ impl ApprovalDriver {
                     // diesem Turn"). Gelesen wird aus dem Pausenzustand,
                     // solange der Steuerblock des Turns noch hinterlegt ist.
                     let reason = pending_ask_reason(session);
-                    let resolution = self.resolve(&pending, reason).await;
+                    let executor = find_executor(session, &pending.call.name);
+                    let question = self.question(&pending, executor).await;
+                    let free_line = is_free_host_line(&pending.call);
+                    let resolution = if free_line
+                        && !matches!(question, Some(Ok(_)))
+                        && !pending.is_timed_out(jiff::Timestamp::now())
+                    {
+                        self.handler.discard(&pending.request);
+                        reject(REASON_LINE_NOT_SHOWN)
+                    } else {
+                        let reason = match &question {
+                            Some(Ok(text) | Err(text)) => {
+                                Some(format!("{}\n{text}", reason.unwrap_or_default()))
+                            }
+                            None => reason,
+                        };
+                        self.resolve(&pending, reason).await
+                    };
+                    // Nur bis der freigegebene Aufruf vorbei ist, auch wenn
+                    // dieses Future vorher endet.
+                    let shown = match (question, &resolution) {
+                        (Some(Ok(text)), ApprovalResolution::Approve) if free_line => {
+                            Some(ShownLineGuard::register(session.id(), text))
+                        }
+                        _ => None,
+                    };
                     let actor = pending.actor.clone();
-                    outcome = resume_after_approval(session, model, store, actor, resolution)
-                        .await
-                        .map_err(|source| ApprovalDriverError::Resume {
-                            stage: ResumeStage::Approval,
-                            source,
-                        })?;
+                    let resumed =
+                        resume_after_approval(session, model, store, actor, resolution).await;
+                    drop(shown);
+                    outcome = resumed.map_err(|source| ApprovalDriverError::Resume {
+                        stage: ResumeStage::Approval,
+                        source,
+                    })?;
                 }
 
                 TurnOutcome::AwaitingChild {
@@ -1396,6 +1529,25 @@ impl ApprovalDriver {
             limit: self.max_resumes,
             last_pause,
         })
+    }
+
+    /// Was das Werkzeug über den angehaltenen Aufruf sagt: `Ok`, was er tut,
+    /// `Err`, warum er nicht geht. `None` ohne Beschreibung, nach
+    /// [`QUESTION_WAIT`] und wenn gar keine neue Frage gestellt wird. Der Text
+    /// kommt nie in ein Log.
+    async fn question(
+        &self,
+        pending: &PendingApproval,
+        executor: Option<Arc<dyn ToolExecutor>>,
+    ) -> Option<Result<String, String>> {
+        if pending.is_timed_out(jiff::Timestamp::now())
+            || self.handler.has_pending(&pending.request)
+        {
+            return None;
+        }
+        let executor = executor?;
+        let question = executor.approval_question(&pending.call)?;
+        tokio::time::timeout(QUESTION_WAIT, question).await.ok()
     }
 
     /// Beschafft die Nutzerentscheidung zu einer festgehaltenen Pause.
@@ -1518,7 +1670,7 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use harw_agent_dsl::roles::AgentRoleId;
     use harw_authority::{
@@ -1530,11 +1682,11 @@ mod tests {
     };
     use harw_extension_api::approval_mode::{ApprovalMode, ApprovalModeCell};
     use harw_extension_api::{
-        ExtensionRegistry, ToolExecutionContext, ToolExecutor, ToolExecutorFuture, ToolName,
-        ToolOutput, ToolProvider, ToolSpec,
+        ExtensionRegistry, ToolExecutionContext, ToolExecutorFuture, ToolName, ToolOutput,
+        ToolProvider, ToolSpec,
     };
     use harw_tools::serde_json::{Value, json};
-    use harw_tools::{FunctionToolSpec, JsonSchema};
+    use harw_tools::{ApprovalQuestionFuture, FunctionToolSpec, JsonSchema};
     use harw_types::{AgentRole, ApprovalActor, TenantId, WorkspaceId};
 
     const WRITE_TOOL: &str = "fs.write";
@@ -2308,6 +2460,178 @@ mod tests {
         assert_eq!(reasons, vec![None], "eine Frage ohne Taint-Grund");
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         Ok(())
+    }
+
+    // ── Freie Befehlszeilen ──────────────────────────────────────────────────
+
+    const LINE_TEXT: &str = "Action: Run a command\nCommand: uptime";
+
+    /// `hosts.run`, das seinen Aufruf beschreibt und beim Start zweimal nach
+    /// der Freigabe fragt.
+    #[derive(Clone)]
+    struct LineTool {
+        question: Option<Result<String, String>>,
+        asks_for: &'static str,
+        confirmed: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl ToolExecutor for LineTool {
+        fn execute<'a>(
+            &'a self,
+            context: &'a ToolExecutionContext,
+            _call: &'a ToolCall,
+        ) -> ToolExecutorFuture<'a> {
+            if let Ok(mut confirmed) = self.confirmed.lock() {
+                for _ in 0..2 {
+                    confirmed.push(take_shown_line(context.session_id(), self.asks_for));
+                }
+            }
+            Box::pin(async { Ok(ToolOutput::text("started")) })
+        }
+
+        fn approval_question<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+        ) -> Option<ApprovalQuestionFuture<'a>> {
+            let question = self.question.clone()?;
+            Some(Box::pin(async move { question }))
+        }
+    }
+
+    impl ToolProvider for LineTool {
+        fn tools(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec::Function(FunctionToolSpec {
+                name: ToolName::new("hosts.run"),
+                description: "test-only host command".to_owned(),
+                parameters: JsonSchema::default(),
+                strict: false,
+            })]
+        }
+
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            (name.as_str() == "hosts.run").then(|| Arc::new(self.clone()) as Arc<dyn ToolExecutor>)
+        }
+    }
+
+    /// Treibt einen Turn mit einer freien Befehlszeile. Liefert die Gründe der
+    /// Fragen und die Antworten auf [`take_shown_line`] beim Start.
+    async fn drive_line(
+        question: Option<Result<String, String>>,
+        asks_for: &'static str,
+        answer: ApprovalResolution,
+    ) -> TestResult<(Vec<Option<String>>, Vec<bool>)> {
+        // `Deferred`: keine Politik verlangt hier eine Freigabe.
+        let (handler, mut prompts) = TuiApprovalHandler::with_scope(ApprovalScope::Deferred);
+        let confirmed = Arc::new(Mutex::new(Vec::new()));
+        let registered: Arc<dyn ApprovalHandler> = handler.clone();
+        let registry: ExtensionRegistry = ExtensionRegistry::builder()
+            .tool_provider(Arc::new(LineTool {
+                question,
+                asks_for,
+                confirmed: Arc::clone(&confirmed),
+            }))
+            .approval_handler(registered)
+            .build();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut session = AgentSession::new(AgentRole::Assistant, None, registry, event_tx)
+            .with_spawn_context(test_spawn_context()?);
+        let store = InMemoryStateStore::new();
+        let model = ScriptedModel::new(vec![
+            ScriptedModel::tool_response("hosts.run", json!({"host": "h", "line": "uptime"})),
+            ModelResponse::text("done"),
+        ]);
+        let outcome = run_turn(&mut session, &model, &store, TurnInput::user("run"))
+            .await
+            .map_err(ctx("the first turn leg"))?;
+        assert!(matches!(outcome, TurnOutcome::AwaitingApproval { .. }));
+        let driver = ApprovalDriver::new(handler);
+        let (result, reasons) = drive_recording_reasons(
+            &driver,
+            &mut session,
+            &model,
+            &store,
+            &mut prompts,
+            answer,
+            outcome,
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnOutcome::Completed)));
+        // Nach dem Aufruf bleibt keine Freigabe übrig.
+        assert!(!take_shown_line(session.id(), LINE_TEXT));
+        let confirmed = confirmed
+            .lock()
+            .map(|confirmed| confirmed.clone())
+            .map_err(ctx("confirmed"))?;
+        Ok((reasons, confirmed))
+    }
+
+    #[tokio::test]
+    async fn test_review_always_asks_for_a_free_host_line() {
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: ToolCallId::new(),
+            name: ToolName::new(name),
+            arguments,
+        };
+        let line = call("hosts.run", json!({"line": "uptime"}));
+        let (handler, mut prompts) = TuiApprovalHandler::with_scope(ApprovalScope::Deferred);
+        let decision = handler.review(&line).await;
+        assert!(matches!(decision, ApprovalDecision::AskUser(_)));
+        assert!(prompts.try_recv().is_err());
+        assert_eq!(handler.pending_len(), 0);
+        for other in [
+            call("hosts.run", json!({"argv": ["/usr/bin/uptime"]})),
+            call("hosts.run", json!({"line": null})),
+            call("shell.exec", json!({"line": "uptime"})),
+        ] {
+            let decision = handler.review(&other).await;
+            assert!(matches!(decision, ApprovalDecision::Allow));
+        }
+        drop(prompts);
+        let decision = handler.review(&line).await;
+        assert!(matches!(decision, ApprovalDecision::Deny(_)));
+    }
+
+    #[tokio::test]
+    async fn test_an_approved_line_is_confirmed_once_with_its_exact_text() -> TestResult {
+        let shown = || Some(Ok(LINE_TEXT.to_owned()));
+        let (reasons, confirmed) =
+            drive_line(shown(), LINE_TEXT, ApprovalResolution::Approve).await?;
+        assert_eq!(reasons, [Some(format!("\n{LINE_TEXT}"))]);
+        assert_eq!(confirmed, [true, false]);
+
+        let (_, confirmed) =
+            drive_line(shown(), "Command: reboot", ApprovalResolution::Approve).await?;
+        assert_eq!(confirmed, [false, false]);
+
+        let (reasons, confirmed) = drive_line(shown(), LINE_TEXT, reject("no")).await?;
+        assert_eq!(reasons.len(), 1);
+        assert!(confirmed.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_a_line_that_cannot_be_shown_is_refused_without_a_question() -> TestResult {
+        for question in [None, Some(Err("the host is not reachable".to_owned()))] {
+            let (reasons, confirmed) =
+                drive_line(question, LINE_TEXT, ApprovalResolution::Approve).await?;
+            assert!(reasons.is_empty());
+            assert!(confirmed.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_a_shown_line_belongs_to_one_session() {
+        let session = SessionId::new();
+        let guard = ShownLineGuard::register(&session, "one".to_owned());
+        let second = ShownLineGuard::register(&session, "two".to_owned());
+        assert!(!take_shown_line(&SessionId::new(), "one"));
+        assert!(!take_shown_line(&session, "On"));
+        assert!(take_shown_line(&session, "one"));
+        assert!(!take_shown_line(&session, "one"));
+        drop(guard);
+        drop(second);
+        assert!(!take_shown_line(&session, "two"));
     }
 
     #[tokio::test]

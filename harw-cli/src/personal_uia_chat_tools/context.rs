@@ -11,7 +11,9 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
-use harw_protocol::uia::{AssistantChatToolClass, AssistantInstanceRef, CoordinatorRef};
+use harw_protocol::uia::{
+    AssistantChatToolClass, AssistantInstanceRef, AssistantThreadId, CoordinatorRef,
+};
 use harw_session_host::{
     AssistantAdmission, HostError,
     membership::VerifiedUserMembership,
@@ -62,6 +64,8 @@ pub(super) struct Context {
     pub(super) grants: PersonalUiaGrantStore,
     /// Only lists the tools, in a process without the session host.
     pub(super) listing: bool,
+    /// The conversation of the message. None is the main one.
+    pub(super) thread: Option<AssistantThreadId>,
 }
 
 impl Context {
@@ -160,6 +164,7 @@ impl Context {
             expires_at,
             grants,
             listing,
+            thread: None,
         })
     }
 

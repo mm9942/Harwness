@@ -213,13 +213,13 @@ Die Webseite hat eine eigene Kopie mit denselben Grenzen. Sie liegt auf dem Rech
 
 ## Vorschläge unter einer Nachricht
 
-Nennst du in einer Nachricht eine Änderung, kann unter der Antwort ein Vorschlag erscheinen. Das geht für Notizen, Checklisten, Erinnerungen, Recherchen, Beobachtungen, Pläne, Aufträge, Korrekturen im Gedächtnis, das Beenden eines Eintrags, die Persönlichkeit und Lernwünsche. Ein Vorschlag bewirkt nichts, bis du ihn bestätigst.
+Nennst du in einer Nachricht eine Änderung, kann unter der Antwort ein Vorschlag erscheinen. Das geht für Notizen, Checklisten, Erinnerungen, Recherchen, spätere Überlegungen, regelmäßige Überblicke, Themenrecherchen, Beobachtungen, Pläne, Aufträge, Korrekturen im Gedächtnis, das Beenden eines Eintrags, die Persönlichkeit und Lernwünsche. Ein Vorschlag bewirkt nichts, bis du ihn bestätigst.
 
 Feste Formulierungen erkennt der Server ohne Werkzeug. Für frei formulierte Wünsche muss die Werkzeugklasse für Vorschläge an sein, siehe [Werkzeuge im Gespräch](#werkzeuge-im-gespräch).
 
-Vorschläge gibt es nur im Hauptgespräch. Zum Ansehen braucht das Gerät das Recht, das Gespräch zu lesen, zum Entscheiden auch das Recht zu senden. Ausgeführt wird ein Vorschlag nur, wenn das Gerät auch das Recht für die jeweilige Funktion hat. Sonst nennt der Vorschlag den Grund.
+Vorschläge gibt es im Hauptgespräch und in benannten Gesprächen. Jedes Gespräch zeigt nur seine eigenen. In einem Projekt mit eigenem Gedächtnis gibt es keine. Zum Ansehen braucht das Gerät das Recht, das Gespräch zu lesen, zum Entscheiden auch das Recht zu senden. Ausgeführt wird ein Vorschlag nur, wenn das Gerät auch das Recht für die jeweilige Funktion hat. Sonst nennt der Vorschlag den Grund.
 
-Alle Befehle stehen nach `harw uia chat --host ALIAS --instance UIA`:
+Die Befehle gelten immer für das Hauptgespräch. Vorschläge eines benannten Gesprächs siehst du in der Vollbildansicht, in der App und auf der Webseite. Alle Befehle stehen nach `harw uia chat --host ALIAS --instance UIA`:
 
 ```text
 proposals list
@@ -236,6 +236,8 @@ proposals status --request REQUEST
 
 `withdraw` nimmt einen bestätigten Vorschlag zurück, solange er noch nicht begonnen hat. Eine Entscheidung wird nur einmal gesendet. Fehlt die Antwort, liest `status`, was daraus wurde, und sendet nichts.
 
+Überlegungen, Überblicke und Themenrecherchen beendet ein Vorschlag nur, wenn dieses Gerät sie angelegt hat und sie gerade nicht laufen. Auf dem Gateway angelegte, laufende oder noch nicht zugestellte beendest du dort mit `harw uia notebook ... cancel`.
+
 Möchtest du einen Vorschlag ändern, schreibe es im Chat neu und verwirf den alten. Ist noch eine Frage offen, antworte mit einer neuen Nachricht. Ein offener Vorschlag verschwindet nach höchstens 30 Tagen ohne Hinweis.
 
 ## Werkzeuge im Gespräch
@@ -248,7 +250,7 @@ Eine Klasse bleibt an, bis du sie ausschaltest. Sie ersetzt kein Recht des Gerä
 |---|---|
 | Eigene Arbeit | Ihre eigenen Aufträge und Termine lesen. |
 | Sitzungen | Deine anderen Chats lesen, soweit die Sitzungsrechte des Geräts reichen. Eine Anweisung oder einen Stopp vorbereiten, wenn der Server das anbietet. Dafür braucht das Gerät ein eigenes Recht, und du wählst die Chats einzeln aus. Eine Freigabeanfrage beantwortet sie nie. |
-| Webseiten | Eine genau genannte öffentliche HTTPS-Seite lesen. Deine Netzwerkregeln, deine Liste erlaubter Webseiten und dein Tageslimit gelten. Eine Suche gibt es nicht. |
+| Webseiten | Eine genau genannte öffentliche HTTPS-Seite lesen und im Web suchen. Deine Netzwerkregeln, deine Liste erlaubter Webseiten und dein Tageslimit gelten. Die Suchwörter gehen an den einen Suchdienst, der auf dem Server unter `[web.search]` eingerichtet ist, siehe [Websuche](research-web.md#websearch). Ohne ihn gibt es keine Suche. |
 | Hintergrundarbeit | Einen Auftrag starten, um den du in deiner Nachricht bittest. Das geht nur in Projekten, die für dieses Gerät freigegeben sind. |
 | Vorschläge | Einen Vorschlag notieren, siehe [Vorschläge unter einer Nachricht](#vorschläge-unter-einer-nachricht). |
 | Dateien auf Hosts | Freigegebene Dateien lesen. Änderungen und Kopien vorbereiten. |
@@ -332,9 +334,10 @@ F4 öffnet die Zugriffsübersicht. Jede Aktion prüft die Freigabe für diese In
 |---|---|---|
 | Lernvorschläge | `uia persona … learning configure … --learning-mode propose --allow-remote-review` | `learning list` |
 | Erinnerungen | `uia memory … spaces clients share --spaces NAME [--expires-at TIME]` mit einzeln gewählten Rechten | `memory overview` |
-| Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan` | `planning inspect` |
+| Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan`. Für neue Pläne aus bestätigten Vorschlägen zusätzlich `--new-plans` zu `--plan --access edit` | `planning inspect` |
 | Terminverwaltung | `uia notebook … scheduling --access on` und Lese- oder Schreibfreigabe des Notizbuchs | `scheduling inspect` |
 | Erinnerungen und Seitenprüfungen mit Zeitplan | nach `scheduling --access on` zusätzlich `uia notebook … scheduling --enrollment automation-reminders --access on` oder `--enrollment automation-research --access on` | `automation inspect` |
+| Überlegungen, Überblicke und Themenrecherchen aus Vorschlägen | nach `scheduling --access on` zusätzlich `uia notebook … scheduling --enrollment automation-thinking --access on`, für eine Themenrecherche auch `--enrollment automation-research --access on` | `proposals list` |
 | Kontaktregeln | `uia outreach … share --access read`, `restrict` oder `manage`, gegebenenfalls `--allow-watch` | `outreach inspect` oder `contact` |
 
 Die Auslassung steht für `--device DEVICE --instance UIA` und gegebenenfalls die in der lokalen Hilfe benannten Felder. Nach einer Änderung der Freigabe die Ansicht neu öffnen. Prüfwerte gelten höchstens 90 Sekunden und enden spätestens mit der Freigabe. Bei unbekannter Zustellung den Stand erneut abfragen. Die Oberfläche wiederholt keine Änderung selbstständig.
@@ -363,7 +366,7 @@ Nach `inspect` die Aktion mit der angegebenen Revision und `--review` aus der zu
 
 * Strg+P öffnet Ziele und Pläne. `planning edit-goal` und `edit-task` lesen eine einzelne Zeile von stdin mit höchstens 512 UTF-8-Bytes. `block-goal` und `block-task` markieren einen Eintrag als blockiert. Jeweils `--id ALIAS --revision N` angeben. Für Aufgaben gilt die Planrevision. Eine Statusänderung startet oder stoppt keinen laufenden Auftrag.
 * Strg+B öffnet die Terminverwaltung. Zum Erstellen zuerst mit Strg+N eine eigene aktive, ungeschützte Textnotiz mit höchstens 4.096 UTF-8-Bytes wählen. In der Terminansicht die neue Termin-ID, Zeitzone, Fälligkeit und Ablauf mit Leerzeichen getrennt eingeben. Die CLI verwendet `scheduling remind --id ID --note NOTE --note-revision N --time-zone UTC --due-at TIME --expires-at TIME`. Beide Zeitangaben benötigen einen UTC-Versatz. Vor der Bestätigung den gesamten Erinnerungstext prüfen. `pause`, `cancel` und `snooze --due-at TIME` verwenden die aktuelle Termin-ID und Revision. Nur einmalige Erinnerungen lassen sich auf einen späteren Zeitpunkt vor Ablauf verschieben. In Bearbeitung befindliche Termine bleiben gesperrt.
-* `automation inspect` zeigt Erinnerungen und Seitenprüfungen sowie die beiden Rechte dieses Geräts. `automation remind` legt eine einmalige oder wiederkehrende Erinnerung aus einer eigenen Notiz an, `automation research` die wiederkehrende Prüfung einer öffentlichen HTTPS-Seite auf einen Suchbegriff. `automation edit` ändert nur die angegebenen Teile, `automation resume` setzt einen pausierten oder mit `--expires-at` einen abgelaufenen Termin fort. Den Zeitplan geben `--time-zone Europe/Berlin` und `--timing` an, zum Beispiel `--timing "mon,fri 08:00 x10 2027-03-01T00:00:00Z"`. Bei einer Kalenderregel braucht die Bestätigung zusätzlich `--starts-at` aus der Vorschau. Alle Formen stehen in der [Befehlsübersicht](../cli.md#use-a-personal-instance-from-an-enrolled-client).
+* `automation inspect` zeigt Erinnerungen und Seitenprüfungen sowie die beiden Rechte dieses Geräts dafür. `automation remind` legt eine einmalige oder wiederkehrende Erinnerung aus einer eigenen Notiz an, `automation research` die wiederkehrende Prüfung einer öffentlichen HTTPS-Seite auf einen Suchbegriff. `automation edit` ändert nur die angegebenen Teile, `automation resume` setzt einen pausierten oder mit `--expires-at` einen abgelaufenen Termin fort. Den Zeitplan geben `--time-zone Europe/Berlin` und `--timing` an, zum Beispiel `--timing "mon,fri 08:00 x10 2027-03-01T00:00:00Z"`. Bei einer Kalenderregel braucht die Bestätigung zusätzlich `--starts-at` aus der Vorschau. Alle Formen stehen in der [Befehlsübersicht](../cli.md#use-a-personal-instance-from-an-enrolled-client).
 * Strg+O zeigt Kontaktregeln und aktuelle Ruhezeiten. `outreach quiet-hours --id ID --from 21:00 --to 07:00` darf die bisherige Ruhezeit nur erweitern. `withdraw --id ID` zieht eine einzelne Kontaktmöglichkeit zurück. `pause --pause-until TIME` erlaubt bis zu 24 Stunden Pause. `stop` beendet Initiativen bis zur erneuten lokalen Einwilligung oder bis ein Gerät mit der Freigabe `manage` sie über `contact` nach Vorschau wieder einschaltet. `watch --enabled true` oder `false` steuert bei eigener Freigabe die Anzeige ungelesener Nachrichten auf diesem Gerät im Vordergrund. Die Anzeige löst keine Systembenachrichtigung aus und markiert keine Nachricht als gelesen. Alle Änderungen verwenden `--revision N` aus `data.policy_revision`.
 * Den täglichen Rückblick schaltest du nur auf dem Gateway ein, mit `harw uia outreach ... reflection`. Einzelheiten stehen in der [Befehlsübersicht](../cli.md#look-back-once-a-day).
 

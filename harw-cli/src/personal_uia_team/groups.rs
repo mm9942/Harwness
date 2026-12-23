@@ -1,7 +1,8 @@
 //! Durable teams of the owner's own assistants. A team only describes
 //! intended work. Membership grants no read, work or memory right. The
 //! pairwise grants of the ledger stay authoritative and are only listed under
-//! the team with exactly their name.
+//! the team with exactly their name. Requests under a standing permission lie
+//! in reserved ledgers of their team, and count against its limits as well.
 //!
 //! A device sees and changes teams only after a local release for exactly that
 //! device and assistant. Nothing here creates a grant. A device with the
@@ -21,7 +22,7 @@ use std::{
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Instant,
 };
 
@@ -36,9 +37,9 @@ use harw_plan::FilePlanStore;
 use harw_plan_bridge::{
     team_contribution::{
         ContributionApproval, ContributionRequest, ContributionResult, ContributionSpec,
-        ContributionStatus, PeerReadGrant, ReturnSchema, TeamAuthority, TeamContributionRow,
-        TeamContributionStore, TeamError, TeamHandle, TeamLedgerView, TeamLimit, TeamPeer,
-        TeamResult, contribution_handle,
+        ContributionStatus, INCIDENT_TEAM, PeerReadGrant, ReturnSchema, TeamAuthority,
+        TeamContributionRow, TeamContributionStore, TeamError, TeamHandle, TeamLedgerView,
+        TeamLimit, TeamPeer, TeamResult, asking_group, contribution_handle,
     },
     team_plan::PROPOSAL_PREFIX,
 };
@@ -72,9 +73,9 @@ use serde_json::{Value, json};
 use super::{
     TeamSelection, TeamStorage, check_plan_step, compare,
     contribution::{Launch, Submission, launch, shared, submit_contribution},
-    matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
+    existing_ledger, matches_record, open_plan_at, open_team_directory, owner_root, owner_storage,
     planning::{self, LinkRecord, StoredProposal},
-    read_spec, requests, require_pinned, with_team_epoch,
+    read_spec, requested_asking, requests, require_pinned, with_team_epoch,
 };
 use crate::{
     cli::GlobalArgs,
@@ -93,6 +94,8 @@ const MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Archived teams included.
 const MAX_GROUPS: usize = 64;
 const MAX_SHARES: usize = 32;
+/// Before accepted work without a worker is tried again.
+const RESUME_PAUSE: SignedDuration = SignedDuration::from_mins(10);
 
 #[derive(Args, Debug)]
 pub(super) struct GroupArgs {
@@ -249,6 +252,17 @@ impl Book {
         self.groups.iter().find(|team| team.id == id)
     }
 
+    /// The team that this ledger belongs to, by its exact name or by the name
+    /// reserved for its standing permissions.
+    pub(super) fn group_of(&self, ledger: &str) -> Option<&Team> {
+        let Some((group, _)) = asking_group(ledger) else {
+            return self.team(ledger);
+        };
+        self.groups
+            .iter()
+            .find(|team| group_digest(&self.owner, &team.id).is_ok_and(|found| found == group))
+    }
+
     fn involving(&self, instance: &AssistantInstanceId) -> Involvement {
         let teams = self.groups.iter().filter_map(|team| {
             let members = &team.content.members;
@@ -321,9 +335,38 @@ pub(super) fn digest(value: &impl Serialize) -> Result<ContentDigest, HostError>
         .map_err(|_| invalid())
 }
 
+/// The team in the name of a ledger for its standing permissions.
+pub(super) fn group_digest(owner: &AssistantScope, id: &str) -> Result<ContentDigest, HostError> {
+    digest(&("harw.team.request.group/v1", owner, id))
+}
+
+/// The limits of the team which this ledger can use, without what all other
+/// ledgers of the team used or reserved. The ledger itself only counts its own
+/// work. Nothing fits once the others have used up everything.
+pub(super) fn limit_left(
+    team: &Team,
+    book: &Book,
+    views: &[TeamLedgerView],
+    ledger: &str,
+) -> TeamLimit {
+    let mut limit = team.limit();
+    let others = views.iter().filter(|view| {
+        view.team_id != ledger
+            && book
+                .group_of(&view.team_id)
+                .is_some_and(|found| found.id == team.id)
+    });
+    for row in others.flat_map(|view| &view.contributions) {
+        let (tokens, wall_secs) = row.reserved_use();
+        limit.max_tokens = limit.max_tokens.saturating_sub(tokens);
+        limit.wall_secs = limit.wall_secs.saturating_sub(wall_secs);
+    }
+    limit
+}
+
 /// Read one consistent state without a lock. An absent file is an empty book,
 /// and nothing is created.
-fn read_book(directory: &File, owner: &AssistantScope) -> Result<Book, HostError> {
+pub(super) fn read_book(directory: &File, owner: &AssistantScope) -> Result<Book, HostError> {
     let fd = directory.as_fd();
     let path = Path::new(FILE);
     match entry_type_at(fd, path)? {
@@ -480,9 +523,13 @@ impl Rows {
             ..Self::default()
         };
         for view in views {
-            rows.ledger_teams.push(view.team_id.clone());
-            let group = book.team(&view.team_id).map(|team| team.id.clone());
-            for row in &view.grants {
+            // The one permission stands for all grants of a reserved ledger.
+            let reserved = asking_group(&view.team_id).is_some();
+            if !reserved {
+                rows.ledger_teams.push(view.team_id.clone());
+            }
+            let group = book.group_of(&view.team_id).map(|team| team.id.clone());
+            for row in view.grants.iter().filter(|_| !reserved) {
                 let grant = &row.grant;
                 let terms = grant.work.as_ref();
                 let used = contribution_handle(grant)
@@ -876,7 +923,10 @@ fn contribution(
             .work
             .as_ref()
             .map_or(AssistantContributionKind::VerifyArtifact, |spec| spec.kind),
-        step: Some(request.step.as_str().to_owned()),
+        // The reserved step of a standing permission is in no shared plan.
+        step: asking_group(&request.team_id)
+            .is_none()
+            .then(|| request.step.as_str().to_owned()),
         state,
         blocked,
         // Only the ledger is compared here, never the plan itself.
@@ -902,6 +952,13 @@ fn blocked_reason(
         ContributionApproval::Current if !open() => Some(Blocked::WorkPaused),
         ContributionApproval::Current => None,
     }
+}
+
+/// Whether this work may still begin after a restart of the coordinator. Only
+/// accepted model work does, and never the review of an incident.
+fn continues_later(row: &TeamContributionRow) -> bool {
+    let request = &row.receipt.request;
+    row.work.is_some() && request.work.is_some() && request.team_id != INCIDENT_TEAM
 }
 
 /// Why model work with a current approval still cannot start.
@@ -983,7 +1040,12 @@ fn decide(
                     created && team.content == **content,
                 ));
             }
-            None => book.groups.len() < MAX_GROUPS && content.deadline > now && members(content)?,
+            None => {
+                asking_group(id).is_none()
+                    && book.groups.len() < MAX_GROUPS
+                    && content.deadline > now
+                    && members(content)?
+            }
         },
         Change::UpdateGroup { id, expected, .. }
         | Change::ReassignCoordinator { id, expected, .. }
@@ -1130,7 +1192,7 @@ pub(super) fn requested(
     let (Some(terms), Some(spec)) = (&granted.work, request.work.as_deref()) else {
         return protected();
     };
-    let limit = team.limit();
+    let limit = limit_left(team, book, views, &view.team_id);
     let member = |instance: &AssistantInstanceId| {
         let mut members = team.content.members.iter();
         members.any(|member| member.instance == *instance)
@@ -1489,7 +1551,7 @@ impl<'a> Owner<'a> {
     }
 
     /// None if no grant was ever given.
-    fn ledger(&self) -> Result<Option<TeamContributionStore>, HostError> {
+    pub(super) fn ledger(&self) -> Result<Option<TeamContributionStore>, HostError> {
         let Some((root, path)) = self.root(false)? else {
             return Ok(None);
         };
@@ -1525,7 +1587,7 @@ impl<'a> Owner<'a> {
                 .or_else(|| waiting_reason(row, now))
         });
         planning::fill(self, book, &views, now, &mut rows)?;
-        rows.requests = requests::listed(self, &views).ok();
+        rows.requests = requests::listed(self, &views, now).ok();
         Ok(rows)
     }
 
@@ -1533,13 +1595,16 @@ impl<'a> Owner<'a> {
         let request = &row.receipt.request;
         let peers = [&request.issuer, &request.recipient];
         let record = |key: &AssistantInstanceKey| catalog.read(key).ok().flatten();
+        let accepted = continues_later(row);
         blocked_reason(
             row.approval,
             &|| {
                 peers.iter().all(|peer| {
-                    peer.instance.coordinator.epoch == self.epoch
+                    let named = peer.instance.coordinator.epoch;
+                    (named == self.epoch || (accepted && named < self.epoch))
                         && record(&peer.instance.key).is_some_and(|record| {
                             record.is_active()
+                                && record.lifecycle.visible_at(named)
                                 && matches_record(peer, &record)
                                 && hosted_here(self.home, &record)
                         })
@@ -2048,22 +2113,89 @@ pub(crate) fn contributions(
     source: &Source,
     now: Timestamp,
 ) -> Result<Vec<TeamContributionRow>, HostError> {
-    let instance = &source.instance;
-    let owner = Owner {
-        home: &source.home,
-        remote_dir: &source.remote,
-        profile: &source.profile,
-        identity: source.identity,
-        scope: &instance.key.scope,
-        node: &instance.coordinator.node,
-        key: &instance.coordinator.key_fingerprint,
-        epoch: instance.coordinator.epoch,
-    };
-    Ok(owner
+    Ok(mounted(source)
         .views(now)?
         .into_iter()
         .flat_map(|view| view.contributions)
         .collect())
+}
+
+/// The owner of a mounted instance.
+pub(super) fn mounted(source: &Source) -> Owner<'_> {
+    Owner::hosted(
+        &source.home,
+        &source.remote,
+        &source.profile,
+        source.identity,
+        &source.instance,
+    )
+}
+
+/// Whether a restart left this work of the instance without a worker. Work
+/// that may have begun is never started again.
+fn left_behind(row: &TeamContributionRow, instance: &AssistantInstanceRef) -> bool {
+    let issuer = &row.receipt.request.issuer.instance;
+    row.receipt.status == ContributionStatus::Admitted
+        && continues_later(row)
+        && issuer.key == instance.key
+        && issuer.coordinator.epoch < instance.coordinator.epoch
+}
+
+/// Start the workers of accepted work that this assistant asked for before the
+/// last restart. Each worker checks everything again and begins the work at
+/// most once. The caller has proven the owner's approving device `device`.
+pub(crate) fn resume(source: &Source, device: &DeviceId, now: Timestamp) -> Result<(), HostError> {
+    // When the next worker may be started for the work with this ID.
+    static TRIED: Mutex<BTreeMap<String, Timestamp>> = Mutex::new(BTreeMap::new());
+
+    let owner = mounted(source);
+    let Some(store) = owner.ledger()? else {
+        return Ok(());
+    };
+    let catalog = owner.catalog()?;
+    let views = store.ledgers(owner.scope, now).map_err(host_error)?;
+    let rows = views
+        .iter()
+        .flat_map(|view| &view.contributions)
+        .filter(|row| left_behind(row, &source.instance));
+    for row in rows {
+        let request = &row.receipt.request;
+        let Some(work) = &row.work else {
+            continue;
+        };
+        let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+        if tried.get(work.as_str()).is_some_and(|next| now < *next)
+            || owner
+                .blocked(&catalog, row)
+                .or_else(|| waiting_reason(row, now))
+                .is_some()
+        {
+            continue;
+        }
+        let root = match requested_asking(request) {
+            Ok(None) => project_root(owner.home, &request.project),
+            Ok(Some(usage)) => requests::stands_for(&owner, &catalog, request, &usage, now)
+                .then(|| source.remote.clone()),
+            Err(_) => None,
+        };
+        let Some(root) = root else {
+            continue;
+        };
+        let place = Launch {
+            home: owner.home,
+            remote_dir: owner.remote_dir,
+            profile: owner.profile,
+            device,
+            project_root: &root,
+        };
+        let next = match launch(&place, &store, request) {
+            // Another worker of the same work would only wait beside it.
+            "started" => Timestamp::MAX,
+            _ => now.checked_add(RESUME_PAUSE).unwrap_or(Timestamp::MAX),
+        };
+        tried.insert(work.as_str().to_owned(), next);
+    }
+    Ok(())
 }
 
 /// Read without a lock what names the assistant of this record. Archived teams
@@ -2082,21 +2214,30 @@ pub(crate) fn involving(
     Ok(book.involving(&record.instance.instance_id))
 }
 
-/// The limits of the team with exactly this name. None if there is none. Work
-/// for an archived team is refused.
+/// What this ledger can use of the limits of its team. None if it has no team.
+/// Work for an archived team is refused, and so is a reserved ledger without
+/// its team.
 pub(super) fn team_limit(target: &Target, id: &str) -> Result<Option<TeamLimit>, HostError> {
     let scope = &target.record().instance.scope;
     let identity = target.directory_identity()?;
     let root = owner_root(target.remote_dir(), identity, scope, false).map_err(host_error)?;
-    let Some((directory, _)) = root else {
-        return Ok(None);
+    let book = match root {
+        Some((directory, _)) => read_book(&directory, scope)?,
+        None => Book::empty(scope),
     };
-    let book = read_book(&directory, scope)?;
-    match book.team(id) {
+    match book.group_of(id) {
         Some(team) if team.archived => Err(HostError::Denied(
             "The team with this name is archived.".into(),
         )),
-        found => Ok(found.map(Team::limit)),
+        Some(team) => {
+            let views = match existing_ledger(target).map_err(host_error)? {
+                Some(store) => store.ledgers(scope, Timestamp::now()).map_err(host_error)?,
+                None => Vec::new(),
+            };
+            Ok(Some(limit_left(team, &book, &views, id)))
+        }
+        None if asking_group(id).is_some() => Err(HostError::Revoked),
+        None => Ok(None),
     }
 }
 
@@ -2224,17 +2365,7 @@ impl Visit<'_> {
     }
 
     fn owner(&self) -> Owner<'_> {
-        let instance = &self.source.instance;
-        Owner {
-            home: &self.source.home,
-            remote_dir: &self.source.remote,
-            profile: &self.source.profile,
-            identity: self.source.identity,
-            scope: &instance.key.scope,
-            node: &instance.coordinator.node,
-            key: &instance.coordinator.key_fingerprint,
-            epoch: instance.coordinator.epoch,
-        }
+        mounted(self.source)
     }
 
     /// Neither the epoch nor the configuration revision is part of it, so a
@@ -2792,7 +2923,7 @@ pub(super) mod tests {
     use clap::Parser as _;
     use harw_plan::{PlanId, RevisionId, TaskId};
     use harw_plan_bridge::team_contribution::{
-        ApprovedArtifact, ArtifactRead, ContributionReceipt, TeamGrantRow, WorkTerms,
+        ApprovedArtifact, ArtifactRead, ContributionReceipt, TeamGrantRow, WorkTerms, asking_team,
     };
     use harw_types::{TenantId, WorkId};
 
@@ -3731,6 +3862,99 @@ pub(super) mod tests {
         let rows = build(&book, &[view("travel", vec![], vec![pending])])?;
         assert_eq!(rows.groups[0].used_tokens, Some(0));
         assert_eq!(rows.groups[0].used_wall_secs, None);
+        Ok(())
+    }
+
+    /// The first ledger for the standing permissions of `travel`.
+    fn asking_ledger() -> TestResult<String> {
+        Ok(asking_team(group_digest(&scope()?, "travel")?, 0))
+    }
+
+    #[test]
+    fn a_reserved_ledger_belongs_to_its_team_without_its_grants() -> TestResult {
+        let book = book()?;
+        let ledger = asking_ledger()?;
+        let mut derived = review_grant(1, 500)?;
+        derived.team_id.clone_from(&ledger);
+        let row = work(&derived, ContributionStatus::Failed, 2, Some(5))?;
+        let rows = build(
+            &book,
+            &[view(
+                &ledger,
+                vec![grant_row(derived.clone())?],
+                vec![row.clone()],
+            )],
+        )?;
+        assert!(rows.grants.is_empty() && rows.ledger_teams.is_empty());
+        let shown = &rows.contributions[0];
+        assert_eq!(shown.group.as_deref(), Some("travel"));
+        assert!(shown.step.is_none());
+        assert_eq!(rows.origins.get(&shown.id), Some(&ledger));
+
+        // The reserved name of another team or owner belongs to nothing here.
+        let foreign = asking_team(ContentDigest::of(b"group"), 0);
+        assert!(book.group_of(&foreign).is_none());
+        let rows = build(&book, &[view(&foreign, vec![], vec![row])])?;
+        assert!(rows.contributions[0].group.is_none());
+
+        // No team can take such a name.
+        let taken = asked(&book, &Rows::default(), &create(&ledger)?)?;
+        assert_eq!(taken, Decision::Protected);
+        Ok(())
+    }
+
+    #[test]
+    fn all_ledgers_of_a_team_share_its_limits() -> TestResult {
+        let book = book()?;
+        let team = book.team("travel").ok_or("team")?;
+        let ledger = asking_ledger()?;
+        let grant = review_grant(1, 500)?;
+        let row = requested_row(
+            &grant,
+            &ask(&grant, json!({}))?,
+            ContributionStatus::Pending,
+        )?;
+        let left = |views: &[TeamLedgerView], ledger: &str| {
+            let limit = limit_left(team, &book, views, ledger);
+            (limit.max_tokens, limit.wall_secs)
+        };
+        // The ledger counts its own work itself.
+        let named = view("travel", vec![], vec![row.clone()]);
+        let views = [named, view("Travel", vec![], vec![row.clone()])];
+        assert_eq!(left(&views, "travel"), (1000, 600));
+        assert_eq!(left(&views, &ledger), (600, 500));
+        let reserved = view(&ledger, vec![], vec![row.clone(), row.clone(), row]);
+        // More than everything is used, so nothing is left.
+        assert_eq!(left(&[reserved], "travel"), (0, 300));
+        Ok(())
+    }
+
+    #[test]
+    fn only_accepted_own_work_of_an_earlier_start_is_resumed() -> TestResult {
+        let grant = review_grant(1, 500)?;
+        let change = ask(&grant, json!({}))?;
+        let row = |status| requested_row(&grant, &change, status);
+        let mut instance = grant.issuer.instance.clone();
+        let accepted = row(ContributionStatus::Admitted)?;
+        // Its own worker was started in this epoch.
+        assert!(!left_behind(&accepted, &instance));
+        instance.coordinator.epoch = revision(2)?;
+        assert!(left_behind(&accepted, &instance));
+        for begun in [
+            ContributionStatus::Pending,
+            ContributionStatus::Failed,
+            ContributionStatus::Cancelled { started: false },
+        ] {
+            assert!(!left_behind(&row(begun)?, &instance));
+        }
+        let mut incident = accepted.clone();
+        incident.receipt.request.team_id = INCIDENT_TEAM.into();
+        assert!(!left_behind(&incident, &instance));
+        let mut check = accepted.clone();
+        check.receipt.request.work = None;
+        assert!(!left_behind(&check, &instance));
+        instance.key.instance_id = AssistantInstanceId::parse("two")?;
+        assert!(!left_behind(&accepted, &instance));
         Ok(())
     }
 

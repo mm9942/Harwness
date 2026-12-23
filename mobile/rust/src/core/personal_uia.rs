@@ -104,6 +104,7 @@ pub use setup::{
     MobilePersonalUiaSetupStepTarget, MobilePersonalUiaSetupSteps, MobilePersonalUiaSetupTopology,
 };
 pub use slots::{
+    MobileAskingDraft, MobileAskingMode, MobileAskingPermission, MobileAskingState,
     MobileAssistantProjectRefusal, MobileAssistantProjectRow, MobileAssistantProjectsCommand,
     MobileAssistantProjectsPage, MobileAssistantProjectsResult, MobileAssistantSessionChange,
     MobileAssistantSessionChat, MobileAssistantSessionMessage, MobileAssistantSessionOperation,

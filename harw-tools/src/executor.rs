@@ -27,6 +27,11 @@ pub type ToolExecutorFuture<'a> =
 /// Boxed Future von [`ToolExecutor::execute_placed`].
 pub type PlacedToolExecutorFuture<'a> = Pin<Box<dyn Future<Output = PlacedToolOutput> + Send + 'a>>;
 
+/// Boxed Future von [`ToolExecutor::approval_question`]: `Ok` beschreibt den
+/// Aufruf, `Err` sagt, warum er nicht geht.
+pub type ApprovalQuestionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
 /// JSON-Feld, mit dem ein sandboxierter Harness-Ausführer (`shell.exec`)
 /// eine genehmigte Host-Ausführung kennzeichnet (`"executed_on": "host"`).
 pub const EXECUTED_ON_FIELD: &str = "executed_on";
@@ -385,6 +390,12 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// Was dieser Aufruf tun würde, vollständig und für den Menschen, der ihn
+    /// freigibt. Ohne Wirkung. `None`, wenn der Ausführer nichts dazu sagt.
+    fn approval_question<'a>(&'a self, _call: &'a ToolCall) -> Option<ApprovalQuestionFuture<'a>> {
+        None
+    }
+
     /// Führt den Aufruf aus und meldet zusätzlich, wo er lief.
     ///
     /// # Beschreibung
@@ -442,6 +453,10 @@ impl ToolExecutor for PlacedToolExecutor {
 
     fn placement(&self) -> Option<ExecutionPlacement> {
         Some(self.placement.clone())
+    }
+
+    fn approval_question<'a>(&'a self, call: &'a ToolCall) -> Option<ApprovalQuestionFuture<'a>> {
+        self.inner.approval_question(call)
     }
 }
 

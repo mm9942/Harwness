@@ -3,6 +3,11 @@
 //! written at once: quiet hours concern alerts and never delay or hide it. The
 //! text names only the outcome, never an objective, workspace, question,
 //! result or ID.
+//!
+//! Work that other assistants did for this one is entered as well, only on the
+//! side that asked for it and for one owner device, because the inbox binds an
+//! entry to its device. The same pass also starts the workers of such work
+//! that a restart left accepted.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,10 +19,11 @@ use std::{
 
 use harw_config::UiLanguage;
 use harw_job_store::RecordStore;
+use harw_plan_bridge::team_contribution::{ContributionStatus, INCIDENT_TEAM, TeamContributionRow};
 use harw_protocol::uia::{
     AssistantInstanceKey, AssistantInstanceRef, AssistantNoticeKind, AssistantNoticeSource,
-    AssistantResultTarget, AssistantWorkGap as Gap, AssistantWorkRow, AssistantWorkState as State,
-    AssistantWorkWaiting,
+    AssistantResultTarget, AssistantWorkCause, AssistantWorkGap as Gap, AssistantWorkKind as Kind,
+    AssistantWorkRow, AssistantWorkState as State, AssistantWorkWaiting,
 };
 use harw_session_host::{
     HostError, SessionHost,
@@ -36,16 +42,19 @@ use super::{
     notices::{self, Writer},
     storage::{self, invalid},
 };
+#[cfg(feature = "onion-internal-probe")]
+use crate::personal_uia_team::peer;
 use crate::{
     personal_uia_capabilities::{
         DetachedOrigin,
-        activity::list::{self, Collected, WorkSources, WorkTarget},
+        activity::list::{self, Collected, WorkItem, WorkSources, WorkTarget},
     },
     personal_uia_cycle::require_local_writer,
-    personal_uia_grant::Target,
+    personal_uia_grant::{Target, require_delegate_owner},
     personal_uia_lifecycle::hosted_here,
     personal_uia_provision::{STORE, open_private},
     personal_uia_result::decidable,
+    personal_uia_team::groups,
     personal_uia_workbench::setup::{Source, identity},
     session_serve_remote::personal_uia::load_profile,
 };
@@ -201,11 +210,122 @@ fn event(
     }))
 }
 
+/// Whether another assistant did this work. No approving device is recorded
+/// for it here.
+fn by_another(target: &WorkTarget) -> bool {
+    match target {
+        WorkTarget::Contribution { .. } => true,
+        #[cfg(feature = "onion-internal-probe")]
+        WorkTarget::Peer { .. } => true,
+        WorkTarget::Driver { .. }
+        | WorkTarget::Cycle { .. }
+        | WorkTarget::Schedule { .. }
+        | WorkTarget::Run { .. } => false,
+    }
+}
+
+/// The row that the work list has for the same work of another assistant.
+fn assisted_row(
+    kind: Kind,
+    state: State,
+    revision: u64,
+    attempt: Option<u32>,
+    updated_at: Timestamp,
+) -> AssistantWorkRow {
+    AssistantWorkRow {
+        work: String::new(),
+        kind,
+        title: None,
+        state,
+        revision,
+        started_at: None,
+        updated_at,
+        due_at: None,
+        attempt,
+        cause: Some(AssistantWorkCause::Owner),
+        waiting: None,
+        evidence_count: None,
+    }
+}
+
+/// None unless this is finished or failed work that `instance` asked for. The
+/// other assistant never reports it, and an incident review has its own way.
+fn contributed(
+    instance: &AssistantInstanceKey,
+    entry: &TeamContributionRow,
+) -> Result<Option<WorkItem>, HostError> {
+    let request = &entry.receipt.request;
+    let state = match entry.receipt.status {
+        ContributionStatus::Verified { .. } => State::Completed,
+        ContributionStatus::Failed => State::Failed,
+        _ => return Ok(None),
+    };
+    let Some(updated_at) = entry
+        .updated_at
+        .filter(|_| request.issuer.instance.key == *instance && request.team_id != INCIDENT_TEAM)
+    else {
+        return Ok(None);
+    };
+    let target = WorkTarget::Contribution {
+        id: WorkId::try_from_str(entry.id.to_string()).map_err(|_| invalid())?,
+    };
+    let revision = entry.revision.get();
+    let row = assisted_row(Kind::Contribution, state, revision, None, updated_at);
+    WorkItem::recorded(instance, target, row).map(Some)
+}
+
+/// The same for work that was handed to an assistant on another server.
+#[cfg(feature = "onion-internal-probe")]
+fn handed_over(
+    instance: &AssistantInstanceKey,
+    work: peer::PeerWork,
+) -> Result<Option<WorkItem>, HostError> {
+    let state: State = work.state.into();
+    let Some(updated_at) = work.updated_at.filter(|_| {
+        !work.received && matches!(state, State::Completed | State::Failed | State::TimedOut)
+    }) else {
+        return Ok(None);
+    };
+    let row = assisted_row(
+        Kind::PeerWork,
+        state,
+        work.revision,
+        work.attempt,
+        updated_at,
+    );
+    WorkItem::recorded(instance, WorkTarget::Peer { work: work.work }, row).map(Some)
+}
+
+/// All ended work of other assistants for this one. The second value is false
+/// if a record could not be read. Takes no lock.
+fn assisted(source: &Source, now: Timestamp) -> (Vec<WorkItem>, bool) {
+    let instance = &source.instance.key;
+    let mut found: Vec<Result<Option<WorkItem>, HostError>> = Vec::new();
+    match groups::contributions(source, now) {
+        Ok(rows) => found.extend(rows.iter().map(|row| contributed(instance, row))),
+        Err(error) => found.push(Err(error)),
+    }
+    #[cfg(feature = "onion-internal-probe")]
+    match peer::recorded(&source.remote, instance) {
+        Ok((rows, damaged)) => {
+            found.extend(rows.into_iter().map(|row| handed_over(instance, row)));
+            if damaged {
+                found.push(Err(invalid()));
+            }
+        }
+        Err(error) => found.push(Err(error)),
+    }
+    let complete = found.iter().all(Result::is_ok);
+    (found.into_iter().flatten().flatten().collect(), complete)
+}
+
 /// The device that approved the work, with the membership it had then. No
-/// other device ever writes in its place.
+/// other device ever writes in its place. Work of another assistant is
+/// reported to one approving device of the owner.
 enum Approver {
     Driver(DriverApprover),
     Cycle(CycleApprover),
+    Owner(VerifiedUserMembership),
 }
 
 #[derive(Deserialize)]
@@ -267,6 +387,7 @@ impl Approver {
         match self {
             Self::Driver(origin) => &origin.device,
             Self::Cycle(binding) => &binding.device,
+            Self::Owner(owner) => &owner.device,
         }
     }
 
@@ -280,6 +401,7 @@ impl Approver {
                         && binding.member_pin == member.key_fingerprint
                         && binding.member_revision == member.issued_revision
                 }
+                Self::Owner(owner) => owner == member,
             }
     }
 
@@ -290,6 +412,10 @@ impl Approver {
                 DetachedOrigin::owner_of(target).map_err(|_| HostError::Revoked)? == origin.owner
             }
             Self::Cycle(_) => true,
+            Self::Owner(_) => {
+                require_delegate_owner(target.remote_dir(), target.member())?;
+                true
+            }
         };
         Ok(same_owner && self.names(target.member()))
     }
@@ -367,6 +493,14 @@ impl Pass<'_> {
             .admits_owner_epoch(self.source.instance.coordinator.epoch)
     }
 
+    /// The first writer that may approve work for the owner.
+    fn owner<'w>(&self, writers: &'w Writers) -> Option<&'w VerifiedUserMembership> {
+        writers
+            .iter()
+            .map(|(member, _)| member)
+            .find(|member| require_delegate_owner(&self.source.remote, member).is_ok())
+    }
+
     /// An error means that something could not be read or stored. All other
     /// work was still entered, and the next pass tries the rest again.
     fn run(&self) -> Result<(), HostError> {
@@ -375,6 +509,15 @@ impl Pass<'_> {
             return Ok(());
         };
         let now = Timestamp::now();
+        let owner = self.owner(&writers);
+        // A failure here leaves the work accepted, and the next pass tries it
+        // again.
+        let resumed = owner.is_none_or(|owner| {
+            matches!(
+                groups::resume(self.source, &owner.device, now),
+                Ok(()) | Err(HostError::Busy(_))
+            )
+        });
         // The device matters only for schedules, which are not entered here.
         let input = WorkSources {
             source: self.source,
@@ -386,10 +529,18 @@ impl Pass<'_> {
             jobs: self.jobs,
             new_work_paused: None,
         };
-        let Collected { items, gaps, .. } = list::collect(&input, now, &|| self.live())?;
-        let mut complete = !gaps
-            .iter()
-            .any(|gap| matches!(gap, Gap::JobsUnreadable | Gap::ScanLimit));
+        let Collected {
+            mut items, gaps, ..
+        } = list::collect(&input, now, &|| self.live())?;
+        let mut complete = resumed
+            && !gaps
+                .iter()
+                .any(|gap| matches!(gap, Gap::JobsUnreadable | Gap::ScanLimit));
+        if owner.is_some() {
+            let (found, readable) = assisted(self.source, now);
+            items.extend(found);
+            complete &= readable;
+        }
         let known = recorded(&self.source.directory, &self.record.instance)?;
         let mut events = Vec::new();
         for item in items {
@@ -427,7 +578,12 @@ impl Pass<'_> {
             if !self.live() {
                 return Err(HostError::Revoked);
             }
-            let approver = match Approver::read(self.jobs, &event.target) {
+            let approver = if by_another(&event.target) {
+                Ok(self.owner(writers).cloned().map(Approver::Owner))
+            } else {
+                Approver::read(self.jobs, &event.target)
+            };
+            let approver = match approver {
                 Ok(Some(approver)) => approver,
                 Ok(None) => continue,
                 Err(_) => {
@@ -492,6 +648,20 @@ impl Pass<'_> {
         Ok(result.is_some())
     }
 
+    /// Whether the work still has exactly this outcome. Called under the guards
+    /// of [`Self::publish`], so it takes no lock.
+    fn unchanged(&self, event: &Event) -> Result<bool, HostError> {
+        if let WorkTarget::Driver { job } | WorkTarget::Cycle { job, .. } = &event.target {
+            return Ok(self.jobs.get(job)?.revision == event.revision);
+        }
+        let (found, _) = assisted(self.source, Timestamp::now());
+        Ok(found.iter().any(|item| {
+            item.target == event.target
+                && item.row.revision == event.revision
+                && outcome(&item.row) == Some(event.outcome)
+        }))
+    }
+
     /// The guard order of the notebook scheduler. The journal comes last.
     fn publish(
         &self,
@@ -507,9 +677,6 @@ impl Pass<'_> {
             directory,
             ..
         } = self.source;
-        let (WorkTarget::Driver { job } | WorkTarget::Cycle { job, .. }) = &event.target else {
-            return Err(HostError::NotFound);
-        };
         target.with_current_work_directory_at_live_epoch(|dir, _, record, epoch| {
             if target.remote_dir() != remote.as_path()
                 || epoch != instance.coordinator.epoch
@@ -530,7 +697,7 @@ impl Pass<'_> {
             let grant = target.current_send_grant()?;
             target.with_current_work_grant(epoch, grant.revision, grant.expires_at, || {
                 // The state may have moved on. The next pass sees the new one.
-                if self.jobs.get(job)?.revision != event.revision {
+                if !self.unchanged(event)? {
                     return Err(HostError::Busy("Personal UIA work is changing".into()));
                 }
                 write(dir, record, target.member(), grant.revision, event, text)
@@ -591,7 +758,14 @@ fn write(
 
 #[cfg(test)]
 mod tests {
-    use harw_protocol::uia::{AssistantInstanceId, AssistantWorkKind};
+    use std::num::NonZeroU32;
+
+    use harw_plan::{PlanId, RevisionId, TaskId};
+    use harw_plan_bridge::team_contribution::{
+        ApprovedArtifact, ArtifactRead, ContributionApproval, ContributionReceipt,
+        ContributionRequest, TeamPeer,
+    };
+    use harw_protocol::uia::{AssistantInstanceId, CoordinatorRef};
 
     use super::super::{
         inbox::withdraw_reminder,
@@ -613,7 +787,7 @@ mod tests {
     fn row(state: State, updated_at: Timestamp) -> AssistantWorkRow {
         AssistantWorkRow {
             work: format!("w-{}", ContentDigest::of(b"work")),
-            kind: AssistantWorkKind::Job,
+            kind: Kind::Job,
             title: None,
             state,
             revision: 4,
@@ -730,6 +904,151 @@ mod tests {
         Ok(())
     }
 
+    /// A check that the assistant of `fixture` asked `second` for.
+    fn entry(
+        record: &PersonalUiaRecord,
+        status: ContributionStatus,
+        updated_at: Option<Timestamp>,
+    ) -> TestResult<TeamContributionRow> {
+        let peer = |name: &str| -> TestResult<TeamPeer> {
+            Ok(TeamPeer {
+                instance: AssistantInstanceRef {
+                    key: AssistantInstanceKey {
+                        instance_id: AssistantInstanceId::parse(name)?,
+                        ..record.instance.clone()
+                    },
+                    coordinator: CoordinatorRef {
+                        node: record.coordinator_node.clone(),
+                        key_fingerprint: record.coordinator_key,
+                        epoch: NonZeroU64::MIN,
+                    },
+                },
+                config_revision: NonZeroU64::MIN,
+            })
+        };
+        Ok(TeamContributionRow {
+            id: ContentDigest::of(b"contribution"),
+            revision: NonZeroU64::MIN,
+            receipt: ContributionReceipt {
+                request: ContributionRequest {
+                    team_id: "team".into(),
+                    project: "project".into(),
+                    plan_id: PlanId::parse("release")?,
+                    plan_revision: RevisionId::new(4),
+                    step: TaskId::new("step"),
+                    contribution_revision: NonZeroU64::MIN,
+                    occurrence: NonZeroU64::MIN,
+                    issuer: peer("first")?,
+                    recipient: peer("second")?,
+                    grant_revision: NonZeroU64::MIN,
+                    artifact: ApprovedArtifact {
+                        digest: ContentDigest::of(b"artifact"),
+                        max_bytes: NonZeroU32::MIN,
+                    },
+                    work: None,
+                },
+                intent: ContentDigest::of(b"intent"),
+                reserved_bytes: 1,
+                status,
+            },
+            approval: ContributionApproval::Current,
+            work: None,
+            running: false,
+            updated_at,
+            output: None,
+            tokens: None,
+            wall_secs: None,
+            open_dependencies: false,
+        })
+    }
+
+    #[test]
+    fn work_of_another_assistant_is_entered_once_and_only_by_the_asking_one() -> TestResult {
+        let (record, _) = fixture()?;
+        let now = Timestamp::now();
+        let verified = ContributionStatus::Verified {
+            evidence: ArtifactRead {
+                digest: ContentDigest::of(b"result"),
+                bytes: 6,
+            },
+        };
+        let mut other = record.instance.clone();
+        other.instance_id = AssistantInstanceId::parse("second")?;
+        for (status, expected) in [
+            (verified, Outcome::Reported),
+            (ContributionStatus::Failed, Outcome::Failed),
+        ] {
+            let found = entry(&record, status, Some(now))?;
+            let item = contributed(&record.instance, &found)?.ok_or("no item")?;
+            assert!(by_another(&item.target));
+            // The entry leads to the same row of the work list.
+            let handle = item.target.handle(&record.instance)?;
+            assert_eq!(item.row.work, handle);
+            let entered = event(&record, item.target, &item.row, now)?.ok_or("no event")?;
+            assert_eq!((entered.outcome, entered.work), (expected, handle));
+            // A second read is the same event.
+            let again = contributed(&record.instance, &found)?.ok_or("no item")?;
+            assert_eq!(event_id(&record, &again.row, expected)?, entered.id);
+            assert!(contributed(&other, &found)?.is_none());
+
+            let mut incident = found;
+            incident.receipt.request.team_id = INCIDENT_TEAM.into();
+            assert!(contributed(&record.instance, &incident)?.is_none());
+            let undated = entry(&record, status, None)?;
+            assert!(contributed(&record.instance, &undated)?.is_none());
+        }
+        for open in [
+            ContributionStatus::Admitted,
+            ContributionStatus::Pending,
+            ContributionStatus::CancelledBeforeDispatch,
+            ContributionStatus::Cancelled { started: true },
+        ] {
+            let found = entry(&record, open, Some(now))?;
+            assert!(contributed(&record.instance, &found)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "onion-internal-probe")]
+    #[test]
+    fn work_handed_to_another_server_is_entered_by_the_sender_only() -> TestResult {
+        use harw_protocol::uia::AssistantJobState as Activity;
+
+        let (record, _) = fixture()?;
+        let now = Timestamp::now();
+        let party = entry(&record, ContributionStatus::Failed, None)?;
+        let request = party.receipt.request;
+        let work = |state, received| -> TestResult<peer::PeerWork> {
+            Ok(peer::PeerWork {
+                work: WorkId::try_from_str("peer-work")?,
+                state,
+                revision: 3,
+                updated_at: Some(now),
+                attempt: Some(1),
+                received,
+                issuer: request.issuer.instance.clone(),
+                recipient: request.recipient.instance.clone(),
+                kind: None,
+                budget: Default::default(),
+                usage: None,
+                parent: None,
+                result: None,
+            })
+        };
+        let item = handed_over(&record.instance, work(Activity::Failed, false)?)?;
+        let item = item.ok_or("no item")?;
+        assert_eq!(item.row.work, item.target.handle(&record.instance)?);
+        assert_eq!(item.row.attempt, Some(1));
+        assert!(by_another(&item.target));
+        for hidden in [
+            work(Activity::Failed, true)?,
+            work(Activity::Running, false)?,
+        ] {
+            assert!(handed_over(&record.instance, hidden)?.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_event_is_stored_once_and_stays_known_after_its_withdrawal() -> TestResult {
         let (folder, dir) = private_directory()?;
@@ -796,8 +1115,9 @@ mod tests {
                 "profile": "default",
             },
         }))?;
-        let approver = Approver::Cycle(cycle.binding);
-        assert!(approver.names(&member));
+        let cycle = Approver::Cycle(cycle.binding);
+        let owner = Approver::Owner(member.clone());
+        assert!(cycle.names(&member) && owner.names(&member));
         for replaced in [
             VerifiedUserMembership {
                 device: DeviceId::try_from_str("tablet")?,
@@ -816,7 +1136,7 @@ mod tests {
                 ..member
             },
         ] {
-            assert!(!approver.names(&replaced));
+            assert!(!cycle.names(&replaced) && !owner.names(&replaced));
         }
         Ok(())
     }

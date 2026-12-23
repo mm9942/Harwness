@@ -7,8 +7,10 @@
 //! message before any model is asked, so no text of a model or a tool can
 //! confirm anything.
 //!
-//! One sealed file beside the conversation holds at most one prepared action
-//! and the last confirmation. The confirmation is stored before the action
+//! One sealed file of the assistant holds at most one prepared action and the
+//! last confirmation, for all its conversations together. Preparing replaces an
+//! earlier action of any conversation, but a message only confirms or ends one
+//! of its own. The confirmation is stored before the action
 //! starts, and without that nothing starts. A repeated submission has the same
 //! message ID and gets the stored answer. If there is none, the outcome is
 //! unknown, and the action is never started again.
@@ -30,7 +32,9 @@ use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, EntryType, OpenMode, ensure_owned_directory,
     ensure_private_regular, entry_type_at, open_beneath, same_file_at, write_atomic_at_checked,
 };
-use harw_protocol::uia::{AssistantInstanceKey, MAX_ASSISTANT_HISTORY_TEXT_BYTES};
+use harw_protocol::uia::{
+    AssistantInstanceKey, AssistantThreadId, MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+};
 use harw_session_host::{HostError, membership::VerifiedUserMembership};
 use harw_tool_hosts::HOSTS_RUN_TOOL;
 use harw_tui::i18n::{tr_args_for, tr_for};
@@ -153,6 +157,9 @@ pub(super) struct Prepared {
     code: String,
     created_at: Timestamp,
     expires_at: Timestamp,
+    /// The conversation of that message. None is the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<AssistantThreadId>,
 }
 
 impl Prepared {
@@ -182,6 +189,9 @@ struct Last {
     outcome: UsedOutcome,
     /// None means that the action was started and its end was never stored.
     answer: Option<String>,
+    /// The conversation of the message. None is the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<AssistantThreadId>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -308,7 +318,7 @@ enum Met {
     Confirms(Prepared),
 }
 
-/// The confirmations of one conversation, for one message of the owner.
+/// The confirmations of one assistant, for one message of the owner.
 pub(super) struct Confirm {
     home: PathBuf,
     directory: Arc<File>,
@@ -400,6 +410,7 @@ impl Confirm {
             code,
             created_at: now,
             expires_at,
+            thread: self.message.thread.clone(),
         };
         self.change(|stored| {
             stored.pending = Some(prepared);
@@ -437,7 +448,7 @@ impl Confirm {
 
     fn meets(&self, stored: &Stored) -> Met {
         if let Some(last) = &stored.last
-            && last.confirmed_by == self.message.id
+            && self.confirmed_last(last)
         {
             return Met::Answered(Answer {
                 text: last
@@ -452,6 +463,8 @@ impl Confirm {
         }
         match &stored.pending {
             None => Met::Nothing,
+            // Neither confirmed nor ended from another conversation.
+            Some(prepared) if prepared.thread != self.message.thread => Met::Nothing,
             // The same submission again. Its own turn prepared this.
             Some(prepared) if prepared.prepared_by == self.message.id => Met::Nothing,
             Some(prepared)
@@ -461,6 +474,29 @@ impl Confirm {
             }
             Some(_) => Met::Drops,
         }
+    }
+
+    /// Whether exactly this message of this conversation confirmed it.
+    fn confirmed_last(&self, last: &Last) -> bool {
+        last.confirmed_by == self.message.id && last.thread == self.message.thread
+    }
+
+    /// Ends the action that an earlier message of this conversation prepared.
+    /// It never confirms anything.
+    pub(super) fn drop_prepared(&self) {
+        if !self.read().is_ok_and(|stored| stored.pending.is_some()) {
+            return;
+        }
+        // If this fails, the action still needs its code and expires.
+        let _ = self.change(|stored| {
+            let drops = stored.pending.as_ref().is_some_and(|prepared| {
+                prepared.thread == self.message.thread && prepared.prepared_by != self.message.id
+            });
+            if drops {
+                stored.pending = None;
+            }
+            drops
+        });
     }
 
     fn holds(&self, prepared: &Prepared) -> bool {
@@ -505,6 +541,7 @@ impl Confirm {
                 Err(_) => UsedOutcome::Refused,
             },
             answer: checked.as_ref().err().map(|text| bounded(text)),
+            thread: self.message.thread.clone(),
         };
         let taken = self.change(|stored| {
             let there = stored.pending.as_ref() == Some(prepared);
@@ -549,7 +586,7 @@ impl Confirm {
         let text = bounded(&text);
         // Without this a repeated submission only learns that it is unknown.
         let _ = self.change(|stored| match &mut stored.last {
-            Some(last) if last.confirmed_by == self.message.id => {
+            Some(last) if self.confirmed_last(last) => {
                 last.outcome = outcome;
                 last.answer = Some(text.clone());
                 true
@@ -799,8 +836,17 @@ pub(super) mod fixture {
             })
         }
 
-        /// The turn of one message.
+        /// The turn of one message in the main conversation.
         pub(in super::super) fn turn(&self, id: &ItemId, text: &str) -> TestResult<Arc<Confirm>> {
+            self.turn_in(None, id, text)
+        }
+
+        pub(super) fn turn_in(
+            &self,
+            thread: Option<&AssistantThreadId>,
+            id: &ItemId,
+            text: &str,
+        ) -> TestResult<Arc<Confirm>> {
             Ok(Arc::new(Confirm {
                 home: self.root.path().to_owned(),
                 directory: Arc::clone(&self.directory),
@@ -812,6 +858,7 @@ pub(super) mod fixture {
                 message: Message {
                     id: id.clone(),
                     digest: ContentDigest::of(text.as_bytes()),
+                    thread: thread.cloned(),
                 },
                 notice: Mutex::default(),
             }))
@@ -966,6 +1013,83 @@ mod tests {
         Ok(())
     }
 
+    fn thread(name: &str) -> TestResult<AssistantThreadId> {
+        Ok(AssistantThreadId::parse(name).map_err(|_| "thread")?)
+    }
+
+    #[test]
+    fn a_message_of_another_conversation_neither_confirms_nor_ends_it() -> TestResult {
+        let chat = Chat::new()?;
+        let (holiday, garden) = (thread("holiday")?, thread("garden")?);
+        for (own, others) in [
+            (None, [Some(&holiday), Some(&garden)]),
+            (Some(&holiday), [None, Some(&garden)]),
+        ] {
+            let turn = chat.turn_in(own, &ItemId::new(), "Tell the chat to go on")?;
+            assert!(
+                turn.prepare(steer()?, &preview("Go on"))
+                    .result
+                    .is_success()
+            );
+            let phrase = chat.phrase()?;
+            let (id, acted) = (ItemId::new(), Cell::new(0));
+            for other in others {
+                for text in [phrase.as_str(), "Something else"] {
+                    let turn = chat.turn_in(other, &id, text)?;
+                    assert!(!turn.waits() && confirm(&turn, &acted).is_none());
+                    turn.drop_prepared();
+                    assert_eq!(chat.phrase()?, phrase);
+                }
+            }
+            assert_eq!(acted.get(), 0);
+
+            let done = Some(("Queued".to_owned(), UsedOutcome::Done));
+            assert_eq!(confirm(&*chat.turn_in(own, &id, &phrase)?, &acted), done);
+            // The same message ID elsewhere is another message.
+            for other in others {
+                let turn = chat.turn_in(other, &id, &phrase)?;
+                assert!(!turn.waits() && confirm(&turn, &acted).is_none());
+            }
+            assert_eq!(confirm(&*chat.turn_in(own, &id, &phrase)?, &acted), done);
+            assert_eq!(acted.get(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_only_for_discussion_ends_an_earlier_action() -> TestResult {
+        let chat = Chat::new()?;
+        chat.turn(&ItemId::new(), "Discuss it")?.drop_prepared();
+        let (id, phrase) = prepared(&chat)?;
+        // The turn that prepared it does not end it.
+        chat.turn(&id, "Tell the chat to go on")?.drop_prepared();
+        assert_eq!(chat.phrase()?, phrase);
+        // Not even the right answer is a confirmation here.
+        chat.turn(&ItemId::new(), &phrase)?.drop_prepared();
+        let stored = chat.stored()?;
+        assert!(stored.pending.is_none() && stored.last.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_main_conversation_keeps_its_stored_form() -> TestResult {
+        let chat = Chat::new()?;
+        let (_, phrase) = prepared(&chat)?;
+        let first = serde_json::to_value(chat.stored()?)?;
+        assert!(first["pending"].is_object() && first["pending"].get("thread").is_none());
+        let acted = Cell::new(0);
+        assert!(confirm(&*chat.turn(&ItemId::new(), &phrase)?, &acted).is_some());
+        let second = serde_json::to_value(chat.stored()?)?;
+        assert!(second["last"].is_object() && second["last"].get("thread").is_none());
+
+        let holiday = thread("holiday")?;
+        chat.turn_in(Some(&holiday), &ItemId::new(), "Go on")?
+            .prepare(steer()?, &preview("Go on"));
+        let named = serde_json::to_value(chat.stored()?)?;
+        assert_eq!(named["pending"]["thread"], "holiday");
+        Ok(())
+    }
+
     #[test]
     fn an_expired_or_changed_action_is_not_done() -> TestResult {
         let expire = |prepared: &mut Prepared| {
@@ -1023,6 +1147,7 @@ mod tests {
                 kind: "steer".into(),
                 outcome: UsedOutcome::Unknown,
                 answer: None,
+                thread: None,
             }),
             ..Stored::default()
         })?;

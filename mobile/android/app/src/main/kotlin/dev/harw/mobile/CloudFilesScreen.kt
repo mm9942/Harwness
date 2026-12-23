@@ -560,9 +560,10 @@ private fun CloudFileQuestions(browser: CloudFileBrowser, authorization: Approva
         ) { browser.answer(asked) }
         is CloudQuestion.Again -> {
             val reason = if (asked.reason == CloudFileIssue.Unanswered) "" else "\n\n" + stringResource(asked.reason.message)
+            val name = if (asked.send.act is CloudAct.EmptyTrash) stringResource(R.string.cloud_edit_trash) else asked.batch.name
             CloudConfirm(
                 R.string.cloud_edit_unanswered_title,
-                asked.batch.name + "\n\n" + stringResource(R.string.cloud_edit_unanswered) + reason,
+                name + "\n\n" + stringResource(R.string.cloud_edit_unanswered) + reason,
                 R.string.cloud_edit_check_again, browser::dismissQuestion, dismiss = R.string.cloud_edit_leave_it,
             ) { browser.answer(asked) }
         }
@@ -570,6 +571,12 @@ private fun CloudFileQuestions(browser: CloudFileBrowser, authorization: Approva
             R.string.cloud_edit_restore,
             stringResource(R.string.cloud_edit_restore_as, asked.batch.name, cloudDisplayName(asked.to.substringAfterLast('/'))),
             R.string.cloud_edit_restore, browser::dismissQuestion,
+        ) { browser.answer(asked) }
+        is CloudQuestion.EmptyTrash -> CloudConfirm(
+            R.string.cloud_edit_empty_trash,
+            cloudDisplayName(asked.export.label) + "\n\n" +
+                pluralStringResource(R.plurals.cloud_edit_empty_trash_body, asked.count, asked.count),
+            R.string.cloud_edit_empty_trash, browser::dismissQuestion,
         ) { browser.answer(asked) }
     }
     browser.uploadReview?.let { review ->
@@ -942,6 +949,10 @@ private fun CloudTrashList(browser: CloudFileBrowser, pane: CloudPane.Trash, mod
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Text(cloudDisplayName(pane.export.label), style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(R.string.cloud_edit_trash_about), style = MaterialTheme.typography.bodySmall)
+                if (browser.canEmptyTrash(pane)) TextButton(
+                    onClick = browser::askEmptyTrash, enabled = !browser.busy, modifier = Modifier.align(Alignment.End),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text(stringResource(R.string.cloud_edit_empty_trash)) }
             }
         }
         val entries = pane.entries
