@@ -17,7 +17,8 @@
 //! Ein [`GoalTerm`] ist der lesbare Teil einer [`Constraint`]. Er ist nur eine Angabe:
 //! kein Term startet, blockiert oder beendet etwas, und nichts in diesem Modul wertet
 //! ihn aus. Ein Store hält genau ein Goal, eine Abhängigkeit nennt das andere Goal
-//! deshalb nur mit seiner ID.
+//! deshalb nur mit seiner ID. Ein Entwurf neben dem aktuellen Ziel liegt in einem
+//! eigenen Store.
 //!
 //! # Runtime besitzt Status, Modell schlägt vor
 //! Ein Modell darf ein Goal per [`GoalAction::SetStatus`] vorschlagen, aber nur ein
@@ -301,6 +302,33 @@ pub struct Goal {
 }
 
 impl Goal {
+    /// Baut einen leeren Entwurf für [`GoalAction::Set`].
+    ///
+    /// # Description
+    /// Er nennt nur das Statement: keine Kriterien, keine Rahmenbedingungen, keinen Plan
+    /// und keine Evidenz. `revision` und beide Zeitpunkte gehören dem Store und sind hier
+    /// nur Platzhalter.
+    #[must_use]
+    pub fn draft(id: GoalId, statement: String, tenant: Option<harw_types::TenantId>) -> Self {
+        Self {
+            id,
+            revision: 0,
+            statement,
+            non_goals: Vec::new(),
+            invariants: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            constraints: Vec::new(),
+            open_questions: Vec::new(),
+            status: GoalStatus::Draft,
+            plan_id: None,
+            plan_revision: None,
+            evidence: Vec::new(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+            tenant,
+        }
+    }
+
     /// Gibt die Priorität zurück. `None` heißt: keine gesetzt.
     #[must_use]
     pub fn priority(&self) -> Option<GoalPriority> {
@@ -1261,6 +1289,29 @@ mod tests {
         assert!(json.contains("\"tenant\":\"tenant-a\""), "{json}");
         let back: Goal = serde_json::from_str(&json)?;
         assert_eq!(back.tenant, goal.tenant);
+        Ok(())
+    }
+
+    /// Ein neuer Entwurf ist sofort speicherbar und kann danach aktiv werden.
+    #[test]
+    fn test_goal_draft_can_be_stored_and_become_active() -> TestResult {
+        let draft = Goal::draft(GoalId::new("g-new"), "Buch fertigstellen".to_owned(), None);
+        assert_eq!((draft.status, draft.revision), (GoalStatus::Draft, 0));
+        assert!(!serde_json::to_string(&draft)?.contains("tenant"));
+        let actor = "owner-device:fixture";
+        let set = GoalAction::Set {
+            goal: draft.clone(),
+        };
+        validate_goal_action(None, &set, actor)?;
+        let active = GoalAction::SetStatus {
+            status: GoalStatus::Active,
+            reason: None,
+        };
+        validate_goal_action(Some(&draft), &active, actor)?;
+
+        let tenant = harw_types::TenantId::from_str("tenant-a");
+        let owned = Goal::draft(GoalId::new("g-new"), "Buch".to_owned(), Some(tenant));
+        assert!(serde_json::to_string(&owned)?.contains("\"tenant\":\"tenant-a\""));
         Ok(())
     }
 

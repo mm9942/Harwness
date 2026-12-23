@@ -2,18 +2,23 @@
 //! We retain file descriptors while the stores are in use. The workspace,
 //! store directories, project trust and effective policy are checked again
 //! at delivery and before the durable mutation.
+//! A goal that is not released has its own store beside the released one. It
+//! is opened below the same anchor and is part of no pin.
 
 use std::{
     fs::File,
+    io::ErrorKind,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
 };
 
-use harw_fsutil::{OpenMode, ensure_owned_directory, open_beneath, open_dir_nofollow};
+use harw_fsutil::{
+    OpenMode, ensure_owned_directory, entry_type_at, mkdir_at, open_beneath, open_dir_nofollow,
+};
 use harw_knowledge::workbench::assistant::link::{Standing, Target};
 use harw_plan::{
-    FileGoalStore, FilePlanStore, Goal, GoalStatus, Plan, PlanMeta, PlanNode, PlanNodeStatus,
-    PlanToolConfig,
+    FileGoalStore, FilePlanStore, Goal, GoalAction, GoalStatus, GoalStore as _, Plan, PlanError,
+    PlanMeta, PlanNode, PlanNodeStatus, PlanToolConfig,
 };
 use harw_session_host::HostError;
 use harw_types::{ContentDigest, TenantId};
@@ -38,7 +43,7 @@ pub(in crate::personal_uia_workbench) struct Selection {
     catalog: Option<ContentDigest>,
 }
 
-struct Root {
+pub(super) struct Root {
     directory: File,
     path: PathBuf,
 }
@@ -88,6 +93,11 @@ struct Roots {
     config: PlanToolConfig,
     goal: Option<Root>,
     plan: Option<Root>,
+    /// The opened workspace, for the goals beside the released one. No grant
+    /// pins these three.
+    anchor: File,
+    workspace: PathBuf,
+    goals: PathBuf,
 }
 
 impl Roots {
@@ -153,7 +163,26 @@ impl Roots {
             config,
             goal,
             plan,
+            anchor,
+            workspace: workspace.to_owned(),
+            goals: project_home.goals_dir(),
         })
+    }
+
+    /// The directory of all goals of the project. None if there is none yet.
+    fn goals_directory(&self) -> Result<Option<File>, HostError> {
+        let subpath = self
+            .goals
+            .strip_prefix(&self.workspace)
+            .map_err(|_| invalid())?;
+        match open_beneath(self.anchor.as_fd(), subpath, OpenMode::read_only()) {
+            Ok(directory) => {
+                ensure_owned_directory(&directory).map_err(|_| invalid())?;
+                Ok(Some(directory))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(invalid()),
+        }
     }
 
     fn stores(self) -> Result<Stores, HostError> {
@@ -181,6 +210,35 @@ pub(super) struct Stores {
     pub(super) goals: Option<FileGoalStore>,
     pub(super) plans: Option<FilePlanStore>,
     roots: Roots,
+}
+
+/// One goal store of the project, opened beside the released ones.
+pub(super) struct Seat {
+    pub(super) store: FileGoalStore,
+    pub(super) goal: Goal,
+    /// False after an interrupted write that left a gap in the revisions.
+    pub(super) whole: bool,
+    // The path of the store leads through this descriptor.
+    _root: Root,
+}
+
+pub(super) enum Found {
+    Empty,
+    Held(Box<Seat>),
+    /// Something is there that nobody may guess about.
+    Unclear,
+}
+
+/// The own draft of a device.
+pub(super) enum Own {
+    /// None is open. `revision` is the one that the next draft builds on.
+    Free {
+        revision: u64,
+        /// The last draft became the current goal.
+        activated: bool,
+    },
+    Open(Box<Seat>),
+    Unclear,
 }
 
 #[derive(Clone, Copy)]
@@ -237,8 +295,132 @@ impl Stores {
         }
     }
 
-    fn read<T>(&self, f: impl FnOnce(Records<'_>) -> T) -> Result<T, HostError> {
+    pub(super) fn read<T>(&self, f: impl FnOnce(Records<'_>) -> T) -> Result<T, HostError> {
         self.with_goal(|goal| self.with_plan(|plan| f(Records { goal, plan })))?
+    }
+
+    /// Reads one goal store of the project by its directory name. An error
+    /// means only that nobody can say it now.
+    pub(super) fn seat(&self, name: &str) -> Result<Found, HostError> {
+        let Some(directory) = self.roots.goals_directory()? else {
+            return Ok(Found::Empty);
+        };
+        if entry_type_at(directory.as_fd(), Path::new(name))
+            .map_err(|_| invalid())?
+            .is_none()
+        {
+            return Ok(Found::Empty);
+        }
+        let path = self.roots.goals.join(name);
+        let Ok(root) = Root::open(&self.roots.anchor, &self.roots.workspace, path) else {
+            return Ok(Found::Unclear);
+        };
+        let store = match FileGoalStore::open_existing(&root.path) {
+            Ok(store) => store,
+            Err(PlanError::GoalNotFound) => return Ok(Found::Empty),
+            Err(PlanError::StoreContended) => return Err(invalid()),
+            Err(_) => return Ok(Found::Unclear),
+        };
+        let goal = match store.current() {
+            Ok(goal) => goal,
+            Err(PlanError::GoalNotFound) => return Ok(Found::Empty),
+            Err(_) => return Ok(Found::Unclear),
+        };
+        let whole =
+            match FileGoalStore::with_selected_snapshot(&root.path, goal.id.as_str(), |_| ()) {
+                Ok(()) => true,
+                Err(PlanError::StoreContended) => return Err(invalid()),
+                Err(_) => false,
+            };
+        Ok(Found::Held(Box::new(Seat {
+            store,
+            goal,
+            whole,
+            _root: root,
+        })))
+    }
+
+    /// Opens one goal store for a confirmed write and creates its directory if
+    /// it is missing. The caller keeps the `Root` as long as the store.
+    pub(super) fn provide(&self, name: &str) -> Result<(Root, FileGoalStore), HostError> {
+        let roots = &self.roots;
+        let goals = match roots.goals_directory()? {
+            Some(goals) => goals,
+            None => {
+                let subpath = roots
+                    .goals
+                    .strip_prefix(&roots.workspace)
+                    .map_err(|_| invalid())?;
+                let (Some(parent), Some(entry)) = (subpath.parent(), subpath.file_name()) else {
+                    return Err(invalid());
+                };
+                let parent = open_beneath(roots.anchor.as_fd(), parent, OpenMode::read_only())
+                    .map_err(|_| invalid())?;
+                if mkdir_at(parent.as_fd(), Path::new(entry), 0o700).map_err(|_| invalid())? {
+                    parent.sync_all()?;
+                }
+                roots.goals_directory()?.ok_or_else(invalid)?
+            }
+        };
+        if mkdir_at(goals.as_fd(), Path::new(name), 0o700).map_err(|_| invalid())? {
+            goals.sync_all()?;
+        }
+        let root = Root::open(&roots.anchor, &roots.workspace, roots.goals.join(name))?;
+        let store = FileGoalStore::new(&root.path).map_err(|_| invalid())?;
+        Ok((root, store))
+    }
+
+    /// Where the own draft in the store `name` stands. `current` is the
+    /// released current goal. Without one this reads only whether the draft is
+    /// or was the current goal of the project.
+    pub(super) fn own(
+        &self,
+        name: &str,
+        tenant: &TenantId,
+        current: Option<&Goal>,
+    ) -> Result<Own, HostError> {
+        let seat = match self.seat(name)? {
+            Found::Empty => {
+                return Ok(Own::Free {
+                    revision: 0,
+                    activated: false,
+                });
+            }
+            Found::Unclear => return Ok(Own::Unclear),
+            Found::Held(seat) => seat,
+        };
+        if !seat.whole || seat.goal.tenant.as_ref() != Some(tenant) {
+            return Ok(Own::Unclear);
+        }
+        // After a crash between the publication and the closing step the draft
+        // still says that it is one, but the current goal has its ID.
+        let mut activated = seat.goal.status != GoalStatus::Draft
+            || current.is_some_and(|goal| goal.id == seat.goal.id);
+        if !activated && let Found::Held(other) = self.seat(crate::DEFAULT_GOAL_SPACE)? {
+            // Once another goal follows, only the history names the draft.
+            let events = other.store.history(None).map_err(|_| invalid())?;
+            let published = events
+                .iter()
+                .filter(|event| {
+                    matches!(&event.action, GoalAction::Set { goal } if goal.id == seat.goal.id)
+                })
+                .map(|event| event.revision)
+                .max();
+            activated = other.goal.id == seat.goal.id
+                || published.is_some_and(|revision| revision <= other.goal.revision);
+            // This publication stopped before its snapshot.
+            if !activated && published.is_some() {
+                return Ok(Own::Unclear);
+            }
+        }
+        Ok(if activated {
+            Own::Free {
+                revision: seat.goal.revision,
+                activated,
+            }
+        } else {
+            Own::Open(seat)
+        })
     }
 }
 
@@ -422,22 +604,24 @@ impl Selection {
         })?
     }
 
-    /// The present plan of a project, as an approved review captures it.
+    /// The present plan of a project, and its goal if asked, as an approved
+    /// review captures it.
     #[cfg(test)]
     pub(super) fn fixture(
         home: &Path,
         profile: &str,
         workspace: &Path,
         tenant: &TenantId,
+        goal: bool,
     ) -> Result<Self, HostError> {
-        let roots = Roots::open(home, profile, workspace, false, true)?;
+        let roots = Roots::open(home, profile, workspace, goal, true)?;
         let context = roots.context;
         let stores = roots.stores()?;
         stores.read(|records| {
             Ok(Self {
                 workspace: workspace.to_owned(),
                 context,
-                goal: None,
+                goal: goal_pin(records.goal, tenant)?,
                 plan: plan_pin(records.plan, tenant)?,
                 catalog: stores.catalog_generation()?,
             })
@@ -541,6 +725,24 @@ impl Selection {
             })
         })
     }
+
+    /// The own draft goal of a device, for the preview on this machine only.
+    pub(super) fn own_draft(&self, owner: &Owner<'_>, name: &str) -> Result<Value, HostError> {
+        let stores = self.stores(owner.home, owner.target.profile_name())?;
+        let tenant = &owner.record.instance.scope.tenant;
+        self.inspect(&stores, tenant, |records| {
+            Ok(match stores.own(name, tenant, records.goal)? {
+                Own::Free { activated, .. } => json!({
+                    "state":if activated { "activated" } else { "empty" },"folder":name,
+                }),
+                Own::Unclear => json!({"state":"unclear","folder":name}),
+                Own::Open(seat) => json!({
+                    "state":"open","folder":name,"revision":seat.goal.revision,
+                    "statement":view::display(&seat.goal.statement).0,
+                }),
+            })
+        })?
+    }
 }
 
 #[cfg(test)]
@@ -578,7 +780,8 @@ mod tests {
             plans.set_approval(&id, PlanApproval::Proposed, "human:fixture")?;
             harw_home::trust::trust_project(&world.home, folder)?;
         }
-        let select = |folder: &Path| Selection::fixture(&world.home, "default", folder, &tenant);
+        let select =
+            |folder: &Path| Selection::fixture(&world.home, "default", folder, &tenant, false);
         for damaged in [false, true] {
             if damaged {
                 world.damage_registry()?;

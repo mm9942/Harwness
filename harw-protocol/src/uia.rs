@@ -75,9 +75,9 @@ mod planning;
 pub use planning::{
     ASSISTANT_GOAL_CRITERIA, ASSISTANT_GOAL_DEPENDENCIES, ASSISTANT_PLANNING_PAGE,
     ASSISTANT_PLANNING_REVIEW_SECS, ASSISTANT_PLANNING_TEXT_BYTES, AssistantGoalDetails,
-    AssistantGoalPriority, AssistantGoalRow, AssistantPlanRow, AssistantPlanningAction,
-    AssistantPlanningChange, AssistantPlanningReply, AssistantPlanningRequest,
-    AssistantPlanningResult, AssistantTaskRow,
+    AssistantGoalDraftState, AssistantGoalPriority, AssistantGoalRow, AssistantPlanRow,
+    AssistantPlanningAction, AssistantPlanningChange, AssistantPlanningReply,
+    AssistantPlanningRequest, AssistantPlanningResult, AssistantTaskRow,
 };
 mod project;
 pub use project::{
@@ -383,9 +383,9 @@ pub use watches::{
     AssistantWatchDecisionsChange, AssistantWatchDecisionsResult, AssistantWatchDecisionsStatus,
     AssistantWatchDecisionsSwitch, AssistantWatchDecisionsTerms, AssistantWatchDecisionsWait,
     AssistantWatchEvent, AssistantWatchField, AssistantWatchFreshness, AssistantWatchGap,
-    AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRow, AssistantWatchSource,
-    AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply, AssistantWatchesRequest,
-    AssistantWatchesResult,
+    AssistantWatchGapReason, AssistantWatchPredicate, AssistantWatchRefusal, AssistantWatchRow,
+    AssistantWatchSource, AssistantWatchStatus, AssistantWatchesAction, AssistantWatchesReply,
+    AssistantWatchesRequest, AssistantWatchesResult,
 };
 mod work_control;
 pub use work_control::{

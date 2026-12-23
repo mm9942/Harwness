@@ -22,6 +22,9 @@ use super::{
 
 pub(super) use selection::Selection;
 
+/// What `--new-plans` includes since goals belong to it.
+const GOALS_NOTE: &str = "--new-plans umfasst jetzt auch Ziele: Das Gerät darf einen eigenen Zielentwurf anlegen, bearbeiten und nach zweiter Bestätigung zum aktuellen Ziel machen. Ohne --goal geht das Letzte nur, solange das Projekt kein aktuelles Ziel hat. Nichts davon startet Arbeit. Eine frühere Freigabe mit --new-plans galt nur für Pläne und muss dafür neu bestätigt werden.";
+
 #[derive(Debug, clap::Args)]
 pub(super) struct Args {
     /// Ohne Auswahl nur die derzeitige Gerätefreigabe anzeigen.
@@ -36,7 +39,7 @@ pub(super) struct Args {
     /// Aktiven Plan und Aufgabentexte dieses Mandanten freigeben.
     #[arg(long)]
     plan: bool,
-    /// Bestätigte Vorschläge aus dem Gespräch dürfen neue, nur vorgeschlagene Pläne anlegen. Braucht --plan und --access edit.
+    /// Bestätigte Vorschläge aus dem Gespräch dürfen neue, nur vorgeschlagene Pläne anlegen. Umfasst auch Ziele: Das Gerät darf einen eigenen Zielentwurf anlegen und nach zweiter Bestätigung zum aktuellen Ziel machen. Braucht --plan und --access edit.
     #[arg(long)]
     new_plans: bool,
     /// Bestätigt die Vorschau einschließlich Projekt und aller Revisionen.
@@ -53,6 +56,10 @@ pub(super) struct Grant {
     /// Whether a confirmed proposal may create a new plan in this project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) new_plans: bool,
+    /// Whether the device may create one draft goal and make it the current
+    /// one. An older release with new plans did not include this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) new_goals: bool,
     pub(super) config_revision: NonZeroU64,
     pub(super) epoch: NonZeroU64,
     pub(super) selection: Selection,
@@ -77,6 +84,7 @@ pub(super) fn valid(grants: &[Grant], enrolled: &[Binding], revision: u64) -> bo
                     .any(|other| other.binding.device == grant.binding.device)
                 && grant.key != [0; 32]
                 && grant.selection.valid()
+                && (!grant.new_goals || (grant.writable && grant.new_plans))
         })
 }
 
@@ -98,6 +106,7 @@ pub(super) fn manage(
             Access::Read
         }
     });
+    let confirm_again = previous.is_some_and(|row| row.new_plans && !row.new_goals);
     let selecting = args.goal || args.plan;
     if selecting != matches!(args.access, Some(Access::Read | Access::Edit))
         || (args.workspace.is_some() && !selecting)
@@ -117,6 +126,7 @@ pub(super) fn manage(
                 row.config_revision == owner.record.config_revision && row.epoch == owner.epoch
                     && row.selection.live(owner.home, owner.target.profile_name(), &owner.record.instance.scope.tenant)
             }),
+            "confirm_again_for_goals":confirm_again,
         }));
     };
     let selection = if selecting {
@@ -129,8 +139,15 @@ pub(super) fn manage(
         None
     };
     let revision = NonZeroU64::new(session.next_revision()?).ok_or(HostError::Revoked)?;
+    // A preview of an older version showed less than this switch now allows,
+    // so its confirmation must not fit.
+    let domain = if args.new_plans {
+        "harw.personal-uia.planning.grant/v2"
+    } else {
+        "harw.personal-uia.planning.grant/v1"
+    };
     let token = digest(&(
-        "harw.personal-uia.planning.grant/v1",
+        domain,
         binding,
         owner.record,
         owner.epoch,
@@ -145,15 +162,26 @@ pub(super) fn manage(
             .as_ref()
             .map(|selected| selected.preview(owner))
             .transpose()?;
-        return Ok(json!({
+        let mut answer = json!({
             "state":"preview","confirmation":token, "device":binding.device,
             "current":prior,"access":next, "expires_at":owner.grant.expires_at,
             "project":preview, "only_reviewed_revisions":true,
             "allow_edit_draft_goal_or_unassigned_proposed_draft_task":next==Access::Edit,
             "allow_block_active_goal_or_unassigned_ready_or_draft_task":next==Access::Edit,
             "allow_create_proposed_plan":args.new_plans,
+            "allow_create_and_edit_own_draft_goal":args.new_plans,
+            "allow_make_own_draft_the_current_goal":args.new_plans,
+            "confirm_again_for_goals":confirm_again,
             "allow_start_or_approve":false, "model_access":false
-        }));
+        });
+        if args.new_plans
+            && let Some(selected) = &selection
+        {
+            let name = change::draft_name(&owner.record.instance, &binding.device)?;
+            answer["own_draft"] = selected.own_draft(owner, &name)?;
+            answer["note"] = json!(GOALS_NOTE);
+        }
+        return Ok(answer);
     }
     session
         .state
@@ -167,6 +195,7 @@ pub(super) fn manage(
             revision,
             writable: next == Access::Edit,
             new_plans: args.new_plans,
+            new_goals: args.new_plans,
             config_revision: owner.record.config_revision,
             epoch: owner.epoch,
             selection: selected.clone(),

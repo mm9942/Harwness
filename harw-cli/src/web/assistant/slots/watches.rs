@@ -332,7 +332,7 @@ async fn visit(session: &mut Session, home: &Path, operation: Value) -> Result<V
         Outcome::Removed { .. } => Ok(status("removed")),
         Outcome::LimitReached => Ok(status("limit_reached")),
         Outcome::Conflict => Ok(status("conflict")),
-        Outcome::Protected => Ok(status("protected")),
+        Outcome::Protected { .. } => Ok(status("protected")),
         Outcome::Decisions { result } => match &**result {
             Decided::Review {
                 review,

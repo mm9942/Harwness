@@ -299,6 +299,16 @@ nothing starts it, and the active plan stays active. A new plan changes the list
 of plans that the planning release covers, so run the `planning` command again
 afterwards to view or edit the project from the device.
 
+The same switch includes goals. The device can create one draft goal of its own
+with success criteria, priority, due date and dependencies, edit it, and make it
+the current goal in a second confirmed step that shows which goal it replaces.
+None of this starts work, and an active goal stays read-only for the device. Add
+`--goal` to let the draft replace the current goal. Without it, the step works
+only while the project has no current goal. A release that was given with
+`--new-plans` before goals belonged to it covers only plans and must be confirmed
+again. The preview shows this as `confirm_again_for_goals`. After a draft became
+the current goal, a release with `--goal` must be confirmed again.
+
 `remind`, `research` and `edit` take `--time-zone ZONE` and one `--timing` value:
 
 | Timing | Use |

@@ -9,11 +9,13 @@ use zeroize::Zeroizing;
 
 fn target_scope(action: &Plan) -> Scope<'_> {
     match action {
-        Plan::Inspect { .. } | Plan::InspectAll { .. } => Scope::Planning,
+        Plan::Inspect { .. } | Plan::InspectAll { .. } | Plan::InspectDraft {} => Scope::Planning,
         Plan::Preview { change } => match change {
             Change::EditGoal { id, expected, .. }
             | Change::EditGoalDetails { id, expected, .. }
             | Change::BlockGoal { id, expected } => Scope::Goal(id, *expected),
+            Change::CreateGoal { .. } => Scope::Planning,
+            Change::ActivateGoal { id, revision, .. } => Scope::Goal(id, *revision),
             Change::EditTask { id, expected, .. } | Change::BlockTask { id, expected } => {
                 Scope::Task(id, *expected)
             }
@@ -53,7 +55,8 @@ impl Chat {
             .await?;
         reply.validate_for(&request).map_err(|_| failure)?;
         let expires = match reply.result {
-            Outcome::Review { review_until, .. } => review_until.min(reply.expires_at),
+            Outcome::Review { review_until, .. }
+            | Outcome::ReviewActivation { review_until, .. } => review_until.min(reply.expires_at),
             _ => reply.expires_at,
         };
         let review = self
@@ -240,6 +243,21 @@ impl Chat {
                         );
                         lines.join("\n")
                     }
+                    Change::CreateGoal {
+                        statement,
+                        priority,
+                        due_at,
+                        criteria,
+                        depends_on,
+                        ..
+                    } => format!(
+                        "{key}\n{statement}\n{}",
+                        json!({
+                            "priority": priority, "due_at": due_at,
+                            "criteria": criteria, "depends_on": depends_on,
+                        })
+                    ),
+                    Change::ActivateGoal { .. } => return Err(CHANGED.into()),
                     Change::EditTask {
                         id,
                         expected,
@@ -279,6 +297,9 @@ impl Chat {
                 "{} · v{revision}",
                 self.label("personal.review_done", "Change saved")
             )),
+            Outcome::Draft { .. } | Outcome::ReviewActivation { .. } => {
+                return Err(CHANGED.into());
+            }
             Outcome::Protected => report.view.rows.push(
                 self.label(
                     "personal.review_denied",

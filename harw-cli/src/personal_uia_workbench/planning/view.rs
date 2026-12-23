@@ -5,8 +5,9 @@
 use super::{Grant, selection::Records};
 use harw_memory::facts::redact;
 use harw_plan::{
-    Criterion, Goal, GoalId, GoalPatch, GoalStatus, Plan, PlanApproval, PlanMeta, PlanNode,
-    PlanNodeStatus, VerificationStep, goal::GoalPriority,
+    Criterion, Goal, GoalAction, GoalId, GoalPatch, GoalStatus, Plan, PlanApproval, PlanMeta,
+    PlanNode, PlanNodeStatus, VerificationStep,
+    goal::{GoalPriority, apply_goal_action},
 };
 use harw_plan_bridge::offset_from_timestamp;
 use harw_protocol::uia::{
@@ -15,6 +16,7 @@ use harw_protocol::uia::{
     AssistantGoalPriority, AssistantGoalRow, AssistantPlanRow, AssistantPlanningChange as Change,
     AssistantPlanningResult as Reply, AssistantTaskRow,
 };
+use harw_types::TenantId;
 use jiff::Timestamp;
 
 pub(super) fn display(value: &str) -> (String, bool) {
@@ -85,6 +87,14 @@ impl Grant {
             can_edit: editable && row.status == GoalStatus::Draft,
             can_block: editable && row.status == GoalStatus::Active,
             details: None,
+        }
+    }
+
+    /// For a client that can read the details.
+    pub(super) fn full_row(&self, goal: &Goal) -> AssistantGoalRow {
+        AssistantGoalRow {
+            details: Some(Box::new(self.goal_details(goal))),
+            ..self.goal_row(goal)
         }
     }
 
@@ -202,6 +212,42 @@ impl Grant {
             .then_some(patch)
     }
 
+    /// The draft of a `create_goal` change. None means protected.
+    pub(super) fn new_goal(&self, id: GoalId, tenant: &TenantId, change: &Change) -> Option<Goal> {
+        let Change::CreateGoal {
+            statement,
+            priority,
+            due_at,
+            criteria,
+            depends_on,
+            ..
+        } = change
+        else {
+            return None;
+        };
+        if !clear(statement) {
+            return None;
+        }
+        let mut goal = Goal::draft(id, statement.clone(), Some(tenant.clone()));
+        if priority.is_none() && due_at.is_none() && criteria.is_empty() && depends_on.is_empty() {
+            return Some(goal);
+        }
+        // The other parts follow the rules of an edit of this draft.
+        let parts = Change::EditGoalDetails {
+            id: String::new(),
+            expected: 0,
+            statement: None,
+            priority: *priority,
+            due_at: *due_at,
+            criteria: Some(criteria.clone()),
+            depends_on: Some(depends_on.clone()),
+        };
+        let patch = self.goal_patch(&goal, &parts)?;
+        let now = goal.created_at;
+        apply_goal_action(&mut goal, &GoalAction::Refine { patch }, now);
+        Some(goal)
+    }
+
     pub(super) fn task_row(&self, plan: &Plan, meta: PlanMeta, row: &PlanNode) -> AssistantTaskRow {
         let (objective, complete) = display(&row.objective);
         let editable = complete
@@ -232,9 +278,12 @@ impl Grant {
     /// `all` is whether the client asked for the details of the goal. Another
     /// client cannot read them.
     pub(super) fn view(&self, records: Records<'_>, offset: u16, all: bool) -> Reply {
-        let goal = records.goal.map(|row| AssistantGoalRow {
-            details: all.then(|| Box::new(self.goal_details(row))),
-            ..self.goal_row(row)
+        let goal = records.goal.map(|row| {
+            if all {
+                self.full_row(row)
+            } else {
+                self.goal_row(row)
+            }
         });
         let plan = records.plan.map(|(row, _)| AssistantPlanRow {
             id: self.alias("plan", row.id.as_str()),
@@ -298,6 +347,7 @@ mod tests {
             revision: NonZeroU64::MIN,
             writable,
             new_plans: false,
+            new_goals: false,
             config_revision: NonZeroU64::MIN,
             epoch: NonZeroU64::MIN,
             selection: serde_json::from_value(json!({
@@ -533,6 +583,57 @@ mod tests {
             assert!(grant.goal_patch(&goal, &wrong).is_none(), "{field} {value}");
         }
         assert!(grant.goal_patch(&goal, &change(|_| ())?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_goal_is_a_plain_draft_of_the_reviewed_parts() -> TestResult {
+        let (grant, tenant) = (grant(true)?, TenantId::try_from_str("fixture")?);
+        let create = |edit: fn(&mut serde_json::Value)| -> TestResult<Option<Goal>> {
+            let mut value =
+                json!({"kind": "create_goal", "expected": 0, "statement": "Plant a garden"});
+            edit(&mut value);
+            let change: Change = serde_json::from_value(value)?;
+            Ok(grant.new_goal(GoalId::new("g-new"), &tenant, &change))
+        };
+        let plain = create(|_| ())?.ok_or("goal")?;
+        assert_eq!((plain.status, plain.revision), (GoalStatus::Draft, 0));
+        assert_eq!(plain.tenant.as_ref(), Some(&tenant));
+        assert!(plain.constraints.is_empty() && plain.acceptance_criteria.is_empty());
+
+        let whole = create(|value| {
+            value["priority"] = json!("high");
+            value["due_at"] = json!("2030-01-01T00:00:00Z");
+            value["criteria"] = json!(["Two beds", "One tree"]);
+            value["depends_on"] = json!(["g-other"]);
+        })?
+        .ok_or("goal")?;
+        assert_eq!(whole.statement, "Plant a garden");
+        assert_eq!(whole.priority(), Some(GoalPriority::High));
+        let due_at = offset_from_timestamp("2030-01-01T00:00:00Z".parse()?);
+        assert_eq!(whole.due_at(), Some(due_at));
+        assert!(whole.depends_on().map(GoalId::as_str).eq(["g-other"]));
+        assert!(matches!(
+            whole.acceptance_criteria[1].verification.as_slice(),
+            [VerificationStep::Manual { note }] if note == "One tree"
+        ));
+
+        let refused: [fn(&mut serde_json::Value); 4] = [
+            |value| value["statement"] = json!(SECRET),
+            |value| value["criteria"] = json!([SECRET]),
+            |value| value["depends_on"] = json!(["g-new"]),
+            |value| value["due_at"] = json!("-000005-01-01T00:00:00Z"),
+        ];
+        for edit in refused {
+            assert!(create(edit)?.is_none());
+        }
+        // An edit is no creation.
+        let edit = change(|_| ())?;
+        assert!(
+            grant
+                .new_goal(GoalId::new("g-new"), &tenant, &edit)
+                .is_none()
+        );
         Ok(())
     }
 }

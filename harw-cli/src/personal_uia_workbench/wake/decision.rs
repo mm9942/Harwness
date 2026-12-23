@@ -605,6 +605,7 @@ struct Places<'a> {
     hosted: RecordStore,
     tenant: &'a TenantId,
     canonical: &'a SessionId,
+    coordinator: &'a harw_types::NodeId,
 }
 
 impl<'a> Places<'a> {
@@ -616,6 +617,7 @@ impl<'a> Places<'a> {
             hosted: RecordStore::new(&owner.target.remote_dir().join("host")),
             tenant: &owner.target.member().tenant,
             canonical: &owner.record.canonical_session,
+            coordinator: &owner.record.coordinator_node,
         })
     }
 
@@ -669,6 +671,14 @@ impl<'a> Places<'a> {
     }
 
     fn admits(&self, source: &AssistantWatchSource) -> bool {
+        // The memory of a project on another server cannot be verified here.
+        if matches!(
+            source,
+            AssistantWatchSource::Session { .. } | AssistantWatchSource::Project { .. }
+        ) && source.node().is_some_and(|node| node != self.coordinator)
+        {
+            return false;
+        }
         match source {
             AssistantWatchSource::Session { session, .. } => self.session(session),
             AssistantWatchSource::Project { project, .. } => self.project(project),

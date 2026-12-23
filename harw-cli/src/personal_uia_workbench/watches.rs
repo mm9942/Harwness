@@ -9,6 +9,10 @@
 //! inbox afterwards. Its entry is the receipt, so a restart in between finds
 //! it and enters nothing twice.
 //!
+//! [`remote`] reads a source on another server of the owner. It gives the last
+//! answer with the time of that answer, so the same one never counts twice.
+//! Without an answer nothing is applied.
+//!
 //! The `watches` enrollment of a device decides about creating and removing.
 //! It carries no other right. Watches of the local command only need the
 //! notebook of their device and its right to observe activity. The same
@@ -43,10 +47,10 @@ use harw_protocol::{
         ASSISTANT_DOMAIN_REVIEW_SECS, AssistantCapability, AssistantInstanceRef,
         AssistantNoticeKind, AssistantNoticeSource, AssistantWatchChange as Change,
         AssistantWatchEvent, AssistantWatchField, AssistantWatchGap, AssistantWatchGapReason,
-        AssistantWatchPredicate, AssistantWatchRow, AssistantWatchSource, AssistantWatchStatus,
-        AssistantWatchesAction as Action, AssistantWatchesReply, AssistantWatchesRequest,
-        AssistantWatchesResult as Reply, AssistantWorkGap, AssistantWorkRow, AssistantWorkState,
-        AssistantWorkWaiting, CoordinatorRef, DefinitionRef,
+        AssistantWatchPredicate, AssistantWatchRefusal, AssistantWatchRow, AssistantWatchSource,
+        AssistantWatchStatus, AssistantWatchesAction as Action, AssistantWatchesReply,
+        AssistantWatchesRequest, AssistantWatchesResult as Reply, AssistantWorkGap,
+        AssistantWorkRow, AssistantWorkState, AssistantWorkWaiting, CoordinatorRef, DefinitionRef,
     },
 };
 use harw_session_host::{
@@ -86,6 +90,8 @@ use crate::{
     personal_uia_provision::{STORE, open_private},
     session_serve_remote::personal_uia::load_profile,
 };
+
+mod remote;
 
 /// The definition of a watch never changes. A removal answers the next one.
 pub(super) const REVISION: u64 = 1;
@@ -151,7 +157,8 @@ pub(super) fn valid(state: &State, revision: u64) -> bool {
         })
 }
 
-/// Only this coordinator is served, also if it is named explicitly.
+/// Whether the source is read here, also if this coordinator is named
+/// explicitly. The others are left to [`remote`].
 fn here(source: &AssistantWatchSource, record: &PersonalUiaRecord) -> bool {
     use AssistantWatchSource as S;
     match source {
@@ -170,6 +177,10 @@ fn here(source: &AssistantWatchSource, record: &PersonalUiaRecord) -> bool {
 pub(super) struct Sighting {
     observation: Observation,
     label: Option<String>,
+    /// When another server gave this answer. None if it was read here.
+    at: Option<Timestamp>,
+    /// Why a source on another server cannot be watched.
+    refusal: Option<AssistantWatchRefusal>,
 }
 
 impl Sighting {
@@ -177,12 +188,36 @@ impl Sighting {
         Self {
             observation,
             label: None,
+            at: None,
+            refusal: None,
+        }
+    }
+
+    /// None as long as another server has not answered.
+    fn elsewhere(look: remote::Look) -> Option<Self> {
+        match look {
+            remote::Look::Seen(answer) => Some(Self {
+                label: answer.label,
+                at: Some(answer.at),
+                ..Self::plain(answer.observation)
+            }),
+            remote::Look::Asking => None,
+            remote::Look::Refused(refusal) => Some(Self {
+                refusal: Some(refusal),
+                ..Self::plain(match refusal {
+                    AssistantWatchRefusal::NotReachable => Observation::Unavailable,
+                    _ => Observation::Lost,
+                })
+            }),
         }
     }
 
     /// A new watch needs proof that its source exists. Only the approvals may
-    /// be empty.
+    /// be empty, and a server may be off.
     fn proves(&self, source: &AssistantWatchSource) -> bool {
+        if matches!(source, AssistantWatchSource::Node { .. }) {
+            return self.refusal.is_none() && self.observation != Observation::Lost;
+        }
         match &self.observation {
             Observation::Readings(rows) => {
                 !rows.is_empty() || matches!(source, AssistantWatchSource::Approvals)
@@ -299,8 +334,8 @@ impl Work {
     }
 }
 
-/// Everything one pass or one visit may look at, read at most once. Never use
-/// it while the notebook is open.
+/// Everything one pass or one visit may look at, read at most once. Never read
+/// a source of this coordinator while the notebook is open.
 struct Sight<'a> {
     source: &'a Source,
     record: &'a PersonalUiaRecord,
@@ -317,14 +352,28 @@ struct Sight<'a> {
 }
 
 impl Sight<'_> {
-    /// An error only delays the caller. It says nothing about the source.
-    fn read(&self, source: &AssistantWatchSource) -> Result<Sighting, HostError> {
+    /// An error only delays the caller. It says nothing about the source, and
+    /// neither does None, which means that another server is still asked.
+    fn read(
+        &self,
+        source: &AssistantWatchSource,
+        ask: remote::Ask,
+    ) -> Result<Option<Sighting>, HostError> {
         use AssistantWatchSource as S;
         if !(self.attached)() {
             return Err(HostError::Revoked);
         }
-        if !self.observe || !here(source, self.record) {
-            return Ok(Sighting::plain(Observation::Lost));
+        if !self.observe {
+            return Ok(Some(Sighting::plain(Observation::Lost)));
+        }
+        if !here(source, self.record) {
+            return Ok(Sighting::elsewhere(remote::look(
+                &self.source.home,
+                &self.record.instance.scope,
+                &self.record.coordinator_node,
+                source,
+                ask,
+            )));
         }
         match source {
             S::Session { session, .. } => Ok(self.session(session)),
@@ -333,8 +382,10 @@ impl Sight<'_> {
             S::Goal { goal, .. } => self.goal(goal),
             S::Work { work } => self.work_row(|item| item.row.work == *work),
             S::Approvals => self.approvals(),
+            // Never read here, see above.
             S::Node { .. } => Ok(Sighting::plain(Observation::Lost)),
         }
+        .map(Some)
     }
 
     fn sessions(&self) -> RecordStore {
@@ -393,8 +444,8 @@ impl Sight<'_> {
             return Sighting::plain(observation);
         }
         Sighting {
-            observation: Observation::Readings(vec![session_reading(&row)]),
             label: shown(row.title.as_deref()),
+            ..Sighting::plain(Observation::Readings(vec![session_reading(&row)]))
         }
     }
 
@@ -466,9 +517,9 @@ impl Sight<'_> {
             .and_then(|name| name.to_str());
         Sighting {
             label: shown(name),
-            observation: Observation::Readings(
+            ..Sighting::plain(Observation::Readings(
                 own.iter().map(|folder| folder.reading.clone()).collect(),
-            ),
+            ))
         }
     }
 
@@ -527,8 +578,8 @@ impl Sight<'_> {
 
     fn found(&self, item: &WorkItem) -> Result<Sighting, HostError> {
         Ok(Sighting {
-            observation: Observation::Readings(vec![self.item(item)?]),
             label: shown(item.row.title.as_deref()),
+            ..Sighting::plain(Observation::Readings(vec![self.item(item)?]))
         })
     }
 
@@ -843,12 +894,13 @@ impl Driver<'_> {
         };
         let mut seen = Vec::with_capacity(due.watches.len());
         for watch in &due.watches {
-            let observation = if watch.reads(verified(due.scope, watch), started) {
-                Some(sight.read(&watch.source)?.observation)
+            let sighting = if watch.reads(verified(due.scope, watch), started) {
+                sight.read(&watch.source, remote::Ask::Pass)?
             } else {
                 None
             };
-            seen.push((watch, observation));
+            let observed = sighting.map(|seen| (seen.observation, seen.at.unwrap_or(started)));
+            seen.push((watch, observed));
         }
         let language = crate::onboarding::setup_language(home).unwrap_or(UiLanguage::English);
         authorized_owner(home, target, Some(mount), |owner| {
@@ -890,11 +942,12 @@ impl Driver<'_> {
 }
 
 /// Apply the readings to the watches which are still the same. The first value
-/// tells whether they have to be stored, the second holds the new ones.
+/// tells whether they have to be stored, the second holds the new ones. Each
+/// reading counts for its own time.
 fn advance(
     state: &mut State,
     scope: ContentDigest,
-    seen: Vec<(&Watch, Option<Observation>)>,
+    seen: Vec<(&Watch, Option<(Observation, Timestamp)>)>,
     now: Timestamp,
 ) -> (bool, Vec<Watch>) {
     let mut changed = false;
@@ -905,10 +958,14 @@ fn advance(
         };
         let mut next = stored.clone();
         next.last_verified_at = verified(scope, stored);
-        match observation {
-            Some(observation) => next = step(next, observation, now).0,
-            None => next.status = next.status_at(now),
+        // An answer from before the last reading says nothing new.
+        let fresh = observation.filter(|(_, at)| {
+            *at == now || next.last_verified_at.is_none_or(|verified| *at >= verified)
+        });
+        if let Some((observation, at)) = fresh {
+            next = step(next, observation, at).0;
         }
+        next.status = next.status_at(now);
         let old = stored.last_verified_at;
         changed |= !next.unchanged_since(stored)
             || next
@@ -930,6 +987,7 @@ impl Source {
         catalog: &PersonalUiaCatalog,
         instances: &[AssistantInstanceRef],
     ) -> Result<(), HostError> {
+        remote::sweep();
         let remote = open_private(remote_dir)?;
         let roster = load_profile(&remote)?;
         let root = open_private(&remote_dir.join(STORE))?;
@@ -1239,32 +1297,42 @@ impl AssistantWatchesProvider for Watches {
             })?;
         let created = match &request.action {
             Action::Preview { change } | Action::Apply { change, .. } => match change {
-                Change::Create { source, .. } => Some(source),
+                Change::Create { id, source, .. } => Some((id, source)),
                 Change::Remove { .. } => None,
             },
             Action::Page { .. } | Action::Decisions { .. } => None,
         };
-        let seen = match created {
-            Some(wanted) => {
-                source.current()?;
-                let sight = Sight {
-                    source,
-                    record,
-                    member,
-                    grant_revision: revision,
-                    grant_expires_at: expires_at,
-                    observe: true,
-                    instance_dir: &mounted.directory,
-                    jobs: &self.jobs,
-                    attached,
-                    work: OnceCell::new(),
-                    folders: OnceCell::new(),
-                };
-                Some(sight.read(wanted)?)
-            }
-            None => None,
+        let sight = Sight {
+            source,
+            record,
+            member,
+            grant_revision: revision,
+            grant_expires_at: expires_at,
+            observe: true,
+            instance_dir: &mounted.directory,
+            jobs: &self.jobs,
+            attached,
+            work: OnceCell::new(),
+            folders: OnceCell::new(),
         };
+        let mut seen = None;
+        if let Some((_, wanted)) = created.filter(|(_, wanted)| here(wanted, record)) {
+            source.current()?;
+            seen = sight.read(wanted, remote::Ask::Create)?;
+        }
         let opened = source.open(record, member, revision, expires_at)?;
+        if let Some((id, wanted)) = created.filter(|(_, wanted)| !here(wanted, record)) {
+            // Another server is asked only for a device with the right for
+            // watches, and never about an ID which is taken.
+            let state = &opened.session.state;
+            released(state, &opened.binding, record.config_revision)?;
+            if !state.watches.iter().any(|watch| watch.id.as_str() == id) {
+                seen = sight.read(wanted, remote::Ask::Create)?;
+                if seen.is_none() {
+                    return Err(HostError::Busy("The other server is being asked".into()));
+                }
+            }
+        }
         let seat = wake::Seat {
             home: &source.home,
             remote: &source.remote,
@@ -1571,7 +1639,10 @@ fn decide(
     ) {
         Ok(staged) => staged,
         Err(Refusal::Conflict) => return Ok(answer(Reply::Conflict)),
-        Err(Refusal::Protected) => return Ok(answer(Reply::Protected)),
+        Err(Refusal::Protected) => {
+            let reason = seen.and_then(|seen| seen.refusal);
+            return Ok(answer(Reply::Protected { reason }));
+        }
         Err(Refusal::Limit) => return Ok(answer(Reply::LimitReached)),
     };
     let latest = now
@@ -1865,7 +1936,7 @@ pub(super) fn look(
         work: OnceCell::new(),
         folders: OnceCell::new(),
     };
-    sight.read(&wanted).map(Some)
+    sight.read(&wanted, remote::Ask::Create)
 }
 
 /// Bound to the reviewed change and the watch it meets. The notebook revision
@@ -2218,8 +2289,8 @@ mod tests {
             shared: None,
         };
         Sighting {
-            observation: Observation::Readings(vec![reading; rows]),
             label: Some("Nightly build".into()),
+            ..Sighting::plain(Observation::Readings(vec![reading; rows]))
         }
     }
 
@@ -2604,7 +2675,7 @@ mod tests {
             let before = state.watches.clone();
             let seen = before
                 .iter()
-                .map(|watch| (watch, Some(reading())))
+                .map(|watch| (watch, Some((reading(), now))))
                 .collect();
             let (changed, moved) = advance(&mut state, fixture.scope, seen, now);
             for watch in &moved {
@@ -2678,6 +2749,194 @@ mod tests {
             node: "issuer".try_into()?,
         };
         assert!(!here(&node, &record));
+        Ok(())
+    }
+
+    fn elsewhere(session: &str) -> TestResult<AssistantWatchSource> {
+        Ok(AssistantWatchSource::Session {
+            node: Some("other".try_into()?),
+            session: session.try_into()?,
+        })
+    }
+
+    #[test]
+    fn only_a_source_on_another_server_is_refused_with_its_reason() -> TestResult {
+        use AssistantWatchRefusal as Why;
+        let fixture = Fixture::new()?;
+        let mut state = fixture.state()?;
+        let mut change = create("one", None)?;
+        let mut preview = |change: &Change, seen: &Sighting| {
+            let action = Action::Preview {
+                change: change.clone(),
+            };
+            fixture.call(&mut state, action, Some(seen), 5, UNTIL_REVOKED)
+        };
+        let lost = Sighting::plain(Observation::Lost);
+        assert!(matches!(
+            preview(&change, &lost)?,
+            Reply::Protected { reason: None }
+        ));
+
+        if let Change::Create { source, .. } = &mut change {
+            *source = elsewhere("one")?;
+        }
+        for why in [
+            Why::NotConnected,
+            Why::NotReachable,
+            Why::NoRight,
+            Why::NotOffered,
+        ] {
+            let seen = Sighting::elsewhere(remote::Look::Refused(why)).ok_or("sighting")?;
+            // Not reachable is no proof that the source is missing.
+            assert_eq!(
+                seen.observation == Observation::Unavailable,
+                why == Why::NotReachable
+            );
+            assert!(matches!(
+                preview(&change, &seen)?,
+                Reply::Protected { reason: Some(found) } if found == why
+            ));
+        }
+        assert!(Sighting::elsewhere(remote::Look::Asking).is_none());
+        let seen = Sighting::elsewhere(remote::Look::Seen(remote::Answer {
+            at: fixture.now,
+            observation: sight(1, fixture.now).observation,
+            label: Some("Nightly build".into()),
+        }))
+        .ok_or("sighting")?;
+        assert_eq!(seen.at, Some(fixture.now));
+        assert!(matches!(
+            preview(&change, &seen)?,
+            Reply::Review { label: Some(_), .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_may_be_added_while_it_is_off() -> TestResult {
+        let fixture = Fixture::new()?;
+        let mut state = fixture.state()?;
+        let change = Change::Create {
+            id: "server".into(),
+            source: AssistantWatchSource::Node {
+                node: "other".try_into()?,
+            },
+            predicate: AssistantWatchPredicate::Events {
+                on: vec![AssistantWatchEvent::Unreachable],
+            },
+            expires_at: None,
+            max_events: None,
+        };
+        let mut add = |seen: &Sighting| -> TestResult<Option<Refusal>> {
+            let staged = stage(
+                &mut state,
+                &sample("one")?.binding,
+                true,
+                &change,
+                Some(seen),
+                5,
+                fixture.now,
+                UNTIL_REVOKED,
+            );
+            Ok(staged.err())
+        };
+        let refused = remote::Look::Refused(AssistantWatchRefusal::NotConnected);
+        let refused = Sighting::elsewhere(refused).ok_or("sighting")?;
+        assert_eq!(add(&refused)?, Some(Refusal::Protected));
+        assert_eq!(add(&Sighting::plain(Observation::Unavailable))?, None);
+        assert_eq!(state.watches.len(), 1);
+        assert!(valid(&state, 5));
+        Ok(())
+    }
+
+    #[test]
+    fn an_answer_of_another_server_counts_once_and_a_lost_connection_is_none() -> TestResult {
+        use Condition as C;
+        let fixture = Fixture::new()?;
+        let mut state = fixture.state()?;
+        state.watches.push(Watch {
+            source: elsewhere("one")?,
+            predicate: AssistantWatchPredicate::Events {
+                on: vec![
+                    AssistantWatchEvent::Waiting,
+                    AssistantWatchEvent::Completed,
+                    AssistantWatchEvent::Unreachable,
+                ],
+            },
+            ..sample("one")?
+        });
+        let after = |seconds| fixture.now.checked_add(SignedDuration::from_secs(seconds));
+        // The answer and its time, then the time of the pass and all events.
+        for (seen, at, now, events) in [
+            (Some((C::Active, 0)), 0, 20, 0),
+            (Some((C::Waiting, 30)), 40, 60, 1),
+            // The same answer again, also after a restart.
+            (Some((C::Waiting, 30)), 40, 80, 1),
+            // A late answer from before the last one.
+            (Some((C::Idle, 35)), 39, 90, 1),
+            (None, 100, 120, 1),
+            (None, 100, 180, 1),
+            (None, 159, 190, 1),
+            (None, 160, 200, 2),
+            (None, 300, 320, 2),
+            (Some((C::Idle, 350)), 400, 420, 3),
+        ] {
+            let before = state.watches.clone();
+            let watch = before.first().ok_or("watch")?;
+            let observation = match seen {
+                Some((state, changed)) => Observation::Readings(vec![Reading {
+                    key: ContentDigest::of(b"other/one"),
+                    state,
+                    changed_at: after(changed)?,
+                    revision: 0,
+                    title: ContentDigest::of(b""),
+                    shared: None,
+                }]),
+                None => Observation::Unavailable,
+            };
+            let observed = vec![(watch, Some((observation, after(at)?)))];
+            advance(&mut state, fixture.scope, observed, after(now)?);
+            state = serde_json::from_value(serde_json::to_value(&state)?)?;
+            let moved = state.watches.first().ok_or("watch")?;
+            assert_eq!(moved.events, events, "answer at {at}, pass at {now}");
+            if seen.is_none() {
+                assert_eq!(moved.cursor, watch.cursor);
+                assert_eq!(moved.last_verified_at, watch.last_verified_at);
+            }
+            assert!(moved.status == AssistantWatchStatus::Active && valid(&state, 5));
+        }
+        let watch = state.watches.first().ok_or("watch")?;
+        let notices = watch.pending.iter().map(|event| event.notice);
+        assert_eq!(
+            notices.collect::<Vec<_>>(),
+            [
+                Notice::Event(AssistantWatchEvent::Waiting),
+                Notice::Event(AssistantWatchEvent::Unreachable),
+                Notice::Event(AssistantWatchEvent::Completed),
+            ]
+        );
+
+        // Without any answer only the end of the watch counts.
+        state.watches[0].expires_at = Some(after(500)?);
+        for (now, status) in [
+            (499, AssistantWatchStatus::Active),
+            (500, AssistantWatchStatus::Expired),
+        ] {
+            let before = state.watches.clone();
+            let observed = before.iter().map(|watch| (watch, None)).collect();
+            advance(&mut state, fixture.scope, observed, after(now)?);
+            assert!(state.watches[0].status == status && state.watches[0].events == 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_watch_stored_before_other_servers_were_read_stays_valid() -> TestResult {
+        let mut stored = serde_json::to_value(sample("one")?)?;
+        stored["source"] = json!({"kind": "session", "session": "one"});
+        let watch: Watch = serde_json::from_value(stored.clone())?;
+        assert!(watch.valid() && here(&watch.source, &record()?));
+        assert_eq!(serde_json::to_value(&watch)?, stored);
         Ok(())
     }
 

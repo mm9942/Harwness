@@ -1248,7 +1248,7 @@ impl Context<'_> {
                 "32 watches are the maximum. End one first.",
             ),
             Outcome::Conflict => self.changed(),
-            Outcome::Protected => self.text(
+            Outcome::Protected { .. } => self.text(
                 "uia_watches.protected",
                 "This is not allowed for this device. Nothing was changed.",
             ),
@@ -2486,7 +2486,11 @@ mod tests {
     #[test]
     fn a_refused_change_keeps_its_draft_and_a_final_one_does_not() -> TestResult {
         let draft = Draft::new(Source::Approvals, None);
-        for result in [Outcome::LimitReached, Outcome::Conflict, Outcome::Protected] {
+        for result in [
+            Outcome::LimitReached,
+            Outcome::Conflict,
+            Outcome::Protected { reason: None },
+        ] {
             let page = context(true).done(Some(&draft), &result).ok_or("no page")?;
             assert!(matches!(
                 page.options.first().map(|option| &option.command),

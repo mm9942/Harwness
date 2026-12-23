@@ -20,13 +20,26 @@
 //!    untouched (active, no event). Otherwise it is a `Conflict`. So are the
 //!    removal of a missing watch or of another revision, and a wrong or
 //!    expired review. A source which cannot be proven visible is `Protected`,
-//!    without a reason.
-//! 6. Only this coordinator is served now. A `node` naming another node and
-//!    the source `Node` are `Protected` until sessions of other nodes can be
-//!    observed and their presence can be read.
+//!    without a reason if it belongs to this coordinator.
+//! 6. `Session`, `Job` and `Node` may name another server. It has to be one to
+//!    which this computer already has its own protected connection and where
+//!    the same owner has an assistant. That server decides by itself, with the
+//!    rights it already gave this computer, what may be read there. No right
+//!    is requested. A refused `Create` then carries an
+//!    `AssistantWatchRefusal`. `Busy` for a `Preview` or `Apply` means that the
+//!    other server is being asked, so the same request is repeated. A watch
+//!    asks it every 1 to 5 minutes, and at most every 15 minutes while it does
+//!    not answer. A new `Node` needs no answer, because a server may be
+//!    watched while it is off. This coordinator as a `Node` is `NotOffered`.
+//!    So are `Project` and `Goal` there: the session rows of another server
+//!    name no project, and a goal is named only in the detail of each job.
+//!    They need an optional project filter of the session list, and an
+//!    optional goal ID of a work row which is sent only on request.
 //! 7. Source IDs: `Session` is the ID of a hosted session. `Project` is the
 //!    `project_key` of a session or project row, only for a trusted folder.
-//!    `Job` is the ID of a stored job. `Goal` is the goal ID of a driven goal.
+//!    `Job` is the ID of a stored job, on another server only the ID in
+//!    `AssistantWorkOpen::Job` for work of the owner's assistant there.
+//!    `Goal` is the goal ID of a driven goal.
 //!    `Work` is a handle of the work list, only of jobs and cycles. Schedules
 //!    and their runs already reach the inbox themselves. `Approvals` is the
 //!    work of this assistant which waits for a decision. A session or project
@@ -39,8 +52,15 @@
 //!    session interrupted by a restart of the host. `Stale` is an unknown
 //!    outcome or a source which was not verified for 10 minutes. `Unreachable`
 //!    is a source which could not be read for at least 60 seconds after it had
-//!    been read. Cancelled work gives no event. The field `Title` exists only
-//!    for `Session` and `Project`, otherwise the watch is `Protected`.
+//!    been read. A `Node` has only this event and `Available`, which follows
+//!    an outage of the same length, also one from before the first reading. A
+//!    lost connection to another server is never an event of the chat or job
+//!    itself. If this computer cannot even start a call to that server, for
+//!    example while another client holds its connection, nothing is known
+//!    about the source: there is no event, not even `Stale`, and only the
+//!    freshness of the watch turns stale. Cancelled work gives no event. The
+//!    field `Title` exists only for `Session` and `Project`, otherwise the
+//!    watch is `Protected`.
 //! 9. A condition which a single source, not a project, already has when it is
 //!    first read is reported once.
 //! 10. Freshness: `Unverified` was never read. `Stale` was last verified more
@@ -66,7 +86,9 @@
 //!     `Protected`. The status is readable while the switch is off.
 //! 14. `AssistantWatchesResult::Decisions` answers only the action of the same
 //!     name, so a peer that never asked never receives it. An older host
-//!     refuses the action and nothing happens. No other result changed.
+//!     refuses the action and nothing happens. The only other change of a
+//!     result is the optional reason of `Protected`, which an older peer
+//!     ignores.
 
 use std::{
     collections::HashSet,
@@ -96,7 +118,7 @@ const DAY_MINUTES: u16 = 24 * 60;
 const MAX_POLL_SECS: u32 = 86_400;
 const HORIZON_HOURS: i64 = 366 * 24;
 
-/// What is watched. Without a node this is the coordinator.
+/// What is watched. Without a node this is the coordinator, see rule 6.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantWatchSource {
@@ -145,6 +167,29 @@ impl AssistantWatchSource {
             Self::Work { work } => work_handle(work),
             Self::Approvals => true,
             Self::Node { node } => scope_id(node.as_str()),
+        }
+    }
+
+    /// The node this source names. None means this coordinator.
+    #[must_use]
+    pub fn node(&self) -> Option<&NodeId> {
+        match self {
+            Self::Session { node, .. }
+            | Self::Project { node, .. }
+            | Self::Job { node, .. }
+            | Self::Goal { node, .. } => node.as_ref(),
+            Self::Node { node } => Some(node),
+            Self::Work { .. } | Self::Approvals => None,
+        }
+    }
+
+    /// Whether this kind can be watched on another server of the owner.
+    /// Clients hide the others there.
+    #[must_use]
+    pub const fn elsewhere(&self) -> bool {
+        match self {
+            Self::Session { .. } | Self::Job { .. } | Self::Node { .. } => true,
+            Self::Project { .. } | Self::Goal { .. } | Self::Work { .. } | Self::Approvals => false,
         }
     }
 }
@@ -718,6 +763,25 @@ impl AssistantWatchesRequest {
     }
 }
 
+/// Why a source on another server cannot be watched. Never given for a source
+/// of this coordinator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantWatchRefusal {
+    /// This server has no protected connection of its own to that server.
+    NotConnected,
+    /// It did not answer or could not be called. Nothing is known about the
+    /// source.
+    NotReachable,
+    /// It lets this assistant see no such source.
+    NoRight,
+    /// This kind cannot be watched there.
+    NotOffered,
+    /// A reason of a newer host.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantWatchesResult {
@@ -746,7 +810,13 @@ pub enum AssistantWatchesResult {
     LimitReached,
     /// The watch changed in the meantime. Nothing was changed.
     Conflict,
-    Protected,
+    // An older peer knows this as a plain unit variant of a tagged enum, which
+    // silently ignores the field.
+    Protected {
+        /// Only for a new watch of a source on another server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AssistantWatchRefusal>,
+    },
     /// Only the answer to `AssistantWatchesAction::Decisions`.
     Decisions {
         result: Box<AssistantWatchDecisionsResult>,
@@ -848,7 +918,11 @@ impl AssistantWatchesReply {
             (A::Preview { change } | A::Apply { change, .. }, R::LimitReached) => {
                 matches!(change, C::Create { .. })
             }
-            (A::Preview { .. } | A::Apply { .. }, R::Conflict | R::Protected) => true,
+            (A::Preview { .. } | A::Apply { .. }, R::Conflict) => true,
+            (A::Preview { change } | A::Apply { change, .. }, R::Protected { reason }) => {
+                reason.is_none()
+                    || matches!(change, C::Create { source, .. } if source.node().is_some())
+            }
             (A::Decisions { action }, R::Decisions { result }) => {
                 result.answers(action, self.checked_at, current)
             }
@@ -1314,6 +1388,127 @@ mod tests {
         Ok(())
     }
 
+    fn sources(node: Option<NodeId>) -> TestResult<Vec<AssistantWatchSource>> {
+        Ok(vec![
+            AssistantWatchSource::Session {
+                node: node.clone(),
+                session: "one".try_into()?,
+            },
+            AssistantWatchSource::Job {
+                node: node.clone(),
+                job: "job".try_into()?,
+            },
+            AssistantWatchSource::Project {
+                node: node.clone(),
+                project: "app".into(),
+            },
+            AssistantWatchSource::Goal {
+                node,
+                goal: "goal".into(),
+            },
+        ])
+    }
+
+    #[test]
+    fn a_source_tells_its_node_and_whether_it_can_be_elsewhere() -> TestResult {
+        let other = NodeId::try_from_str("other")?;
+        for node in [None, Some(other.clone())] {
+            let found = sources(node.clone())?;
+            assert!(found.iter().all(|source| source.node() == node.as_ref()));
+            let offered = found.iter().map(AssistantWatchSource::elsewhere);
+            assert_eq!(offered.collect::<Vec<_>>(), [true, true, false, false]);
+        }
+        let node = AssistantWatchSource::Node {
+            node: other.clone(),
+        };
+        assert!(node.node() == Some(&other) && node.elsewhere());
+        for source in [
+            AssistantWatchSource::Work { work: "job".into() },
+            AssistantWatchSource::Approvals,
+        ] {
+            assert!(source.node().is_none() && !source.elsewhere());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_names_its_reason_without_breaking_an_older_peer() -> TestResult {
+        use AssistantWatchRefusal as Why;
+
+        /// The shape before the reason existed.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum Older {
+            Protected,
+        }
+
+        let plain = "{\"kind\":\"protected\"}";
+        let none = AssistantWatchesResult::Protected { reason: None };
+        assert!(serde_json::from_str::<AssistantWatchesResult>(plain)? == none);
+        assert_eq!(serde_json::to_string(&none)?, plain);
+        for (reason, word) in [
+            (Why::NotConnected, "not_connected"),
+            (Why::NotReachable, "not_reachable"),
+            (Why::NoRight, "no_right"),
+            (Why::NotOffered, "not_offered"),
+        ] {
+            let result = AssistantWatchesResult::Protected {
+                reason: Some(reason),
+            };
+            round(&result)?;
+            let value = serde_json::to_value(&result)?;
+            assert_eq!(value["reason"], word);
+            let Older::Protected = serde_json::from_value(value)?;
+        }
+        let newer = "{\"kind\":\"protected\",\"reason\":\"asleep\"}";
+        let unknown = AssistantWatchesResult::Protected {
+            reason: Some(Why::Unknown),
+        };
+        assert!(serde_json::from_str::<AssistantWatchesResult>(newer)? == unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_new_watch_of_another_server_is_refused_with_a_reason() -> TestResult {
+        let created = |source: AssistantWatchSource| -> TestResult<AssistantWatchChange> {
+            let mut change = create()?;
+            if let AssistantWatchChange::Create { source: old, .. } = &mut change {
+                *old = source;
+            }
+            Ok(change)
+        };
+        let job = |node: Option<&str>| -> TestResult<AssistantWatchSource> {
+            Ok(AssistantWatchSource::Job {
+                node: node.map(NodeId::try_from_str).transpose()?,
+                job: "job".try_into()?,
+            })
+        };
+        let remove = AssistantWatchChange::Remove {
+            id: "build".into(),
+            expected: 1,
+        };
+        for (change, allowed) in [
+            (created(job(Some("other"))?)?, true),
+            (created(job(None)?)?, false),
+            (remove, false),
+        ] {
+            for request in [
+                select(AssistantWatchesAction::Preview {
+                    change: change.clone(),
+                })?,
+                apply(change, 150)?,
+            ] {
+                let refused = |reason| -> TestResult<bool> {
+                    let result = AssistantWatchesResult::Protected { reason };
+                    Ok(reply(&request, result)?.validate_for(&request).is_ok())
+                };
+                assert!(refused(None)?);
+                assert_eq!(refused(Some(AssistantWatchRefusal::NoRight))?, allowed);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn decisions_never_meet_a_peer_that_did_not_ask() -> TestResult {
         let page = select(list())?;
@@ -1333,7 +1528,7 @@ mod tests {
         assert!(reply(&status, rows()?)?.validate_for(&status).is_err());
         for outer in [
             AssistantWatchesResult::Conflict,
-            AssistantWatchesResult::Protected,
+            AssistantWatchesResult::Protected { reason: None },
             AssistantWatchesResult::LimitReached,
         ] {
             assert!(reply(&preview, outer)?.validate_for(&preview).is_err());

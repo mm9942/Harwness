@@ -677,7 +677,7 @@ fn project(
         AssistantWatchesResult::Removed { .. } => (MobileWatchesResult::Removed, None, expires),
         AssistantWatchesResult::LimitReached => (MobileWatchesResult::LimitReached, None, expires),
         AssistantWatchesResult::Conflict => (MobileWatchesResult::Conflict, None, expires),
-        AssistantWatchesResult::Protected => (MobileWatchesResult::Protected, None, expires),
+        AssistantWatchesResult::Protected { .. } => (MobileWatchesResult::Protected, None, expires),
         // It has its own projection.
         AssistantWatchesResult::Decisions { .. } => return Err(Status::Unavailable),
     })

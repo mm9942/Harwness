@@ -78,11 +78,24 @@ impl Source {
             },
         )?;
         let until = match &result {
-            Reply::Review { review_until, .. } => *review_until,
+            Reply::Review { review_until, .. } | Reply::ReviewActivation { review_until, .. } => {
+                *review_until
+            }
             _ => expires_at,
         };
-        let selection = matches!(result, Reply::View { .. } | Reply::Review { .. })
-            .then(|| grant.selection.clone());
+        // The bare answer after an activation belongs to a release that already ended.
+        let selection = matches!(
+            result,
+            Reply::View { .. }
+                | Reply::Review { .. }
+                | Reply::ReviewActivation { .. }
+                | Reply::Draft { draft: Some(_), .. }
+                | Reply::Draft {
+                    create_expected: Some(_),
+                    ..
+                }
+        )
+        .then(|| grant.selection.clone());
         let reply = AssistantPlanningReply {
             instance: self.instance.clone(),
             definition: record.definition.clone(),

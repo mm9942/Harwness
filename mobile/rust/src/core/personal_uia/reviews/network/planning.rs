@@ -193,6 +193,9 @@ pub(super) fn project(
             None,
         ),
         Outcome::Protected => (View::Protected, None),
+        Outcome::Draft { .. } | Outcome::ReviewActivation { .. } => {
+            return Err(Status::Unavailable);
+        }
     };
     Ok(Projection {
         grant: reply.grant_revision,

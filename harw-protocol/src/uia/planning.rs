@@ -22,6 +22,8 @@ pub enum AssistantPlanningAction {
     InspectAll {
         offset: u16,
     },
+    /// Asks for the own draft goal of this device. An older host refuses it.
+    InspectDraft {},
     Preview {
         change: AssistantPlanningChange,
     },
@@ -92,6 +94,35 @@ pub enum AssistantPlanningChange {
         id: String,
         expected: u64,
     },
+    /// Creates the one draft goal of this device. It starts nothing. An older
+    /// host refuses it.
+    CreateGoal {
+        /// `create_expected` of the answer to `inspect_draft`. 0 before the
+        /// first one.
+        expected: u64,
+        statement: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<AssistantGoalPriority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<Timestamp>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        criteria: Vec<String>,
+        /// IDs of other goals.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        depends_on: Vec<String>,
+    },
+    /// Makes the own draft the current goal. It starts nothing. An older host
+    /// refuses it.
+    ActivateGoal {
+        /// The draft.
+        id: String,
+        revision: u64,
+        /// The goal that it replaces. Absent only if the project has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+        /// Revision of the replaced goal, 0 without one.
+        expected: u64,
+    },
 }
 
 impl AssistantPlanningChange {
@@ -114,12 +145,20 @@ impl AssistantPlanningChange {
             | Self::EditGoalDetails { expected, .. }
             | Self::BlockGoal { expected, .. }
             | Self::EditTask { expected, .. }
-            | Self::BlockTask { expected, .. } => *expected,
+            | Self::BlockTask { expected, .. }
+            | Self::CreateGoal { expected, .. }
+            | Self::ActivateGoal { expected, .. } => *expected,
         }
     }
 
     fn valid(&self) -> bool {
-        (1..u64::MAX).contains(&self.expected())
+        // Only these can be the first write of a store.
+        let first = matches!(
+            self,
+            Self::CreateGoal { .. } | Self::ActivateGoal { replaces: None, .. }
+        );
+        (self.expected() > 0 || first)
+            && self.expected() < u64::MAX
             && match self {
                 Self::EditGoal { id, statement, .. } => hex(id, 16) && text(statement),
                 Self::EditGoalDetails {
@@ -140,6 +179,29 @@ impl AssistantPlanningChange {
                 }
                 Self::EditTask { id, objective, .. } => hex(id, 16) && text(objective),
                 Self::BlockGoal { id, .. } | Self::BlockTask { id, .. } => hex(id, 16),
+                Self::CreateGoal {
+                    statement,
+                    criteria,
+                    depends_on,
+                    ..
+                } => {
+                    text(statement)
+                        && distinct(criteria, ASSISTANT_GOAL_CRITERIA, text)
+                        && distinct(depends_on, ASSISTANT_GOAL_DEPENDENCIES, id_valid)
+                }
+                Self::ActivateGoal {
+                    id,
+                    revision,
+                    replaces,
+                    expected,
+                } => {
+                    hex(id, 16)
+                        && (1..u64::MAX).contains(revision)
+                        && replaces
+                            .as_deref()
+                            .is_none_or(|other| hex(other, 16) && other != id.as_str())
+                        && replaces.is_some() == (*expected > 0)
+                }
             }
     }
 }
@@ -187,6 +249,7 @@ impl AssistantPlanningRequest {
             Inspect { offset } | InspectAll { offset } => {
                 *offset == 0 || self.sharing_revision.is_some()
             }
+            InspectDraft {} => true,
             Preview { change } => self.sharing_revision.is_some() && change.valid(),
             Apply { change, review, .. } => {
                 self.sharing_revision.is_some() && change.valid() && hex(review, 64)
@@ -305,6 +368,21 @@ impl AssistantTaskRow {
     }
 }
 
+/// Where the own draft goal of a device stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantGoalDraftState {
+    /// This release does not include goals.
+    NotReleased,
+    /// None was created yet.
+    Empty,
+    Open,
+    /// The last draft became the current goal.
+    Activated,
+    /// An interrupted or foreign write that only the local owner can settle.
+    Unclear,
+}
+
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistantPlanningResult {
@@ -323,6 +401,29 @@ pub enum AssistantPlanningResult {
     },
     Conflict,
     Protected,
+    /// Only the answer to `inspect_draft`. Both rows carry their details.
+    Draft {
+        state: AssistantGoalDraftState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<Box<AssistantGoalRow>>,
+        /// The released current goal. None also means that the project has one
+        /// that is not released.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<Box<AssistantGoalRow>>,
+        /// `expected` of the next `create_goal`. None means that none can be
+        /// created now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_expected: Option<u64>,
+        can_activate: bool,
+    },
+    /// Only the answer to the preview of `activate_goal`. It shows both goals.
+    ReviewActivation {
+        review: String,
+        review_until: Timestamp,
+        goal: Box<AssistantGoalRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<Box<AssistantGoalRow>>,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -340,8 +441,23 @@ pub struct AssistantPlanningReply {
 }
 
 impl AssistantPlanningReply {
+    /// Whether a change may be confirmed until then.
+    fn reviewed(&self, review_until: Timestamp) -> bool {
+        self.writable
+            && self.checked_at < review_until
+            && review_until <= self.expires_at
+            && review_until.duration_since(self.checked_at)
+                <= jiff::SignedDuration::from_secs(ASSISTANT_PLANNING_REVIEW_SECS)
+    }
+
+    fn draft_row(&self, row: &AssistantGoalRow) -> bool {
+        row.valid(self.writable, true) && row.status == "draft"
+    }
+
     pub fn validate_for(&self, request: &AssistantPlanningRequest) -> Result<(), UiaProtocolError> {
+        use AssistantGoalDraftState as D;
         use AssistantPlanningAction as A;
+        use AssistantPlanningChange as C;
         use AssistantPlanningResult as R;
         request.validate()?;
         if self.instance != request.instance
@@ -393,18 +509,75 @@ impl AssistantPlanningReply {
                     })
             }
             (
-                A::Preview { .. },
+                A::InspectDraft {},
+                R::Draft {
+                    state,
+                    draft,
+                    current,
+                    create_expected,
+                    can_activate,
+                },
+            ) => {
+                draft.as_ref().is_none_or(|row| self.draft_row(row))
+                    && current
+                        .as_ref()
+                        .is_none_or(|row| row.valid(self.writable, true))
+                    && match (draft, current) {
+                        (Some(draft), Some(current)) => draft.id != current.id,
+                        _ => true,
+                    }
+                    && (!can_activate || *state == D::Open)
+                    && match state {
+                        D::NotReleased | D::Unclear => {
+                            draft.is_none() && current.is_none() && create_expected.is_none()
+                        }
+                        D::Empty => self.writable && draft.is_none() && create_expected.is_some(),
+                        D::Open => self.writable && draft.is_some() && create_expected.is_none(),
+                        D::Activated => self.writable && draft.is_none() && current.is_none(),
+                    }
+            }
+            (
+                A::Preview {
+                    change:
+                        C::ActivateGoal {
+                            id,
+                            revision,
+                            replaces: asked,
+                            expected,
+                        },
+                },
+                R::ReviewActivation {
+                    review,
+                    review_until,
+                    goal,
+                    replaces,
+                },
+            ) => {
+                hex(review, 64)
+                    && self.reviewed(*review_until)
+                    && self.draft_row(goal)
+                    && goal.id == *id
+                    && goal.revision == *revision
+                    && match (asked, replaces) {
+                        (None, None) => true,
+                        (Some(asked), Some(row)) => {
+                            row.valid(self.writable, true)
+                                && row.id == *asked
+                                && row.revision == *expected
+                        }
+                        _ => false,
+                    }
+            }
+            (
+                A::Preview { change },
                 R::Review {
                     review,
                     review_until,
                 },
             ) => {
-                self.writable
+                !matches!(change, C::ActivateGoal { .. })
                     && hex(review, 64)
-                    && self.checked_at < *review_until
-                    && *review_until <= self.expires_at
-                    && review_until.duration_since(self.checked_at)
-                        <= jiff::SignedDuration::from_secs(ASSISTANT_PLANNING_REVIEW_SECS)
+                    && self.reviewed(*review_until)
             }
             (
                 A::Apply {
@@ -413,14 +586,7 @@ impl AssistantPlanningReply {
                     ..
                 },
                 R::Applied { revision },
-            ) => {
-                self.writable
-                    && self.checked_at < *review_until
-                    && *review_until <= self.expires_at
-                    && review_until.duration_since(self.checked_at)
-                        <= jiff::SignedDuration::from_secs(ASSISTANT_PLANNING_REVIEW_SECS)
-                    && *revision == change.expected() + 1
-            }
+            ) => self.reviewed(*review_until) && *revision == change.expected() + 1,
             (_, R::Conflict) => true,
             (A::Preview { .. } | A::Apply { .. }, R::Protected) => true,
             _ => false,
@@ -765,6 +931,320 @@ mod tests {
             *next_offset = Some(ASSISTANT_PLANNING_PAGE as u16);
         }
         answer.validate_for(&all)?;
+        assert!(serde_json::to_vec(&answer)?.len() < limit);
+        Ok(())
+    }
+
+    fn row(id: &str, revision: u64, status: &str) -> Box<AssistantGoalRow> {
+        Box::new(AssistantGoalRow {
+            id: id.repeat(8),
+            revision,
+            statement: "Finish the draft".into(),
+            status: status.into(),
+            can_edit: false,
+            can_block: false,
+            details: Some(Box::new(AssistantGoalDetails {
+                can_edit: false,
+                can_edit_criteria: false,
+                can_edit_dependencies: false,
+                ..details()
+            })),
+        })
+    }
+
+    fn activation(replaces: Option<&str>, expected: u64) -> serde_json::Value {
+        let mut change = json!({
+            "kind":"activate_goal","id":"ab".repeat(8),"revision":2,"expected":expected
+        });
+        if let Some(id) = replaces {
+            change["replaces"] = json!(id.repeat(8));
+        }
+        change
+    }
+
+    #[test]
+    fn a_draft_is_asked_for_and_created_only_with_values_of_their_own() -> TestResult {
+        // What an older client sends and receives keeps its bytes.
+        for (action, wire) in [
+            (
+                AssistantPlanningAction::Inspect { offset: 0 },
+                r#"{"kind":"inspect","offset":0}"#,
+            ),
+            (
+                AssistantPlanningAction::InspectAll { offset: 8 },
+                r#"{"kind":"inspect_all","offset":8}"#,
+            ),
+            (
+                AssistantPlanningAction::InspectDraft {},
+                r#"{"kind":"inspect_draft"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&action)?, wire);
+        }
+        assert_eq!(
+            serde_json::to_string(&AssistantPlanningResult::Review {
+                review: "r".into(),
+                review_until: Timestamp::UNIX_EPOCH,
+            })?,
+            r#"{"kind":"review","review":"r","review_until":"1970-01-01T00:00:00Z"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AssistantPlanningResult::Applied { revision: 3 })?,
+            r#"{"kind":"applied","revision":3}"#
+        );
+        for kind in ["inspect_goal", "inspect_drafts", "create_goal"] {
+            assert!(request(json!({"kind":kind})).is_err());
+        }
+        assert!(request(json!({"kind":"inspect_draft","offset":0})).is_err());
+
+        let mut asked = request(json!({"kind":"inspect_draft"}))?;
+        assert!(!asked.action.writes());
+        asked.sharing_revision = None;
+        asked.validate()?;
+
+        let preview =
+            |change: &serde_json::Value| request(json!({"kind":"preview","change":change}));
+        let bare = json!({"kind":"create_goal","expected":0,"statement":"Finish the book"});
+        let asked = preview(&bare)?;
+        asked.validate()?;
+        let AssistantPlanningAction::Preview { change } = &asked.action else {
+            return Err("change".into());
+        };
+        assert_eq!(serde_json::to_value(change)?, bare);
+        for field in ["id", "status", "path", "actor", "tenant", "plan_id"] {
+            let mut injected = bare.clone();
+            injected[field] = json!("arbitrary");
+            assert!(preview(&injected).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("statement", json!(" ")),
+            ("criteria", json!(["same", "same"])),
+            ("criteria", json!(["x\ny"])),
+            ("depends_on", json!(["../goal"])),
+            ("depends_on", json!(["g", "g"])),
+            ("expected", json!(u64::MAX)),
+        ] {
+            let mut wrong = bare.clone();
+            wrong[field] = value;
+            assert!(preview(&wrong)?.validate().is_err(), "{field}");
+        }
+        // Every other change still needs the revision of something.
+        for kind in ["block_goal", "block_task"] {
+            let change = json!({"kind":kind,"id":"ab".repeat(8),"expected":0});
+            assert!(preview(&change)?.validate().is_err(), "{kind}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_activation_names_the_goal_that_it_replaces_or_none() -> TestResult {
+        let preview =
+            |change: &serde_json::Value| request(json!({"kind":"preview","change":change}));
+        preview(&activation(None, 0))?.validate()?;
+        preview(&activation(Some("cd"), 7))?.validate()?;
+        for wrong in [
+            activation(None, 7),
+            activation(Some("cd"), 0),
+            activation(Some("cd"), u64::MAX),
+            activation(Some("ab"), 7),
+            activation(Some("xy"), 7),
+        ] {
+            assert!(preview(&wrong)?.validate().is_err(), "{wrong}");
+        }
+        for revision in [0, u64::MAX] {
+            let mut wrong = activation(None, 0);
+            wrong["revision"] = json!(revision);
+            assert!(preview(&wrong)?.validate().is_err());
+        }
+
+        let until = Timestamp::UNIX_EPOCH.checked_add(jiff::SignedDuration::from_secs(90))?;
+        let both = |goal, replaces| AssistantPlanningResult::ReviewActivation {
+            review: "ab".repeat(32),
+            review_until: until,
+            goal,
+            replaces,
+        };
+        let plain = || AssistantPlanningResult::Review {
+            review: "ab".repeat(32),
+            review_until: until,
+        };
+        let asked = preview(&activation(Some("cd"), 7))?;
+        let shown = both(row("ab", 2, "draft"), Some(row("cd", 7, "active")));
+        reply(&asked, shown.clone())?.validate_for(&asked)?;
+        reply(&asked, AssistantPlanningResult::Conflict)?.validate_for(&asked)?;
+        reply(&asked, AssistantPlanningResult::Protected)?.validate_for(&asked)?;
+        let first = preview(&activation(None, 0))?;
+        reply(&first, both(row("ab", 2, "draft"), None))?.validate_for(&first)?;
+
+        for wrong in [
+            plain(),
+            both(row("ab", 2, "draft"), None),
+            both(row("ab", 3, "draft"), Some(row("cd", 7, "active"))),
+            both(row("ef", 2, "draft"), Some(row("cd", 7, "active"))),
+            both(row("ab", 2, "active"), Some(row("cd", 7, "active"))),
+            both(row("ab", 2, "draft"), Some(row("cd", 8, "active"))),
+            both(row("ab", 2, "draft"), Some(row("ef", 7, "active"))),
+        ] {
+            assert!(reply(&asked, wrong)?.validate_for(&asked).is_err());
+        }
+        let extra = both(row("ab", 2, "draft"), Some(row("cd", 7, "active")));
+        assert!(reply(&first, extra)?.validate_for(&first).is_err());
+        let mut late = reply(&asked, shown.clone())?;
+        late.expires_at = Timestamp::UNIX_EPOCH.checked_add(jiff::SignedDuration::from_secs(9))?;
+        assert!(late.validate_for(&asked).is_err());
+
+        // No other preview is answered with two goals.
+        let create = preview(&json!({"kind":"create_goal","expected":0,"statement":"Book"}))?;
+        reply(&create, plain())?.validate_for(&create)?;
+        assert!(reply(&create, shown)?.validate_for(&create).is_err());
+
+        let apply = request(json!({
+            "kind":"apply","change":activation(None, 0),"review":"ab".repeat(32),
+            "review_until":"1970-01-01T00:01:00Z"
+        }))?;
+        for (revision, valid) in [(0, false), (1, true), (2, false)] {
+            let answer = reply(&apply, AssistantPlanningResult::Applied { revision })?;
+            assert_eq!(answer.validate_for(&apply).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_state_of_a_draft_says_only_its_own_parts() -> TestResult {
+        use AssistantGoalDraftState as State;
+        let asked = request(json!({"kind":"inspect_draft"}))?;
+        let answer = |state, parts: (bool, bool, bool, bool)| {
+            let (draft, current, create, can_activate) = parts;
+            AssistantPlanningResult::Draft {
+                state,
+                draft: draft.then(|| row("ab", 2, "draft")),
+                current: current.then(|| row("cd", 7, "active")),
+                create_expected: create.then_some(0),
+                can_activate,
+            }
+        };
+        let valid = |state, parts| -> Result<bool, Box<dyn std::error::Error>> {
+            let reply = reply(&asked, answer(state, parts))?;
+            Ok(reply.validate_for(&asked).is_ok())
+        };
+        for index in 0..16 {
+            let parts = (
+                index & 1 != 0,
+                index & 2 != 0,
+                index & 4 != 0,
+                index & 8 != 0,
+            );
+            let (draft, current, create, can) = parts;
+            for (state, expected) in [
+                (State::NotReleased, index == 0),
+                (State::Unclear, index == 0),
+                (State::Empty, !draft && create && !can),
+                (State::Open, draft && !create),
+                (State::Activated, !draft && !current && !can),
+            ] {
+                assert_eq!(valid(state, parts)?, expected, "{state:?} {parts:?}");
+            }
+        }
+
+        let whole = answer(State::Open, (true, true, false, true));
+        let mut closed = reply(&asked, whole.clone())?;
+        closed.writable = false;
+        assert!(closed.validate_for(&asked).is_err());
+        let mut none = reply(
+            &asked,
+            answer(State::NotReleased, (false, false, false, false)),
+        )?;
+        none.writable = false;
+        none.validate_for(&asked)?;
+        assert_eq!(
+            serde_json::to_string(&none.result)?,
+            r#"{"kind":"draft","state":"not_released","can_activate":false}"#
+        );
+
+        for wrong in [row("ab", 2, "active"), {
+            let mut row = row("ab", 2, "draft");
+            row.details = None;
+            row
+        }] {
+            let mut result = whole.clone();
+            if let AssistantPlanningResult::Draft { draft, .. } = &mut result {
+                *draft = Some(wrong);
+            }
+            assert!(reply(&asked, result)?.validate_for(&asked).is_err());
+        }
+        let mut same = whole.clone();
+        if let AssistantPlanningResult::Draft { current, .. } = &mut same {
+            *current = Some(row("ab", 7, "active"));
+        }
+        assert!(reply(&asked, same)?.validate_for(&asked).is_err());
+
+        // It never answers another question, and nothing else answers this one.
+        for kind in ["inspect", "inspect_all"] {
+            let other = request(json!({"kind":kind,"offset":0}))?;
+            assert!(reply(&other, whole.clone())?.validate_for(&other).is_err());
+        }
+        reply(&asked, AssistantPlanningResult::Conflict)?.validate_for(&asked)?;
+        for wrong in [
+            AssistantPlanningResult::Protected,
+            view(Some(details()), "draft"),
+        ] {
+            assert!(reply(&asked, wrong)?.validate_for(&asked).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_of_the_largest_goals_fit_one_message() -> TestResult {
+        let long = |index: usize| {
+            let end = format!("{index:02}");
+            let quotes = "\"".repeat(ASSISTANT_PLANNING_TEXT_BYTES - end.len());
+            format!("{quotes}{end}")
+        };
+        let largest = |id: &str, revision, status: &str| {
+            let mut row = row(id, revision, status);
+            row.statement = long(0);
+            row.details = Some(Box::new(AssistantGoalDetails {
+                priority: Some(AssistantGoalPriority::Normal),
+                due_at: Some(Timestamp::MAX),
+                criteria: (0..ASSISTANT_GOAL_CRITERIA).map(long).collect(),
+                criteria_total: u16::MAX,
+                depends_on: (0..ASSISTANT_GOAL_DEPENDENCIES).map(long).collect(),
+                can_edit: false,
+                can_edit_criteria: false,
+                can_edit_dependencies: false,
+            }));
+            row
+        };
+        let limit = crate::channel::MAX_ASSISTANT_REVIEW_MESSAGE_BYTES - 1024;
+        let last = u64::MAX - 1;
+        let asked = request(json!({"kind":"inspect_draft"}))?;
+        let answer = reply(
+            &asked,
+            AssistantPlanningResult::Draft {
+                state: AssistantGoalDraftState::Open,
+                draft: Some(largest("ab", last, "draft")),
+                current: Some(largest("cd", last, "superseded")),
+                create_expected: None,
+                can_activate: true,
+            },
+        )?;
+        answer.validate_for(&asked)?;
+        assert!(serde_json::to_vec(&answer)?.len() < limit);
+
+        let mut change = activation(Some("cd"), last);
+        change["revision"] = json!(last);
+        let asked = request(json!({"kind":"preview","change":change}))?;
+        let until = Timestamp::UNIX_EPOCH.checked_add(jiff::SignedDuration::from_secs(90))?;
+        let answer = reply(
+            &asked,
+            AssistantPlanningResult::ReviewActivation {
+                review: "ab".repeat(32),
+                review_until: until,
+                goal: largest("ab", last, "draft"),
+                replaces: Some(largest("cd", last, "superseded")),
+            },
+        )?;
+        answer.validate_for(&asked)?;
         assert!(serde_json::to_vec(&answer)?.len() < limit);
         Ok(())
     }

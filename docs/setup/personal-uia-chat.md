@@ -334,7 +334,7 @@ F4 öffnet die Zugriffsübersicht. Jede Aktion prüft die Freigabe für diese In
 |---|---|---|
 | Lernvorschläge | `uia persona … learning configure … --learning-mode propose --allow-remote-review` | `learning list` |
 | Erinnerungen | `uia memory … spaces clients share --spaces NAME [--expires-at TIME]` mit einzeln gewählten Rechten | `memory overview` |
-| Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan`. Für neue Pläne aus bestätigten Vorschlägen zusätzlich `--new-plans` zu `--plan --access edit` | `planning inspect` |
+| Ziele und Pläne | `uia notebook … planning --access read` oder `edit` mit `--goal` bzw. `--plan`. Für neue Pläne aus bestätigten Vorschlägen und für einen eigenen Zielentwurf des Geräts zusätzlich `--new-plans` zu `--plan --access edit`. Eine frühere Freigabe mit `--new-plans` galt nur für Pläne und muss dafür neu bestätigt werden | `planning inspect` |
 | Terminverwaltung | `uia notebook … scheduling --access on` und Lese- oder Schreibfreigabe des Notizbuchs | `scheduling inspect` |
 | Erinnerungen und Seitenprüfungen mit Zeitplan | nach `scheduling --access on` zusätzlich `uia notebook … scheduling --enrollment automation-reminders --access on` oder `--enrollment automation-research --access on` | `automation inspect` |
 | Überlegungen, Überblicke und Themenrecherchen aus Vorschlägen | nach `scheduling --access on` zusätzlich `uia notebook … scheduling --enrollment automation-thinking --access on`, für eine Themenrecherche auch `--enrollment automation-research --access on` | `proposals list` |

@@ -178,16 +178,14 @@ pub struct Event {
     pub shared: Option<WorkId>,
 }
 
-/// Whether the host can watch this. A node has no reader yet, and only
-/// sessions have a title.
+/// Whether the host can watch this. Only sessions and projects have a title.
 #[must_use]
 pub fn supports(source: &AssistantWatchSource, predicate: &AssistantWatchPredicate) -> bool {
     use AssistantWatchSource as S;
     source.valid()
         && predicate.valid_for(source)
         && match source {
-            S::Node { .. } => false,
-            S::Session { .. } | S::Project { .. } => true,
+            S::Session { .. } | S::Project { .. } | S::Node { .. } => true,
             S::Job { .. } | S::Goal { .. } | S::Work { .. } | S::Approvals => {
                 !matches!(predicate, AssistantWatchPredicate::Change { fields, .. }
                     if fields.contains(&AssistantWatchField::Title))
@@ -283,9 +281,7 @@ impl Watch {
     /// Whether anything is left to do: a reading, a delivery or its end.
     #[must_use]
     pub fn due(&self, verified: Option<Timestamp>, now: Timestamp) -> bool {
-        !self.pending.is_empty()
-            || self.status_at(now) != self.status
-            || self.reads(verified, now)
+        !self.pending.is_empty() || self.status_at(now) != self.status || self.reads(verified, now)
     }
 
     /// The inbox holds this event.
@@ -396,6 +392,18 @@ impl Watch {
         readings.retain(|reading| keys.insert(reading.key));
         readings.truncate(MAX_SEEN);
 
+        if matches!(self.source, AssistantWatchSource::Node { .. })
+            && self
+                .unreachable_since
+                .is_some_and(|since| now.duration_since(since) >= UNREACHABLE_AFTER)
+            && self.names(AssistantWatchEvent::Available)
+        {
+            // Without room the next step finds the same return again.
+            if !self.has_room() {
+                return;
+            }
+            self.report(Notice::Event(AssistantWatchEvent::Available), now, None);
+        }
         let verified = self.last_verified_at.replace(now);
         self.unreachable_since = None;
         self.outage_reported = Outage::default();
@@ -471,11 +479,7 @@ impl Watch {
                     && reading.changed_at > from.changed_at
                 {
                     // A rename or a whole turn between two readings.
-                    self.missed(
-                        AssistantWatchGapReason::CursorReset,
-                        from.changed_at,
-                        now,
-                    );
+                    self.missed(AssistantWatchGapReason::CursorReset, from.changed_at, now);
                 }
             }
             // Progress of running work is no new state and needs no storage.
@@ -507,9 +511,7 @@ impl Watch {
     /// Otherwise it is taken over silently.
     fn appears(&self, start: Start, change: bool, reading: &Reading) -> bool {
         match start {
-            Start::First => {
-                !change && !matches!(self.source, AssistantWatchSource::Project { .. })
-            }
+            Start::First => !change && !matches!(self.source, AssistantWatchSource::Project { .. }),
             // A shared entry exists only once, so it cannot be repeated.
             Start::Lost => !change && reading.shared.is_some(),
             Start::Known { forgotten } => {
@@ -687,6 +689,38 @@ mod tests {
 
     fn event(event: AssistantWatchEvent) -> Vec<Notice> {
         vec![Notice::Event(event)]
+    }
+
+    #[test]
+    fn a_server_reports_its_return_after_an_outage_of_a_minute() -> TestResult {
+        use AssistantWatchEvent::{Available, Unreachable};
+        let node = AssistantWatchSource::Node {
+            node: "other".try_into()?,
+        };
+        let named = AssistantWatchPredicate::Events {
+            on: vec![Available, Unreachable],
+        };
+        assert!(supports(&node, &named));
+        let here = || reading("one", Condition::Active, 0, 0);
+        // It was off before it was ever read.
+        let (off, none) = observe(
+            watch(node.clone(), named.clone())?,
+            Observation::Unavailable,
+            0,
+        )?;
+        assert!(none.is_empty());
+        let (on, back) = read(off, vec![here()?], 60)?;
+        assert_eq!(back, event(Available));
+        let (on, none) = read(on, vec![here()?], 120)?;
+        assert!(none.is_empty());
+        let (off, none) = observe(on, Observation::Unavailable, 180)?;
+        assert!(none.is_empty());
+        // A shorter outage gives nothing.
+        assert!(read(off.clone(), vec![here()?], 239)?.1.is_empty());
+        let (off, gone) = observe(off, Observation::Unavailable, 240)?;
+        assert_eq!(gone, event(Unreachable));
+        assert_eq!(read(off, vec![here()?], 300)?.1, event(Available));
+        Ok(())
     }
 
     #[test]

@@ -1362,7 +1362,7 @@ fn watch(
                 },
             ))
         }
-        R::Protected => refused(Block::NotEnrolled),
+        R::Protected { .. } => refused(Block::NotEnrolled),
         _ => Err(Stop::Conflict),
     }
 }
@@ -1432,7 +1432,7 @@ fn cancel_watch(ports: &dyn Ports, target: &Target) -> Result<Plan, Stop> {
                 },
             ))
         }
-        R::Protected => refused(Block::NotEnrolled),
+        R::Protected { .. } => refused(Block::NotEnrolled),
         _ => Err(Stop::Conflict),
     }
 }
