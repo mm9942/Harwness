@@ -15,7 +15,7 @@ use std::{
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
             net::UnixStream,
             process::CommandExt,
         },
@@ -132,7 +132,9 @@ fn parent() -> io::Result<()> {
     let target = dir.path().join("target");
     fixture(&target, 0o600)?;
     fixture(&dir.path().join("canary"), 0o644)?;
-    fs::set_permissions(dir.path(), Permissions::from_mode(0o755))?;
+    // Only the observer's group may list and enter the watch root.
+    chown(dir.path(), None, Some(OBSERVER))?;
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o750))?;
     let (mut writer, observer) = UnixStream::pair()?;
     for end in [&writer, &observer] {
         end.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -237,7 +239,8 @@ fn observer() -> io::Result<()> {
                 .is_some_and(|name| name.starts_with(PREFIX))
             && dir.is_dir()
             && dir.uid() == 0
-            && dir.mode() & 0o7777 == 0o755,
+            && dir.gid() == OBSERVER
+            && dir.mode() & 0o7777 == 0o750,
         "unexpected watch root",
     )?;
     let target = root.join("target");

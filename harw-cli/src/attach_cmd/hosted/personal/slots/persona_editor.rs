@@ -717,7 +717,7 @@ impl Chat {
     async fn persona_export(&mut self, path: &Path) -> Result<Report, String> {
         let language = self.language;
         // Ask first, so that a refused path needs no reply.
-        if std::fs::symlink_metadata(path).is_ok() {
+        if taken(path).await {
             return self.persona_unwritten();
         }
         let reply = match self.persona_call(Call::Export {}).await? {
@@ -728,7 +728,10 @@ impl Chat {
         let Outcome::Exported { toml, .. } = &reply.result else {
             return self.persona_outcome(reply.result, None).await;
         };
-        if write_new(path, toml.as_bytes()).is_err() {
+        let (target, text) = (path.to_path_buf(), toml.clone());
+        let written =
+            tokio::task::spawn_blocking(move || write_new(&target, text.as_bytes())).await;
+        if !matches!(written, Ok(Ok(()))) {
             return self.persona_unwritten();
         }
         self.persona_notice(
@@ -771,6 +774,15 @@ impl Chat {
         );
         Ok(report)
     }
+}
+
+/// Whether something already has this name, also a link. The check may block,
+/// so it leaves the runtime. An unfinished check refuses the path.
+async fn taken(path: &Path) -> bool {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::symlink_metadata(path).is_ok())
+        .await
+        .unwrap_or(true)
 }
 
 /// A new private file. An existing file, also a link, stays untouched.
@@ -1946,6 +1958,19 @@ mod tests {
         std::os::unix::fs::symlink(folder.path().join("target.toml"), &link)?;
         assert!(write_new(&link, b"second").is_err());
         assert!(!folder.path().join("target.toml").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_export_path_is_taken_by_a_file_and_by_a_dangling_link() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("persona.toml");
+        assert!(!taken(&path).await);
+        std::fs::write(&path, b"first")?;
+        assert!(taken(&path).await);
+        let link = folder.path().join("link.toml");
+        std::os::unix::fs::symlink(folder.path().join("target.toml"), &link)?;
+        assert!(taken(&link).await);
         Ok(())
     }
 

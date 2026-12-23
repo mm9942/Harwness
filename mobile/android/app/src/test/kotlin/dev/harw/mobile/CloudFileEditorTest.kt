@@ -435,6 +435,36 @@ class CloudFileEditorTest {
         assertFalse(file.exists())
     }
 
+    @Test fun aFailedCleanUpIsNamedButNeverReplacesTheError() {
+        val folder = temporary.newFolder()
+        val left = File(folder, "left.new").apply { writeText("x") }
+        val error = IOException("write")
+        discardAfter(error, left)
+        assertFalse(left.exists())
+        // Nothing was written yet: that is no failure.
+        discardAfter(error, left)
+        assertEquals(0, error.suppressed.size)
+        // A folder with content cannot be removed.
+        File(folder, "kept").writeText("x")
+        discardAfter(error, folder)
+        assertTrue(folder.isDirectory)
+        assertEquals(1, error.suppressed.size)
+    }
+
+    @Test fun aFailedUploadFileKeepsItsFirstErrorAndTheDraft() {
+        val store = store(temporary.newFolder())
+        val name = "1" + CloudDraftStore.UploadEnd
+        val sent = CloudPending.Upload("dir/a.txt", create = false, file = name, transfer = null)
+        val file = store.saveUpload(draft(sent), name, "text".encodeToByteArray())
+        assertTrue(file.delete())
+        assertTrue(File(file, "inside").mkdirs())
+        val error = assertThrows(java.io.FileNotFoundException::class.java) {
+            store.saveUpload(draft(sent), name, "text".encodeToByteArray())
+        }
+        assertTrue(error.suppressed.single() is java.nio.file.DirectoryNotEmptyException)
+        assertEquals(sent, store.found().pending)
+    }
+
     // ---- saving ----
 
     /** Only one text file. [answers] are used one after another, and null means that it worked. */

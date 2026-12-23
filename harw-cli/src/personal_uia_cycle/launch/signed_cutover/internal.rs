@@ -73,23 +73,34 @@ fn publish(root: &Path, name: &str, data: Value) -> TestResult {
     Ok(())
 }
 
+/// Accepts only a fresh private directory. It blocks, so it runs off the runtime.
+fn check_fresh(root: &Path) -> TestResult {
+    let dir = File::from(harw_fsutil::open_dir_nofollow(root)?);
+    harw_fsutil::ensure_owned_directory(&dir)?;
+    if root.canonicalize()? != root
+        || dir.metadata()?.mode() & 0o077 != 0
+        || root.file_name() != Some(std::ffi::OsStr::new("cutover"))
+        || root.read_dir()?.count() != 1
+        || read::<Value>(&root.join("arm.json"))?
+            != json!({"version":1,"purpose":"signed-client-with-internal"})
+    {
+        return Err("expected a fresh disposable EOP owner cutover directory".into());
+    }
+    Ok(())
+}
+
 impl Window {
     pub(super) async fn open() -> TestResult<Option<Self>> {
         let Some(root) = std::env::var_os(WINDOW) else {
             return Ok(None);
         };
         let root = PathBuf::from(root);
-        let dir = File::from(harw_fsutil::open_dir_nofollow(&root)?);
-        harw_fsutil::ensure_owned_directory(&dir)?;
-        if root.canonicalize()? != root
-            || dir.metadata()?.mode() & 0o077 != 0
-            || root.file_name() != Some(std::ffi::OsStr::new("cutover"))
-            || root.read_dir()?.count() != 1
-            || read::<Value>(&root.join("arm.json"))?
-                != json!({"version":1,"purpose":"signed-client-with-internal"})
-        {
-            return Err("expected a fresh disposable EOP owner cutover directory".into());
-        }
+        let checked = root.clone();
+        // The boxed error is not `Send`, so only its text comes back.
+        tokio::task::spawn_blocking(move || {
+            check_fresh(&checked).map_err(|error| error.to_string())
+        })
+        .await??;
         let owner = root.parent().ok_or("missing EOP owner root")?;
         let jobs = JobStore::new(&owner.join("job-root"));
         let records =

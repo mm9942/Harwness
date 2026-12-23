@@ -310,9 +310,9 @@ internal suspend fun checkPersonalUiaAlerts(
         // The host refuses also after a restart, after a changed configuration and while a read mark
         // is set. Only a selection verified just now that the host refuses twice proves an ended release.
         // A stale one proves nothing and waits for the next round.
-        if (check.read(instanceId, reference) != AlertRead.Refused ||
-            check.read(instanceId, reference) != AlertRead.Refused
-        ) continue
+        if (check.read(instanceId, reference) != AlertRead.Refused) continue
+        // The second answer counts only after the first refusal.
+        if (check.read(instanceId, reference) != AlertRead.Refused) continue
         if (!connection.personalUiaSourceCurrent(source)) return
         endPersonalUiaAlert(context, connection, manager, instanceId)
     }

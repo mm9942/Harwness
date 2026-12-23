@@ -420,7 +420,7 @@ internal class CloudDraftStore(
                 output.fd.sync()
             }
         } catch (error: Exception) {
-            file.delete()
+            discardAfter(error, file)
             throw error
         }
         sync(requireNotNull(file.parentFile))
@@ -527,7 +527,7 @@ internal class CloudDraftStore(
             }
             Files.move(next.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
         } catch (error: Exception) {
-            next.delete()
+            discardAfter(error, next)
             throw error
         }
     }
@@ -756,6 +756,15 @@ private fun syncDraftDirectory(directory: File) {
         Os.fsync(opened)
     } finally {
         Os.close(opened)
+    }
+}
+
+/** Removes what a failed write left behind. [error] stays the reported one and also names a file that remains. */
+internal fun discardAfter(error: Exception, file: File) {
+    try {
+        Files.deleteIfExists(file.toPath())
+    } catch (remains: Exception) {
+        error.addSuppressed(remains)
     }
 }
 

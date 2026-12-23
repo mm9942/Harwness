@@ -1287,8 +1287,12 @@ fn run_step(command: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Staging-Verzeichnis neben den Binaries; wird beim Verlassen entfernt.
-struct Staging(PathBuf);
+/// Staging-Verzeichnis neben den Binaries; wird beim Verlassen entfernt,
+/// solange `keep` es nicht freigibt.
+struct Staging {
+    path: PathBuf,
+    remove: bool,
+}
 
 impl Staging {
     fn create(bindir: &Path) -> Result<Self, String> {
@@ -1297,7 +1301,7 @@ impl Staging {
         for attempt in 0..100 {
             let path = bindir.join(format!(".harw-update-{}-{attempt}", std::process::id()));
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => return Ok(Self { path, remove: true }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(format!("{} nicht anlegbar: {error}", path.display()));
@@ -1311,20 +1315,21 @@ impl Staging {
     }
 
     /// Lässt das Verzeichnis liegen und nennt es.
-    fn keep(self) -> PathBuf {
-        let path = self.0.clone();
-        std::mem::forget(self);
-        path
+    fn keep(mut self) -> PathBuf {
+        self.remove = false;
+        self.path.clone()
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.remove {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 

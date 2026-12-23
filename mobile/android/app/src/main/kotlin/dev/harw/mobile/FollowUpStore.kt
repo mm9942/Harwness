@@ -122,7 +122,7 @@ internal class FollowUpStore(
             }
             Files.move(next.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
         } catch (error: Exception) {
-            next.delete()
+            discardAfter(error, next)
             throw error
         }
         syncDirectory(directory)

@@ -4205,7 +4205,8 @@ mod tests {
                 return Ok(());
             }
             yield_now().await;
-            std::thread::sleep(Duration::from_micros(200));
+            // Not the sleep of the runtime: its paused clock would run on.
+            spawn_blocking(|| std::thread::sleep(Duration::from_micros(200))).await?;
         }
         Err("it did not happen".into())
     }

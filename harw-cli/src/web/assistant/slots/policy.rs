@@ -69,6 +69,12 @@ enum Wish {
     Resume {},
 }
 
+/// A member that must be present and may be null. A missing one is refused,
+/// which a plain `Option` would read as null. So this is not `transparent`:
+/// serde asks for a newtype here and has none to give for a missing member.
+#[derive(Clone, Deserialize, Serialize)]
+struct Nullable<T>(Option<T>);
+
 /// The settings that a page can change. Every member must be present, because
 /// a forgotten list or limit would lift a restriction. The page only
 /// shows the age limit for memories and sends it back unchanged.
@@ -78,19 +84,13 @@ struct Wishes {
     background: Mode,
     memory_capture: bool,
     research: Research,
-    #[serde(deserialize_with = "Option::deserialize")]
-    topics: Option<Vec<String>>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    sources: Option<Vec<String>>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    projects: Option<Vec<String>>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    sessions: Option<Vec<SessionId>>,
+    topics: Nullable<Vec<String>>,
+    sources: Nullable<Vec<String>>,
+    projects: Nullable<Vec<String>>,
+    sessions: Nullable<Vec<SessionId>>,
     budget: Amounts,
-    #[serde(deserialize_with = "Option::deserialize")]
-    research_days: Option<u16>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    notice_days: Option<u16>,
+    research_days: Nullable<u16>,
+    notice_days: Nullable<u16>,
     quiet_notices: Vec<Kind>,
 }
 
@@ -98,26 +98,19 @@ struct Wishes {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Amounts {
-    #[serde(deserialize_with = "Option::deserialize")]
-    model_calls: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    tokens: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    cost_micro_usd: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    wall_seconds: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    web_requests: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    wakes: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    concurrent: Option<String>,
+    model_calls: Nullable<String>,
+    tokens: Nullable<String>,
+    cost_micro_usd: Nullable<String>,
+    wall_seconds: Nullable<String>,
+    web_requests: Nullable<String>,
+    wakes: Nullable<String>,
+    concurrent: Nullable<String>,
 }
 
 impl Amounts {
     fn new(budget: &Budget) -> Self {
-        fn text(value: Option<impl ToString>) -> Option<String> {
-            value.map(|value| value.to_string())
+        fn text(value: Option<impl ToString>) -> Nullable<String> {
+            Nullable(value.map(|value| value.to_string()))
         }
         Self {
             model_calls: text(budget.model_calls),
@@ -132,13 +125,13 @@ impl Amounts {
 
     fn budget(&self) -> Result<Budget> {
         Ok(Budget {
-            model_calls: amount(self.model_calls.as_deref())?,
-            tokens: amount(self.tokens.as_deref())?,
-            cost_micro_usd: amount(self.cost_micro_usd.as_deref())?,
-            wall_seconds: amount(self.wall_seconds.as_deref())?,
-            web_requests: amount(self.web_requests.as_deref())?,
-            wakes: amount(self.wakes.as_deref())?,
-            concurrent: amount(self.concurrent.as_deref())?,
+            model_calls: amount(self.model_calls.0.as_deref())?,
+            tokens: amount(self.tokens.0.as_deref())?,
+            cost_micro_usd: amount(self.cost_micro_usd.0.as_deref())?,
+            wall_seconds: amount(self.wall_seconds.0.as_deref())?,
+            web_requests: amount(self.web_requests.0.as_deref())?,
+            wakes: amount(self.wakes.0.as_deref())?,
+            concurrent: amount(self.concurrent.0.as_deref())?,
         })
     }
 }
@@ -149,13 +142,13 @@ impl Wishes {
             background: settings.background,
             memory_capture: settings.memory_capture,
             research: settings.research,
-            topics: settings.topics.clone(),
-            sources: settings.sources.clone(),
-            projects: settings.projects.clone(),
-            sessions: settings.sessions.clone(),
+            topics: Nullable(settings.topics.clone()),
+            sources: Nullable(settings.sources.clone()),
+            projects: Nullable(settings.projects.clone()),
+            sessions: Nullable(settings.sessions.clone()),
             budget: Amounts::new(&settings.budget),
-            research_days: settings.retention.research_days,
-            notice_days: settings.retention.notice_days,
+            research_days: Nullable(settings.retention.research_days),
+            notice_days: Nullable(settings.retention.notice_days),
             quiet_notices: settings.quiet_notices.clone(),
         }
     }
@@ -166,15 +159,15 @@ impl Wishes {
             background: self.background,
             memory_capture: self.memory_capture,
             research: self.research,
-            topics: self.topics.clone(),
-            sources: self.sources.clone(),
-            projects: self.projects.clone(),
-            sessions: self.sessions.clone(),
+            topics: self.topics.0.clone(),
+            sources: self.sources.0.clone(),
+            projects: self.projects.0.clone(),
+            sessions: self.sessions.0.clone(),
             budget: self.budget.budget()?,
             retention: Retention {
                 memory_days,
-                research_days: self.research_days,
-                notice_days: self.notice_days,
+                research_days: self.research_days.0,
+                notice_days: self.notice_days.0,
             },
             quiet_notices: self.quiet_notices.clone(),
         };
@@ -934,6 +927,48 @@ mod tests {
         ] {
             assert!(parse(unknown.clone()).is_err(), "{unknown}");
         }
+    }
+
+    #[test]
+    fn every_nullable_setting_must_be_present_and_null_stays_null() -> TestResult {
+        let change = |settings: &Value| {
+            parse(json!({
+                "op":"preview", "sharing":"7", "expected":"0", "change":replace(settings.clone()),
+            }))
+        };
+        let lists = [
+            "topics",
+            "sources",
+            "projects",
+            "sessions",
+            "research_days",
+            "notice_days",
+        ];
+        let amounts = [
+            "model_calls",
+            "tokens",
+            "cost_micro_usd",
+            "wall_seconds",
+            "web_requests",
+            "wakes",
+            "concurrent",
+        ];
+        for (parent, members) in [("", &lists[..]), ("/budget", &amounts[..])] {
+            for member in members {
+                let mut value = wishes();
+                value.pointer_mut(parent).ok_or("parent")?[*member] = Value::Null;
+                assert!(change(&value).is_ok(), "{member}");
+                let read: Wishes = serde_json::from_value(value.clone())?;
+                assert_eq!(serde_json::to_value(read)?, value, "{member}");
+                value
+                    .pointer_mut(parent)
+                    .and_then(Value::as_object_mut)
+                    .ok_or("parent")?
+                    .remove(*member);
+                assert!(change(&value).is_err(), "{member}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

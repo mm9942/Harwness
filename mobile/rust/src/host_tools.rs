@@ -1073,7 +1073,7 @@ mod tools {
                 // It may have been stored; the next clean-up decides after its time.
                 Err(HostFail::Host(HostError::Unanswered)) => {}
                 Err(_) => {
-                    let _ = blocking(move || std::fs::remove_dir_all(folder)).await;
+                    let _ = tokio::fs::remove_dir_all(folder).await;
                 }
             }
             stored

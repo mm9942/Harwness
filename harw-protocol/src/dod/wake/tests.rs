@@ -84,6 +84,11 @@ fn no_caller_scope_or_token_on_inspection_withdrawal_or_replies() -> Result<(), 
     ] {
         assert!(serde_json::from_value::<WakeReply>(bad).is_err());
     }
+    for expires in [json!(null), json!(9)] {
+        let wire = json!({"authority":"a".repeat(64),"revision":1,"expires_unix":expires});
+        let reply = serde_json::from_value::<WakeReply>(wire.clone())?;
+        assert_eq!(serde_json::to_value(reply)?, wire);
+    }
     Ok(())
 }
 

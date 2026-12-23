@@ -479,6 +479,22 @@ class DodHandoffTests(unittest.TestCase):
                 self.assertEqual(kwargs["group"], os.getgid())
                 self.assertEqual(kwargs["extra_groups"], [4242])
 
+    def test_a_confirmation_that_is_no_digest_never_reaches_the_child(self):
+        for confirm in ("--help", PIN.upper(), PIN[:-1], PIN + "\n", "0x" + PIN[2:]):
+            with self.subTest(confirm=confirm), self.installation() as setup:
+                with self.assertRaisesRegex(self.provisioner.Refused, "64 lowercase hex digits"):
+                    self.hand_over(setup, confirm)
+                setup.run.assert_not_called()
+                self.assertFalse((setup.legacy / "handed-over.v1").exists())
+                self.assertEqual((setup.legacy / "state.v1").read_bytes(), setup.state)
+
+    def test_a_confirmed_digest_keeps_its_leading_zeros(self):
+        digest = "00" + PIN[2:]
+        with self.installation() as setup:
+            setup.run.return_value = self.reply("published", digest=digest)
+            self.hand_over(setup, digest)
+            self.assertEqual(setup.run.call_args.args[0][1:], ["handoff", "--confirm", digest])
+
     def test_preview_writes_no_mark(self):
         for state in ("preview", "already-published"):
             with self.subTest(state=state), self.installation() as setup:

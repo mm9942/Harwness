@@ -126,14 +126,37 @@ impl WakeRequest {
 /// Revision zero is an unused slot. A withdrawn or expired registration
 /// retains a nonzero revision so stale requests cannot restore an older token.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "WakeReplyFields")]
 pub struct WakeReply {
     /// Opaque commitment to the current enrollment and grant. Mutations
     /// echo this value to fence consent, never to select a different scope.
     pub authority: String,
     pub revision: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub expires_unix: Option<i64>,
+}
+
+/// The strict wire form of a reply.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeReplyFields {
+    authority: String,
+    revision: u64,
+    expires_unix: NullableExpiry,
+}
+
+/// Null means no active registration. A missing expiry is unknown and refused,
+/// which a plain or `transparent` option would read as null.
+#[derive(Deserialize)]
+struct NullableExpiry(Option<i64>);
+
+impl From<WakeReplyFields> for WakeReply {
+    fn from(fields: WakeReplyFields) -> Self {
+        Self {
+            authority: fields.authority,
+            revision: fields.revision,
+            expires_unix: fields.expires_unix.0,
+        }
+    }
 }
 
 impl WakeReply {

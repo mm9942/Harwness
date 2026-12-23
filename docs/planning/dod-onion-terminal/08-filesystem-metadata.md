@@ -74,8 +74,9 @@ Use the sealed `guest.py` suite `fs`. Its guest-only test command is
   --ignored --exact --test-threads=1 --show-output --color never
 ```
 
-1. The root fixture prepares an ephemeral `0755` directory under `/run`,
-   a root-owned `0600` target and a `0644` control file. Before confinement
+1. The root fixture prepares an ephemeral `0750` directory with owner root
+   and group `63180` under `/run`, a root-owned `0600` target and a `0644`
+   control file. Before confinement
    the child running as `63180:63180` with no supplementary groups must
    fail to read the target and succeed in reading the control.
 2. After installing the watch and entering the probe sandbox, the child

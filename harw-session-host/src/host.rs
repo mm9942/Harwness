@@ -341,6 +341,14 @@ struct ForkFolder {
     project_key: Option<String>,
 }
 
+/// The real path of a session store, looked up off the async runtime.
+async fn canonical_root(path: PathBuf) -> Result<PathBuf, HostError> {
+    let found = tokio::task::spawn_blocking(move || std::fs::canonicalize(path))
+        .await
+        .map_err(|_| HostError::Storage("Session store lookup stopped".into()))?;
+    Ok(found?)
+}
+
 struct SlotState {
     record: HostedSessionRecord,
     arbiter: Arbiter,
@@ -6023,6 +6031,12 @@ impl HostConnection {
         Ok((items, folder, root))
     }
 
+    /// The store the driver writes the journal of `id` to.
+    async fn journal_root(&self, id: &SessionId) -> Result<PathBuf, HostError> {
+        let binding = self.host.driver.archive_journal_binding(id)?;
+        canonical_root(binding.root).await
+    }
+
     /// Publish only the supplied fresh destination. Displayed callers reserve
     /// their exact target before this function can create or write anything.
     async fn create_prepared(
@@ -6095,13 +6109,9 @@ impl HostConnection {
         self.granted()?;
         // The core is built in its folder by `create_session` below, so a fork
         // gets the folder of its source before that.
-        let journal_root = |id: &SessionId| -> Result<PathBuf, HostError> {
-            let binding = self.host.driver.archive_journal_binding(id)?;
-            Ok(std::fs::canonicalize(binding.root)?)
-        };
         let folder = match (&displayed, &params.fork_from) {
             (Some((_, folder, root)), _) => {
-                if journal_root(&record.session_id)? != *root {
+                if self.journal_root(&record.session_id).await? != *root {
                     return Err(HostError::Denied(DENIED_FORK_FOREIGN_STORE.into()));
                 }
                 folder.clone().map(|folder| (folder, root.clone()))
@@ -6113,9 +6123,9 @@ impl HostConnection {
                     Some(folder) => {
                         // Asked for only here: a driver without a binding still
                         // forks chats that never named a folder.
-                        let root = std::fs::canonicalize(sessions_root)?;
-                        if journal_root(&record.session_id)? != root
-                            || journal_root(&fork.session_id)? != root
+                        let root = canonical_root(sessions_root.to_path_buf()).await?;
+                        if self.journal_root(&record.session_id).await? != root
+                            || self.journal_root(&fork.session_id).await? != root
                         {
                             return Err(HostError::Denied(DENIED_FORK_FOREIGN_STORE.into()));
                         }
@@ -6127,6 +6137,8 @@ impl HostConnection {
             (None, None) => None,
         };
         if let Some((folder, root)) = folder {
+            // Access may have ended while the paths were looked up.
+            self.granted()?;
             meta::update(&root, &record.session_id, |meta| {
                 meta.cwd = Some(folder.cwd);
                 meta.project_root = folder.project_root;
@@ -10986,6 +10998,19 @@ mod share_tests {
             .map_err(|_| "journal root already set")?;
         let source = t.session_in(&project, Some((&project, "key")))?;
         assert_eq!(t.fork(&source).await?, super::DENIED_FORK_FOREIGN_STORE);
+        assert!(t.built()?.is_empty());
+        // The same for a displayed fork, before anything is written.
+        let new = SessionId::new();
+        let prepared = (Vec::new(), None, std::fs::canonicalize(t.root())?);
+        let displayed = t
+            .caller
+            .create_prepared(fork_of(&source), new.clone(), Some(prepared))
+            .await;
+        assert!(matches!(
+            displayed,
+            Err(HostError::Denied(reason)) if reason == super::DENIED_FORK_FOREIGN_STORE
+        ));
+        assert!(!meta::meta_path(t.root(), &new).exists());
         assert!(t.built()?.is_empty());
 
         // Without a folder the driver needs no journal binding, as before.

@@ -515,9 +515,15 @@ def legacy_dod_state():
 
 def run_dod_handoff(binary, owner, state, confirm):
     """Let the installed owner binary judge the checkpoint as its own account."""
+    command = [str(binary), "handoff"]
+    if confirm:
+        if not is_hex(confirm, 64):
+            raise Refused("Expected --confirm-digest as 64 lowercase hex digits")
+        # Written anew from its number, so no given text can become an option.
+        command += ["--confirm", f"{int(confirm, 16):064x}"]
     try:
         result = subprocess.run(
-            [str(binary), "handoff", *(["--confirm", confirm] if confirm else [])],
+            command,
             input=state, user=owner.pw_uid, group=owner.pw_gid,
             extra_groups=[grp.getgrnam("harw-dod-readers").gr_gid],
             env={"PATH": "/usr/bin:/bin"}, cwd="/", capture_output=True, timeout=120, check=False,
