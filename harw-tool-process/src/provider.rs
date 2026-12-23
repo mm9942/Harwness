@@ -4,11 +4,25 @@
 //! # Verantwortung
 //! - `process.list` — Snapshot plus Auswahl über `harw_killer::api::preview`;
 //!   liefert die getroffenen Prozesse als JSON (`pid`, `ppid`, `uid`, `name`,
-//!   `command`). Sendet **nie** ein Signal.
-//! - `process.kill` — dieselbe Auswahl, dann `harw_killer::api::kill_own`:
+//!   `command`, `argc`, `start_ticks`). Sendet **nie** ein Signal.
+//! - `process.kill` — dieselbe Auswahl, dann `harw_killer::api::kill_own_until`:
 //!   SIGKILL, Warten bis `timeout_secs`, zweites SIGKILL an Überlebende über
 //!   denselben pidfd, Warten bis `kill_wait_secs`. Fremde Prozesse (anderer
 //!   effektiver Benutzer) werden nur berichtet, nie über sudo beendet.
+//!   Jeder angeforderte Selektor ohne Ziel steht mit Grund in `unhandled`. Ein
+//!   Aufruf, nach dem kein Prozess beendet ist, ist ein Tool-Fehler, der den
+//!   Bericht als JSON-Text enthält. `expected` (`pid` plus `start_ticks` aus
+//!   `process.list`) begrenzt den Aufruf auf bereits gesehene Instanzen.
+//!
+//! # Abbruch
+//! Vor jedem Signal prüft der Arbeits-Thread das Abbruch-Token des Kontexts und ob
+//! das Future verworfen wurde; danach sendet er keines mehr. Der Turn-Loop
+//! verwirft das Future beim Abbruch sofort und kann kein spätes Ergebnis
+//! annehmen. Deshalb schreibt der Thread das Ergebnis bereits gesendeter Signale
+//! selbst ins Log (`info`) und hält den Lifetime-Guard bis zu seinem Ende.
+//! Wurde noch kein Prozess signalisiert, endet der Aufruf als `Cancelled`. Steht
+//! für ein Ziel trotzdem schon etwas anderes fest (fremder Prozess, Fehler,
+//! bereits beendet), kommt stattdessen der Bericht mit `cancelled: true`.
 //!
 //! # Sicherheitskontrakt
 //! - Permission: [`harw_authority::Permission::ExecuteProcess`] für **beide**
@@ -41,6 +55,9 @@
 //! Zustandslos. `process.list` ist `parallel_safe`, `process.kill` nicht
 //! (Nebenwirkung). Die blockierenden Aufrufe laufen in
 //! `tokio::task::spawn_blocking`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use harw_tools::{ToolOutput, ToolsError, executor::ToolExecutionContext};
 use serde::Deserialize;
@@ -84,7 +101,7 @@ const ITEM_BUDGET: usize = MAX_OUTPUT_BYTES - 4 * 1024;
 /// Argumente für `process.list`.
 #[derive(Debug, Deserialize, harw_macros::Tool)]
 pub struct ProcessListArgs {
-    /// Process names to select (exact process names as shown by ps). At least one of 'names' or 'pids' is required.
+    /// Process names to select: the exact executable file name, i.e. the basename of /proc/PID/exe (the kernel's short name only when that link is unreadable). It can differ from the name ps shows; a script runs under its interpreter's name. At least one of 'names' or 'pids' is required.
     pub names: Option<Vec<String>>,
     /// Process IDs to select (positive integers). At least one of 'names' or 'pids' is required.
     pub pids: Option<Vec<i64>>,
@@ -95,7 +112,7 @@ pub struct ProcessListArgs {
 /// Argumente für `process.kill`.
 #[derive(Debug, Deserialize, harw_macros::Tool)]
 pub struct ProcessKillArgs {
-    /// Process names to kill (exact process names as shown by ps). At least one of 'names' or 'pids' is required.
+    /// Process names to kill: the exact executable file name, i.e. the basename of /proc/PID/exe (the kernel's short name only when that link is unreadable). It can differ from the name ps shows; a script runs under its interpreter's name. At least one of 'names' or 'pids' is required.
     pub names: Option<Vec<String>>,
     /// Process IDs to kill (positive integers). At least one of 'names' or 'pids' is required.
     pub pids: Option<Vec<i64>>,
@@ -105,6 +122,8 @@ pub struct ProcessKillArgs {
     pub timeout_secs: Option<u64>,
     /// Seconds to wait after the second SIGKILL (1-30, default 2).
     pub kill_wait_secs: Option<u64>,
+    /// Optional binding to processes already seen: 'PID:START_TICKS' values taken from process.list (pid and start_ticks). When given, only these process instances are killed; processes started later are reported and left alive.
+    pub expected: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -221,9 +240,70 @@ fn validate_timings(
     })
 }
 
+/// Prüft die optionale Bindung an gesehene Prozessinstanzen (`PID:START_TICKS`).
+///
+/// Eine leere Liste ist ein Fehler, damit sie nicht mit „keine Bindung“
+/// verwechselt wird. Die Fehlertexte nennen die Position, nie den Inhalt.
+fn validate_expected(expected: Option<Vec<String>>) -> Result<Option<Vec<(i32, u64)>>, String> {
+    let Some(raw) = expected else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err("'expected' must not be empty; omit it to skip the binding".to_owned());
+    }
+    if raw.len() > MAX_PIDS {
+        return Err(format!("too many expected entries (max {MAX_PIDS})"));
+    }
+    let mut identities = Vec::with_capacity(raw.len());
+    for (index, entry) in raw.iter().enumerate() {
+        let identity = entry.trim().split_once(':').and_then(|(pid, ticks)| {
+            let pid = pid.parse::<i32>().ok().filter(|pid| *pid > 0)?;
+            Some((pid, ticks.parse::<u64>().ok()?))
+        });
+        identities.push(identity.ok_or_else(|| {
+            format!(
+                "invalid 'expected' entry {}: use 'PID:START_TICKS' from process.list",
+                index + 1
+            )
+        })?);
+    }
+    Ok(Some(identities))
+}
+
 // ---------------------------------------------------------------------------
 // Hilfsfunktionen
 // ---------------------------------------------------------------------------
+
+/// Meldet dem Arbeits-Thread, dass das Future des Aufrufs nicht mehr existiert.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Tool-Fehler für einen Lauf ohne beendeten Prozess; trägt den Bericht als JSON.
+///
+/// Bewusst nicht über [`error_output`]: der Bericht gehört nicht ins Log.
+fn nothing_terminated(tool: &str, report: &Value) -> ToolOutput {
+    tracing::warn!(tool, "process-Werkzeug hat keinen Prozess beendet");
+    ToolOutput::error(format!(
+        "{tool}: no process was terminated; report: {report}"
+    ))
+}
+
+/// Was ein beendeter `process.kill`-Lauf dem Aufrufer sagt.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum KillAnswer {
+    /// Mindestens ein Ziel ist beendet; der Bericht nennt auch den Rest.
+    Report(Value),
+    /// Kein Prozess ist beendet, obwohl etwas angefordert war.
+    NothingTerminated(Value),
+    /// Abgebrochen, bevor ein Signal gesendet wurde oder ein Ziel ein Ergebnis hatte.
+    Cancelled,
+}
 
 /// Nimmt Elemente auf, solange ihre serialisierte Größe in das Budget passt.
 ///
@@ -264,10 +344,14 @@ fn error_output(tool: &str, message: &str) -> ToolOutput {
 mod platform {
     use std::time::Duration;
 
-    use harw_killer::api::{self, KillOptions, KillReport, KillResult, Selection, TargetInfo};
+    use harw_killer::api::{
+        self, KillOptions, KillReport, KillResult, KillRun, ProcessIdentity, Selection, SkipReason,
+        TargetInfo,
+    };
+    use harw_tools::ToolLifetimeGuard;
     use serde_json::{Value, json};
 
-    use super::{ITEM_BUDGET, KillTimings, SelectorSpec, bounded_items};
+    use super::{ITEM_BUDGET, KillAnswer, KillTimings, SelectorSpec, bounded_items};
 
     /// Übersetzt die geprüfte Auswahl in die `harw-killer`-Form.
     fn selection(spec: SelectorSpec) -> Selection {
@@ -320,70 +404,349 @@ mod platform {
     }
 
     /// `process.kill`: KILL/Warten/KILL für eigene Prozesse.
-    pub(super) async fn kill(spec: SelectorSpec, timings: KillTimings) -> Result<Value, String> {
+    ///
+    /// Das Verwerfen dieses Futures beendet den Arbeits-Thread nicht. Er fragt
+    /// deshalb selbst `should_stop`, hält `guard` bis zu seiner letzten Wirkung
+    /// und protokolliert das Ergebnis, auch wenn es niemand mehr abholt.
+    pub(super) async fn kill(
+        spec: SelectorSpec,
+        timings: KillTimings,
+        expected: Option<Vec<(i32, u64)>>,
+        guard: Option<ToolLifetimeGuard>,
+        should_stop: impl Fn() -> bool + Send + 'static,
+    ) -> Result<KillAnswer, String> {
         let selection = selection(spec);
         let options = KillOptions {
             timeout: Duration::from_secs(timings.timeout_secs),
             kill_wait: Duration::from_secs(timings.kill_wait_secs),
         };
-        let reports = blocking(move || api::kill_own(&selection, &options)).await?;
-        reports_json(&reports)
+        let expected: Option<Vec<ProcessIdentity>> = expected.map(|identities| {
+            identities
+                .into_iter()
+                .map(|(pid, start_ticks)| ProcessIdentity { pid, start_ticks })
+                .collect()
+        });
+        let span = tracing::Span::current();
+        let run = blocking(move || {
+            let _guard = guard;
+            let _entered = span.enter();
+            let run = api::kill_own_until(&selection, expected.as_deref(), &options, &should_stop)?;
+            log_run(&run);
+            Ok(run)
+        })
+        .await?;
+        answer(&run)
+    }
+
+    /// Zahl der Berichte je Ergebnisart.
+    #[derive(Default)]
+    struct Counts {
+        killed: usize,
+        already_exited: usize,
+        survived: usize,
+        errors: usize,
+        not_signalled: usize,
+    }
+
+    impl Counts {
+        /// Zählt jeden Bericht genau einmal.
+        fn of(reports: &[KillReport]) -> Self {
+            let mut counts = Self::default();
+            for report in reports {
+                match &report.result {
+                    KillResult::Killed | KillResult::KilledAfterRetry => counts.killed += 1,
+                    KillResult::AlreadyExited => counts.already_exited += 1,
+                    KillResult::Survived => counts.survived += 1,
+                    KillResult::Error(_) => counts.errors += 1,
+                    KillResult::NotSignalled => counts.not_signalled += 1,
+                }
+            }
+            counts
+        }
+
+        /// Ziele, deren Ende beobachtet wurde.
+        fn gone(&self) -> usize {
+            self.killed + self.already_exited
+        }
+    }
+
+    /// Zusammenfassung ohne Namen; die einzelnen PIDs protokolliert `harw-killer`.
+    fn log_run(run: &KillRun) {
+        let counts = Counts::of(&run.reports);
+        tracing::info!(
+            targets = run.reports.len(),
+            killed = counts.killed,
+            already_exited = counts.already_exited,
+            survived = counts.survived,
+            errors = counts.errors,
+            not_signalled = counts.not_signalled,
+            unhandled = run.unhandled.len(),
+            cancelled = run.cancelled,
+            "process.kill"
+        );
+    }
+
+    /// Wählt die Antwortart nach dem, was wirklich geschehen ist.
+    fn answer(run: &KillRun) -> Result<KillAnswer, String> {
+        let untouched = run
+            .reports
+            .iter()
+            .all(|report| report.result == KillResult::NotSignalled);
+        if run.cancelled && untouched {
+            return Ok(KillAnswer::Cancelled);
+        }
+        let value = reports_json(run)?;
+        Ok(if Counts::of(&run.reports).gone() == 0 {
+            KillAnswer::NothingTerminated(value)
+        } else {
+            KillAnswer::Report(value)
+        })
     }
 
     /// JSON-Form der Berichte plus Zusammenfassung je Ergebnisart.
-    fn reports_json(reports: &[KillReport]) -> Result<Value, String> {
-        let mut killed = 0usize;
-        let mut already_exited = 0usize;
-        let mut survived = 0usize;
-        let mut errors = 0usize;
-        for report in reports {
-            match &report.result {
-                KillResult::Killed | KillResult::KilledAfterRetry => killed += 1,
-                KillResult::AlreadyExited => already_exited += 1,
-                KillResult::Survived => survived += 1,
-                KillResult::Error(_) => errors += 1,
-            }
-        }
-        tracing::info!(
-            targets = reports.len(),
-            killed,
-            already_exited,
-            survived,
-            errors,
-            "process.kill"
-        );
+    fn reports_json(run: &KillRun) -> Result<Value, String> {
+        let counts = Counts::of(&run.reports);
+        let all_terminated = !run.reports.is_empty()
+            && counts.survived == 0
+            && counts.errors == 0
+            && counts.not_signalled == 0
+            && run
+                .unhandled
+                .iter()
+                .all(|entry| entry.reason == SkipReason::AlreadyExited);
+        let outcome = if all_terminated {
+            "all"
+        } else if counts.gone() == 0 {
+            "none"
+        } else {
+            "partial"
+        };
 
-        let mut items = Vec::with_capacity(reports.len());
-        for report in reports {
+        let mut entries = Vec::with_capacity(run.unhandled.len());
+        for entry in &run.unhandled {
+            entries.push(serde_json::to_value(entry).map_err(|error| error.to_string())?);
+        }
+        let mut items = Vec::with_capacity(run.reports.len());
+        for report in &run.reports {
             items.push(serde_json::to_value(report).map_err(|error| error.to_string())?);
         }
-        let total = items.len();
-        let (kept, omitted) = bounded_items(items, ITEM_BUDGET);
+        // Beide Listen teilen sich ein Budget; `unhandled` belegt höchstens die Hälfte.
+        let (unhandled, unhandled_omitted) = bounded_items(entries, ITEM_BUDGET / 2);
+        let used: usize = unhandled
+            .iter()
+            .map(|entry| entry.to_string().len() + 1)
+            .sum();
+        let (kept, omitted) = bounded_items(items, ITEM_BUDGET.saturating_sub(used));
         let mut value = json!({
             "reports": kept,
-            "count": total,
+            "count": run.reports.len(),
             "summary": {
-                "killed": killed,
-                "already_exited": already_exited,
-                "survived": survived,
-                "errors": errors,
+                "killed": counts.killed,
+                "already_exited": counts.already_exited,
+                "survived": counts.survived,
+                "errors": counts.errors,
+                "not_signalled": counts.not_signalled,
             },
-            "all_terminated": survived == 0 && errors == 0,
-            "truncated": omitted > 0,
+            "unhandled": unhandled,
+            "unhandled_count": run.unhandled.len(),
+            "all_terminated": all_terminated,
+            "outcome": outcome,
+            "cancelled": run.cancelled,
+            "truncated": omitted > 0 || unhandled_omitted > 0,
         });
+        let mut notes = Vec::new();
         if omitted > 0 {
-            value["note"] = json!(format!("{omitted} reports omitted (output limit ~64 KiB)"));
+            notes.push(format!("{omitted} reports omitted"));
+        }
+        if unhandled_omitted > 0 {
+            notes.push(format!("{unhandled_omitted} unhandled entries omitted"));
+        }
+        if !notes.is_empty() {
+            value["note"] = json!(format!("{} (output limit ~64 KiB)", notes.join(", ")));
         }
         Ok(value)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        //! Reine Tests der Antwortwahl; keine Prozesse, keine Signale.
+        use harw_killer::api::Unhandled;
+
+        use super::*;
+
+        fn report(pid: i32, result: KillResult) -> KillReport {
+            KillReport {
+                target: TargetInfo {
+                    pid,
+                    ppid: 1,
+                    uid: 1000,
+                    name: "sleep".to_owned(),
+                    command: "sleep <redacted: 1 args>".to_owned(),
+                    argc: 1,
+                    start_ticks: 7,
+                },
+                result,
+            }
+        }
+
+        fn unhandled(pid: i32, reason: SkipReason) -> Unhandled {
+            Unhandled {
+                pid: Some(pid),
+                name: None,
+                reason,
+            }
+        }
+
+        fn run(reports: Vec<KillReport>, unhandled: Vec<Unhandled>, cancelled: bool) -> KillRun {
+            KillRun {
+                reports,
+                unhandled,
+                cancelled,
+            }
+        }
+
+        fn report_value(run: &KillRun) -> Result<Value, String> {
+            match answer(run)? {
+                KillAnswer::Report(value) => Ok(value),
+                other => Err(format!("Bericht erwartet: {other:?}")),
+            }
+        }
+
+        fn failure_value(run: &KillRun) -> Result<Value, String> {
+            match answer(run)? {
+                KillAnswer::NothingTerminated(value) => Ok(value),
+                other => Err(format!("Fehlschlag erwartet: {other:?}")),
+            }
+        }
+
+        #[test]
+        fn test_no_target_is_a_failure_with_reason() -> Result<(), String> {
+            let value = failure_value(&run(
+                Vec::new(),
+                vec![unhandled(4242, SkipReason::NotFound)],
+                false,
+            ))?;
+            assert_eq!(value["all_terminated"], false);
+            assert_eq!(value["outcome"], "none");
+            assert_eq!(value["count"], 0);
+            assert_eq!(value["unhandled_count"], 1);
+            assert_eq!(
+                value["unhandled"][0],
+                json!({"pid": 4242, "reason": "not_found"})
+            );
+            // Auch ohne jeden Eintrag ist eine leere Auswahl kein Erfolg.
+            let empty = failure_value(&run(Vec::new(), Vec::new(), false))?;
+            assert_eq!(empty["all_terminated"], false);
+            Ok(())
+        }
+
+        #[test]
+        fn test_protected_request_makes_the_result_partial() -> Result<(), String> {
+            let value = report_value(&run(
+                vec![report(42, KillResult::Killed)],
+                vec![unhandled(1, SkipReason::Protected)],
+                false,
+            ))?;
+            assert_eq!(value["outcome"], "partial");
+            assert_eq!(value["all_terminated"], false);
+            assert_eq!(value["summary"]["killed"], 1);
+            assert_eq!(
+                value["unhandled"],
+                json!([{"pid": 1, "reason": "protected"}])
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_only_survivors_is_a_failure() -> Result<(), String> {
+            let value = failure_value(&run(
+                vec![
+                    report(42, KillResult::Survived),
+                    report(43, KillResult::Error("x".to_owned())),
+                ],
+                Vec::new(),
+                false,
+            ))?;
+            assert_eq!(value["summary"]["survived"], 1);
+            assert_eq!(value["summary"]["errors"], 1);
+            assert_eq!(value["outcome"], "none");
+            Ok(())
+        }
+
+        #[test]
+        fn test_everything_terminated() -> Result<(), String> {
+            let value = report_value(&run(
+                vec![
+                    report(42, KillResult::Killed),
+                    report(43, KillResult::AlreadyExited),
+                ],
+                vec![unhandled(44, SkipReason::AlreadyExited)],
+                false,
+            ))?;
+            assert_eq!(value["all_terminated"], true);
+            assert_eq!(value["outcome"], "all");
+            assert_eq!(value["cancelled"], false);
+            assert_eq!(value["truncated"], false);
+            Ok(())
+        }
+
+        #[test]
+        fn test_cancellation_keeps_results_of_sent_signals() -> Result<(), String> {
+            for reports in [Vec::new(), vec![report(42, KillResult::NotSignalled)]] {
+                let answer = answer(&run(reports, Vec::new(), true))?;
+                assert!(matches!(answer, KillAnswer::Cancelled), "{answer:?}");
+            }
+            // Ein schon feststehender Fehler geht auch ohne Signal nicht verloren.
+            let foreign = run(
+                vec![
+                    report(42, KillResult::NotSignalled),
+                    report(43, KillResult::Error("x".to_owned())),
+                ],
+                Vec::new(),
+                true,
+            );
+            assert_eq!(failure_value(&foreign)?["cancelled"], true);
+            let value = report_value(&run(
+                vec![
+                    report(42, KillResult::Killed),
+                    report(43, KillResult::NotSignalled),
+                ],
+                Vec::new(),
+                true,
+            ))?;
+            assert_eq!(value["cancelled"], true);
+            assert_eq!(value["outcome"], "partial");
+            assert_eq!(value["summary"]["not_signalled"], 1);
+            // Ein Überlebender hat ein Signal erhalten: das ist kein reiner Abbruch.
+            let survived = run(vec![report(42, KillResult::Survived)], Vec::new(), true);
+            assert_eq!(failure_value(&survived)?["cancelled"], true);
+            Ok(())
+        }
+
+        #[test]
+        fn test_both_lists_share_the_output_budget() -> Result<(), String> {
+            let reports = (1..=2000).map(|pid| report(pid, KillResult::Killed));
+            let missing = (3000..=6000).map(|pid| unhandled(pid, SkipReason::NotFound));
+            let value = report_value(&run(reports.collect(), missing.collect(), false))?;
+            assert!(value.to_string().len() <= super::super::MAX_OUTPUT_BYTES);
+            assert_eq!(value["truncated"], true);
+            assert_eq!(value["count"], 2000);
+            assert_eq!(value["unhandled_count"], 3001);
+            let note = value["note"].as_str().unwrap_or_default();
+            assert!(note.contains("reports omitted"), "{note}");
+            assert!(note.contains("unhandled entries omitted"), "{note}");
+            Ok(())
+        }
     }
 }
 
 /// Ersatz auf Nicht-Linux-Zielen: jeder Aufruf ist ein klarer Tool-Fehler.
 #[cfg(not(target_os = "linux"))]
 mod platform {
+    use harw_tools::ToolLifetimeGuard;
     use serde_json::Value;
 
-    use super::{KillTimings, SelectorSpec};
+    use super::{KillAnswer, KillTimings, SelectorSpec};
 
     /// Fehlermeldung für nicht unterstützte Plattformen.
     const UNSUPPORTED: &str =
@@ -395,7 +758,13 @@ mod platform {
     }
 
     /// `process.kill` ist außerhalb von Linux nicht verfügbar.
-    pub(super) async fn kill(_spec: SelectorSpec, _timings: KillTimings) -> Result<Value, String> {
+    pub(super) async fn kill(
+        _spec: SelectorSpec,
+        _timings: KillTimings,
+        _expected: Option<Vec<(i32, u64)>>,
+        _guard: Option<ToolLifetimeGuard>,
+        _should_stop: impl Fn() -> bool + Send + 'static,
+    ) -> Result<KillAnswer, String> {
         Err(UNSUPPORTED.to_owned())
     }
 }
@@ -407,16 +776,21 @@ mod platform {
 /// Zeigt, welche Prozesse eine Auswahl treffen würde, ohne zu signalisieren.
 #[harw_macros::tool(
     name = "process.list",
-    model_description = "Read-only preview of processes matching exact names and/or pids (at least one required; uid only filters). Never selects PID 1, the agent or its ancestors. Returns escaped names and argc, never argument values. Use before process.kill. Linux only.",
+    model_description = "Read-only preview of processes matching exact executable file names (not always the name ps shows) and/or pids (at least one required; uid only filters). Never selects PID 1, the agent or its ancestors. Returns escaped names, argc and start_ticks, never argument values. Use before process.kill. Linux only.",
     description = "Lists the processes a selection would match, without sending any signal. \
-                   Select by 'names' (exact process names) and/or 'pids'; at least one of the \
-                   two is required. Optional 'uid' only keeps processes of that user. PID 1, \
-                   the agent's own process and its ancestors are never selected. Returns JSON \
+                   Select by 'names' and/or 'pids'; at least one of the two is required. A name \
+                   is the exact executable file name, i.e. the basename of /proc/PID/exe, or \
+                   the kernel's short name only when that link is unreadable; it can differ \
+                   from the name ps shows, and a script runs under its interpreter's name. \
+                   Optional 'uid' only keeps processes of that user. PID 1, the agent's own \
+                   process and its ancestors are never selected. Returns JSON \
                    {targets:[{pid, ppid, uid, name, command, argc}], count, truncated}. 'name' \
                    is the escaped executable name; 'command' is that name plus \
                    '<redacted: N args>' (or the name alone without arguments) and never \
-                   contains argument values; 'argc' is the number of arguments. Use this \
-                   before process.kill to confirm the targets. Linux only. Read-only.",
+                   contains argument values; 'argc' is the number of arguments; each target \
+                   also has 'start_ticks', its kernel start time, for the 'expected' argument \
+                   of process.kill. Use this before process.kill to confirm the targets. \
+                   Linux only. Read-only.",
     permission = "execute_process",
     parallel_safe
 )]
@@ -439,20 +813,30 @@ async fn process_list(
 /// Beendet ausgewählte eigene Prozesse mit SIGKILL (zweiter Versuch nach Timeout).
 #[harw_macros::tool(
     name = "process.kill",
-    model_description = "DESTRUCTIVE: SIGKILLs processes matching exact names and/or pids (at least one required; uid only filters), retrying survivors after timeout_secs (1-60, default 5), then waiting kill_wait_secs (1-30, default 2). Current user only, no sudo; PID 1, the agent and its ancestors are protected. Run process.list first. Linux only. Requires user approval.",
+    model_description = "DESTRUCTIVE: SIGKILLs processes matching exact executable file names (not always the name ps shows) and/or pids (at least one required; uid only filters), retrying survivors after timeout_secs (1-60, default 5), then waiting kill_wait_secs (1-30, default 2). Current user only, no sudo; PID 1, the agent and its ancestors are protected. Requests without a target are listed in unhandled; if nothing was terminated the call is an error with the report. Run process.list first and pass its pid:start_ticks as expected. Linux only. Requires user approval.",
     description = "DESTRUCTIVE: terminates the selected processes with SIGKILL (no graceful \
-                   shutdown). Select by 'names' (exact process names) and/or 'pids'; at least \
-                   one of the two is required; optional 'uid' only filters. Survivors get a \
-                   second SIGKILL after 'timeout_secs' (1-60, default 5); the tool then waits \
+                   shutdown). Select by 'names' and/or 'pids'; at least one of the two is \
+                   required. A name is the exact executable file name, i.e. the basename of \
+                   /proc/PID/exe, or the kernel's short name only when that link is unreadable; \
+                   it can differ from the name ps shows, and a script runs under its \
+                   interpreter's name. Optional 'uid' only filters. Survivors get a second \
+                   SIGKILL after 'timeout_secs' (1-60, default 5); the tool then waits \
                    'kill_wait_secs' (1-30, default 2). Only processes of the current user are \
                    killed; processes of other users are reported as errors and never killed \
                    (no sudo). PID 1, the agent's own process and its ancestors are protected. \
-                   Run process.list first. Returns JSON {reports:[{target, result}], count, \
-                   summary, all_terminated}. Linux only. Requires user approval.",
+                   Run process.list first and pass 'pid:start_ticks' of the confirmed targets \
+                   as 'expected': then processes started later under the same name are left \
+                   alive. Returns JSON {reports:[{target, result}], count, summary, unhandled, \
+                   all_terminated, outcome, cancelled}. 'unhandled' lists every requested pid \
+                   or name without a target as {pid?, name?, reason}, for example not_found, \
+                   protected, uid_mismatch or not_expected; 'outcome' is all, partial or none; \
+                   'cancelled' means the call was cancelled and no further signals were sent. \
+                   A call that terminated nothing is an error containing this report. Linux \
+                   only. Requires user approval.",
     permission = "execute_process"
 )]
 async fn process_kill(
-    _context: &ToolExecutionContext,
+    context: &ToolExecutionContext,
     args: ProcessKillArgs,
 ) -> Result<ToolOutput, ToolsError> {
     const TOOL: &str = "process.kill";
@@ -465,16 +849,32 @@ async fn process_kill(
         Ok(timings) => timings,
         Err(message) => return Ok(error_output(TOOL, &message)),
     };
+    let expected = match validate_expected(args.expected) {
+        Ok(expected) => expected,
+        Err(message) => return Ok(error_output(TOOL, &message)),
+    };
     tracing::info!(
         names = ?spec.names,
         pids = ?spec.pids,
         uid = ?spec.uid,
         timeout_secs = timings.timeout_secs,
         kill_wait_secs = timings.kill_wait_secs,
+        expected = expected.as_ref().map(Vec::len),
         "process.kill angefordert"
     );
-    match platform::kill(spec, timings).await {
-        Ok(value) => Ok(ToolOutput::json(value)),
+    let dropped = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(Arc::clone(&dropped));
+    let cancel = context.cancel().cloned();
+    let should_stop = move || {
+        dropped.load(Ordering::SeqCst) || cancel.as_ref().is_some_and(|token| token.is_cancelled())
+    };
+    let guard = context.lifetime_guard().cloned();
+    // Kein vorzeitiges Ende bei Abbruch: wer das Future behält, bekommt das
+    // wirkliche Ergebnis der schon gesendeten Signale.
+    match platform::kill(spec, timings, expected, guard, should_stop).await {
+        Ok(KillAnswer::Report(value)) => Ok(ToolOutput::json(value)),
+        Ok(KillAnswer::NothingTerminated(value)) => Ok(nothing_terminated(TOOL, &value)),
+        Ok(KillAnswer::Cancelled) => Err(ToolsError::Cancelled),
         Err(message) => Ok(error_output(TOOL, &message)),
     }
 }
@@ -724,6 +1124,40 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_expected_accepts_only_pid_and_start_ticks() -> TestResult {
+        assert_eq!(validate_expected(None).map_err(ctx("ohne Bindung"))?, None);
+        let good = validate_expected(Some(vec!["42:98765".to_owned(), " 7:0 ".to_owned()]))
+            .map_err(ctx("gültige Bindung"))?;
+        assert_eq!(good, Some(vec![(42, 98765), (7, 0)]));
+        // Eine leere Liste darf nicht still zu „keine Bindung“ werden.
+        assert!(validate_expected(Some(Vec::new())).is_err());
+        for entry in [
+            "", "42", "42:", ":7", "0:7", "-1:7", "42:-7", "42:7:9", "a:b",
+        ] {
+            let Err(message) = validate_expected(Some(vec![entry.to_owned()])) else {
+                return Err(TestError::Unexpected(format!("{entry} akzeptiert")));
+            };
+            assert!(message.contains("entry 1"), "{message}");
+        }
+        let too_many = (1..=MAX_PIDS + 1).map(|pid| format!("{pid}:1")).collect();
+        assert!(validate_expected(Some(too_many)).is_err());
+        Ok(())
+    }
+
+    /// Der Bericht bleibt aus der Fehlermeldung vollständig lesbar.
+    #[test]
+    fn test_nothing_terminated_error_carries_the_report() -> TestResult {
+        let report = json!({ "outcome": "none", "unhandled": [{ "pid": 1 }] });
+        let message = expect_error(nothing_terminated("process.kill", &report))?;
+        let (_, text) = message
+            .split_once("report: ")
+            .ok_or(TestError::Missing("Bericht in der Meldung"))?;
+        let parsed: Value = serde_json::from_str(text).map_err(ctx("Bericht lesen"))?;
+        assert_eq!(parsed, report);
+        Ok(())
+    }
+
+    #[test]
     fn test_bounded_items_counts_omitted() {
         let items = (0..100).map(|i| json!({ "i": i, "pad": "x".repeat(50) }));
         let (kept, omitted) = bounded_items(items, 700);
@@ -769,6 +1203,52 @@ mod tests {
             assert!(message.contains("seconds"), "{arguments}: {message}");
         }
         Ok(())
+    }
+
+    /// Eine fehlerhafte Bindung wird nie als „keine Bindung“ ausgeführt.
+    #[test]
+    fn test_kill_rejects_malformed_expected() -> TestResult {
+        let harness = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = sandbox_context(harness.path(), vec![Permission::ExecuteProcess])?;
+        let pid = i64::from(i32::MAX);
+        for expected in [json!([]), json!(["12"])] {
+            let arguments = json!({ "pids": [pid], "expected": expected });
+            let message = expect_error(run(&context, "process.kill", arguments)?)?;
+            assert!(message.contains("'expected'"), "{message}");
+        }
+        Ok(())
+    }
+
+    /// Ein schon abgebrochener Turn wählt nichts aus und meldet `Cancelled`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_kill_with_cancelled_turn_reports_cancelled() -> TestResult {
+        use harw_types::cancel::{CancelReason, CancelToken};
+
+        let harness = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let token = CancelToken::new();
+        token.cancel(CancelReason::User);
+        let context =
+            sandbox_context(harness.path(), vec![Permission::ExecuteProcess])?.with_cancel(token);
+        match run(&context, "process.kill", json!({ "pids": [i32::MAX] })) {
+            Err(TestError::Context { source, .. }) => {
+                assert_eq!(source, ToolsError::Cancelled.to_string());
+                Ok(())
+            }
+            other => Err(TestError::Unexpected(format!(
+                "Abbruch erwartet: {other:?}"
+            ))),
+        }
+    }
+
+    /// Das Verwerfen des Futures erreicht den Arbeits-Thread als Stoppsignal.
+    #[test]
+    fn test_stop_on_drop_sets_the_flag() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = StopOnDrop(Arc::clone(&dropped));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]

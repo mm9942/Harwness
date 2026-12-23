@@ -136,6 +136,13 @@ const ESCALATION_PROGRAMS: &[&str] = &[
     "sudo", "sudo-rs", "sudoedit", "doas", "pkexec", "su", "run0",
 ];
 
+/// Der Prozess-Beender (`killer`, `harw kill`): startet für fremde Prozesse
+/// selbst `sudo`, außer mit einer Option aus [`KILLER_WITHOUT_SUDO`].
+pub(crate) const KILLER_PROGRAM: &str = "killer";
+
+/// Optionen, mit denen der Prozess-Beender nie `sudo` startet.
+const KILLER_WITHOUT_SUDO: &[&str] = &["--no-sudo", "--dry-run", "--help", "-h"];
+
 /// Wörter, nach denen in einer Shell-Zeile noch ein Befehl folgt
 /// (Wrapper wie `env sudo …`, `nohup sudo …`, Schlüsselwörter wie `then`).
 const COMMAND_PREFIX_WORDS: &[&str] = &[
@@ -886,6 +893,18 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
             if let Some(found) = escalation_name(word) {
                 return Some(found);
             }
+            let killer = match basename(word) {
+                KILLER_PROGRAM => true,
+                "harw" => words.clone().any(|arg| arg == "kill"),
+                _ => false,
+            };
+            if killer
+                && !words
+                    .clone()
+                    .any(|arg| KILLER_WITHOUT_SUDO.contains(&arg.as_str()))
+            {
+                return Some(KILLER_PROGRAM);
+            }
             if depth < MAX_SHELL_C_DEPTH && SHELL_INTERPRETERS.contains(&basename(word)) {
                 // `bash -c 'cmd'`, `sh -lc "cmd"`: das Argument nach der
                 // ersten Option mit `c` ist selbst eine Befehlszeile.
@@ -917,6 +936,12 @@ fn escalation_program_at_depth(command: &str, depth: u8) -> Option<&'static str>
 /// oder reichten den Befehl an die Nutzerin weiter.
 #[must_use]
 pub fn shell_escalation_message(program: &str) -> String {
+    if program == KILLER_PROGRAM {
+        return "shell.exec: `killer`/`harw kill` läuft hier nur mit `--no-sudo`, weil es für \
+                fremde Prozesse selbst sudo startet. Beende eigene Prozesse mit dem Werkzeug \
+                `process.kill`; seine Freigabe zeigt dem Nutzer, was beendet wird."
+            .to_owned();
+    }
     format!(
         "shell.exec: `{program}` läuft nicht über shell.exec — sudo selbst funktioniert aber: \
          Root-Befehle laufen über das Werkzeug `{SUDO_EXEC_TOOL}` mit exaktem argv (ohne \
@@ -2170,6 +2195,9 @@ mod tests {
             "bash -c 'sudo id'",
             "sh -lc \"apt update && sudo apt upgrade\"",
             "ls\nsudo id",
+            "killer -p node -y",
+            "/usr/bin/harw kill --pid 7 -y",
+            "bash -c 'harw kill -p node -y'",
         ] {
             assert!(escalation_program(command).is_some(), "{command}");
         }
@@ -2190,6 +2218,10 @@ mod tests {
             "echo x # ; sudo id",
             "bash -c 'echo sudo'",
             "bash script.sh sudo",
+            "killer --no-sudo -p node -y",
+            "harw kill -p node --dry-run",
+            "harw doctor",
+            "grep killer notes.md",
         ] {
             assert_eq!(escalation_program(command), None, "{command}");
         }

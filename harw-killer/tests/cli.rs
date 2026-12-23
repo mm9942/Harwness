@@ -156,6 +156,41 @@ fn test_cli_protects_parent_and_init() -> io::Result<()> {
     Ok(())
 }
 
+// An explicitly requested PID that was not handled must not end in success, even
+// when the other target was killed. Needs the `skipped` report and its exit code
+// in `src/lib.rs` (`run`, `report`).
+#[test]
+#[ignore = "requires Linux procfs/pidfd and python3; run make test-system"]
+fn test_cli_unhandled_pid_beside_killed_target_fails() -> io::Result<()> {
+    let mut p = target(false, &marker())?;
+    let out = cli(&["--pid", &p.0.id().to_string(), "1", "--yes", "--json"])?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let value = report(&out)?;
+    assert_eq!(value["results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["results"][0]["outcome"], "killed");
+    assert_eq!(
+        value["skipped"],
+        serde_json::json!([{"pid": 1, "reason": "protected"}])
+    );
+    assert_eq!(
+        p.0.wait()?.signal(),
+        Some(rustix::process::Signal::KILL.as_raw())
+    );
+    Ok(())
+}
+
+// Without any target the documented exit code 2 stays, also with --yes.
+#[test]
+#[ignore = "requires Linux procfs/pidfd and python3; run make test-system"]
+fn test_cli_missing_pid_has_no_match() -> io::Result<()> {
+    // Above every kernel pid_max, so no process can hold this PID.
+    assert_eq!(
+        cli(&["--pid", "2147483647", "--yes"])?.status.code(),
+        Some(2)
+    );
+    Ok(())
+}
+
 // Exercise parser failures at the binary boundary in addition to pure unit tests.
 #[test]
 #[ignore = "requires Linux procfs/pidfd and python3; run make test-system"]

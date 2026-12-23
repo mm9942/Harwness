@@ -21,9 +21,9 @@ platform notes) see [`docs/setup/build-prerequisites.md`](build-prerequisites.md
   step.
 - **Optional — PDF reports:** a TeX Live distribution with XeLaTeX, if you
   want `harw`-generated reports rendered to PDF.
-- **Optional — `killer` pidfd path:** Linux kernel ≥ 5.3 for `pidfd`-based
-  process identity. On older kernels `killer` falls back to PID-based
-  termination.
+- **Optional — `killer`:** Linux kernel ≥ 5.3 for `pidfd`-based process
+  identity. On older kernels `killer` ends nothing; it never falls back to
+  plain PIDs, because a PID can be reused.
 - **Building from source:** rustup. The toolchain is pinned in
   [`rust-toolchain.toml`](../../rust-toolchain.toml) (currently `1.98.1`)
   and installs automatically on first `cargo`/`make` invocation — see

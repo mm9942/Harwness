@@ -38,7 +38,9 @@ use std::time::Duration;
     group(ArgGroup::new("selector").required(true).multiple(true).args(["process", "pid", "helper"]))
 )]
 pub(crate) struct Cli {
-    /// Exact executable names; accepts multiple names and repeated -p flags.
+    /// Exact executable basenames from /proc/PID/exe (the kernel comm only if that
+    /// link is unreadable), which may differ from the names ps shows; accepts
+    /// multiple names and repeated -p flags.
     #[arg(short = 'p', long, num_args = 1.., value_name = "NAME", value_parser = process_name)]
     pub(crate) process: Vec<String>,
     /// Explicit positive PIDs; accepts multiple values and repeated --pid flags.

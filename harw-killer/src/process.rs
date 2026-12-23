@@ -4,6 +4,7 @@
 //! brackets pidfd acquisition with identity checks and retains the handle. This
 //! module creates no threads or locks and never sends a signal. Optional metadata
 //! failures are logged; missing required identity data prevents selection.
+//! Requested selectors that led to no target are reported with their reason.
 //!
 //! # Examples
 //! ```no_run
@@ -17,9 +18,12 @@ use crate::{
     cli::Cli,
     error::{Error, Result},
     pidfd::PidFd,
-    types::{Process, Target},
+    types::{Process, SkipReason, Skipped, Target},
 };
 use std::{collections::HashSet, fs, io, path::Path};
+
+/// Longest kernel comm name in bytes (TASK_COMM_LEN without its NUL).
+const COMM_BYTES: usize = 15;
 
 /// Parse PPID, kernel start ticks and comm without splitting the comm contents.
 ///
@@ -99,6 +103,7 @@ pub(crate) fn stat(pid: u32, text: &str) -> Result<(u32, u64, String)> {
 /// Executable access may be denied for foreign owners or absent for kernel
 /// threads; then the kernel comm is used. Unreadable argv becomes an empty string,
 /// so command-line selectors cannot accidentally match the executable fallback.
+/// A name that is not UTF-8 is decoded lossily and never fails the snapshot.
 /// # Errors
 /// Required stat/status I/O and parsing failures are contextual application errors.
 /// # Returns and ownership
@@ -113,12 +118,14 @@ pub(crate) fn stat(pid: u32, text: &str) -> Result<(u32, u64, String)> {
 pub(crate) fn read(pid: u32) -> Result<Process> {
     let base = Path::new("/proc").join(pid.to_string());
     let stat_path = base.join("stat");
-    let contents = fs::read_to_string(&stat_path)
+    // Only comm can hold non-UTF-8 bytes; numbers and delimiters are ASCII.
+    let contents = fs::read(&stat_path)
         .map_err(|source| Error::io("read process stat", Some(&stat_path), source))?;
-    let (ppid, start_ticks, comm) = stat(pid, &contents)?;
+    let (ppid, start_ticks, comm) = stat(pid, &String::from_utf8_lossy(&contents))?;
     let status_path = base.join("status");
-    let status = fs::read_to_string(&status_path)
+    let status = fs::read(&status_path)
         .map_err(|source| Error::io("read process status", Some(&status_path), source))?;
+    let status = String::from_utf8_lossy(&status);
     let input = status
         .lines()
         .find_map(|line| line.strip_prefix("Uid:"))
@@ -239,6 +246,7 @@ pub(crate) fn protected() -> Result<HashSet<u32>> {
 
 /// Compare a borrowed metadata snapshot against UID and selector constraints.
 /// Names and PIDs are additive; the optional UID constraint applies to both.
+/// A name that was not valid UTF-8 matches by PID only.
 /// # Returns and ownership
 /// Returns whether a name or PID matches and the UID filter permits it.
 /// Borrows every input; no I/O, allocation, locks or threads.
@@ -251,10 +259,51 @@ pub(crate) fn protected() -> Result<HashSet<u32>> {
 /// # Ok::<(), crate::error::Error>(())
 /// ```
 pub(crate) fn matches(cli: &Cli, process: &Process) -> bool {
-    if cli.uid.is_some_and(|uid| uid != process.uid) {
-        return false;
+    uid_allowed(cli, process) && requested(cli, process)
+}
+
+/// Whether the optional effective-UID filter permits this process.
+fn uid_allowed(cli: &Cli, process: &Process) -> bool {
+    cli.uid.is_none_or(|uid| uid == process.uid)
+}
+
+/// Whether a PID or name selector names this process, ignoring the UID filter.
+fn requested(cli: &Cli, process: &Process) -> bool {
+    cli.pid.contains(&process.pid) || requested_name(cli, process).is_some()
+}
+
+/// Return the requested name equal to the process name.
+///
+/// A lossily decoded name never matches: different byte sequences share the same
+/// replacement characters, so equality would not prove the requested process.
+fn requested_name<'a>(cli: &'a Cli, process: &Process) -> Option<&'a String> {
+    if process.name.contains(char::REPLACEMENT_CHARACTER) {
+        return None;
     }
-    cli.pid.contains(&process.pid) || cli.process.iter().any(|name| name == &process.name)
+    cli.process.iter().find(|name| **name == process.name)
+}
+
+/// Return the requested name that a non-UTF-8 process name could stand for.
+///
+/// That is the literal lossy text, or a longer requested name whose kernel comm
+/// was cut inside a multi-byte character. A hit is only reported, never killed.
+fn possible_name<'a>(cli: &'a Cli, process: &Process) -> Option<&'a String> {
+    let (prefix, rest) = process.name.split_once(char::REPLACEMENT_CHARACTER)?;
+    // A cut character leaves at most three of its bytes behind.
+    let truncated =
+        process.executable.is_none() && rest.is_empty() && prefix.len() + 3 >= COMM_BYTES;
+    cli.process.iter().find(|name| {
+        **name == process.name || (truncated && name.len() > COMM_BYTES && name.starts_with(prefix))
+    })
+}
+
+/// Describe a discovered process that did not become a target.
+fn skip(cli: &Cli, process: &Process, reason: SkipReason) -> Skipped {
+    Skipped {
+        pid: Some(process.pid),
+        name: requested_name(cli, process).cloned(),
+        reason,
+    }
 }
 
 /// Obtain deduplicated candidates from procfs or the explicit CLI PID list.
@@ -301,19 +350,18 @@ fn candidate_ids(cli: &Cli) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
-/// Select matching process instances while retaining their original pidfds.
+/// Selected targets plus every requested selector that led to none.
+pub(crate) struct Candidates {
+    /// Matching process instances with their live pidfds.
+    pub(crate) targets: Vec<Target>,
+    /// Requested selectors and processes without a target, with their reason.
+    pub(crate) skipped: Vec<Skipped>,
+}
+
+/// Select matching process instances, dropping the report of skipped selectors.
 ///
-/// Vanished processes are traced and skipped. Inaccessible processes discovered
-/// during enumeration are logged and skipped; explicit PID access failures and
-/// malformed required identity records are errors. Identity changes never select
-/// a replacement process. Protected ancestors are excluded even for explicit IDs.
-/// # Errors
-/// Invalid selectors, ancestry failures, enumeration errors and unavailable pidfd
-/// support fail the selection without a numeric-PID signalling fallback.
-/// # Returns and ownership
-/// Borrows CLI inputs and returns an owned vector of snapshots plus live pidfds.
-/// Callers must retain these handles through preview, approval and execution.
-/// Blocks for procfs/kernel inspection; no threads or locks are created.
+/// Same selection, errors and ownership as [`select_reported`]; for callers that
+/// only display the targets.
 /// # Examples
 /// ```ignore
 /// use clap::Parser;
@@ -323,12 +371,57 @@ fn candidate_ids(cli: &Cli) -> Result<Vec<u32>> {
 /// # Ok::<(), crate::error::Error>(())
 /// ```
 pub(crate) fn select(cli: &Cli) -> Result<Vec<Target>> {
+    Ok(select_reported(cli)?.targets)
+}
+
+/// Select matching process instances while retaining their original pidfds.
+///
+/// Vanished processes are traced and skipped. Inaccessible processes discovered
+/// during enumeration are logged and skipped; explicit PID access failures and
+/// malformed required identity records are errors. Identity changes never select
+/// a replacement process. Protected ancestors are excluded even for explicit IDs.
+/// Every requested PID and name without a target is returned as [`Skipped`].
+/// # Errors
+/// Invalid selectors, ancestry failures, enumeration errors and unavailable pidfd
+/// support fail the selection without a numeric-PID signalling fallback.
+/// # Returns and ownership
+/// Borrows CLI inputs and returns owned snapshots plus live pidfds and skip entries.
+/// Callers must retain these handles through preview, approval and execution.
+/// Blocks for procfs/kernel inspection; no threads or locks are created.
+/// # Examples
+/// ```ignore
+/// use clap::Parser;
+/// let cli = crate::cli::Cli::parse_from(["killer", "-p", "cargo", "--dry-run"]);
+/// let found = crate::process::select_reported(&cli)?;
+/// assert!(found.targets.iter().all(|target| target.process.name == "cargo"));
+/// # Ok::<(), crate::error::Error>(())
+/// ```
+pub(crate) fn select_reported(cli: &Cli) -> Result<Candidates> {
     let excluded = protected()?;
     let mut targets = Vec::new();
+    let mut skipped = Vec::new();
     for pid in candidate_ids(cli)? {
         if excluded.contains(&pid) {
+            // Read only to report a name match; protection holds either way.
+            let process = read(pid).ok();
+            let name = process
+                .as_ref()
+                .and_then(|process| requested_name(cli, process));
             if cli.pid.contains(&pid) {
                 tracing::warn!(pid, "protected process excluded");
+                skipped.push(Skipped {
+                    pid: Some(pid),
+                    name: name.cloned(),
+                    reason: SkipReason::Protected,
+                });
+            } else if let (Some(process), Some(_)) = (&process, name) {
+                // A name match outside the UID filter was not requested at all.
+                let reason = if uid_allowed(cli, process) {
+                    SkipReason::Protected
+                } else {
+                    SkipReason::UidMismatch
+                };
+                skipped.push(skip(cli, process, reason));
             }
             continue;
         }
@@ -346,13 +439,32 @@ pub(crate) fn select(cli: &Cli) -> Result<Vec<Target>> {
             }
             Err(error) => return Err(error),
         };
-        if !matches(cli, &before) {
+        if !requested(cli, &before) {
+            let possible = if uid_allowed(cli, &before) {
+                possible_name(cli, &before)
+            } else {
+                None
+            };
+            if let Some(name) = possible {
+                skipped.push(Skipped {
+                    pid: Some(pid),
+                    name: Some(name.clone()),
+                    reason: SkipReason::UnreadableName,
+                });
+            } else if before.name.contains(char::REPLACEMENT_CHARACTER) {
+                tracing::debug!(pid, "process name is not UTF-8; not matched by name");
+            }
+            continue;
+        }
+        if !uid_allowed(cli, &before) {
+            skipped.push(skip(cli, &before, SkipReason::UidMismatch));
             continue;
         }
         let fd = match PidFd::open(pid) {
             Ok(fd) => fd,
             Err(error) if error.is_gone() => {
                 tracing::trace!(pid, error = %error, "process vanished before pidfd acquisition");
+                skipped.push(skip(cli, &before, SkipReason::AlreadyExited));
                 continue;
             }
             Err(error) => return Err(error),
@@ -361,30 +473,100 @@ pub(crate) fn select(cli: &Cli) -> Result<Vec<Target>> {
             Ok(process) => process,
             Err(error) if error.is_gone() => {
                 tracing::trace!(pid, error = %error, "process vanished after pidfd acquisition");
+                skipped.push(skip(cli, &before, SkipReason::AlreadyExited));
                 continue;
             }
             Err(error) => return Err(error),
         };
         if before.start_ticks != after.start_ticks || before.uid != after.uid {
             tracing::warn!(pid, "process identity changed during selection; skipped");
+            skipped.push(skip(cli, &before, SkipReason::IdentityChanged));
             continue;
         }
         if fd.exited()? {
             tracing::trace!(pid, "selected process already exited");
+            skipped.push(skip(cli, &before, SkipReason::AlreadyExited));
             continue;
         }
         if matches(cli, &after) {
             targets.push(Target { process: after, fd });
         }
     }
-    Ok(targets)
+    let selected: Vec<(u32, &str)> = targets
+        .iter()
+        .map(|target| (target.process.pid, target.process.name.as_str()))
+        .collect();
+    let skipped = complete_skips(cli, &selected, skipped);
+    for entry in &skipped {
+        // Explicitly requested protected processes were already reported above.
+        if entry.reason != SkipReason::Protected {
+            tracing::info!(
+                pid = ?entry.pid,
+                name = ?entry.name,
+                reason = ?entry.reason,
+                "requested selector has no target"
+            );
+        }
+    }
+    Ok(Candidates { targets, skipped })
+}
+
+/// Account for every requested PID and name after the discovery loop.
+///
+/// Filtered or exited processes are no loss when only their name was requested
+/// and that name produced another target; those entries are dropped. Selectors
+/// with neither a target (`targets` holds PID and name) nor an entry become
+/// [`SkipReason::NotFound`]. Pure and infallible.
+fn complete_skips(cli: &Cli, targets: &[(u32, &str)], mut skipped: Vec<Skipped>) -> Vec<Skipped> {
+    // A lossy target name was selected by PID and proves nothing about a name.
+    let produced = |name: &str| {
+        !name.contains(char::REPLACEMENT_CHARACTER)
+            && targets.iter().any(|(_, target)| *target == name)
+    };
+    skipped.retain(|entry| {
+        let droppable = matches!(
+            entry.reason,
+            SkipReason::UidMismatch | SkipReason::AlreadyExited
+        );
+        let explicit = entry.pid.is_some_and(|pid| cli.pid.contains(&pid));
+        !droppable || explicit || !entry.name.as_deref().is_some_and(produced)
+    });
+    for &pid in &cli.pid {
+        if !targets.iter().any(|(target, _)| *target == pid)
+            && !skipped.iter().any(|entry| entry.pid == Some(pid))
+        {
+            skipped.push(Skipped {
+                pid: Some(pid),
+                name: None,
+                reason: SkipReason::NotFound,
+            });
+        }
+    }
+    for name in &cli.process {
+        if !produced(name)
+            && !skipped
+                .iter()
+                .any(|entry| entry.name.as_ref() == Some(name))
+        {
+            skipped.push(Skipped {
+                pid: None,
+                name: Some(name.clone()),
+                reason: SkipReason::NotFound,
+            });
+        }
+    }
+    skipped
 }
 
 #[cfg(test)]
 mod tests {
     //! Pure procfs parser and selector tests without host process dependencies.
-    use super::{matches, split_argv, stat};
-    use crate::{cli::Cli, error::Error, types::Process};
+    use super::{complete_skips, matches, possible_name, split_argv, stat};
+    use crate::{
+        cli::Cli,
+        error::Error,
+        types::{Process, SkipReason, Skipped},
+    };
     use clap::Parser;
 
     /// Assemble field 3..22 with controlled comm and starttime.
@@ -399,6 +581,19 @@ mod tests {
             let parsed = stat(42, &stat_record(name, "98765"))?;
             assert_eq!(parsed, (7, 98765, name.to_owned()));
         }
+        Ok(())
+    }
+
+    /// Invalid bytes inside comm leave the numeric identity fields intact.
+    #[test]
+    fn test_stat_tolerates_non_utf8_comm() -> std::result::Result<(), Error> {
+        let mut record = b"42 (a\xff)\xc3".to_vec();
+        record.extend_from_slice(b") S 7 ");
+        record.extend_from_slice(["0"; 17].join(" ").as_bytes());
+        record.extend_from_slice(b" 98765");
+        let (ppid, ticks, name) = stat(42, &String::from_utf8_lossy(&record))?;
+        assert_eq!((ppid, ticks), (7, 98765));
+        assert_eq!(name, "a\u{fffd})\u{fffd}");
         Ok(())
     }
 
@@ -489,5 +684,105 @@ mod tests {
         assert!(!matches(&cli, &snapshot));
         snapshot.name = "rust-analyzer".to_owned();
         assert!(matches(&cli, &snapshot));
+    }
+
+    // A lossy name proves no identity, not even against the same request text.
+    #[test]
+    fn test_matching_rejects_lossy_names() {
+        let mut snapshot = process();
+        snapshot.name = "car\u{fffd}o".to_owned();
+        let cli = Cli::try_parse_from(["killer", "-p", "car\u{fffd}o"]).unwrap();
+        assert!(!matches(&cli, &snapshot));
+        assert!(possible_name(&cli, &snapshot).is_some());
+        let cli = Cli::try_parse_from(["killer", "--pid", "42"]).unwrap();
+        assert!(matches(&cli, &snapshot));
+    }
+
+    // Only a comm cut inside a character can stand for a longer requested name.
+    #[test]
+    fn test_possible_name_for_truncated_comm() {
+        let mut snapshot = process();
+        snapshot.name = "abcdefghijklmn\u{fffd}".to_owned();
+        snapshot.executable = None;
+        let request = ["killer", "-p", "node", "abcdefghijklmn\u{e9}xyz"];
+        let long = Cli::try_parse_from(request).unwrap();
+        assert_eq!(
+            possible_name(&long, &snapshot).map(String::as_str),
+            Some("abcdefghijklmn\u{e9}xyz")
+        );
+        for request in ["abcdefghijklmn", "unrelated-long-process-name"] {
+            let cli = Cli::try_parse_from(["killer", "-p", request]).unwrap();
+            assert_eq!(possible_name(&cli, &snapshot), None, "{request}");
+        }
+        // A readable executable name is complete, so nothing was cut.
+        snapshot.executable = Some("/opt/abcdefghijklmn\u{fffd}".to_owned());
+        assert_eq!(possible_name(&long, &snapshot), None);
+        // A short prefix cannot result from the kernel limit.
+        snapshot.executable = None;
+        snapshot.name = "abc\u{fffd}".to_owned();
+        assert_eq!(possible_name(&long, &snapshot), None);
+    }
+
+    /// Build one skip entry without a live process.
+    fn skipped(pid: Option<u32>, name: Option<&str>, reason: SkipReason) -> Skipped {
+        Skipped {
+            pid,
+            name: name.map(str::to_owned),
+            reason,
+        }
+    }
+
+    // Requested PIDs and names without any trace are reported once each.
+    #[test]
+    fn test_complete_skips_reports_missing_selectors_once() {
+        let cli = Cli::try_parse_from([
+            "killer", "--pid", "42", "43", "43", "-p", "cargo", "node", "node",
+        ])
+        .unwrap();
+        assert_eq!(
+            complete_skips(&cli, &[(42, "cargo")], Vec::new()),
+            [
+                skipped(Some(43), None, SkipReason::NotFound),
+                skipped(None, Some("node"), SkipReason::NotFound),
+            ]
+        );
+    }
+
+    // A filtered or exited name match counts only while the name has no target.
+    #[test]
+    fn test_complete_skips_filters_covered_names() {
+        let cli = Cli::try_parse_from(["killer", "-p", "cargo", "--uid", "1000"]).unwrap();
+        let filtered = skipped(Some(50), Some("cargo"), SkipReason::UidMismatch);
+        let exited = skipped(Some(51), Some("cargo"), SkipReason::AlreadyExited);
+        let entries = vec![filtered, exited];
+        assert!(complete_skips(&cli, &[(42, "cargo")], entries.clone()).is_empty());
+        assert_eq!(complete_skips(&cli, &[], entries.clone()), entries);
+        // An explicitly requested PID stays visible despite the covered name.
+        let cli = Cli::try_parse_from(["killer", "-p", "cargo", "--pid", "50"]).unwrap();
+        assert_eq!(
+            complete_skips(&cli, &[(42, "cargo")], entries.clone()),
+            entries[..1]
+        );
+    }
+
+    // A protected request keeps its single entry beside a selected target.
+    #[test]
+    fn test_complete_skips_keeps_protected_entry() {
+        let cli = Cli::try_parse_from(["killer", "--pid", "42", "1"]).unwrap();
+        let entries = vec![skipped(Some(1), None, SkipReason::Protected)];
+        assert_eq!(
+            complete_skips(&cli, &[(42, "cargo")], entries.clone()),
+            entries
+        );
+    }
+
+    // A lossy target selected by PID does not satisfy the same lossy name.
+    #[test]
+    fn test_complete_skips_ignores_lossy_target_names() {
+        let cli = Cli::try_parse_from(["killer", "--pid", "42", "-p", "car\u{fffd}o"]).unwrap();
+        assert_eq!(
+            complete_skips(&cli, &[(42, "car\u{fffd}o")], Vec::new()),
+            [skipped(None, Some("car\u{fffd}o"), SkipReason::NotFound)]
+        );
     }
 }

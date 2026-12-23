@@ -61,7 +61,7 @@ semantics are unchanged from the standalone design above.
   `<exe> --helper …`; `HelperInvocation::Subcommand(["kill"])` starts it as
   `<exe> kill --helper …`, so that `harw kill …` takes the same path.
 - `src/api.rs`: a programmatic interface for agents (`preview`,
-  `kill_own`). It uses the same selection and the same KILL/wait/KILL
+  `kill_own`, `kill_own_until`). It uses the same selection and the same KILL/wait/KILL
   engine, but **never** starts sudo: foreign-owned targets get an error
   result instead.
 - `harw kill` (in `harw-cli`) forwards all arguments unchanged to

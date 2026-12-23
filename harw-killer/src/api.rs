@@ -1,11 +1,17 @@
 //! Programmatische Schnittstelle für Agenten: Vorschau und Beenden eigener Prozesse.
 //!
-//! Die API verwendet exakt dieselbe Auswahl wie die CLI (`process::select`:
+//! Die API verwendet exakt dieselbe Auswahl wie die CLI (`process::select_reported`:
 //! procfs-Snapshot, Schutz von PID 1, eigenem Prozess und allen Vorfahren,
 //! Start-Tick-/UID-Prüfung rund um das Öffnen des pidfd) und dieselbe Engine
-//! (`engine::terminate`: KILL, Warten bis `timeout`, erneutes KILL an
+//! (`engine::terminate_until`: KILL, Warten bis `timeout`, erneutes KILL an
 //! Überlebende über dasselbe gehaltene pidfd, Warten bis `kill_wait`). Es gibt keinen
 //! Fallback auf `kill(numeric_pid)`.
+//!
+//! [`kill_own_until`] ist die vollständige Form von [`kill_own`]: Sie ist
+//! abbrechbar, kann auf bereits gesehene Prozessinstanzen ([`ProcessIdentity`])
+//! begrenzt werden und nennt jeden angeforderten Selektor ohne Ziel samt Grund
+//! ([`Unhandled`]). Alle fehlbaren Schritte liegen vor dem ersten Signal; danach
+//! kann kein Fehler die Berichte gesendeter Signale verwerfen.
 //!
 //! Unterschiede zur CLI:
 //! - Es gibt keine interaktive Bestätigung; der Aufruf von [`kill_own`] selbst ist
@@ -40,12 +46,14 @@ use crate::{
     engine,
     error::{Error, Result},
     process,
-    types::{Completion, Outcome, Process, Target},
+    types::{Completion, Outcome, Process, Skipped, Target},
     typestate::plan::Plan,
 };
 use clap::Parser;
 use serde::Serialize;
 use std::time::Duration;
+
+pub use crate::types::SkipReason;
 
 /// Fehlermeldung für Ziele, die einem anderen Benutzer gehören.
 const FOREIGN: &str = "fremder Prozess: sudo nicht erlaubt";
@@ -53,9 +61,10 @@ const FOREIGN: &str = "fremder Prozess: sudo nicht erlaubt";
 /// Generische Prozessauswahl: exakte Namen und/oder PIDs, optional nach UID gefiltert.
 ///
 /// Namen und PIDs bilden eine Vereinigung; `uid` schränkt beide ein (effektive UID).
-/// Namen sind exakte Executable-Basenamen (kein Pfad, kein Regex). Mindestens ein
-/// Name oder eine PID ist Pflicht. Die Werte werden nur geborgt; die Auswahl
-/// selbst bleibt beim Aufrufer.
+/// Namen sind exakte Executable-Basenamen (kein Pfad, kein Regex): der Basename von
+/// `/proc/PID/exe`, nur bei unlesbarem Link der Kernel-`comm`. Der von `ps`
+/// gezeigte Name kann abweichen. Mindestens ein Name oder eine PID ist Pflicht.
+/// Die Werte werden nur geborgt; die Auswahl selbst bleibt beim Aufrufer.
 ///
 /// # Beispiele
 /// ```
@@ -95,6 +104,43 @@ pub struct TargetInfo {
     pub command: String,
     /// Anzahl der Argumente nach argv[0] (0, wenn argv unlesbar ist).
     pub argc: usize,
+    /// Startzeit in Kernel-Ticks seit dem Booten; bildet mit `pid` die
+    /// [`ProcessIdentity`] der Instanz.
+    pub start_ticks: u64,
+}
+
+/// Identität einer bereits gesehenen Prozessinstanz (PID plus Startzeit).
+///
+/// Eine wiederverwendete PID hat eine andere Startzeit und gilt deshalb nicht als
+/// dieselbe Instanz. Reines Vergleichsdatum, keine Signal-Capability.
+///
+/// # Beispiele
+/// ```
+/// use harw_killer::api::ProcessIdentity;
+/// let seen = ProcessIdentity { pid: 42, start_ticks: 100 };
+/// assert_ne!(seen, ProcessIdentity { pid: 42, start_ticks: 101 });
+/// ```
+// Reine Wertsemantik; Copy, da nur zwei Zahlen enthalten sind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    /// Prozess-ID, wie von [`TargetInfo::pid`] gemeldet.
+    pub pid: i32,
+    /// Startzeit, wie von [`TargetInfo::start_ticks`] gemeldet.
+    pub start_ticks: u64,
+}
+
+/// Angeforderter Selektor oder Prozess, der nicht zum Ziel wurde.
+// Serialize lässt fehlende Angaben weg; `reason` ist snake_case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Unhandled {
+    /// Angeforderte PID oder PID des über den Namen gefundenen Prozesses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// Angeforderter Name (escaped, begrenzt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Grund, aus dem kein Ziel entstand.
+    pub reason: SkipReason,
 }
 
 /// Endergebnis für ein Ziel.
@@ -113,6 +159,8 @@ pub enum KillResult {
     AlreadyExited,
     /// Exit innerhalb der Wartegrenzen nicht beobachtet (z. B. D-State).
     Survived,
+    /// Abgebrochen, bevor dieses Ziel ein Signal erhielt.
+    NotSignalled,
     /// Fehler für dieses Ziel (z. B. fremder Prozess, Signal verweigert).
     Error(String),
 }
@@ -131,7 +179,7 @@ impl KillResult {
     pub fn success(&self) -> bool {
         match self {
             Self::Killed | Self::KilledAfterRetry | Self::AlreadyExited => true,
-            Self::Survived | Self::Error(_) => false,
+            Self::Survived | Self::NotSignalled | Self::Error(_) => false,
         }
     }
 }
@@ -144,6 +192,17 @@ pub struct KillReport {
     pub target: TargetInfo,
     /// Ergebnis der KILL/Warten/KILL-Sequenz.
     pub result: KillResult,
+}
+
+/// Vollständiges Ergebnis eines [`kill_own_until`]-Laufs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillRun {
+    /// Ein Bericht je ausgewähltem Ziel, nach PID sortiert.
+    pub reports: Vec<KillReport>,
+    /// Angeforderte Selektoren und Prozesse ohne Ziel; nie signalisiert.
+    pub unhandled: Vec<Unhandled>,
+    /// Wahr, wenn der Aufrufer bis zum Ende des Laufs einen Abbruch verlangt hat.
+    pub cancelled: bool,
 }
 
 /// Zeitgrenzen der Terminierung; Standard wie in der CLI: 5 s / 2 s.
@@ -219,42 +278,149 @@ pub fn preview(sel: &Selection) -> Result<Vec<TargetInfo>> {
 /// # Ok::<(), harw_killer::Error>(())
 /// ```
 pub fn kill_own(sel: &Selection, opts: &KillOptions) -> Result<Vec<KillReport>> {
+    kill_own_until(sel, None, opts, &|| false).map(|run| run.reports)
+}
+
+/// Wie [`kill_own`], aber abbrechbar, an gesehene Prozesse bindbar und mit den
+/// angeforderten Selektoren, die zu keinem Ziel führten.
+///
+/// `expected` engt nur ein: Ein ausgewählter Prozess, dessen PID und Startzeit
+/// nicht in der Liste stehen, wird als [`SkipReason::NotExpected`] gemeldet und nie
+/// signalisiert. `should_stop` wird vor der Auswahl, vor jedem einzelnen Signal und
+/// während des Wartens gefragt und muss nach `true` dabei bleiben. Danach wird
+/// nichts mehr gesendet; bereits signalisierte Ziele werden noch höchstens rund
+/// eine Sekunde beobachtet, damit ihr Ergebnis berichtet werden kann.
+///
+/// # Errors
+/// Wie bei [`kill_own`]. Ein `Err` bedeutet immer, dass kein Signal gesendet wurde.
+///
+/// # Beispiele
+/// ```no_run
+/// use harw_killer::api::{KillOptions, ProcessIdentity, Selection, kill_own_until, preview};
+/// let sel = Selection { names: vec!["sleep".to_owned()], ..Default::default() };
+/// let seen: Vec<_> = preview(&sel)?
+///     .iter()
+///     .map(|t| ProcessIdentity { pid: t.pid, start_ticks: t.start_ticks })
+///     .collect();
+/// let run = kill_own_until(&sel, Some(&seen), &KillOptions::default(), &|| false)?;
+/// println!("{} ohne Ziel", run.unhandled.len());
+/// # Ok::<(), harw_killer::Error>(())
+/// ```
+pub fn kill_own_until(
+    sel: &Selection,
+    expected: Option<&[ProcessIdentity]>,
+    opts: &KillOptions,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<KillRun> {
     let cli = to_cli(sel)?;
+    if should_stop() {
+        return Ok(KillRun {
+            reports: Vec::new(),
+            unhandled: Vec::new(),
+            cancelled: true,
+        });
+    }
+    let process::Candidates { targets, skipped } = process::select_reported(&cli)?;
+    let mut unhandled = skipped
+        .into_iter()
+        .map(to_unhandled)
+        .collect::<Result<Vec<_>>>()?;
+    let mut bound = Vec::with_capacity(targets.len());
+    // Vor dem ersten Signal vollständig aufbauen: ab dann darf nichts mehr scheitern.
+    let mut infos = Vec::with_capacity(targets.len());
+    for target in targets {
+        let info = info(&target.process)?;
+        if is_expected(expected, &info) {
+            infos.push(info);
+            bound.push(target);
+        } else {
+            tracing::info!(pid = info.pid, "process not among the expected instances");
+            unhandled.push(Unhandled {
+                pid: Some(info.pid),
+                name: sel
+                    .names
+                    .iter()
+                    .any(|name| *name == target.process.name)
+                    .then_some(info.name),
+                reason: SkipReason::NotExpected,
+            });
+        }
+    }
     // Der API-Aufruf selbst ist die ausdrückliche Absicht; keine Rückfrage.
-    let plan = Plan::new(process::select(&cli)?).approve();
+    let plan = Plan::new(bound).approve();
     let euid = rustix::process::geteuid().as_raw();
-    let (own, foreign): (Vec<&Target>, Vec<&Target>) =
-        plan.targets().iter().partition(|t| t.process.uid == euid);
+    let (own, foreign): (Vec<(&Target, TargetInfo)>, Vec<(&Target, TargetInfo)>) = plan
+        .targets()
+        .iter()
+        .zip(infos)
+        .partition(|(target, _)| target.process.uid == euid);
     tracing::info!(
         own = own.len(),
         foreign = foreign.len(),
         "api termination starting"
     );
-    let handles: Vec<_> = own.iter().map(|t| (t.process.pid, &t.fd)).collect();
-    let mut outcomes = engine::terminate(&handles, opts.timeout, opts.kill_wait);
+    let handles: Vec<_> = own
+        .iter()
+        .map(|(target, _)| (target.process.pid, &target.fd))
+        .collect();
+    let mut outcomes = engine::terminate_until(&handles, opts.timeout, opts.kill_wait, should_stop);
     let mut reports = Vec::with_capacity(plan.targets().len());
-    for target in own {
+    for (target, info) in own {
         let result = match outcomes.iter().position(|o| o.pid == target.process.pid) {
             Some(index) => to_result(outcomes.swap_remove(index)),
             None => KillResult::Error("kein Ergebnis der Terminierung".to_owned()),
         };
         reports.push(KillReport {
-            target: info(&target.process)?,
+            target: info,
             result,
         });
     }
-    for target in foreign {
+    for (target, info) in foreign {
         tracing::warn!(
             pid = target.process.pid,
             "foreign process skipped; api never uses sudo"
         );
         reports.push(KillReport {
-            target: info(&target.process)?,
+            target: info,
             result: KillResult::Error(FOREIGN.to_owned()),
         });
     }
     reports.sort_by_key(|r| r.target.pid);
-    Ok(reports)
+    Ok(KillRun {
+        reports,
+        unhandled,
+        cancelled: should_stop(),
+    })
+}
+
+/// Ob ein Ziel zu den gesehenen Instanzen gehört; ohne Bindung gilt jedes.
+fn is_expected(expected: Option<&[ProcessIdentity]>, target: &TargetInfo) -> bool {
+    expected.is_none_or(|seen| {
+        seen.contains(&ProcessIdentity {
+            pid: target.pid,
+            start_ticks: target.start_ticks,
+        })
+    })
+}
+
+// Übersetzt einen internen Auslassungsgrund; Namen werden wie Zielnamen escapt.
+fn to_unhandled(entry: Skipped) -> Result<Unhandled> {
+    let pid = entry
+        .pid
+        .map(|pid| {
+            i32::try_from(pid).map_err(|_| Error::ProcFormat {
+                pid,
+                field: "PID range",
+            })
+        })
+        .transpose()?;
+    Ok(Unhandled {
+        pid,
+        name: entry
+            .name
+            .map(|name| harw_untrusted_text::escape_line(&name, NAME_CHARS)),
+        reason: entry.reason,
+    })
 }
 
 // Übersetzt die Auswahl in dieselbe validierte CLI-Struktur wie der Binary-Pfad.
@@ -303,6 +469,7 @@ fn info(process: &Process) -> Result<TargetInfo> {
         name,
         command,
         argc,
+        start_ticks: process.start_ticks,
     })
 }
 
@@ -338,6 +505,7 @@ fn to_result(outcome: Outcome) -> KillResult {
         Completion::KilledAfterRetry => KillResult::KilledAfterRetry,
         Completion::AlreadyExited => KillResult::AlreadyExited,
         Completion::Survived => KillResult::Survived,
+        Completion::NotSignalled => KillResult::NotSignalled,
         Completion::Error => KillResult::Error(
             outcome
                 .detail
@@ -438,6 +606,11 @@ mod tests {
                 KillResult::Survived,
             ),
             (
+                Completion::NotSignalled,
+                Some("d".to_owned()),
+                KillResult::NotSignalled,
+            ),
+            (
                 Completion::Error,
                 Some("x".to_owned()),
                 KillResult::Error("x".to_owned()),
@@ -457,6 +630,7 @@ mod tests {
         }
         assert!(KillResult::KilledAfterRetry.success());
         assert!(!KillResult::Error(FOREIGN.to_owned()).success());
+        assert!(!KillResult::NotSignalled.success());
     }
 
     // Standardwerte entsprechen den CLI-Standardwerten.
@@ -478,15 +652,75 @@ mod tests {
                 name: "sleep".to_owned(),
                 command: "sleep <redacted: 1 args>".to_owned(),
                 argc: 1,
+                start_ticks: 98765,
             },
             result: KillResult::KilledAfterRetry,
         };
         let value = serde_json::to_value(&report)?;
         assert_eq!(value["result"]["status"], "killed_after_retry");
         assert_eq!(value["target"]["pid"], 42);
+        assert_eq!(value["target"]["start_ticks"], 98765);
+        let spared = serde_json::to_value(KillResult::NotSignalled)?;
+        assert_eq!(spared["status"], "not_signalled");
         let error = serde_json::to_value(KillResult::Error(FOREIGN.to_owned()))?;
         assert_eq!(error["status"], "error");
         assert_eq!(error["detail"], FOREIGN);
+        Ok(())
+    }
+
+    // Fehlende Angaben entfallen; Namen erscheinen nur escapt.
+    #[test]
+    fn test_unhandled_serialization_shape() -> std::result::Result<(), String> {
+        for (entry, expected) in [
+            (
+                Skipped {
+                    pid: Some(1),
+                    name: None,
+                    reason: SkipReason::Protected,
+                },
+                serde_json::json!({"pid": 1, "reason": "protected"}),
+            ),
+            (
+                Skipped {
+                    pid: None,
+                    name: Some("a\nb".to_owned()),
+                    reason: SkipReason::NotFound,
+                },
+                serde_json::json!({"name": "a\\u{000a}b", "reason": "not_found"}),
+            ),
+        ] {
+            let unhandled = to_unhandled(entry).map_err(|e| e.to_string())?;
+            let value = serde_json::to_value(unhandled).map_err(|e| e.to_string())?;
+            assert_eq!(value, expected);
+        }
+        Ok(())
+    }
+
+    // Nur PID und Startzeit gemeinsam bezeichnen dieselbe Instanz.
+    #[test]
+    fn test_expected_binds_pid_and_start_ticks() -> Result<()> {
+        let target = info(&proc_with("sleep", &["sleep", "60"]))?;
+        let identity = |pid, start_ticks| ProcessIdentity { pid, start_ticks };
+        assert!(is_expected(None, &target));
+        assert!(is_expected(
+            Some(&[identity(7, 9), identity(42, 1)]),
+            &target
+        ));
+        assert!(!is_expected(Some(&[identity(42, 2)]), &target));
+        assert!(!is_expected(Some(&[identity(43, 1)]), &target));
+        assert!(!is_expected(Some(&[]), &target));
+        Ok(())
+    }
+
+    // Ein Abbruch vor dem Start wählt nichts aus und signalisiert nichts.
+    #[test]
+    fn test_kill_own_until_stopped_before_selection() -> Result<()> {
+        let sel = Selection {
+            pids: vec![i32::MAX],
+            ..Selection::default()
+        };
+        let run = kill_own_until(&sel, None, &KillOptions::default(), &|| true)?;
+        assert!(run.cancelled && run.reports.is_empty() && run.unhandled.is_empty());
         Ok(())
     }
 
@@ -638,6 +872,38 @@ mod tests {
         let status = child.wait()?;
         assert!(!status.success());
         assert!(matches!(reports.as_slice(), [r] if r.target.pid == pid && r.result.success()));
+        Ok(())
+    }
+
+    // Eine andere Startzeit in `expected` schützt den Prozess vor jedem Signal.
+    #[test]
+    #[ignore = "benötigt Linux procfs, pidfd und ein `sleep`-Programm im PATH"]
+    fn test_unexpected_instance_stays_alive() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let (mut child, pid) = spawn_sleep()?;
+        let sel = Selection {
+            pids: vec![pid],
+            ..Selection::default()
+        };
+        let seen = [ProcessIdentity {
+            pid,
+            start_ticks: u64::MAX,
+        }];
+        let run = kill_own_until(&sel, Some(&seen), &KillOptions::default(), &|| false);
+        let alive = child.try_wait();
+        child.kill()?;
+        child.wait()?;
+        let run = run?;
+        assert!(alive?.is_none(), "unerwartete Instanz wurde beendet");
+        assert!(run.reports.is_empty() && !run.cancelled);
+        assert_eq!(
+            run.unhandled,
+            [Unhandled {
+                pid: Some(pid),
+                name: None,
+                reason: SkipReason::NotExpected,
+            }]
+        );
         Ok(())
     }
 

@@ -21,7 +21,7 @@ exit is never selected.
    targets.
 2. **The agent tool `process.kill`** (crate `harw-tool-process`, see
    `harw-tool-process/src/provider.rs`) — used by the agent runtime through
-   `harw_killer::api::kill_own`. In the approval modes `ask` and `auto`
+   `harw_killer::api::kill_own_until`. In the approval modes `ask` and `auto`
    this path is always approval-gated: it is listed in `ALWAYS_ASK_TOOLS`
    (`harw-registry-defaults`) and is never auto-approved, even with a
    matching allow rule. Under `FullAccess` nothing asks, including this
@@ -31,7 +31,8 @@ exit is never selected.
    result (`"fremder Prozess: sudo nicht erlaubt"`), never signalled, even
    when the caller runs as root — root only kills targets with effective UID
    0 through this API. The companion read-only tool `process.list` previews
-   the same selection without sending any signal.
+   the same selection without sending any signal. See
+   [Agent tool results](#agent-tool-results).
 3. **The standalone `killer` binary** (`harw-killer/src/main.rs`, built from
    this crate's `[[bin]]` target) — the same CLI as `harw kill`, usable
    independently of `harw`.
@@ -52,7 +53,7 @@ Defined in `src/cli.rs`:
 
 | Flag | Meaning |
 | --- | --- |
-| `-p, --process NAME...` | Exact executable basenames to match (repeatable, multiple values). Falls back to `comm` when `/proc/PID/exe` is unreadable. |
+| `-p, --process NAME...` | Exact executable basenames to match (repeatable, multiple values): the last component of `/proc/PID/exe`, or `comm` when that link is unreadable. Not necessarily the name `ps` shows. |
 | `--pid PID...` | Explicit positive PIDs (repeatable, multiple values). |
 | `--uid UID` | Restrict the selection to this effective UID. Not a selector on its own — at least one of `--process`/`--pid` is required. |
 | `-t, --timeout SECS` | Seconds to wait after the first SIGKILL before retrying survivors (default 5, 0..86400). |
@@ -68,6 +69,12 @@ name or PID; `--uid` then filters the whole selection. Multiple matches are
 deduplicated. No regex, globs, or positional arguments; a name like `rustc`
 does not match `rustc-wrapper`. Without any selector, `killer` reports an
 argument error — it never falls back to "select everything".
+
+The name is that of the running executable, not the one `ps` prints: a script
+runs under its interpreter's name, and a process that renames itself keeps its
+executable name here. A name that is not valid UTF-8 is never matched by
+`--process`; such a process can only be selected by `--pid`. When it could be
+the requested one, it is reported as `unreadable_name` and left alive.
 
 ## Examples
 
@@ -89,17 +96,51 @@ The same subcommand works through `harw`, e.g. `harw kill -p cargo -y`.
 
 JSON output (`--json`) stays on stdout; structured tracing diagnostics go to
 stderr. The report schema carries `schema_version`, `dry_run`, `targets`, and
-`results`. Per-target results are one of `killed`, `killed_after_retry`,
-`already_exited`, `survived`, or `error`. A fatal error before the report is
+`results`, plus `skipped`: every requested PID or name that led to no target, as
+`{pid, name, reason}` with the unknown part omitted. The reason is one of
+`not_found`, `protected`, `uid_mismatch`, `already_exited`, `identity_changed`,
+or `unreadable_name`. Per-target results are one of `killed`,
+`killed_after_retry`, `already_exited`, `survived`, `not_signalled` (cancelled
+before any signal; agent API only), or `error`. A fatal error before the report is
 built is printed to stderr only — no full JSON report is promised in that
 case.
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Preview succeeded, or every selected process is confirmed terminated |
-| 1 | An error occurred, or at least one target was not observed as terminated |
-| 2 | No valid selector (clap also uses 2 for invalid arguments) |
+| 1 | An error occurred, at least one target was not observed as terminated, or a requested process was not handled while others were terminated |
+| 2 | Invalid arguments, or no process matched at all |
 | 3 | Interactively aborted |
+
+"Not handled" means a requested PID that is missing, protected, filtered out by
+`--uid`, or changed its identity, and a requested name whose process is
+protected, changed its identity, or has an unreadable name. A name under which
+nothing (or nothing with the given `--uid`) runs does not change the exit code,
+so `killer -p rustc cargo -y` succeeds when only `cargo` was running. A process
+that exited on its own does not change it either.
+
+## Agent tool results
+
+`process.kill` returns the per-target `reports` and lists every requested PID or
+name without a target under `unhandled`, with the reasons above plus
+`not_expected`. `outcome` is `all`, `partial`, or `none`; `all_terminated` is
+true only if at least one target was selected, every request was handled, and
+nothing survived. A call after which no process is terminated is a tool error
+whose message contains the same report as JSON.
+
+- **Binding to a preview.** `process.list` returns `start_ticks` for every
+  process. Passing `PID:START_TICKS` values as `expected` limits the call to
+  exactly these instances. Processes started later under the same name are
+  reported as `not_expected` and stay alive.
+- **Cancellation.** The call checks for cancellation before the selection,
+  before every single signal, and while waiting. After that it sends nothing
+  more; targets that already received a signal are observed for at most about
+  one more second. A call cancelled before its first signal reports only the
+  cancellation, unless a target already has another result (owned by another
+  user, failed, or already exited); then the report is returned with
+  `cancelled: true`, as an error if no process is terminated. The turn loop
+  drops a cancelled call at once, so the result of signals already sent is
+  written to the log at `info` level.
 
 ## Behavior and limits
 
@@ -156,7 +197,7 @@ Blocked `pidfd_getfd` permissions surface as a clearly reported error.
 | `src/types.rs` | Metadata and typed results |
 | `src/error.rs` | Handwritten error domain and source chains |
 | `src/typestate/` | `Plan<Selected>` → `Plan<Approved>` |
-| `src/api.rs` | Programmatic interface for agents (`preview`, `kill_own`); never invokes sudo |
+| `src/api.rs` | Programmatic interface for agents (`preview`, `kill_own`, and the cancellable `kill_own_until`); never invokes sudo |
 | `src/lib.rs` | CLI orchestration (`run_cli`, `HelperInvocation`) shared by `harw kill` and the standalone binary |
 | `src/main.rs` | Thin entry point for the `killer` binary |
 
