@@ -137,13 +137,18 @@ To decide before the work starts:
 - Whether the steward may start a trial run of a new agent before it is saved.
 - Which devices may create or change server agents. Suggested: owner devices.
 
+## S7 — System broadcasts and planned maintenance
+
+The Owner requested a host-level system message plane on 23 December. See [the standalone S7 design and source review](system-broadcast.md) and [the pinned whole-workspace dependency map](system-broadcast-dependency-map.csv). This is an additive plan, not implementation. System messages, maintenance authority and offline delivery remain independent of UIA chats and agent/tool permissions. Rebase and review after #180 merges; packages J–P and their acceptance matrix are defined in S7.
+
 ## Not included
 
 - Anything from PR #180, in particular approving, renewing and adding devices.
 - New provider protocols.
 - The Android settings that PR #180 changes. Only the area "Agents" is new there.
-- Changes to the rights model, sandboxing or the secret store. S6 edits rights
-  inside the existing model only.
+- Changes to agent rights, sandboxing or the secret store. S6 edits rights
+  inside the existing model only. S7 proposes separately scoped human system-message
+  and maintenance rights without widening any agent or tool's authority.
 
 ## Packages
 
