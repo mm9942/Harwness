@@ -1537,7 +1537,7 @@ impl ManagedAgentSpawner {
     /// What `session` may see: a root the rights it gave and the open
     /// requests below it, an orchestrator its own rights and requests and
     /// those that pass through it.
-    pub(super) fn grant_view_of(&self, session: &SessionId) -> GrantView {
+    pub fn grant_view_of(&self, session: &SessionId) -> GrantView {
         let now = Instant::now();
         let mut view = self.grants.view(session, now);
         if self.child_record(session).is_none() {

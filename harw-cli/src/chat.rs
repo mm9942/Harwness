@@ -973,6 +973,21 @@ impl ChatTuiFactory {
     }
 }
 
+// Angenommene Fäden aus `/dream review` warten bei den Vorschlägen der hier
+// beheimateten Assistentin.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn bind_follow_ups(home: &Path, assembly: &RuntimeAssembly) {
+    if !assembly
+        .services()
+        .bind_follow_up_sink(crate::personal_uia_intents::follow_up_sink(home))
+    {
+        tracing::warn!("chat.follow_ups.already_bound");
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "onion")))]
+fn bind_follow_ups(_home: &Path, _assembly: &RuntimeAssembly) {}
+
 impl TuiAssemblyFactory for ChatTuiFactory {
     fn assemble(
         &self,
@@ -991,6 +1006,7 @@ impl TuiAssemblyFactory for ChatTuiFactory {
                 builder.contributor(tools.contributor())
             })?;
             tools.bind(&assembly);
+            bind_follow_ups(&self.inputs.spec.home, &assembly);
             let home = self.inputs.spec.home.clone();
             if let Some(path) = first_folder {
                 use_folder_at_start(home.clone(), tools.clone(), path)?;
@@ -1005,7 +1021,9 @@ impl TuiAssemblyFactory for ChatTuiFactory {
             if first_folder.is_some() {
                 return Err("this build cannot read remote workspaces".to_owned());
             }
-            self.assemble_with(root_session_id, |builder| builder)
+            let (assembly, wiring) = self.assemble_with(root_session_id, |builder| builder)?;
+            bind_follow_ups(&self.inputs.spec.home, &assembly);
+            Ok((assembly, wiring))
         }
     }
 }

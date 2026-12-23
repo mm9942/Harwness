@@ -8,8 +8,11 @@
 //! used, and the same sources are never sent again.
 //!
 //! The answer changes nothing by itself. A note waits for the owner's review,
-//! an opening takes the ordinary path of the contact policy, and everything
-//! else is only shown in the report.
+//! an opening takes the ordinary path of the contact policy, and a memory
+//! suggestion waits with the others of its kind. A reminder, a research and an
+//! open thread wait among the proposals of the conversation, the first two
+//! with the question for their time or address. Everything else is only shown
+//! in the report.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -26,7 +29,8 @@ use harw_fsutil::entry_type_at;
 use harw_memory::{facts::redact, learning_gate::looks_like_instruction};
 use harw_protocol::uia::{
     AssistantBackgroundMode, AssistantCapability, AssistantInstanceKey, AssistantInstanceRef,
-    AssistantNoticeKind, AssistantOwnerWorkReference, AssistantWorkState,
+    AssistantIntentBody, AssistantIntentQuestion, AssistantNoticeKind, AssistantOwnerWorkReference,
+    AssistantWorkState,
 };
 use harw_runtime::PersonalUiaComposer;
 use harw_session_host::{
@@ -54,6 +58,7 @@ use crate::{
     personal_uia_capabilities::activity::list::{self, WorkSources, WorkTarget},
     personal_uia_cycle::require_local_writer,
     personal_uia_grant::Target,
+    personal_uia_intents::{self, Draft, Filed},
     personal_uia_lifecycle::hosted_here,
     personal_uia_memory::{Finding, keep_finding},
     personal_uia_persona::learning::{may_remember, require_remembered},
@@ -103,6 +108,9 @@ const SHOWN: SignedDuration = SignedDuration::from_hours(30 * 24);
 const NOTE: &str = "note";
 const CONNECTION: &str = "connection";
 const SUGGESTION: &str = "suggestion";
+const FOLLOW_UP: &str = "follow_up";
+const REMINDER: &str = "reminder";
+const RESEARCH: &str = "research";
 
 /// The standing choice of the owner. It has no end date and is bound to
 /// neither a grant nor a configuration revision. If the device, its owner
@@ -262,6 +270,9 @@ enum Ref {
         user: ItemId,
         at: Timestamp,
         witness: ContentDigest,
+        /// Over the text of the message. None in an older ledger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<ContentDigest>,
     },
     Work {
         trigger: WorkId,
@@ -285,7 +296,8 @@ struct Proposal {
     field: Option<String>,
     text: String,
     sources: Vec<Ref>,
-    /// Whether it also waits as a note. None before it was filed.
+    /// Whether it also waits for the owner's decision, as a note or among the
+    /// proposals of the conversation. None before it was filed.
     #[serde(default)]
     filed: Option<bool>,
 }
@@ -1775,7 +1787,7 @@ impl Pass<'_> {
     }
 
     /// Check one proposal again and file it. The inner result says whether it
-    /// waits as a note, or why it is left out.
+    /// waits for the owner's decision, or why it is left out.
     fn place(
         &self,
         mounted: &Mounted,
@@ -1868,8 +1880,42 @@ impl Pass<'_> {
                 }
                 Ok(Ok(false))
             }
-            (_, None) => Ok(Ok(false)),
+            (_, None) => match draft(proposal, &approval.zone) {
+                Some(draft) => self.propose(mounted, approval, proposal, draft),
+                None => Ok(Ok(false)),
+            },
             _ => Ok(Err(Dropped::Unsupported)),
+        }
+    }
+
+    /// Let a proposal wait among those of the conversation. It starts nothing.
+    /// A repeated pass finds the same row, because its source, its text and
+    /// its digest come from the stored report.
+    fn propose(
+        &self,
+        mounted: &Mounted,
+        approval: &Approval,
+        proposal: &Proposal,
+        draft: Draft,
+    ) -> Result<Result<bool, Dropped>, HostError> {
+        // A refusal of the list must not look like a withdrawn right, so it
+        // stays inside.
+        let filed = mounted.authorized(approval, |dir, _, record, _| {
+            let key = &record.instance;
+            Ok(origin(key, proposal).and_then(|(source, digest)| {
+                personal_uia_intents::file(dir, key, &source, draft, digest, || self.live())
+            }))
+        })?;
+        match filed {
+            Ok(Filed::Waiting(_)) => Ok(Ok(true)),
+            // The owner has already decided about exactly this one.
+            Ok(Filed::Decided(_)) => Ok(Err(Dropped::Duplicate)),
+            Ok(Filed::Full) => Ok(Ok(false)),
+            Err(error @ HostError::Busy(_)) => Err(error),
+            Err(_) => {
+                tracing::debug!("a look back filed no proposal");
+                Ok(Ok(false))
+            }
         }
     }
 
@@ -2062,6 +2108,71 @@ impl Ref {
     }
 }
 
+/// What the owner would decide about this proposal. None stays only in the
+/// report. The answer has no field for a time or an address, so a reminder
+/// and a research always ask for it. A remembered topic would lose its scope
+/// and its origin here.
+fn draft(proposal: &Proposal, zone: &str) -> Option<Draft> {
+    if proposal
+        .sources
+        .iter()
+        .any(|source| matches!(source, Ref::Topic { .. }))
+    {
+        return None;
+    }
+    let text = proposal.text.clone();
+    let (body, question) = match proposal.kind.as_str() {
+        REMINDER => (
+            AssistantIntentBody::Remind {
+                text,
+                due_at: None,
+                time_zone: zone.to_owned(),
+                repeat: None,
+            },
+            Some(AssistantIntentQuestion::Time),
+        ),
+        RESEARCH => (
+            AssistantIntentBody::Research {
+                topic: text,
+                url: None,
+                due_at: None,
+                time_zone: zone.to_owned(),
+                repeat: None,
+            },
+            Some(AssistantIntentQuestion::Source),
+        ),
+        FOLLOW_UP => (AssistantIntentBody::Note { text }, None),
+        _ => return None,
+    };
+    Some(Draft {
+        body,
+        question,
+        candidates: Vec::new(),
+    })
+}
+
+/// The first cited message of the owner with its digest. Without one the cited
+/// sources together name the proposal.
+fn origin(
+    key: &AssistantInstanceKey,
+    proposal: &Proposal,
+) -> Result<(ItemId, ContentDigest), HostError> {
+    let message = proposal.sources.iter().find_map(|source| match source {
+        Ref::Turn {
+            user,
+            digest: Some(digest),
+            ..
+        } => Some((user.clone(), *digest)),
+        _ => None,
+    });
+    if let Some(message) = message {
+        return Ok(message);
+    }
+    let domain = "harw.personal-uia.look-back-proposal/v1";
+    let source = personal_uia_intents::source_of(domain, key, &proposal.sources)?;
+    Ok((source, ContentDigest::of(proposal.text.as_bytes())))
+}
+
 /// Whether a cited source is still what the model read. A turn never changes,
 /// and the caller has checked that its conversation may be remembered.
 fn stands(mounted: &Mounted, approval: &Approval, source: &Ref) -> Result<bool, HostError> {
@@ -2234,6 +2345,7 @@ fn gather(
                     user: turn.user.clone(),
                     at: pair.recorded_at,
                     witness: done.witness,
+                    digest: Some(turn.digest),
                 },
             },
         ));
@@ -2355,6 +2467,16 @@ fn render(
             shown(&row.text, proposal)
         ));
         lines.push(list(&row.sources));
+        if row.filed == Some(true) && matches!(row.kind.as_str(), REMINDER | RESEARCH | FOLLOW_UP) {
+            lines.push(
+                tr_for(
+                    language,
+                    "uia_notices.reflection_filed",
+                    "Waits among the suggestions for your decision.",
+                )
+                .to_owned(),
+            );
+        }
     }
     lines.push(String::new());
     if report.left_out > 0 {
@@ -2397,13 +2519,13 @@ fn kind_name(language: UiLanguage, kind: &str) -> &'static str {
     let (key, english) = match kind {
         NOTE => ("uia_notices.reflection_kind_note", "Note"),
         "memory" => ("uia_notices.reflection_kind_memory", "Worth remembering"),
-        "follow_up" => ("uia_notices.reflection_kind_follow_up", "Open thread"),
+        FOLLOW_UP => ("uia_notices.reflection_kind_follow_up", "Open thread"),
         CONNECTION => (
             "uia_notices.reflection_kind_connection",
             "Possible connection",
         ),
-        "reminder" => ("uia_notices.reflection_kind_reminder", "Possible reminder"),
-        "research" => ("uia_notices.reflection_kind_research", "Possible research"),
+        REMINDER => ("uia_notices.reflection_kind_reminder", "Possible reminder"),
+        RESEARCH => ("uia_notices.reflection_kind_research", "Possible research"),
         _ => ("uia_notices.reflection_kind_suggestion", "Suggestion"),
     };
     tr_for(language, key, english)
@@ -2741,6 +2863,7 @@ mod tests {
             user: ItemId::try_from_str("private-message-id")?,
             at,
             witness: ContentDigest::of(b"witness"),
+            digest: Some(ContentDigest::of(b"message")),
         };
         Ok(Report {
             id: WorkId::try_from_str("look-back-1")?,
@@ -3124,6 +3247,134 @@ mod tests {
         let text = report_text(UiLanguage::English, &TimeZone::UTC, &report);
         assert!(text.len() <= MAX_REPORT_BYTES && !text.contains('\u{2028}'));
         assert!(text.contains("5. ") && text.contains("Nothing was saved or started."));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_filed_proposal_says_that_it_waits() -> TestResult {
+        let mut report = report(time("2026-05-02T02:00:00Z")?)?;
+        let waits = "Waits among the suggestions for your decision.";
+        let mut shown = |kind: &str, filed| {
+            report.candidates[0].kind = kind.to_owned();
+            report.candidates[0].filed = filed;
+            report_text(UiLanguage::English, &TimeZone::UTC, &report).contains(waits)
+        };
+        for kind in [REMINDER, RESEARCH, FOLLOW_UP] {
+            assert!(shown(kind, Some(true)), "{kind}");
+            assert!(!shown(kind, Some(false)) && !shown(kind, None), "{kind}");
+        }
+        // A note waits in its own review.
+        assert!(!shown(NOTE, Some(true)));
+
+        report.summary = Some("ä".repeat(MAX_SUMMARY_BYTES / 2));
+        report.candidates[0].kind = REMINDER.into();
+        report.candidates[0].filed = Some(true);
+        report.candidates[0].text = "ü".repeat(MAX_TEXT_BYTES / 2);
+        let row = report.candidates[0].clone();
+        report.candidates.resize(MAX_CANDIDATES, row);
+        let text = report_text(UiLanguage::English, &TimeZone::UTC, &report);
+        assert!(text.len() <= MAX_REPORT_BYTES);
+        assert_eq!(text.matches(waits).count(), MAX_CANDIDATES);
+        assert!(text.contains("Nothing was saved or started."));
+        Ok(())
+    }
+
+    #[test]
+    fn a_proposal_asks_for_what_the_look_back_cannot_know() -> TestResult {
+        let mut row = report(time("2026-05-02T02:00:00Z")?)?.candidates.remove(0);
+        // The text names a day, but no time is read from it.
+        let asked = draft(&row, "Europe/Berlin").ok_or("no reminder")?;
+        let AssistantIntentBody::Remind {
+            text,
+            due_at: None,
+            time_zone,
+            repeat: None,
+        } = &asked.body
+        else {
+            return Err("a time was invented".into());
+        };
+        assert_eq!((text, time_zone.as_str()), (&row.text, "Europe/Berlin"));
+        assert_eq!(asked.question, Some(AssistantIntentQuestion::Time));
+
+        row.kind = RESEARCH.into();
+        let asked = draft(&row, "UTC").ok_or("no research")?;
+        assert!(matches!(
+            &asked.body,
+            AssistantIntentBody::Research { topic, url: None, due_at: None, repeat: None, .. }
+                if *topic == row.text
+        ));
+        assert_eq!(asked.question, Some(AssistantIntentQuestion::Source));
+
+        row.kind = FOLLOW_UP.into();
+        let thread = draft(&row, "UTC").ok_or("no thread")?;
+        assert!(matches!(
+            &thread.body,
+            AssistantIntentBody::Note { text } if *text == row.text
+        ));
+        assert!(thread.question.is_none());
+        for kind in ["memory", SUGGESTION, CONNECTION] {
+            row.kind = kind.into();
+            assert!(draft(&row, "UTC").is_none(), "{kind}");
+        }
+
+        row.kind = REMINDER.into();
+        row.sources.push(Ref::Topic {
+            space: "garden".into(),
+            fact: "seeds".into(),
+            revision: 1,
+            digest: ContentDigest::of(b"fact"),
+        });
+        assert!(draft(&row, "UTC").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_pass_finds_the_same_proposal() -> TestResult {
+        let (_folder, dir) = private_directory()?;
+        let key = fixture()?.0.instance;
+        let mut row = report(time("2026-05-02T02:00:00Z")?)?.candidates.remove(0);
+        let put = |row: &Proposal| -> TestResult<Filed> {
+            let (source, digest) = origin(&key, row)?;
+            let draft = draft(row, "UTC").ok_or("no draft")?;
+            Ok(personal_uia_intents::file(
+                &dir,
+                &key,
+                &source,
+                draft,
+                digest,
+                || true,
+            )?)
+        };
+        let (message, digest) = origin(&key, &row)?;
+        assert_eq!(message.as_str(), "private-message-id");
+        assert_eq!(digest, ContentDigest::of(b"message"));
+        let first = put(&row)?;
+        assert!(matches!(first, Filed::Waiting(_)));
+        assert_eq!(put(&row)?, first);
+
+        // An older ledger knows no digest, so all sources name the proposal.
+        if let Ref::Turn { digest, .. } = &mut row.sources[0] {
+            *digest = None;
+        }
+        let (source, digest) = origin(&key, &row)?;
+        assert!(source != message && source == origin(&key, &row)?.0);
+        assert_eq!(digest, ContentDigest::of(row.text.as_bytes()));
+        let second = put(&row)?;
+        assert_ne!(second, first);
+        assert_eq!(put(&row)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_ledger_names_no_message_digest() -> TestResult {
+        let mut old = serde_json::to_value(report(time("2026-05-02T02:00:00Z")?)?)?;
+        let source = old["sources"][0].as_object_mut().ok_or("source")?;
+        assert!(source.remove("digest").is_some());
+        let report: Report = serde_json::from_value(old)?;
+        assert!(matches!(report.sources[0], Ref::Turn { digest: None, .. }));
+        // What an older version wrote stays as it was.
+        let kept = serde_json::to_value(&report)?;
+        assert!(kept["sources"][0].get("digest").is_none());
         Ok(())
     }
 

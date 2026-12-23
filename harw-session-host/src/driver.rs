@@ -18,6 +18,7 @@ use harw_types::{ApprovalActor, ApprovalId, PermissionTier, Principal, ReviewDec
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
+use crate::host::RightGrants;
 use crate::identity::ConnectionId;
 
 /// Boxed future of a driver call.
@@ -703,6 +704,27 @@ pub trait TurnDriver: Send + Sync + 'static {
                 "driver does not support stopping agents".into(),
             ))
         })
+    }
+
+    /// Temporary rights and open right requests below a session, for display.
+    /// Never waits for a running turn and never loads a session: `Ok(None)` =
+    /// not loaded, which is not the same as none. Default: not supported.
+    fn right_grants(&self, _session_id: &SessionId) -> Result<Option<RightGrants>, HostError> {
+        Err(HostError::NotImplemented("temporary rights"))
+    }
+
+    /// Takes a temporary right of this session back or refuses an open request.
+    /// `Ok(Some(n))` = ended, `n` workers cancelled; `Ok(None)` = no such right
+    /// or request here, the same for a foreign, an ended and an unknown id. Only
+    /// narrows. Never called under the slot lock: cancelled workers may report
+    /// through a sink that takes it. Default: not supported.
+    fn revoke_right_grant(
+        &self,
+        _session_id: &SessionId,
+        _right: &str,
+        _note: Option<&str>,
+    ) -> Result<Option<usize>, HostError> {
+        Err(HostError::NotImplemented("temporary rights"))
     }
 
     // The synchronous methods below may be called under the session's slot

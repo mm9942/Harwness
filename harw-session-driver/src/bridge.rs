@@ -105,6 +105,7 @@ use harw_session_host::driver::{
     FailureCause, LastCompaction, LiveAgent, SessionLimits, SessionLimitsView, Setting, TurnDriver,
     TurnInput, TurnOutcome,
 };
+use harw_session_host::host::{OpenRightRequest, RightGrant, RightGrants};
 use harw_session_store::{
     ApprovalRecord, ApprovalResolutionRecord, ApprovalStore, JobStore, SessionStoreError,
 };
@@ -320,6 +321,25 @@ pub trait CoreRuntime: Send + Sync + 'static {
     /// a running agent was signalled. Default: no agent known.
     fn stop_agent(&self, _session_id: &SessionId, _agent_id: &str) -> bool {
         false
+    }
+
+    /// See [`TurnDriver::right_grants`]. Default: not supported.
+    fn right_grants(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<Option<RightGrants>, DriverBridgeError> {
+        Err(DriverBridgeError::NotImplemented("temporary rights"))
+    }
+
+    /// See [`TurnDriver::revoke_right_grant`]; never called under the slot
+    /// lock. Default: not supported.
+    fn revoke_right_grant(
+        &self,
+        _session_id: &SessionId,
+        _right: &str,
+        _note: Option<&str>,
+    ) -> Result<Option<usize>, DriverBridgeError> {
+        Err(DriverBridgeError::NotImplemented("temporary rights"))
     }
 
     // The methods below follow the contract of the same methods of
@@ -1276,6 +1296,23 @@ impl TurnDriver for CoreTurnDriver {
     fn stop_agent(&self, session_id: &SessionId, agent_id: &str) -> DriverFuture<'_, bool> {
         let stopped = self.runtime.stop_agent(session_id, agent_id);
         Box::pin(async move { Ok(stopped) })
+    }
+
+    fn right_grants(&self, session_id: &SessionId) -> Result<Option<RightGrants>, HostError> {
+        self.runtime
+            .right_grants(session_id)
+            .map_err(HostError::from)
+    }
+
+    fn revoke_right_grant(
+        &self,
+        session_id: &SessionId,
+        right: &str,
+        note: Option<&str>,
+    ) -> Result<Option<usize>, HostError> {
+        self.runtime
+            .revoke_right_grant(session_id, right, note)
+            .map_err(HostError::from)
     }
 
     fn supports_agent_selection(&self) -> bool {
@@ -3146,6 +3183,83 @@ impl CoreRuntime for HarwCoreRuntime {
         spawner.owns_descendant(session_id, &child) && spawner.request_cancellation(&child)
     }
 
+    fn right_grants(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<RightGrants>, DriverBridgeError> {
+        let spawner = self
+            .spawners
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("spawner table poisoned".into()))?
+            .get(session_id)
+            .cloned();
+        let Some(spawner) = spawner else {
+            return Ok(None);
+        };
+        // For the root session this holds the rights it gave and only open requests.
+        let view = spawner.grant_view_of(session_id);
+        Ok(Some(RightGrants {
+            rights: view
+                .rights
+                .into_iter()
+                .map(|right| RightGrant {
+                    id: right.id,
+                    receiver: right.receiver.as_str().to_owned(),
+                    receiver_role: right.receiver_role,
+                    tools: right.tools.into_iter().collect(),
+                    permissions: right
+                        .permissions
+                        .iter()
+                        .map(|permission| format!("{permission:?}"))
+                        .collect(),
+                    hosts: right.hosts.into_iter().collect(),
+                    targets: right.targets.into_iter().collect(),
+                    workers: right.workers.into_iter().collect(),
+                    uses_left: right.uses_left,
+                    seconds_left: right.seconds_left,
+                    in_transit: right.in_transit,
+                })
+                .collect(),
+            requests: view
+                .requests
+                .into_iter()
+                .map(|request| OpenRightRequest {
+                    id: request.id,
+                    session: request.session.as_str().to_owned(),
+                    role: request.role,
+                    asked: request.asked,
+                    target: request.missing.target,
+                    tools: request.missing.tools.into_iter().collect(),
+                    permissions: request
+                        .missing
+                        .permissions
+                        .iter()
+                        .map(|permission| format!("{permission:?}"))
+                        .collect(),
+                })
+                .collect(),
+        }))
+    }
+
+    fn revoke_right_grant(
+        &self,
+        session_id: &SessionId,
+        right: &str,
+        note: Option<&str>,
+    ) -> Result<Option<usize>, DriverBridgeError> {
+        let spawner = self
+            .spawners
+            .lock()
+            .map_err(|_| DriverBridgeError::Runtime("spawner table poisoned".into()))?
+            .get(session_id)
+            .cloned();
+        // The spawner's only refusal is the same for a foreign, an ended and an
+        // unknown id. The giver is always this session.
+        Ok(spawner
+            .and_then(|spawner| spawner.revoke_grant(session_id, right, note).ok())
+            .map(|ended| ended.cancelled.len()))
+    }
+
     fn bind_live_sink(&self, session_id: &SessionId, sink: Arc<dyn EventSink>) {
         self.link(session_id).bind(sink);
     }
@@ -3954,6 +4068,22 @@ mod child_agents {
                 Ok(ConversationHistory::new())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn temporary_rights_are_read_and_ended_only_at_a_loaded_core() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let factory = ChildFactory::over(harw_core::InMemoryStateStore::new());
+        let runtime = runtime(&factory, dir.path());
+        let sid = SessionId::new();
+        assert_eq!(runtime.right_grants(&sid)?, None);
+        assert_eq!(runtime.revoke_right_grant(&sid, "right-1", None)?, None);
+        // Asking does not load a core.
+        assert!(factory.last().is_err());
+        runtime.open_session(&sid, None).await?;
+        assert_eq!(runtime.right_grants(&sid)?, Some(RightGrants::default()));
+        assert_eq!(runtime.revoke_right_grant(&sid, "right-1", None)?, None);
+        Ok(())
     }
 
     #[tokio::test]

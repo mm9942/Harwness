@@ -3,6 +3,7 @@
 //! only through the reviewed path of the target feature, once and with the
 //! right of the device for that feature.
 //!
+//! - [`follow_up`] files an open thread that the owner accepted from a dream.
 //! - [`rules`] reads fixed phrases of the owner. The tool of the conversation
 //!   reads everything else, see `personal_uia_chat_tools::proposals`.
 //! - [`storage`] keeps the proposals in one sealed file of the instance. What
@@ -14,6 +15,7 @@
 //! An open proposal stays until the owner decides, for at most 30 days. Then
 //! it disappears without a question or a notice.
 
+mod follow_up;
 mod promote;
 mod remote;
 mod rules;
@@ -26,6 +28,7 @@ use std::{fs::File, path::Path};
 
 use harw_protocol::uia::{
     AssistantInstanceKey, AssistantIntentBody, AssistantIntentQuestion, AssistantIntentTarget,
+    personal_author_item_id,
 };
 use harw_session_host::{
     HostError,
@@ -33,7 +36,9 @@ use harw_session_host::{
 };
 use harw_types::{ContentDigest, ItemId};
 use jiff::{Timestamp, tz::TimeZone};
+use serde::Serialize;
 
+pub(crate) use follow_up::sink as follow_up_sink;
 pub(crate) use promote::{Reply, promote};
 pub(crate) use remote::{Served, install};
 pub(crate) use rules::{Kind, due, parse, zone_name};
@@ -150,10 +155,64 @@ pub(crate) fn zone(
     })
 }
 
-/// Stores a complete proposal of the host itself, which belongs to no reply.
-/// It is shown at once and has no effect. The same source and body always
-/// give the same row. `None` means there are too many open ones. `authorized`
-/// is checked directly before the write and must ask no store.
+/// What became of a proposal of the host itself.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Filed {
+    /// It waits for the owner, maybe since an earlier call.
+    Waiting(String),
+    /// The same proposal is there already and waits no longer. It stays as it
+    /// is.
+    Decided(String),
+    /// One of the limits is reached. Nothing changed.
+    Full,
+}
+
+/// Stores a proposal of the host itself, which belongs to no reply. It is
+/// shown at once and has no effect. What it lacks must be its question. The
+/// same source, body and question always give the same row. `authorized` is
+/// checked directly before the write and must ask no store.
+pub(crate) fn file(
+    directory: &File,
+    key: &AssistantInstanceKey,
+    source: &ItemId,
+    draft: Draft,
+    digest: ContentDigest,
+    authorized: impl FnOnce() -> bool,
+) -> Result<Filed, HostError> {
+    if !draft.body.valid() || !(draft.body.complete() || draft.question.is_some()) {
+        return Err(unavailable());
+    }
+    let now = Timestamp::now();
+    let writer = Writer::begin(directory, key)?;
+    let mut journal = writer.read()?;
+    journal.tidy(now);
+    let mut row = Row::new(key, source, digest, draft, None, now)?;
+    let id = row.id.clone();
+    match journal.add(row.clone()) {
+        Added::Full => return Ok(Filed::Full),
+        Added::Known => {
+            let waits = journal.row(&id).is_some_and(|row| row.phase.waits());
+            return Ok(if waits {
+                Filed::Waiting(id)
+            } else {
+                Filed::Decided(id)
+            });
+        }
+        Added::New => {}
+    }
+    row.head = Some(source.clone());
+    row.phase = if row.question.is_some() {
+        Phase::NeedsAnswer
+    } else {
+        Phase::Pending
+    };
+    journal.put(row)?;
+    writer.save(&journal, authorized)?;
+    Ok(Filed::Waiting(id))
+}
+
+/// Stores a complete proposal like [`file`]. `None` means there are too many
+/// open ones.
 pub(crate) fn propose(
     directory: &File,
     key: &AssistantInstanceKey,
@@ -162,28 +221,26 @@ pub(crate) fn propose(
     digest: ContentDigest,
     authorized: impl FnOnce() -> bool,
 ) -> Result<Option<String>, HostError> {
-    if !body.valid() || !body.complete() {
-        return Err(unavailable());
-    }
-    let now = Timestamp::now();
-    let writer = Writer::begin(directory, key)?;
-    let mut journal = writer.read()?;
-    journal.tidy(now);
     let draft = Draft {
         body,
         question: None,
         candidates: Vec::new(),
     };
-    let mut row = Row::new(key, source, digest, draft, None, now)?;
-    let id = row.id.clone();
-    match journal.add(row.clone()) {
-        Added::Full => return Ok(None),
-        Added::Known => return Ok(Some(id)),
-        Added::New => {}
-    }
-    row.head = Some(source.clone());
-    row.phase = Phase::Pending;
-    journal.put(row)?;
-    writer.save(&journal, authorized)?;
-    Ok(Some(id))
+    Ok(
+        match file(directory, key, source, draft, digest, authorized)? {
+            Filed::Waiting(id) | Filed::Decided(id) => Some(id),
+            Filed::Full => None,
+        },
+    )
+}
+
+/// Names the source of a proposal that belongs to no single message. The same
+/// origin always gives the same name.
+pub(crate) fn source_of(
+    domain: &str,
+    key: &AssistantInstanceKey,
+    origin: &(impl Serialize + ?Sized),
+) -> Result<ItemId, HostError> {
+    let bytes = serde_json::to_vec(&(domain, key, origin)).map_err(|_| unavailable())?;
+    personal_author_item_id(ContentDigest::of(&bytes)).map_err(|_| unavailable())
 }

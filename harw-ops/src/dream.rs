@@ -771,6 +771,10 @@ fn describe_next(
 // /dream review
 // ---------------------------------------------------------------------------
 
+/// Notiz zu einem angenommenen Faden, den niemand aufnimmt. Auch ein
+/// [`FollowUpSink`] gibt sie zurück, wenn das Profil keine Assistentin hat.
+pub const FOLLOW_UP_NOTED: &str = "vermerkt (kein Schreibpfad; nichts wurde geändert)";
+
 /// Nimmt einen angenommenen offenen Faden auf.
 pub trait FollowUpSink: Send + Sync {
     /// Macht daraus einen Vorschlag, den der Eigentümer noch bestätigt.
@@ -996,7 +1000,7 @@ fn accept(
                 .filter(|_| suggestion.kind == DreamSuggestionKind::FollowUp);
             let note = match sink {
                 Some(sink) => sink.propose(&source, &suggestion.text)?,
-                None => "vermerkt (kein Schreibpfad; nichts wurde geändert)".to_owned(),
+                None => FOLLOW_UP_NOTED.to_owned(),
             };
             Ok((note, Vec::new()))
         }
@@ -1541,7 +1545,10 @@ mod tests {
                 author: AgentId::new("operator"),
                 learn: &learn,
                 skills: &skills,
-                follow_ups: self.follow_ups.as_ref().map(|sink| sink as &dyn FollowUpSink),
+                follow_ups: self
+                    .follow_ups
+                    .as_ref()
+                    .map(|sink| sink as &dyn FollowUpSink),
                 now: jiff::Timestamp::from_second(1_758_720_000)
                     .map_err(|error| OpError::Execution(error.to_string()))?,
                 isolated: self.isolated,
@@ -1622,6 +1629,58 @@ mod tests {
             let refused = matches!(result, Err(OpError::NotAvailable(_)));
             assert_eq!(refused, launches == 0, "{result:?}");
         }
+        Ok(())
+    }
+
+    /// Nimmt `p6` über die Op an und gibt die Notiz und das Übergebene zurück.
+    async fn accept_through_the_op(
+        mut services: harw_operations::context::ServiceMap,
+    ) -> TestResult<(String, Vec<(String, String)>)> {
+        let sink = Arc::new(Sink::default());
+        services.insert(Arc::clone(&sink) as Arc<dyn FollowUpSink>);
+        let op = crate::knowledge_test_support::op_context(services)?;
+        let store = crate::knowledge_common::knowledge_store(&op).map_err(ctx("store"))?;
+        let work = dreamed(&store).await?.work_id;
+        let args = DreamArgs {
+            tokens: toks(&["review", &work, "accept", "p6"]),
+        };
+        let output = super::dream(&op, args).await.map_err(ctx("accept"))?;
+        let data = output.data.ok_or(TestError::Missing("decision"))?;
+        let note = data["decision"]["note"]
+            .as_str()
+            .ok_or(TestError::Missing("note"))?
+            .to_owned();
+        let mut proposed = sink
+            .proposed
+            .lock()
+            .map_err(|_| TestError::Missing("proposed"))?;
+        Ok((note, std::mem::take(&mut *proposed)))
+    }
+
+    #[tokio::test]
+    async fn the_op_hands_an_accepted_follow_up_to_the_bound_sink() -> TestResult {
+        let store = temporary_store("review-op-sink")?;
+        let mut services = harw_operations::context::ServiceMap::new();
+        services.insert(Arc::new(store.clone()));
+        let (note, proposed) = accept_through_the_op(services).await?;
+        assert_eq!(note, "wartet auf Bestätigung");
+        assert_eq!(proposed.len(), 1);
+        assert_eq!(proposed[0].1, "Deploy prüfen");
+        std::fs::remove_dir_all(store.root()).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_isolated_project_hands_no_follow_up_to_the_profile() -> TestResult {
+        use crate::project_memory::fixture::{IsolatedProject, Reads};
+
+        let project = IsolatedProject::new(Reads::default())?;
+        let shared = harw_home::knowledge_dir(&project.profile_dir());
+        let mut services = project.services();
+        services.insert(Arc::new(KnowledgeStore::new(&shared)));
+        let (note, proposed) = accept_through_the_op(services).await?;
+        assert_eq!(note, super::FOLLOW_UP_NOTED);
+        assert!(proposed.is_empty());
         Ok(())
     }
 
@@ -1825,7 +1884,7 @@ mod tests {
             now: at(1_758_720_000)?,
             isolated: false,
         };
-        let noted = "vermerkt (kein Schreibpfad; nichts wurde geändert)";
+        let noted = super::FOLLOW_UP_NOTED;
         let (note, touched) = super::accept(&store, &review, &work, "2025-09-24", &suggestion)
             .map_err(ctx("without sink"))?;
         assert_eq!(note, noted);

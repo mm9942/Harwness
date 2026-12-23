@@ -1587,6 +1587,10 @@ const AGENT_REMOTE: RemotePolicy = RemotePolicy {
         RemoteVerb::read(&["-"]),
         RemoteVerb::read(&["list", "-"]),
         RemoteVerb::steer(&["stop", "*"], RemoteEffect::Applied),
+        // Führt der Session-Host an der gehosteten Sitzung aus. Bewusst ohne
+        // `grant`: remote wird kein Recht gegeben, verlängert oder gebilligt.
+        RemoteVerb::read(&["grants", "-"]),
+        RemoteVerb::control(&["revoke", "*"], RemoteEffect::Applied),
     ],
     denied_tokens: NO_DENIED,
 };
@@ -2106,6 +2110,29 @@ mod tests {
             ("/budget reset", [false, false, true]),
             ("/budget reset x", [false, false, false]),
             ("/budget foo", [false, false, false]),
+        ] {
+            for (grant, allowed) in [OBSERVER, OPERATOR, FULL].iter().zip(grants) {
+                assert_eq!(
+                    resolve_remote(&all, line, grant).is_ok(),
+                    allowed,
+                    "{line} mit {:?}",
+                    grant.tier
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_rights_are_shown_to_observers_and_revoked_only_with_control() {
+        let all = adapters();
+        for (line, grants) in [
+            ("/agent grants", [true, true, true]),
+            ("/agent grants x", [false, false, false]),
+            ("/agent revoke right-1", [false, false, true]),
+            ("/agent revoke right-1 some reason", [false, false, true]),
+            ("/agent grant x", [false, false, false]),
+            ("/agent budget", [false, false, false]),
+            ("/agent use x", [false, false, false]),
         ] {
             for (grant, allowed) in [OBSERVER, OPERATOR, FULL].iter().zip(grants) {
                 assert_eq!(

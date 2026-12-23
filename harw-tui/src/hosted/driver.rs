@@ -40,6 +40,7 @@ use crate::app::hosted::attachments::{
     Outcome, SaveTarget, ShownAttachment, StepResult, Transfer, TransferNote,
 };
 use crate::app::hosted::projects::ProjectPort;
+use crate::app::hosted::rights::{RightsNote, RightsRequest};
 use crate::app::hosted::session_commands::SessionNote;
 use crate::app::hosted::stepup::{ControlNote, SettingsRequest};
 use crate::export::{PageStep, TranscriptFault, TranscriptPages};
@@ -195,6 +196,8 @@ pub(crate) enum DriverEvent {
     Settings(SessionRef, Vec<ConfigEntry>),
     /// About the model, the settings or a confirmation.
     Control(ControlNote),
+    /// About the temporary rights of this chat.
+    Rights(SessionRef, RightsNote),
     /// This server began or stopped to offer the requests for device access.
     Access(Visit, Option<Arc<dyn AccessSource>>),
     /// This server began or stopped to offer project memory.
@@ -2147,6 +2150,7 @@ impl RemoteSessionOps {
                 "the command exceeds the hosted command limit".into(),
             ));
         }
+        let rights = RightsRequest::of(&line);
         let entries = call(port.commands_list(CommandsListParams {
             session_id: Some(reference.session.id.clone()),
         }))
@@ -2156,6 +2160,14 @@ impl RemoteSessionOps {
             .iter()
             .any(|entry| allowed_command(entry, &line))
         {
+            if rights.is_some() {
+                self.emit(DriverEvent::Rights(
+                    reference.session,
+                    RightsNote::Unsupported,
+                ))
+                .await;
+                return Ok(());
+            }
             return Err(PortError::Denied(
                 "the worker has no available remote command for this action".into(),
             ));
@@ -2179,6 +2191,10 @@ impl RemoteSessionOps {
             .await?;
         if result.effect == CommandEffect::StepupRequired {
             self.park(reference, result.stepup, None).await;
+        } else if let Some(request) = rights {
+            let note = RightsNote::answer(request, result);
+            self.emit(DriverEvent::Rights(reference.session, note))
+                .await;
         } else {
             self.notice(result.text).await;
         }

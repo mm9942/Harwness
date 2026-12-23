@@ -154,6 +154,7 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ("dialogs", include_str!("locales/dialogs.json")),
     ("device_access", include_str!("locales/device_access.json")),
     ("dispatch", include_str!("locales/dispatch.json")),
+    ("hosted_rights", include_str!("locales/hosted_rights.json")),
     ("remote_folder", include_str!("locales/remote_folder.json")),
     ("common", include_str!("locales/common.json")),
     ("settings", include_str!("locales/settings.json")),

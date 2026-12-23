@@ -12,8 +12,10 @@
 //!   forms of `command.run` dispatch the operation directly.
 //! - Slice 2 (session): `/stop`, `/cancel`, `/mode`, `/effort`, `/model switch`
 //!   return an [`OpsRun::Session`] action; the host runs it over its typed
-//!   session ways. `/compact` and every form of `/budget` go the same way, and
-//!   the host writes their answer itself.
+//!   session ways. `/compact`, every form of `/budget`, `/agent grants` and
+//!   `/agent revoke` go the same way, and the host writes their answer itself.
+//!   The context built here has no spawner of the running session, so the
+//!   temporary rights can only be read and taken back at that session.
 //! - Slice 3 (global writes): plan, park behind a step-up ([`StepUpRegistry`]),
 //!   write only after `stepup.confirm`. Gated by
 //!   `harw_ops::command_meta::REMOTE_ENABLED_SLICE` (see [`HostedOps::stepup_enabled`]).
@@ -1096,7 +1098,9 @@ fn ceiling_for(tier: PermissionTier) -> RemoteConfigCeiling {
     RemoteConfigCeiling { allowed_modes }
 }
 
-/// Typed session way for a session verb, `None` for every other line.
+/// Typed session way for a session verb, `None` for every other line. What the
+/// host answers itself (`/compact`, `/budget`, `/agent grants`, `/agent revoke`)
+/// is read by the host's own parser.
 fn session_action(
     path: &str,
     verb: &RemoteVerb,
@@ -2166,6 +2170,27 @@ mod tests {
             session_action("/budget", &control, &args(&["set", "rounds=0"])),
             Some(Err(_))
         ));
+        assert_eq!(
+            session_action("/agent", &read, &args(&["grants"])),
+            Some(Ok(SessionAction::ShowRights))
+        );
+        assert_eq!(
+            session_action(
+                "/agent",
+                &control,
+                &args(&["revoke", "right-1", "zu", "breit"])
+            ),
+            Some(Ok(SessionAction::RevokeRight {
+                id: "right-1".to_owned(),
+                note: Some("zu breit".to_owned()),
+            }))
+        );
+        // The other forms of the family keep their own way.
+        assert_eq!(
+            session_action("/agent", &steer, &args(&["stop", "x"])),
+            None
+        );
+        assert_eq!(session_action("/agent", &read, &[]), None);
     }
 
     #[tokio::test]
@@ -2207,6 +2232,60 @@ mod tests {
         .await?;
         assert_eq!(code(&bad_value), refusal_codes::OP_FAILED);
         assert!(bad_value.text.contains("rounds"), "{bad_value:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn temporary_rights_are_session_actions_and_need_their_capability() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        let shown = ops
+            .command_run(
+                caller(ClientCaps::OBSERVE),
+                Some(hosted_session()),
+                run_params("/agent grants", "g-1"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            shown,
+            OpsRun::Session {
+                action: SessionAction::ShowRights,
+                ..
+            }
+        ));
+
+        let without_control = run_done(
+            &ops,
+            &caller(ClientCaps::OPERATE),
+            Some(hosted_session()),
+            "/agent revoke right-1",
+            "g-2",
+        )
+        .await?;
+        assert!(!without_control.ok);
+        assert_eq!(code(&without_control), "missing_cap");
+
+        let revoked = ops
+            .command_run(
+                caller(OWNER_CAPS),
+                Some(hosted_session()),
+                run_params("/agent revoke right-1", "g-3"),
+            )
+            .await
+            .map_err(ctx("command_run"))?;
+        assert!(matches!(
+            revoked,
+            OpsRun::Session {
+                action: SessionAction::RevokeRight { id, note: None },
+                ..
+            } if id == "right-1"
+        ));
+
+        for line in ["/agent grants", "/agent revoke right-1"] {
+            let nowhere = run_done(&ops, &caller(OWNER_CAPS), None, line, line).await?;
+            assert_eq!(code(&nowhere), refusal_codes::SESSION_REQUIRED, "{line}");
+        }
         Ok(())
     }
 

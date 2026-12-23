@@ -754,5 +754,17 @@
     "ko": "어시스턴트 정책에서 학습을 허용하지 않습니다. 먼저 그곳에서 허용하세요.",
     "vi": "Chính sách của trợ lý không cho phép học. Hãy cho phép ở đó trước.",
     "hi": "सहायक की नीति सीखने की अनुमति नहीं देती। पहले वहाँ अनुमति दें।"
+  },
+  "uia_notices.reflection_filed": {
+    "en": "Waits among the suggestions for your decision.",
+    "de": "Wartet bei den Vorschlägen auf deine Entscheidung.",
+    "es": "Espera tu decisión entre las sugerencias.",
+    "fr": "Attend votre décision parmi les suggestions.",
+    "pt": "Aguarda a sua decisão entre as sugestões.",
+    "ja": "提案の中であなたの判断を待っています。",
+    "zh-CN": "在建议中等待你的决定。",
+    "ko": "제안 목록에서 결정을 기다립니다.",
+    "vi": "Đang chờ bạn quyết định trong các đề xuất.",
+    "hi": "सुझावों में आपके निर्णय की प्रतीक्षा में है।"
   }
 }

@@ -1,6 +1,7 @@
 //! Command adapters for the in-process phone host: read-only operations over
-//! the session's configuration, and `/compact` and `/budget`, which the session
-//! host runs itself with the caller's own capabilities.
+//! the session's configuration, and `/compact`, `/budget`, `/agent grants` and
+//! `/agent revoke`, which the session host runs itself with the caller's own
+//! capabilities.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,13 +9,13 @@ use std::sync::Arc;
 use harw_authority::PermissionRequest;
 use harw_operations::adapter::command::CommandAdapter;
 use harw_operations::operation::{
-    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteSlice,
+    RemoteCap, RemoteEffect, RemoteGrant, RemoteInvocation, RemoteRefusal, RemoteSlice,
 };
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, ServiceMap};
 use harw_ops::command_meta::{
-    HintView, RemoteCommandView, RemoteResolved, command_list_rev, remote_command_list,
-    resolve_remote,
+    HintView, RemoteCommandView, RemoteResolved, command_list_rev, parse_remote_line,
+    remote_command_list, resolve_remote,
 };
 use harw_protocol::session_wire::{
     CatalogGetParams, CatalogResult, CommandEffect, CommandEntry, CommandHint, CommandOrigin,
@@ -46,7 +47,9 @@ const FORMS: &[(&str, &[&str])] = &[
 
 /// Commands the session host runs at the hosted session. They read no
 /// configuration and open no folder, and the host checks the capability again.
-const SESSION_ROUTES: &[&str] = &["/compact", "/budget"];
+/// Of `/agent` only the temporary rights: `session_command_action` leaves its
+/// other forms out.
+const SESSION_ROUTES: &[&str] = &["/compact", "/budget", "/agent"];
 
 pub(crate) struct PhoneReadOps {
     owner: ApprovalActor,
@@ -172,7 +175,24 @@ impl PhoneReadOps {
         session_command_action(path, &resolved.args)
     }
 
-    /// `/compact` and `/budget` as far as the caller may run them.
+    /// Why the caller may not take a temporary right back. Only this command
+    /// names the missing right; the others are plainly not available.
+    fn revoke_refusal(&self, caller: &OpsCaller, line: &str) -> Option<RemoteRefusal> {
+        let parsed = parse_remote_line(line).ok()?;
+        if parsed.name != "agent" || parsed.args.first().map(String::as_str) != Some("revoke") {
+            return None;
+        }
+        resolve_remote(&self.adapters, line, &caller_grant(caller))
+            .err()
+            .filter(|refusal| {
+                matches!(
+                    refusal,
+                    RemoteRefusal::MissingCap { .. } | RemoteRefusal::TierTooLow { .. }
+                )
+            })
+    }
+
+    /// The session commands as far as the caller may run them.
     fn session_views(&self, caller: &OpsCaller) -> Vec<RemoteCommandView> {
         let grant = caller_grant(caller);
         let mut views = remote_command_list(&self.adapters, &grant);
@@ -190,6 +210,18 @@ impl PhoneReadOps {
                 "budget" => {
                     view.usage = "/budget show".to_owned();
                     view.permission = PermissionTier::Observer;
+                }
+                // The other forms of the family are not served here.
+                "agent" => {
+                    view.subcommands.retain(|hint| {
+                        hint.name == "grants" || (grant.control && hint.name == "revoke")
+                    });
+                    if grant.control {
+                        view.usage = "/agent grants | /agent revoke <id> [Begründung]".to_owned();
+                    } else {
+                        view.usage = "/agent grants".to_owned();
+                        view.permission = PermissionTier::Observer;
+                    }
                 }
                 _ => return false,
             }
@@ -357,6 +389,9 @@ impl OpsPort for PhoneReadOps {
                 Some(Err(text)) => return Ok(refused(refusal_codes::OP_FAILED, &text)),
                 None => {}
             }
+            if let Some(refusal) = self.revoke_refusal(&caller, &params.line) {
+                return Ok(refused(refusal.code(), &refusal.reason_de()));
+            }
             let Some(resolved) = self.resolve_read(&params.line) else {
                 return Ok(refused(
                     refusal_codes::NOT_AVAILABLE,
@@ -520,26 +555,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_list_holds_the_read_forms_and_the_two_session_commands() -> TestResult {
+    async fn the_list_holds_the_read_forms_and_the_session_commands() -> TestResult {
+        let hints = |entry: &CommandEntry| -> Vec<String> {
+            entry
+                .subcommands
+                .iter()
+                .map(|hint| hint.name.clone())
+                .collect()
+        };
         let ops = phone_ops();
         let commands = list(&ops, caller(with_control())).await?;
         let names: Vec<&str> = commands.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, ["budget", "compact", "model", "models", "skills"]);
-        assert!(commands[0].usage.contains("set rounds"));
-        assert_eq!(commands[1].usage, "/compact");
-        // The old entries keep exactly their allowlisted forms.
-        assert_eq!(commands[2].usage, "/model list");
         assert_eq!(
-            commands[3].usage,
+            names,
+            ["agent", "budget", "compact", "model", "models", "skills"]
+        );
+        assert_eq!(
+            commands[0].usage,
+            "/agent grants | /agent revoke <id> [Begründung]"
+        );
+        assert_eq!(hints(&commands[0]), ["grants", "revoke"]);
+        assert!(commands[1].usage.contains("set rounds"));
+        assert_eq!(commands[2].usage, "/compact");
+        // The old entries keep exactly their allowlisted forms.
+        assert_eq!(commands[3].usage, "/model list");
+        assert_eq!(
+            commands[4].usage,
             "/models show | /models list | /models image show | /models worker"
         );
-        assert_eq!(commands[4].usage, "/skills list");
+        assert_eq!(commands[5].usage, "/skills list");
 
         let commands = list(&ops, caller(ClientCaps::OBSERVE)).await?;
         let names: Vec<&str> = commands.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, ["budget", "model", "models", "skills"]);
-        assert_eq!(commands[0].usage, "/budget show");
+        assert_eq!(names, ["agent", "budget", "model", "models", "skills"]);
+        assert_eq!(commands[0].usage, "/agent grants");
+        assert_eq!(hints(&commands[0]), ["grants"]);
         assert_eq!(commands[0].permission, PermissionTier::Observer);
+        assert_eq!(commands[1].usage, "/budget show");
+        assert_eq!(commands[1].permission, PermissionTier::Observer);
         Ok(())
     }
 
@@ -551,6 +604,14 @@ mod tests {
             ("/budget", SessionAction::ShowBudget),
             ("/budget show", SessionAction::ShowBudget),
             ("/budget reset", SessionAction::ResetBudget),
+            ("/agent grants", SessionAction::ShowRights),
+            (
+                "/agent revoke right-1 zu breit",
+                SessionAction::RevokeRight {
+                    id: "right-1".to_owned(),
+                    note: Some("zu breit".to_owned()),
+                },
+            ),
         ] {
             match run(&ops, caller(with_control()), line).await? {
                 OpsRun::Session { action, .. } => assert_eq!(action, expected, "{line}"),
@@ -566,6 +627,19 @@ mod tests {
         ));
         let bad = run(&ops, caller(with_control()), "/budget set rounds=0").await?;
         assert!(is_refused(&bad, refusal_codes::OP_FAILED), "{bad:?}");
+        let without_id = run(&ops, caller(with_control()), "/agent revoke").await?;
+        assert!(
+            is_refused(&without_id, refusal_codes::OP_FAILED),
+            "{without_id:?}"
+        );
+        // Showing the rights needs no more than observing.
+        assert!(matches!(
+            run(&ops, caller(ClientCaps::OBSERVE), "/agent grants").await?,
+            OpsRun::Session {
+                action: SessionAction::ShowRights,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -580,12 +654,23 @@ mod tests {
             (with_control(), "/mode work"),
             (with_control(), "/model switch x"),
             (with_control(), "/stop"),
+            (with_control(), "/agent"),
+            (with_control(), "/agent list"),
+            (with_control(), "/agent stop x"),
+            (with_control(), "/agent grants x"),
+            (with_control(), "/agent grant x"),
         ] {
             let result = run(&ops, caller(granted), line).await?;
             assert!(
                 is_refused(&result, refusal_codes::NOT_AVAILABLE),
                 "{line}: {result:?}"
             );
+        }
+        // Taking a right back names the missing right, never the arguments.
+        for granted in [ClientCaps::OBSERVE, ClientCaps::OPERATE] {
+            let result = run(&ops, caller(granted), "/agent revoke right-1").await?;
+            assert!(is_refused(&result, "missing_cap"), "{result:?}");
+            assert!(!format!("{result:?}").contains("right-1"));
         }
         Ok(())
     }

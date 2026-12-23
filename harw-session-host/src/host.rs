@@ -7026,9 +7026,10 @@ impl HostConnection {
 
     /// Step 8: run the typed session way an `OpsRun::Session` asks for,
     /// with the host's own admission (`steer` for interrupt and compaction,
-    /// `control` for settings and limits, `observe` for showing limits).
-    /// Success answers `result`, or the action's own answer for compaction
-    /// and limits; a host error is the answer.
+    /// `control` for settings, limits and taking a temporary right back,
+    /// `observe` for showing limits and temporary rights).
+    /// Success answers `result`, or the action's own answer for compaction,
+    /// limits and temporary rights; a host error is the answer.
     async fn run_session_action(
         &self,
         session: Option<OpsSession>,
@@ -7061,6 +7062,10 @@ impl HostConnection {
             SessionAction::ShowBudget => return self.budget_show(&id),
             SessionAction::SetBudget(patch) => return self.budget_set(&id, &patch).await,
             SessionAction::ResetBudget => return self.budget_reset(&id).await,
+            SessionAction::ShowRights => return self.show_rights(&id),
+            SessionAction::RevokeRight { id: right, note } => {
+                return self.revoke_right(&id, &right, note.as_deref());
+            }
         }
         Ok(result)
     }
@@ -8587,6 +8592,7 @@ mod persistent_uia;
 pub mod plan_status;
 mod profile_journals;
 mod project_memory;
+mod right_grants;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod sealed_files;
 pub mod session_control;
@@ -8636,6 +8642,8 @@ pub use persistent_uia::{
     AssistantTurnLiveProvider, AssistantWatchesProvider, AssistantWorkControlProvider,
     AssistantWorkListProvider, PersistentUiaReviewTargets,
 };
+pub(crate) use right_grants::command_action as right_grants_action;
+pub use right_grants::{OpenRightRequest, RightGrant, RightGrants};
 mod archived_import;
 mod auto_title;
 

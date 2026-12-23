@@ -6,6 +6,7 @@ mod plan;
 mod plan_status;
 pub(crate) mod projects;
 mod question;
+pub(crate) mod rights;
 pub(crate) mod session_commands;
 pub(crate) mod stepup;
 
@@ -31,7 +32,7 @@ use crate::sanitize::sanitize_inline;
 
 use super::*;
 
-const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /agent, /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /remote-workspace use <file>|status|stop (local session only), /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
+const HOSTED_HELP: &str = "Hosted chat: /workers, /sessions, /dod, /files, /fleet, /attachments [cancel|save <n>], /assistant [close], /new [title], /rename <title>, /fork [list|<n>], /export [--format md|json] [--datei <path>], /status, /usage, /agent [grants|revoke <id> [reason]], /plan-status (local grant required), /model [id], /mode <mode>, /effort <level>, /settings [show [key]|set <key> <value>|reset <key>], /commands, /remote-workspace use <file>|status|stop (local session only), /interrupt, /continue, /reconnect, /receipts, /review <receipt>, /detach.";
 const SERVER_VISIBILITY: &str = "The server decrypts, processes and stores this session; the selected model provider receives what is sent to the model. Onion/TLS protects transport only, not against the server or provider.";
 
 fn source_label(source: &dyn HostedConnector) -> String {
@@ -572,6 +573,11 @@ impl View {
                 self.settings_rows(app, &entries)
             }
             DriverEvent::Control(note) if !self.switching => self.control_note(app, &note),
+            DriverEvent::Rights(reference, note)
+                if !self.switching && self.selected.as_ref() == Some(&reference) =>
+            {
+                self.rights_note(app, &note)
+            }
             DriverEvent::Catalog(reference, live) if self.selected.as_ref() == Some(&reference) => {
                 Self::model(app, live)
             }
@@ -1445,6 +1451,10 @@ impl View {
             }
             "/agent" if arg.is_none() => {
                 self.open_agents(app, driver);
+                return false;
+            }
+            "/agent" if rights::RightsRequest::of(line).is_some() => {
+                self.rights_command(app, driver, line);
                 return false;
             }
             command if command.starts_with('!') => {

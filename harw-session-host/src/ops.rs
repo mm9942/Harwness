@@ -7,9 +7,7 @@ use harw_protocol::session_wire::{
 };
 use harw_types::{PermissionTier, SessionId, TenantId};
 
-use crate::driver::{
-    DriverFuture, LimitChange, SessionLimits, SessionLimitsPatch, allowed_range,
-};
+use crate::driver::{DriverFuture, LimitChange, SessionLimits, SessionLimitsPatch, allowed_range};
 use crate::identity::ClientIdentity;
 
 /// Who calls, as admitted by the host. Built only by `HostConnection`, never from the wire.
@@ -58,14 +56,24 @@ pub enum SessionAction {
     SetBudget(SessionLimitsPatch),
     /// Remove the user's limits of the session (needs `control`).
     ResetBudget,
+    /// Show the temporary rights and open requests of the session (needs `observe`).
+    ShowRights,
+    /// Take a temporary right back or refuse an open request (needs `control`).
+    RevokeRight {
+        /// Id of the right or request.
+        id: String,
+        /// A sentence for the agent that held the right.
+        note: Option<String>,
+    },
 }
 
 const COMPACT_USAGE: &str = "Aufruf: /compact (ohne weitere Angaben)";
 const BUDGET_USAGE: &str =
     "Aufruf: /budget [show | set rounds|tokens|minutes|agents|compact=<Zahl|default> | reset]";
 
-/// The session action of `/compact` or `/budget`, for every ops backend.
-/// `None` for any other path; the text of an error never repeats an argument.
+/// The session action of `/compact`, `/budget`, `/agent grants` or
+/// `/agent revoke`, for every ops backend. `None` for any other path and for the
+/// other forms of `/agent`; the text of an error never repeats an argument.
 ///
 /// This only reads the line. The caller decides first whether the command is
 /// allowed at all, and the host checks the capability again.
@@ -81,6 +89,7 @@ pub fn session_command_action(
             Err(COMPACT_USAGE.to_owned())
         }),
         "/budget" => Some(budget_action(args)),
+        "/agent" => crate::host::right_grants_action(args),
         _ => None,
     }
 }
@@ -271,7 +280,10 @@ mod tests {
         assert_eq!(command("/compact", ""), Some(Ok(SessionAction::Compact)));
         assert!(matches!(command("/compact", "now"), Some(Err(_))));
         for line in ["", "show"] {
-            assert_eq!(command("/budget", line), Some(Ok(SessionAction::ShowBudget)));
+            assert_eq!(
+                command("/budget", line),
+                Some(Ok(SessionAction::ShowBudget))
+            );
         }
         assert_eq!(
             command("/budget", "reset"),
@@ -289,6 +301,13 @@ mod tests {
                 agents_tokens: LimitChange::Keep,
                 compact_percent: LimitChange::Set(70),
             })))
+        );
+        for line in ["", "list", "stop x"] {
+            assert_eq!(command("/agent", line), None, "{line}");
+        }
+        assert_eq!(
+            command("/agent", "grants"),
+            Some(Ok(SessionAction::ShowRights))
         );
     }
 

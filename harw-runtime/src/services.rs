@@ -518,6 +518,9 @@ pub struct RuntimeServices {
     // The local host supplies its LIVE filter after runtime assembly. No
     // other host or resumed session can replace it on this instance.
     work_driver_launch_scope: OnceLock<Option<Arc<WorkDriverLaunchScope>>>,
+    /// Ablage für einen angenommenen Faden aus `/dream review` (nur Slash,
+    /// siehe [`Self::bind_follow_up_sink`]).
+    follow_ups: OnceLock<Arc<dyn harw_ops::dream::FollowUpSink>>,
 }
 
 /// Legt `service` in `map` ab und merkt sich seinen Typnamen in `names`.
@@ -567,6 +570,7 @@ impl RuntimeServices {
             job_manager: None,
             work_driver_caller: None,
             work_driver_launch_scope: OnceLock::new(),
+            follow_ups: OnceLock::new(),
         }
     }
 
@@ -584,6 +588,23 @@ impl RuntimeServices {
             (None, None) => true,
             _ => false,
         }
+    }
+
+    /// Bindet die Ablage, die aus einem angenommenen Faden in `/dream review`
+    /// einen Vorschlag für den Eigentümer macht.
+    ///
+    /// # Beschreibung
+    /// Die Umsetzung liegt beim Einstieg und kommt erst nach der Montage. Sie
+    /// liegt nur auf der Slash-Fläche und nie bei einem isolierten Projekt,
+    /// weil die Vorschläge zum Profil gehören. Ohne Aufruf wird ein Faden nur
+    /// vermerkt.
+    ///
+    /// # Rückgabe
+    /// `true`, wenn `sink` jetzt gebunden ist, auch bei einer Wiederholung mit
+    /// derselben Instanz. Eine andere ersetzt die erste nie.
+    #[must_use]
+    pub fn bind_follow_up_sink(&self, sink: Arc<dyn harw_ops::dream::FollowUpSink>) -> bool {
+        Arc::ptr_eq(self.follow_ups.get_or_init(|| Arc::clone(&sink)), &sink)
     }
 
     /// Binds the explicitly routed auxiliary vision service to model tools.
@@ -922,6 +943,7 @@ impl RuntimeServices {
     /// | `Arc<dyn JobTransitions>` (Speicher + `JobStore` + Freigabe-Akteur) | ✓ | ✓ | — | — |
     /// | `Arc<AgentEventHub>` (falls gebunden, `/matrix`) | ✓ | ✓ | — | — |
     /// | `Arc<dyn DreamLauncher>` (falls gebunden, `/dream run`, Plan D5) | ✓ | — | — | — |
+    /// | `Arc<dyn FollowUpSink>` (falls gebunden, `/dream review`, nie im isolierten Projekt) | ✓ | — | — | — |
     /// | `Arc<dyn LiveModelControl>` (falls gebunden, Live-Modellwechsel) | ✓ | — | — | — |
     /// | `Arc<LiveConfig>` (falls gebunden; `Arc<ResolvedConfig>` ist dann überall der Live-Stand) | ✓ | — | — | — |
     /// | `Arc<InfrastructureAvailability>` (falls vorhanden, `[infrastructure]`) | ✓ | — | ✓ | — |
@@ -1137,6 +1159,16 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::Slash)
         {
             insert_service(&mut map, &mut names, Arc::clone(launcher));
+        }
+        // Die Vorschläge gehören zum Profil. `/dream review` prüft das selbst
+        // noch einmal.
+        if surface == ServiceSurface::Slash
+            && self.home_context.as_ref().is_none_or(|context| {
+                context.memory.state() == harw_home::ProjectMemoryState::Ordinary
+            })
+            && let Some(sink) = self.follow_ups.get()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(sink));
         }
         if let Some(control) = self
             .live_model_control
@@ -1946,6 +1978,62 @@ mod tests {
                 surface.as_str()
             );
         }
+    }
+
+    /// Die Ablage für angenommene Fäden liegt nur auf der Slash-Fläche, wird
+    /// nie ersetzt und fehlt in einem isolierten Projekt.
+    #[test]
+    fn the_follow_up_sink_reaches_the_slash_surface_of_an_ordinary_project_only() -> TestResult {
+        use harw_ops::dream::FollowUpSink;
+
+        struct Named(&'static str);
+        impl FollowUpSink for Named {
+            fn propose(
+                &self,
+                _source: &str,
+                _text: &str,
+            ) -> Result<String, harw_operations::OpError> {
+                Ok(self.0.to_owned())
+            }
+        }
+        let sink = |name| -> Arc<dyn FollowUpSink> { Arc::new(Named(name)) };
+        let bound = |services: &RuntimeServices, surface| {
+            services
+                .service_map(surface)
+                .get::<Arc<dyn FollowUpSink>>()
+                .cloned()
+        };
+        let world = World::new()?;
+        let plain = world.folder("plain")?;
+        let (_, isolated) = world.isolated("garden", Reads::default())?;
+        for (context, allowed) in [
+            (None, true),
+            (Some(world.open(&plain)?), true),
+            (Some(isolated), false),
+        ] {
+            let mut services = RuntimeServices::new(full_parts());
+            if let Some(context) = context {
+                services = services.with_home_context(context);
+            }
+            for surface in ServiceSurface::ALL {
+                assert!(bound(&services, surface).is_none());
+            }
+            let first = sink("first");
+            assert!(services.bind_follow_up_sink(Arc::clone(&first)));
+            assert!(services.bind_follow_up_sink(Arc::clone(&first)));
+            assert!(!services.bind_follow_up_sink(sink("second")));
+            for surface in ServiceSurface::ALL {
+                let found = bound(&services, surface);
+                assert_eq!(
+                    found.is_some(),
+                    allowed && surface == ServiceSurface::Slash,
+                    "{}",
+                    surface.as_str()
+                );
+                assert!(found.is_none_or(|found| Arc::ptr_eq(&found, &first)));
+            }
+        }
+        Ok(())
     }
 
     /// L6 umgedreht: ein gebundener Speicher liegt auf Slash und
