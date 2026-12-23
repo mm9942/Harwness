@@ -54,6 +54,27 @@ class PersonalUiaAlertsTest {
     }
 
     @Test
+    fun aMissingBaselineReportsWhatIsAlreadyUnread() {
+        val unread = MobilePersonalUiaAlert(Status.READY, scope, next, 90_000uL)
+        val seen = PersonalUiaAlertConsent()
+        assertTrue(seen.start(source, slot, unread, 100L, 110L))
+        assertNull(seen.reconcile(checkNotNull(seen.enabled.value), unread))
+        assertNull(seen.latest)
+
+        val consent = PersonalUiaAlertConsent()
+        assertTrue(consent.start(source, slot, unread, 100L, 110L, baseline = null))
+        val watch = checkNotNull(consent.enabled.value)
+        assertNull(watch.baseline)
+        val visit = checkNotNull(consent.reconcile(watch, unread))
+        assertTrue(visit.event == next && !visit.notices)
+        assertSame(visit, consent.reconcile(watch, unread))
+        // Read elsewhere.
+        assertNull(consent.reconcile(watch, unread.copy(eventDigest = null)))
+        assertNull(consent.latest)
+        assertSame(watch, consent.enabled.value)
+    }
+
+    @Test
     fun anotherGrantRevokesOldLinksAndLateCallbacksCannotRearmTheObserver() {
         val consent = PersonalUiaAlertConsent()
         val initial = MobilePersonalUiaAlert(Status.READY, scope, null, 90_000uL)

@@ -763,13 +763,13 @@ class AccessRequestsTest {
     @Test fun everyConditionAloneKeepsTheCheckFromConnecting() {
         val state = WorkspaceState(profile = profile, setupPending = false)
         fun allowed(
-            auto: Boolean = true, manual: Boolean = false, owner: Boolean = true, route: Boolean = true,
+            auto: Boolean = true, manual: Boolean = false, wanted: Boolean = true, route: Boolean = true,
             now: WorkspaceState = state,
-        ) = accessCheckAllowed(auto, manual, owner, route, now)
+        ) = accessCheckAllowed(auto, manual, wanted, route, now)
         assertTrue(allowed())
         assertFalse(allowed(auto = false))
         assertFalse(allowed(manual = true))
-        assertFalse(allowed(owner = false))
+        assertFalse(allowed(wanted = false))
         assertFalse(allowed(route = false))
         assertFalse(allowed(now = state.copy(setupPending = true)))
         assertFalse(allowed(now = state.copy(profile = null)))

@@ -271,7 +271,7 @@ internal suspend fun clearPersonalUiaAlerts(context: Context, state: WorkspaceSt
     }
 }
 
-private enum class AlertRead {
+internal enum class AlertRead {
     Known,
     Unknown,
     /** This phone could not use the selection, also when the link was just lost. No answer of the host. */
@@ -295,26 +295,50 @@ internal suspend fun checkPersonalUiaAlerts(
     // What cannot be shown must not count as seen.
     if (!personalUiaNotificationsAvailable(manager)) return
     val check = PersonalUiaAlertCheck(context, connection, manager, source, choices)
+    personalUiaAlertRound(
+        rows.map { it.instanceId },
+        current = { connection.personalUiaSourceCurrent(source) },
+        saved = { connection.personalUiaAlertReference(source, it) },
+        read = { instanceId, reference -> check.read(instanceId, reference) },
+        refresh = { open ->
+            val directory = connection.refreshPersonalUiaAlertReferences(source, open)
+            if (directory == null || !connection.personalUiaSourceCurrent(source)) {
+                null
+            } else {
+                endMissingPersonalUiaAlerts(context, connection.state.value, directory.listed)
+                directory.references
+            }
+        },
+        end = { endPersonalUiaAlert(context, connection, manager, it) },
+    )
+}
+
+/** The order of one check. [refresh] verifies the selections of the given assistants, null if it could not. */
+internal suspend fun <R : Any> personalUiaAlertRound(
+    instanceIds: List<String>,
+    current: () -> Boolean,
+    saved: (String) -> R?,
+    read: suspend (String, R) -> AlertRead,
+    refresh: suspend (Set<String>) -> Map<String, R>?,
+    end: suspend (String) -> Unit,
+) {
     val open = mutableSetOf<String>()
-    for (row in rows) {
-        if (!connection.personalUiaSourceCurrent(source)) return
-        val reference = connection.personalUiaAlertReference(source, row.instanceId)
-        val read = reference?.let { check.read(row.instanceId, it) }
-        if (read == null || read == AlertRead.Stale || read == AlertRead.Refused) open += row.instanceId
+    for (instanceId in instanceIds) {
+        if (!current()) return
+        val answer = saved(instanceId)?.let { read(instanceId, it) }
+        if (answer == null || answer == AlertRead.Stale || answer == AlertRead.Refused) open += instanceId
     }
     if (open.isEmpty()) return
-    val directory = connection.refreshPersonalUiaAlertReferences(source, open) ?: return
-    if (!connection.personalUiaSourceCurrent(source)) return
-    endMissingPersonalUiaAlerts(context, connection.state.value, directory.listed)
-    for ((instanceId, reference) in directory.references) {
+    val verified = refresh(open) ?: return
+    for ((instanceId, reference) in verified) {
         // The host refuses also after a restart, after a changed configuration and while a read mark
         // is set. Only a selection verified just now that the host refuses twice proves an ended release.
         // A stale one proves nothing and waits for the next round.
-        if (check.read(instanceId, reference) != AlertRead.Refused) continue
+        if (read(instanceId, reference) != AlertRead.Refused) continue
         // The second answer counts only after the first refusal.
-        if (check.read(instanceId, reference) != AlertRead.Refused) continue
-        if (!connection.personalUiaSourceCurrent(source)) return
-        endPersonalUiaAlert(context, connection, manager, instanceId)
+        if (read(instanceId, reference) != AlertRead.Refused) continue
+        if (!current()) return
+        end(instanceId)
     }
 }
 
