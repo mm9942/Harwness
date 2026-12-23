@@ -30,7 +30,7 @@ const names = [
   "result_decision",
   "provisioning",
   "teams",
-  "defense", "projects",
+  "defense", "projects", "capabilities",
 ];
 const session: Session = {
   csrf: "1".repeat(64), selection: "2".repeat(64), expires_in: 899, host: "trusted",

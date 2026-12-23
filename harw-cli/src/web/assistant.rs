@@ -151,6 +151,7 @@ struct Session {
     sessions: slots::SessionsState,
     remember: slots::RememberState,
     attachments: slots::AttachmentsState,
+    capabilities: slots::CapabilitiesState,
     monitor: Option<endpoint::Monitor>,
 }
 
@@ -219,6 +220,7 @@ impl Bridge {
             sessions: Default::default(),
             remember: Default::default(),
             attachments: Default::default(),
+            capabilities: Default::default(),
             monitor: None,
         };
         session.verify(&self.home).await?;
@@ -462,6 +464,7 @@ impl Session {
         // An unconfirmed request has to survive.
         self.remember.retire();
         self.attachments = Default::default();
+        self.capabilities = Default::default();
         self.questions = Default::default();
     }
 

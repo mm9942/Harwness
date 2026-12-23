@@ -4,6 +4,7 @@
 
 pub mod approvals;
 pub mod attachments;
+pub mod capabilities;
 pub mod chat_settings;
 pub mod contact;
 pub mod defense;
@@ -56,6 +57,7 @@ pub enum Domain {
     Teams(teams::Action),
     Defense(defense::Action),
     Projects(projects::Action),
+    Capabilities(capabilities::Action),
 }
 
 #[cfg(test)]
@@ -129,6 +131,7 @@ mod tests {
             teams::title,
             defense::title,
             projects::title,
+            capabilities::title,
         ];
         for title in titles {
             assert_ne!(title(UiLanguage::English), title(UiLanguage::Japanese));

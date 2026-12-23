@@ -646,6 +646,8 @@ struct Chat {
     threads: Threads,
     /// Projects of the selected assistant with their own memory.
     projects: slots::ProjectsState,
+    /// Whether the host lists the tools of the selected assistant.
+    capabilities: slots::CapabilitiesState,
     /// The caller manages several servers and takes over a server change.
     servers: bool,
 }
@@ -741,6 +743,7 @@ impl Chat {
             live: submit::Live::default(),
             threads: Threads::default(),
             projects: slots::ProjectsState::default(),
+            capabilities: slots::CapabilitiesState::default(),
             servers: false,
         })
     }
@@ -826,6 +829,7 @@ impl Chat {
             ..Threads::default()
         };
         self.projects.retire();
+        self.capabilities = slots::CapabilitiesState::default();
     }
 
     /// The active named conversation. `None` is the main one.
@@ -1431,6 +1435,13 @@ impl Chat {
         // Best effort, once for each selection. The profile itself is read below.
         if !matches!(command, Command::Domain(_) | Command::Memory { .. }) {
             self.probe_memory_profile().await;
+        }
+        // Best effort, once for each selection. A chosen row of the tool list
+        // needs the answer too.
+        if !matches!(command, Command::Domain(_) | Command::Memory { .. })
+            || matches!(command, Command::Domain(Domain::Capabilities(_)))
+        {
+            self.assistant_capabilities_probe().await;
         }
         if !matches!(command, Command::Domain(Domain::Threads(_))) {
             self.assistant_projects_reopen().await?;

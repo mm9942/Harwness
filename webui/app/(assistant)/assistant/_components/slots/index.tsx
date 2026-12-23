@@ -1,6 +1,7 @@
 import { isProjectThread, type Session } from "@/lib/assistant";
 import { approvals } from "./Approvals";
 import { attachments } from "./Attachments";
+import { capabilities } from "./Capabilities";
 import { chatSettings } from "./ChatSettings";
 import { contact } from "./Contact";
 import { defense } from "./Defense";
@@ -53,6 +54,7 @@ const slots = {
   teams,
   defense,
   projects,
+  capabilities,
 } satisfies Record<string, Slot>;
 
 export type Domain = keyof typeof slots;

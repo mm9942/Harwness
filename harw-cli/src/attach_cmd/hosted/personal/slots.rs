@@ -4,6 +4,7 @@
 
 mod approvals;
 mod attachments;
+mod capabilities;
 mod chat_settings;
 mod contact;
 mod defense;
@@ -30,6 +31,7 @@ mod work_list;
 
 pub(super) use approvals::Arguments as ApprovalsArguments;
 pub(super) use attachments::State as AttachmentsState;
+pub(super) use capabilities::State as CapabilitiesState;
 pub(super) use contact::Arguments as ContactArguments;
 pub(super) use defense::State as DefenseState;
 pub(super) use memory_profile::State as MemoryProfileState;
@@ -159,6 +161,7 @@ mount! {
     Teams: teams,
     Defense: defense,
     Projects: projects,
+    Capabilities: capabilities,
 }
 
 impl Chat {

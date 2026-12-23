@@ -81,6 +81,7 @@ function start(session: Session): Action {
 // effect before its answer was lost.
 const domainReads: Record<string, readonly string[]> = {
   approvals: ["inspect", "page"],
+  capabilities: ["show"],
   contact: ["inspect", "preview", "why"],
   defense: ["open", "preview"],
   learning_control: ["activity", "preview", "renew", "show"],

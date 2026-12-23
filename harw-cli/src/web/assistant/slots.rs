@@ -4,6 +4,7 @@
 
 mod approvals;
 mod attachments;
+mod capabilities;
 mod chat_settings;
 mod contact;
 mod defense;
@@ -29,6 +30,7 @@ mod work_control;
 mod work_list;
 
 pub(super) use attachments::State as AttachmentsState;
+pub(super) use capabilities::State as CapabilitiesState;
 pub(super) use defense::State as DefenseState;
 pub(super) use proposals::State as ProposalsState;
 pub(super) use provisioning::State as ProvisioningState;
@@ -97,6 +99,7 @@ fn slot(domain: AssistantDomain) -> Slot {
         AssistantDomain::Teams => teams::SLOT,
         AssistantDomain::Defense => defense::SLOT,
         AssistantDomain::Projects => projects::SLOT,
+        AssistantDomain::Capabilities => capabilities::SLOT,
     }
 }
 
