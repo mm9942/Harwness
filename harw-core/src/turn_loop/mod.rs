@@ -545,8 +545,8 @@ mod round_context;
 pub use api::{ApprovalResolution, TurnInput, TurnOutcome};
 use background_results::persist_background_results;
 use completion::{
-    ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop,
-    skip_calls_over_tool_budget,
+    ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, cancelled_before_execution,
+    finish_model_stop, skip_calls_over_tool_budget,
 };
 pub use control::{
     DEFAULT_TOKEN_BUDGET_WRAP_UP_PERCENT, RewindMediaCheck, TOKEN_BUDGET_WRAP_UP_INSTRUCTION,
@@ -1367,9 +1367,11 @@ fn emit(session: &AgentSession, event: TurnEvent) {
 }
 
 /// Meldet das Ende eines bereits angekündigten Aufrufs, für den kein
-/// Ausführer lief (abgelehnt oder lokal beantwortet). Ohne dieses Ereignis
-/// bliebe er in den Oberflächen auf „läuft“ stehen. Nur für Aufrufe, deren
-/// `ToolCallRequested` gesendet wurde, und höchstens einmal je Aufruf.
+/// Ausführer lief (abgelehnt oder lokal beantwortet) oder dessen Ergebnis vor
+/// dem Turn-Ende nicht mehr ausgeliefert wurde (Dauer 0, Platzierung
+/// unbekannt). Ohne dieses Ereignis bliebe er in den Oberflächen auf „läuft“
+/// stehen. Nur für Aufrufe, deren `ToolCallRequested` gesendet wurde, und
+/// höchstens einmal je Aufruf.
 fn emit_unexecuted_completion(
     session: &AgentSession,
     turn_id: &harw_types::TurnId,
@@ -3798,6 +3800,34 @@ async fn resume_after_approval_with_store(
                     selection,
                 }) = handoff
                 {
+                    // Wie in `drive_turn`: nach einem Stop entsteht kein Kind.
+                    if let Some(reason) = control.cancel_token().reason() {
+                        drop(permit);
+                        let result = cancelled_before_execution(reason);
+                        notify_tool_outcome(
+                            session,
+                            pending.call.name.as_str(),
+                            &pending.call.arguments,
+                            &result,
+                        );
+                        notify_tool_progress(session);
+                        session.history_mut().push_tool_result(
+                            pending.call.id.clone(),
+                            result.clone(),
+                            0,
+                        );
+                        persist_last(session, store).await?;
+                        emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, result);
+                        return cancel_turn_with_pending_calls(
+                            session,
+                            store,
+                            handle,
+                            harw_types::TokenUsage::default(),
+                            reason,
+                            Vec::new(),
+                        )
+                        .await;
+                    }
                     let spawner = session.registry().spawner().cloned().ok_or_else(|| {
                         CoreError::HandoffFailed {
                             role: role.clone(),
@@ -5134,6 +5164,22 @@ async fn drive_turn(
         // Doku).
         let mut tool_call_iter = response.tool_calls.into_iter().enumerate();
         while let Some((position, call)) = tool_call_iter.next() {
+            // Nach einem Stop wird kein weiterer Aufruf angekündigt, zur
+            // Freigabe vorgelegt oder gestartet; die restlichen bekommen ihr
+            // synthetisches Ergebnis.
+            if let Some(reason) = control.cancel_token().reason() {
+                let mut remaining = vec![call];
+                remaining.extend(tool_call_iter.map(|(_, call)| call));
+                return cancel_turn_with_pending_calls(
+                    session,
+                    store,
+                    handle,
+                    total_usage,
+                    reason,
+                    remaining,
+                )
+                .await;
+            }
             session.history_mut().push_tool_call(
                 call.id.clone(),
                 call.name.to_string(),
@@ -5343,6 +5389,29 @@ async fn drive_turn(
                 selection,
             }) = handoff
             {
+                // Der Stop kann während Freigabe oder Zulassung eingetroffen
+                // sein: dann entsteht kein Kind mehr.
+                if let Some(reason) = control.cancel_token().reason() {
+                    drop(permit);
+                    let result = cancelled_before_execution(reason);
+                    notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
+                    notify_tool_progress(session);
+                    session
+                        .history_mut()
+                        .push_tool_result(call.id.clone(), result.clone(), 0);
+                    persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, call.id, result);
+                    let remaining: Vec<ToolCall> = tool_call_iter.map(|(_, call)| call).collect();
+                    return cancel_turn_with_pending_calls(
+                        session,
+                        store,
+                        handle,
+                        total_usage,
+                        reason,
+                        remaining,
+                    )
+                    .await;
+                }
                 let spawner = session.registry().spawner().cloned().ok_or_else(|| {
                     CoreError::HandoffFailed {
                         role: role.clone(),

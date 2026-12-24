@@ -283,8 +283,8 @@ pub(super) async fn try_execute_parallel_calls(
     // Ausführung fallen; ein Abbruch (`abort_all`) lässt ihn mit dem Job
     // fallen.
     let mut refusal: Option<ToolCallResult> = None;
-    // Angekündigte, aber abgewiesene Aufrufe: endet die Auslieferung vorzeitig,
-    // schließt der Rest-Durchlauf unten genau diese mit einem Ereignis ab.
+    // Slots mit einer Abweisung statt eines eigenen Job-Ergebnisses: endet die
+    // Auslieferung vorzeitig, zählen sie im Rest-Durchlauf als nicht ausgeliefert.
     let mut refused_calls: HashSet<ToolCallId> = HashSet::new();
     let mut joins = tokio::task::JoinSet::new();
     for (position, (call, executor)) in jobs.into_iter().enumerate() {
@@ -551,11 +551,9 @@ pub(super) async fn try_execute_parallel_calls(
                 .history_mut()
                 .push_tool_result(call_id.clone(), undelivered.clone(), 0);
             persist_last(session, store).await?;
-            // Gestartete Jobs ohne eigenes Ergebnis sind keine Ablehnung; sie
-            // schließt `TurnAborted`.
-            if refused_calls.contains(&call_id) {
-                emit_unexecuted_completion(session, &ctx.turn_id, call_id, undelivered);
-            }
+            // Jeder Aufruf wurde oben angekündigt: auch dieser wird genau einmal
+            // abgeschlossen, mit demselben Ergebnis wie im Verlauf.
+            emit_unexecuted_completion(session, &ctx.turn_id, call_id, undelivered);
         }
         return Ok(ParallelOutcome::Aborted(reason));
     }

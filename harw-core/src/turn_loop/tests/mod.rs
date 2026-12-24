@@ -2921,6 +2921,167 @@ async fn a_refused_parallel_call_is_closed_when_delivery_stops_early() -> TestRe
     Ok(())
 }
 
+/// Löst während der Freigabe-Prüfung den Nutzer-Stop aus und antwortet dann
+/// mit Zustimmung (`allow`) oder Ablehnung.
+struct StopDuringReview {
+    token: CancelToken,
+    allow: bool,
+    reviews: AtomicUsize,
+}
+
+impl harw_extension_api::ApprovalHandler for StopDuringReview {
+    fn review<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+    ) -> harw_extension_api::ExtFuture<'a, ApprovalDecision> {
+        self.reviews.fetch_add(1, Ordering::SeqCst);
+        self.token.cancel(CancelReason::User);
+        let allow = self.allow;
+        Box::pin(async move {
+            if allow {
+                ApprovalDecision::Allow
+            } else {
+                ApprovalDecision::Deny("policy".to_owned())
+            }
+        })
+    }
+}
+
+/// Trifft der Stop ein, während der erste Aufruf abgelehnt wird, wird der
+/// zweite weder angekündigt noch geprüft; der Verlauf bleibt trotzdem gepaart.
+#[tokio::test]
+async fn a_stop_during_a_refusal_announces_no_further_call() -> TestResult {
+    let first = ToolCallId::new();
+    let second = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let control = TurnControl::new();
+    let handler = Arc::new(StopDuringReview {
+        token: control.cancel_token().clone(),
+        allow: false,
+        reviews: AtomicUsize::new(0),
+    });
+    let provider =
+        StubParallelProvider::with_serial_tool(&["lookup"], "lookup", Arc::clone(&executions));
+    // Erst konkret klonen, dann beim Argument zu `Arc<dyn …>` coercen.
+    let registered = Arc::clone(&handler);
+    let registry = ExtensionRegistryBuilder::default()
+        .tool_provider(provider)
+        .approval_handler(registered)
+        .build();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+        .with_spawn_context(test_spawn_context()?)
+        .with_turn_event_sink(turn_tx);
+    let store = crate::state_store::InMemoryStateStore::new();
+    // Nur eine Antwort: jede Modellanfrage nach dem Stop wäre ein Fehler.
+    let model = ScriptedModel::new(vec![response_with(vec![
+        call(&first, "lookup"),
+        call(&second, "lookup"),
+    ])]);
+
+    let outcome = run_turn(
+        &mut session,
+        &model,
+        &store,
+        TurnInput::user("zwei Aufrufe").with_control(control),
+    )
+    .await
+    .map_err(ctx("der Stop beendet den Turn regulär"))?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(handler.reviews.load(Ordering::SeqCst), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    let events = drain_turn_events(&mut turn_rx);
+    let message = assert_closed_as_unexecuted_error(&session, &events, &first)?;
+    assert!(message.starts_with("denied: policy"), "{message}");
+    assert_eq!(request_count(&events, &second), 0, "nie angekündigt");
+    assert!(completed_results(&events, &second).is_empty());
+    let skipped = stored_results(&session, &second);
+    assert!(
+        matches!(
+            skipped.as_slice(),
+            [ToolCallResult::Error { message }]
+                if message.contains("turn cancelled before execution")
+        ),
+        "{skipped:?}"
+    );
+    Ok(())
+}
+
+/// Trifft der Stop ein, während ein Handoff freigegeben wird, entsteht trotz
+/// der Zustimmung kein Kind mehr.
+#[tokio::test]
+async fn a_stop_during_the_approval_of_a_handoff_starts_no_child() -> TestResult {
+    let handoff = ToolCallId::new();
+    let control = TurnControl::new();
+    let handler = Arc::new(StopDuringReview {
+        token: control.cancel_token().clone(),
+        allow: true,
+        reviews: AtomicUsize::new(0),
+    });
+    let registered = Arc::clone(&handler);
+    let registry = ExtensionRegistryBuilder::default()
+        .spawner(Arc::new(FixedChildSpawner {
+            child: SessionId::new(),
+        }))
+        .agent_job_submitter(RecordingJobSubmitter::new())
+        .approval_handler(registered)
+        .build();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+        .with_spawn_context(test_spawn_context()?)
+        .with_turn_event_sink(turn_tx);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![response_with(vec![ToolCall {
+        id: handoff.clone(),
+        name: ToolName::new("transfer_to_worker"),
+        arguments: serde_json::json!({"task": "review"}),
+    }])]);
+
+    let outcome = run_turn(
+        &mut session,
+        &model,
+        &store,
+        TurnInput::user("handoff").with_control(control),
+    )
+    .await
+    .map_err(ctx("der Stop beendet den Turn regulär"))?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(handler.reviews.load(Ordering::SeqCst), 1);
+    let events = drain_turn_events(&mut turn_rx);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ChildSpawned { .. })),
+        "{events:?}"
+    );
+    let message = assert_closed_as_unexecuted_error(&session, &events, &handoff)?;
+    assert!(
+        message.starts_with("turn cancelled before execution"),
+        "{message}"
+    );
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // ToolCallPermit: Lease-Zaun bis zur Seiteneffekt-Grenze
 // ------------------------------------------------------------------
@@ -6828,7 +6989,9 @@ async fn parallel_dispatch_aborts_still_running_non_cancel_aware_calls_on_cancel
     let provider = Arc::new(SlowParallelToolProvider {
         started: Arc::clone(&started),
     });
-    let mut session = guarded_session(provider, Arc::clone(&handler))?;
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session =
+        guarded_session(provider, Arc::clone(&handler))?.with_turn_event_sink(turn_tx);
     let store = crate::state_store::InMemoryStateStore::new();
     let model = ScriptedModel::new(vec![response_with(vec![
         call(&first, "slow"),
@@ -6898,6 +7061,12 @@ async fn parallel_dispatch_aborts_still_running_non_cancel_aware_calls_on_cancel
              either of them ever resolves, and both must get the synthetic 'cancelled \
              before delivery' fill-in — got {results:?}"
     );
+    let events = drain_turn_events(&mut turn_rx);
+    for id in [&first, &second] {
+        let message = assert_closed_as_unexecuted_error(&session, &events, id)?;
+        assert!(message.contains("cancelled before delivery"), "{message}");
+    }
+    assert_completions_precede_abort(&events);
     Ok(())
 }
 
