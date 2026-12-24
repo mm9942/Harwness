@@ -129,9 +129,11 @@ nothing survived. A call after which no process is terminated is a tool error
 whose message contains the same report as JSON.
 
 - **Binding to a preview.** `process.list` returns `start_ticks` for every
-  process. Passing `PID:START_TICKS` values as `expected` limits the call to
-  exactly these instances. Processes started later under the same name are
-  reported as `not_expected` and stay alive.
+  process. `process.kill` requires these as `PID:START_TICKS` values in
+  `expected` and refuses a call without them before any signal, so the
+  arguments shown in the approval name the concrete processes. Processes
+  started later under the same name are reported as `not_expected` and stay
+  alive. `harw kill` and `killer` are not affected.
 - **Cancellation.** The call checks for cancellation before the selection,
   before every single signal, and while waiting. After that it sends nothing
   more; targets that already received a signal are observed for at most about

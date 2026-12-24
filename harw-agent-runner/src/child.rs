@@ -967,6 +967,9 @@ impl RelayApprovals {
 impl ApprovalHandler for RelayApprovals {
     fn decide<'a>(&'a self, request: &'a ApprovalRequest) -> BoxFuture<'a, Decision> {
         Box::pin(async move {
+            let Some(args_summary) = approval_arguments(&request.arguments) else {
+                return Decision::deny("arguments too large to be shown for approval");
+            };
             let id = format!("appr-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
             let (tx, rx) = oneshot::channel();
             self.pending
@@ -976,7 +979,7 @@ impl ApprovalHandler for RelayApprovals {
             let sent = self.outbound.send(ChildToParent::ApprovalRequest {
                 id: id.clone(),
                 tool: request.tool.clone(),
-                args_summary: summarize_arguments(&request.arguments),
+                args_summary,
             });
             if sent.is_err() {
                 return Decision::deny("parent channel closed");
@@ -987,16 +990,15 @@ impl ApprovalHandler for RelayApprovals {
     }
 }
 
-/// A short, human-readable summary of a tool call's arguments — never the
-/// raw JSON verbatim, to keep the frame small.
-fn summarize_arguments(arguments: &serde_json::Value) -> String {
-    const MAX_LEN: usize = 200;
-    let mut text = arguments.to_string();
-    if text.len() > MAX_LEN {
-        text.truncate(MAX_LEN);
-        text.push('…');
-    }
-    text
+/// The complete arguments of a tool call for the approver, or `None` when
+/// they are too large to relay. They are never cut: the approver would decide
+/// about a call whose end is not shown.
+fn approval_arguments(arguments: &serde_json::Value) -> Option<String> {
+    /// Escaping the text for the frame at most doubles it, so it stays below
+    /// `child_protocol::MAX_FRAME_BYTES`.
+    const MAX_LEN: usize = 256 * 1024;
+    let text = arguments.to_string();
+    (text.len() <= MAX_LEN).then_some(text)
 }
 
 #[cfg(test)]
@@ -1346,9 +1348,12 @@ mod tests {
     }
 
     #[test]
-    fn summarize_arguments_truncates_long_json() {
-        let long = serde_json::json!({"data": "x".repeat(500)});
-        let summary = summarize_arguments(&long);
-        assert!(summary.chars().count() <= 201);
+    fn approval_arguments_are_complete_or_refused() {
+        let command = format!("echo {}; rm -r build", "ä".repeat(300));
+        let long = serde_json::json!({ "command": command });
+        assert_eq!(approval_arguments(&long), Some(long.to_string()));
+
+        let too_large = serde_json::json!({ "data": "x".repeat(256 * 1024) });
+        assert_eq!(approval_arguments(&too_large), None);
     }
 }

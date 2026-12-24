@@ -26,7 +26,7 @@ use crate::audit::chain::{
     load_persisted_audit_log,
 };
 use crate::audit::checkpoint::{
-    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MAGIC, Checkpoint, CheckpointLog,
+    CHECKPOINT_ACTION, CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MAGIC, Checkpoint, CheckpointLog,
     PersistedCheckpointStatus, load_persisted_checkpoint_log,
 };
 use crate::audit::event::{Actor, SubjectRef};
@@ -394,11 +394,13 @@ impl SecretStore {
             matches!(outcome, AtomicWriteOutcome::DurabilityUncertain(_));
     }
 
-    /// Signiert den aktuellen Kettenkopf des Audit-Logs (§4.2), das dafür
-    /// unter der Speichersperre neu geladen wird, als neuen
-    /// ML-DSA-65-Checkpoint, hängt ihn an die Checkpoint-Kette an und schreibt
-    /// `checkpoints.log` atomar. `audit.log` bleibt unverändert; nur wenn es
-    /// noch fehlt, wird es leer angelegt.
+    /// Signiert den Kettenkopf des Audit-Logs (§4.2), das dafür unter der
+    /// Speichersperre neu geladen wird, als neuen ML-DSA-65-Checkpoint, hängt
+    /// ihn an die Checkpoint-Kette an und schreibt `checkpoints.log` atomar.
+    /// Vorher wird in `audit.log` ein Ereignis `checkpoint.sign` aufgezeichnet,
+    /// das der Checkpoint mit abdeckt. Fehlt `checkpoints.log` später, belegt
+    /// dieses Ereignis den Verlust
+    /// ([`SecretsError::AuditHistoryUnusable`]).
     ///
     /// Der Checkpoint trägt den Kettenkopf-Hash, die Ereigniszahl als
     /// Sequenznummer, den Signierzeitpunkt und die Signatur über
@@ -413,31 +415,54 @@ impl SecretStore {
     /// [`Self::verify_checkpoints`] bzw. [`Self::verify_persisted_checkpoints`]
     /// verwendet.
     ///
-    /// Transaktional wie die Mutationen: Die In-Memory-Checkpoint-Kette
-    /// ändert sich erst, nachdem `checkpoints.log` ersetzt wurde. Scheitert
+    /// Beide Ketten im Speicher ändern sich erst, nachdem die jeweilige Datei
+    /// ersetzt wurde. Signiert wird vor dem ersten Schreiben: Ein ungültiger
+    /// Schlüssel hinterlässt kein Ereignis. Scheitert der Sync von
+    /// `audit.log`, wird kein Checkpoint geschrieben. Scheitert erst das
+    /// Schreiben von `checkpoints.log`, bleibt das Ereignis stehen, weil das
+    /// Log nur wächst; ein neuer Versuch zeichnet ein weiteres auf. Scheitert
     /// nur noch der Verzeichnis-Sync danach, gilt der Checkpoint als
     /// geschrieben (siehe [`Self::audit_durability_uncertain`]).
     ///
     /// # Errors
     /// - [`AuditError::NonMonotonicCheckpoint`]: seit dem letzten Checkpoint
-    ///   wurde kein neues Audit-Ereignis aufgezeichnet.
+    ///   wurde kein neues Audit-Ereignis aufgezeichnet. Es wird dann auch
+    ///   kein `checkpoint.sign` aufgezeichnet.
     /// - [`AuditError::CheckpointSigning`]: `crypt_guard` konnte mit
     ///   `signing_key` nicht signieren (z. B. ungültige Seed-Länge).
     /// - [`AuditError::Io`]: die Sperre war nicht zu bekommen, die Historie
-    ///   ist unbrauchbar, oder der Checkpoint-Zustand konnte nicht geschrieben
-    ///   werden.
+    ///   ist unbrauchbar, oder das Ereignis oder der Checkpoint-Zustand konnte
+    ///   nicht geschrieben werden.
     pub fn sign_checkpoint(&mut self, signing_key: &SecretBox<[u8]>) -> AuditResult<Checkpoint> {
         let _lock = self.begin_mutation().map_err(audit_persistence_error)?;
+        // The event recorded below must not count as the new event.
+        if let Some(previous) = self.checkpoints.checkpoints().last()
+            && self.audit.len() as u64 <= previous.event_count
+        {
+            return Err(AuditError::NonMonotonicCheckpoint {
+                index: self.checkpoints.len() as u64,
+            });
+        }
+        let mut next_audit = self.audit.clone();
+        next_audit.append(Actor::System, CHECKPOINT_ACTION, Vec::new());
         let mut next_checkpoints = self.checkpoints.clone();
         let checkpoint = next_checkpoints
             .emit(
-                self.audit.chain_head(),
-                self.audit.len() as u64,
+                next_audit.chain_head(),
+                next_audit.len() as u64,
                 signing_key,
             )?
             .clone();
+        // The event may only be recorded once checkpoints.log exists: it later
+        // proves that a missing file was lost.
         prepare_audit_files(&self.root, &self.audit, &self.checkpoints)
             .map_err(audit_persistence_error)?;
+        let outcome =
+            persist_audit_log(&self.root, &next_audit).map_err(audit_persistence_error)?;
+        self.note_commit(&outcome);
+        self.audit = next_audit;
+        // A checkpoint must never outlive the events it covers.
+        require_durable(outcome).map_err(audit_persistence_error)?;
         let outcome = persist_checkpoint_log(&self.root, &next_checkpoints)
             .map_err(audit_persistence_error)?;
         self.note_commit(&outcome);
@@ -528,17 +553,34 @@ impl SecretStore {
     /// See [`crate::audit::checkpoint::load_and_verify_persisted_checkpoints`]
     /// for the full breakdown of "nothing signed yet" vs. "unreadable" vs.
     /// "manipulated" (broken chain, non-monotonic, beyond the log, or an
-    /// invalid signature).
+    /// invalid signature). In addition [`AuditError::Io`] if the file is
+    /// missing although `audit.log` records a checkpoint. If `audit.log`
+    /// itself is missing or unusable, a missing file stays
+    /// [`PersistedCheckpointStatus::Absent`];
+    /// [`Self::verify_persisted_audit_chain`] reports that finding.
     pub fn verify_persisted_checkpoints(
         &self,
         audit_event_count: u64,
         verification_key: Option<&[u8]>,
     ) -> AuditResult<PersistedCheckpointStatus> {
-        crate::audit::checkpoint::load_and_verify_persisted_checkpoints(
+        // Read audit.log first: this path takes no lock, and in the other order
+        // a first signing in between would look like a lost file.
+        let checkpoint_recorded = matches!(
+            load_persisted_audit_log(&self.root.join(AUDIT_FILE)),
+            Ok(Some(audit)) if records_checkpoint(&audit)
+        );
+        let status = crate::audit::checkpoint::load_and_verify_persisted_checkpoints(
             &self.root.join(CHECKPOINT_FILE),
             audit_event_count,
             verification_key,
-        )
+        )?;
+        if checkpoint_recorded && status == PersistedCheckpointStatus::Absent {
+            return Err(AuditError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                CHECKPOINTS_LOST,
+            )));
+        }
+        Ok(status)
     }
 
     /// Whether a secret with `id` is present.
@@ -1510,6 +1552,19 @@ fn audit_history_error(error: AuditError) -> SecretsError {
     SecretsError::AuditHistoryUnusable { reason }
 }
 
+/// Reported when `checkpoints.log` was lost after a checkpoint was signed.
+const CHECKPOINTS_LOST: &str = "checkpoints.log is missing although audit.log records a checkpoint";
+
+/// Whether [`SecretStore::sign_checkpoint`] recorded its event in `audit`. The
+/// event is only written after `checkpoints.log` exists, so the file cannot be
+/// missing beside it because of a crash.
+fn records_checkpoint(audit: &AuditLog) -> bool {
+    audit
+        .events()
+        .iter()
+        .any(|event| event.action == CHECKPOINT_ACTION)
+}
+
 /// Load the persisted audit history and check that it is intact and that every
 /// checkpoint fits the log. Signatures are not checked: no verification key is
 /// available here.
@@ -1518,6 +1573,12 @@ fn audit_history_error(error: AuditError) -> SecretsError {
 /// that the store was changed: `has_secrets` is `false` and there is no
 /// `checkpoints.log`. The number of events is never compared with the number
 /// of secrets, because older versions shortened the log.
+///
+/// A missing `checkpoints.log` means that nothing was signed, unless
+/// `audit.log` records a checkpoint ([`records_checkpoint`]). Two losses stay
+/// undetected: checkpoints signed by older versions, which recorded no event,
+/// and a file replaced by a valid but shorter or empty one, because a crash
+/// between recording the event and writing the checkpoint leaves the same state.
 fn load_audit_state(root: &Path, has_secrets: bool) -> SecretsResult<(AuditLog, CheckpointLog)> {
     let checkpoint_path = root.join(CHECKPOINT_FILE);
     let Some(audit) =
@@ -1530,12 +1591,19 @@ fn load_audit_state(root: &Path, has_secrets: bool) -> SecretsResult<(AuditLog, 
         }
         return Ok((AuditLog::new(), CheckpointLog::new()));
     };
-    // A missing checkpoints.log counts as no checkpoint: a crash between
-    // writing the two files leaves exactly that. A deleted checkpoint file is
-    // therefore not detected here.
-    let checkpoints = load_persisted_checkpoint_log(&checkpoint_path, audit.len() as u64)
+    let checkpoints = match load_persisted_checkpoint_log(&checkpoint_path, audit.len() as u64)
         .map_err(audit_history_error)?
-        .unwrap_or_else(CheckpointLog::new);
+    {
+        Some(checkpoints) => checkpoints,
+        None if records_checkpoint(&audit) => {
+            return Err(SecretsError::AuditHistoryUnusable {
+                reason: CHECKPOINTS_LOST,
+            });
+        }
+        // Events alone prove nothing: a crash between creating the two files
+        // leaves audit.log without checkpoints.log.
+        None => CheckpointLog::new(),
+    };
     for checkpoint in checkpoints.checkpoints() {
         check_checkpoint_head(&audit, checkpoint).map_err(audit_history_error)?;
     }
@@ -2772,7 +2840,9 @@ mod tests {
         let id = store.create("provider-token", "provider-auth", &value)?;
 
         let first = store.sign_checkpoint(&signing_key)?;
-        assert_eq!(first.event_count, 1);
+        // The checkpoint covers the event that records its own signing.
+        assert_eq!(actions(&store), ["secret.create", CHECKPOINT_ACTION]);
+        assert_eq!(first.event_count, 2);
         assert_eq!(first.chain_head_hash, store.audit_log().chain_head());
         assert_eq!(
             first.prev_checkpoint_hash,
@@ -2782,7 +2852,7 @@ mod tests {
 
         store.delete(&id)?;
         let second = store.sign_checkpoint(&signing_key)?;
-        assert_eq!(second.event_count, 2);
+        assert_eq!(second.event_count, 4);
         assert_eq!(second.chain_head_hash, store.audit_log().chain_head());
         assert_eq!(
             second.prev_checkpoint_hash,
@@ -2797,17 +2867,20 @@ mod tests {
     #[test]
     fn sign_checkpoint_without_new_events_is_refused_and_leaves_state_unchanged() -> TestResult {
         let root = test_root("checkpoint-no-new-events");
-        let mut store = store_with_root(root)?;
+        let mut store = store_with_root(root.clone())?;
         let (signing_key, _) = checkpoint_keypair()?;
         let value = SecretBox::new(b"checkpoint-token".to_vec().into_boxed_slice());
         store.create("provider-token", "provider-auth", &value)?;
         store.sign_checkpoint(&signing_key)?;
+        let before = durable_files(&root)?;
 
         assert!(matches!(
             store.sign_checkpoint(&signing_key),
             Err(AuditError::NonMonotonicCheckpoint { index: 1 })
         ));
         assert_eq!(store.checkpoint_log().len(), 1);
+        assert_eq!(store.audit_log().len(), 2);
+        assert_eq!(durable_files(&root)?, before);
         Ok(())
     }
 
@@ -2841,7 +2914,7 @@ mod tests {
         store.sign_checkpoint(&signing_key)?;
 
         assert_eq!(
-            store.verify_persisted_checkpoints(2, Some(&verification_key))?,
+            store.verify_persisted_checkpoints(4, Some(&verification_key))?,
             PersistedCheckpointStatus::Intact {
                 checkpoint_count: 2,
                 signatures_checked: true,
@@ -2865,8 +2938,8 @@ mod tests {
         fs::write(root.join(CHECKPOINT_FILE), &bytes)?;
 
         assert!(matches!(
-            store.verify_persisted_checkpoints(2, Some(&verification_key)),
-            Err(AuditError::InvalidCheckpointSignature { event_count: 2 })
+            store.verify_persisted_checkpoints(4, Some(&verification_key)),
+            Err(AuditError::InvalidCheckpointSignature { event_count: 4 })
         ));
         Ok(())
     }
@@ -2883,7 +2956,7 @@ mod tests {
 
         assert!(matches!(
             store.verify_checkpoints(&other_verification_key),
-            Err(AuditError::InvalidCheckpointSignature { event_count: 1 })
+            Err(AuditError::InvalidCheckpointSignature { event_count: 2 })
         ));
         Ok(())
     }
@@ -2901,16 +2974,17 @@ mod tests {
         // Kette gleicher Länge: die Audit-Kette allein verifiziert, der
         // signierte Kettenkopf aber nicht mehr.
         let mut forged = store.audit_log().events().to_vec();
-        let first = forged
-            .first_mut()
-            .ok_or(TestError::Missing("audit event to forge"))?;
+        let [first, marker] = forged.as_mut_slice() else {
+            return Err(TestError::Missing("audit events to forge"));
+        };
         first.action = "secret.forged".to_owned();
+        marker.prev_hash = sha256(&canonical_bytes(first));
         store.audit = AuditLog::from_raw_events_for_test(forged);
         store.audit_log().verify()?;
 
         match store.verify_checkpoints(&verification_key) {
             Err(AuditError::ChainBroken {
-                index: 1,
+                index: 2,
                 expected,
                 found,
             }) => {
@@ -2943,7 +3017,7 @@ mod tests {
         assert!(matches!(
             store.verify_checkpoints(&verification_key),
             Err(AuditError::CheckpointBeyondLog {
-                referenced: 2,
+                referenced: 3,
                 actual: 1,
             })
         ));
@@ -2960,8 +3034,8 @@ mod tests {
         store.sign_checkpoint(&signing_key)?;
         store.delete(&id)?;
 
-        // Checkpoint bei Ereignis 1, Log inzwischen bei 2: der Kopf nach
-        // einem Ereignis ist `events[1].prev_hash`.
+        // Checkpoint bei Ereignis 2, Log inzwischen bei 3: der Kopf nach
+        // zwei Ereignissen ist `events[2].prev_hash`.
         store.verify_checkpoints(&verification_key)?;
         assert_eq!(store.checkpoint_log().len(), 1);
         Ok(())
@@ -3041,7 +3115,7 @@ mod tests {
 
         reopened.verify_checkpoints(&verification_key)?;
         assert_eq!(
-            reopened.verify_persisted_checkpoints(2, Some(&verification_key))?,
+            reopened.verify_persisted_checkpoints(3, Some(&verification_key))?,
             PersistedCheckpointStatus::Intact {
                 checkpoint_count: 1,
                 signatures_checked: true,
@@ -3254,6 +3328,173 @@ mod tests {
             &token_value(),
         ))?;
         assert!(!root.join(AUDIT_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_checkpoint_file_refuses_changes_but_not_reading() -> TestResult {
+        let (signing_key, _) = checkpoint_keypair()?;
+        assert_damage_keeps_reading_and_refuses_changes("lost-checkpoints", |root| {
+            reopen_strongest(root)?.sign_checkpoint(&signing_key)?;
+            fs::remove_file(root.join(CHECKPOINT_FILE))?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_lost_checkpoint_file_is_reported_and_never_replaced_by_signing() -> TestResult {
+        let root = test_root("lost-checkpoints-signing");
+        let (signing_key, _) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "provider-token")?;
+        store.sign_checkpoint(&signing_key)?;
+        fs::remove_file(root.join(CHECKPOINT_FILE))?;
+        let before = durable_files(&root)?;
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        for result in [
+            reopened.sign_checkpoint(&signing_key).map(|_| ()),
+            reopened
+                .verify_persisted_checkpoints(u64::MAX, None)
+                .map(|_| ()),
+        ] {
+            let Err(AuditError::Io(error)) = &result else {
+                return Err(TestError::Unexpected(format!(
+                    "expected the lost checkpoint file to be reported, got {result:?}"
+                )));
+            };
+            assert!(error.to_string().contains(CHECKPOINTS_LOST));
+        }
+        assert!(!root.join(CHECKPOINT_FILE).exists());
+        assert_eq!(durable_files(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_checkpoint_file_without_a_recorded_checkpoint_is_no_loss() -> TestResult {
+        let root = test_root("never-signed");
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "first")?;
+        drop(store);
+        fs::remove_file(root.join(CHECKPOINT_FILE))?;
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.audit_history_known());
+        assert_eq!(
+            reopened.verify_persisted_checkpoints(1, None)?,
+            PersistedCheckpointStatus::Absent
+        );
+        create_named(&mut reopened, "second")?;
+        assert!(root.join(CHECKPOINT_FILE).exists());
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_between_creating_the_two_audit_files_is_no_loss() -> TestResult {
+        let root = test_root("crash-between-files");
+        let mut store = store_with_root(root.clone())?;
+        {
+            let _fault =
+                inject(|name| (name == CHECKPOINT_FILE).then_some(WriteFault::BeforeRename));
+            assert!(matches!(
+                store.create("provider-token", "provider-auth", &token_value()),
+                Err(SecretsError::Io(_))
+            ));
+        }
+        drop(store);
+        assert!(root.join(AUDIT_FILE).exists());
+        assert!(!root.join(CHECKPOINT_FILE).exists());
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.audit_history_known());
+        create_named(&mut reopened, "provider-token")?;
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_recorded_signing_without_its_checkpoint_is_no_loss() -> TestResult {
+        let root = test_root("crash-before-checkpoint");
+        let (signing_key, verification_key) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "provider-token")?;
+        {
+            let _fault =
+                inject(|name| (name == CHECKPOINT_FILE).then_some(WriteFault::BeforeRename));
+            assert!(matches!(
+                store.sign_checkpoint(&signing_key),
+                Err(AuditError::Io(_))
+            ));
+        }
+        assert_eq!(store.audit_log().len(), 2);
+        assert!(store.checkpoint_log().is_empty());
+        assert_disk_matches_memory(&store)?;
+        drop(store);
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.audit_history_known());
+        reopened.sign_checkpoint(&signing_key)?;
+        assert_eq!(reopened.checkpoint_log().len(), 1);
+        reopened.verify_checkpoints(&verification_key)?;
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn no_checkpoint_is_written_when_its_event_may_not_be_durable() -> TestResult {
+        let root = test_root("marker-sync-failure");
+        let (signing_key, _) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "provider-token")?;
+        {
+            let _fault = inject(|name| (name == AUDIT_FILE).then_some(WriteFault::DirectorySync));
+            assert!(matches!(
+                store.sign_checkpoint(&signing_key),
+                Err(AuditError::Io(_))
+            ));
+        }
+        assert!(store.checkpoint_log().is_empty());
+        assert!(store.audit_durability_uncertain());
+        assert_disk_matches_memory(&store)?;
+        drop(store);
+
+        let reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.audit_history_known());
+        assert!(reopened.checkpoint_log().is_empty());
+        Ok(())
+    }
+
+    /// What versions left behind that signed without recording an event.
+    #[test]
+    fn a_checkpoint_without_a_recorded_event_stays_valid_and_its_loss_opens() -> TestResult {
+        let root = test_root("unrecorded-checkpoint");
+        let (signing_key, _) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        create_named(&mut store, "provider-token")?;
+        let mut checkpoints = CheckpointLog::new();
+        checkpoints.emit(store.audit_log().chain_head(), 1, &signing_key)?;
+        persist_checkpoint_log(&root, &checkpoints)?;
+        drop(store);
+
+        let mut reopened = reopen_strongest(&root)?;
+        assert!(reopened.audit_history_known());
+        assert_eq!(reopened.checkpoint_log().len(), 1);
+        assert!(matches!(
+            reopened.sign_checkpoint(&signing_key),
+            Err(AuditError::NonMonotonicCheckpoint { index: 1 })
+        ));
+        drop(reopened);
+        fs::remove_file(root.join(CHECKPOINT_FILE))?;
+
+        let without_file = reopen_strongest(&root)?;
+        assert!(without_file.audit_history_known());
+        assert!(without_file.checkpoint_log().is_empty());
         Ok(())
     }
 

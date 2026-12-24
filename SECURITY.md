@@ -50,7 +50,9 @@ and should be flagged rather than merged silently — see
   cannot be auto-approved by a rule or the classifier (only Full Access skips
   the question, see above). It never escalates through `sudo` or any other
   privileged path — a process outside the caller's own user is reported,
-  never terminated.
+  never terminated. Every call must name the concrete process instances
+  (`expected`, PID plus start time from `process.list`); a call without them
+  is refused before any signal, in every approval mode.
 - **The sudo password never reaches the model, the transcript, logs, or
   disk.** Root commands go through a dedicated approval window
   (`host.sudo_exec`) separate from the ordinary approval dialog (under Full

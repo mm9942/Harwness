@@ -214,6 +214,11 @@ pub(super) async fn finish_model_stop(
     Ok(outcome)
 }
 
+/// Ergebnis eines Aufrufs, der wegen eines Abbruchs nie begonnen hat.
+pub(super) fn cancelled_before_execution(reason: CancelReason) -> ToolCallResult {
+    ToolCallResult::error(format!("turn cancelled before execution ({reason:?})"))
+}
+
 /// Wie [`cancel_turn`], aber für einen Treffer am Werkzeug-Prüfpunkt: `calls`
 /// sind die noch nicht ausgeführten Tool-Calls der aktuellen Modellantwort.
 ///
@@ -242,11 +247,9 @@ pub(super) async fn cancel_turn_with_pending_calls(
             call.arguments.clone(),
         );
         persist_last(session, store).await?;
-        session.history_mut().push_tool_result(
-            call.id,
-            ToolCallResult::error(format!("turn cancelled before execution ({reason:?})")),
-            0,
-        );
+        session
+            .history_mut()
+            .push_tool_result(call.id, cancelled_before_execution(reason), 0);
         persist_last(session, store).await?;
     }
     cancel_turn(session, handle, total_usage, reason).await

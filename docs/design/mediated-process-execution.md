@@ -405,7 +405,12 @@ executable, or at an explicit path, and never on `PATH`. `make install`
 installs `harw-job-exec` next to `harw`.
 
 - `harw_command::JobCommandPort::host` uses it with a private
-  `<state_dir>/sandbox-plans` directory. Host commands
+  `<state_dir>/sandbox-plans` directory.
+  A plan directory at or below a path the sandbox profiles let jobs write
+  besides their workspace (`/tmp`), as spelled or after resolving symlinks, is
+  refused: a job could rewrite its own plan or report. The trampoline backends
+  are then skipped with a reason.
+  Host commands
   (`CommandSandbox::Host`) run exactly as before; the backend applies only
   to sandboxed requests.
 - The sandboxed verify runner (`harw-cli/src/verify_sandbox.rs`) sets

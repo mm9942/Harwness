@@ -80,6 +80,11 @@
 //! up next to the running executable only (never `PATH`), unless an
 //! explicit path is given. [`predicted_dimensions`] gives the per-dimension
 //! table an operator sees for a choice.
+//!
+//! A "private plan directory" is one only this user can access and that is
+//! not at or below a directory the sandbox profiles let jobs write besides
+//! their workspace (`/tmp`), judged on the path as spelled and on the
+//! canonical path: a job could otherwise rewrite its own plan or report.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -464,6 +469,8 @@ pub struct BackendPreferences {
     pub exe_dir: Option<PathBuf>,
     /// Private (`0700`) directory for trampoline plan and report files;
     /// the trampoline backends need it to exist. `None`: they are skipped.
+    /// So they are when it is at or below a directory the sandbox profiles
+    /// let jobs write (`/tmp`), as spelled or after resolving symlinks.
     pub plan_dir: Option<PathBuf>,
     /// The jobs need network access (e.g. `SandboxProfileName::WorkspaceBuild`).
     /// The Bubblewrap backends only offer proxy-only egress through a relay,
@@ -554,7 +561,18 @@ pub struct BackendSelection {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn select_backend(host: &HostReport, prefs: &BackendPreferences) -> BackendSelection {
-    let facts = SelectionFacts::resolve(host, prefs);
+    select_backend_with(host, prefs, &profile_writable_roots())
+}
+
+/// [`select_backend`] with the directories jobs may write besides their
+/// workspace; the plan directory must not be at or below any of them.
+#[cfg(target_os = "linux")]
+fn select_backend_with(
+    host: &HostReport,
+    prefs: &BackendPreferences,
+    writable_roots: &[PathBuf],
+) -> BackendSelection {
+    let facts = SelectionFacts::resolve(host, prefs, writable_roots);
     let candidates: Vec<BackendKind> = match prefs.request {
         BackendRequest::Auto => BackendKind::ALL.to_vec(),
         BackendRequest::Only(kind) => vec![kind],
@@ -603,7 +621,7 @@ struct SelectionFacts {
 
 #[cfg(target_os = "linux")]
 impl SelectionFacts {
-    fn resolve(host: &HostReport, prefs: &BackendPreferences) -> Self {
+    fn resolve(host: &HostReport, prefs: &BackendPreferences, writable_roots: &[PathBuf]) -> Self {
         Self {
             linux: host.target_os == "linux",
             user_namespaces: host.user_namespaces != Some(false),
@@ -612,7 +630,7 @@ impl SelectionFacts {
             #[cfg(feature = "bwrap")]
             bwrap: resolve_bwrap(&prefs.bwrap),
             trampoline: resolve_trampoline(&prefs.trampoline, prefs.exe_dir.as_deref()),
-            plan_dir: resolve_plan_dir(prefs.plan_dir.as_deref()),
+            plan_dir: resolve_plan_dir(prefs.plan_dir.as_deref(), writable_roots),
         }
     }
 
@@ -790,10 +808,66 @@ fn check_executable(name: &str, path: &Path) -> Result<(), String> {
     }
 }
 
-/// The plan directory: absolute, an existing directory, no group/other
-/// access bits.
+/// The host paths the sandbox profiles let a job write besides its
+/// workspace (`/tmp` and a few device nodes), read from the policies
+/// themselves so that this list cannot drift from them.
 #[cfg(target_os = "linux")]
-fn resolve_plan_dir(dir: Option<&Path>) -> Result<PathBuf, String> {
+fn profile_writable_roots() -> Vec<PathBuf> {
+    // `/` stands in for the workspace; its own grant is left out again.
+    let workspace = Path::new("/");
+    let mut roots = Vec::new();
+    for profile in [
+        SandboxProfileName::WorkspaceBuild,
+        SandboxProfileName::ReadOnlyAnalysis,
+        SandboxProfileName::NoNetwork,
+        SandboxProfileName::NetworkRestricted,
+    ] {
+        let policy = harw_job_linux::SandboxPolicy::from_profile(profile, workspace);
+        for path in policy.filesystem.read_write {
+            if path != workspace && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+/// The first of `roots` that `dir` (resolved: `canonical`) is at or below.
+///
+/// The spelled path counts too: a symlink below a writable root may point
+/// outside it, but a job can replace that symlink. A root that does not
+/// exist grants nothing; one that cannot be resolved for another reason is
+/// an error (fail closed).
+#[cfg(target_os = "linux")]
+fn writable_root_above<'a>(
+    dir: &Path,
+    canonical: &Path,
+    roots: &'a [PathBuf],
+) -> Result<Option<&'a Path>, String> {
+    for root in roots {
+        if dir.starts_with(root) || canonical.starts_with(root) {
+            return Ok(Some(root));
+        }
+        match std::fs::canonicalize(root) {
+            Ok(resolved) if canonical.starts_with(&resolved) => return Ok(Some(root)),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "writable sandbox directory '{}' cannot be resolved: {error}",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The plan directory: absolute, an existing directory, not at or below
+/// one of `writable_roots`, no group/other access bits. Returns the
+/// canonical path, so a symlink swapped later cannot redirect it.
+#[cfg(target_os = "linux")]
+fn resolve_plan_dir(dir: Option<&Path>, writable_roots: &[PathBuf]) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt as _;
     let Some(dir) = dir else {
         return Err("no plan directory configured".to_owned());
@@ -804,10 +878,18 @@ fn resolve_plan_dir(dir: Option<&Path>) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() && meta.permissions().mode() & 0o077 == 0 => {
-            Ok(dir.to_path_buf())
-        }
+    let canonical = std::fs::canonicalize(dir)
+        .map_err(|error| format!("plan directory '{}': {error}", dir.display()))?;
+    if let Some(root) = writable_root_above(dir, &canonical, writable_roots)? {
+        return Err(format!(
+            "plan directory '{}' is at or below '{}', which the sandbox profiles let jobs write: \
+             a job could rewrite its own plan or report",
+            dir.display(),
+            root.display()
+        ));
+    }
+    match std::fs::metadata(&canonical) {
+        Ok(meta) if meta.is_dir() && meta.permissions().mode() & 0o077 == 0 => Ok(canonical),
         Ok(meta) if meta.is_dir() => Err(format!(
             "plan directory '{}' is not private (mode {:o}, expected 0700)",
             dir.display(),
@@ -1612,6 +1694,10 @@ mod tests {
             std::fs::create_dir(&plan_dir).map_err(ctx("plan dir"))?;
             std::fs::set_permissions(&plan_dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(ctx("chmod plan dir"))?;
+            // The selection returns the canonical path.
+            let plan_dir = plan_dir
+                .canonicalize()
+                .map_err(ctx("canonicalize plan dir"))?;
             let open_dir = dir.path().join("open");
             std::fs::create_dir(&open_dir).map_err(ctx("open dir"))?;
             std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755))
@@ -1639,6 +1725,12 @@ mod tests {
                 needs_network: false,
             }
         }
+
+        /// [`select_backend`] with an unrelated writable root: the fixture
+        /// itself usually lies below `/tmp`, which the real roots refuse.
+        fn select(&self, host: &HostReport, prefs: &BackendPreferences) -> BackendSelection {
+            select_backend_with(host, prefs, std::slice::from_ref(&self.bin))
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "bwrap"))]
@@ -1648,9 +1740,9 @@ mod tests {
         for abi in 1..5 {
             let host = HostReport::from_facts(linux(Some(abi), true, false));
             let mut prefs = fixture.prefs();
-            assert_eq!(select_backend(&host, &prefs).chosen, BackendKind::Bwrap);
+            assert_eq!(fixture.select(&host, &prefs).chosen, BackendKind::Bwrap);
             prefs.request = BackendRequest::Only(BackendKind::BwrapTrampoline);
-            let explicit = select_backend(&host, &prefs);
+            let explicit = fixture.select(&host, &prefs);
             assert_eq!(explicit.chosen, BackendKind::None);
             assert!(
                 explicit
@@ -1808,7 +1900,7 @@ mod tests {
             ("not linux", &macos, base.clone(), BackendKind::None, 3),
         ];
         for (case, host, prefs, expected, skipped) in cases {
-            let selection = select_backend(host, &prefs);
+            let selection = fixture.select(host, &prefs);
             if selection.chosen != expected || selection.backend.kind() != expected {
                 return Err(TestError::Unexpected(format!(
                     "{case}: expected {expected}, got {} / {:?}: {:?}",
@@ -1842,7 +1934,7 @@ mod tests {
         use crate::test_support::TestError;
         let fixture = SelectionFixture::new()?;
         let full = HostReport::from_facts(linux(Some(5), true, false));
-        let selection = select_backend(&full, &fixture.prefs());
+        let selection = fixture.select(&full, &fixture.prefs());
         match &selection.backend {
             LinuxSandboxBackend::BwrapTrampoline {
                 bwrap,
@@ -1861,7 +1953,7 @@ mod tests {
         prefs.trampoline = ExecutableSource::Disabled;
         let mut facts = linux(None, true, false);
         facts.user_namespaces = Some(false);
-        let selection = select_backend(&HostReport::from_facts(facts), &prefs);
+        let selection = fixture.select(&HostReport::from_facts(facts), &prefs);
         assert_eq!(selection.chosen, BackendKind::None);
         let first = selection
             .reasons
@@ -1879,7 +1971,7 @@ mod tests {
         assert!(first.contains("attempt directory"), "{first}");
         // No Landlock: the composition is skipped (the job could write its
         // attempt directory), bubblewrap alone is chosen.
-        let selection = select_backend(
+        let selection = fixture.select(
             &HostReport::from_facts(linux(None, true, false)),
             &fixture.prefs(),
         );
@@ -1890,6 +1982,124 @@ mod tests {
             .ok_or(TestError::Missing("reason"))?;
         assert!(first.starts_with("bwrap-trampoline: skipped: "), "{first}");
         assert!(first.contains("no usable Landlock ABI"), "{first}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_profile_writable_roots_name_tmp_but_not_the_workspace() {
+        let roots = profile_writable_roots();
+        assert!(roots.contains(&PathBuf::from("/tmp")), "{roots:?}");
+        assert!(!roots.contains(&PathBuf::from("/")), "{roots:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_plan_dir_reachable_by_jobs_is_refused() -> TestResult {
+        use crate::test_support::TestError;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let base = temp.path().canonicalize().map_err(ctx("canonicalize"))?;
+        let scratch = base.join("scratch");
+        let plans = scratch.join("plans");
+        let sibling = base.join("scratch2");
+        let outside = base.join("outside");
+        for dir in [&scratch, &plans, &sibling, &outside] {
+            std::fs::create_dir(dir).map_err(ctx("create dir"))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(ctx("chmod dir"))?;
+        }
+        let link = base.join("link");
+        let out = scratch.join("out");
+        let alias = base.join("alias");
+        let good = base.join("good");
+        for (target, name) in [
+            (&plans, &link),
+            (&outside, &out),
+            (&scratch, &alias),
+            (&outside, &good),
+        ] {
+            symlink(target, name).map_err(ctx("symlink"))?;
+        }
+        let missing = base.join("missing");
+
+        // (plan directory, writable root): at or below it, through a
+        // symlink into it, through a symlink the job could replace, and
+        // below a root that is itself a symlink.
+        for (dir, root) in [
+            (&scratch, &scratch),
+            (&plans, &scratch),
+            (&link, &scratch),
+            (&out, &scratch),
+            (&plans, &alias),
+        ] {
+            match resolve_plan_dir(Some(dir), std::slice::from_ref(root)) {
+                Err(why) if why.contains("let jobs write") => {}
+                other => {
+                    return Err(TestError::Unexpected(format!(
+                        "{} below {}: {other:?}",
+                        dir.display(),
+                        root.display()
+                    )));
+                }
+            }
+        }
+        // Not below the root (names compare per component), a symlink
+        // resolves to its target, and a missing root grants nothing.
+        for (dir, root, expected) in [
+            (&sibling, &scratch, &sibling),
+            (&outside, &scratch, &outside),
+            (&good, &scratch, &outside),
+            (&outside, &missing, &outside),
+        ] {
+            assert_eq!(
+                resolve_plan_dir(Some(dir), std::slice::from_ref(root)).as_ref(),
+                Ok(expected)
+            );
+        }
+
+        let roots = [scratch];
+        assert!(resolve_plan_dir(Some(&missing), &roots).is_err());
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))
+            .map_err(ctx("chmod outside"))?;
+        let open = resolve_plan_dir(Some(&outside), &roots);
+        assert!(
+            open.as_ref().is_err_and(|why| why.contains("not private")),
+            "{open:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_select_backend_refuses_a_plan_dir_below_tmp() -> TestResult {
+        use crate::test_support::TestError;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::Builder::new()
+            .prefix("harw-plan-dir-")
+            .tempdir_in("/tmp")
+            .map_err(ctx("tempdir in /tmp"))?;
+        let trampoline = dir.path().join(TRAMPOLINE_NAME);
+        std::fs::write(&trampoline, b"#!/bin/sh\n").map_err(ctx("write trampoline"))?;
+        std::fs::set_permissions(&trampoline, std::fs::Permissions::from_mode(0o755))
+            .map_err(ctx("chmod trampoline"))?;
+        let selection = select_backend(
+            &HostReport::from_facts(linux(Some(5), false, false)),
+            &BackendPreferences {
+                request: BackendRequest::Only(BackendKind::LandlockTrampoline),
+                trampoline: ExecutableSource::Path(trampoline),
+                plan_dir: Some(dir.path().to_path_buf()),
+                ..BackendPreferences::default()
+            },
+        );
+        assert_eq!(selection.chosen, BackendKind::None);
+        let first = selection
+            .reasons
+            .first()
+            .ok_or(TestError::Missing("first reason"))?;
+        assert!(first.starts_with("landlock: skipped: "), "{first}");
+        assert!(first.contains("/tmp"), "{first}");
+        assert!(first.contains("let jobs write"), "{first}");
         Ok(())
     }
 

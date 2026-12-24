@@ -2,12 +2,12 @@
 
 use super::{
     AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, PreparedApprovals, TOOL_CALL_REFUSED_PREFIX,
-    TurnControl, apply_tool_guard, check_approval, emit, find_parallel_executor, handoff_role,
-    message_resume_handoff, missing_tool_execution_context_result, notify_tool_outcome,
-    notify_tool_progress, output_to_result, persist_last, session_guard_applies,
-    tool_execution_context, wire_placement,
+    TurnControl, apply_tool_guard, cancel_owned_background_children, check_approval, emit,
+    emit_unexecuted_completion, find_parallel_executor, handoff_role, message_resume_handoff,
+    missing_tool_execution_context_result, notify_tool_outcome, notify_tool_progress,
+    output_to_result, persist_last, session_guard_applies, tool_execution_context, wire_placement,
 };
-use crate::cancel::CancelReason;
+use crate::cancel::{CancelReason, CancelToken};
 use crate::error::{CoreError, CoreResult};
 use crate::guard::TurnGuard;
 use crate::session::AgentSession;
@@ -21,6 +21,7 @@ use harw_protocol::{
 use harw_tools::{ToolCall, ToolsError, TracedToolExecutor};
 use harw_types::ToolCallId;
 use std::collections::HashSet;
+use std::time::Duration;
 use tracing::Instrument as _;
 
 /// Ergebnis-Slot für einen parallelen Tool-Call: (ID, Ergebnis, Wandzeit ms).
@@ -36,6 +37,60 @@ type ParallelCallSlot = Option<(
     bool,
     Option<ToolPlacement>,
 )>;
+
+/// Frist, in der ein bereits gestarteter Aufruf nach einem Nutzer-Stop noch
+/// sein eigenes Ergebnis liefern darf. Länger als 1 s, weil `process.kill` die
+/// Wirkung schon gesendeter Signale nach dem Stop bis zu 1 s lang beobachtet.
+const CANCEL_REPORT_GRACE: Duration = Duration::from_millis(1500);
+
+/// Nachlauffrist für den Abbruchgrund `reason`. Nur ein Nutzer-Stop bekommt
+/// eine; `Shutdown`, `LeaseLost`, `Budget` und `Parent` beenden sofort.
+fn cancel_report_grace(reason: CancelReason) -> Option<Duration> {
+    (reason == CancelReason::User).then_some(CANCEL_REPORT_GRACE)
+}
+
+/// Führt einen Werkzeugaufruf aus, bis er fertig ist oder der Turn endet.
+///
+/// # Beschreibung
+/// Trifft ein Nutzer-Stop einen bereits gestarteten Aufruf, darf dieser noch
+/// höchstens [`CANCEL_REPORT_GRACE`] lang sein eigenes Ergebnis liefern, damit
+/// schon eingetretene Wirkungen im Verlauf stehen. `on_grace` läuft einmal zu
+/// Beginn dieser Frist. Ein beim Abbruch noch nicht gestarteter Aufruf wird
+/// nie angestoßen. Alles läuft im Future des Aufrufers: lässt er es fallen,
+/// endet auch die Frist.
+///
+/// # Returns
+/// `(output, stopped)`. `output` ist `None`, wenn der Aufruf nie startete oder
+/// kein Ergebnis rechtzeitig vorlag; `stopped` ist `true`, wenn der Abbruch
+/// vor dem Ergebnis kam — der Turn endet dann auch bei `Some(output)`.
+pub(super) async fn run_call_until_stop<F: Future>(
+    cancel: &CancelToken,
+    call: F,
+    on_grace: impl FnOnce(CancelReason),
+) -> (Option<F::Output>, bool) {
+    let mut call = std::pin::pin!(call);
+    // Bleibt `false`, wenn der Abbruch schon vor dem ersten Poll feststand.
+    let mut started = false;
+    let finished = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        output = async {
+            started = true;
+            call.as_mut().await
+        } => Some(output),
+    };
+    if let Some(output) = finished {
+        return (Some(output), false);
+    }
+    let reason = if started { cancel.reason() } else { None };
+    let Some((reason, grace)) =
+        reason.and_then(|reason| cancel_report_grace(reason).map(|grace| (reason, grace)))
+    else {
+        return (None, true);
+    };
+    on_grace(reason);
+    (tokio::time::timeout(grace, call).await.ok(), true)
+}
 
 /// Bucht einen genehmigten Werkzeugaufruf beim [`ToolCallMeter`](crate::tool_call_meter::ToolCallMeter) des
 /// Steuerblocks, bevor irgendetwas davon ausgeführt wird.
@@ -228,6 +283,9 @@ pub(super) async fn try_execute_parallel_calls(
     // Ausführung fallen; ein Abbruch (`abort_all`) lässt ihn mit dem Job
     // fallen.
     let mut refusal: Option<ToolCallResult> = None;
+    // Slots mit einer Abweisung statt eines eigenen Job-Ergebnisses: endet die
+    // Auslieferung vorzeitig, zählen sie im Rest-Durchlauf als nicht ausgeliefert.
+    let mut refused_calls: HashSet<ToolCallId> = HashSet::new();
     let mut joins = tokio::task::JoinSet::new();
     for (position, (call, executor)) in jobs.into_iter().enumerate() {
         let mut permit = None;
@@ -251,6 +309,7 @@ pub(super) async fn try_execute_parallel_calls(
                     false,
                     None,
                 ));
+                refused_calls.insert(call.id.clone());
             }
             continue;
         };
@@ -261,8 +320,14 @@ pub(super) async fn try_execute_parallel_calls(
         let tool_span = tracing::info_span!(target: "harw_core::turn_loop", "tool.call", tool_name = %tool_name);
         let arguments_for_capture = call.arguments.clone();
         let tool_name_for_capture = tool_name.clone();
+        let cancel = control.cancel_token().clone();
         joins.spawn(
             async move {
+                // Nach einem Stop startet nichts mehr, auch nicht während der
+                // Nachlauffrist: der Slot bleibt leer und wird unten befüllt.
+                if cancel.is_cancelled() {
+                    return None;
+                }
                 let started = std::time::Instant::now();
                 let placed = executor
                     .traced_execute_placed(&execution_context, &call)
@@ -282,7 +347,7 @@ pub(super) async fn try_execute_parallel_calls(
                     status = if result.is_success() { "ok" } else { "err" },
                     "tool.execute",
                 );
-                (
+                Some((
                     position,
                     call.id,
                     result,
@@ -291,7 +356,7 @@ pub(super) async fn try_execute_parallel_calls(
                     arguments_for_capture,
                     cancelled,
                     placement,
-                )
+                ))
             }
             .instrument(tool_span),
         );
@@ -302,18 +367,31 @@ pub(super) async fn try_execute_parallel_calls(
     // die gesamte Antwort bis zu seinem eigenen Ende. Jetzt racet die
     // Reaper-Schleife selbst gegen `control`s `CancelToken`: ein Treffer
     // bricht alle noch laufenden Jobs über `joins.abort_all()` ab, statt
-    // weiter auf sie zu warten.
+    // weiter auf sie zu warten. Nach einem Nutzer-Stop geschieht das erst am
+    // Ende der Nachlauffrist ([`CANCEL_REPORT_GRACE`]), damit gestartete Jobs
+    // ihr eigenes Ergebnis noch melden können.
     let mut cancel_hit = false;
+    let mut grace_end: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             biased;
             () = control.cancel_token().cancelled(), if !cancel_hit => {
                 cancel_hit = true;
-                joins.abort_all();
+                let grace = control
+                    .cancel_token()
+                    .reason()
+                    .and_then(|reason| cancel_report_grace(reason).map(|grace| (reason, grace)));
+                match grace {
+                    Some((reason, grace)) => {
+                        cancel_owned_background_children(session, reason);
+                        grace_end = Some(tokio::time::Instant::now() + grace);
+                    }
+                    None => joins.abort_all(),
+                }
             }
             joined = joins.join_next() => {
                 match joined {
-                    Some(Ok((position, call_id, result, duration_ms, tool_name, arguments, cancelled, placement))) => {
+                    Some(Ok(Some((position, call_id, result, duration_ms, tool_name, arguments, cancelled, placement)))) => {
                         results[position] = Some((
                             call_id,
                             result,
@@ -324,6 +402,8 @@ pub(super) async fn try_execute_parallel_calls(
                             placement,
                         ));
                     }
+                    // Beim Abbruch noch nicht gestartet: der Slot bleibt leer.
+                    Some(Ok(None)) => {}
                     Some(Err(error)) => {
                         // `abort_all()` selbst kann noch laufende Jobs als
                         // `Err(JoinError)` zurückliefern — erwartet, sobald
@@ -338,6 +418,15 @@ pub(super) async fn try_execute_parallel_calls(
                     }
                     None => break,
                 }
+            }
+            () = async {
+                match grace_end {
+                    Some(end) => tokio::time::sleep_until(end).await,
+                    None => std::future::pending().await,
+                }
+            }, if grace_end.is_some() => {
+                grace_end = None;
+                joins.abort_all();
             }
         }
     }
@@ -367,7 +456,9 @@ pub(super) async fn try_execute_parallel_calls(
     // `TurnGuard`-`Abort` mitten in der Auslieferung (Addendum F+G) brauchen
     // die noch nicht ausgelieferten, aber bereits abgeschlossenen Ergebnisse
     // weiterhin ein synthetisches `tool_result` — ihr `tool_call` steht schon
-    // im Verlauf (oben, vor dem Start der parallelen Ausführung).
+    // im Verlauf (oben, vor dem Start der parallelen Ausführung). Nach einem
+    // Cancel-Treffer (`cancel_hit`) endet diese Schleife immer beim ersten
+    // Ergebnis; der Rest-Durchlauf liefert die übrigen.
     let mut results_iter = results.into_iter();
     let mut aborted: Option<CancelReason> = None;
     for result in results_iter.by_ref() {
@@ -381,8 +472,9 @@ pub(super) async fn try_execute_parallel_calls(
         // sondern derselbe Prüfpunkt-Treffer-Pfad — die Wächter-Beratung
         // (`apply_tool_guard`) wird für diesen Call übersprungen, sein bereits
         // korrekt geformtes Cancel-Ergebnis (`value`) wird unverändert
-        // ausgeliefert.
-        let abort_reason = if cancelled {
+        // ausgeliefert. Dasselbe gilt nach `cancel_hit` für jedes Ergebnis:
+        // auch ein in der Nachlauffrist gelungener Aufruf beendet den Turn.
+        let abort_reason = if cancelled || cancel_hit {
             Some(
                 control
                     .cancel_token()
@@ -426,18 +518,42 @@ pub(super) async fn try_execute_parallel_calls(
     }
     if let Some(reason) = aborted {
         for result in results_iter {
-            let (call_id, _value, _duration_ms, _tool_name, _arguments, _cancelled, _placement) =
-                result.ok_or_else(|| {
+            let (call_id, value, duration_ms, tool_name, arguments, cancelled, placement) = result
+                .ok_or_else(|| {
                     CoreError::ToolFailed(
                         "parallel tool scheduler lost a completed call".to_owned(),
                     )
                 })?;
-            session.history_mut().push_tool_result(
-                call_id,
-                ToolCallResult::error(format!("turn cancelled before delivery ({reason:?})")),
-                0,
-            );
+            // Der Turn wurde abgebrochen, dieser Job lieferte aber noch sein
+            // eigenes Ergebnis: es wird wie oben genau einmal ausgeliefert.
+            if cancel_hit && !cancelled && !refused_calls.contains(&call_id) {
+                emit(
+                    session,
+                    TurnEvent::ToolCallCompleted {
+                        turn_id: ctx.turn_id.clone(),
+                        call_id: call_id.clone(),
+                        result: value.clone(),
+                        duration_ms,
+                        placement,
+                    },
+                );
+                notify_tool_outcome(session, &tool_name, &arguments, &value);
+                notify_tool_progress(session);
+                session
+                    .history_mut()
+                    .push_tool_result(call_id, value, duration_ms);
+                persist_last(session, store).await?;
+                continue;
+            }
+            let undelivered =
+                ToolCallResult::error(format!("turn cancelled before delivery ({reason:?})"));
+            session
+                .history_mut()
+                .push_tool_result(call_id.clone(), undelivered.clone(), 0);
             persist_last(session, store).await?;
+            // Jeder Aufruf wurde oben angekündigt: auch dieser wird genau einmal
+            // abgeschlossen, mit demselben Ergebnis wie im Verlauf.
+            emit_unexecuted_completion(session, &ctx.turn_id, call_id, undelivered);
         }
         return Ok(ParallelOutcome::Aborted(reason));
     }
