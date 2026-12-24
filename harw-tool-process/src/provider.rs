@@ -17,10 +17,11 @@
 //!
 //! # Abbruch
 //! Vor jedem Signal prüft der Arbeits-Thread das Abbruch-Token des Kontexts und ob
-//! das Future verworfen wurde; danach sendet er keines mehr. Der Turn-Loop
-//! verwirft das Future beim Abbruch sofort und kann kein spätes Ergebnis
-//! annehmen. Deshalb schreibt der Thread das Ergebnis bereits gesendeter Signale
-//! selbst ins Log (`info`) und hält den Lifetime-Guard bis zu seinem Ende.
+//! das Future verworfen wurde; danach sendet er keines mehr. Nach einem
+//! Nutzer-Stopp wartet der Turn-Loop kurz (1,5 s) auf das Ergebnis; bei anderen
+//! Abbruchgründen oder nach Ablauf verwirft er das Future. Deshalb schreibt der
+//! Thread das Ergebnis bereits gesendeter Signale zusätzlich selbst ins Log
+//! (`info`) und hält den Lifetime-Guard bis zu seinem Ende.
 //! Wurde noch kein Prozess signalisiert, endet der Aufruf als `Cancelled`. Steht
 //! für ein Ziel trotzdem schon etwas anderes fest (fremder Prozess, Fehler,
 //! bereits beendet), kommt stattdessen der Bericht mit `cancelled: true`.

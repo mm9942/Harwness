@@ -5951,7 +5951,9 @@ async fn tool_call_cancelled_mid_flight_aborts_pending_calls_parallel_path() -> 
     // rufen, sobald sie gewinnt — das kann jetzt auch einen an sich
     // Cancel-bewussten Job abbrechen, bevor er seine eigene
     // `Err(ToolsError::Cancelled)`-Antwort zurückgeben konnte (ein
-    // `abort()`ter Task wird nie zu Ende poll't). Welcher der beiden Wege
+    // `abort()`ter Task wird nie zu Ende poll't). Nach einem Nutzer-Stop
+    // greift `abort_all()` erst am Ende der Nachlauffrist, ein noch nicht
+    // gestarteter Job startet aber nicht mehr. Welcher der beiden Wege
     // im Einzelfall gewinnt, ist jetzt eine echte, gewollte
     // Scheduler-Race — der Test prüft deshalb nur noch die Invariante,
     // die für beide Fälle gilt: jedes Ergebnis ist ein
@@ -5971,6 +5973,452 @@ async fn tool_call_cancelled_mid_flight_aborts_pending_calls_parallel_path() -> 
              fill-in — got {results:?}"
     );
     Ok(())
+}
+
+// ------------------------------------------------------------------
+// Nachlauffrist nach einem Nutzer-Stop: ein gestarteter Aufruf meldet noch
+// selbst, was er schon bewirkt hat.
+// ------------------------------------------------------------------
+
+/// Bericht, den [`StopReportExecutor`] nach dem Stop liefert.
+fn stop_report() -> serde_json::Value {
+    serde_json::json!({"cancelled": true, "summary": {"killed": 1}})
+}
+
+/// Ausführer, der wie `process.kill` auf den Stop reagiert: er wartet auf den
+/// Token, braucht danach noch kurz und liefert dann einen Bericht über das
+/// bereits Geschehene. Mit `stop_on_start` löst er den Stop selbst aus.
+struct StopReportExecutor {
+    executions: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<()>,
+    stop_on_start: Option<CancelToken>,
+}
+
+impl ToolExecutor for StopReportExecutor {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolExecutionContext,
+        _call: &'a ToolCall,
+    ) -> ToolExecutorFuture<'a> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        // Ohne Empfänger wartet der Test nicht auf den Start.
+        let _ = self.started.send(());
+        if let Some(token) = &self.stop_on_start {
+            token.cancel(CancelReason::User);
+        }
+        Box::pin(async move {
+            let Some(token) = ctx.cancel() else {
+                return Err(ToolsError::ExecutionFailed(
+                    "cancel wiring missing".to_owned(),
+                ));
+            };
+            token.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(ToolOutput::json(stop_report()))
+        })
+    }
+}
+
+/// Einzelnes Werkzeug `"report"`; `parallel` wählt den Dispatch-Pfad.
+struct StopReportProvider {
+    executions: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<()>,
+    stop_on_start: Option<CancelToken>,
+    parallel: bool,
+}
+
+impl ToolProvider for StopReportProvider {
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec::Function(FunctionToolSpec {
+            name: ToolName::new("report"),
+            description: "reports its effects after a stop".to_owned(),
+            parameters: JsonSchema::default(),
+            strict: false,
+        })]
+    }
+
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        (name.as_str() == "report").then(|| {
+            Arc::new(StopReportExecutor {
+                executions: Arc::clone(&self.executions),
+                started: self.started.clone(),
+                stop_on_start: self.stop_on_start.clone(),
+            }) as Arc<dyn ToolExecutor>
+        })
+    }
+
+    fn parallel_safe(&self, name: &ToolName) -> bool {
+        self.parallel && name.as_str() == "report"
+    }
+}
+
+/// Lässt `calls` laufen und bricht den Turn mit `reason` ab, sobald `starts`
+/// Aufrufe gestartet sind. Das Modell hat nur diese eine Antwort: eine weitere
+/// Modellanfrage ließe den Turn scheitern.
+async fn run_and_stop(
+    session: &mut AgentSession,
+    calls: Vec<ToolCall>,
+    started: &mut mpsc::UnboundedReceiver<()>,
+    starts: usize,
+    reason: CancelReason,
+) -> TestResult<TurnOutcome> {
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![response_with(calls)]);
+    let control = TurnControl::new();
+    let cancel_token = control.cancel_token().clone();
+    let input = TurnInput::user("go").with_control(control);
+
+    let run = run_turn(session, &model, &store, input);
+    let canceller = async {
+        for _ in 0..starts {
+            started.recv().await;
+        }
+        cancel_token.cancel(reason);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, canceller)
+    })
+    .await
+    .map_err(ctx("der Stop beendet den Turn innerhalb der Frist"))?;
+    outcome.map_err(ctx("der Stop beendet den Turn regulär"))
+}
+
+/// Alle Ergebnisse des Aufrufs `id` im Verlauf.
+fn stored_results(session: &AgentSession, id: &ToolCallId) -> Vec<ToolCallResult> {
+    session
+        .history()
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::ToolResult(stored) if &stored.call_id == id => Some(stored.result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Alle Ergebnisse, mit denen der Aufruf `id` als Ereignis abgeschlossen wurde.
+fn completed_results(events: &[TurnEvent], id: &ToolCallId) -> Vec<ToolCallResult> {
+    completions(events)
+        .into_iter()
+        .filter(|(call_id, ..)| call_id == id)
+        .map(|(_, result, ..)| result)
+        .collect()
+}
+
+/// Prüft, dass der Bericht von `id` genau einmal im Verlauf und genau einmal
+/// als Abschluss-Ereignis steht.
+fn assert_reported_once(session: &AgentSession, events: &[TurnEvent], id: &ToolCallId) {
+    let report = [ToolCallResult::success(stop_report())];
+    assert_eq!(stored_results(session, id), report);
+    assert_eq!(completed_results(events, id), report, "{events:?}");
+    assert_eq!(request_count(events, id), 1, "{events:?}");
+}
+
+/// Prüft, dass der letzte Abschluss vor dem Turn-Ende gesendet wurde.
+fn assert_completions_precede_abort(events: &[TurnEvent]) {
+    let last_completion = events
+        .iter()
+        .rposition(|event| matches!(event, TurnEvent::ToolCallCompleted { .. }));
+    let abort = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::TurnAborted { .. }));
+    assert!(
+        last_completion.is_some() && abort.is_some() && last_completion < abort,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_user_stop_keeps_the_report_of_the_running_call_sequential_path() -> TestResult {
+    let first = ToolCallId::new();
+    let second = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (started, mut start_rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(StopReportProvider {
+        executions: Arc::clone(&executions),
+        started,
+        stop_on_start: None,
+        parallel: false,
+    });
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_turn_event_sink(turn_tx);
+
+    let outcome = run_and_stop(
+        &mut session,
+        vec![call(&first, "report"), call(&second, "report")],
+        &mut start_rx,
+        1,
+        CancelReason::User,
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        1,
+        "nach dem Stop startet kein weiterer Aufruf"
+    );
+    let events = drain_turn_events(&mut turn_rx);
+    assert_reported_once(&session, &events, &first);
+    assert_completions_precede_abort(&events);
+    let skipped = stored_results(&session, &second);
+    assert!(
+        matches!(
+            skipped.as_slice(),
+            [ToolCallResult::Error { message }]
+                if message.contains("turn cancelled before execution")
+        ),
+        "{skipped:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_user_stop_keeps_the_report_of_the_running_call_ask_user_resume_path() -> TestResult {
+    let call_id = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (started, mut start_rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(StopReportProvider {
+        executions: Arc::clone(&executions),
+        started,
+        stop_on_start: None,
+        parallel: false,
+    });
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_turn_event_sink(turn_tx);
+    session.try_start_turn().map_err(ctx("test turn starts"))?;
+    let actor = ApprovalActor::Operator {
+        id: "test-operator".to_owned(),
+    };
+    session
+        .begin_approval(
+            call(&call_id, "report"),
+            harw_types::ItemId::new(),
+            actor.clone(),
+            jiff::Timestamp::now(),
+        )
+        .map_err(ctx("pause for approval"))?;
+    let control = TurnControl::new();
+    let cancel_token = control.cancel_token().clone();
+    session.set_active_turn_control(control);
+    let store = crate::state_store::InMemoryStateStore::new();
+    // Ohne Antwort: jede Modellanfrage nach dem Stop wäre ein Fehler.
+    let model = ScriptedModel::new(Vec::new());
+
+    let run = resume_after_approval(
+        &mut session,
+        &model,
+        &store,
+        actor,
+        ApprovalResolution::Approve,
+    );
+    let canceller = async {
+        start_rx.recv().await;
+        cancel_token.cancel(CancelReason::User);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run, canceller)
+    })
+    .await
+    .map_err(ctx("der Stop beendet den Turn innerhalb der Frist"))?;
+    let outcome = outcome.map_err(ctx("der Stop beendet den Turn regulär"))?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let events = drain_turn_events(&mut turn_rx);
+    assert_reported_once(&session, &events, &call_id);
+    assert_completions_precede_abort(&events);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_user_stop_keeps_the_reports_of_all_running_calls_parallel_path() -> TestResult {
+    let first = ToolCallId::new();
+    let second = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (started, mut start_rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(StopReportProvider {
+        executions: Arc::clone(&executions),
+        started,
+        stop_on_start: None,
+        parallel: true,
+    });
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?
+        .with_turn_event_sink(turn_tx);
+
+    let outcome = run_and_stop(
+        &mut session,
+        vec![call(&first, "report"), call(&second, "report")],
+        &mut start_rx,
+        2,
+        CancelReason::User,
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+    let events = drain_turn_events(&mut turn_rx);
+    assert_reported_once(&session, &events, &first);
+    assert_reported_once(&session, &events, &second);
+    assert_completions_precede_abort(&events);
+    Ok(())
+}
+
+/// Der zuerst laufende Job löst den Stop aus, bevor der andere zum ersten Mal
+/// an die Reihe kommt: dieser darf auch während der Nachlauffrist nicht starten.
+#[tokio::test]
+async fn a_spawned_parallel_call_does_not_start_during_the_grace() -> TestResult {
+    let ids = [ToolCallId::new(), ToolCallId::new()];
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (started, _start_rx) = mpsc::unbounded_channel();
+    let control = TurnControl::new();
+    let provider = Arc::new(StopReportProvider {
+        executions: Arc::clone(&executions),
+        started,
+        stop_on_start: Some(control.cancel_token().clone()),
+        parallel: true,
+    });
+    let mut session = guarded_session(provider, Arc::new(CountingApproval::allow_everything()))?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ScriptedModel::new(vec![response_with(
+        ids.iter().map(|id| call(id, "report")).collect(),
+    )]);
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_turn(
+            &mut session,
+            &model,
+            &store,
+            TurnInput::user("go").with_control(control),
+        ),
+    )
+    .await
+    .map_err(ctx("der Stop beendet den Turn innerhalb der Frist"))?
+    .map_err(ctx("der Stop beendet den Turn regulär"))?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::User
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1, "nur einer gestartet");
+    let results: Vec<ToolCallResult> = ids
+        .iter()
+        .flat_map(|id| stored_results(&session, id))
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    let report = ToolCallResult::success(stop_report());
+    assert_eq!(
+        results.iter().filter(|result| **result == report).count(),
+        1,
+        "{results:?}"
+    );
+    assert!(
+        results.iter().any(|result| matches!(
+            result,
+            ToolCallResult::Error { message } if message.contains("cancelled before delivery")
+        )),
+        "{results:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shutdown_gives_the_running_call_no_grace() -> TestResult {
+    let call_id = ToolCallId::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let (started, mut start_rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(StopReportProvider {
+        executions: Arc::clone(&executions),
+        started,
+        stop_on_start: None,
+        parallel: false,
+    });
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?)
+        .with_turn_event_sink(turn_tx);
+
+    let outcome = run_and_stop(
+        &mut session,
+        vec![call(&call_id, "report")],
+        &mut start_rx,
+        1,
+        CancelReason::Shutdown,
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Cancelled {
+                reason: CancelReason::Shutdown
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let events = drain_turn_events(&mut turn_rx);
+    let expected = [ToolCallResult::error("tool execution was cancelled")];
+    assert_eq!(stored_results(&session, &call_id), expected);
+    assert_eq!(completed_results(&events, &call_id), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_already_stopped_token_never_starts_the_call() {
+    let cancel = CancelToken::new();
+    cancel.cancel(CancelReason::User);
+    let mut polled = false;
+    let mut grace_given = false;
+
+    let outcome = run_call_until_stop(
+        &cancel,
+        async {
+            polled = true;
+            "ran"
+        },
+        |_reason| grace_given = true,
+    )
+    .await;
+
+    assert_eq!(outcome, (None, true));
+    assert!(!polled, "der Aufruf darf nie angestoßen werden");
+    assert!(!grace_given, "ohne gestarteten Aufruf gibt es keine Frist");
 }
 
 // ------------------------------------------------------------------

@@ -445,6 +445,14 @@
 //!   für andere Abbruchgründe erzeugt — die Auslieferungsschleife selbst
 //!   bleibt unverändert, sie verlangt nur, dass jeder Slot `Some(...)` ist,
 //!   was jetzt garantiert ist.
+//! - **Ergänzung — Nachlauffrist nach einem Nutzer-Stop.** Trifft
+//!   `CancelReason::User` einen bereits gestarteten Aufruf, darf er auf allen
+//!   drei Pfaden noch höchstens 1,5 s lang sein eigenes Ergebnis liefern
+//!   (`dispatch::run_call_until_stop` bzw. die Reaper-Schleife). Dieses
+//!   Ergebnis steht dann statt des synthetischen Texts genau einmal im Verlauf
+//!   und im Abschluss-Ereignis; der Turn endet trotzdem als `Cancelled`, ohne
+//!   neuen Aufruf und ohne Modellanfrage. Läuft die Frist ab oder ist der Grund
+//!   ein anderer, bleibt es beim oben beschriebenen Abbruch.
 //!
 //! ## Achter Nachtrag (dieser Knoten): hängender `Running`-Zustand nach einem
 //! Fehler beim Rückfrage-Resume, und ein Fortschritts-Hinweis, den ein Modell
@@ -548,7 +556,7 @@ pub(crate) use delegation::generated_delegation_tool_available;
 use delegation::*;
 pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
 use discovery::{AdmittedTool, finish_tool_discovery, prepare_tool_discovery};
-use dispatch::{ParallelOutcome, admit_tool_call, try_execute_parallel_calls};
+use dispatch::{ParallelOutcome, admit_tool_call, run_call_until_stop, try_execute_parallel_calls};
 use persistence::*;
 pub use personal::{PersonalTurnContext, PersonalTurnPurpose};
 pub use round_context::compact_session_now;
@@ -3681,9 +3689,11 @@ async fn resume_after_approval_with_store(
                     &denied_result,
                 );
                 notify_tool_progress(session);
-                session
-                    .history_mut()
-                    .push_tool_result(pending.call.id.clone(), denied_result.clone(), 0);
+                session.history_mut().push_tool_result(
+                    pending.call.id.clone(),
+                    denied_result.clone(),
+                    0,
+                );
                 persist_last(session, store).await?;
                 emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, denied_result);
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
@@ -3713,9 +3723,11 @@ async fn resume_after_approval_with_store(
                             &refused,
                         );
                         notify_tool_progress(session);
-                        session
-                            .history_mut()
-                            .push_tool_result(pending.call.id.clone(), refused.clone(), 0);
+                        session.history_mut().push_tool_result(
+                            pending.call.id.clone(),
+                            refused.clone(),
+                            0,
+                        );
                         persist_last(session, store).await?;
                         emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, refused);
                         return cancel_turn_with_pending_calls(
@@ -3770,9 +3782,11 @@ async fn resume_after_approval_with_store(
                         &result,
                     );
                     notify_tool_progress(session);
-                    session
-                        .history_mut()
-                        .push_tool_result(pending.call.id.clone(), result.clone(), 0);
+                    session.history_mut().push_tool_result(
+                        pending.call.id.clone(),
+                        result.clone(),
+                        0,
+                    );
                     persist_last(session, store).await?;
                     emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, result);
                     return drive_turn(session, model, store, approvals, &ctx, handle, control)
@@ -3821,9 +3835,11 @@ async fn resume_after_approval_with_store(
                         Err(error) => {
                             drop(permit);
                             let result = missing_tool_execution_context_result(error)?;
-                            session
-                                .history_mut()
-                                .push_tool_result(pending.call.id.clone(), result.clone(), 0);
+                            session.history_mut().push_tool_result(
+                                pending.call.id.clone(),
+                                result.clone(),
+                                0,
+                            );
                             persist_last(session, store).await?;
                             emit_unexecuted_completion(
                                 session,
@@ -3831,8 +3847,10 @@ async fn resume_after_approval_with_store(
                                 pending.call.id,
                                 result,
                             );
-                            return drive_turn(session, model, store, approvals, &ctx, handle, control)
-                                .await;
+                            return drive_turn(
+                                session, model, store, approvals, &ctx, handle, control,
+                            )
+                            .await;
                         }
                     };
                     if let Some(record) = &selection {
@@ -3855,9 +3873,11 @@ async fn resume_after_approval_with_store(
                                 session,
                                 &pending.call.id,
                             );
-                            session
-                                .history_mut()
-                                .push_tool_result(pending.call.id.clone(), result.clone(), 0);
+                            session.history_mut().push_tool_result(
+                                pending.call.id.clone(),
+                                result.clone(),
+                                0,
+                            );
                             persist_last(session, store).await?;
                             emit_unexecuted_completion(
                                 session,
@@ -3865,8 +3885,10 @@ async fn resume_after_approval_with_store(
                                 pending.call.id,
                                 result,
                             );
-                            return drive_turn(session, model, store, approvals, &ctx, handle, control)
-                                .await;
+                            return drive_turn(
+                                session, model, store, approvals, &ctx, handle, control,
+                            )
+                            .await;
                         }
                     };
                     // Ein genehmigungspflichtiger Handoff wird ausschließlich hier
@@ -3883,9 +3905,14 @@ async fn resume_after_approval_with_store(
                         },
                     );
 
-                    let Some(result) =
-                        detach_admitted_child(session, &spawner, &child, &role, question.as_deref())
-                            .await
+                    let Some(result) = detach_admitted_child(
+                        session,
+                        &spawner,
+                        &child,
+                        &role,
+                        question.as_deref(),
+                    )
+                    .await
                     else {
                         session.begin_selected_handoff(
                             child.clone(),
@@ -3913,9 +3940,11 @@ async fn resume_after_approval_with_store(
                         &result,
                     );
                     notify_tool_progress(session);
-                    session
-                        .history_mut()
-                        .push_tool_result(pending.call.id.clone(), result.clone(), 0);
+                    session.history_mut().push_tool_result(
+                        pending.call.id.clone(),
+                        result.clone(),
+                        0,
+                    );
                     persist_last(session, store).await?;
                     emit(
                         session,
@@ -3947,44 +3976,69 @@ async fn resume_after_approval_with_store(
                     // sequenziellen Pfad oben: der Aufruf selbst racet gegen
                     // `control`s `CancelToken`, und ein Treffer geht über
                     // denselben `cancel_turn_with_pending_calls`-Weg wie ein
-                    // Prüfpunkt-Treffer.
+                    // Prüfpunkt-Treffer. Nach einem Nutzer-Stop darf der
+                    // gestartete Aufruf noch kurz sein eigenes Ergebnis liefern
+                    // (`run_call_until_stop`).
                     // R18 D-D: das dritte Tupelfeld ist die Platzierung aus den
                     // Ausführer-Metadaten (`ToolExecutor::execute_placed`).
                     let executed: CoreResult<(PlacedCallResult, bool)> = async {
                         match find_executor(session, &pending.call.name) {
                             Some(executor) => {
-                                let (result, duration_ms, cancelled, placement) = match tool_execution_context(
-                                    session,
-                                    &ctx,
-                                    control.cancel_token(),
-                                ) {
-                                    Ok(execution_context) => {
-                                        let (execution_context, discovered) = prepare_tool_discovery(
-                                            session, execution_context, &pending.call,
-                                        );
-                                        let execution_context = execution_context
-                                            .with_lifetime_guard(permit.lifetime_guard());
-                                        let started = std::time::Instant::now();
-                                        let (outcome, placement) = tokio::select! {
-                                            biased;
-                                            () = control.cancel_token().cancelled() => (Err(ToolsError::Cancelled), None),
-                                            placed = executor.traced_execute_placed(&execution_context, &pending.call) => {
-                                                (placed.output, wire_placement(placed.placement))
-                                            }
-                                        };
-                                        let duration_ms = started.elapsed().as_millis() as u64;
-                                        let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                        let mut result = match outcome {
-                                            Ok(output) => output_to_result(output),
-                                            Err(e) => ToolCallResult::error(e.to_string()),
-                                        };
-                                        finish_tool_discovery(session, discovered, &mut result);
-                                        (result, duration_ms, cancelled, placement)
-                                    }
-                                    Err(error) => {
-                                        (missing_tool_execution_context_result(error)?, 0, false, None)
-                                    }
-                                };
+                                let (result, duration_ms, cancelled, placement) =
+                                    match tool_execution_context(
+                                        session,
+                                        &ctx,
+                                        control.cancel_token(),
+                                    ) {
+                                        Ok(execution_context) => {
+                                            let (execution_context, discovered) =
+                                                prepare_tool_discovery(
+                                                    session,
+                                                    execution_context,
+                                                    &pending.call,
+                                                );
+                                            let execution_context = execution_context
+                                                .with_lifetime_guard(permit.lifetime_guard());
+                                            let started = std::time::Instant::now();
+                                            let (placed, stopped) = run_call_until_stop(
+                                                control.cancel_token(),
+                                                executor.traced_execute_placed(
+                                                    &execution_context,
+                                                    &pending.call,
+                                                ),
+                                                |reason| {
+                                                    cancel_owned_background_children(
+                                                        session, reason,
+                                                    )
+                                                },
+                                            )
+                                            .await;
+                                            let (outcome, placement) = match placed {
+                                                Some(placed) => (
+                                                    placed.output,
+                                                    wire_placement(placed.placement),
+                                                ),
+                                                None => (Err(ToolsError::Cancelled), None),
+                                            };
+                                            let duration_ms = started.elapsed().as_millis() as u64;
+                                            // `stopped`: auch ein nach dem Stop gelungenes
+                                            // Ergebnis beendet den Turn.
+                                            let cancelled = stopped
+                                                || matches!(outcome, Err(ToolsError::Cancelled));
+                                            let mut result = match outcome {
+                                                Ok(output) => output_to_result(output),
+                                                Err(e) => ToolCallResult::error(e.to_string()),
+                                            };
+                                            finish_tool_discovery(session, discovered, &mut result);
+                                            (result, duration_ms, cancelled, placement)
+                                        }
+                                        Err(error) => (
+                                            missing_tool_execution_context_result(error)?,
+                                            0,
+                                            false,
+                                            None,
+                                        ),
+                                    };
                                 tracing::info!(
                                     duration_ms = duration_ms,
                                     status = if result.is_success() { "ok" } else { "err" },
@@ -4049,16 +4103,21 @@ async fn resume_after_approval_with_store(
                             &result_value,
                         );
                         notify_tool_progress(session);
-                        session
-                            .history_mut()
-                            .push_tool_result(pending.call.id, result_value, result_duration_ms);
+                        session.history_mut().push_tool_result(
+                            pending.call.id,
+                            result_value,
+                            result_duration_ms,
+                        );
                         persist_last(session, store).await?;
                         return cancel_turn_with_pending_calls(
                             session,
                             store,
                             handle,
                             harw_types::TokenUsage::default(),
-                            control.cancel_token().reason().unwrap_or(CancelReason::User),
+                            control
+                                .cancel_token()
+                                .reason()
+                                .unwrap_or(CancelReason::User),
                             Vec::new(),
                         )
                         .await;
@@ -4074,11 +4133,18 @@ async fn resume_after_approval_with_store(
                             placement: result_placement,
                         },
                     );
-                    notify_tool_outcome(session, &tool_name, &pending.call.arguments, &result_value);
+                    notify_tool_outcome(
+                        session,
+                        &tool_name,
+                        &pending.call.arguments,
+                        &result_value,
+                    );
                     notify_tool_progress(session);
-                    session
-                        .history_mut()
-                        .push_tool_result(pending.call.id, result_value, result_duration_ms);
+                    session.history_mut().push_tool_result(
+                        pending.call.id,
+                        result_value,
+                        result_duration_ms,
+                    );
                     persist_last(session, store).await?;
                     drive_turn(session, model, store, approvals, &ctx, handle, control).await
                 }
@@ -5480,41 +5546,53 @@ async fn drive_turn(
             let executed: CoreResult<(PlacedCallResult, bool)> = async {
                 match find_executor(session, &call.name) {
                     Some(executor) => {
-                        let (result, duration_ms, cancelled, placement) = match tool_execution_context(
-                            session,
-                            ctx,
-                            control.cancel_token(),
-                        ) {
-                            Ok(execution_context) => {
-                                let (execution_context, discovered) = prepare_tool_discovery(session, execution_context, &call);
-                                let execution_context = execution_context.with_lifetime_guard(permit.lifetime_guard());
-                                let started = std::time::Instant::now();
-                                // Fix B (Moduldoku „Siebter Nachtrag"): racet
-                                // den Aufruf selbst gegen `control`s
-                                // `CancelToken`, exakt wie der Modellaufruf-Race
-                                // oben — ein Ausführer, der `ctx.cancel()`
-                                // selbst nie abfragt, blockiert den Turn damit
-                                // nicht mehr bis zu seinem eigenen Ende.
-                                let (outcome, placement) = tokio::select! {
-                                    biased;
-                                    () = control.cancel_token().cancelled() => (Err(ToolsError::Cancelled), None),
-                                    placed = executor.traced_execute_placed(&execution_context, &call) => {
-                                        (placed.output, wire_placement(placed.placement))
-                                    }
-                                };
-                                let duration_ms = started.elapsed().as_millis() as u64;
-                                let cancelled = matches!(outcome, Err(ToolsError::Cancelled));
-                                let mut result = match outcome {
-                                    Ok(output) => output_to_result(output),
-                                    Err(e) => ToolCallResult::error(e.to_string()),
-                                };
-                                finish_tool_discovery(session, discovered, &mut result);
-                                (result, duration_ms, cancelled, placement)
-                            }
-                            Err(error) => {
-                                (missing_tool_execution_context_result(error)?, 0, false, None)
-                            }
-                        };
+                        let (result, duration_ms, cancelled, placement) =
+                            match tool_execution_context(session, ctx, control.cancel_token()) {
+                                Ok(execution_context) => {
+                                    let (execution_context, discovered) =
+                                        prepare_tool_discovery(session, execution_context, &call);
+                                    let execution_context = execution_context
+                                        .with_lifetime_guard(permit.lifetime_guard());
+                                    let started = std::time::Instant::now();
+                                    // Fix B (Moduldoku „Siebter Nachtrag"): racet
+                                    // den Aufruf selbst gegen `control`s
+                                    // `CancelToken`, exakt wie der Modellaufruf-Race
+                                    // oben — ein Ausführer, der `ctx.cancel()`
+                                    // selbst nie abfragt, blockiert den Turn damit
+                                    // nicht mehr bis zu seinem eigenen Ende. Nach
+                                    // einem Nutzer-Stop darf der gestartete Aufruf
+                                    // noch kurz sein eigenes Ergebnis liefern.
+                                    let (placed, stopped) = run_call_until_stop(
+                                        control.cancel_token(),
+                                        executor.traced_execute_placed(&execution_context, &call),
+                                        |reason| cancel_owned_background_children(session, reason),
+                                    )
+                                    .await;
+                                    let (outcome, placement) = match placed {
+                                        Some(placed) => {
+                                            (placed.output, wire_placement(placed.placement))
+                                        }
+                                        None => (Err(ToolsError::Cancelled), None),
+                                    };
+                                    let duration_ms = started.elapsed().as_millis() as u64;
+                                    // `stopped`: auch ein nach dem Stop gelungenes
+                                    // Ergebnis beendet den Turn.
+                                    let cancelled =
+                                        stopped || matches!(outcome, Err(ToolsError::Cancelled));
+                                    let mut result = match outcome {
+                                        Ok(output) => output_to_result(output),
+                                        Err(e) => ToolCallResult::error(e.to_string()),
+                                    };
+                                    finish_tool_discovery(session, discovered, &mut result);
+                                    (result, duration_ms, cancelled, placement)
+                                }
+                                Err(error) => (
+                                    missing_tool_execution_context_result(error)?,
+                                    0,
+                                    false,
+                                    None,
+                                ),
+                            };
                         tracing::info!(
                             duration_ms = duration_ms,
                             status = if result.is_success() { "ok" } else { "err" },
