@@ -57,7 +57,8 @@ const SIGNAL_FILE_PATTERN: &str = "patterns.jsonl";
 /// legt ohne `.mode(...)` mit `0o666` (abzüglich `umask`) an.
 const DEFAULT_CREATE_MODE: u32 = 0o666;
 
-/// Obergrenze je gelesener Verwaltungsdatei (HOT, Zustand, Workflow).
+/// Obergrenze je Datei, die ganz gelesen oder atomar ersetzt wird (HOT, WARM,
+/// COLD, Zustand, Workflow); die Signal-Logs fallen nicht darunter.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Datei-basiertes Memory-Backend.
@@ -304,6 +305,8 @@ impl FileMemoryStore {
     ///
     /// The file store represents HOT as ordered Markdown rather than individual
     /// entries, so line order is the only durable recency signal available.
+    /// If `warm/inactive.md` is or would become larger than [`MAX_FILE_BYTES`],
+    /// this fails before `HOT.md` is changed, so no line is lost.
     fn demote_hot_overflow(&self, max_lines: usize) -> MemoryResult<usize> {
         let hot_path = self.hot_path();
         let Some(raw_hot) =
@@ -323,14 +326,12 @@ impl FileMemoryStore {
         }
 
         let inactive_path = self.root.join("warm").join("inactive.md");
-        let mut inactive = if inactive_path.exists() {
-            fs::read_to_string(&inactive_path).map_err(|e| MemoryError::Io {
+        let mut inactive = read_optional_string_without_following_symlinks(&inactive_path)
+            .map_err(|e| MemoryError::Io {
                 path: inactive_path.clone(),
                 source: e,
             })?
-        } else {
-            String::new()
-        };
+            .unwrap_or_default();
         inactive.push_str(&lines[..demoted].join("\n"));
         inactive.push('\n');
         atomic_write(&inactive_path, inactive.as_bytes())?;
@@ -396,8 +397,10 @@ fn walk_dir(root: &Path, current: &Path, out: &mut Vec<(String, PathBuf)>) -> Me
 
 /// Ersetzt `path` atomar; ein Symlink am Ziel ist ein Fehler. Scheitert erst
 /// der abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar.
+/// Inhalt über [`MAX_FILE_BYTES`] ist ein Fehler; die alte Datei bleibt stehen.
 fn atomic_write(path: &Path, bytes: &[u8]) -> MemoryResult<()> {
-    reject_symlink(path)
+    check_size(bytes)
+        .and_then(|()| reject_symlink(path))
         .and_then(|()| write_atomic(path, bytes, AtomicWriteOptions::private()))
         .map_err(|e| MemoryError::Io {
             path: path.to_path_buf(),
@@ -420,13 +423,20 @@ fn read_optional_file_without_following_symlinks(path: &Path) -> io::Result<Opti
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     // Nie still kürzen: ein abgeschnittener Stand würde zurückgeschrieben.
+    check_size(&bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Prüft [`MAX_FILE_BYTES`]; gilt beim Lesen wie beim Schreiben, damit nie eine
+/// Datei entsteht, die danach nicht mehr lesbar ist.
+fn check_size(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             "memory file exceeds the size limit",
         ));
     }
-    Ok(Some(bytes))
+    Ok(())
 }
 
 fn read_optional_string_without_following_symlinks(path: &Path) -> io::Result<Option<String>> {
@@ -436,6 +446,17 @@ fn read_optional_string_without_following_symlinks(path: &Path) -> io::Result<Op
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
         .transpose()
+}
+
+/// Liest eine gelistete WARM-/COLD-Datei begrenzt; fehlt sie inzwischen, ist
+/// das wie bisher ein Fehler.
+fn read_tier_file(path: &Path) -> MemoryResult<String> {
+    read_optional_string_without_following_symlinks(path)
+        .and_then(|content| content.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
+        .map_err(|e| MemoryError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })
 }
 
 fn open_file_without_following_symlinks(path: &Path) -> io::Result<File> {
@@ -528,10 +549,7 @@ impl Memory for FileMemoryStore {
                 {
                     continue;
                 }
-                let content = fs::read_to_string(&path).map_err(|e| MemoryError::Io {
-                    path: path.clone(),
-                    source: e,
-                })?;
+                let content = read_tier_file(&path)?;
                 if !query.keywords.is_empty() {
                     let hay = content.to_lowercase();
                     if !query
@@ -702,10 +720,7 @@ impl Memory for FileMemoryStore {
         let warm = self.list_namespaces(Tier::Warm)?;
         let mut warm_total_lines = 0;
         for (_, path) in &warm {
-            let content = fs::read_to_string(path).map_err(|e| MemoryError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            let content = read_tier_file(path)?;
             warm_total_lines += count_lines(&content);
         }
         let cold = self.list_namespaces(Tier::Cold)?;
@@ -989,6 +1004,112 @@ mod tests {
             store.hot(),
             Err(MemoryError::Io { source, .. }) if source.kind() == io::ErrorKind::FileTooLarge
         ));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_tier_file_is_an_error() -> TestResult {
+        let root = tmp_root("oversized-tier");
+        let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+        let query = |include_cold| RecallQuery {
+            namespace: None,
+            keywords: &[],
+            include_cold,
+            limit: 10,
+        };
+
+        // Genau an der Grenze bleibt die Datei lesbar.
+        let warm = root.join("warm/big.md");
+        File::create(&warm)
+            .and_then(|file| file.set_len(MAX_FILE_BYTES))
+            .map_err(ctx("full warm file"))?;
+        let entries = store.recall(query(false)).map_err(ctx("recall"))?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content.len() as u64, MAX_FILE_BYTES);
+        assert_eq!(store.stats().map_err(ctx("stats"))?.warm_namespaces, 1);
+
+        File::create(&warm)
+            .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
+            .map_err(ctx("oversized warm file"))?;
+        assert!(matches!(
+            store.recall(query(false)),
+            Err(MemoryError::Io { path, source })
+                if path == warm && source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        assert!(matches!(
+            store.stats(),
+            Err(MemoryError::Io { path, source })
+                if path == warm && source.kind() == io::ErrorKind::FileTooLarge
+        ));
+
+        fs::remove_file(&warm).map_err(ctx("remove warm file"))?;
+        let cold = root.join("cold/big.md");
+        File::create(&cold)
+            .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
+            .map_err(ctx("oversized cold file"))?;
+        assert!(matches!(
+            store.recall(query(true)),
+            Err(MemoryError::Io { path, source })
+                if path == cold && source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_inactive_file_keeps_hot_unchanged() -> TestResult {
+        let root = tmp_root("full-inactive");
+        let store = FileMemoryStore::open(&root).map_err(ctx("open"))?;
+        let hot = (0..102)
+            .map(|line| format!("line-{line}\n"))
+            .collect::<String>();
+        fs::write(root.join("HOT.md"), &hot).map_err(ctx("write"))?;
+        let inactive = root.join("warm/inactive.md");
+        File::create(&inactive)
+            .and_then(|file| file.set_len(MAX_FILE_BYTES))
+            .map_err(ctx("full inactive file"))?;
+
+        assert!(matches!(
+            store.maintain(),
+            Err(MemoryError::Io { path, source })
+                if path == inactive && source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("HOT.md")).map_err(ctx("read_to_string"))?,
+            hot
+        );
+        assert_eq!(
+            fs::metadata(&inactive).map_err(ctx("metadata"))?.len(),
+            MAX_FILE_BYTES
+        );
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_refuses_what_could_not_be_read_back() -> TestResult {
+        let root = tmp_root("atomic-oversized");
+        fs::create_dir_all(&root).map_err(ctx("create_dir_all"))?;
+        let hot = root.join("HOT.md");
+        atomic_write(&hot, b"content\n").map_err(ctx("atomic_write"))?;
+
+        let mut bytes = vec![b'x'; MAX_FILE_BYTES as usize + 1];
+        assert!(matches!(
+            atomic_write(&hot, &bytes),
+            Err(MemoryError::Io { path, source })
+                if path == hot && source.kind() == io::ErrorKind::FileTooLarge
+        ));
+        assert_eq!(
+            fs::read_to_string(&hot).map_err(ctx("read_to_string"))?,
+            "content\n"
+        );
+
+        bytes.pop();
+        atomic_write(&hot, &bytes).map_err(ctx("atomic_write at the limit"))?;
+        let read = read_optional_file_without_following_symlinks(&hot).map_err(ctx("read back"))?;
+        // Ohne `assert_eq!`, das im Fehlerfall Megabytes ausgäbe.
+        assert!(read.as_deref() == Some(bytes.as_slice()));
         let _ = fs::remove_dir_all(root);
         Ok(())
     }
