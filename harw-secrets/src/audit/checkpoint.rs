@@ -46,6 +46,13 @@ pub(crate) const CHECKPOINT_MAGIC: &[u8] = b"HARW-CHECKPOINT\0";
 /// derzeit schreibt oder liest.
 pub(crate) const CHECKPOINT_FORMAT_VERSION: u32 = 1;
 
+/// Aktion des gewöhnlichen Audit-Ereignisses, das
+/// `SecretStore::sign_checkpoint` aufzeichnet, bevor es den Checkpoint
+/// schreibt. An ihm ist zu erkennen, dass eine fehlende `checkpoints.log`
+/// verloren ging. Der Text darf nie geändert werden: persistierte Logs
+/// enthalten ihn.
+pub(crate) const CHECKPOINT_ACTION: &str = "checkpoint.sign";
+
 /// One signed checkpoint of the audit chain head.
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
@@ -241,7 +248,10 @@ impl CheckpointLog {
 pub enum PersistedCheckpointStatus {
     /// Es existiert keine Checkpoint-Datei am geprüften Pfad. Kein Bruch:
     /// ein Speicher, der noch nie einen Checkpoint signiert hat, sieht
-    /// genauso aus.
+    /// genauso aus. [`load_and_verify_persisted_checkpoints`] kennt nur den
+    /// Pfad dieser Datei und kann ihren Verlust deshalb nicht erkennen;
+    /// [`crate::store::SecretStore::verify_persisted_checkpoints`] vergleicht
+    /// zusätzlich mit `audit.log`.
     Absent,
     /// Die Datei wurde gelesen, ihre Rahmung geparst, und jede §4.3-
     /// Strukturprüfung (innere Verkettung, Monotonie der `event_count`-

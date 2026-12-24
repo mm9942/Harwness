@@ -11,8 +11,8 @@ hash-chained audit log, and ML-DSA checkpoints as designed below.
 `crypt_guard` is pinned to `=3.0.2` (not the `2.0.3`/`"2"` referenced in
 §2.1/§5.1 below — those sections are kept as historical design rationale,
 not the current pin). Still open: audit events are only emitted for
-`secret.create`, `secret.rotate`, `secret.delete` and `secret.migrate_v3`
-(`secret.access` and the approval/channel/plugin events from §4.4 are not
+`secret.create`, `secret.rotate`, `secret.delete`, `secret.migrate_v3` and
+`checkpoint.sign` (`secret.access` and the approval/channel/plugin events from §4.4 are not
 wired up yet), nothing signs checkpoints periodically yet (§4.2), and at-rest encryption of the session journal and knowledge
 artifacts (§1.b) is not implemented.
 
@@ -413,6 +413,13 @@ append-only checkpoint file. Checkpoints are themselves chained
 (`prev_checkpoint_hash`) so even the checkpoint file can be verified for
 gaps. The ML-DSA signing key is a second, distinct key from the KEK (it
 signs, it does not encrypt) and should be rotatable independently.
+
+Signing first records an ordinary `checkpoint.sign` event in `audit.log`, and
+the checkpoint covers that event. If `checkpoints.log` is missing although
+`audit.log` contains such an event, the audit history is unusable: stored
+secrets stay readable, changes are refused. Two losses are not detected:
+checkpoints signed by older versions, which recorded no event, and a
+`checkpoints.log` replaced by a valid but shorter or empty one.
 
 ### 4.3 Verification procedure (`harw doctor` integration)
 
