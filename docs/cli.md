@@ -1524,7 +1524,9 @@ The agent tool `process.kill` uses the same underlying engine
 (`harw_killer::api`) but is more restricted: it only ever terminates
 processes owned by the current user (processes of other users are reported
 as errors, never killed — no `sudo`), it always requires user approval
-before running, and it is never invoked via `sudo`.
+before running, and it is never invoked via `sudo`. It also requires the PID
+and start time of each target from `process.list` and refuses a call without
+them; `harw kill` does not.
 
 ## Older spellings
 

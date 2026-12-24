@@ -222,9 +222,10 @@ pub enum ChildToParent {
         id: String,
         /// The tool name.
         tool: String,
-        /// A short, human-readable summary of the call's arguments (never
-        /// the raw arguments verbatim, to keep this frame small and to avoid
-        /// echoing anything the parent should not print unredacted).
+        /// The call's complete arguments as JSON text, for display to the
+        /// approver. The child denies a call whose arguments do not fit
+        /// instead of shortening them. They can contain sensitive values:
+        /// never log this field.
         args_summary: String,
     },
     /// The child's run ended.

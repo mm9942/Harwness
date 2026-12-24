@@ -12,7 +12,8 @@
 //!   Jeder angeforderte Selektor ohne Ziel steht mit Grund in `unhandled`. Ein
 //!   Aufruf, nach dem kein Prozess beendet ist, ist ein Tool-Fehler, der den
 //!   Bericht als JSON-Text enthält. `expected` (`pid` plus `start_ticks` aus
-//!   `process.list`) begrenzt den Aufruf auf bereits gesehene Instanzen.
+//!   `process.list`) ist Pflicht und begrenzt jeden Aufruf auf bereits
+//!   gesehene Instanzen.
 //!
 //! # Abbruch
 //! Vor jedem Signal prüft der Arbeits-Thread das Abbruch-Token des Kontexts und ob
@@ -41,6 +42,10 @@
 //! - Eine leere Auswahl (weder `names` noch `pids`) wird abgewiesen, bevor
 //!   `harw-killer` überhaupt aufgerufen wird — nie „alles“ auswählen. `uid`
 //!   allein ist kein Selektor, sondern nur ein Filter.
+//! - Ein `process.kill` ohne `expected` wird abgewiesen, bevor `harw-killer`
+//!   aufgerufen wird. Ein Aufruf, der etwas beenden kann, nennt damit schon in
+//!   den Argumenten der Freigabe die konkreten Prozesse (PID plus Startzeit).
+//!   Die Prüfung läuft erst nach der Freigabe und gilt auch unter `FullAccess`.
 //! - PID 1, der eigene Prozess und seine Vorfahren schützt `harw-killer`
 //!   selbst; dieses Crate lockert keine dieser Regeln.
 //! - Jede Antwort ist auf [`MAX_OUTPUT_BYTES`] begrenzt; Kürzungen werden
@@ -122,8 +127,11 @@ pub struct ProcessKillArgs {
     pub timeout_secs: Option<u64>,
     /// Seconds to wait after the second SIGKILL (1-30, default 2).
     pub kill_wait_secs: Option<u64>,
-    /// Optional binding to processes already seen: 'PID:START_TICKS' values taken from process.list (pid and start_ticks). When given, only these process instances are killed; processes started later are reported and left alive.
-    pub expected: Option<Vec<String>>,
+    /// Required binding to processes already seen: 'PID:START_TICKS' values (pid and start_ticks of each target returned by process.list). Only these process instances are killed; any other match, such as a process started later, is reported and left alive.
+    // Im Schema Pflicht; `default` nur, damit ein fehlendes Feld den Hinweis aus
+    // `validate_expected` bekommt statt eines bloßen Serde-Fehlers.
+    #[serde(default)]
+    pub expected: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -240,16 +248,18 @@ fn validate_timings(
     })
 }
 
-/// Prüft die optionale Bindung an gesehene Prozessinstanzen (`PID:START_TICKS`).
+/// Prüft die Bindung an gesehene Prozessinstanzen (`PID:START_TICKS`).
 ///
-/// Eine leere Liste ist ein Fehler, damit sie nicht mit „keine Bindung“
-/// verwechselt wird. Die Fehlertexte nennen die Position, nie den Inhalt.
-fn validate_expected(expected: Option<Vec<String>>) -> Result<Option<Vec<(i32, u64)>>, String> {
-    let Some(raw) = expected else {
-        return Ok(None);
-    };
+/// Die Bindung ist Pflicht: fehlt sie oder ist sie leer, wird der Aufruf
+/// abgewiesen, damit die Argumente der Freigabe die konkreten Prozesse nennen.
+/// Die Fehlertexte nennen die Position, nie den Inhalt.
+fn validate_expected(raw: Vec<String>) -> Result<Vec<(i32, u64)>, String> {
     if raw.is_empty() {
-        return Err("'expected' must not be empty; omit it to skip the binding".to_owned());
+        return Err(
+            "'expected' is required: call process.list with the same selection first, then pass \
+             'PID:START_TICKS' (pid and start_ticks) of every process to kill; no signal was sent"
+                .to_owned(),
+        );
     }
     if raw.len() > MAX_PIDS {
         return Err(format!("too many expected entries (max {MAX_PIDS})"));
@@ -267,7 +277,7 @@ fn validate_expected(expected: Option<Vec<String>>) -> Result<Option<Vec<(i32, u
             )
         })?);
     }
-    Ok(Some(identities))
+    Ok(identities)
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +421,7 @@ mod platform {
     pub(super) async fn kill(
         spec: SelectorSpec,
         timings: KillTimings,
-        expected: Option<Vec<(i32, u64)>>,
+        expected: Vec<(i32, u64)>,
         guard: Option<ToolLifetimeGuard>,
         should_stop: impl Fn() -> bool + Send + 'static,
     ) -> Result<KillAnswer, String> {
@@ -420,17 +430,20 @@ mod platform {
             timeout: Duration::from_secs(timings.timeout_secs),
             kill_wait: Duration::from_secs(timings.kill_wait_secs),
         };
-        let expected: Option<Vec<ProcessIdentity>> = expected.map(|identities| {
-            identities
-                .into_iter()
-                .map(|(pid, start_ticks)| ProcessIdentity { pid, start_ticks })
-                .collect()
-        });
+        let expected: Vec<ProcessIdentity> = expected
+            .into_iter()
+            .map(|(pid, start_ticks)| ProcessIdentity { pid, start_ticks })
+            .collect();
         let span = tracing::Span::current();
         let run = blocking(move || {
             let _guard = guard;
             let _entered = span.enter();
-            let run = api::kill_own_until(&selection, expected.as_deref(), &options, &should_stop)?;
+            let run = api::kill_own_until(
+                &selection,
+                Some(expected.as_slice()),
+                &options,
+                &should_stop,
+            )?;
             log_run(&run);
             Ok(run)
         })
@@ -761,7 +774,7 @@ mod platform {
     pub(super) async fn kill(
         _spec: SelectorSpec,
         _timings: KillTimings,
-        _expected: Option<Vec<(i32, u64)>>,
+        _expected: Vec<(i32, u64)>,
         _guard: Option<ToolLifetimeGuard>,
         _should_stop: impl Fn() -> bool + Send + 'static,
     ) -> Result<KillAnswer, String> {
@@ -788,8 +801,8 @@ mod platform {
                    is the escaped executable name; 'command' is that name plus \
                    '<redacted: N args>' (or the name alone without arguments) and never \
                    contains argument values; 'argc' is the number of arguments; each target \
-                   also has 'start_ticks', its kernel start time, for the 'expected' argument \
-                   of process.kill. Use this before process.kill to confirm the targets. \
+                   also has 'start_ticks', its kernel start time, for the required 'expected' \
+                   argument of process.kill. Use this before process.kill to confirm the targets. \
                    Linux only. Read-only.",
     permission = "execute_process",
     parallel_safe
@@ -813,7 +826,7 @@ async fn process_list(
 /// Beendet ausgewählte eigene Prozesse mit SIGKILL (zweiter Versuch nach Timeout).
 #[harw_macros::tool(
     name = "process.kill",
-    model_description = "DESTRUCTIVE: SIGKILLs processes matching exact executable file names (not always the name ps shows) and/or pids (at least one required; uid only filters), retrying survivors after timeout_secs (1-60, default 5), then waiting kill_wait_secs (1-30, default 2). Current user only, no sudo; PID 1, the agent and its ancestors are protected. Requests without a target are listed in unhandled; if nothing was terminated the call is an error with the report. Run process.list first and pass its pid:start_ticks as expected. Linux only. Requires user approval.",
+    model_description = "DESTRUCTIVE: SIGKILLs processes matching exact executable file names (not always the name ps shows) and/or pids (at least one required; uid only filters), retrying survivors after timeout_secs (1-60, default 5), then waiting kill_wait_secs (1-30, default 2). Current user only, no sudo; PID 1, the agent and its ancestors are protected. Requests without a target are listed in unhandled; if nothing was terminated the call is an error with the report. Run process.list first and pass PID:START_TICKS of every target as expected (required; a call without it is refused and kills nothing); other matches are left alive. Linux only. Requires user approval.",
     description = "DESTRUCTIVE: terminates the selected processes with SIGKILL (no graceful \
                    shutdown). Select by 'names' and/or 'pids'; at least one of the two is \
                    required. A name is the exact executable file name, i.e. the basename of \
@@ -824,9 +837,11 @@ async fn process_list(
                    'kill_wait_secs' (1-30, default 2). Only processes of the current user are \
                    killed; processes of other users are reported as errors and never killed \
                    (no sudo). PID 1, the agent's own process and its ancestors are protected. \
-                   Run process.list first and pass 'pid:start_ticks' of the confirmed targets \
-                   as 'expected': then processes started later under the same name are left \
-                   alive. Returns JSON {reports:[{target, result}], count, summary, unhandled, \
+                   'expected' is required: run process.list first and pass 'PID:START_TICKS' \
+                   (pid and start_ticks) of every confirmed target. Only these instances are \
+                   killed, processes started later under the same name are left alive, and a \
+                   call without 'expected' is refused before any signal. Returns JSON \
+                   {reports:[{target, result}], count, summary, unhandled, \
                    all_terminated, outcome, cancelled}. 'unhandled' lists every requested pid \
                    or name without a target as {pid?, name?, reason}, for example not_found, \
                    protected, uid_mismatch or not_expected; 'outcome' is all, partial or none; \
@@ -859,7 +874,7 @@ async fn process_kill(
         uid = ?spec.uid,
         timeout_secs = timings.timeout_secs,
         kill_wait_secs = timings.kill_wait_secs,
-        expected = expected.as_ref().map(Vec::len),
+        expected = expected.len(),
         "process.kill angefordert"
     );
     let dropped = Arc::new(AtomicBool::new(false));
@@ -1042,6 +1057,28 @@ mod tests {
         Ok(())
     }
 
+    /// Das Schema verlangt nur `expected`; beide Beschreibungen nennen den Weg
+    /// über `process.list`.
+    #[test]
+    fn test_kill_schema_requires_expected() -> TestResult {
+        let provider = ProcessToolProvider::new();
+        for harw_tools::ToolSpec::Function(full) in provider.tools() {
+            if full.name.as_str() != "process.kill" {
+                assert_eq!(full.parameters.required, None);
+                continue;
+            }
+            assert_eq!(full.parameters.required, Some(vec!["expected".to_owned()]));
+            let harw_tools::ToolSpec::Function(concise) = provider
+                .model_tool_spec(&full.name)
+                .ok_or(TestError::Missing("authored projection"))?;
+            for description in [&full.description, &concise.description] {
+                assert!(description.contains("expected"), "{description}");
+                assert!(description.contains("process.list"), "{description}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_provider_permissions_and_parallel_safety() {
         let provider = ProcessToolProvider::new();
@@ -1125,22 +1162,25 @@ mod tests {
 
     #[test]
     fn test_validate_expected_accepts_only_pid_and_start_ticks() -> TestResult {
-        assert_eq!(validate_expected(None).map_err(ctx("ohne Bindung"))?, None);
-        let good = validate_expected(Some(vec!["42:98765".to_owned(), " 7:0 ".to_owned()]))
+        let good = validate_expected(vec!["42:98765".to_owned(), " 7:0 ".to_owned()])
             .map_err(ctx("gültige Bindung"))?;
-        assert_eq!(good, Some(vec![(42, 98765), (7, 0)]));
-        // Eine leere Liste darf nicht still zu „keine Bindung“ werden.
-        assert!(validate_expected(Some(Vec::new())).is_err());
+        assert_eq!(good, vec![(42, 98765), (7, 0)]);
+        // Ohne Bindung gibt es keinen Aufruf; der Fehler nennt den Weg dorthin.
+        let Err(message) = validate_expected(Vec::new()) else {
+            return Err(TestError::Unexpected("leere Bindung akzeptiert".to_owned()));
+        };
+        assert!(message.contains("process.list"), "{message}");
+        assert!(message.contains("PID:START_TICKS"), "{message}");
         for entry in [
             "", "42", "42:", ":7", "0:7", "-1:7", "42:-7", "42:7:9", "a:b",
         ] {
-            let Err(message) = validate_expected(Some(vec![entry.to_owned()])) else {
+            let Err(message) = validate_expected(vec![entry.to_owned()]) else {
                 return Err(TestError::Unexpected(format!("{entry} akzeptiert")));
             };
             assert!(message.contains("entry 1"), "{message}");
         }
         let too_many = (1..=MAX_PIDS + 1).map(|pid| format!("{pid}:1")).collect();
-        assert!(validate_expected(Some(too_many)).is_err());
+        assert!(validate_expected(too_many).is_err());
         Ok(())
     }
 
@@ -1219,6 +1259,25 @@ mod tests {
         Ok(())
     }
 
+    /// Ohne Bindung endet `process.kill` vor jeder Auswahl mit dem Hinweis auf
+    /// `process.list`.
+    #[test]
+    fn test_kill_requires_expected() -> TestResult {
+        let harness = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let context = sandbox_context(harness.path(), vec![Permission::ExecuteProcess])?;
+        for arguments in [
+            json!({ "pids": [i32::MAX] }),
+            json!({ "names": ["harw-test-no-such-process"] }),
+            json!({ "pids": [i32::MAX], "expected": [] }),
+        ] {
+            let message = expect_error(run(&context, "process.kill", arguments.clone())?)?;
+            for part in ["'expected'", "process.list", "PID:START_TICKS"] {
+                assert!(message.contains(part), "{arguments}: {message}");
+            }
+        }
+        Ok(())
+    }
+
     /// Ein schon abgebrochener Turn wählt nichts aus und meldet `Cancelled`.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1230,7 +1289,11 @@ mod tests {
         token.cancel(CancelReason::User);
         let context =
             sandbox_context(harness.path(), vec![Permission::ExecuteProcess])?.with_cancel(token);
-        match run(&context, "process.kill", json!({ "pids": [i32::MAX] })) {
+        let arguments = json!({
+            "pids": [i32::MAX],
+            "expected": [format!("{}:1", i32::MAX)],
+        });
+        match run(&context, "process.kill", arguments) {
             Err(TestError::Context { source, .. }) => {
                 assert_eq!(source, ToolsError::Cancelled.to_string());
                 Ok(())
