@@ -2,10 +2,10 @@
 
 use super::{
     AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, PreparedApprovals, TOOL_CALL_REFUSED_PREFIX,
-    TurnControl, apply_tool_guard, check_approval, emit, find_parallel_executor, handoff_role,
-    message_resume_handoff, missing_tool_execution_context_result, notify_tool_outcome,
-    notify_tool_progress, output_to_result, persist_last, session_guard_applies,
-    tool_execution_context, wire_placement,
+    TurnControl, apply_tool_guard, check_approval, emit, emit_unexecuted_completion,
+    find_parallel_executor, handoff_role, message_resume_handoff,
+    missing_tool_execution_context_result, notify_tool_outcome, notify_tool_progress,
+    output_to_result, persist_last, session_guard_applies, tool_execution_context, wire_placement,
 };
 use crate::cancel::CancelReason;
 use crate::error::{CoreError, CoreResult};
@@ -228,6 +228,9 @@ pub(super) async fn try_execute_parallel_calls(
     // Ausführung fallen; ein Abbruch (`abort_all`) lässt ihn mit dem Job
     // fallen.
     let mut refusal: Option<ToolCallResult> = None;
+    // Angekündigte, aber abgewiesene Aufrufe: endet die Auslieferung vorzeitig,
+    // schließt der Rest-Durchlauf unten genau diese mit einem Ereignis ab.
+    let mut refused_calls: HashSet<ToolCallId> = HashSet::new();
     let mut joins = tokio::task::JoinSet::new();
     for (position, (call, executor)) in jobs.into_iter().enumerate() {
         let mut permit = None;
@@ -251,6 +254,7 @@ pub(super) async fn try_execute_parallel_calls(
                     false,
                     None,
                 ));
+                refused_calls.insert(call.id.clone());
             }
             continue;
         };
@@ -432,12 +436,16 @@ pub(super) async fn try_execute_parallel_calls(
                         "parallel tool scheduler lost a completed call".to_owned(),
                     )
                 })?;
-            session.history_mut().push_tool_result(
-                call_id,
-                ToolCallResult::error(format!("turn cancelled before delivery ({reason:?})")),
-                0,
-            );
+            let undelivered =
+                ToolCallResult::error(format!("turn cancelled before delivery ({reason:?})"));
+            session
+                .history_mut()
+                .push_tool_result(call_id.clone(), undelivered.clone(), 0);
             persist_last(session, store).await?;
+            // Gestartete Jobs sind keine Ablehnung; sie schließt `TurnAborted`.
+            if refused_calls.contains(&call_id) {
+                emit_unexecuted_completion(session, &ctx.turn_id, call_id, undelivered);
+            }
         }
         return Ok(ParallelOutcome::Aborted(reason));
     }

@@ -1358,6 +1358,28 @@ fn emit(session: &AgentSession, event: TurnEvent) {
     session.live_emitter().emit(event);
 }
 
+/// Meldet das Ende eines bereits angekündigten Aufrufs, für den kein
+/// Ausführer lief (abgelehnt oder lokal beantwortet). Ohne dieses Ereignis
+/// bliebe er in den Oberflächen auf „läuft“ stehen. Nur für Aufrufe, deren
+/// `ToolCallRequested` gesendet wurde, und höchstens einmal je Aufruf.
+fn emit_unexecuted_completion(
+    session: &AgentSession,
+    turn_id: &harw_types::TurnId,
+    call_id: ToolCallId,
+    result: ToolCallResult,
+) {
+    emit(
+        session,
+        TurnEvent::ToolCallCompleted {
+            turn_id: turn_id.clone(),
+            call_id,
+            result,
+            duration_ms: 0,
+            placement: None,
+        },
+    );
+}
+
 /// Baut den Streaming-Sink einer Modell-Runde: Text-/Reasoning-Deltas und der
 /// laufende Usage-Stand gehen live als [`TurnEvent`] hinaus. `None`, wenn
 /// niemand zuhört (dann spart sich der Provider auch das SSE-Parsing nicht,
@@ -3661,8 +3683,9 @@ async fn resume_after_approval_with_store(
                 notify_tool_progress(session);
                 session
                     .history_mut()
-                    .push_tool_result(pending.call.id, denied_result, 0);
+                    .push_tool_result(pending.call.id.clone(), denied_result.clone(), 0);
                 persist_last(session, store).await?;
+                emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, denied_result);
                 drive_turn(session, model, store, approvals, &ctx, handle, control).await
             }
             ApprovalReply::Decision(ApprovalResolution::Approve) => {
@@ -3692,8 +3715,9 @@ async fn resume_after_approval_with_store(
                         notify_tool_progress(session);
                         session
                             .history_mut()
-                            .push_tool_result(pending.call.id, refused, 0);
+                            .push_tool_result(pending.call.id.clone(), refused.clone(), 0);
                         persist_last(session, store).await?;
+                        emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, refused);
                         return cancel_turn_with_pending_calls(
                             session,
                             store,
@@ -3748,8 +3772,9 @@ async fn resume_after_approval_with_store(
                     notify_tool_progress(session);
                     session
                         .history_mut()
-                        .push_tool_result(pending.call.id, result, 0);
+                        .push_tool_result(pending.call.id.clone(), result.clone(), 0);
                     persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, pending.call.id, result);
                     return drive_turn(session, model, store, approvals, &ctx, handle, control)
                         .await;
                 }
@@ -3798,8 +3823,14 @@ async fn resume_after_approval_with_store(
                             let result = missing_tool_execution_context_result(error)?;
                             session
                                 .history_mut()
-                                .push_tool_result(pending.call.id, result, 0);
+                                .push_tool_result(pending.call.id.clone(), result.clone(), 0);
                             persist_last(session, store).await?;
+                            emit_unexecuted_completion(
+                                session,
+                                &ctx.turn_id,
+                                pending.call.id,
+                                result,
+                            );
                             return drive_turn(session, model, store, approvals, &ctx, handle, control)
                                 .await;
                         }
@@ -3826,8 +3857,14 @@ async fn resume_after_approval_with_store(
                             );
                             session
                                 .history_mut()
-                                .push_tool_result(pending.call.id, result, 0);
+                                .push_tool_result(pending.call.id.clone(), result.clone(), 0);
                             persist_last(session, store).await?;
+                            emit_unexecuted_completion(
+                                session,
+                                &ctx.turn_id,
+                                pending.call.id,
+                                result,
+                            );
                             return drive_turn(session, model, store, approvals, &ctx, handle, control)
                                 .await;
                         }
@@ -5089,10 +5126,13 @@ async fn drive_turn(
                         &denied_result,
                     );
                     notify_tool_progress(session);
-                    session
-                        .history_mut()
-                        .push_tool_result(call.id.clone(), denied_result, 0);
+                    session.history_mut().push_tool_result(
+                        call.id.clone(),
+                        denied_result.clone(),
+                        0,
+                    );
                     persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, call.id, denied_result);
                     // Diesem Call ist bereits ein Tool-Result gepaart — nur
                     // die noch unangetasteten restlichen Calls des
                     // Iterators brauchen ein synthetisches Ergebnis.
@@ -5172,8 +5212,9 @@ async fn drive_turn(
                     notify_tool_progress(session);
                     session
                         .history_mut()
-                        .push_tool_result(call.id.clone(), refused, 0);
+                        .push_tool_result(call.id.clone(), refused.clone(), 0);
                     persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, call.id, refused);
                     let remaining: Vec<ToolCall> = tool_call_iter.map(|(_, call)| call).collect();
                     return cancel_turn_with_pending_calls(
                         session,
@@ -5211,8 +5252,11 @@ async fn drive_turn(
                 .await;
                 notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
                 notify_tool_progress(session);
-                session.history_mut().push_tool_result(call.id, result, 0);
+                session
+                    .history_mut()
+                    .push_tool_result(call.id.clone(), result.clone(), 0);
                 persist_last(session, store).await?;
+                emit_unexecuted_completion(session, &ctx.turn_id, call.id, result);
                 if let Some(abort_reason) = abort_reason {
                     let remaining: Vec<ToolCall> = tool_call_iter.map(|(_, call)| call).collect();
                     return cancel_turn_with_pending_calls(
@@ -5278,8 +5322,11 @@ async fn drive_turn(
                         .await;
                         notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
                         notify_tool_progress(session);
-                        session.history_mut().push_tool_result(call.id, result, 0);
+                        session
+                            .history_mut()
+                            .push_tool_result(call.id.clone(), result.clone(), 0);
                         persist_last(session, store).await?;
+                        emit_unexecuted_completion(session, &ctx.turn_id, call.id, result);
                         if let Some(abort_reason) = abort_reason {
                             let remaining: Vec<ToolCall> =
                                 tool_call_iter.map(|(_, call)| call).collect();
@@ -5328,8 +5375,11 @@ async fn drive_turn(
                     .await;
                     notify_tool_outcome(session, call.name.as_str(), &call.arguments, &result);
                     notify_tool_progress(session);
-                    session.history_mut().push_tool_result(call.id, result, 0);
+                    session
+                        .history_mut()
+                        .push_tool_result(call.id.clone(), result.clone(), 0);
                     persist_last(session, store).await?;
+                    emit_unexecuted_completion(session, &ctx.turn_id, call.id, result);
                     if let Some(abort_reason) = abort_reason {
                         let remaining: Vec<ToolCall> =
                             tool_call_iter.map(|(_, call)| call).collect();
