@@ -141,6 +141,23 @@ To decide before the work starts:
 
 The Owner requested a host-level system message plane on 23 December. See [the standalone S7 design and source review](system-broadcast.md) and [the pinned whole-workspace dependency map](system-broadcast-dependency-map.csv). This is an additive plan, not implementation. System messages, maintenance authority and offline delivery remain independent of UIA chats and agent/tool permissions. Rebase and review after #180 merges; packages J–P and their acceptance matrix are defined in S7.
 
+## S8 — Structured Python toolkit and Workbench job execution
+
+On 24 December the Owner requested an internal Python tool family alongside
+shell.exec, with composable object-oriented builders, typed plans, integrated
+Harw macros, PyO3 + pyo3-async-runtimes, and Workbench-driven execution through
+the existing Job System. The principal goal is understandable and enforceable
+approval rather than opaque Python heredocs.
+
+- [Standalone S8 architecture, IR, tools, macro/Builder and authority design](python-toolkit.md)
+- [S8 implementation plan and acceptance ledger (packages Q–AB)](python-toolkit-implementation.md)
+
+The S8 source baseline is the now-merged #180 dev commit 60d06a42, not the
+older branch base used by this README. S8 is documentation only; rebase and
+verify the integration seams before any implementation. Existing A–I and S7
+J–P remain unchanged. No Python execution, host privilege, DoD authority,
+dependency install or change to the default role grants is introduced here.
+
 ## Not included
 
 - Anything from PR #180, in particular approving, renewing and adding devices.
@@ -148,7 +165,8 @@ The Owner requested a host-level system message plane on 23 December. See [the s
 - The Android settings that PR #180 changes. Only the area "Agents" is new there.
 - Changes to agent rights, sandboxing or the secret store. S6 edits rights
   inside the existing model only. S7 proposes separately scoped human system-message
-  and maintenance rights without widening any agent or tool's authority.
+  and maintenance rights without widening any agent or tool's authority. S8 uses
+  existing authority and job enforcement, and does not widen default grants.
 
 ## Packages
 
@@ -165,6 +183,7 @@ The Owner requested a host-level system message plane on 23 December. See [the s
 | I | S6: agent list, editor and steward chat in the app, local and cloud | G, H |
 
 Exact file lists are fixed after the rebase, so that packages do not overlap.
+S7 J–P and S8 Q–AB are separately tracked in their linked design and implementation plans.
 
 ## Acceptance
 
