@@ -99,6 +99,7 @@ mod composition;
 mod conversation_state;
 mod error;
 mod history_access;
+mod history_projection;
 mod host_mode;
 pub(crate) mod hosted;
 #[cfg(feature = "onion-dod")]
@@ -2419,14 +2420,11 @@ fn incident_hint(error: &TuiError, provider_error_streak: u32) -> Option<&'stati
     None
 }
 
-pub(crate) fn install_loaded_history(
-    session: &mut AgentSession,
-    app: &mut ChatApp,
-    history: ConversationHistory,
-) {
-    hydrate_visible_history(app, &history);
+/// Project an already hydrated session. The core retains its original item
+/// vector, including private and non-text content omitted from visible cells.
+pub(crate) fn install_loaded_history(session: &AgentSession, app: &mut ChatApp) {
+    hydrate_visible_history(app, session.history());
     apply_session_store_started_at(app);
-    *session.history_mut() = history;
 }
 
 /// Ersetzt [`ChatApp::export_started_at`] durch den tatsächlichen

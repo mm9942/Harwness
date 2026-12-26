@@ -7,6 +7,7 @@ use super::*;
 pub(crate) struct ConversationUi {
     /// Logischer Nachrichtenverlauf als typisierte Zellen, älteste zuerst.
     pub(super) cells: Vec<Box<dyn HistoryCell>>,
+    pub(super) projection: history_projection::Projection,
     /// PL-97 R1: Darstellung der Reasoning-Zusammenfassungen (`[tui]
     /// reasoning`): `message` (ausgeklappter Markdown-Block, Vorgabe),
     /// `collapsed` (eingeklappt) oder `hidden` (keine Zelle, kein Live-Text).

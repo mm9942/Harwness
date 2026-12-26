@@ -160,6 +160,8 @@ pub const REDUCE_TO_READ_EXECUTE: &str = "reduce_to_read_execute";
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorityReducer {
+    /// Only a host-provided projection. No ambient permissions.
+    ProjectionOnly,
     /// Nur den Workspace lesen.
     ReadOnly,
     /// Workspace und den lokalen Registry-Quellcache lesen.
@@ -180,6 +182,7 @@ pub enum AuthorityReducer {
 impl AuthorityReducer {
     /// Alle Reducer in Deklarationsreihenfolge (für erschöpfende Tests).
     pub const ALL: &'static [AuthorityReducer] = &[
+        AuthorityReducer::ProjectionOnly,
         AuthorityReducer::ReadOnly,
         AuthorityReducer::ReadRegistry,
         AuthorityReducer::ReadNetwork,
@@ -197,6 +200,7 @@ impl AuthorityReducer {
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
+            AuthorityReducer::ProjectionOnly => "reduce_to_projection_only",
             AuthorityReducer::ReadOnly => REDUCE_TO_READ_ONLY,
             AuthorityReducer::ReadRegistry => REDUCE_TO_READ_REGISTRY,
             AuthorityReducer::ReadNetwork => REDUCE_TO_READ_NETWORK,
@@ -213,6 +217,7 @@ impl AuthorityReducer {
     #[must_use]
     pub fn ceiling(self) -> PermissionSet {
         match self {
+            AuthorityReducer::ProjectionOnly => PermissionSet::empty(),
             AuthorityReducer::ReadOnly => PermissionSet::from_policy([Permission::ReadWorkspace]),
             AuthorityReducer::ReadRegistry => PermissionSet::from_policy([
                 Permission::ReadWorkspace,
@@ -447,6 +452,7 @@ pub fn reduce_to_read_execute(granted: &PermissionSet) -> PermissionSet {
 #[must_use]
 pub fn authority_reducer_for_role(role: &str) -> Option<AuthorityReducer> {
     match role {
+        role_names::PRIVATE_TRANSLATOR => Some(AuthorityReducer::ProjectionOnly),
         role_names::ROOT_ORCHESTRATOR => Some(AuthorityReducer::ReadRegistry),
         // Child-Orchestratoren (Plan Punkt 1) teilen das Profil `Planning`
         // des Root-Orchestrators: read-only, `deps.source_*` braucht
@@ -1564,6 +1570,18 @@ mod tests {
             reduced.iter().collect::<Vec<_>>(),
             vec![Permission::ReadWorkspace]
         );
+    }
+
+    #[test]
+    fn projection_only_host_role_has_no_tools_or_permissions() {
+        let role = "private_translator";
+        let reducer = AuthorityReducer::ProjectionOnly;
+        assert_eq!(super::authority_reducer_for_role(role), Some(reducer));
+        assert_eq!(reducer.id(), "reduce_to_projection_only");
+        assert_eq!(reducer.ceiling().iter().count(), 0);
+        let profile = crate::profile::RegistryProfile::NoTools;
+        assert_eq!(crate::profile::profile_for_role(role), Some(profile));
+        assert!(profile.tool_names().is_empty());
     }
 
     #[test]

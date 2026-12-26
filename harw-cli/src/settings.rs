@@ -25,7 +25,7 @@
 //!
 //! # Löschen
 //! `harw settings set <key>` **ohne** Wert löscht den punktgetrennten
-//! Schlüssel aus der Ziel-Ebene (siehe [`unset_value`]). Tabellen auf dem
+//! Schlüssel aus der Ziel-Ebene (siehe [`unset_value_with`]). Tabellen auf dem
 //! Pfad, die dadurch leer werden, fallen ebenfalls weg; alle übrigen
 //! Kommentare und Formatierungen bleiben erhalten. Ein nicht gesetzter
 //! Schlüssel ist kein Fehler — es wird nur ein Hinweis gedruckt und nichts
@@ -37,16 +37,13 @@
 //! verweist auf `harw auth`.
 //!
 //! # Validierung
-//! Nach jedem Schreiben lädt [`print_validation_result`] die betroffene
-//! Config-Kette neu (`harw_home::config_layers` +
-//! `harw_config::discover_config` + `ResolvedConfig::validate`) und druckt ein knappes Ergebnis — im Stil
-//! von `harw doctor` (`crate::doctor`), aber nicht fehlschlagend: die Datei
-//! ist zu diesem Zeitpunkt bereits geschrieben.
+//! Der generische Set-/Löschpfad validiert den Kandidaten vor dem Speichern.
+//! Spezialisierte Befehle nutzen weiterhin die nachgelagerte Diagnose
+//! über [`print_validation_result`].
 //!
 //! # Concurrency
-//! Zustandslos; ein `harw settings`-Prozess pro Root-Space ist die
-//! erwartete Nutzung. Keine eigene Synchronisation gegen parallele
-//! Schreiber (wie `ConfigWriter` selbst).
+//! Generisches Setzen und Löschen halten die kooperative Writer-Sperre der
+//! Zieldatei bis zum Commit. Andere Konfigurationsebenen bleiben unabhängig.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -645,16 +642,98 @@ fn run_set(
 ) -> Result<(), SettingsError> {
     let path = config_path_for_scope(home, scope)?;
     let Some(new_value) = new_value else {
-        return run_unset(home, key, &path);
+        return run_unset(home, key, &path, scope);
     };
-    let mut writer = ConfigWriter::open(&path)?;
-    writer.set_value(key, value(new_value.as_str()))?;
-    writer.save()?;
-    print_validation_result(home);
+    let invalid = || SettingsError::Toml {
+        path: path.clone(),
+        reason: format!("Ungültiger Wert oder Tabellenpfad für {key}"),
+    };
+    if key.split('.').any(|part| part.trim().is_empty()) {
+        return Err(invalid());
+    }
+    // Only decode literals for known non-string fields. The config schema
+    // below owns types and ranges, including JobsToml's custom deserializer.
+    let item = match key {
+        "jobs.max_running"
+        | "agent_compiler.cache_max_bytes"
+        | "agent_compiler.keep_versions"
+        | "agent_compiler.auto_build_uia" => {
+            let literal = new_value
+                .parse::<toml_edit::Value>()
+                .map_err(|_| invalid())?;
+            if !literal.is_integer() && !literal.is_bool() {
+                return Err(invalid());
+            }
+            Item::Value(literal)
+        }
+        _ => value(new_value.as_str()),
+    };
+    let mut writer = ConfigWriter::open_locked(&path)?;
+    // set_value creates tables by replacing non-table parents. Do not
+    // silently discard an inline table, scalar or array of tables.
+    let original = writer
+        .document()
+        .parse::<DocumentMut>()
+        .map_err(|_| invalid())?;
+    let mut table = original.as_table();
+    let mut parts = key.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let Some(existing) = table.get(part) else {
+            break;
+        };
+        if parts.peek().is_some() {
+            table = existing.as_table().ok_or_else(invalid)?;
+        } else if !existing.is_value() || existing.is_inline_table() || existing.is_array() {
+            return Err(invalid());
+        }
+    }
+    writer.set_value(key, item)?;
+    commit_setting(home, scope, &path, &writer)
+}
+
+fn commit_setting(
+    home: &Path,
+    scope: SettingScope,
+    path: &Path,
+    writer: &ConfigWriter,
+) -> Result<(), SettingsError> {
+    let report = harw_home::config_layers_report(home)?;
+    let mut layers = report.layers;
+    // The resolver accepts in-memory overrides only at layer/config.toml.
+    // Use that logical name for the explicitly selected local project
+    // layer, never write it. Its physical destination remains settings.toml.
+    let candidate_path = if matches!(scope, SettingScope::Project) {
+        let directory = path.parent().ok_or_else(|| SettingsError::Toml {
+            path: path.to_path_buf(),
+            reason: "Projektverzeichnis fehlt".to_owned(),
+        })?;
+        layers.push(directory.to_path_buf());
+        directory.join("config.toml")
+    } else {
+        path.to_path_buf()
+    };
+    let candidate = harw_config::discover_config_with_override(
+        &layers,
+        report.untrusted_repo.as_deref(),
+        None,
+        &candidate_path,
+        &writer.document(),
+    )?;
+    candidate.validate()?;
+    harw_registry_defaults::ConfigAgents::from_config_validated(&candidate)?;
+    if let harw_config::ConfigSaveOutcome::DurabilityUncertain(_) = writer.save_with_outcome()? {
+        eprintln!("Einstellungen gespeichert, Dauerhaftigkeit nach Absturz ungewiss.");
+    }
+    println!(
+        "config_valid=true layers={} providers={} models={}",
+        layers.len(),
+        candidate.providers.len(),
+        candidate.models.len()
+    );
     Ok(())
 }
 
-/// Ergebnis von [`unset_value`].
+/// Ergebnis von [`unset_value_with`].
 #[derive(Debug, PartialEq, Eq)]
 enum UnsetOutcome {
     /// Der Schlüssel wurde entfernt; `pruned` nennt die dadurch leer
@@ -669,9 +748,16 @@ enum UnsetOutcome {
 /// das Ergebnis. Ein fehlender Schlüssel ist kein Fehler.
 ///
 /// # Errors
-/// Siehe [`unset_value`].
-fn run_unset(home: &Path, key: &str, path: &Path) -> Result<(), SettingsError> {
-    match unset_value(path, key)? {
+/// Siehe [`unset_value_with`].
+fn run_unset(
+    home: &Path,
+    key: &str,
+    path: &Path,
+    scope: SettingScope,
+) -> Result<(), SettingsError> {
+    match unset_value_with(path, key, |writer| {
+        commit_setting(home, scope, path, writer)
+    })? {
         UnsetOutcome::NotSet => {
             println!(
                 "{key} ist in {} nicht gesetzt; nichts zu löschen",
@@ -683,7 +769,6 @@ fn run_unset(home: &Path, key: &str, path: &Path) -> Result<(), SettingsError> {
             for table in &pruned {
                 println!("leere Tabelle [{table}] entfernt");
             }
-            print_validation_result(home);
         }
     }
     Ok(())
@@ -712,8 +797,19 @@ fn run_unset(home: &Path, key: &str, path: &Path) -> Result<(), SettingsError> {
 /// - [`SettingsError::Toml`]: die Datei ist kein gültiges TOML.
 /// - [`SettingsError::Config`]: Öffnen, Validieren oder Schreiben über
 ///   [`ConfigWriter`] schlug fehl.
-fn unset_value(path: &Path, key: &str) -> Result<UnsetOutcome, SettingsError> {
-    let mut shadow = read_toml_document(path)?;
+fn unset_value_with(
+    path: &Path,
+    key: &str,
+    commit: impl FnOnce(&ConfigWriter) -> Result<(), SettingsError>,
+) -> Result<UnsetOutcome, SettingsError> {
+    let mut writer = ConfigWriter::open_locked(path)?;
+    let mut shadow = writer
+        .document()
+        .parse::<DocumentMut>()
+        .map_err(|_| SettingsError::Toml {
+            path: path.to_path_buf(),
+            reason: "Ungültiges TOML".to_owned(),
+        })?;
     let segments: Vec<&str> = key.split('.').collect();
     if !remove_from_table(shadow.as_table_mut(), &segments) {
         return Ok(UnsetOutcome::NotSet);
@@ -730,44 +826,14 @@ fn unset_value(path: &Path, key: &str) -> Result<UnsetOutcome, SettingsError> {
         pruned.push(parent.join("."));
     }
 
-    let mut writer = ConfigWriter::open(path)?;
     if !writer.remove_value(key) {
-        // Die Datei hat sich zwischen den beiden Lesevorgängen geändert;
-        // dann gibt es nichts mehr zu löschen.
         return Ok(UnsetOutcome::NotSet);
     }
     for parent in &pruned {
         writer.remove_value(parent);
     }
-    writer.save()?;
+    commit(&writer)?;
     Ok(UnsetOutcome::Removed { pruned })
-}
-
-/// Liest `path` als formatierungserhaltendes TOML-Dokument; eine fehlende
-/// Datei ergibt ein leeres Dokument (wie [`ConfigWriter::open`]).
-///
-/// # Errors
-/// [`SettingsError::Io`] bei Lesefehlern außer „nicht gefunden“,
-/// [`SettingsError::Toml`] bei ungültigem TOML.
-fn read_toml_document(path: &Path) -> Result<DocumentMut, SettingsError> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DocumentMut::new());
-        }
-        Err(source) => {
-            return Err(SettingsError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    content
-        .parse::<DocumentMut>()
-        .map_err(|error| SettingsError::Toml {
-            path: path.to_path_buf(),
-            reason: harw_config::ConfigError::toml_reason(&content, error.span(), error.message()),
-        })
 }
 
 /// Navigiert über echte Tabellen (keine Inline-Tabellen) zu `segments`.
@@ -1256,6 +1322,10 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<(), SettingsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unset_value(path: &Path, key: &str) -> Result<UnsetOutcome, SettingsError> {
+        unset_value_with(path, key, |writer| Ok(writer.save()?))
+    }
     use crate::test_support::{TestError, TestResult, ctx};
 
     /// Isoliertes `HARW_HOME` für einen Test; nutzt ausschließlich

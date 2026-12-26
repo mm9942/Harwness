@@ -40,7 +40,7 @@ pub enum SettingsAction {
         /// Punktgetrennter Schlüsselpfad, z. B. `permissions.default_mode`.
         #[arg(value_hint = ValueHint::Other)]
         key: String,
-        /// Neuer Wert als Text; wird als TOML-String geschrieben (siehe
+        /// Jobs-Limit und Compilerwerte als TOML-Zahl oder Boolean, sonst Text (siehe
         /// `crate::settings`). Ohne Wert wird der Schlüssel gelöscht.
         #[arg(value_hint = ValueHint::Other)]
         value: Option<String>,

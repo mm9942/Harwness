@@ -845,7 +845,13 @@ impl ChatApp {
                 };
                 vec![Line::styled(format!("  │ {arrow}"), dim)]
             } else {
-                cell.display_lines(width, theme)
+                self.conversation.projection.lines(
+                    CellId(index),
+                    self.conversation.cells.len(),
+                    cell.as_ref(),
+                    width,
+                    theme,
+                )
             };
             segments.push(HistorySegment {
                 id: SegmentId::Cell(CellId(index)),

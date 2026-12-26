@@ -157,6 +157,12 @@ pub(crate) trait HistoryCell: Send + Sync + std::fmt::Debug {
     /// Vollständig formatierter Inhalt als Liste von [`Line`]-Werten.
     fn display_lines(&self, width: u16, theme: style::Theme) -> Vec<Line<'static>>;
 
+    /// Only immutable, locale-independent cells can opt into retained layout.
+    /// The cell ID must keep naming the same source until the transcript resets.
+    fn immutable_source_len(&self) -> Option<usize> {
+        None
+    }
+
     /// Gibt die gewünschte Anzahl von Zeilen für die gegebene Breite zurück.
     ///
     /// # Beschreibung
@@ -312,6 +318,10 @@ pub(crate) struct AssistantHistoryCell {
 }
 
 impl HistoryCell for AssistantHistoryCell {
+    fn immutable_source_len(&self) -> Option<usize> {
+        Some(self.source.len())
+    }
+
     /// Rendert den Quelltext als Markdown (Überschriften, Listen, Code mit
     /// Hervorhebung, Tabellen, Links — siehe [`crate::markdown`]) und setzt
     /// einen `» `-Präfix auf die erste Zeile (Folgezeilen: `  `), damit
