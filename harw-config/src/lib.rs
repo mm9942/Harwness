@@ -34,6 +34,8 @@ pub mod mode_toml;
 pub mod model_index;
 pub mod model_prefs;
 pub mod model_toml;
+// „Benutzt von“: jede Stelle, die ein Modell oder einen Anbieter nennt.
+pub mod model_usage;
 pub mod network_toml;
 pub mod permissions_toml;
 pub mod plan_toml;
@@ -42,6 +44,8 @@ pub mod provider_toml;
 pub mod research_toml;
 pub mod retention_toml;
 mod role_models;
+// Zusammenstellungen der Modellrollen: Stand erfassen, Umschalten berechnen.
+pub mod role_presets;
 pub mod scope;
 mod serde_defaults;
 pub mod session_listener_toml;
@@ -120,6 +124,10 @@ pub use model_prefs::{
 pub use model_toml::{
     ChatReasoningReplay, ModelCapabilitiesToml, ModelToml, PromptCachingMode, ReasoningReplayPolicy,
 };
+pub use model_usage::{
+    ExternalUse, ModelUsage, ModelUse, UseLayer, all_uses, annotate_layers, model_uses,
+    provider_uses,
+};
 pub use network_toml::{NetworkSection, ResearchWebMode};
 pub use permissions_toml::{PermissionsSection, RuleToml};
 pub use plan_toml::{ContainerToolsSection, DocSection, PlanSection, RemoteOcrMode, ToolsSection};
@@ -132,6 +140,10 @@ pub use provider_toml::{
 pub use research_toml::ResearchSection;
 pub use retention_toml::{RetentionClassToml, RetentionSection};
 pub use role_models::*;
+pub use role_presets::{
+    PresetError, PresetPlan, PresetProblem, PresetProblemKind, RoleEffect, RoleLayers, RoleOrigin,
+    capture_preset, plan_preset,
+};
 pub use scope::{FIELD_TABLE, FieldScope, MergeRule, Scope, SettingScope};
 pub use session_listener_toml::{RequiredTransportToml, SessionListenerSection};
 pub use skill_toml::SkillToml;
@@ -140,8 +152,8 @@ pub use skills_toml::{
 };
 pub use uia_worker_models::{
     FOLLOW_UIA_VALUE, ResolvedUiaWorkerModel, UIA_WORKER_ROLES, UiaWorkerModelChoice,
-    UiaWorkerModelSource, UiaWorkerModelsToml, catalog_provider_of, provider_is_logged_in,
-    resolve_uia_worker_model, resolve_uia_worker_models,
+    UiaWorkerModelSource, UiaWorkerModelsToml, catalog_provider_of, catalog_providers_of,
+    provider_is_logged_in, resolve_uia_worker_model, resolve_uia_worker_models,
 };
 pub use web_toml::{WebIdentityModeToml, WebIdentityToml, WebSearchToml, WebSection};
 pub use writer::{ConfigSaveOutcome, ConfigWriter, RuleKind};

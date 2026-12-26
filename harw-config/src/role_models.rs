@@ -29,11 +29,16 @@
 //! Reasoning-Effort: zuerst das rollenspezifische `[reasoning]`-Feld
 //! (`uia`, `root_orchestrator`, `sub_orchestrator`, `worker_simple`,
 //! `worker_complex`), sonst `default_reasoning_effort` des aufgelösten
-//! Modells, sonst des aufgelösten Providers, sonst `None`.
+//! Modells, sonst des aufgelösten Providers, sonst `None`. Das Modell wird
+//! nach Provider **und** Kennung gesucht; ohne Provider nur, wenn der Katalog
+//! ihn eindeutig nennt.
 
 use crate::ResolvedConfig;
 use crate::internal_models::{
     InternalModelPoint, InternalModelSource, fast_model_for_active_provider, resolve_internal_model,
+};
+use crate::uia_worker_models::{
+    UiaWorkerModelChoice, catalog_provider_of, models_at, resolve_uia_worker_model,
 };
 
 /// Rolle, für die ein Modell gewählt bzw. angezeigt werden kann.
@@ -248,7 +253,24 @@ pub struct RoleModelRow {
 /// Modul-Dokumentation).
 #[must_use]
 pub fn resolve_role_model(config: &ResolvedConfig, role: ModelRole) -> RoleModelRow {
-    let (provider, model, source) = resolve_provider_model(config, role);
+    role_row(config, role, resolve_provider_model(config, role))
+}
+
+/// Zeile einer einzelnen Rolle aus [`crate::UIA_WORKER_ROLES`];
+/// [`ModelRole::UiaWorker`] allein zeigt nur `uia-worker`.
+pub(crate) fn resolve_uia_worker_row(config: &ResolvedConfig, worker: &str) -> RoleModelRow {
+    role_row(
+        config,
+        ModelRole::UiaWorker,
+        resolve_uia_worker(config, worker),
+    )
+}
+
+fn role_row(
+    config: &ResolvedConfig,
+    role: ModelRole,
+    (provider, model, source): ProviderModelSource,
+) -> RoleModelRow {
     let reasoning_effort = resolve_effort(config, role, provider.as_deref(), model.as_deref());
     RoleModelRow {
         role,
@@ -308,17 +330,7 @@ fn resolve_provider_model(config: &ResolvedConfig, role: ModelRole) -> ProviderM
         ModelRole::Uia => resolve_uia(config),
         // Runde 5, Teil G: die Zeile zeigt die Rolle `uia-worker`; eine feste
         // Wahl trägt ihren eigenen Provider (keine Kopplung an die UIA mehr).
-        ModelRole::UiaWorker => {
-            match crate::uia_worker_models::resolve_uia_worker_model(config, "uia-worker").choice {
-                crate::uia_worker_models::UiaWorkerModelChoice::Fixed { provider, model } => {
-                    (Some(provider), Some(model), RoleModelSource::UiaWorkerPin)
-                }
-                crate::uia_worker_models::UiaWorkerModelChoice::FollowUia => {
-                    let (provider, uia_model, _) = resolve_uia(config);
-                    (provider, uia_model, RoleModelSource::InheritsUia)
-                }
-            }
-        }
+        ModelRole::UiaWorker => resolve_uia_worker(config, "uia-worker"),
         ModelRole::Orchestrator => {
             let resolved = resolve_internal_model(config, InternalModelPoint::RootOrchestrator);
             match resolved.source {
@@ -397,6 +409,19 @@ fn resolve_provider_model(config: &ResolvedConfig, role: ModelRole) -> ProviderM
     }
 }
 
+/// UIA-Worker-Rolle `worker`: feste Wahl, sonst das Modell der UIA.
+fn resolve_uia_worker(config: &ResolvedConfig, worker: &str) -> ProviderModelSource {
+    match resolve_uia_worker_model(config, worker).choice {
+        UiaWorkerModelChoice::Fixed { provider, model } => {
+            (Some(provider), Some(model), RoleModelSource::UiaWorkerPin)
+        }
+        UiaWorkerModelChoice::FollowUia => {
+            let (provider, uia_model, _) = resolve_uia(config);
+            (provider, uia_model, RoleModelSource::InheritsUia)
+        }
+    }
+}
+
 /// UIA: Pin nur mit vorhandenem, aktiviertem Provider und gesetztem Modell
 /// (wie `harw-runtime` `resolve_uia_model`), sonst Standardmodell.
 fn resolve_uia(config: &ResolvedConfig) -> ProviderModelSource {
@@ -464,11 +489,21 @@ fn resolve_effort(
         return Some(effort);
     }
     if let Some(model_id) = model {
-        let model_effort = config
-            .models
-            .values()
-            .filter(|entry| provider.is_none_or(|p| entry.provider == p))
-            .find(|entry| entry.id == model_id || entry.aliases.iter().any(|a| a == model_id))
+        let candidates = match provider {
+            Some(name) => config.models_of(name),
+            None => catalog_provider_of(config, model_id)
+                .map(|name| models_at(config, &name))
+                .unwrap_or_default(),
+        };
+        // Die genaue Kennung geht vor einem gleichnamigen Alias.
+        let model_effort = candidates
+            .iter()
+            .find(|entry| entry.id == model_id)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|entry| entry.aliases.iter().any(|alias| alias == model_id))
+            })
             .and_then(|entry| entry.default_reasoning_effort);
         if let Some(effort) = model_effort {
             return Some(effort.to_string());
@@ -485,10 +520,12 @@ mod tests {
     use super::*;
     use crate::auth_toml::SecretRef;
     use crate::internal_models::{InternalModelChoice, OPENROUTER_PROVIDER};
+    use crate::model_index::ModelEntry;
+    use crate::model_prefs::ModelRef;
     use crate::model_toml::ModelToml;
     use crate::provider_toml::ProviderToml;
     use crate::test_support::{TestError, TestResult, ctx};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::str::FromStr;
 
     fn provider(name: &str, enabled: bool) -> TestResult<ProviderToml> {
@@ -818,6 +855,59 @@ mod tests {
                 .reasoning_effort
                 .as_deref(),
             Some("high")
+        );
+        Ok(())
+    }
+
+    /// Zwei Provider, eine Kennung: die Denkstufe kommt vom Modell des
+    /// aufgelösten Providers, nicht vom zuletzt gelesenen Eintrag.
+    #[test]
+    fn test_effort_comes_from_the_resolved_provider_and_model() -> TestResult {
+        let mut config = base_config()?;
+        for (provider, effort) in [("main", "low"), ("pin", "high")] {
+            let entry: ModelToml = toml::from_str(&format!(
+                "id = \"main-model\"\nprovider = \"{provider}\"\naliases = [\"kurz\"]\n\
+                 default_reasoning_effort = \"{effort}\"\n"
+            ))
+            .map_err(ctx("model-toml parsen"))?;
+            config.model_index.insert(
+                ModelRef::new(provider, "main-model"),
+                ModelEntry {
+                    effective: entry.clone(),
+                    reported: entry.clone(),
+                    own_fields: BTreeSet::new(),
+                    file: None,
+                },
+            );
+            config.models.insert("main-model".to_owned(), entry);
+        }
+        let effort = |config: &ResolvedConfig| {
+            resolve_role_model(config, ModelRole::Explorer).reasoning_effort
+        };
+        assert_eq!(effort(&config).as_deref(), Some("low"));
+        config.harness.default_model = Some("kurz".to_owned());
+        assert_eq!(effort(&config).as_deref(), Some("low"));
+        config.harness.default_provider = Some("pin".to_owned());
+        assert_eq!(effort(&config).as_deref(), Some("high"));
+        // Ohne Provider ist das Modell nicht eindeutig: keine Denkstufe.
+        config.harness.default_provider = None;
+        assert_eq!(effort(&config), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_uia_worker_rows_follow_their_own_choice() -> TestResult {
+        let mut config = base_config()?;
+        config
+            .harness
+            .uia_worker_models
+            .set("uia-writer", Some("pin/writer".to_owned()));
+        let row = resolve_uia_worker_row(&config, "uia-writer");
+        assert_eq!(row.source, RoleModelSource::UiaWorkerPin);
+        assert_eq!(row.model.as_deref(), Some("writer"));
+        assert_eq!(
+            resolve_uia_worker_row(&config, "uia-worker"),
+            resolve_role_model(&config, ModelRole::UiaWorker)
         );
         Ok(())
     }
