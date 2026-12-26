@@ -31,7 +31,7 @@ mod operation_gate {
         permission = "operator",
         agent_tool(
             child = "private_translator",
-            authority = "reduce_to_read_only",
+            authority = "reduce_to_projection_only",
             budget = "4k_tokens,0_tool_calls,30s"
         )
     )]
@@ -78,6 +78,16 @@ pub fn translate<A: RunnerAuthority>(
     caller: &A::Caller,
     grant: &A::Grant,
 ) -> Result<(), Error> {
+    preflight(host, store, caller, grant)?;
+    Err(Error::Unsupported)
+}
+
+fn preflight<A: RunnerAuthority>(
+    host: &mut A,
+    store: &dyn JobRecordStore,
+    caller: &A::Caller,
+    grant: &A::Grant,
+) -> Result<(Admission, JobClaim), Error> {
     let (peer, job, _) = host.bind(caller)?;
     let admission = host.authorize(caller, grant)?;
     let req = &admission.request;
@@ -123,8 +133,7 @@ pub fn translate<A: RunnerAuthority>(
         return Err(Error::Stale);
     }
     check_ceiling(&adapter)?;
-    // No projection-only reducer or durable reservation/settlement transaction yet.
-    Err(Error::Unsupported)
+    Ok((admission, claim))
 }
 
 #[cfg(test)]
@@ -138,9 +147,9 @@ mod tests {
         ));
         let d = descriptor(PermissionTier::Operator).unwrap();
         assert_eq!(d.operation().meta().surfaces.len(), 1);
-        assert_eq!(check_ceiling(&d), Err(Error::Unsupported));
+        assert_eq!(check_ceiling(&d), Ok(()));
         assert_eq!(d.child_name(), "private_translator");
-        assert_eq!(d.authority_reducer(), "reduce_to_read_only");
+        assert_eq!(d.authority_reducer(), "reduce_to_projection_only");
         assert_eq!(d.budget_hint(), "4k_tokens,0_tool_calls,30s");
     }
     #[test]
@@ -153,7 +162,10 @@ mod tests {
 }
 
 fn check_ceiling(adapter: &AgentToolAdapter) -> Result<(), Error> {
-    if adapter.authority_reducer() != "reduce_to_projection_only" {
+    if adapter.authority_reducer() != "reduce_to_projection_only"
+        || adapter.child_name() != "private_translator"
+        || adapter.budget_hint() != "4k_tokens,0_tool_calls,30s"
+    {
         return Err(Error::Unsupported);
     }
     Ok(())
@@ -161,3 +173,6 @@ fn check_ceiling(adapter: &AgentToolAdapter) -> Result<(), Error> {
 
 #[cfg(test)]
 mod store_test;
+
+pub mod journal;
+pub mod value;

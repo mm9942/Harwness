@@ -9,6 +9,7 @@ use std::{cell::Cell, rc::Rc};
 struct Peer;
 struct Permit;
 struct Fixture {
+    key: harw_secrets::SecretId,
     claim: JobClaim,
     peer: Principal,
     a: Admission,
@@ -112,6 +113,94 @@ fn fenced_entrypoint() {
             },
         )
         .unwrap();
+    let a = fixture_admission(claim.token.epoch);
+    let peer = a.principal.clone();
+    let mut host = Fixture {
+        key: harw_secrets::SecretId::new(),
+        peer,
+        a,
+        claim,
+        calls: Rc::new(Cell::new(0)),
+        fault: 0,
+    };
+    assert_eq!(
+        translate(&mut host, &store, &Peer, &Permit),
+        Err(Error::Unsupported)
+    );
+    let private = tempfile::tempdir().unwrap();
+    let wrapper = harw_secrets::LocalHpkeDekWrapper::new(
+        "fixture/operation",
+        1,
+        harw_secrets::CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
+    )
+    .unwrap();
+    let journal = journal::Journal::open(private.path(), &wrapper).unwrap();
+    let held = store.records().lock(id.as_str()).unwrap();
+    assert_eq!(
+        journal.record(
+            &mut host,
+            &store,
+            &Peer,
+            &Permit,
+            journal::Mutation::Reserve
+        ),
+        Err(Error::Busy)
+    );
+    held.release().unwrap();
+    assert_eq!(
+        journal.record(
+            &mut host,
+            &store,
+            &Peer,
+            &Permit,
+            journal::Mutation::Reserve
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        journal.record(
+            &mut host,
+            &store,
+            &Peer,
+            &Permit,
+            journal::Mutation::Reserve
+        ),
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        journal.record(
+            &mut host,
+            &store,
+            &Peer,
+            &Permit,
+            journal::Mutation::AckUnknown
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        journal.record(
+            &mut host,
+            &store,
+            &Peer,
+            &Permit,
+            journal::Mutation::Reserve
+        ),
+        Err(Error::Conflict)
+    );
+    host.claim.token.nonce.push('x');
+    assert_eq!(
+        translate(&mut host, &store, &Peer, &Permit),
+        Err(Error::Stale)
+    );
+    host.fault = 1;
+    assert_eq!(
+        translate(&mut host, &store, &Peer, &Permit),
+        Err(Error::Denied)
+    );
+}
+
+fn fixture_admission(epoch: u64) -> Admission {
     let peer = Principal {
         package: "fixture".into(),
         signing_lineage: [1; 32],
@@ -131,7 +220,7 @@ fn fenced_entrypoint() {
     };
     let request = StageRequest {
         job_ref: job,
-        claim_epoch: claim.token.epoch,
+        claim_epoch: epoch,
         piece_ref: PieceRef {
             source_revision: 1,
             edition_or_work: 7,
@@ -168,25 +257,94 @@ fn fenced_entrypoint() {
             micros: 5,
         },
     };
-    let mut host = Fixture {
-        peer,
-        a,
-        claim,
-        calls: Rc::new(Cell::new(0)),
-        fault: 0,
+    a
+}
+#[test]
+fn journal_fences_duplicates_and_ambiguous_delivery() {
+    use crate::journal::{Failure, Journal, Status};
+    use harw_secrets::{CryptoPolicy, LocalHpkeDekWrapper, SecretId};
+    let wrapper = LocalHpkeDekWrapper::new(
+        "tests/private-operation",
+        1,
+        CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![0xa5; 32].into_boxed_slice()),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let id = SecretId::new();
+    let a = fixture_admission(1);
+    let barrier = std::sync::Barrier::new(2);
+    let reserve = || {
+        let j = Journal::open(path, &wrapper).unwrap();
+        barrier.wait();
+        j.reserve(id, &a)
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(reserve);
+        let second = scope.spawn(reserve);
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.contains(&Err(Failure::Occupied)));
+    });
+    let j = Journal::open(path, &wrapper).unwrap();
+    let r = PieceReceipt {
+        job_ref: a.request.job_ref,
+        piece_ref: a.request.piece_ref,
+        operation_id: 1,
+        attempt_id: 1,
+        claim_epoch: 1,
+        dependency_digest: [1; 32],
+        execution_digest: [1; 32],
+        projection_digest: [1; 32],
+        result_digest: [2; 32],
+        usage: Some(4),
+        charge_state: Charge::Reported,
+        state: State::Committed,
     };
     assert_eq!(
-        translate(&mut host, &store, &Peer, &Permit),
-        Err(Error::Unsupported)
+        j.settle(id, &a, &r, 1, || Err(Failure::Invalid)),
+        Err(Failure::Invalid)
     );
-    host.claim.token.nonce.push('x');
-    assert_eq!(
-        translate(&mut host, &store, &Peer, &Permit),
-        Err(Error::Stale)
-    );
-    host.fault = 1;
-    assert_eq!(
-        translate(&mut host, &store, &Peer, &Permit),
-        Err(Error::Denied)
-    );
+    assert!(matches!(j.status(id, &a), Ok(Status::Reserved)));
+    let settle = || {
+        let other = Journal::open(path, &wrapper).unwrap();
+        barrier.wait();
+        other.settle(id, &a, &r, 1, || Ok(()))
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(settle);
+        let second = scope.spawn(settle);
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results.contains(&Err(Failure::Occupied)));
+    });
+    let j = Journal::open(path, &wrapper).unwrap();
+    assert!(matches!(
+        j.status(id, &a),
+        Ok(Status::Settled {
+            tokens: 4,
+            micros: 1,
+            ..
+        })
+    ));
+    let mut other = a.clone();
+    other.principal.installation += 1;
+    assert!(matches!(j.status(id, &other), Err(Failure::Invalid)));
+    let unknown = SecretId::new();
+    other.request.operation_id = 2;
+    other.request.budget_reservation.operation_id = 2;
+    j.reserve(unknown, &other).unwrap();
+    j.unknown(unknown, &other).unwrap();
+    assert_eq!(j.reserve(unknown, &other), Err(Failure::Occupied));
+    assert!(matches!(j.status(unknown, &other), Ok(Status::AckUnknown)));
+}
+impl journal::IndexedRunner for Fixture {
+    fn operation_key(
+        &mut self,
+        _: &Admission,
+        _: &JobClaim,
+    ) -> Result<harw_secrets::SecretId, Error> {
+        Ok(self.key)
+    }
 }

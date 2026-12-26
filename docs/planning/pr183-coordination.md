@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:26 UTC.
+**Updated:** 2026-12-26 21:31 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -38,3 +38,7 @@ This is the shared source-of-truth for parallel contributions, including indepen
 - Startup: `harw-agent-dsl/src/lower_v2.rs`, `harw-agent-dsl/tests/ir_v2.rs`, `harw-registry-defaults/src/config_agents.rs`, `docs/planning/tui-presentation-latency/{pty_fixture.py,startup_probe.py,test_startup_probe.py,startup-profile.md}`. Optimized local CLI reportedly built, three Python tests passed, paired measurements/Rust tests pending. No shared job/host wiring claimed.
 - SDK: `harw-app-adapter/harw-host/` and narrowly scoped registry/AgentTool/macro files (exact list pending). Current local host changes not yet integrated or fully tested. Existing published pin `6be16f98` with unchanged ARM64/Kotlin ABI from `2990f91f`.
 - External contributor's [base claim](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103352860) and [host/job follow-up](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103507007) are acknowledged in the [exact scope reply](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103678093). Do not edit their claimed runtime assembly/job wiring, CLI job-worker/recovery or verification paths without scope handoff and explicit coordination. The published branch does not claim their local work has merged. 
+
+## SDK host review source — 2026-12-26 21:31 UTC
+
+SDK branch commit `06bb1b4f64191df643f810953c6e4acef524d1e8` adds the no-tools projection-only authority profile and reducer, bounded value parser and encrypted operation reservation/receipt journal. Actual paths: `harw-app-adapter/harw-host/{Cargo.lock,Cargo.toml,README.md,src/{journal.rs,lib.rs,store_test.rs,value.rs}}`, `harw-core-bridge/src/agent_tool.rs`, `harw-macros/src/operation.rs`, `harw-macros/tests/compile_fail/08_unknown_authority_reducer.stderr`, `harw-registry-defaults/src/{authority.rs,profile.rs}`. All 12 paths are disjoint from the previous draft delta and the listed server claims. **Review source only; combined host/registry/macro build and tests pending.** Generic invocation of the host-only role/reducer is denied, and `translate` still returns Unsupported after preflight. There is no production job dispatch, provider execution, account-wide budget, authenticated stable operation index or app capability activation yet. The host nested lockfile changed substantially; dependency build/review remains open. Android preview ABI remains pinned to `2990f91f`/test revision `6be16f98`.
