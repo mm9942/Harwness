@@ -23,3 +23,33 @@ UniFFI is in-process. Manifest claims are untrusted. A host must authenticate se
 Intersect manifest, negotiated schema, host evidence, role, user choice and policy. Separate grants for observation, export, translation, context, chat, writes and delegation. Agent access only through existing reviewed typed tools and dispatcher with parent-chain limits and human approval for effects. Default deny. Local Harw and Onion each require their own admission. Remote requires verified node, audience, current NetworkPolicy Permit and isolated no-tools execution. No fallback.
 
 Preview → authorized TranslationAttemptV2 with ResolutionStamp, ModelRef, ProjectionPermit, explicit Memory RouteKey and approved recipient → validated ordered slot values → owner rechecks current revision, lease and selection before applying. Only app renders. No provider sees handles or control fields. Context export and candidate CAS separate. Never log content or credentials. Bound queue and receipts per instance. Uncertain remote completion requires owner reconciliation, never replay. Planned remote receipts include operation, payload commitment, authority epochs, usage and charge state. They cannot originate from the local preview.
+
+## TranslationJob purpose and staged delivery
+
+[Ready and Memory handoff](https://github.com/mm9942/HarwBrowse/blob/05ab9aa91b87b148a1ea7c8d024afbfd5e1aaae3/docs/coordination/ready-translation-handoff.md). The translation module is a typed host port and receipt validator. LocalPreview rejects TranslationJob and every operation except Preview. No worker or remote capability is enabled.
+
+1. Owner validates source rights and downstream destinations, freezes an approved structural piece list, edition, source language and target language. Browser input is a separately authorized chapter list, never a crawl. No automated Syosetu collection, protected fetch, DRM bypass or blanket private-use assumption. Reader uses imported permitted content. Layout pages and viewport changes never define durable piece identity.
+2. Resolve local opaque references against authenticated app, tenant, user, instance, series/work, edition, target, cutoff, policy and expiry. Never accept IDs as proof. Recheck on every transition. Stable projection permit reference resolves to the exact immutable ProjectionPermit and ResolutionStamp. Session-local references must be reminted on recovery. Missing capabilities disable the operation.
+3. [Job and JobState](https://github.com/mm9942/Harwness/blob/ed1c1b50b612fe62fea101429b3510fb17dbb168/harw-job-core/src/job.rs) own scheduling. Map host events to the smaller SDK view and authoritative sequence. [AgentToolAdapter](https://github.com/mm9942/Harwness/blob/ed1c1b50b612fe62fea101429b3510fb17dbb168/harw-core-bridge/src/agent_tool.rs) and [AgentToolSession](https://github.com/mm9942/Harwness/blob/ed1c1b50b612fe62fea101429b3510fb17dbb168/harwness-sdk/src/agent_tools.rs) are possible host integration points after role review. Only host-selected bounded functions Context → Terms → Translate → Relations → Verify may run. No arbitrary invocation or access to an entire library. Reuse existing macro registration, no public tool registry. Stable piece verification includes seam checks with authorized neighbors. Host alone commits after all stages, exact evidence, revisions and authorization checks. A checked receipt is shape validation only.
+4. Enforce concurrency and token, time and currency-normalized cost reservations per tenant, job, role, model and route via existing host budget services. Zero cost ceiling means free only. Reject unverifiable limits. Use bounded retries only after confirmed non-execution, respect Retry-After and total deadline. Unknown delivery freezes execution pending same-owner reconciliation. Pause closes admissions, cancel revokes permits and discards late effects. Resume needs fresh grants, budget and unchanged source checkpoint. Persist sequence, piece commitments and dedup identity before dispatch.
+5. Temporary encrypted checkpoints and drafts have per-job keys, expiry and cleanup on terminal state. Use only approved existing Harw/CryptGuard key lifecycle and authenticated storage after platform review. No new cryptography here. Keep optional finished sidecar and separately keyed curated Translation Memory under explicit retention. Only minimum approved names, aliases, temporal age, family ties, events, places, story dependencies and provenance through the current cutoff. Never general recall, unrelated agent access, wiki, generation, training or sharing. Corrections invalidate dependent pieces. Forget revokes first and deletes dependent material. External execution sees the approved plaintext. Only on-device execution is local.
+
+## Build and evidence
+
+From harw-app-adapter with Rust/Cargo 1.98.1:
+
+~~~sh
+cargo test --locked
+cargo run --locked --example local
+cd ffi
+cargo test --locked
+cargo build --locked
+cargo build --locked --features bindgen --bin generate
+target/debug/generate generate --library target/debug/libharw_app_adapter_ffi.so --language kotlin --out-dir generated --no-format
+~~~
+
+Local Rust API: one active immutable snapshot per source-bound instance, 64 unique nonzero slots, 4096 UTF-8 bytes per slot, 32 KiB total. Exact pending duplicate returns original status. Terminal IDs cannot be resubmitted. Observe instead. After 128 receipts close and create a new instance. Preview clones remain owner responsibility and must be discarded on invalidation. Drop or revoke invalidates cloned clients. Local opt-in assumes a trusted caller and prefiltered data. The UI must display the exact submitted values before review, close the host on mutation and never display untrusted markup as code.
+
+Kotlin namespace uniffi.harw_app_adapter. openLocalPreview(1u.toUShort(), Surface.READER, 7uL, 1uL, true) returns a nullable local object. Pass the same document and revision to start and review. observe is suspend, cancel and revoke are explicit. Bound inputs before FFI allocation. No Android package is trusted by this constructor. The separate Android build must package the matching ABI library, generated Kotlin, JNA and coroutine dependencies and verify checksums at startup. Use generated bindings only with matching native build.
+
+Verified on Linux x86_64: five Rust integration tests, one Rust UniFFI wrapper test, both synthetic example branches and Kotlin generation. No Kotlin compilation, Android ABI/device test, signed IPC, real credentials, transport, inference, persistence or job execution verified. Full-Version and Ready can keep their independent host adapters behind feature flags.
