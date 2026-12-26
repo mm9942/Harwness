@@ -169,7 +169,26 @@ impl<'a> Journal<'a> {
         }
         Ok(entry)
     }
+    // This marker is created once, never passed to update_locked_checked.
+    // A quarantined mutable row must not make a previous send replayable.
+    fn require_marker(&self, id: &str, a: &Admission) -> Result<(), Failure> {
+        let key = format!("used-{id}");
+        let marker = self.decode(&key, a, &self.rows.load(&key)?)?;
+        if marker.status != Status::Reserved {
+            return Err(Failure::Invalid);
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve(&self, id: &str, a: &Admission) -> Result<(), Failure> {
+        let marker = self.seal(
+            SecretId::new(),
+            &Entry {
+                key: format!("used-{id}"),
+                binding: Binding::new(a)?,
+                status: Status::Reserved,
+            },
+        )?;
         let row = self.seal(
             SecretId::new(),
             &Entry {
@@ -178,12 +197,13 @@ impl<'a> Journal<'a> {
                 status: Status::Reserved,
             },
         )?;
+        // A crash between writes consumes the key. Never infer permission to retry.
+        self.rows.create(&marker)?;
         Ok(self.rows.create(&row)?)
     }
     pub(super) fn status(&self, id: &str, a: &Admission) -> Result<Status, Failure> {
-        Ok(self
-            .decode(id, a, &self.rows.load(id)?)?
-            .status)
+        self.require_marker(id, a)?;
+        Ok(self.decode(id, a, &self.rows.load(id)?)?.status)
     }
     fn transition(
         &self,
@@ -192,6 +212,7 @@ impl<'a> Journal<'a> {
         next: Status,
         check: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        self.require_marker(id, a)?;
         self.rows.update_locked_checked(
             id,
             |row| {
@@ -299,10 +320,7 @@ impl Journal<'_> {
                 || !current.lease.as_ref().is_some_and(|l| {
                     l.holder == claim.lease.holder && l.matches_token(&claim.token)
                 })
-                || host
-                    .authorize(caller, grant)
-                    .map_err(|_| Failure::Invalid)?
-                    != a
+                || reauthorize(host, caller, grant, &a, &claim).is_err()
                 || host.now() >= a.request.deadline
                 || !current.admits_endpoint_attempt(
                     claim.job.attempts.checked_add(1).ok_or(Failure::Invalid)?,

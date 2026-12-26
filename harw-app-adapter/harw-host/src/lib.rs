@@ -77,6 +77,15 @@ fn descriptor(tier: PermissionTier) -> Result<(), Error> {
 /// Trusted host extension. Look up the exact binding in the authenticated
 /// runner context and private job index. Never deserialize a claim from IPC.
 pub trait RunnerAuthority: Authority {
+    /// Read from the authorized host job index, never from an app DTO.
+    /// Evidence only narrows an independently authorized claim.
+    fn plan_for_claim(
+        &mut self,
+        caller: &Self::Caller,
+        claim: &JobClaim,
+    ) -> Result<(harw_app_adapter::private_job::JobPlan, harw_app_adapter::private_job::Evidence), Error>;
+
+
     fn resolve_claim(
         &mut self,
         caller: &Self::Caller,
@@ -95,31 +104,68 @@ pub fn translate<A: RunnerAuthority>(
     Err(Error::Unsupported)
 }
 
+fn resolve<A: RunnerAuthority>(
+    host: &mut A,
+    caller: &A::Caller,
+    grant: &A::Grant,
+) -> Result<(Admission, RunnerId, JobClaim), Error> {
+    let (peer, job, limit) = host.bind(caller)?;
+    let admission = host.authorize(caller, grant)?;
+    let req = &admission.request;
+    if admission.principal != peer
+        || peer.package.trim().is_empty()
+        || peer.signing_lineage == [0; 32]
+        || [
+            peer.tenant, peer.workspace, peer.device, peer.installation, peer.profile,
+            peer.owner, peer.channel_epoch, admission.grant_epoch,
+        ].contains(&0)
+        || job.owner != peer.owner
+        || req.job_ref != job
+        || req.role != Role::Translate
+        || admission.projection == [0; 32]
+        || admission.ceiling.tokens == 0
+    {
+        return Err(Error::Denied);
+    }
+    if admission.ceiling.tokens > limit.tokens || admission.ceiling.micros > limit.micros {
+        return Err(Error::Busy);
+    }
+    let (tier, runner, claim) = host.resolve_claim(caller, &admission)?;
+    descriptor(tier)?;
+    let (plan, evidence) = host.plan_for_claim(caller, &claim)?;
+    plan.check_stage(req, job, claim.token.epoch, host.now(), evidence)?;
+    Ok((admission, runner, claim))
+}
+
+fn reauthorize<A: RunnerAuthority>(
+    host: &mut A,
+    caller: &A::Caller,
+    grant: &A::Grant,
+    expected: &Admission,
+    claim: &JobClaim,
+) -> Result<(), Error> {
+    let (fresh, runner, live) = resolve(host, caller, grant)?;
+    if &fresh != expected
+        || live.job.id != claim.job.id
+        || live.scope != claim.scope
+        || live.token != claim.token
+        || live.lease.holder != claim.lease.holder
+        || runner.as_str() != claim.lease.holder.as_str()
+        || !live.lease.matches_token(&live.token)
+    {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
 fn preflight<A: RunnerAuthority>(
     host: &mut A,
     store: &dyn JobRecordStore,
     caller: &A::Caller,
     grant: &A::Grant,
 ) -> Result<(Admission, JobClaim), Error> {
-    let (peer, job, _) = host.bind(caller)?;
-    let admission = host.authorize(caller, grant)?;
+    let (admission, runner, claim) = resolve(host, caller, grant)?;
     let req = &admission.request;
-    if admission.principal != peer
-        || job.owner != peer.owner
-        || req.job_ref != job
-        || req.role != Role::Translate
-        || req.operation_id == 0
-        || req.deadline <= host.now()
-        || req.budget_reservation.role != req.role
-        || req.budget_reservation.operation_id != req.operation_id
-        || req.permit_ref == 0
-        || admission.grant_epoch == 0
-        || admission.projection == [0; 32]
-    {
-        return Err(Error::Denied);
-    }
-    let (tier, runner, claim) = host.resolve_claim(caller, &admission)?;
-    descriptor(tier)?;
     let records = store
         .load_recovery_set(&runner)
         .map_err(|_| Error::Unknown)?;
@@ -140,11 +186,11 @@ fn preflight<A: RunnerAuthority>(
             claim.token.endpoint_commitment(),
             jiff::Timestamp::now(),
         )
-        || host.authorize(caller, grant)? != admission
         || req.deadline <= host.now()
     {
         return Err(Error::Stale);
     }
+    reauthorize(host, caller, grant, &admission, &claim)?;
     Ok((admission, claim))
 }
 

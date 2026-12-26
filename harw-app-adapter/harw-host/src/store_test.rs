@@ -51,6 +51,34 @@ impl Authority for Fixture {
     }
 }
 impl RunnerAuthority for Fixture {
+    fn plan_for_claim(
+        &mut self,
+        _: &Peer,
+        _: &JobClaim,
+    ) -> Result<(JobPlan, Evidence), Error> {
+        let plan = JobPlan {
+            owner: 1,
+            purpose: Purpose::TranslationOnly,
+            manifest_digest: [1; 32],
+            ordered_piece_refs: vec![fixture_admission(1).request.piece_ref],
+            graph_revision: 1,
+            role_resolutions: [(Role::Translate, [1; 32])].into(),
+            limits: [1; 32],
+            permissions: Access::VerifiedImport,
+            retention: Retention {
+                curated: false,
+                sidecar: false,
+            },
+            expires_at: 100,
+        };
+        Ok((plan, Evidence {
+            host_jobs: true,
+            encrypted_store: true,
+            key_lifecycle: self.fault != 3,
+            approved: true,
+        }))
+    }
+
     fn resolve_claim(
         &mut self,
         _: &Peer,
@@ -134,6 +162,21 @@ fn fenced_entrypoint() {
     )
     .unwrap();
     let journal = journal::Journal::open(private.path(), &wrapper).unwrap();
+    host.fault = 3;
+    assert_eq!(
+        journal.record(&mut host, &store, &Peer, &Permit, journal::Mutation::Reserve),
+        Err(Error::Unsupported)
+    );
+    host.fault = 0;
+    host.a.request.budget_reservation.resolution = [2; 32];
+    assert_eq!(translate(&mut host, &store, &Peer, &Permit), Err(Error::Denied));
+    host.a.request.budget_reservation.resolution = [1; 32];
+    host.a.request.budget_reservation.capacity[4] = 0;
+    assert_eq!(translate(&mut host, &store, &Peer, &Permit), Err(Error::Busy));
+    host.a.request.budget_reservation.capacity[4] = 1;
+    host.a.request.piece_ref.source_revision += 1;
+    assert_eq!(translate(&mut host, &store, &Peer, &Permit), Err(Error::Stale));
+    host.a.request.piece_ref.source_revision -= 1;
     let held = store.records().lock(id.as_str()).unwrap();
     assert_eq!(
         journal.record(
@@ -342,5 +385,15 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     j.unknown(unknown, &other).unwrap();
     assert_eq!(j.reserve(unknown, &other), Err(Failure::Occupied));
     assert!(matches!(j.status(unknown, &other), Ok(Status::AckUnknown)));
+
+    // Exercise the real store's quarantine path against a disposable fixture.
+    let mutable = path.join("records").join(format!("{unknown}.json"));
+    std::fs::write(&mutable, b"{").unwrap();
+    assert_eq!(j.unknown(unknown, &other), Err(Failure::Uncertain));
+    assert!(!mutable.exists());
+    drop(j);
+    let reopened = Journal::open(path, &wrapper).unwrap();
+    assert_eq!(reopened.reserve(unknown, &other), Err(Failure::Occupied));
+    assert!(matches!(reopened.status(unknown, &other), Err(Failure::Uncertain)));
 }
 
