@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.size
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,12 +18,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -481,6 +483,18 @@ internal fun PersonalUiaScreen(
             if (presentation != null) AssistantModeBadge(AssistantMode.Persistent)
             slots?.Header()
         }
+        if (presentation != null && selected != null && workOwner != null && source != null) {
+            PersonalUiaPrimaryModel(
+                selected, workOwner, refreshPending = { conversation.historyRead?.afterReply == false },
+                currentVisit = {
+                    lifecycle.currentState == Lifecycle.State.RESUMED && selection.access === selected && workUnlocked() &&
+                        connection.personalUiaActivityCurrent(source, workOwner) &&
+                        connection.personalUiaSelections.value.selected?.reference === workOwner.reference &&
+                        selected.presentation()?.displayName == presentation.displayName
+                },
+                modifier = Modifier.padding(horizontal = pageInset, vertical = 2.dp),
+            )
+        }
         if (presentation != null && selected != null && workOwner != null) {
             val manager = projectModel?.takeIf { instance != null && it.supported(projectVisit) }
             PersonalUiaProjectsBar(
@@ -513,7 +527,7 @@ internal fun PersonalUiaScreen(
             )
         }
         Column(
-            Modifier.weight(1f).verticalScroll(scroll).padding(16.dp),
+            Modifier.weight(1f).verticalScroll(scroll).padding(horizontal = pageInset, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ServerVisibilityNote()
@@ -1882,9 +1896,8 @@ private fun PersonalUiaWritingArea(
     fun reopen() = requestPersonalUiaHistory(
         connection, lifecycle, state, onProtectHistory, older = false, interactive = true,
     )
-    HorizontalDivider()
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         PersonalUiaFollowUps(connection, source, lifecycle, state, writing, permit, outstanding, onProtectHistory, ::reopen)
@@ -1989,38 +2002,62 @@ private fun PersonalUiaFollowUps(
         if (field != null) field.draft = text else conversation.followUpDraft = text
         return true
     }
-    AssistantStoppedNotice(
-        followUps.stoppedText, canUse,
-        onUse = { if (use(it)) followUps.closeStopped() },
-        onClose = followUps::closeStopped,
+    PersonalUiaFollowUpTray(
+        notice = followUps.stoppedText?.let { stopped -> {
+            AssistantStoppedNotice(
+                stopped, canUse,
+                onUse = { if (use(it)) followUps.closeStopped() },
+                onClose = followUps::closeStopped,
+            )
+        } },
+        queue = {
+            AssistantFollowUpList(
+                items = followUps.items,
+                reasons = followUps.reasons,
+                edit = conversation.edit,
+                onEdit = { conversation.edit = it },
+                accepts = followUps.accepts,
+                onSave = followUps::edit,
+                onRemove = { id -> state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(id) } },
+                onResume = {
+                    state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.resume() }
+                    // Sending needs the newest page, opened for writing.
+                    if (outstanding == null && (writing == PersonalUiaWriting.Hidden || writing == PersonalUiaWriting.Reading ||
+                            writing == PersonalUiaWriting.Older)
+                    ) onOpenWriting()
+                },
+                onUseAsNew = { item ->
+                    if (use(item.text)) state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(item.id) }
+                },
+                canUseAsNew = canUse,
+                onCheck = {
+                    if (outstanding != null) {
+                        checkPersonalUiaReceipt(connection, source, lifecycle, state, outstanding, onProtectHistory)
+                    }
+                },
+                canCheck = outstanding?.handle?.let { it.isRecoverable() && it.thread() == null } == true && state.conversationIdle(),
+                note = R.string.assistant_follow_up_ram_only.takeUnless { followUps.durable },
+            )
+        },
     )
-    AssistantFollowUpList(
-        items = followUps.items,
-        reasons = followUps.reasons,
-        edit = conversation.edit,
-        onEdit = { conversation.edit = it },
-        accepts = followUps.accepts,
-        onSave = followUps::edit,
-        onRemove = { id -> state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(id) } },
-        onResume = {
-            state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.resume() }
-            // Sending needs the newest page, opened for writing.
-            if (outstanding == null && (writing == PersonalUiaWriting.Hidden || writing == PersonalUiaWriting.Reading ||
-                    writing == PersonalUiaWriting.Older)
-            ) onOpenWriting()
-        },
-        onUseAsNew = { item ->
-            if (use(item.text)) state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(item.id) }
-        },
-        canUseAsNew = canUse,
-        onCheck = {
-            if (outstanding != null) {
-                checkPersonalUiaReceipt(connection, source, lifecycle, state, outstanding, onProtectHistory)
+}
+
+/** The notice and queue scroll independently while leaving room for the editor. */
+@Composable
+internal fun PersonalUiaFollowUpTray(
+    notice: (@Composable () -> Unit)?,
+    queue: @Composable () -> Unit,
+) {
+    val editorReserve = 200.dp * LocalConfiguration.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val trayHeight = minOf(chatTrayHeight(maxHeight), (maxHeight - editorReserve).coerceAtLeast(0.dp))
+        Column(Modifier.fillMaxWidth().heightIn(max = trayHeight)) {
+            if (notice != null) {
+                Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { notice() }
             }
-        },
-        canCheck = outstanding?.handle?.let { it.isRecoverable() && it.thread() == null } == true && state.conversationIdle(),
-        note = R.string.assistant_follow_up_ram_only.takeUnless { followUps.durable },
-    )
+            Box(Modifier.weight(1f, fill = false)) { queue() }
+        }
+    }
 }
 
 private fun requestPersonalUiaHistory(
@@ -2130,66 +2167,61 @@ private fun PersonalUiaHistory(
         }
     }
     for (message in shown.rows) {
-        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val label = when (message.role) {
-                    MobilePersonalUiaMessageRole.USER -> stringResource(R.string.personal_uia_history_you)
-                    MobilePersonalUiaMessageRole.ASSISTANT -> name
+        val user = message.role == MobilePersonalUiaMessageRole.USER
+        val label = if (user) stringResource(R.string.personal_uia_history_you) else name
+        ChatTurn(user, label) {
+            message.recordedAt?.let {
+                Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+            }
+            message.tools?.let { used ->
+                Text(personalUiaUsedTools(used), style = MaterialTheme.typography.labelSmall)
+            }
+            if (message.linkedAlert) {
+                Text(stringResource(R.string.uia_alert_linked), style = MaterialTheme.typography.labelLarge)
+            }
+            if (message.assistantInitiated) {
+                Text(stringResource(R.string.personal_uia_history_outreach), style = MaterialTheme.typography.labelSmall)
+            }
+            val section = message.section
+            val notice = if (message.failed) R.string.personal_uia_history_part_failed else message.notice
+            if (notice != null) {
+                Text(
+                    stringResource(notice),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            PersonalUiaMessageText(message.role, message.text)
+            if (!shown.expired && message.noteSelector() != null) {
+                TextButton(enabled = enabled && canSuggest, onClick = { onSuggest(message) }) {
+                    Text(stringResource(R.string.owner_note_from_turn))
                 }
-                Text(label, style = MaterialTheme.typography.labelLarge)
-                message.recordedAt?.let {
-                    Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+            }
+            if (section.number > 1) {
+                OutlinedButton(enabled = enabled, onClick = { onReopen(message, section) }) {
+                    Text(stringResource(R.string.personal_uia_history_reopen_part))
                 }
-                message.tools?.let { used ->
-                    Text(personalUiaUsedTools(used), style = MaterialTheme.typography.labelSmall)
+            } else if (section.message.hasNextPart()) {
+                OutlinedButton(enabled = enabled, onClick = { onPart(message, section) }) {
+                    Text(stringResource(R.string.personal_uia_history_read_more))
                 }
-                if (message.linkedAlert) {
-                    Text(stringResource(R.string.uia_alert_linked), style = MaterialTheme.typography.labelLarge)
+            } else if (notice != null) {
+                Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
+            }
+            if (message.expired) {
+                OutlinedButton(enabled = enabled, onClick = { onRead(false, shown.interactive) }) {
+                    Text(stringResource(R.string.personal_uia_history_recent))
                 }
-                if (message.assistantInitiated) {
-                    Text(stringResource(R.string.personal_uia_history_outreach), style = MaterialTheme.typography.labelSmall)
-                }
-                val section = message.section
-                val notice = if (message.failed) R.string.personal_uia_history_part_failed else message.notice
-                if (notice != null) {
-                    Text(
-                        stringResource(notice),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                PersonalUiaMessageText(message.role, message.text)
-                if (!shown.expired && message.noteSelector() != null) {
-                    TextButton(enabled = enabled && canSuggest, onClick = { onSuggest(message) }) {
-                        Text(stringResource(R.string.owner_note_from_turn))
-                    }
-                }
-                if (section.number > 1) {
-                    OutlinedButton(enabled = enabled, onClick = { onReopen(message, section) }) {
-                        Text(stringResource(R.string.personal_uia_history_reopen_part))
-                    }
-                } else if (section.message.hasNextPart()) {
-                    OutlinedButton(enabled = enabled, onClick = { onPart(message, section) }) {
-                        Text(stringResource(R.string.personal_uia_history_read_more))
-                    }
-                } else if (notice != null) {
-                    Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
-                }
-                if (message.expired) {
-                    OutlinedButton(enabled = enabled, onClick = { onRead(false, shown.interactive) }) {
-                        Text(stringResource(R.string.personal_uia_history_recent))
-                    }
-                }
-                if (!shown.expired) slots?.Message(message)
-                if (shown.opened === message) {
-                    PersonalUiaPartDialog(
-                        role = label,
-                        row = message,
-                        loading = shown.pending != null,
-                        onMore = { onPart(message, section) },
-                        onClose = shown::close,
-                    )
-                }
+            }
+            if (!shown.expired) slots?.Message(message)
+            if (shown.opened === message) {
+                PersonalUiaPartDialog(
+                    role = label,
+                    row = message,
+                    loading = shown.pending != null,
+                    onMore = { onPart(message, section) },
+                    onClose = shown::close,
+                )
             }
         }
     }

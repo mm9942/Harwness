@@ -317,8 +317,10 @@ Nimm dafür einen Testordner, in dem du ändern darfst.
    erneut verbinden**.
    Danach siehst du: denselben Stand wie vorher. Getipptes geht nicht doppelt
    hinaus.
-3. Beende alle Tabs mit dem **x** und **Dieses Terminal beenden**.
-   Danach siehst du: Alle sind weg.
+3. Halte einen inaktiven Tab gedrückt. Das Menü nennt genau diesen Tab.
+   Schließe das Menü wieder. Der vorher aktive Tab ist weiterhin ausgewählt.
+4. Halte zum Schluss jeden Testtab gedrückt. Wähle **Terminal beenden** und
+   bestätige mit **Dieses Terminal beenden**. Prüfe, dass die Tabs verschwinden.
 
 Steht dort „Das Ende ist nicht bestätigt. Die Sitzung läuft möglicherweise
 noch.“, dann schließt **Nur Ansicht schließen** nur den Tab. Sieh später nach,
@@ -426,6 +428,40 @@ Das ist so gewollt.
    markiert. Du kannst nur lesen.
 5. Tippe dort auf **Ausschalten und Kopie löschen**.
    Danach siehst du: Die Kopie ist weg.
+
+## 19 Modellwahl und Gedächtnis der persönlichen UIA
+
+Benutze ein Testprofil mit erfundenen Nachrichten. Ein externer Anbieter
+kann die freigegebenen Auszüge sehen. In Arbeitschats auf dem Server kann
+Harw nur die Person feststellen, die den Chat eröffnet hat. Andere Personen
+können dort ebenfalls geschrieben haben.
+
+1. Wähle im privaten Chat der UIA ein Modell. Schließe den Chat, öffne ihn
+   wieder und prüfe den Modellnamen. Ein gespeichertes API-Modell kann
+   noch auf deine Freigabe für diesen Raum warten. Prüfe das angezeigte
+   Ziel. Du solltest den Modellnamen dazu kein zweites Mal eingeben müssen.
+2. Schreib im lokalen Testchat „Ich bevorzuge grünen Tee. Ich mag Schach.“ und auf dem
+   Server „Ich spreche Spanisch.“ Verwende in einem Projekt und in einem
+   Chat ohne Gedächtnis jeweils eine andere Vorliebe.
+3. Öffne unter **Lokal** bei der entsperrten UIA **Gedächtnis → Gedächtnis
+   anreichern**. Prüfe Modell und Auszüge. Nur freigegebene lokale Chats
+   kommen infrage, auch aus dem Archiv. Wähle einen Auszug ab und brich
+   vor dem Senden ab. Die gespeicherten Einträge müssen gleich bleiben.
+4. Starte die Prüfung erneut. Bestätige das Ziel nur, wenn du die
+   markierten Auszüge dorthin schicken möchtest. Nach der Prüfung wählst
+   du selbst aus, welche Vorschläge du mit **Auswahl speichern** übernimmst.
+5. Öffne unter **Cloud** bei der UIA **Gedächtnis und Quellen**. Wähle
+   **Gedächtnis anreichern**. Prüfe Server, privaten Speicherbereich,
+   Anbieter und Modell. Nach deiner Bestätigung zeigt **Fortschritt
+   abrufen** den Stand desselben Laufs. Mit **Vorschläge prüfen** entscheidest
+   du über die Einträge. Auch bei automatischem Lernen wartet diese Auswahl
+   auf deine Entscheidung.
+
+Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
+kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem
+Server ohne nachweisbare Lernfreigabe bleiben außen vor. Prüfe in beiden
+Ansichten, dass weder Projekttexte noch ausgeschlossene Nachrichten oder
+Texte von der jeweils anderen Seite in den Vorschlägen auftauchen.
 
 ## Ältere Prüfungen
 

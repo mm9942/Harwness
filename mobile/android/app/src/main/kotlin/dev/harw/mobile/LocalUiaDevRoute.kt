@@ -11,40 +11,50 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.layout.Box
-import androidx.compose.material3.Surface
-import androidx.compose.ui.Alignment
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -52,25 +62,26 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.CancellationException
 
 internal object LocalUiaDevCapability {
     private val lib by lazy { System.loadLibrary("harw_mobile_ffi") }
@@ -957,7 +968,8 @@ internal fun LocalUiaDevScreen(
     authorizingWorkApproval: Boolean = false,
     onRespondWork: (LocalUiaWorkLink, String, Long, ChatApprovalResponse, () -> Boolean) -> Unit,
     /** Memory and notes, shown only in the open room of a UIA. */
-    roomExtras: @Composable (LocalUiaRoomExtras) -> Unit = {},
+    roomExtras: @Composable (LocalUiaRoomExtras, PrivateRoomTools) -> Unit =
+        { _, tools -> PrivateRoomToolbar(tools) },
 ) {
     val context = LocalContext.current
     val uia = session.uia
@@ -998,15 +1010,17 @@ internal fun LocalUiaDevScreen(
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var setupVersion by remember(work) { mutableIntStateOf(0) }
+    // Capture the exact version that produced this toolbar's callbacks.
+    val roomModelRevision = localUiaModelRevision.collectAsState().value
     var choosingUiaModel by remember(work) { mutableStateOf(false) }
     val refused = (openRoom?.work as? UiaRoomWork.Failed)?.issue?.takeIf {
         it == UiaRoomRetryable.ModelChoice || it == UiaRoomRetryable.UiaMissing
     }
-    val setup by produceState<LocalUiaRoomSetup?>(
-        null, uia, unlock, setupVersion, openRoom?.snapshot?.revision, refused, lifecycle,
-    ) {
-        if (uia == null || unlock == null) return@produceState
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { value = readLocalUiaRoomSetup(context, uia) }
+    val setup by key(uia, unlock, roomModelRevision) {
+        produceState<LocalUiaRoomSetup?>(null, setupVersion, openRoom?.snapshot?.revision, refused, lifecycle) {
+            if (uia == null || unlock == null) return@produceState
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { value = readLocalUiaRoomSetup(context, uia) }
+        }
     }
     if (refused == UiaRoomRetryable.ModelChoice) LaunchedEffect(roomState) { choosingUiaModel = true }
     val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
@@ -1134,38 +1148,35 @@ internal fun LocalUiaDevScreen(
     BackHandler { onBack() }
     val activity = context.findVaultActivity()
     AutoVaultBiometric(session, view, activity)
+    var libraryOpen by remember(view, startInLibrary) { mutableStateOf(startInLibrary) }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    stringResource(if (uia == null) R.string.local_uia_room_local_only else R.string.local_uia_room_private),
-                    Modifier.weight(1f, fill = false).padding(vertical = 14.dp),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                AssistantModeBadge(AssistantMode.PrivateLocal)
-            }
+        // A private name is shown only while this room is unlocked and actually on screen.
+        val title = when {
+            openRoom != null && !libraryOpen -> answerer?.name ?: stringResource(R.string.local_uia_room_assistant)
+            uia == null -> stringResource(R.string.local_uia_room_local_only)
+            else -> stringResource(R.string.local_uia_room_private)
         }
+        HarwHeader(title, onBack = onBack) { AssistantModeBadge(AssistantMode.PrivateLocal) }
         when (val showing = view) {
             DevUiaView.Authorized -> Unit
-            DevUiaView.Opening -> Text(stringResource(R.string.local_uia_room_checking), Modifier.padding(16.dp))
+            DevUiaView.Opening -> Text(stringResource(R.string.local_uia_room_checking), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
             is DevUiaView.Parked -> {
-                Text(stringResource(R.string.private_assistant_parked_pending), Modifier.padding(16.dp))
+                Text(stringResource(R.string.private_assistant_parked_pending), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
                 if (showing.stopExact != null) {
                     TextButton(
                         onClick = { session.stopParked(showing) },
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = pageInset),
                     ) { Text(stringResource(R.string.private_assistant_attempt_stop)) }
                 }
             }
             DevUiaView.ParkedCheckUnavailable -> {
-                Text(stringResource(R.string.private_assistant_parked_check_unavailable), Modifier.padding(16.dp))
-                TextButton(onClick = session::retryParkedCheck, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Text(stringResource(R.string.private_assistant_parked_check_unavailable), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                TextButton(onClick = session::retryParkedCheck, modifier = Modifier.padding(horizontal = pageInset)) {
                     Text(stringResource(R.string.private_assistant_parked_check_again))
                 }
             }
             is DevUiaView.Stop -> {
-                Text(showing.text, Modifier.padding(16.dp))
+                Text(showing.text, Modifier.padding(horizontal = pageInset, vertical = 16.dp))
                 showing.diagnostic?.let { stage ->
                     var copyFailed by remember(session, showing) { mutableStateOf(false) }
                     TextButton(
@@ -1178,18 +1189,18 @@ internal fun LocalUiaDevScreen(
                                 true
                             }.getOrDefault(false)
                         },
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = pageInset),
                     ) { Text(stringResource(R.string.local_pin_copy_diagnostic)) }
                     if (copyFailed) Text(
                         stringResource(R.string.local_pin_copy_diagnostic_failed),
-                        Modifier.padding(horizontal = 16.dp),
+                        Modifier.padding(horizontal = pageInset),
                     )
                 }
                 if (showing.restartableScope != null) {
                     var confirmRestart by remember(session, showing) { mutableStateOf(false) }
                     OutlinedButton(
                         onClick = { confirmRestart = true },
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = pageInset),
                     ) { Text(stringResource(R.string.local_pin_restart)) }
                     if (confirmRestart) AlertDialog(
                         onDismissRequest = { confirmRestart = false },
@@ -1208,11 +1219,11 @@ internal fun LocalUiaDevScreen(
                 }
             }
             DevUiaView.OfferBiometric -> {
-                Text(stringResource(R.string.local_uia_room_biometric_offer), Modifier.padding(16.dp))
-                Button(onClick = { session.chooseBiometric(true) }, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Text(stringResource(R.string.local_uia_room_biometric_offer), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                Button(onClick = { session.chooseBiometric(true) }, modifier = Modifier.padding(horizontal = pageInset)) {
                     Text(stringResource(R.string.local_uia_room_biometric_offer_accept))
                 }
-                TextButton(onClick = { session.chooseBiometric(false) }, modifier = Modifier.padding(horizontal = 16.dp)) {
+                TextButton(onClick = { session.chooseBiometric(false) }, modifier = Modifier.padding(horizontal = pageInset)) {
                     Text(stringResource(R.string.local_uia_room_biometric_offer_decline))
                 }
             }
@@ -1222,8 +1233,8 @@ internal fun LocalUiaDevScreen(
                         showing.recovering -> R.string.local_uia_room_gate_resume
                         showing.new -> R.string.local_uia_room_gate_new
                         else -> R.string.local_uia_room_gate_locked
-                    }), Modifier.padding(16.dp))
-                    Button(onClick = session::prompt, modifier = Modifier.padding(horizontal = 16.dp)) {
+                    }), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                    Button(onClick = session::prompt, modifier = Modifier.padding(horizontal = pageInset)) {
                         Text(stringResource(when {
                             showing.recovering -> R.string.local_uia_room_gate_resume_action
                             showing.new -> R.string.local_uia_room_gate_new_action
@@ -1235,15 +1246,63 @@ internal fun LocalUiaDevScreen(
                 }
             }
             is DevUiaView.Ready -> {
-                var libraryOpen by remember(showing, startInLibrary) { mutableStateOf(startInLibrary) }
-                // Keep the explicit local model while navigating to the
-                // Library and back, but never persist private room selection
-                // in Android saved state or across a retired lease.
-                var chosenModel by remember(showing.chat, lease) { mutableStateOf<uniffi.harw_mobile_ffi.LocalModel?>(null) }
+                // The anonymous room remembers only an opaque local ID for this vault profile.
+                // Recheck the installed catalog after each unlock before allowing a send.
+                val anonymousPreference = remember(session.profile) { AnonymousRoomModelPreference(context, session.profile) }
+                val modelEpoch = remember(showing.chat, lease) { LocalUiaVaultReset.epoch(context, session.profile.key) }
+                var chosenModel by remember(showing.chat, lease, roomModelRevision) {
+                    mutableStateOf<Result<Pair<String?, uniffi.harw_mobile_ffi.LocalModel?>>?>(null)
+                }
+                var modelSaveFailed by remember(showing.chat, lease) { mutableStateOf(false) }
+                var modelSaving by remember(showing.chat, lease) { mutableStateOf(false) }
+                LaunchedEffect(showing.chat, lease, roomModelRevision, uia, lifecycle) {
+                    if (uia != null) return@LaunchedEffect
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                        chosenModel = null
+                        chosenModel = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val app = context.applicationContext
+                                val id = anonymousPreference.read()
+                                // Keep following the active local model when there is no explicit selection.
+                                val effective = id ?: uniffi.harw_mobile_ffi.activeLocalModel(app.filesDir.path)
+                                val model = effective?.let { selected ->
+                                    val dir = ModelStore(app).modelsDir()
+                                    uniffi.harw_mobile_ffi.configureLocalModelsDir(app.filesDir.path, dir.path)
+                                    uniffi.harw_mobile_ffi.localModels(dir.path).singleOrNull {
+                                        it.id == selected && it.state == uniffi.harw_mobile_ffi.ModelFileState.COMPLETE
+                                    }
+                                }
+                                id to model
+                            }
+                        }
+                    }
+                }
                 var choosingModel by remember(showing.chat, lease) { mutableStateOf(false) }
+                fun chooseAnonymousModel(id: String?) {
+                    if (modelSaving || !ownerStillCurrent() || !session.allowsLocalAction()) return
+                    modelSaving = true
+                    modelSaveFailed = false
+                    scope.launch {
+                        try {
+                            if (!ownerStillCurrent() || !session.allowsLocalAction()) return@launch
+                            withContext(Dispatchers.IO) {
+                                anonymousPreference.write(id, modelEpoch)
+                                notifyRoomModelChange()
+                            }
+                            chosenModel = null
+                            choosingModel = false
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            modelSaveFailed = true
+                        } finally {
+                            modelSaving = false
+                        }
+                    }
+                }
                 val followUps by showing.chat.followUps.collectAsState()
                 var followUpEdit by remember(showing.chat) { mutableStateOf<AssistantFollowUpEdit?>(null) }
-                showing.biometricNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+                showing.biometricNotice?.let { Text(it, Modifier.padding(horizontal = pageInset)) }
                 if (libraryOpen) {
                     // Only explicit Library navigation obtains its port. Opening
                     // the Assistant or searching ordinary sessions never does.
@@ -1312,7 +1371,7 @@ internal fun LocalUiaDevScreen(
                                 if (library == null) R.string.local_uia_room_library_checking
                                 else R.string.local_uia_room_library_unavailable,
                             ),
-                            Modifier.padding(16.dp),
+                            Modifier.padding(horizontal = pageInset, vertical = 16.dp),
                         )
                         TextButton(onClick = closeLibrary) { Text(stringResource(R.string.common_back)) }
                     }
@@ -1320,14 +1379,22 @@ internal fun LocalUiaDevScreen(
                 }
                 // The same checks for a message sent by hand and for the next one of the queue.
                 fun submitRoom(request: UiaRoomSend, followUp: String? = null): Boolean {
-                    val current = ownerStillCurrent() && session.allowsLocalAction() &&
+                    val current = roomModelRevision == localUiaModelRevision.value &&
+                        ownerStillCurrent() && session.allowsLocalAction() &&
                         (request.image == null || imageDraft.value === request.image)
                     val model = setup?.model
                     val choice = (model as? LocalUiaModelState.Chosen)?.choice
                     val photo = request.image?.selection
                     return when {
                         !current -> false
-                        uia == null -> showing.chat.submit(request, activity, session.profile, chosenModel?.id, followUp)
+                        uia == null -> {
+                            val picked = chosenModel?.getOrNull()
+                            if (modelSaving || chosenModel == null) false
+                            else if (picked?.second == null) {
+                                choosingModel = true
+                                false
+                            } else showing.chat.submit(request, activity, session.profile, picked.first, followUp)
+                        }
                         setup?.missing == true -> {
                             setupVersion += 1
                             false
@@ -1346,40 +1413,50 @@ internal fun LocalUiaDevScreen(
                             .also { if (it && followUp == null) photoAgain = false }
                     }
                 }
-                LaunchedEffect(showing.chat, roomState, followUps, setup, followUpEdit) {
+                LaunchedEffect(showing.chat, roomState, followUps, setup, followUpEdit, chosenModel, modelSaving) {
                     // A model that is still being read is no reason to pause.
-                    val reading = uia != null && (setup?.model ?: LocalUiaModelState.Loading) === LocalUiaModelState.Loading
+                    val reading = if (uia == null) chosenModel == null || modelSaving
+                    else (setup?.model ?: LocalUiaModelState.Loading) === LocalUiaModelState.Loading
                     if (followUpEdit != null || reading) return@LaunchedEffect
                     val (id, request) = showing.chat.nextFollowUp() ?: return@LaunchedEffect
                     if (!submitRoom(request, id)) showing.chat.pauseFollowUps()
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { libraryOpen = true }) { Text(stringResource(R.string.local_uia_room_library)) }
-                    TextButton(
-                        enabled = (roomState as? UiaRoomState.Open)?.permitsSend == true,
-                        onClick = { if (uia == null) choosingModel = true else choosingUiaModel = true },
-                    ) {
-                        Text(
-                            if (uia == null) chosenModel?.label ?: stringResource(R.string.local_uia_room_choose_model)
-                            else localUiaRoomModelLabel(setup?.model ?: LocalUiaModelState.Loading),
-                        )
-                    }
-                }
+                val roomTools = PrivateRoomTools(
+                    model = when {
+                        uia != null -> localUiaRoomModelLabel(setup?.model ?: LocalUiaModelState.Loading)
+                        chosenModel == null || modelSaving -> stringResource(R.string.local_uia_room_models_loading)
+                        else -> chosenModel?.getOrNull()?.second?.label ?: stringResource(R.string.local_uia_room_choose_model)
+                    },
+                    modelEnabled = openRoom?.permitsSend == true && !modelSaving,
+                    onModel = { if (uia == null) choosingModel = true else choosingUiaModel = true },
+                    onLibrary = { libraryOpen = true },
+                    workOpen = workAreaOpen,
+                    onWork = if (uia == null) null else ({ workAreaOpen = !workAreaOpen }),
+                )
+                if (uia == null || openRoom == null || book == null) PrivateRoomToolbar(roomTools)
                 if (uia != null) {
                     if (setup?.missing == true) {
-                        Text(stringResource(R.string.local_uia_room_missing_notice), Modifier.padding(horizontal = 16.dp))
+                        Text(stringResource(R.string.local_uia_room_missing_notice), Modifier.padding(horizontal = pageInset))
                     }
                     if (photoAgain && imageDraft.value == null) {
-                        Text(stringResource(R.string.local_uia_room_photo_again), Modifier.padding(horizontal = 16.dp))
+                        Text(stringResource(R.string.local_uia_room_photo_again), Modifier.padding(horizontal = pageInset))
                     }
                     val bookPort = book
                     if (openRoom != null && bookPort != null) {
                         // Reminders are reconciled here, so this stays composed while
                         // the room is open, also across conversation parts.
-                        val extras = remember(openRoom.snapshot, bookPort) {
-                            LocalUiaRoomExtras(session.profile.key, uia, openRoom.snapshot.pairs, bookPort)
+                        val generation = workHostState?.generation
+                        val extras = remember(openRoom.snapshot, bookPort, generation, workConnection, setupVersion) {
+                            val snapshot = openRoom.snapshot
+                            val review = if (generation == null || workConnection == null || room == null) null
+                            else LocalMemorySource(room, snapshot, workConnection, generation, uia.id) {
+                                val current = room.states.value as? UiaRoomState.Open
+                                current != null && current.snapshot === snapshot && current.permitsSend &&
+                                    (session.view.value as? DevUiaView.Ready)?.chat === room && mayUseWork(generation)
+                            }
+                            LocalUiaRoomExtras(session.profile.key, uia, snapshot.pairs, bookPort, review)
                         }
-                        Box(Modifier.fillMaxWidth().heightIn(max = 320.dp)) { roomExtras(extras) }
+                        Box(Modifier.fillMaxWidth().heightIn(max = 320.dp)) { roomExtras(extras, roomTools) }
                     }
                     if (choosingUiaModel && openRoom != null) {
                         val closeChoice = {
@@ -1453,7 +1530,7 @@ internal fun LocalUiaDevScreen(
                     }
                     val installed = catalog?.getOrNull().orEmpty()
                     AlertDialog(
-                        onDismissRequest = { choosingModel = false },
+                        onDismissRequest = { if (!modelSaving) choosingModel = false },
                         title = { Text(stringResource(R.string.local_uia_room_local_model_title)) },
                         text = {
                             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
@@ -1462,11 +1539,15 @@ internal fun LocalUiaDevScreen(
                                     catalog?.isFailure == true -> Text(stringResource(R.string.local_uia_room_models_failed))
                                     installed.isEmpty() -> Text(stringResource(R.string.local_uia_room_models_empty))
                                 }
-                                TextButton(onClick = { chosenModel = null; choosingModel = false }) {
+                                if (modelSaveFailed) Text(stringResource(R.string.local_uia_room_model_save_failed), color = MaterialTheme.colorScheme.error)
+                                if (chosenModel?.isFailure == true || chosenModel?.getOrNull()?.let { it.first != null && it.second == null } == true) {
+                                    Text(stringResource(R.string.local_uia_room_model_unreadable), color = MaterialTheme.colorScheme.error)
+                                }
+                                TextButton(enabled = !modelSaving, onClick = { chooseAnonymousModel(null) }) {
                                     Text(stringResource(R.string.local_uia_room_use_active_local_model))
                                 }
                                 Text(stringResource(R.string.local_uia_room_local_model_only))
-                                val configured = installed.firstOrNull { it.id == (chosenModel?.id ?: activeModel) }
+                                val configured = installed.firstOrNull { it.id == (chosenModel?.getOrNull()?.first ?: activeModel) }
                                 if (configured != null) {
                                     ProjectorBlock(
                                         configured, manager, download,
@@ -1477,14 +1558,18 @@ internal fun LocalUiaDevScreen(
                                     )
                                 }
                                 installed.forEach { model ->
-                                    TextButton(onClick = { chosenModel = model; choosingModel = false }) {
+                                    TextButton(enabled = !modelSaving, onClick = { chooseAnonymousModel(model.id) }) {
                                         Text(model.label)
                                     }
                                 }
                             }
                         },
                         confirmButton = {},
-                        dismissButton = { TextButton(onClick = { choosingModel = false }) { Text(stringResource(R.string.local_uia_room_close)) } },
+                        dismissButton = {
+                            TextButton(enabled = !modelSaving, onClick = { choosingModel = false }) {
+                                Text(stringResource(R.string.local_uia_room_close))
+                            }
+                        },
                     )
                 }
                 UiaRoomPanel(
@@ -1534,7 +1619,7 @@ internal fun LocalUiaDevScreen(
                         showing.chat.resumeFollowUps()
                     },
                     linkedWorkCard = {
-                        RoomWorkArea(uia != null, workAreaOpen, { workAreaOpen = !workAreaOpen }) {
+                        RoomWorkArea(uia != null, workAreaOpen) {
                             if (cloudTarget != null && cloudPort != null) {
                                 val target = cloudTarget
                                 if (target != null) ManualCloudWorkCard(
@@ -1611,20 +1696,60 @@ private class RoomPhotoConsent(private val image: PrivateLibraryAssistantImage, 
         image === photo && choice.destination == destination
 }
 
+internal class PrivateRoomTools(
+    val model: String,
+    val modelEnabled: Boolean,
+    val onModel: () -> Unit,
+    val onLibrary: () -> Unit,
+    val workOpen: Boolean,
+    val onWork: (() -> Unit)?,
+)
+
+@Composable
+internal fun PrivateRoomToolbar(tools: PrivateRoomTools, book: @Composable RowScope.() -> Unit = {}) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset),
+        shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        HarwTitleBar(
+            modifier = Modifier.padding(horizontal = 4.dp),
+            leading = {},
+            title = {
+                TextButton(
+                    enabled = tools.modelEnabled, modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 6.dp), onClick = tools.onModel,
+                ) {
+                    Text(
+                        tools.model, Modifier.weight(1f), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
+                    )
+                    Icon(Icons.Outlined.KeyboardArrowDown, null)
+                }
+            },
+            actions = {
+                IconButton(onClick = tools.onLibrary) {
+                    Icon(Icons.Outlined.PhotoLibrary, stringResource(R.string.local_uia_room_library))
+                }
+                if (tools.onWork != null) IconButton(onClick = tools.onWork) {
+                    Icon(
+                        if (tools.workOpen) Icons.Outlined.Close else Icons.Outlined.Info,
+                        stringResource(if (tools.workOpen) R.string.local_uia_room_work_hide else R.string.local_uia_room_work_show),
+                    )
+                }
+                book()
+            },
+        )
+    }
+}
+
 /** The anonymous room shows its cards directly, the room of a UIA behind one toggle. */
 @Composable
-private fun RoomWorkArea(collapsible: Boolean, open: Boolean, onToggle: () -> Unit, cards: @Composable () -> Unit) {
+private fun RoomWorkArea(collapsible: Boolean, open: Boolean, cards: @Composable () -> Unit) {
     if (!collapsible) {
         cards()
         return
     }
-    TextButton(onClick = onToggle) {
-        Text(stringResource(if (open) R.string.local_uia_room_work_hide else R.string.local_uia_room_work_show))
-    }
-    if (open) Column(
-        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    if (open) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         cards()
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -1804,7 +1929,7 @@ private fun PrivateLibraryGate(
     val scope = rememberCoroutineScope()
     if (!active) {
         TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
-        Text(stringResource(R.string.local_uia_room_library_locked), Modifier.padding(16.dp))
+        Text(stringResource(R.string.local_uia_room_library_locked), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
         return
     }
     if (setup == PrivateLibrarySetup.Ready) {
@@ -1814,7 +1939,10 @@ private fun PrivateLibraryGate(
         )
         return
     }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
         Text(stringResource(R.string.local_uia_room_library_setup_title))
         Text(stringResource(R.string.local_uia_room_library_setup_body))

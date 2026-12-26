@@ -1,0 +1,24 @@
+<resources>
+    <string name="local_review_title">Enriquecer memoria</string>
+    <string name="local_review_room">Local · %1$s</string>
+    <string name="local_review_scanning">Revisando los chats permitidos de este teléfono…</string>
+    <string name="local_review_selecting">El modelo elegido está revisando los fragmentos…</string>
+    <string name="local_review_source">Solo tus mensajes de esta sala privada y de los chats locales permitidos, incluidos los archivados. Se omiten los proyectos, los chats temporales o excluidos y los archivos adjuntos.</string>
+    <string name="local_review_count">%1$d chats revisados · %2$d omitidos · %3$d ya guardados</string>
+    <string name="local_review_limited">Algunos chats no se pudieron leer o se alcanzó el límite de fragmentos.</string>
+    <string name="local_review_empty">No hay sugerencias nuevas. No se ha guardado nada.</string>
+    <string name="local_review_phone">El modelo revisará los fragmentos marcados (%1$d) en este dispositivo. Tú decides qué guardar.</string>
+    <string name="local_review_provider">Solo se enviarán los fragmentos marcados (%1$d) a este proveedor cuando lo confirmes. El texto enviado se limita a 8 KiB. Tú decides qué guardar.</string>
+    <string name="local_review_show">Ver fragmentos</string>
+    <string name="local_review_hide">Ocultar fragmentos</string>
+    <string name="local_review_send">Enviar fragmentos para revisión</string>
+    <string name="local_review_run">Revisar en este teléfono</string>
+    <string name="local_review_choose">Elige lo que quieres que recuerde este asistente.</string>
+    <string name="local_review_save">Guardar selección (%1$d)</string>
+    <string name="local_review_invalid">El modelo no devolvió una selección válida. No se ha guardado nada.</string>
+    <string name="local_review_changed">Ha cambiado la sala, el modelo o el acceso a los chats. Vuelve a abrir la revisión.</string>
+    <string name="local_review_offline">Inicia el servidor local y espera a que el chat privado esté listo.</string>
+    <string name="local_review_missing">Elige primero un modelo disponible en este chat privado.</string>
+    <string name="local_review_failed">No se pudo completar la revisión. Comprueba el modelo elegido y vuelve a abrir la memoria.</string>
+    <string name="local_review_full">Elige menos sugerencias para no superar el espacio disponible.</string>
+</resources>

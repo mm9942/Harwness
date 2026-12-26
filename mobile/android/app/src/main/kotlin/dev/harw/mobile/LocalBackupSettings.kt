@@ -52,7 +52,7 @@ internal fun LocalBackupSettings(localDisconnected: Boolean, disconnectLocal: ()
     }
 
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(stringResource(R.string.local_backup_title), style = MaterialTheme.typography.bodyLarge)

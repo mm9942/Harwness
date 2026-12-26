@@ -2,11 +2,8 @@ package dev.harw.mobile
 
 import android.content.Context
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,10 +12,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -38,10 +41,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -414,6 +417,9 @@ private fun cloudTurnBytes(turns: List<MobileCloudAssistantTurn>): Map<String, I
     }
 
 /** Checked again before each delivery: a waiting message can outlive its model or its exchanges. */
+internal fun cloudModelConfirmed(model: String?, models: List<String>?, supported: Boolean): Boolean =
+    model == null || (supported && models?.contains(model) == true)
+
 internal fun cloudChoiceValid(choice: AssistantSendChoice, models: List<String>?, turnBytes: Map<String, Int>): Boolean =
     (choice.model == null || models?.contains(choice.model) == true) &&
         choice.recallIds.size <= AssistantRecallTurns && choice.recallIds.all(turnBytes::containsKey) &&
@@ -699,9 +705,67 @@ internal fun CloudAssistantScreen(
     var recallMode by remember(owner) { mutableStateOf(false) }
     var selectedRecall by remember(owner) { mutableStateOf(emptySet<String>()) }
     var openSharedRoom by remember(owner) { mutableStateOf(false) }
+    val modelOwner = remember(owner, cloudState.profileVisit(), cloudState.deviceNodeId) {
+        val profileId = cloudState.profileVisit()?.id
+        val device = cloudState.deviceNodeId
+        if (cloudState.generation != owner.generation || cloudState.profile != owner.profile || profileId.isNullOrBlank() ||
+            device.isNullOrBlank() || owner.profile.serverNodeId.isBlank() || owner.profile.serverPublicKeyHex.isBlank()) null
+        else CloudAssistantModelOwner(profileId, owner.profile.serverNodeId, owner.profile.serverPublicKeyHex, device)
+    }
+    val currentModelOwner by rememberUpdatedState(modelOwner)
     var selectedModel by remember(owner) { mutableStateOf<String?>(null) }
-    var availableModels by remember(owner) { mutableStateOf<List<String>?>(null) }
+    var loadedOwner by remember(owner) { mutableStateOf<CloudAssistantModelOwner?>(null) }
+    var modelPreferenceError by remember(owner) { mutableStateOf(false) }
+    var modelSaving by remember(owner) { mutableStateOf(false) }
     var choosingModel by remember(owner) { mutableStateOf(false) }
+    val modelChoiceLoaded = modelOwner != null && modelOwner == loadedOwner && !modelSaving
+    LaunchedEffect(owner, modelOwner) {
+        loadedOwner = null
+        selectedModel = null
+        choosingModel = false
+        modelPreferenceError = false
+        if (modelOwner == null) return@LaunchedEffect
+        try {
+            val stored = withContext(Dispatchers.IO) {
+                SharedStorageLock.withLock { CloudAssistantModelPreference(context, modelOwner).read() }
+            }
+            if (modelOwner.matches(connection.state.value, owner)) {
+                selectedModel = stored
+                loadedOwner = modelOwner
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            modelPreferenceError = true
+        }
+    }
+    fun chooseModel(model: String?) {
+        if (modelOwner == null || modelSaving || (!modelChoiceLoaded && !modelPreferenceError)) return
+        modelSaving = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    SharedStorageLock.withLock {
+                        check(modelOwner.matches(connection.state.value, owner))
+                        CloudAssistantModelPreference(context, modelOwner).write(model)
+                    }
+                }
+                if (modelOwner.matches(connection.state.value, owner) && currentModelOwner == modelOwner) {
+                    selectedModel = model
+                    loadedOwner = modelOwner
+                    modelPreferenceError = false
+                    choosingModel = false
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (currentModelOwner == modelOwner) modelPreferenceError = true
+            } finally {
+                modelSaving = false
+            }
+        }
+    }
+    var availableModels by remember(owner) { mutableStateOf<List<String>?>(null) }
     var modelError by remember(owner) { mutableStateOf<Int?>(null) }
     var modelReload by remember(owner) { mutableStateOf(0) }
     LaunchedEffect(owner, snapshot?.status, modelReload) {
@@ -733,6 +797,7 @@ internal fun CloudAssistantScreen(
 
     /** The model and exchanges shown in the composer; null while exchanges are being chosen but none fits. */
     fun shownChoice(): AssistantSendChoice? {
+        if (loadedOwner == null || loadedOwner != currentModelOwner || modelSaving || modelPreferenceError) return null
         if (!recallMode) return AssistantSendChoice(selectedModel, emptyList())
         val ids = snapshot?.turns.orEmpty().mapNotNull { it.clientMessageId.takeIf(selectedRecall::contains) }
         return if (ids.isEmpty()) null else AssistantSendChoice(selectedModel, ids)
@@ -886,7 +951,9 @@ internal fun CloudAssistantScreen(
         dispatchFollowUps(
             followUps,
             ready = {
-                management == null && sendingId == null && edit == null &&
+                management == null && sendingId == null && edit == null && loadedOwner != null &&
+                    loadedOwner == currentModelOwner && !modelSaving && !modelPreferenceError &&
+                    (selectedModel == null || availableModels != null) &&
                     snapshot?.status == MobileCloudAssistantStatus.READY
             },
             deliver = { deliver(it) },
@@ -906,8 +973,8 @@ internal fun CloudAssistantScreen(
     val sending = sendingId != null
     val recallBytes = remember(result) { cloudTurnBytes(turns) }
     val selectedBytes = selectedRecall.sumOf { recallBytes[it] ?: 0 }
-    val canSubmitNew = draft.isNotBlank() && followUps.loaded && !followUps.full &&
-        (selectedModel == null || availableModels?.contains(selectedModel) == true) && (!recallMode ||
+    val canSubmitNew = modelChoiceLoaded && !modelPreferenceError && draft.isNotBlank() && followUps.loaded && !followUps.full &&
+        cloudModelConfirmed(selectedModel, availableModels, owner.modelsSupported) && (!recallMode ||
         (owner.recallSupported && selectedRecall.size in 1..AssistantRecallTurns &&
             selectedRecall.all(recallBytes::containsKey) && selectedBytes <= AssistantRecallBytes))
     // Below all effects, so a running send survives the change to the other room.
@@ -926,14 +993,31 @@ internal fun CloudAssistantScreen(
                 Text(stringResource(R.string.chat_approval_reload))
             }
         }
-        if (!idle || sending) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (result?.status == MobileCloudAssistantStatus.READY && owner.modelsSupported) {
-            TextButton(onClick = { choosingModel = true }) {
-                Text(selectedModel ?: stringResource(R.string.cloud_screen_model_default))
+        val loadingModel = result?.status == MobileCloudAssistantStatus.READY && !modelPreferenceError &&
+            (!modelChoiceLoaded || selectedModel != null && owner.modelsSupported && availableModels == null && modelError == null)
+        if (!idle || sending || loadingModel) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (result?.status == MobileCloudAssistantStatus.READY &&
+            (owner.modelsSupported || selectedModel != null || !modelChoiceLoaded)) {
+            TextButton(
+                enabled = modelOwner != null && !modelSaving && (modelChoiceLoaded || modelPreferenceError),
+                modifier = Modifier.padding(horizontal = pageInset),
+                onClick = { choosingModel = true },
+            ) {
+                Text(
+                    selectedModel ?: stringResource(
+                        if (modelChoiceLoaded && !modelPreferenceError) R.string.cloud_screen_model_default
+                        else R.string.cloud_screen_model_title,
+                    ),
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                )
             }
-            if (selectedModel != null && availableModels?.contains(selectedModel) != true) {
+            if (modelPreferenceError || cloudModelMissing(selectedModel, availableModels, owner.modelsSupported)) {
                 Text(stringResource(R.string.cloud_screen_model_unconfirmed),
-                    color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp))
+                    color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = pageInset))
+            } else if (selectedModel != null && modelError != null) {
+                TextButton(onClick = { modelReload++ }, modifier = Modifier.padding(horizontal = pageInset)) {
+                    Text(stringResource(R.string.cloud_screen_model_refresh))
+                }
             }
         }
         if (choosingModel) {
@@ -944,12 +1028,13 @@ internal fun CloudAssistantScreen(
                     LazyColumn(Modifier.heightIn(max = 420.dp)) {
                         item {
                             Text(stringResource(R.string.cloud_screen_model_notice))
-                            TextButton(onClick = { selectedModel = null; choosingModel = false }) { Text(stringResource(R.string.cloud_screen_model_default)) }
+                            TextButton(enabled = !modelSaving, onClick = { chooseModel(null) }) { Text(stringResource(R.string.cloud_screen_model_default)) }
+                            if (modelPreferenceError) Text(stringResource(R.string.cloud_screen_model_unconfirmed), color = MaterialTheme.colorScheme.error)
                             modelError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
                             TextButton(onClick = { modelReload++ }) { Text(stringResource(R.string.cloud_screen_model_refresh)) }
                         }
                         items(availableModels.orEmpty()) { model ->
-                            TextButton(onClick = { selectedModel = model; choosingModel = false }) { Text(model) }
+                            TextButton(enabled = !modelSaving, onClick = { chooseModel(model) }) { Text(model) }
                         }
                     }
                 },
@@ -958,7 +1043,7 @@ internal fun CloudAssistantScreen(
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = pageListPadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
@@ -1008,10 +1093,12 @@ internal fun CloudAssistantScreen(
                     items(turns) { turn ->
                         if (turn.clientMessageId == CloudSummaryId) CloudSummaryTurn(turn.answer)
                         else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(stringResource(R.string.personal_uia_history_you), style = MaterialTheme.typography.labelLarge)
-                            Text(turn.text)
-                            Text(stringResource(R.string.directory_cloud_assistant), style = MaterialTheme.typography.labelLarge)
-                            Text(turn.answer)
+                            ChatTurn(true, stringResource(R.string.personal_uia_history_you)) {
+                                Text(turn.text, style = MaterialTheme.typography.bodyLarge)
+                            }
+                            ChatTurn(false, stringResource(R.string.directory_cloud_assistant)) {
+                                Text(turn.answer, style = MaterialTheme.typography.bodyLarge)
+                            }
                             if (recallMode && owner.recallSupported) {
                                 val selected = turn.clientMessageId in selectedRecall
                                 val fits = selectedRecall.size < AssistantRecallTurns &&
@@ -1041,13 +1128,10 @@ internal fun CloudAssistantScreen(
                 null -> if (idle) item { Text(stringResource(R.string.cloud_screen_status_unconfirmed)) }
             }
         }
-        notice?.let {
-            Text(stringResource(it), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
-        }
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        ChatExtras(Modifier.padding(horizontal = pageInset)) {
+            notice?.let {
+                Text(stringResource(it), Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.error)
+            }
             AssistantStoppedNotice(
                 followUps.stoppedText, canUse = draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
                 onUse = { text -> draft = text; followUps.closeStopped() },
@@ -1088,22 +1172,21 @@ internal fun CloudAssistantScreen(
             }
         }
         if (result?.status == MobileCloudAssistantStatus.READY) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= AssistantPromptBytes) draft = it },
-                    label = { Text(stringResource(R.string.cloud_screen_message_label)) },
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (recallMode) Text(
                     stringResource(R.string.cloud_assistant_recall_count, selectedRecall.size, AssistantRecallTurns),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(
+                ChatInput(
+                    value = draft,
+                    onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= AssistantPromptBytes) draft = it },
+                    hint = stringResource(R.string.cloud_screen_message_label),
+                ) {
+                    FilledIconButton(
                         enabled = canSubmitNew,
-                        modifier = Modifier.weight(1f, fill = false),
                         onClick = {
                             val choice = shownChoice()
                             // Selection mode can never silently send a plain prompt.
@@ -1118,14 +1201,14 @@ internal fun CloudAssistantScreen(
                             }
                         },
                     ) {
-                        Text(stringResource(when {
+                        Icon(Icons.AutoMirrored.Outlined.Send, stringResource(when {
                             sending -> R.string.assistant_follow_up_add
                             recallMode -> R.string.cloud_assistant_recall_send
                             else -> R.string.cloud_screen_send
                         }))
                     }
-                    stop?.let { AssistantStopButton(it, stopSupported, onStop = { requestStop(it) }) }
                 }
+                stop?.let { AssistantStopButton(it, stopSupported, onStop = { requestStop(it) }) }
                 stop?.let { AssistantStopNote(it, stopSupported) }
             }
         }

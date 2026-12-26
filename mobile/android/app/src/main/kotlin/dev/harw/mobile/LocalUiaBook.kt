@@ -8,7 +8,6 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,15 +22,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.EventNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -65,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -83,7 +88,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 // The same limits as the encrypted book, which checks them again.
-private const val MaxBookEntries = 128
+internal const val MaxBookEntries = 128
 private const val MaxBookReminders = 64
 private const val MaxBookBytes = 64 * 1024
 private const val BookHeaderBytes = 14
@@ -283,10 +288,30 @@ internal class LocalUiaBookEditor(
         )
     }
 
-    private suspend fun replace(book: LocalUiaBookResult.Book, entries: List<LocalUiaBookEntry>): Boolean = working {
+    /** One explicit selection, committed atomically to the exact book that was reviewed. */
+    suspend fun addReviewed(
+        book: LocalUiaBookResult.Book, expected: LocalUiaBookPort, texts: List<String>,
+    ): Boolean {
+        val now = mutable.value
+        if (now.book !== book || port() !== expected || !now.writable || now.draft != null || texts.isEmpty()) return false
+        val keys = book.entries.filter { it.kind == LocalUiaBookKind.Memory }.map { memoryKey(it.text) }.toMutableSet()
+        if (texts.any { !keys.add(memoryKey(it)) }) return false
+        val entries = book.entries + texts.map {
+            LocalUiaBookEntry(newId(), LocalUiaBookKind.Memory, it, clock(), null)
+        }
+        if (!localUiaBookFits(entries)) {
+            change { it.next(issue = LocalUiaBookIssue.Limit) }
+            return false
+        }
+        return replace(book, entries, expected)
+    }
+
+    private suspend fun replace(
+        book: LocalUiaBookResult.Book, entries: List<LocalUiaBookEntry>, target: LocalUiaBookPort = port(),
+    ): Boolean = working {
         // Leaving the room between saving and scheduling would lose the reminder job.
         val result = withContext(NonCancellable) {
-            attempt { port().replace(book.revision, entries) }.also { answer ->
+            attempt { target.replace(book.revision, entries) }.also { answer ->
                 if (answer is LocalUiaBookResult.Book) {
                     change { it.next(book = answer, draft = null, issue = null, needsRead = false, conflict = false) }
                     settle(answer.entries)
@@ -367,14 +392,14 @@ internal class LocalUiaBookEditor(
 /** Memory, notes and due reminders of the open UIA room. Text stays in this
  * composition: never in saved state, preferences, clipboard, logs or notifications. */
 @Composable
-internal fun LocalUiaBookPanel(extras: LocalUiaRoomExtras) {
+internal fun LocalUiaBookPanel(extras: LocalUiaRoomExtras, tools: PrivateRoomTools) {
     // The host builds new extras after each message. Only another profile or
     // another UIA may reset a draft.
-    key(extras.profile, extras.uia.id) { BookPanel(extras) }
+    key(extras.profile, extras.uia.id) { BookPanel(extras, tools) }
 }
 
 @Composable
-private fun BookPanel(extras: LocalUiaRoomExtras) {
+private fun BookPanel(extras: LocalUiaRoomExtras, tools: PrivateRoomTools) {
     val app = LocalContext.current.applicationContext
     val latest by rememberUpdatedState(extras)
     val profile = extras.profile
@@ -433,46 +458,46 @@ private fun BookPanel(extras: LocalUiaRoomExtras) {
     }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { page = LocalUiaBookKind.Memory }, enabled = view.book != null,
-                modifier = Modifier.weight(1f),
-            ) { Text(stringResource(R.string.local_uia_book_memory_title)) }
-            OutlinedButton(
-                onClick = { page = LocalUiaBookKind.Note }, enabled = view.book != null,
-                modifier = Modifier.weight(1f),
-            ) { Text(stringResource(R.string.local_uia_book_notes_title)) }
+        PrivateRoomToolbar(tools) {
+            IconButton(onClick = { page = LocalUiaBookKind.Memory }, enabled = view.book != null) {
+                Icon(Icons.Outlined.Bookmarks, stringResource(R.string.local_uia_book_memory_title))
+            }
+            IconButton(onClick = { page = LocalUiaBookKind.Note }, enabled = view.book != null) {
+                Icon(Icons.Outlined.EventNote, stringResource(R.string.local_uia_book_notes_title))
+            }
         }
-        if (page == null) BookStatus(view) { perform { editor.load() } }
-        val due = view.entries.mapNotNull { entry -> entry.remindAtMs?.takeIf { it <= now }?.let { entry to it } }
-        if (due.isNotEmpty()) Column(
-            Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
-        ) {
-            for ((entry, time) in due) key(entry.id) {
-                Row(
-                    Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(entry.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            stringResource(R.string.local_uia_book_due, bookTime(time)),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+        Column(Modifier.fillMaxWidth().padding(horizontal = pageInset)) {
+            if (page == null) BookStatus(view) { perform { editor.load() } }
+            val due = view.entries.mapNotNull { entry -> entry.remindAtMs?.takeIf { it <= now }?.let { entry to it } }
+            if (due.isNotEmpty()) Column(
+                Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState()),
+            ) {
+                for ((entry, time) in due) key(entry.id) {
+                    Row(
+                        Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                stringResource(R.string.local_uia_book_due, bookTime(time)),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        TextButton(
+                            enabled = view.writable && view.draft == null,
+                            onClick = {
+                                perform { if (editor.done(entry.id, time)) LocalUiaReminders.withdraw(app, entry.id) }
+                            },
+                        ) { Text(stringResource(R.string.local_uia_book_done)) }
                     }
-                    TextButton(
-                        enabled = view.writable && view.draft == null,
-                        onClick = {
-                            perform { if (editor.done(entry.id, time)) LocalUiaReminders.withdraw(app, entry.id) }
-                        },
-                    ) { Text(stringResource(R.string.local_uia_book_done)) }
                 }
             }
         }
     }
     page?.let { kind ->
         BookDialog(
-            kind = kind, answers = extras.turns, view = view, editor = editor, now = now,
+            kind = kind, extras = extras, view = view, editor = editor, now = now,
             notifications = notifications, perform = perform,
             onDelete = { id -> perform { if (editor.delete(id)) LocalUiaReminders.withdraw(app, id) } },
             onClose = { page = null },
@@ -525,10 +550,12 @@ private fun BookStatus(view: LocalUiaBookView, onCheck: () -> Unit) {
 
 @Composable
 private fun BookDialog(
-    kind: LocalUiaBookKind, answers: List<UiaCommittedPair>, view: LocalUiaBookView, editor: LocalUiaBookEditor,
+    kind: LocalUiaBookKind, extras: LocalUiaRoomExtras, view: LocalUiaBookView, editor: LocalUiaBookEditor,
     now: Long, notifications: Boolean?, perform: (suspend () -> Unit) -> Unit,
     onDelete: (String) -> Unit, onClose: () -> Unit,
 ) {
+    val answers = extras.turns
+    var reviewing by remember(extras.review, view.book) { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
     var discarding by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<LocalUiaBookEntry?>(null) }
@@ -536,6 +563,7 @@ private fun BookDialog(
     fun back() {
         when {
             view.busy -> Unit
+            reviewing -> reviewing = false
             draft != null -> if (view.draftChanged) discarding = true else editor.discard()
             choosing -> choosing = false
             else -> onClose()
@@ -543,7 +571,9 @@ private fun BookDialog(
     }
     Dialog(
         onDismissRequest = ::back,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false, decorFitsSystemWindows = false, securePolicy = SecureFlagPolicy.SecureOn,
+        ),
     ) {
         // A dialog installs its own registry, so this has to be inside of it.
         CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
@@ -551,14 +581,17 @@ private fun BookDialog(
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                     HarwHeader(
                         stringResource(
-                            if (kind == LocalUiaBookKind.Memory) R.string.local_uia_book_memory_title
+                            if (reviewing) R.string.local_review_title
+                            else if (kind == LocalUiaBookKind.Memory) R.string.local_uia_book_memory_title
                             else R.string.local_uia_book_notes_title,
                         ),
                         onBack = ::back,
                     ) {}
-                    LazyColumn(
+                    if (reviewing && view.book != null) {
+                        LocalMemoryReviewPage(extras, view.book, editor, onClose = { reviewing = false })
+                    } else LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                        contentPadding = pageListPadding(top = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         item(key = "notice") {
@@ -604,7 +637,10 @@ private fun BookDialog(
                             else -> {
                                 val entries = view.entries.filter { it.kind == kind }
                                 item(key = "actions") {
-                                    BookActions(kind, view, editor, notifications) { choosing = true }
+                                    BookActions(
+                                        kind, view, editor, notifications,
+                                        onReview = { reviewing = true }, onChoose = { choosing = true },
+                                    )
                                 }
                                 if (entries.isEmpty()) item(key = "empty") {
                                     Text(
@@ -676,15 +712,20 @@ private fun MemoryUsage(entries: List<LocalUiaBookEntry>) {
 @Composable
 private fun BookActions(
     kind: LocalUiaBookKind, view: LocalUiaBookView, editor: LocalUiaBookEditor, notifications: Boolean?,
-    onChoose: () -> Unit,
+    onReview: () -> Unit, onChoose: () -> Unit,
 ) {
     val context = LocalContext.current
     Column {
         Button(onClick = { editor.begin(kind) }, enabled = view.writable) {
             Text(stringResource(R.string.local_uia_book_new))
         }
-        if (kind == LocalUiaBookKind.Memory) TextButton(onClick = onChoose, enabled = view.writable) {
-            Text(stringResource(R.string.local_uia_book_take))
+        if (kind == LocalUiaBookKind.Memory) {
+            FilledTonalButton(onClick = onReview, enabled = view.writable) {
+                Text(stringResource(R.string.local_review_title))
+            }
+            TextButton(onClick = onChoose, enabled = view.writable) {
+                Text(stringResource(R.string.local_uia_book_take))
+            }
         }
         // Only here: leaving the app locks the room and would clear a typed text.
         if (kind == LocalUiaBookKind.Note && notifications == false) {

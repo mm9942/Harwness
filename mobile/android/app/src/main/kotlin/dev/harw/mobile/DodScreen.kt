@@ -3,6 +3,7 @@ package dev.harw.mobile
 import androidx.annotation.PluralsRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,19 +21,26 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Badge
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SecondaryScrollableTabRow
+import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -59,6 +67,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -115,13 +124,14 @@ internal fun HomeDestinationSwitch(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 5.dp),
         shape = RoundedCornerShape(15.dp),
         color = colors.surfaceContainer,
     ) {
         Row(
             Modifier.selectableGroup().padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             HomeDestination.entries.forEach { destination ->
                 val label = when (destination) {
@@ -129,7 +139,7 @@ internal fun HomeDestinationSwitch(
                     HomeDestination.Cloud -> stringResource(R.string.directory_cloud)
                     HomeDestination.Dod -> stringResource(R.string.dod_status_tab)
                 }
-                DodSegment(
+                HarwSegment(
                     label, selected == destination, Modifier.weight(1f), enabled,
                     pendingQuestions = pendingDodQuestions.takeIf { destination == HomeDestination.Dod },
                 ) { onSelect(destination) }
@@ -138,8 +148,9 @@ internal fun HomeDestinationSwitch(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DodSegment(
+internal fun HarwSegment(
     label: String,
     selected: Boolean,
     modifier: Modifier,
@@ -159,11 +170,11 @@ private fun DodSegment(
                 .heightIn(min = 48.dp).padding(horizontal = 3.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    label, Modifier.weight(1f, fill = false),
-                    textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge,
-                )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(label, textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge)
                 if (pendingQuestions != null && pendingQuestions > 0u) DodQuestionBadge(pendingQuestions)
             }
         }
@@ -265,7 +276,8 @@ internal fun dodTermsMatch(terms: List<String>, vararg fields: String?): Boolean
 @Composable
 internal fun DodScreen(
     connection: HarwConnection, state: WorkspaceState, authorization: ApprovalAuthorization,
-    route: DodRoute, sections: DodSectionState, modifier: Modifier = Modifier, routeCurrent: () -> Boolean,
+    route: DodRoute, sections: DodSectionState, modifier: Modifier = Modifier,
+    startLocal: (() -> Boolean)? = null, routeCurrent: () -> Boolean,
 ) {
     val scope = dodAlertScope(state)
     val destination = route.destination
@@ -362,6 +374,9 @@ internal fun DodScreen(
         ?: DodAnswerStatus()
     val lookup = answer.receiptRequest(actor, preferredReceipt).takeIf { section == DodSection.Inbox }
     var receiptNotice by remember(fence, actor, lookup) { mutableStateOf<Int?>(null) }
+    var help by remember(fence, shownActor, shownInbox?.ownerEpoch, state.sessionResetEpoch) {
+        mutableStateOf<DodHelpTarget?>(null)
+    }
     val selectedSection = section
     val selectedQuestion = questionAfter
     val selectedFinding = findingAfter
@@ -415,8 +430,23 @@ internal fun DodScreen(
         }
     }
 
+    fun canAsk() = section == DodSection.Inbox && scope != null && ready != null && read === ready &&
+        current() && unlocked() && !checkingAnswer && !authorization.busy && !answer.sending
+    help?.let { target ->
+        val facts = if (ready != null && shown != null && snapshot != null && section == DodSection.Inbox && scope != null) {
+            val age = (android.os.SystemClock.elapsedRealtime() - shown.page.requestedAt).coerceAtLeast(0L)
+            dodHelpFacts(snapshot, target, questionAfter, snapshot.asOfUnix + age / 1000,
+                ready.value.answerSupported && shownActor != null, shownAnswer)
+        } else null
+        if (facts == null) {
+            LaunchedEffect(target) { if (help === target) help = null }
+        } else key(target) {
+            DodQuestionChat(facts, current = { help === target && canAsk() }, startLocal = startLocal) { help = null }
+        }
+    }
+
     // No tab change by swipe while the tabs are hidden or an answer is being confirmed or sent.
-    val swipeReady = entered && handoff == null && !checkingAnswer && !authorization.busy &&
+    val swipeReady = entered && help == null && handoff == null && !checkingAnswer && !authorization.busy &&
         !(rawAnswerState.scope == scope && rawAnswerState.sending)
     SideEffect { sections.swipeReady = swipeReady }
     DisposableEffect(sections) { onDispose { sections.swipeReady = false } }
@@ -585,8 +615,10 @@ internal fun DodScreen(
     val waiting = scope != null && read == null
 
     Column(modifier.fillMaxWidth()) {
-        DodScreenHeader(state, loading, onRefresh = { heldIncidents = null; refresh++ })
-        DodTabRow(section, pendingQuestions) { sections.section = it }
+        DodScreenHeader(
+            state.profile?.serverNodeId.takeIf { state.online }, state.online && !loading, section, pendingQuestions,
+            onRefresh = { heldIncidents = null; refresh++ }, onSelection = { sections.section = it },
+        )
         // Constant height, so the page below never jumps.
         Box(Modifier.fillMaxWidth().height(4.dp)) {
             if (waiting) {
@@ -601,7 +633,8 @@ internal fun DodScreen(
                 LazyColumn(
                     // Another part of the incidents list starts at its top.
                     Modifier.weight(1f).fillMaxWidth(), state = key(incidents?.place) { rememberLazyListState() },
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     val reportedSensors = snapshot?.let { dodReportedSensors(it.health, it.sensors, it.sensorsTruncated) }
                         .takeIf { snapshot?.healthStale == false }
@@ -734,6 +767,9 @@ internal fun DodScreen(
                                 onFilter = { inboxFilter = it },
                                 onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
                                 label = { context.getString(it) },
+                                onAsk = if (ready == null) null else { ticket ->
+                                    if (canAsk()) help = DodHelpTarget(ticket)
+                                },
                                 onAnswer = ::submit,
                             )
                         }
@@ -763,42 +799,76 @@ internal fun DodScreen(
 }
 
 @Composable
-private fun DodScreenHeader(state: WorkspaceState, loading: Boolean, onRefresh: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val node = state.profile?.serverNodeId
-        Text(
-            if (state.online && node != null) node else stringResource(R.string.dod_status_disconnected),
-            Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        )
-        IconButton(onClick = onRefresh, enabled = state.online && !loading) {
-            Icon(Icons.Outlined.Refresh, stringResource(R.string.unified_home_refresh))
+internal fun DodScreenHeader(
+    node: String?, canRefresh: Boolean, section: DodSection, pendingQuestions: UInt?,
+    onRefresh: () -> Unit, onSelection: (DodSection) -> Unit,
+) {
+    val server = node ?: stringResource(R.string.dod_status_disconnected)
+    val scale = LocalConfiguration.current.fontScale.coerceAtLeast(1f)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // Keep all six destinations reachable without cutting off a neighbouring label at the edge.
+        val compact = maxWidth < 840.dp * scale
+        val withBadge = pendingQuestions != null && pendingQuestions > 0u
+        val stackServer = maxWidth < (if (withBadge) 400.dp else 356.dp) * scale
+        Column {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = pageInset),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (compact) Box(Modifier.weight(1.25f)) {
+                    var expanded by remember { mutableStateOf(false) }
+                    TextButton(onClick = { expanded = true }) {
+                        Text(
+                            stringResource(section.label), Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Icon(Icons.Outlined.KeyboardArrowDown, null)
+                        if (pendingQuestions != null && pendingQuestions > 0u) DodQuestionBadge(pendingQuestions)
+                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        for (tab in DodSection.entries) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(tab.label)) },
+                                leadingIcon = if (section == tab) { { Icon(Icons.Outlined.Check, null) } } else null,
+                                trailingIcon = if (tab == DodSection.Inbox && pendingQuestions != null && pendingQuestions > 0u) {
+                                    { DodQuestionBadge(pendingQuestions) }
+                                } else null,
+                                modifier = Modifier.semantics { selected = section == tab },
+                                onClick = { expanded = false; onSelection(tab) },
+                            )
+                        }
+                    }
+                }
+                if (!stackServer) DodServerName(server, Modifier.weight(1f))
+                IconButton(onClick = onRefresh, enabled = canRefresh) {
+                    Icon(Icons.Outlined.Refresh, stringResource(R.string.unified_home_refresh))
+                }
+            }
+            if (stackServer) DodServerName(server, Modifier.padding(horizontal = pageInset).padding(bottom = 6.dp))
+            if (!compact) SecondaryTabRow(selectedTabIndex = section.ordinal, containerColor = Color.Transparent) {
+                for (tab in DodSection.entries) Tab(
+                    selected = section == tab, onClick = { onSelection(tab) },
+                    text = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(tab.label), Modifier.weight(1f, fill = false))
+                            if (tab == DodSection.Inbox && pendingQuestions != null && pendingQuestions > 0u) {
+                                DodQuestionBadge(pendingQuestions)
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun DodTabRow(section: DodSection, pendingQuestions: UInt?, onSelection: (DodSection) -> Unit) {
-    SecondaryScrollableTabRow(
-        selectedTabIndex = section.ordinal, modifier = Modifier.dodHoldsSwipe(),
-        containerColor = Color.Transparent, edgePadding = 12.dp, minTabWidth = 0.dp,
-    ) {
-        DodSection.entries.forEach { tab ->
-            Tab(
-                selected = section == tab, onClick = { onSelection(tab) },
-                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                text = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(tab.label), maxLines = 1)
-                        // An unknown count shows nothing, never a zero.
-                        if (tab == DodSection.Inbox && pendingQuestions != null && pendingQuestions > 0u) {
-                            DodQuestionBadge(pendingQuestions)
-                        }
-                    }
-                },
-            )
-        }
-    }
+private fun DodServerName(server: String, modifier: Modifier) {
+    Text(
+        server, modifier, style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 /** The one place for messages about the source, the same on every tab. A dismissed warning
@@ -1048,14 +1118,34 @@ internal fun DodJournalPaging(
 internal fun <T> DodInboxSearch(
     search: String, onSearch: (String) -> Unit, options: List<T>, selected: T, onSelect: (T) -> Unit, label: (T) -> Int,
 ) {
-    OutlinedTextField(
-        value = search, onValueChange = onSearch, modifier = Modifier.fillMaxWidth().dodHoldsSwipe(),
-        label = { Text(stringResource(R.string.dod_inbox_search_page)) }, singleLine = true,
+    val searchLabel = stringResource(R.string.dod_inbox_search_page)
+    TextField(
+        value = search, onValueChange = onSearch,
+        modifier = Modifier.fillMaxWidth().dodHoldsSwipe().semantics { contentDescription = searchLabel },
+        placeholder = { Text(searchLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = { Icon(Icons.Outlined.Search, null) },
+        trailingIcon = if (search.isEmpty()) null else ({
+            IconButton(onClick = { onSearch("") }) {
+                Icon(Icons.Outlined.Close, stringResource(R.string.dod_inbox_clear_search))
+            }
+        }),
+        singleLine = true, shape = RoundedCornerShape(14.dp),
+        colors = TextFieldDefaults.colors(
+            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
     )
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    HarwActions(Modifier.selectableGroup()) {
         options.forEach { option ->
-            FilterChip(selected = selected == option, onClick = { onSelect(option) }, label = { Text(stringResource(label(option))) })
+            FilterChip(
+                selected = selected == option, onClick = { onSelect(option) },
+                label = { Text(stringResource(label(option))) }, border = null,
+                colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+            )
         }
     }
 }
@@ -1075,11 +1165,11 @@ internal fun DodFindingAction(label: Int, findingId: String) {
 @Composable
 internal fun DodCard(content: @Composable () -> Unit) {
     Surface(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+        Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
     }
 }
 

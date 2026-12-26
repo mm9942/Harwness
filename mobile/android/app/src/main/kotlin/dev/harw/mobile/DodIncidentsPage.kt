@@ -86,7 +86,7 @@ internal fun LazyListScope.dodIncidentsPage(
         if (older != null) DodCard {
             TextButton(onClick = { onOlder(older) }) { Text(stringResource(R.string.dod_incidents_older)) }
         } else Text(
-            stringResource(R.string.dod_incidents_end), Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            stringResource(R.string.dod_incidents_end), Modifier.fillMaxWidth().padding(horizontal = pageInset),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -8,11 +9,13 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,7 +76,7 @@ internal fun Command.changesMemory(): Boolean = when (this) {
     is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
     is Command.SelectMemoryProfile, is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant,
-    Command.ConfirmMemorySettings -> true
+    Command.ConfirmMemorySettings, Command.RescanMemory -> true
     else -> false
 }
 
@@ -232,6 +235,17 @@ private fun CreateMemory(
 private fun MobileMemorySource.takesEntries(access: MobileMemoryAccess) =
     !project && selectedWrite && writable && access.save
 
+/** Exactly one existing host-selected personal destination; the bridge verifies it again. */
+internal fun Outcome.Sources.cloudRescanTarget(): MobileMemorySource? {
+    if (partial || !access.save || !access.share || !access.rescan || revision == 0uL) return null
+    return sources.filter { it.selectedWrite }.singleOrNull()?.takeIf {
+        !it.project && !it.shared && it.online && it.writable
+    }
+}
+
+internal fun Outcome.Sources.canPreviewCloudRescan(canReviewWaiting: Boolean): Boolean =
+    canReviewWaiting && cloudRescanTarget() != null
+
 @Composable
 internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.partial) Text(stringResource(R.string.memory_partial))
@@ -276,6 +290,19 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
     if (result.access.share) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.MemoryGrants)
     }) { Text(stringResource(R.string.uia_memory_grant_title)) }
+    if (result.access.save && actions.canReviewWaitingMemories) {
+        val available = result.canPreviewCloudRescan(actions.canReviewWaitingMemories)
+        FilledTonalButton(
+            enabled = available && actions.canChange && !changed,
+            onClick = { actions.load(Command.PreviewMemoryRescan) },
+        ) { Text(stringResource(R.string.memory_rescan_cloud_title)) }
+        if (!available && !result.partial) Text(
+            stringResource(
+                if (!result.access.rescan) R.string.memory_rescan_cloud_older else R.string.memory_rescan_cloud_needs_target,
+            ),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     if (result.access.settings) OutlinedButton(enabled = !changed, onClick = {
         actions.load(Command.MemorySettings)
     }) { Text(stringResource(R.string.uia_memory_settings_title)) }
@@ -1182,4 +1209,50 @@ internal fun MemorySettingsPreview(result: Outcome.MemorySettingsPreview, action
         actions.review(Command.ConfirmMemorySettings, summary)
     }) { Text(stringResource(R.string.owner_review)) }
     TextButton(onClick = { actions.load(Command.MemorySettings) }) { Text(stringResource(R.string.common_back)) }
+}
+
+@Composable
+internal fun CloudMemoryRescanPreview(result: Outcome.MemoryRescanPreview, actions: OwnerActions) {
+    val destination = stringResource(R.string.memory_rescan_cloud_space, result.space)
+    val model = stringResource(R.string.memory_rescan_cloud_model, result.provider, result.model)
+    val server = stringResource(R.string.memory_rescan_cloud_server, actions.memoryServer)
+    val origin = result.origin?.let { stringResource(R.string.memory_rescan_cloud_origin, it) }
+        ?: stringResource(R.string.memory_rescan_cloud_origin_host)
+    val scope = stringResource(R.string.memory_rescan_cloud_scope)
+    val consent = stringResource(R.string.memory_rescan_cloud_consent)
+    Surface(
+        shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(destination, style = MaterialTheme.typography.titleSmall)
+            Text(model, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+            Text(origin, style = MaterialTheme.typography.bodyMedium)
+            Text(server, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    Text(scope)
+    Text(consent)
+    val summary = listOf(destination, model, origin, server, scope, consent).joinToString("\n\n")
+    FilledTonalButton(enabled = actions.canChange && actions.canReviewWaitingMemories, onClick = {
+        actions.review(Command.RescanMemory, summary)
+    }) { Text(stringResource(R.string.memory_rescan_cloud_confirm)) }
+}
+
+@Composable
+internal fun CloudMemoryRescanPending(actions: OwnerActions) {
+    Text(stringResource(R.string.memory_rescan_cloud_pending))
+    OutlinedButton(onClick = { actions.load(Command.MemoryRescanStatus) }) {
+        Text(stringResource(R.string.memory_rescan_cloud_status))
+    }
+}
+
+@Composable
+internal fun CloudMemoryRescanResult(result: Outcome.MemoryRescanned, actions: OwnerActions) {
+    Text(stringResource(R.string.memory_rescan_cloud_counts,
+        result.scanned.toString(), result.skipped.toString(), result.added.toString(), result.existing.toString()))
+    if (result.limited) Text(stringResource(R.string.memory_rescan_cloud_limited))
+    Text(stringResource(if (result.added == 0u) R.string.local_review_empty else R.string.memory_rescan_cloud_waiting))
+    OutlinedButton(enabled = actions.canReviewWaitingMemories, onClick = actions.waitingMemories) {
+        Text(stringResource(R.string.memory_rescan_cloud_review))
+    }
 }

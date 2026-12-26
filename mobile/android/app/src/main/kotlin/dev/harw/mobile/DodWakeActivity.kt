@@ -81,7 +81,7 @@ internal fun DodWakeDestination(
         HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = close) {}
         val active = DodWakeVisit.of(state)
         if (phase == Lifecycle.State.RESUMED && registration.grant != null && active == visit && current()) {
-            DodScreen(connection, state, authorization, route, sections, Modifier.weight(1f), ::current)
+            DodScreen(connection, state, authorization, route, sections, Modifier.weight(1f), routeCurrent = ::current)
         } else {
             val message = when {
                 visit == null || active == null -> R.string.dod_wake_offline

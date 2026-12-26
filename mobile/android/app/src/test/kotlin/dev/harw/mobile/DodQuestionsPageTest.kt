@@ -55,6 +55,68 @@ class DodQuestionsPageTest {
         dodAnswerBlock(page(value, fresh), supported, ready)
 
     @Test
+    fun questionHelpUsesOnlyTrustedLabelsAndUserInput() {
+        val injected = "private sensor and raw instruction"
+        val live = snapshot.copy(
+            inbox = inbox.copy(questions = listOf(question.copy(sensor = injected, severity = injected))),
+            findings = listOf(finding.copy(summary = injected)),
+        )
+        val facts = requireNotNull(dodHelpFacts(live, DodHelpTarget(ticket), null, 12L, true, loaded))
+        assertEquals(true, facts.specific)
+        assertEquals(R.string.dod_question_found_title, facts.title)
+        assertEquals(R.string.dod_status_unknown, facts.severity)
+        val message = facts.message("Is this expected?") { "resource-$it" }
+        assertEquals(false, message.contains(injected))
+        assertEquals(false, message.contains(digest))
+        assertEquals(false, message.contains("epoch"))
+        for (choice in MobileDodAnswer.entries) {
+            assertEquals(true, message.contains("resource-${dodAnswerLabel(choice)}"))
+            assertEquals(true, message.contains("resource-${dodAnswerEffect(choice)}"))
+        }
+        assertEquals(true, message.endsWith("Is this expected?"))
+        assertEquals(true, facts.fits("Is this expected?") { "resource-$it" })
+        assertEquals(false, facts.fits("界".repeat(2800)) { "resource-$it" })
+    }
+
+    @Test
+    fun questionHelpCannotFollowAnotherOwnerRevisionOrAmbiguousEntry() {
+        fun help(value: MobileDodInbox?) = dodHelpFacts(snapshot.copy(inbox = value), DodHelpTarget(ticket), null, 12L, true, loaded)
+        assertEquals(null, help(null))
+        assertEquals(null, help(inbox.copy(ownerEpoch = "other")))
+        assertEquals(null, help(inbox.copy(questions = listOf(question.copy(ticket = ticket.copy(revision = 42uL))))))
+        assertEquals(null, help(inbox.copy(questions = listOf(question, question))))
+        assertEquals(null, help(inbox.copy(questions = emptyList())))
+        val expired = requireNotNull(dodHelpFacts(snapshot, DodHelpTarget(ticket), null, 14L, true, loaded))
+        assertEquals(true, expired.uncertain)
+        assertEquals(true, R.string.dod_question_block_expired in expired.notices)
+        val denied = requireNotNull(dodHelpFacts(snapshot, DodHelpTarget(ticket), null, 12L, false, loaded))
+        assertEquals(true, R.string.dod_question_block_no_right in denied.notices)
+    }
+
+    @Test
+    fun aDelayedListIsNeverReportedAsEmptyByTheAssistant() {
+        val empty = inbox.copy(pendingTotal = 0u, questions = emptyList())
+        fun general(value: MobileDodInbox?) = requireNotNull(
+            dodHelpFacts(snapshot.copy(inbox = value), DodHelpTarget(null), null, 12L, false, loaded),
+        )
+        assertEquals(R.string.dod_question_empty_none, general(empty).title)
+        val behind = general(empty.copy(sourceCurrent = false))
+        assertEquals(false, behind.specific)
+        assertEquals(true, behind.uncertain)
+        assertEquals(R.string.dod_question_section, behind.title)
+        assertEquals(true, R.string.dod_question_block_delayed in behind.notices)
+        assertEquals(true, general(empty.copy(coverageGap = true)).uncertain)
+        assertEquals(true, general(empty.copy(questionGap = true)).uncertain)
+        assertEquals(true, general(null).uncertain)
+        val aged = requireNotNull(
+            dodHelpFacts(snapshot.copy(inbox = empty), DodHelpTarget(null), null, 60L, true, loaded),
+        )
+        assertTrue(aged.uncertain)
+        assertTrue(R.string.dod_question_block_reloading in aged.notices)
+        assertNotEquals(R.string.dod_question_empty_none, aged.title)
+    }
+
+    @Test
     fun everyAnswerAndEveryReceiptHasItsOwnEffect() {
         assertEquals(R.string.dod_question_effect_allow, dodAnswerEffect(MobileDodAnswer.ALLOW_CURRENT))
         assertEquals(R.string.dod_question_effect_low, dodAnswerEffect(MobileDodAnswer.TREAT_AS_LOW))

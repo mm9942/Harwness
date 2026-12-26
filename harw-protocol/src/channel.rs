@@ -116,6 +116,10 @@ pub const ASSISTANT_MEMORY_SPACES_FEATURE: &str = "assistant.memory.spaces.v2";
 /// an acknowledgement with this minor and all three ordered features admits it.
 pub const ASSISTANT_MEMORY_RELEASE_MINOR: u32 = 7;
 pub const ASSISTANT_MEMORY_RELEASE_FEATURE: &str = "assistant.memory.release.v1";
+/// Preview, confirm and check an explicit scan for waiting private candidates.
+/// The Memory carrier acknowledges it with minor 8 and all four ordered names.
+pub const ASSISTANT_MEMORY_RESCAN_MINOR: u32 = 8;
+pub const ASSISTANT_MEMORY_RESCAN_FEATURE: &str = "assistant.memory.rescan.v1";
 pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
 pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";
 pub const ASSISTANT_SCHEDULING_FEATURE: &str = "assistant.scheduling.v1";

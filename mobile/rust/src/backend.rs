@@ -24,6 +24,8 @@ pub(crate) struct Backend {
     managed_rollover: bool,
     #[cfg(feature = "local-host")]
     pub(crate) hybrid_model: Option<Arc<crate::local::SwitchingModel>>,
+    #[cfg(feature = "local-host")]
+    pub(crate) local_home: Option<crate::home::AppHome>,
     _guard: Option<Box<dyn Any + Send + Sync>>,
 }
 
@@ -40,6 +42,8 @@ impl Backend {
             managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: None,
         }
     }
@@ -56,6 +60,8 @@ impl Backend {
             managed_rollover: true,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: None,
         }
     }
@@ -76,6 +82,8 @@ impl Backend {
             managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: Some(guard),
         }
     }

@@ -2,7 +2,7 @@
 //! coordinator epoch and catalog guards. The store guard serializes access
 //! to the device enrollment, selection, individual grants and facts.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, task::Poll};
 
 use super::*;
 use crate::{
@@ -15,7 +15,10 @@ use harw_session_host::{
     AssistantAdmission, AssistantMemoryProvider, AssistantNotebookWitness, SessionHost,
 };
 
-struct Fleet(HashMap<AssistantInstanceRef, Source>);
+struct Fleet {
+    sources: HashMap<AssistantInstanceRef, Source>,
+    scans: Arc<rescan::Reviews>,
+}
 
 pub(crate) fn install_memory(
     host: &SessionHost,
@@ -49,10 +52,13 @@ pub(crate) fn install_memory(
     if removed != 0 {
         tracing::info!(removed, "Personal UIA memory entries reached their end");
     }
-    host.install_persistent_uia_memory(Arc::new(Fleet(sources)))
+    host.install_persistent_uia_memory(Arc::new(Fleet {
+        sources,
+        scans: Arc::default(),
+    }))
 }
 
-fn current(
+pub(super) fn current(
     source: &Source,
     record: &PersonalUiaRecord,
     member: &VerifiedUserMembership,
@@ -69,7 +75,7 @@ fn current(
     require_delegate_owner(&source.remote, member)
 }
 
-fn device_context<'a>(
+pub(super) fn device_context<'a>(
     source: &'a Source,
     record: &'a PersonalUiaRecord,
     member: &'a VerifiedUserMembership,
@@ -193,7 +199,10 @@ impl AssistantMemoryProvider for Fleet {
         {
             return Err(HostError::Revoked);
         }
-        let source = self.0.get(admission.instance()).ok_or(HostError::Revoked)?;
+        let source = self
+            .sources
+            .get(admission.instance())
+            .ok_or(HostError::Revoked)?;
         let member = admission.member();
         let context = Context {
             home: &source.home,
@@ -210,13 +219,20 @@ impl AssistantMemoryProvider for Fleet {
             now: Timestamp::now(),
         };
         let binding = digest(&(source.profile.as_str(), source.identity, record))?;
-        let (reply, snapshot) = review(&context, binding, admission.expires_at(), request, || {
-            current(source, record, member)?;
-            if !attached() {
-                return Err(HostError::Revoked);
-            }
-            Ok(())
-        })?;
+        let (reply, snapshot) = dispatch(
+            &context,
+            binding,
+            admission.expires_at(),
+            request,
+            Some((source, &self.scans)),
+            || {
+                current(source, record, member)?;
+                if !attached() {
+                    return Err(HostError::Revoked);
+                }
+                Ok(())
+            },
+        )?;
         let witness = Witness {
             source: source.clone(),
             member: member.clone(),
@@ -224,6 +240,14 @@ impl AssistantMemoryProvider for Fleet {
             snapshot,
             device_grant: context.device_grant,
             deadline: reply.expires_at,
+            pending: match &reply.result {
+                ResultView::RescanPending { proof } => Some(Pending {
+                    reviews: Arc::clone(&self.scans),
+                    proof: *proof,
+                    sharing: reply.sharing_revision,
+                }),
+                _ => None,
+            },
         };
         Ok((reply, Box::new(witness)))
     }
@@ -277,11 +301,23 @@ impl Enrollment {
     }
 }
 
+#[cfg(test)]
 pub(super) fn review(
     context: &Context<'_>,
     binding: ContentDigest,
     until: Timestamp,
     request: &AssistantMemoryRequest,
+    recheck: impl Fn() -> Result<(), HostError>,
+) -> Result<(AssistantMemoryReply, Snapshot), HostError> {
+    dispatch(context, binding, until, request, None, recheck)
+}
+
+fn dispatch(
+    context: &Context<'_>,
+    binding: ContentDigest,
+    until: Timestamp,
+    request: &AssistantMemoryRequest,
+    scans: Option<(&Source, &Arc<rescan::Reviews>)>,
     recheck: impl Fn() -> Result<(), HostError>,
 ) -> Result<(AssistantMemoryReply, Snapshot), HostError> {
     let context = &context.installed()?;
@@ -301,7 +337,11 @@ pub(super) fn review(
     recheck()?;
     let namespace = Namespace::new(record, context.member, Mode::Hosted)?;
     // An action on the shared spaces only reads this store.
-    let exclusive = request.action.writes() && !request.action.manages_shared();
+    // Rescan admission only changes the in-memory ticket. A separate worker
+    // acquires its own write lock after inference and a fresh authority check.
+    let exclusive = request.action.writes()
+        && !request.action.manages_shared()
+        && !request.action.requires_rescan();
     let mut store = store::Store::existing(context.instance, &namespace, exclusive)?;
     let mut state = store.read()?;
     let mut enrollment = state
@@ -336,7 +376,26 @@ pub(super) fn review(
         return Err(HostError::Revoked);
     }
     let mut deadline = enrollment.deadline(context, until)?;
-    let (result, commit) = if request.action.writes() {
+    let (result, commit) = if request.action.requires_rescan() {
+        let (source, scans) = scans.ok_or(HostError::Revoked)?;
+        if partial {
+            return Err(HostError::Revoked);
+        }
+        store.current()?;
+        recheck()?;
+        (
+            scans.request(
+                source,
+                context,
+                &enrollment,
+                &state,
+                &request.action,
+                &mut deadline,
+                &recheck,
+            )?,
+            false,
+        )
+    } else if request.action.writes() {
         enrollment.stage(context, &mut state, request, store.head(), &mut deadline)?
     } else {
         (
@@ -387,6 +446,13 @@ struct Witness {
     /// The delivery guard rechecks this exact grant before each frame.
     device_grant: Option<(NonZeroU64, Timestamp)>,
     deadline: Timestamp,
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    reviews: Arc<rescan::Reviews>,
+    proof: ContentDigest,
+    sharing: NonZeroU64,
 }
 
 impl AssistantNotebookWitness for Witness {
@@ -394,6 +460,16 @@ impl AssistantNotebookWitness for Witness {
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
+        match self.poll_while_current(transmit)? {
+            Poll::Ready(()) => Ok(()),
+            Poll::Pending => Err(PortError::Revoked),
+        }
+    }
+
+    fn poll_while_current(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<Poll<()>, PortError> {
         let namespace = Namespace::new(&self.record, &self.member, Mode::Hosted)
             .map_err(|_| PortError::Revoked)?;
         let context = Context {
@@ -410,19 +486,21 @@ impl AssistantNotebookWitness for Witness {
             source_epoch: Some(self.source.instance.coordinator.epoch),
             now: Timestamp::now(),
         };
-        release(
+        release_with_pending(
             &context,
             &namespace,
             &self.snapshot,
             self.deadline,
             || current(&self.source, &self.record, &self.member),
             transmit,
+            self.pending.as_ref().map(|pending| (pending, &self.source)),
         )
     }
 }
 
 /// Any intervening mutation, including a revoke-and-regrant, invalidates the
 /// prepared projection. Keep the shared store lock through frame publication.
+#[cfg(test)]
 pub(super) fn release(
     context: &Context<'_>,
     namespace: &Namespace,
@@ -431,10 +509,32 @@ pub(super) fn release(
     recheck: impl FnOnce() -> Result<(), HostError>,
     transmit: &mut dyn FnMut() -> Result<(), PortError>,
 ) -> Result<(), PortError> {
-    let mut store = store::Store::existing(context.instance, namespace, false)
-        .map_err(|_| PortError::Revoked)?;
+    match release_with_pending(
+        context, namespace, snapshot, deadline, recheck, transmit, None,
+    )? {
+        Poll::Ready(()) => Ok(()),
+        Poll::Pending => Err(PortError::Revoked),
+    }
+}
+
+fn release_with_pending(
+    context: &Context<'_>,
+    namespace: &Namespace,
+    snapshot: &Snapshot,
+    deadline: Timestamp,
+    recheck: impl FnOnce() -> Result<(), HostError>,
+    transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    pending: Option<(&Pending, &Source)>,
+) -> Result<Poll<()>, PortError> {
+    let mut store = match store::Store::existing(context.instance, namespace, false) {
+        Ok(store) => store,
+        Err(HostError::Busy(_)) if pending.is_some() && Timestamp::now() < deadline => {
+            return Ok(Poll::Pending);
+        }
+        Err(_) => return Err(PortError::Revoked),
+    };
     let state = store.read().map_err(|_| PortError::Revoked)?;
-    if digest(&state).map_err(|_| PortError::Revoked)? != snapshot.scope {
+    if pending.is_none() && digest(&state).map_err(|_| PortError::Revoked)? != snapshot.scope {
         return Err(PortError::Revoked);
     }
     recheck().map_err(|_| PortError::Revoked)?;
@@ -469,9 +569,104 @@ pub(super) fn release(
     if assistants.as_ref().map(|(_, current)| *current) != snapshot.shared {
         return Err(PortError::Revoked);
     }
-    store.current().map_err(|_| PortError::Revoked)?;
-    if Timestamp::now() >= deadline {
-        return Err(PortError::Revoked);
+    let mut publish = || {
+        store.current().map_err(|_| PortError::Revoked)?;
+        if Timestamp::now() >= deadline {
+            return Err(PortError::Revoked);
+        }
+        transmit()
+    };
+    if let Some((pending, source)) = pending {
+        pending
+            .reviews
+            .deliver_pending(
+                source,
+                context,
+                &state,
+                (pending.proof, pending.sharing),
+                &mut publish,
+            )
+            .map(Poll::Ready)
+    } else {
+        publish().map(Poll::Ready)
     }
-    transmit()
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use harw_protocol::uia::CoordinatorRef;
+
+    use super::*;
+    use crate::personal_uia_memory::spaces::tests::Fixture;
+
+    #[test]
+    fn an_exclusive_commit_defers_only_a_pending_rescan_before_transmit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = Fixture::new(Mode::Hosted)?;
+        fixture.create("a")?;
+        let context = fixture.context(true);
+        let namespace = fixture.namespace()?;
+        let record = context.record();
+        let source = Source {
+            home: context.home.to_path_buf(),
+            remote: context.home.to_path_buf(),
+            profile: harw_home::active_profile_name(context.home),
+            identity: identity(context.instance)?,
+            instance: AssistantInstanceRef {
+                key: record.instance.clone(),
+                coordinator: CoordinatorRef {
+                    node: record.coordinator_node.clone(),
+                    key_fingerprint: record.coordinator_key,
+                    epoch: context.source_epoch.ok_or("fixture epoch")?,
+                },
+            },
+            directory: Arc::new(context.instance.try_clone()?),
+        };
+        let snapshot = Snapshot {
+            scope: digest(&fixture.state()?)?,
+            projects: Vec::new(),
+            shared: None,
+            expiry: Timestamp::MAX,
+        };
+        let pending = Pending {
+            reviews: Arc::default(),
+            proof: ContentDigest::of(b"test proof without a ticket"),
+            sharing: NonZeroU64::MIN,
+        };
+        let rechecked = std::cell::Cell::new(false);
+        let check = |pending, deadline| {
+            release_with_pending(
+                &context,
+                &namespace,
+                &snapshot,
+                deadline,
+                || {
+                    rechecked.set(true);
+                    Ok(())
+                },
+                &mut || panic!("a response without a ticket must never transmit"),
+                pending,
+            )
+        };
+
+        let writing = store::Store::existing(context.instance, &namespace, true)?;
+        assert_eq!(
+            check(Some((&pending, &source)), Timestamp::MAX),
+            Ok(Poll::Pending)
+        );
+        assert_eq!(check(None, Timestamp::MAX), Err(PortError::Revoked));
+        assert_eq!(
+            check(Some((&pending, &source)), Timestamp::UNIX_EPOCH),
+            Err(PortError::Revoked)
+        );
+        assert!(!rechecked.get());
+
+        drop(writing);
+        assert_eq!(
+            check(Some((&pending, &source)), Timestamp::MAX),
+            Err(PortError::Revoked)
+        );
+        assert!(rechecked.get());
+        Ok(())
+    }
 }

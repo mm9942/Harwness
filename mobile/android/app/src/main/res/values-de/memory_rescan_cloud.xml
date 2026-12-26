@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_rescan_cloud_title">Gedächtnis anreichern</string>
+    <string name="memory_rescan_cloud_space">Gedächtnis · %1$s</string>
+    <string name="memory_rescan_cloud_model">%1$s / %2$s</string>
+    <string name="memory_rescan_cloud_server">Server · %1$s</string>
+    <string name="memory_rescan_cloud_origin">Modellziel · %1$s</string>
+    <string name="memory_rescan_cloud_origin_host">Der Server hat kein Modellziel angegeben.</string>
+    <string name="memory_rescan_cloud_scope">Dieser Server prüft deine UIA-Chats und freigegebene Arbeitschats deiner Geräte, auch aus dem Archiv. Ausgeschlossene Nachrichten, Projektchats und temporäre Chats bleiben außen vor. Bei Arbeitschats ist nur bekannt, wer sie eröffnet hat. Beiträge anderer können enthalten sein. Das Modell erhält bis zu 24 Auszüge in einer Anfrage mit höchstens 8 KiB.</string>
+    <string name="memory_rescan_cloud_consent">Darf das Modell diese Auszüge einmalig prüfen? Welche Vorschläge du speicherst, entscheidest du danach.</string>
+    <string name="memory_rescan_cloud_confirm">Freigabe prüfen</string>
+    <string name="memory_rescan_cloud_pending">Die Prüfung läuft. Hier kannst du den Fortschritt abrufen.</string>
+    <string name="memory_rescan_cloud_status">Fortschritt abrufen</string>
+    <string name="memory_rescan_cloud_counts">%1$s Chats geprüft · %2$s übersprungen · %3$s neue Vorschläge · %4$s schon vorhanden</string>
+    <string name="memory_rescan_cloud_limited">Einige Chats waren nicht verfügbar, bei älteren Nachrichten fehlte der Nachweis der Freigabe oder die Auswahl war voll.</string>
+    <string name="memory_rescan_cloud_waiting">Die Vorschläge warten auf deine Entscheidung.</string>
+    <string name="memory_rescan_cloud_review">Vorschläge prüfen</string>
+    <string name="memory_rescan_cloud_older">Dieser Server unterstützt die Chatprüfung noch nicht.</string>
+    <string name="memory_rescan_cloud_needs_target">Wähle einen privaten Speicherbereich, der online ist und in den du schreiben darfst.</string>
+</resources>

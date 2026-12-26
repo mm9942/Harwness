@@ -811,7 +811,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         .windowInsetsPadding(WindowInsets.safeDrawing),
                 ) {
                     HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = ::close) { ConnectionBadge(state) }
-                    DodScreen(cloud, state, dodAuthorization, route, sections, Modifier.weight(1f)) {
+                    DodScreen(cloud, state, dodAuthorization, route, sections, Modifier.weight(1f), startLocal = ::startLocalChatHost) {
                         window.dodRoute == route && route.current(dodAlertScope(cloud.state.value)) &&
                             !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
                     }
@@ -1285,7 +1285,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onRespondWork = { link, id, generation, response, stillOpen ->
                         authenticateLocalUiaWorkResponse(assistant, link, id, generation, response, stillOpen)
                     },
-                    roomExtras = { LocalUiaBookPanel(it) },
+                    roomExtras = { extras, tools -> LocalUiaBookPanel(extras, tools) },
                 )
             }
             legacyLocalWorkHandoff?.let { handoff ->
@@ -2267,7 +2267,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         )
                         if (dodTab != null && dodSections != null) {
                             DisposableEffect(dodTab.visit) { onDispose { dodAuthorization.cancel() } }
-                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, dodSections, Modifier.weight(1f)) {
+                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, dodSections, Modifier.weight(1f), startLocal = ::startLocalChatHost) {
                                 window.dodRoute == dodTab && !isFinishing &&
                                     lifecycle.currentState == Lifecycle.State.RESUMED
                             }

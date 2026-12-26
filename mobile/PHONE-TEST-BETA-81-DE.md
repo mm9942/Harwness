@@ -193,25 +193,26 @@ bist.
 1. Tippe auf **Cloud → Menü → Shell** und dann auf das **+** (**Neue
    Sitzung**). Fragt die App nach dem Host, wähle ihn. Prüfe die Angaben und
    tippe, wenn gefragt, auf **Auf dieser Quelle öffnen**.
-   Danach siehst du: ein Terminal. Ist die Leiste oben weg, tippe einmal ins
-   Terminal.
+   Beim Verbindungsaufbau steht **Verbinde…** am gewählten Ziel. Im Terminal
+   erkennst du den aktiven Tab an der pinken Fläche. Direkt darunter stehen
+   Konto und Host. Tippe einmal ins Terminal, um die Leiste einzublenden.
 2. Tippe `pwd` und die Eingabetaste.
    Danach siehst du: den Ordner, in dem du bist.
 3. Öffne mit **+** einen zweiten Tab und wechsle hin und her.
    Danach siehst du: Jeder Tab behält seinen Inhalt.
 4. Halte den Namen eines Tabs gedrückt und tippe auf **Duplizieren**.
    Danach siehst du: einen weiteren Tab, der im selben Startordner beginnt.
-5. Tippe am offenen Tab auf das **x** und bestätige mit **Dieses Terminal
-   beenden**.
-   Danach siehst du: Der Tab ist weg. Seine Sitzung ist wirklich beendet.
-6. Soll eine Sitzung weiterlaufen, nimm nicht das x. Tippe auf **ⓘ** und dann
-   auf **Abkoppeln** oder **Tab trennen**.
-   Danach siehst du: Du bist getrennt. Die Sitzung auf dem Server wurde nicht
-   beendet.
+5. Halte den duplizierten Tab gedrückt und wähle **Terminal beenden**.
+   Wenn genug Platz ist, bringt dich auch das **×** am aktiven Tab zur
+   Rückfrage. Bestätige mit **Dieses Terminal beenden**. Der Tab verschwindet,
+   sobald der Server das Ende bestätigt.
+6. Soll eine Sitzung weiterlaufen, halte den aktiven Tab gedrückt und tippe
+   auf **Abkoppeln** oder **Tab trennen**. In diesem Menü stehen auch die
+   Verbindungsdetails. Die Sitzung auf dem Server bleibt bestehen.
 
 Mehr als vier Tabs gehen nicht. War das Netz weg, tippe auf **Terminal erneut
 verbinden**. Was du vorher getippt hast, wird nicht noch einmal gesendet.
-Beende am Schluss alle Testsitzungen mit dem x.
+Beende am Schluss alle Testsitzungen über das Tab-Menü.
 
 ## 10 Dateien auf dem Server (3 Minuten)
 
@@ -247,6 +248,11 @@ zurücknehmen](CLOUD-FILES.md#allow-and-withdraw-writing).
    in einem Satz, ob du etwas tun musst.
 2. Öffne **Vorfälle** und dann **Posteingang**.
    Danach siehst du: Einträge oder einen klaren Satz, warum dort nichts steht.
+3. Tippe unter **Offene Fragen** auf **DoD-Assistent öffnen** oder bei einer
+   Frage auf **Antwort vorschlagen**. Bei einem externen Modell prüfst du
+   vor der ersten Nachricht den Anbieter und die Angaben, die er erhält.
+   Frag, was die Optionen bedeuten. Nach dem Schließen des Chats muss die
+   Frage weiterhin offen sein, sofern sie niemand anders beantwortet hat.
 
 „Es ist nicht bekannt, ob alles in Ordnung ist.“ ist eine ehrliche Antwort und
 kein Fehler der App. Beantworte eine Frage nur, wenn du weißt, worum es geht.

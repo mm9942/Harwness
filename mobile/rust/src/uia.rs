@@ -1591,17 +1591,124 @@ fn chat_memory_profile(
     session_id: &str,
 ) -> Result<MobileLocalMemoryProfile, MobileError> {
     check_key(session_id)?;
-    match read_assign_checked(home)?
-        .profiles
-        .get(session_id)
-        .map(String::as_str)
-    {
+    memory_profile(&read_assign_checked(home)?, session_id)
+}
+
+fn memory_profile(
+    assignments: &Assignments,
+    session_id: &str,
+) -> Result<MobileLocalMemoryProfile, MobileError> {
+    match assignments.profiles.get(session_id).map(String::as_str) {
         None | Some(PROFILE_LOCAL) => Ok(MobileLocalMemoryProfile::LocalIndependent),
         Some(PROFILE_NO_MEMORY) => Ok(MobileLocalMemoryProfile::NoMemory),
         Some(_) => Err(rejected(
             "Das Erinnerungsprofil dieses Chats ist nicht lesbar.",
         )),
     }
+}
+
+/// Exact saved UIA definition of a memory review. Never resolves the profile default.
+#[cfg(feature = "local-host")]
+pub(crate) fn memory_review_target(home: &AppHome, uia_id: &str) -> Result<PathBuf, MobileError> {
+    check_key(uia_id)?;
+    let _definitions = DEFINITION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _system = SYSTEM_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    UiaStore { home: home.clone() }
+        .scan_catalog(false)?
+        .into_iter()
+        .find_map(|(directory, id, _)| (id == uia_id).then_some(directory))
+        .ok_or_else(missing_chat_uia)
+}
+
+/// Bind every page and the final one-shot admission to the same profile, UIA
+/// and chat permissions. Unrelated ordinary model or caption edits do not
+/// change this version. All maps have deterministic key order.
+#[cfg(feature = "local-host")]
+pub(crate) fn memory_review_revision(home: &AppHome, uia_id: &str) -> Result<String, MobileError> {
+    let active = harw_home::active_profile_name(home.home());
+    if harw_home::profile_dir(home.home(), &active).as_deref().ok() != Some(home.profile_dir()) {
+        return Err(MobileError::Revoked);
+    }
+    let directory = memory_review_target(home, uia_id)?;
+    let assignments = read_assign_checked(home)?;
+    let bytes = serde_json::to_vec(&(
+        "harw-local-review-v1",
+        active,
+        directory,
+        uia_id,
+        assignments.sessions,
+        assignments.profiles,
+        assignments.uia_models.get(uia_id),
+    ))
+    .map_err(|_| MobileError::Revoked)?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+/// One snapshot of the saved assignment and memory setting. A chat without
+/// an explicit assignment is eligible for the selected local UIA's review.
+#[cfg(feature = "local-host")]
+pub(crate) fn chat_can_teach_uia(
+    home: &AppHome,
+    session_id: &str,
+    uia_id: &str,
+) -> Result<bool, MobileError> {
+    check_key(session_id)?;
+    let assignments = read_assign_checked(home)?;
+    let assigned = assignments.sessions.get(session_id);
+    if let Some(id) = assigned {
+        check_key(id)?;
+    }
+    Ok(
+        memory_profile(&assignments, session_id)? == MobileLocalMemoryProfile::LocalIndependent
+            && assigned.is_none_or(|id| id == uia_id),
+    )
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn memory_review_needs_a_unique_target_and_respects_saved_chat_scope()
+-> Result<(), Box<dyn std::error::Error>> {
+    let files = tempfile::tempdir()?;
+    let home = AppHome::open(files.path())?;
+    let target = memory_review_target(&home, PHONE_UIA_ID)?;
+    let initial = memory_review_revision(&home, PHONE_UIA_ID)?;
+    assert!(memory_review_target(&home, "no-such-uia").is_err());
+    assert!(chat_can_teach_uia(&home, "chat", PHONE_UIA_ID)?);
+
+    let mut assignments = Assignments::default();
+    assignments
+        .sessions
+        .insert("chat".into(), "other-uia".into());
+    write_assign(&home, &assignments)?;
+    assert!(!chat_can_teach_uia(&home, "chat", PHONE_UIA_ID)?);
+    assert_ne!(memory_review_revision(&home, PHONE_UIA_ID)?, initial);
+
+    assignments
+        .sessions
+        .insert("chat".into(), PHONE_UIA_ID.into());
+    write_assign(&home, &assignments)?;
+    assert!(chat_can_teach_uia(&home, "chat", PHONE_UIA_ID)?);
+    let permitted = memory_review_revision(&home, PHONE_UIA_ID)?;
+    assignments
+        .profiles
+        .insert("chat".into(), PROFILE_NO_MEMORY.into());
+    write_assign(&home, &assignments)?;
+    assert!(!chat_can_teach_uia(&home, "chat", PHONE_UIA_ID)?);
+    assert_ne!(memory_review_revision(&home, PHONE_UIA_ID)?, permitted);
+    std::fs::write(assign_path(&home), b"unreadable assignment")?;
+    assert!(chat_can_teach_uia(&home, "chat", PHONE_UIA_ID).is_err());
+    assert!(memory_review_revision(&home, PHONE_UIA_ID).is_err());
+
+    let duplicate = home.profile_dir().join("agents").join("duplicate");
+    std::fs::create_dir(&duplicate)?;
+    std::fs::copy(
+        target.join("definition.toml"),
+        duplicate.join("definition.toml"),
+    )?;
+    assert!(memory_review_target(&home, PHONE_UIA_ID).is_err());
+    Ok(())
 }
 
 /// Whether this chat may use attached memories. An error is never a yes.
@@ -1715,10 +1822,7 @@ fn memory_profile_of_a_chat_survives_reopen_model_and_uia_changes()
     set_chat_model(&home, "one", Some("local-gguf/own-qwen".into()))?;
     store.set_session_uia("one".into(), None)?;
     let reopened = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
-    assert_eq!(
-        reopened.memory_profile_for_session("one".into())?,
-        NoMemory
-    );
+    assert_eq!(reopened.memory_profile_for_session("one".into())?, NoMemory);
     assert_eq!(profile("two")?, LocalIndependent);
     assert!(!chat_uses_memory(&home, "one")? && chat_uses_memory(&home, "two")?);
 
@@ -2814,8 +2918,7 @@ mod edit_tests {
         let dir = dir_of(&store, &id)?;
         let before = files(&dir)?;
         let saved = store.saved_uia_setup(id.clone())?;
-        let changes =
-            |setup| store.preview_uia_changes(id.clone(), saved.revision.clone(), setup);
+        let changes = |setup| store.preview_uia_changes(id.clone(), saved.revision.clone(), setup);
         assert_eq!(changes(saved.setup.clone()), Ok(Vec::new()));
 
         let edited = UiaSetup {
@@ -3040,9 +3143,8 @@ mod persona_tests {
         let dir = dir_of(&store, &id)?;
         let before = files(&dir)?;
         let saved = store.saved_uia_setup(id.clone())?;
-        let changes = |persona| {
-            store.preview_uia_changes(id.clone(), saved.revision.clone(), setup(persona))
-        };
+        let changes =
+            |persona| store.preview_uia_changes(id.clone(), saved.revision.clone(), setup(persona));
         // Without a persona in the request the stored one stays.
         assert_eq!(changes(None), Ok(Vec::new()));
         assert_eq!(changes(Some(persona())), Ok(Vec::new()));
