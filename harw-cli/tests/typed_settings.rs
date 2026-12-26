@@ -91,7 +91,7 @@ fn inline_siblings_are_never_discarded() -> Result {
     let home = dir.path();
     set(home, "jobs.max_running", "4", "--global", true)?;
     let file = home.join("profiles/default/config.toml");
-    let seed = "agent_compiler = { keep_versions = 2 }\n";
+    let seed = "config_version = 1\nagent_compiler = { keep_versions = 2 }\n";
     fs::write(&file, seed)?;
     set(
         home,
@@ -135,7 +135,7 @@ fn busy_writer_and_invalid_reset_leave_profile_untouched() -> Result {
     set(home, "jobs.max_running", "10", "--global", false)?;
     assert_eq!(fs::read(&file)?, before);
     drop(lock);
-    let seed = "active_uia_definition = 'missing-fixture@999'\n[jobs]\nmax_running = 8\n";
+    let seed = "config_version = 1\nactive_uia_definition = 'missing-fixture@999'\n[jobs]\nmax_running = 8\n";
     fs::write(&file, seed)?;
     let output = Command::new(env!("CARGO_BIN_EXE_harw"))
         .env_clear()
