@@ -2378,8 +2378,10 @@ impl RuntimeAssemblyBuilder {
             }
             crate::model::installed_personal_uia_provider(&config, provider, model)?;
             if config
-                .models
-                .get(model.as_str())
+                .find_model(&harw_config::ModelRef::new(
+                    provider.as_str(),
+                    model.as_str(),
+                ))
                 .is_some_and(|entry| entry.capabilities.tool_calling == Some(false))
             {
                 return Err(RuntimeError::Provider {
@@ -6076,7 +6078,7 @@ fn resolve_root_uia_reasoning_effort_defaults(
         .and_then(|id| config.providers.get(id))
         .and_then(|provider| provider.default_reasoning_effort);
     let model_default = model_id
-        .and_then(|id| config.models.get(id))
+        .and_then(|id| route_model(config, provider_id, id))
         .and_then(|model| model.default_reasoning_effort);
     let agent_default = uia_ir.reasoning_effort().map(str::to_owned);
     (provider_default, model_default, agent_default)
@@ -6416,18 +6418,9 @@ fn mixed_tool_model(
     let provider = model.pinned_provider_id().or(configured_provider);
     let selected = id
         .zip(provider.as_deref())
-        .and_then(|(id, provider)| {
-            let mut matches = config.models.iter().filter(|(alias, candidate)| {
-                (*alias == id
-                    || candidate.id == id
-                    || candidate.aliases.iter().any(|alias| alias == id))
-                    && candidate.provider == provider
-            });
-            let entry = matches.next()?;
-            matches.next().is_none().then_some(entry)
-        })
+        .and_then(|(id, provider)| Some((id, sole_model_of(config, provider, id)?)))
         .filter(|(_, model)| model.capabilities.tool_calling == Some(true));
-    let Some((alias, model)) = selected else {
+    let Some((requested, model)) = selected else {
         return Err(RuntimeError::Provider {
             detail: "mixed tools require a selected provider and model with verified tool calling"
                 .into(),
@@ -6440,7 +6433,7 @@ fn mixed_tool_model(
             detail: "mixed tools require a configured model context window".into(),
         })?;
     let mut models: std::collections::BTreeSet<_> = model.aliases.iter().cloned().collect();
-    models.insert(alias.clone());
+    models.insert(requested.to_owned());
     models.insert(model.id.clone());
     Ok(MixedToolModel {
         provider: model.provider.clone(),
@@ -7688,7 +7681,153 @@ fn model_limits_for_provider(
     limits
 }
 
+/// Der Eintrag genau dieses Anbieters: Modell-ID, sonst Schlüssel der alten
+/// Map. Keine Aliase.
+fn exact_model<'a>(
+    config: &'a ResolvedConfig,
+    provider: &str,
+    name: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    config
+        .find_model(&harw_config::ModelRef::new(provider, name))
+        .or_else(|| {
+            config
+                .models
+                .get(name)
+                .filter(|model| model.provider == provider)
+        })
+}
+
+/// Wie [`exact_model`], danach auch über einen Alias dieses Anbieters.
+fn named_model<'a>(
+    config: &'a ResolvedConfig,
+    provider: &str,
+    name: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    exact_model(config, provider, name).or_else(|| {
+        config
+            .models_of(provider)
+            .into_iter()
+            .find(|model| model.aliases.iter().any(|alias| alias == name))
+    })
+}
+
+/// Alle Anbieter mit mindestens einem Modell, sortiert.
+fn model_providers(config: &ResolvedConfig) -> std::collections::BTreeSet<&str> {
+    config
+        .model_index
+        .keys()
+        .map(|target| target.provider.as_str())
+        .chain(config.models.values().map(|model| model.provider.as_str()))
+        .collect()
+}
+
+/// Wer `name` anbietet, höchstens ein Eintrag je Anbieter. Aliase zählen nur,
+/// wenn kein Anbieter die Kennung selbst führt.
+fn model_offers<'a>(config: &'a ResolvedConfig, name: &str) -> Vec<&'a harw_config::ModelToml> {
+    let providers = model_providers(config);
+    let exact: Vec<_> = providers
+        .iter()
+        .filter_map(|provider| exact_model(config, provider, name))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    providers
+        .iter()
+        .filter_map(|provider| named_model(config, provider, name))
+        .collect()
+}
+
+/// Der Eintrag zu `name`, wenn genau ein Anbieter ihn führt.
+fn sole_offer<'a>(config: &'a ResolvedConfig, name: &str) -> Option<&'a harw_config::ModelToml> {
+    let mut offers = model_offers(config, name).into_iter();
+    let only = offers.next()?;
+    offers.next().is_none().then_some(only)
+}
+
+/// Modelleintrag einer Route für die Effort-Vorgaben, ohne Aliase.
+///
+/// Der eigene Eintrag des Anbieters hat Vorrang. Führt er die ID nicht, zählt
+/// der Eintrag des einzigen anderen Anbieters; bei mehreren gilt keiner.
+pub(crate) fn route_model<'a>(
+    config: &'a ResolvedConfig,
+    provider: Option<&str>,
+    id: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    if let Some(own) = provider.and_then(|provider| exact_model(config, provider, id)) {
+        return Some(own);
+    }
+    let mut offers = model_providers(config)
+        .into_iter()
+        .filter_map(|provider| exact_model(config, provider, id));
+    let only = offers.next()?;
+    offers.next().is_none().then_some(only)
+}
+
+/// Das eine Modell, das `name` bei genau diesem Anbieter meint (ID, Alias oder
+/// Schlüssel der alten Map).
+///
+/// `None`, wenn es fehlt oder mehrdeutig ist. Auch doppelte Einträge der alten
+/// Map zählen als mehrdeutig. Andere Anbieter werden nie geliefert.
+pub(crate) fn sole_model_of<'a>(
+    config: &'a ResolvedConfig,
+    provider: &str,
+    name: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    let keyed = config
+        .models
+        .get(name)
+        .filter(|model| model.provider == provider)
+        .map(|model| model.id.as_str());
+    let mut matches = config.models_of(provider).into_iter().filter(|model| {
+        model.id == name
+            || keyed == Some(model.id.as_str())
+            || model.aliases.iter().any(|alias| alias == name)
+    });
+    let only = matches.next()?;
+    let duplicate = config
+        .models
+        .values()
+        .filter(|model| model.provider == provider && model.id == only.id)
+        .nth(1)
+        .is_some();
+    (matches.next().is_none() && !duplicate).then_some(only)
+}
+
+/// Grenzen des Modells genau dieses Anbieters, wenn die Suche nach der bloßen
+/// ID sie nicht sicher liefert.
+///
+/// # Rückgabe
+/// `None`, wenn der Anbieter das Modell nicht führt, es als einziger anbietet
+/// (dann stimmt die Suche nach der ID schon) oder kein Fenster bekannt ist.
+/// `thinking` bleibt `false` wie bei der Ausgabereserve der Kinder.
+pub(crate) fn shared_model_limits(
+    config: &ResolvedConfig,
+    provider: &str,
+    model: &str,
+) -> Option<harw_core::ActiveModelLimits> {
+    named_model(config, provider, model)?;
+    if sole_offer(config, model).is_some_and(|only| only.provider == provider) {
+        return None;
+    }
+    let (limits, _) = lookup_model_limits(config, model, Some(provider));
+    limits.known.then(|| harw_core::ActiveModelLimits {
+        window_tokens: limits.context_window,
+        max_output_tokens: [limits.configured_max_output, limits.catalog_max_output]
+            .into_iter()
+            .flatten()
+            .filter(|max| *max > 0)
+            .min(),
+        thinking: false,
+    })
+}
+
 /// Die Nachschlage-Logik von [`model_limits_for`] ohne Warnung.
+///
+/// Mit `provider_id` gilt der Eintrag dieses Anbieters. Ohne ihn ist eine ID,
+/// die mehrere Anbieter führen, mehrdeutig: dann gelten die kleinsten Grenzen
+/// aller Angebote, nie die eines zufällig gewählten Anbieters.
 ///
 /// Trifft `model_id` keinen Eintrag, gilt die Form `<provider>/<id>`: der
 /// Teil vor dem ersten `/` muss dann der Provider des Eintrags sein (und
@@ -7703,14 +7842,27 @@ fn lookup_model_limits(
     model_id: &str,
     provider_id: Option<&str>,
 ) -> (ModelLimits, bool) {
+    if provider_id.is_none() {
+        let offers = model_offers(config, model_id);
+        if offers.len() > 1 {
+            // Mit gesetztem Anbieter endet die Rekursion nach einer Stufe.
+            let smallest = offers
+                .into_iter()
+                .map(|offer| lookup_model_limits(config, model_id, Some(offer.provider.as_str())))
+                .reduce(|(left, left_local), (right, right_local)| {
+                    (smaller_limits(left, right), left_local || right_local)
+                });
+            if let Some(smallest) = smallest {
+                return smallest;
+            }
+        }
+    }
     if let Some(limits) = foundry_model_limits(config, model_id, provider_id) {
         return (limits, false);
     }
-    let configured = config.models.get(model_id).or_else(|| {
-        config.models.values().find(|model| {
-            model.id == model_id || model.aliases.iter().any(|alias| alias.as_str() == model_id)
-        })
-    });
+    let configured = provider_id
+        .and_then(|provider| named_model(config, provider, model_id))
+        .or_else(|| sole_offer(config, model_id));
     let qualified = match configured {
         Some(_) => None,
         None => model_id.split_once('/').filter(|(provider, name)| {
@@ -7724,17 +7876,7 @@ fn lookup_model_limits(
     }
     let configured = configured.or_else(|| {
         let (provider, name) = qualified?;
-        config
-            .models
-            .get(name)
-            .filter(|model| model.provider == provider)
-            .or_else(|| {
-                config.models.values().find(|model| {
-                    model.provider == provider
-                        && (model.id == name
-                            || model.aliases.iter().any(|alias| alias.as_str() == name))
-                })
-            })
+        named_model(config, provider, name)
     });
     let catalog = builtin_catalog();
     // Runde 7, Teil L3: Ein lokal betriebenes Modell (vLLM/LM Studio/Ollama)
@@ -7771,6 +7913,19 @@ fn lookup_model_limits(
     (limits, local)
 }
 
+/// Die vorsichtige Verbindung zweier Grenzen: kleinere Werte, und bekannt nur,
+/// wenn beide bekannt sind.
+fn smaller_limits(left: ModelLimits, right: ModelLimits) -> ModelLimits {
+    let smaller = |left: Option<u64>, right: Option<u64>| left.into_iter().chain(right).min();
+    ModelLimits {
+        context_window: left.context_window.min(right.context_window),
+        configured_max_output: smaller(left.configured_max_output, right.configured_max_output),
+        catalog_max_output: smaller(left.catalog_max_output, right.catalog_max_output),
+        thinking: left.thinking || right.thinking,
+        known: left.known && right.known,
+    }
+}
+
 /// Applies provider limits only when the route is known; two providers may
 /// expose the same deployment name with different limits.
 fn foundry_model_limits(
@@ -7778,34 +7933,20 @@ fn foundry_model_limits(
     model_id: &str,
     provider_id: Option<&str>,
 ) -> Option<ModelLimits> {
-    let mut matching_models = config.models.iter().filter_map(|(key, model)| {
-        (key == model_id || model.id == model_id || model.aliases.iter().any(|id| id == model_id))
-            .then_some(model)
-    });
     let route = provider_id
         .or_else(|| {
             (config.harness.default_model.as_deref() == Some(model_id))
                 .then_some(config.harness.default_provider.as_deref())
                 .flatten()
         })
-        .or_else(|| {
-            let mut matches = matching_models.clone();
-            let route = matches.next()?.provider.as_str();
-            matches
-                .all(|model| model.provider == route)
-                .then_some(route)
-        })?;
+        .or_else(|| sole_offer(config, model_id).map(|model| model.provider.as_str()))?;
     let provider = config.providers.get(route)?;
     if !provider.enabled || provider.api != "openai-chat" {
         return None;
     }
     let limits =
         harw_provider_http::azure_foundry_chat_token_limits(route, &provider.base_url, model_id)?;
-    let configured = config
-        .models
-        .get(model_id)
-        .filter(|model| model.provider == route)
-        .or_else(|| matching_models.find(|model| model.provider == route));
+    let configured = named_model(config, route, model_id);
     let context_window = u64::from(limits.context_window);
     let max_output = u64::from(limits.max_output_tokens);
     Some(ModelLimits {
@@ -9491,7 +9632,15 @@ impl RuntimeAssembly {
                 None => self.root_provider_id(),
             }
         });
-        let model = model.map(|model| crate::live_model::resolve_model_id(&self.config, &model));
+        let model = model.map(|model| {
+            provider
+                .as_deref()
+                .and_then(|provider| named_model(&self.config, provider, &model))
+                .map_or_else(
+                    || crate::live_model::resolve_model_id(&self.config, &model),
+                    |entry| entry.id.clone(),
+                )
+        });
         (provider, model)
     }
 
@@ -11085,6 +11234,118 @@ mod tests {
         }
     }
 
+    /// Zwei Anbieter führen `shared-model`; in der alten Map steht nur der
+    /// Eintrag von `survivor`, wie nach dem Laden.
+    fn shared_model_config(
+        survivor: &str,
+        adjust: impl Fn(&mut harw_config::ModelToml),
+    ) -> ResolvedConfig {
+        let mut config = two_provider_config();
+        for (provider, window, max) in [("local-a", 32_000, 2_000), ("local-b", 64_000, 1_000)] {
+            let mut model = model_toml("shared-model", Some(window), Some(max));
+            model.provider = provider.to_owned();
+            adjust(&mut model);
+            if provider == survivor {
+                config
+                    .models
+                    .insert("shared-model".to_owned(), model.clone());
+            }
+            config.model_index.insert(
+                harw_config::ModelRef::new(provider, "shared-model"),
+                harw_config::ModelEntry {
+                    effective: model.clone(),
+                    reported: model,
+                    own_fields: std::collections::BTreeSet::new(),
+                    file: None,
+                },
+            );
+        }
+        config
+    }
+
+    #[test]
+    fn two_providers_with_one_model_id_keep_their_own_limits() {
+        for survivor in ["local-a", "local-b"] {
+            let config = shared_model_config(survivor, |_| {});
+            for (provider, window, max) in [("local-a", 32_000, 2_000), ("local-b", 64_000, 1_000)]
+            {
+                let limits = model_limits_for_provider(&config, "shared-model", Some(provider));
+                assert!(limits.known, "{provider}, {survivor}");
+                assert_eq!(limits.context_window, window, "{provider}, {survivor}");
+                assert_eq!(
+                    limits.configured_max_output,
+                    Some(max),
+                    "{provider}, {survivor}"
+                );
+            }
+            // Ohne Anbieter gelten die kleinsten Werte beider Angebote.
+            let bare = model_limits_for(&config, "shared-model");
+            assert!(bare.known, "{survivor}");
+            assert_eq!(bare.context_window, 32_000, "{survivor}");
+            assert_eq!(bare.configured_max_output, Some(1_000), "{survivor}");
+            // Ein dritter Anbieter bekommt keinen der beiden Einträge.
+            assert!(
+                !model_limits_for_provider(&config, "shared-model", Some("local-c")).known,
+                "{survivor}"
+            );
+            assert!(route_model(&config, Some("local-c"), "shared-model").is_none());
+            assert!(route_model(&config, None, "shared-model").is_none());
+        }
+    }
+
+    #[test]
+    fn one_offer_in_the_old_map_gives_the_same_limits_with_and_without_a_provider() {
+        let mut config = two_provider_config();
+        let mut model = model_toml("solo-model", Some(48_000), Some(3_000));
+        model.provider = "local-b".to_owned();
+        config.models.insert("solo-model".to_owned(), model);
+        let bare = model_limits_for(&config, "solo-model");
+        assert_eq!(bare.context_window, 48_000);
+        for provider in ["local-a", "local-b"] {
+            assert_eq!(
+                model_limits_for_provider(&config, "solo-model", Some(provider)),
+                bare,
+                "{provider}"
+            );
+            assert_eq!(shared_model_limits(&config, provider, "solo-model"), None);
+        }
+    }
+
+    #[test]
+    fn mixed_tools_check_the_model_of_the_selected_provider() {
+        let echo = harw_core::EchoModelProvider::new("echo");
+        for survivor in ["local-a", "local-b"] {
+            let config = shared_model_config(survivor, |model| {
+                model.capabilities.tool_calling = Some(model.provider == "local-a");
+            });
+            let select = |provider: &str, model: &str| {
+                mixed_tool_model(
+                    &config,
+                    &echo,
+                    Some((Some(model), Some(provider.to_owned()))),
+                )
+            };
+            assert!(
+                select("local-a", "shared-model").is_ok_and(|selection| {
+                    selection.provider == "local-a"
+                        && selection.models.contains("shared-model")
+                        && selection.max_schema_bytes == 2_000
+                }),
+                "{survivor}"
+            );
+            for (provider, model) in [
+                ("local-b", "shared-model"),
+                ("local-c", "shared-model"),
+                ("local-a", "unknown-model"),
+            ] {
+                assert!(
+                    select(provider, model).is_err(),
+                    "{provider}/{model}, {survivor}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn effective_root_model_follows_the_uia_pair_only_for_uia_roots() -> TestResult {
         let mut config = two_provider_config();
@@ -11871,6 +12132,100 @@ mod tests {
                 job_store: None,
                 approval_store: None,
             })
+    }
+
+    /// Ergänzt [`build_fixture_with_default_provider_effort`] um den Anbieter
+    /// `other-provider` und je eine Modelldatei für beide Anbieter.
+    fn write_two_provider_models(
+        fixture: &BuildFixture,
+        model_toml: impl Fn(&str) -> String,
+    ) -> TestResult {
+        let profile = fixture.home.join("profiles/default");
+        std::fs::write(
+            profile.join("providers/other-provider.toml"),
+            "name = \"other-provider\"\n\
+             api = \"openai-chat\"\n\
+             base_url = \"http://127.0.0.1:11434/v1\"\n\
+             auth_header = \"none\"\n",
+        )?;
+        for provider in ["fixture-provider", "other-provider"] {
+            std::fs::write(
+                profile.join(format!("models/pair-{provider}.toml")),
+                format!("provider = \"{provider}\"\n{}", model_toml(provider)),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_root_route_resolves_an_alias_at_its_own_provider() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        write_two_provider_models(&fixture, |provider| {
+            format!("id = \"{provider}-own\"\naliases = [\"shared\"]\n")
+        })?;
+        let assembly = fixture_builder(EntryKind::LocalEcho, &fixture)
+            .build()
+            .map_err(ctx("LocalEcho montiert"))?;
+        for provider in ["fixture-provider", "other-provider"] {
+            assert_eq!(
+                assembly.resolved_root_route(Some(provider), Some("shared")),
+                (Some(provider.to_owned()), Some(format!("{provider}-own")))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_work_checks_tool_support_of_the_approved_pair() -> TestResult {
+        const REFUSED: &str = "does not support tools for the work lane";
+        // Je einmal lehnt jeder der beiden Anbieter Werkzeuge ab, damit der
+        // zuletzt gelesene Eintrag nicht zufällig passt.
+        for refusing in ["fixture-provider", "other-provider"] {
+            let fixture = build_fixture_with_default_provider_effort("low")?;
+            write_two_provider_models(&fixture, |provider| {
+                format!(
+                    "id = \"shared\"\n[capabilities]\ntool_calling = {}\n",
+                    provider != refusing
+                )
+            })?;
+            for provider in ["fixture-provider", "other-provider"] {
+                let mut builder =
+                    fixture_builder(EntryKind::Tui, &fixture).model(ModelSource::Configured);
+                builder.spec.approval_override = Some(ApprovalMode::AlwaysAsk);
+                let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
+                let id = "harwness.agent.fixture-uia@1";
+                let definition = harw_protocol::uia::DefinitionRef {
+                    id: id.to_owned(),
+                    revision: std::num::NonZeroU64::MIN,
+                    digest: definitions
+                        .executable_agents
+                        .get(id)
+                        .ok_or(TestError::Missing("configured UIA definition"))?
+                        .snapshot_id()
+                        .to_string()
+                        .parse::<harw_types::ContentDigest>()
+                        .map_err(ctx("fixture digest"))?,
+                };
+                let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+                let error = builder
+                    .session_events(events)
+                    .personal_work(
+                        definition,
+                        ProviderId::from(provider),
+                        ModelId::from("shared"),
+                        Arc::new(|| true),
+                    )
+                    .build()
+                    .err()
+                    .map(|error| error.to_string());
+                assert_eq!(
+                    error.as_deref().is_some_and(|text| text.contains(REFUSED)),
+                    provider == refusing,
+                    "{provider}, {refusing}: {error:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

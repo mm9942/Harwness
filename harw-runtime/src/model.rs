@@ -35,11 +35,12 @@
 //! [`build_root_model`] entspricht dem Aufruf mit `None` und deckt damit
 //! `env:`-, `file:`- und `file-json:`-Referenzen ab.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use harw_config::ResolvedConfig;
+use harw_config::{ModelRef, ResolvedConfig, UiaWorkerModelChoice, UiaWorkerModelSource};
 use harw_core::{
     EchoModelProvider, ModelError, ModelFuture, ModelProvider, ModelRequest, PinnedModelProvider,
 };
@@ -535,10 +536,11 @@ pub(crate) fn installed_personal_uia_provider<'a>(
         .get(provider.as_str())
         .filter(|provider| provider.enabled)
         .ok_or_else(|| personal_route_error("the selected personal UIA provider is not enabled"))?;
-    if !config
-        .models
-        .get(model.as_str())
-        .is_some_and(|entry| entry.id == model.as_str() && entry.provider == provider.as_str())
+    // Freigabegrenze: nur genau dieses Paar zählt, kein Alias und kein
+    // anderer Name desselben Anbieters.
+    if config
+        .find_model(&ModelRef::new(provider.as_str(), model.as_str()))
+        .is_none()
     {
         return Err(personal_route_error(
             "the selected personal UIA model is not cataloged for that provider",
@@ -625,7 +627,7 @@ enum DefaultModelResolution {
 
 /// `true`, wenn `provider_id` einen tatsächlich konfigurierten, aktivierten
 /// Provider bezeichnet.
-fn provider_is_usable(config: &ResolvedConfig, provider_id: &str) -> bool {
+pub(crate) fn provider_is_usable(config: &ResolvedConfig, provider_id: &str) -> bool {
     config
         .providers
         .get(provider_id)
@@ -642,7 +644,9 @@ fn provider_is_usable(config: &ResolvedConfig, provider_id: &str) -> bool {
 /// machen: statt `harw_provider_http::build_provider_with_home` sofort mit
 /// einem Konfigurationsfehler scheitern zu lassen, wählt diese Funktion —
 /// deterministisch, sortiert nach Modell-Kennung — das erste katalogisierte
-/// Modell (`config.models`), dessen Provider vorhanden und aktiviert ist.
+/// Modell ([`crate::live_model::catalog_models`]), dessen Provider vorhanden
+/// und aktiviert ist. Führen mehrere nutzbare Provider dieselbe Kennung, gilt
+/// der konfigurierte `default_provider`, sonst der alphabetisch erste.
 ///
 /// Das aktuell konfigurierte Paar gilt bereits als nutzbar, sobald
 /// `default_provider` einen vorhandenen, aktivierten Provider bezeichnet und
@@ -667,19 +671,38 @@ fn resolve_default_model(config: &ResolvedConfig) -> DefaultModelResolution {
         return DefaultModelResolution::AsConfigured;
     }
 
-    let mut model_ids: Vec<&String> = config.models.keys().collect();
-    model_ids.sort();
-    for model_id in model_ids {
-        let provider = &config.models[model_id].provider;
-        if provider_is_usable(config, provider) {
-            return DefaultModelResolution::Fallback {
-                provider: provider.clone(),
-                model: model_id.clone(),
-            };
-        }
-    }
+    let configured_provider = config.harness.default_provider.as_deref();
+    crate::live_model::catalog_models(config)
+        .into_iter()
+        .filter(|entry| provider_is_usable(config, &entry.provider))
+        .min_by_key(|entry| {
+            (
+                entry.id.as_str(),
+                Some(entry.provider.as_str()) != configured_provider,
+                entry.provider.as_str(),
+            )
+        })
+        .map_or(DefaultModelResolution::NoneUsable, |entry| {
+            DefaultModelResolution::Fallback {
+                provider: entry.provider.clone(),
+                model: entry.id.clone(),
+            }
+        })
+}
 
-    DefaultModelResolution::NoneUsable
+/// Provider und Modell, die der Vorgabe-Router ohne eigene Wahl einer
+/// Anfrage nutzt: das konfigurierte Paar oder der Rückfall aus
+/// [`resolve_default_model`]; `None`, wenn nichts nutzbar ist.
+pub(crate) fn effective_default_route(config: &ResolvedConfig) -> Option<(String, String)> {
+    match resolve_default_model(config) {
+        DefaultModelResolution::AsConfigured => config
+            .harness
+            .default_provider
+            .clone()
+            .zip(config.harness.default_model.clone()),
+        DefaultModelResolution::Fallback { provider, model } => Some((provider, model)),
+        DefaultModelResolution::NoneUsable => None,
+    }
 }
 
 /// Die Modellkennung, die der Wurzel-Baum (`default_tree_model`)
@@ -697,12 +720,9 @@ fn resolve_default_model(config: &ResolvedConfig) -> DefaultModelResolution {
 /// Die Modellkennung oder `None`, wenn kein Modell konfiguriert ist.
 #[must_use]
 pub(crate) fn effective_default_model_id(config: &ResolvedConfig) -> Option<String> {
-    match resolve_default_model(config) {
-        DefaultModelResolution::Fallback { model, .. } => Some(model),
-        DefaultModelResolution::AsConfigured | DefaultModelResolution::NoneUsable => {
-            config.harness.default_model.clone()
-        }
-    }
+    effective_default_route(config)
+        .map(|(_, model)| model)
+        .or_else(|| config.harness.default_model.clone())
 }
 
 /// Ergebnis der UIA-Provider/-Modell-Auflösung (siehe [`resolve_uia_model`]).
@@ -762,6 +782,136 @@ fn resolve_uia_model(config: &ResolvedConfig) -> UiaModelResolution {
             }
         }
         _ => UiaModelResolution::UsesDefault,
+    }
+}
+
+/// Provider und Modell, die die UIA-Sitzung ohne eigene Wahl einer Anfrage
+/// nutzt: das UIA-Paar, sonst die Vorgabe ([`effective_default_route`]).
+pub(crate) fn effective_uia_route(config: &ResolvedConfig) -> Option<(String, String)> {
+    match resolve_uia_model(config) {
+        UiaModelResolution::Explicit { provider, model } => Some((provider, model)),
+        UiaModelResolution::UsesDefault => effective_default_route(config),
+    }
+}
+
+/// Rolle, deren Modell beim Start ersetzt wurde (siehe
+/// [`StartupModelFallback`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupModelRole {
+    /// Vorgabe des Laufs (`default_provider`/`default_model`).
+    Default,
+    /// Interaktive Sitzung (`uia_provider`/`uia_model`).
+    Uia,
+    /// UIA-Worker-Rolle mit ihrem Rollennamen (z. B. `uia-writer`).
+    UiaWorker(String),
+}
+
+/// Ein Rückfall beim Start: eingestellt war ein anderes Modell als das, das
+/// die Rolle benutzt.
+///
+/// Trägt nur Katalog-Namen, nie URLs oder Zugangsdaten, und keinen
+/// Anzeigetext; den formuliert die Oberfläche.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupModelFallback {
+    /// Betroffene Rolle.
+    pub role: StartupModelRole,
+    /// Eingestellter Provider; `None`, wenn keiner eingestellt ist.
+    pub configured_provider: Option<String>,
+    /// Eingestelltes Modell; `None`, wenn keines eingestellt ist.
+    pub configured_model: Option<String>,
+    /// Tatsächlich benutzter Provider.
+    pub used_provider: String,
+    /// Tatsächlich benutztes Modell.
+    pub used_model: String,
+}
+
+/// Alle Rollen, die beim Start auf ein anderes Modell zurückfallen, höchstens
+/// ein Eintrag je Rolle: Vorgabe, UIA, dann die UIA-Worker-Rollen.
+///
+/// # Beschreibung
+/// Reine Auskunft ohne Protokoll, gedacht für die sichtbare Meldung in der
+/// Sitzung. Nur für [`ModelSource::Configured`] aussagekräftig. Ist gar kein
+/// Modell nutzbar, bleibt die Liste leer: es wird kein anderes benutzt, und
+/// der erste Aufruf scheitert mit einer klaren Meldung.
+///
+/// # Arguments
+/// - `config` (`&ResolvedConfig`): die bereits validierte Konfiguration
+///   dieses Laufs.
+#[must_use]
+pub fn startup_model_fallbacks(config: &ResolvedConfig) -> Vec<StartupModelFallback> {
+    let mut fallbacks = Vec::new();
+    if let DefaultModelResolution::Fallback { provider, model } = resolve_default_model(config) {
+        fallbacks.push(StartupModelFallback {
+            role: StartupModelRole::Default,
+            configured_provider: config.harness.default_provider.clone(),
+            configured_model: config.harness.default_model.clone(),
+            used_provider: provider,
+            used_model: model,
+        });
+    }
+    fallbacks.extend(uia_startup_fallback(config));
+    if let Some((used_provider, used_model)) = effective_uia_route(config) {
+        fallbacks.extend(
+            harw_config::resolve_uia_worker_models(config)
+                .into_iter()
+                .filter(|resolved| resolved.source == UiaWorkerModelSource::FellBack)
+                .map(|resolved| {
+                    let (configured_provider, configured_model) =
+                        configured_uia_worker_route(config, &resolved.role);
+                    StartupModelFallback {
+                        role: StartupModelRole::UiaWorker(resolved.role),
+                        configured_provider,
+                        configured_model,
+                        used_provider: used_provider.clone(),
+                        used_model: used_model.clone(),
+                    }
+                }),
+        );
+    }
+    fallbacks
+}
+
+/// Rückfall der UIA-Sitzung auf die Vorgabe des Laufs. `None`, wenn das
+/// UIA-Paar gilt, nichts eingestellt ist, die Vorgabe dem Eingestellten
+/// ohnehin entspricht oder gar kein Modell nutzbar ist.
+fn uia_startup_fallback(config: &ResolvedConfig) -> Option<StartupModelFallback> {
+    if matches!(
+        resolve_uia_model(config),
+        UiaModelResolution::Explicit { .. }
+    ) {
+        return None;
+    }
+    let configured_provider = config.harness.uia_provider.clone();
+    let configured_model = config.harness.uia_model.clone();
+    let (used_provider, used_model) = effective_default_route(config)?;
+    let differs = configured_provider
+        .as_ref()
+        .is_some_and(|provider| *provider != used_provider)
+        || configured_model
+            .as_ref()
+            .is_some_and(|model| *model != used_model);
+    differs.then_some(StartupModelFallback {
+        role: StartupModelRole::Uia,
+        configured_provider,
+        configured_model,
+        used_provider,
+        used_model,
+    })
+}
+
+/// Eingestellter Provider und eingestelltes Modell einer UIA-Worker-Rolle:
+/// der Rolleneintrag, sonst der alte Pin `uia_worker_model` (ohne Provider).
+/// Ein unlesbarer Rolleneintrag steht unverändert im Modell.
+fn configured_uia_worker_route(
+    config: &ResolvedConfig,
+    role: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(raw) = config.harness.uia_worker_models.get(role) else {
+        return (None, config.harness.uia_worker_model.clone());
+    };
+    match UiaWorkerModelChoice::parse(raw) {
+        Some(UiaWorkerModelChoice::Fixed { provider, model }) => (Some(provider), Some(model)),
+        Some(UiaWorkerModelChoice::FollowUia) | None => (None, Some(raw.to_owned())),
     }
 }
 
@@ -891,6 +1041,17 @@ pub fn build_uia_model_with_registry_and_resolver(
 
     match resolve_uia_model(config) {
         UiaModelResolution::UsesDefault => {
+            if let Some(fallback) = uia_startup_fallback(config) {
+                tracing::warn!(
+                    configured_provider =
+                        fallback.configured_provider.as_deref().unwrap_or("<none>"),
+                    configured_model = fallback.configured_model.as_deref().unwrap_or("<none>"),
+                    fallback_provider = %fallback.used_provider,
+                    fallback_model = %fallback.used_model,
+                    "configured uia provider/model is unusable — the uia session uses the \
+                     default model of this run"
+                );
+            }
             Ok((Arc::clone(default_tree_model), ProviderLoadRegistry::new()))
         }
         UiaModelResolution::Explicit { provider, model } => {
@@ -1023,10 +1184,10 @@ impl ModelProvider for UiaDefaultRouteProvider {
 ///
 /// # Beschreibung
 /// `None`, wenn `uia_worker_model` nicht gesetzt ist, nicht im
-/// Modell-Katalog (`config.models`) steht, oder wenn das Katalog-Modell
-/// einen Provider trägt, der nicht mit dem effektiven UIA-Provider
-/// übereinstimmt. Der effektive UIA-Provider ist dieselbe Or-Kette wie an
-/// anderer Stelle im Harness (`harw-cli/src/models.rs`:
+/// Modell-Katalog steht, oder wenn der effektive UIA-Provider es nicht
+/// anbietet; dass ein anderer Provider dieselbe Kennung führt, stört nicht.
+/// Der effektive UIA-Provider ist dieselbe Or-Kette wie an anderer Stelle im
+/// Harness (`harw-cli/src/models.rs`:
 /// `harness.uia_provider.as_deref().or(default_provider)`):
 /// `uia_provider`, falls gesetzt, sonst `default_provider`.
 ///
@@ -1048,33 +1209,47 @@ impl ModelProvider for UiaDefaultRouteProvider {
 fn resolve_uia_worker_model(config: &ResolvedConfig) -> Option<String> {
     let worker_model_id = config.harness.uia_worker_model.as_deref()?;
 
-    let Some(catalog_entry) = config.models.get(worker_model_id) else {
-        tracing::warn!(
-            uia_worker_model = worker_model_id,
-            "configured uia_worker_model is not present in the model catalog — falling back to \
-             the uia session model for the uia-worker role family"
-        );
-        return None;
-    };
-
     let effective_uia_provider = config
         .harness
         .uia_provider
         .as_deref()
         .or(config.harness.default_provider.as_deref());
+    // Treffer über den Schlüssel der alten Map; er kann von der ID abweichen.
+    let by_key = config.models.get(worker_model_id);
 
-    if Some(catalog_entry.provider.as_str()) != effective_uia_provider {
+    let offered = effective_uia_provider.is_some_and(|provider| {
+        config
+            .find_model(&ModelRef::new(provider, worker_model_id))
+            .is_some()
+            || by_key.is_some_and(|entry| entry.provider == provider)
+    });
+    if offered {
+        return Some(worker_model_id.to_owned());
+    }
+
+    let offering: BTreeSet<&str> = crate::live_model::catalog_models(config)
+        .into_iter()
+        .filter(|entry| entry.id == worker_model_id)
+        .chain(by_key)
+        .map(|entry| entry.provider.as_str())
+        .collect();
+    if offering.is_empty() {
         tracing::warn!(
             uia_worker_model = worker_model_id,
-            catalog_provider = catalog_entry.provider.as_str(),
+            "configured uia_worker_model is not present in the model catalog — falling back to \
+             the uia session model for the uia-worker role family"
+        );
+    } else {
+        let catalog_provider = offering.into_iter().collect::<Vec<_>>().join(", ");
+        tracing::warn!(
+            uia_worker_model = worker_model_id,
+            catalog_provider = %catalog_provider,
             effective_uia_provider = effective_uia_provider.unwrap_or("<none>"),
             "configured uia_worker_model's catalog provider does not match the effective uia \
              provider — falling back to the uia session model for the uia-worker role family"
         );
-        return None;
     }
-
-    Some(worker_model_id.to_owned())
+    None
 }
 
 /// Baut das Modell der uia-worker-Rollenfamilie (`uia-worker`,
@@ -2152,5 +2327,146 @@ mod tests {
     #[test]
     fn unusable_provider_keeps_default_pacing_wait() {
         assert_eq!(UnusableModelProvider::new("kaputt").pacing_wait(), None);
+    }
+
+    // ── Gleiche Modell-ID bei zwei Anbietern ────────────────────────────
+
+    /// Legt ein Modell nur im Index nach Anbieter und ID an.
+    fn index_model(config: &mut ResolvedConfig, provider: &str, id: &str) {
+        let model = model_toml(id, provider);
+        config.model_index.insert(
+            ModelRef::new(provider, id),
+            harw_config::ModelEntry {
+                effective: model.clone(),
+                reported: model,
+                own_fields: BTreeSet::new(),
+                file: None,
+            },
+        );
+    }
+
+    /// `a/m` und `b/m`; die alte Map kennt nur den zuletzt gelesenen
+    /// Eintrag `b/m`. Vorgabe-Provider ist `a`, ohne Vorgabemodell.
+    fn shared_id_config() -> ResolvedConfig {
+        let mut config = ResolvedConfig {
+            harness: HarnessConfig {
+                default_provider: Some("a".to_owned()),
+                ..HarnessConfig::default()
+            },
+            ..ResolvedConfig::default()
+        };
+        for provider in ["a", "b"] {
+            insert_loopback_provider(&mut config, provider);
+            index_model(&mut config, provider, "m");
+        }
+        config.models.insert("m".to_owned(), model_toml("m", "b"));
+        config
+    }
+
+    #[test]
+    fn personal_route_accepts_exactly_the_cataloged_pairs() {
+        let mut config = shared_id_config();
+        insert_loopback_provider(&mut config, "c");
+        let installed = |provider: &str, model: &str| {
+            installed_personal_uia_provider(
+                &config,
+                &ProviderId::from(provider),
+                &ModelId::from(model),
+            )
+            .is_ok()
+        };
+        assert!(installed("a", "m"));
+        assert!(installed("b", "m"));
+        assert!(!installed("c", "m"));
+        assert!(!installed("a", "other"));
+    }
+
+    #[test]
+    fn uia_worker_model_of_the_uia_provider_is_accepted_despite_a_shared_id() {
+        let mut config = shared_id_config();
+        config.harness.uia_provider = Some("a".to_owned());
+        config.harness.uia_worker_model = Some("m".to_owned());
+        assert_eq!(resolve_uia_worker_model(&config).as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn default_fallback_keeps_the_configured_provider_of_a_shared_id() -> TestResult {
+        let mut config = shared_id_config();
+        let route = Some(("a".to_owned(), "m".to_owned()));
+        assert_eq!(effective_default_route(&config), route);
+
+        config
+            .providers
+            .get_mut("b")
+            .ok_or(TestError::Missing("provider"))?
+            .enabled = false;
+        assert_eq!(effective_default_route(&config), route);
+        Ok(())
+    }
+
+    // ── startup_model_fallbacks ─────────────────────────────────────────
+
+    #[test]
+    fn startup_fallbacks_are_empty_when_nothing_is_replaced() {
+        assert!(startup_model_fallbacks(&two_provider_config()).is_empty());
+        // Nichts nutzbar: es wird auch kein anderes Modell benutzt.
+        assert!(startup_model_fallbacks(&ResolvedConfig::default()).is_empty());
+        // Nur der UIA-Provider ist eingestellt und entspricht der Vorgabe.
+        let mut same = two_provider_config();
+        same.harness.uia_provider = Some("local-a".to_owned());
+        assert!(startup_model_fallbacks(&same).is_empty());
+    }
+
+    #[test]
+    fn startup_fallbacks_name_configured_and_used_default() {
+        let mut config = loopback_config();
+        config.harness.default_provider = Some("gone".to_owned());
+        config.harness.default_model = Some("gone-model".to_owned());
+        config
+            .models
+            .insert("local-model".to_owned(), model_toml("local-model", "local"));
+        assert_eq!(
+            startup_model_fallbacks(&config),
+            [StartupModelFallback {
+                role: StartupModelRole::Default,
+                configured_provider: Some("gone".to_owned()),
+                configured_model: Some("gone-model".to_owned()),
+                used_provider: "local".to_owned(),
+                used_model: "local-model".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn startup_fallbacks_report_a_dangling_uia_provider() {
+        let mut config = two_provider_config();
+        config.harness.uia_provider = Some("gone".to_owned());
+        config.harness.uia_model = Some("gone-model".to_owned());
+        assert_eq!(
+            startup_model_fallbacks(&config),
+            [StartupModelFallback {
+                role: StartupModelRole::Uia,
+                configured_provider: Some("gone".to_owned()),
+                configured_model: Some("gone-model".to_owned()),
+                used_provider: "local-a".to_owned(),
+                used_model: "local-a-model".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn startup_fallbacks_report_a_uia_worker_without_login() {
+        let mut config = two_provider_config();
+        config.harness.uia_worker_models.uia_writer = Some("gone/writer-model".to_owned());
+        assert_eq!(
+            startup_model_fallbacks(&config),
+            [StartupModelFallback {
+                role: StartupModelRole::UiaWorker("uia-writer".to_owned()),
+                configured_provider: Some("gone".to_owned()),
+                configured_model: Some("writer-model".to_owned()),
+                used_provider: "local-a".to_owned(),
+                used_model: "local-a-model".to_owned(),
+            }]
+        );
     }
 }

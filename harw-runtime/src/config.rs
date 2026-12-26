@@ -23,10 +23,12 @@
 //! `RightsSnapshot::untrusted_repo`) ihn nicht erneut erheben muss und kein
 //! Einstieg ihn versehentlich verschweigt.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use harw_agent_dsl::ExecutableAgentIr;
-use harw_config::ResolvedConfig;
+use harw_config::discovery::ConfigDiagnostic;
+use harw_config::{ModelToml, ResolvedConfig};
 use harw_home::{
     HomeError, LayerReport, TrustStatus, active_profile_name, discover_project, project_key,
     project_settings_dir,
@@ -313,11 +315,17 @@ pub fn load_config_embedded_with_agents(
 /// Vorgabe des Laufs.
 ///
 /// # Beschreibung
-/// Sucht `requested` im Modellkatalog (`config.models`): zuerst als
-/// Katalogschlüssel, danach als Modell-ID und zuletzt als Alias; bei mehreren
-/// Treffern gewinnt der alphabetisch erste Schlüssel, damit das Ergebnis
-/// nicht von der Reihenfolge der Hash-Tabelle abhängt. Der Treffer wird als
-/// `default_model` (Katalogschlüssel) mit seinem Anbieter als
+/// Sucht `requested` im Modellkatalog aller Anbieter: zuerst als Modell-ID
+/// (oder Katalogschlüssel), danach als Alias und zuletzt als
+/// `<anbieter>/<modell>`; Modell-IDs dürfen selbst `/` enthalten, deshalb
+/// geht der ganze Text vor. Bei mehreren Treffern eines Anbieters gewinnt die
+/// alphabetisch erste ID.
+///
+/// Bieten mehrere Anbieter das Modell an, gilt der eingestellte
+/// `default_provider`, sonst der einzige eingeschaltete Anbieter. Bleibt es
+/// mehrdeutig, ist das ein Fehler: es wird nicht geraten.
+///
+/// Der Treffer wird als `default_model` (Modell-ID) mit seinem Anbieter als
 /// `default_provider` gesetzt. Eine UIA-Festlegung (`uia_provider`/
 /// `uia_model`) wird dabei aufgehoben, damit die explizite Wahl auch für die
 /// interaktive Sitzung gilt.
@@ -325,47 +333,106 @@ pub fn load_config_embedded_with_agents(
 /// # Argumente
 /// - `config` (`&mut ResolvedConfig`): bereits gemergte und validierte
 ///   Konfiguration des Laufs.
-/// - `requested` (`&str`): Schlüssel, Modell-ID oder Alias.
+/// - `requested` (`&str`): Modell-ID, Alias oder `<anbieter>/<modell>`.
 ///
 /// # Errors
-/// [`RuntimeError::Config`], wenn kein Katalogeintrag passt.
+/// [`RuntimeError::Config`], wenn kein Katalogeintrag passt oder mehrere
+/// Anbieter in Frage kommen.
 fn apply_model_override(config: &mut ResolvedConfig, requested: &str) -> RuntimeResult<()> {
-    let mut keys: Vec<&String> = config.models.keys().collect();
-    keys.sort();
-    let found = keys
-        .iter()
-        .find(|key| key.as_str() == requested)
-        .or_else(|| {
-            keys.iter()
-                .find(|key| config.models[key.as_str()].id == requested)
-        })
-        .or_else(|| {
-            keys.iter().find(|key| {
-                config.models[key.as_str()]
-                    .aliases
-                    .iter()
-                    .any(|alias| alias == requested)
-            })
-        })
-        .map(|key| {
-            (
-                key.to_string(),
-                config.models[key.as_str()].provider.clone(),
-            )
-        });
-    let Some((model_key, provider)) = found else {
-        return Err(RuntimeError::Config {
-            detail: format!(
-                "unbekanntes Modell '{requested}' (weder Schlüssel, Modell-ID noch Alias \
-                 eines konfigurierten Modells; siehe `harw model list`)"
-            ),
-        });
-    };
-    config.harness.default_model = Some(model_key);
+    let entry = find_model_override(config, requested)?;
+    let (provider, model) = (entry.provider.clone(), entry.id.clone());
+    config.harness.default_model = Some(model);
     config.harness.default_provider = Some(provider);
     config.harness.uia_provider = None;
     config.harness.uia_model = None;
     Ok(())
+}
+
+/// Sucht den Katalogeintrag zu [`apply_model_override`] (Regeln siehe dort).
+fn find_model_override<'a>(
+    config: &'a ResolvedConfig,
+    requested: &str,
+) -> RuntimeResult<&'a ModelToml> {
+    let has_alias = |entry: &ModelToml, name: &str| entry.aliases.iter().any(|alias| alias == name);
+    let catalog = crate::live_model::catalog_models(config);
+    let mut hits: Vec<&ModelToml> = catalog
+        .iter()
+        .copied()
+        .filter(|entry| entry.id == requested)
+        .chain(config.models.get(requested))
+        .collect();
+    if hits.is_empty() {
+        hits = catalog
+            .into_iter()
+            .filter(|entry| has_alias(entry, requested))
+            .collect();
+    }
+    if hits.is_empty()
+        && let Some((provider, model)) = requested.split_once('/')
+        && !provider.is_empty()
+        && !model.is_empty()
+    {
+        let own = crate::live_model::models_of_provider(config, provider);
+        hits = own
+            .iter()
+            .copied()
+            .filter(|entry| entry.id == model)
+            .collect();
+        if hits.is_empty() {
+            hits = own
+                .into_iter()
+                .filter(|entry| has_alias(entry, model))
+                .collect();
+        }
+    }
+
+    let offering = |entries: &[&'a ModelToml]| -> BTreeSet<&'a str> {
+        entries
+            .iter()
+            .map(|entry| entry.provider.as_str())
+            .collect()
+    };
+    let providers = offering(&hits);
+    if providers.len() > 1 {
+        if let Some(preferred) = config
+            .harness
+            .default_provider
+            .as_deref()
+            .filter(|provider| providers.contains(provider))
+        {
+            hits.retain(|entry| entry.provider == preferred);
+        } else {
+            let enabled: Vec<&ModelToml> = hits
+                .iter()
+                .copied()
+                .filter(|entry| crate::model::provider_is_usable(config, &entry.provider))
+                .collect();
+            if !enabled.is_empty() {
+                hits = enabled;
+            }
+            if offering(&hits).len() > 1 {
+                let pairs: BTreeSet<String> = hits
+                    .iter()
+                    .map(|entry| format!("{}/{}", entry.provider, entry.id))
+                    .collect();
+                let pairs = pairs.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(RuntimeError::Config {
+                    detail: format!(
+                        "Modell '{requested}' ist mehrdeutig, mehrere Anbieter führen es: \
+                         {pairs}; bitte als <anbieter>/<modell> angeben"
+                    ),
+                });
+            }
+        }
+    }
+    hits.into_iter()
+        .min_by(|left, right| left.id.cmp(&right.id))
+        .ok_or_else(|| RuntimeError::Config {
+            detail: format!(
+                "unbekanntes Modell '{requested}' (weder Schlüssel, Modell-ID noch Alias \
+                 eines konfigurierten Modells; siehe `harw model list`)"
+            ),
+        })
 }
 
 /// Protokolliert nicht-fatale Katalog-Diagnosen (`config.diagnostics`,
@@ -380,6 +447,9 @@ fn apply_model_override(config: &mut ResolvedConfig, requested: &str) -> Runtime
 /// übersprungen, an der das betroffene Modell/der Provider tatsächlich
 /// ausgewählt würde (`crate::model::build_root_model_with_resolver`).
 ///
+/// Modelle aus der Liste eines Anbieters, zu denen es keine Modelldatei gibt,
+/// ergeben je Anbieter **eine** Zeile mit der Anzahl ([`diagnostic_lines`]).
+///
 /// # Argumente
 /// - `config` (`&ResolvedConfig`): die bereits validierte Konfiguration
 ///   dieses Laufs.
@@ -387,14 +457,59 @@ fn apply_model_override(config: &mut ResolvedConfig, requested: &str) -> Runtime
 /// # Nebenläufigkeit
 /// Rein synchron, kein I/O außer dem `tracing`-Aufruf.
 fn log_config_diagnostics(config: &ResolvedConfig) {
-    for diagnostic in &config.diagnostics {
-        tracing::warn!(
-            site = %diagnostic.site,
-            kind = %diagnostic.kind,
-            reference = %diagnostic.reference,
-            "unresolved catalog reference — affected entry disabled, startup continues"
-        );
+    for line in diagnostic_lines(&config.diagnostics) {
+        match line {
+            DiagnosticLine::ProviderModels { provider, missing } => tracing::warn!(
+                provider = %provider,
+                missing_models = missing,
+                "provider lists models without a model file — these entries are disabled, \
+                 startup continues"
+            ),
+            DiagnosticLine::Single(diagnostic) => tracing::warn!(
+                site = %diagnostic.site,
+                kind = %diagnostic.kind,
+                reference = %diagnostic.reference,
+                "unresolved catalog reference — affected entry disabled, startup continues"
+            ),
+        }
     }
+}
+
+/// Eine Warnzeile von [`log_config_diagnostics`].
+#[derive(Debug, PartialEq, Eq)]
+enum DiagnosticLine<'a> {
+    /// Alle Modelle in der Liste eines Anbieters ohne Modelldatei.
+    ProviderModels { provider: &'a str, missing: usize },
+    /// Jeder andere Fund, etwa ein fehlendes Rollenmodell.
+    Single(&'a ConfigDiagnostic),
+}
+
+/// Fasst die Funde zu Zeilen zusammen: je Anbieter eine für seine
+/// Modellliste, an der Stelle des ersten Treffers; alle anderen einzeln und in
+/// ihrer Reihenfolge.
+fn diagnostic_lines(diagnostics: &[ConfigDiagnostic]) -> Vec<DiagnosticLine<'_>> {
+    let mut lines: Vec<DiagnosticLine<'_>> = Vec::new();
+    for diagnostic in diagnostics {
+        let Some(provider) = diagnostic.provider_model_list() else {
+            lines.push(DiagnosticLine::Single(diagnostic));
+            continue;
+        };
+        let known = lines.iter_mut().find_map(|line| match line {
+            DiagnosticLine::ProviderModels {
+                provider: name,
+                missing,
+            } if *name == provider => Some(missing),
+            _ => None,
+        });
+        match known {
+            Some(missing) => *missing += 1,
+            None => lines.push(DiagnosticLine::ProviderModels {
+                provider,
+                missing: 1,
+            }),
+        }
+    }
+    lines
 }
 
 /// Bildet einen [`HomeError`] auf die passende Montagephase ab.
@@ -708,6 +823,155 @@ mod tests {
         assert!(
             detail.contains("unbekanntes Modell 'gibt-es-nicht'"),
             "{detail}"
+        );
+        Ok(())
+    }
+
+    /// Zwei Anbieter `a` und `b` führen beide das Modell `m`, mit
+    /// verschiedenem Kontextfenster.
+    fn home_with_shared_model(home: &Path, config: &str, b_enabled: bool) -> TestResult {
+        write_layer_file(home, "config.toml", config)?;
+        for (name, enabled, window) in [("a", true, 1000), ("b", b_enabled, 2000)] {
+            write_layer_file(
+                home,
+                &format!("providers/{name}.toml"),
+                &format!(
+                    "name = \"{name}\"\napi = \"openai-chat\"\nenabled = {enabled}\n\
+                     base_url = \"https://{name}.example/v1\"\nauth = \"env:SHARED_TEST_KEY\"\n"
+                ),
+            )?;
+            write_layer_file(
+                home,
+                &format!("models/{name}.toml"),
+                &format!("id = \"m\"\nprovider = \"{name}\"\ncontext_window = {window}\n"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Lädt mit `model_override` und liefert Anbieter, Modell und dessen
+    /// Kontextfenster.
+    fn load_override(
+        config: &str,
+        b_enabled: bool,
+        requested: &str,
+    ) -> TestResult<RuntimeResult<(String, String, Option<u64>)>> {
+        let home = TempDir::new()?;
+        let cwd = TempDir::new()?;
+        home_with_shared_model(home.path(), config, b_enabled)?;
+        let mut spec = spec_for(home.path(), cwd.path());
+        spec.model_override = Some(requested.to_owned());
+        let config = match load_config(&spec) {
+            Ok((config, _trust)) => config,
+            Err(error) => return Ok(Err(error)),
+        };
+        let provider = config
+            .harness
+            .default_provider
+            .clone()
+            .ok_or(TestError::Missing("default_provider"))?;
+        let model = config
+            .harness
+            .default_model
+            .clone()
+            .ok_or(TestError::Missing("default_model"))?;
+        let window = config
+            .find_model(&harw_config::ModelRef::new(
+                provider.as_str(),
+                model.as_str(),
+            ))
+            .ok_or(TestError::Missing("gewähltes Modell im Katalog"))?
+            .context_window;
+        Ok(Ok((provider, model, window)))
+    }
+
+    /// Eine ID bei zwei Anbietern: der eingestellte Anbieter gilt, nicht der
+    /// zuletzt gelesene; `<anbieter>/<modell>` wählt ausdrücklich.
+    #[test]
+    fn model_override_keeps_the_configured_provider_of_a_shared_id() -> TestResult {
+        let default_a = "default_provider = \"a\"\n";
+        assert_eq!(
+            load_override(default_a, true, "m")??,
+            ("a".to_owned(), "m".to_owned(), Some(1000))
+        );
+        assert_eq!(
+            load_override(default_a, true, "b/m")??,
+            ("b".to_owned(), "m".to_owned(), Some(2000))
+        );
+        assert_eq!(
+            load_override("", false, "m")??,
+            ("a".to_owned(), "m".to_owned(), Some(1000)),
+            "nur ein eingeschalteter Anbieter"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_model_override_is_a_config_error() -> TestResult {
+        let Err(RuntimeError::Config { detail }) = load_override("", true, "m")? else {
+            return Err(TestError::Unexpected(
+                "an ambiguous model override must be a config error".into(),
+            ));
+        };
+        assert!(detail.contains("a/m, b/m"), "{detail}");
+        assert!(detail.contains("mehrdeutig"), "{detail}");
+        Ok(())
+    }
+
+    /// 100 Modelle ohne Datei ergeben je Anbieter eine Zeile; ein fehlendes
+    /// Rollenmodell behält seine eigene.
+    #[test]
+    fn missing_provider_models_are_grouped_per_provider() -> TestResult {
+        let home = TempDir::new()?;
+        let cwd = TempDir::new()?;
+        write_layer_file(
+            home.path(),
+            "config.toml",
+            "default_provider = \"a\"\ndefault_model = \"fehlt\"\n",
+        )?;
+        for (name, count) in [("a", 100), ("b", 2)] {
+            let models: Vec<String> = (0..count)
+                .map(|index| format!("\"{name}-{index}\""))
+                .collect();
+            write_layer_file(
+                home.path(),
+                &format!("providers/{name}.toml"),
+                &format!(
+                    "name = \"{name}\"\napi = \"openai-chat\"\n\
+                     base_url = \"https://{name}.example/v1\"\n\
+                     auth = \"env:SHARED_TEST_KEY\"\nmodels = [{}]\n",
+                    models.join(", ")
+                ),
+            )?;
+        }
+
+        let (config, _trust) =
+            load_config(&spec_for(home.path(), cwd.path())).map_err(ctx("load_config"))?;
+        let lines = diagnostic_lines(&config.diagnostics);
+
+        let groups: Vec<&DiagnosticLine<'_>> = lines
+            .iter()
+            .filter(|line| matches!(line, DiagnosticLine::ProviderModels { .. }))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                &DiagnosticLine::ProviderModels {
+                    provider: "a",
+                    missing: 100
+                },
+                &DiagnosticLine::ProviderModels {
+                    provider: "b",
+                    missing: 2
+                },
+            ]
+        );
+        assert!(
+            lines.iter().any(|line| matches!(
+                line,
+                DiagnosticLine::Single(diagnostic) if diagnostic.site == "default_model"
+            )),
+            "{lines:?}"
         );
         Ok(())
     }

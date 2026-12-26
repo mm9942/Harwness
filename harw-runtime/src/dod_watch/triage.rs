@@ -90,14 +90,16 @@ impl DodTriageSpawner {
             .get(provider_id)
             .filter(|row| row.enabled)
             .ok_or("triage provider is missing or disabled")?;
-        let mut catalog = config
+        if config
             .models
             .values()
-            .filter(|row| row.id == model_id && row.provider == provider_id);
-        let model = catalog.next();
-        if catalog.next().is_some() {
+            .filter(|row| row.id == model_id && row.provider == provider_id)
+            .nth(1)
+            .is_some()
+        {
             return Err("triage model is ambiguous");
         }
+        let model = config.find_model(&harw_config::ModelRef::new(provider_id, model_id));
         if model.is_none() && !provider.models.iter().any(|id| id == model_id) {
             return Err("triage model is not available on the configured provider");
         }
@@ -429,4 +431,63 @@ fn read_tools(service: Option<Arc<DodService>>) -> ModelToolProvider {
             None => context,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_triage_model_belongs_to_the_configured_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let mut config = ResolvedConfig::default();
+        for name in ["security", "other"] {
+            config.providers.insert(
+                name.to_owned(),
+                toml::from_str(&format!(
+                    "name = \"{name}\"\napi = \"openai-chat\"\n\
+                     base_url = \"https://{name}.example/v1\"\nauth_header = \"none\"\n"
+                ))?,
+            );
+        }
+        let entry = |provider: &str, tools: bool| {
+            toml::from_str::<harw_config::ModelToml>(&format!(
+                "id = \"small\"\nprovider = \"{provider}\"\n\
+                 [capabilities]\ntool_calling = {tools}\n"
+            ))
+        };
+        // The old map holds only the entry of the other provider.
+        config
+            .models
+            .insert("small".to_owned(), entry("other", true)?);
+        let row = entry("security", false)?;
+        config.model_index.insert(
+            harw_config::ModelRef::new("security", "small"),
+            harw_config::ModelEntry {
+                effective: row.clone(),
+                reported: row,
+                own_fields: std::collections::BTreeSet::new(),
+                file: None,
+            },
+        );
+
+        config.dod.triage.model = Some("security/small".to_owned());
+        assert_eq!(
+            DodTriageSpawner::test_advisory_backend(&config, home.path(), || true)
+                .map(|spawner| spawner.model_label),
+            Ok("security/small".to_owned())
+        );
+        // Ordinary triage needs tools, which this provider's model refuses.
+        assert_eq!(
+            DodTriageSpawner::from_config(&config, home.path(), None).err(),
+            Some("triage model cannot use required read-only tools")
+        );
+        config.dod.triage.model = Some("security/unknown".to_owned());
+        assert_eq!(
+            DodTriageSpawner::test_advisory_backend(&config, home.path(), || true).err(),
+            Some("triage model is not available on the configured provider")
+        );
+        Ok(())
+    }
 }
