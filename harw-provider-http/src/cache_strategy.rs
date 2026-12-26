@@ -169,7 +169,9 @@ pub fn resolve_cache_strategy(
 /// Wandelt einen String- oder bereits-Array-`content`-Wert in ein
 /// `[{"type":"text","text":..}]`-Array und hängt `cache_control` an den
 /// letzten Block. Bereits vorhandene Nicht-String-Inhalte werden nicht
-/// verändert, außer dass der letzte Block einen Marker bekommt.
+/// verändert, außer dass der letzte Block einen Marker bekommt. Ist er ein
+/// Thinking-Block, wird kein Marker gesetzt: dort lehnt die Messages-API
+/// `cache_control` mit HTTP 400 ab.
 fn mark_last_text_block(content: &mut Value, applied: &mut u8, max_breakpoints: u8) -> bool {
     if *applied >= max_breakpoints {
         return false;
@@ -186,6 +188,10 @@ fn mark_last_text_block(content: &mut Value, applied: &mut u8, max_breakpoints: 
     }
     if let Some(array) = content.as_array_mut()
         && let Some(last) = array.last_mut()
+        && !matches!(
+            last.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        )
     {
         last["cache_control"] = serde_json::json!({ "type": "ephemeral" });
         *applied += 1;
@@ -275,7 +281,9 @@ pub fn apply_chat_cache_control(body: &mut Value, strategy: CacheStrategy) {
 /// - Der letzte Eintrag von `body.tools` (falls vorhanden) bekommt
 ///   `cache_control`.
 /// - Der letzte Content-Block der letzten `messages`-Nachricht bekommt
-///   `cache_control`.
+///   `cache_control`, außer er ist ein Thinking-Block. Andere nativ
+///   wiederhergestellte Assistant-Blöcke dürfen Marker tragen; Marker zählen
+///   nicht zum geprüften Präfix signierter Thinking-Blöcke.
 ///
 /// Insgesamt werden höchstens `max_breakpoints` Marker gesetzt.
 ///
@@ -471,6 +479,36 @@ mod tests {
         assert_eq!(body, before);
         apply_messages_cache_control(&mut body, CacheStrategy::None);
         assert_eq!(body, before);
+    }
+
+    #[test]
+    fn messages_cache_control_never_marks_thinking_blocks() {
+        let strategy = CacheStrategy::ExplicitEphemeral { max_breakpoints: 4 };
+        for thinking in [
+            serde_json::json!({"type":"thinking", "thinking":"fixture", "signature":"opaque"}),
+            serde_json::json!({"type":"redacted_thinking", "data":"opaque"}),
+        ] {
+            let mut body = serde_json::json!({
+                "system": "sys",
+                "messages": [{"role":"assistant", "content":[
+                    {"type":"text", "text":"hi"}, thinking,
+                ]}],
+            });
+            let before = body["messages"].clone();
+            apply_messages_cache_control(&mut body, strategy);
+            assert_eq!(body["messages"], before);
+            assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+
+            let mut body = serde_json::json!({
+                "messages": [{"role":"assistant", "content":[
+                    thinking, {"type":"tool_use", "id":"a", "name":"lookup", "input":{}},
+                ]}],
+            });
+            apply_messages_cache_control(&mut body, strategy);
+            let content = &body["messages"][0]["content"];
+            assert_eq!(content[0], thinking);
+            assert_eq!(content[1]["cache_control"]["type"], "ephemeral");
+        }
     }
 
     #[test]

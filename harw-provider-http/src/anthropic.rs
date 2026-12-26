@@ -52,6 +52,8 @@ const INVALID_CUSTOM_HEADERS_ERROR: &str = "invalid ANTHROPIC_CUSTOM_HEADERS con
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Beta-Header, der für OAuth-/Setup-Token-Auth gegen `/v1/messages` nötig ist.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+/// Beta-Header für `thinking.block_binding` (siehe [`configure_thinking_binding`]).
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// Standard-Basis eines direkten Anthropic-Providers.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// Offizieller Host der Anthropic-API (Host von [`DEFAULT_ANTHROPIC_BASE_URL`]).
@@ -970,6 +972,69 @@ fn apply_anthropic_credential(
     })
 }
 
+/// Hängt die konfigurierten Zusatz-Header an und, falls der Body
+/// `thinking.block_binding` trägt, den zugehörigen Beta-Header. Die API liest
+/// wiederholte `anthropic-beta`-Header gemeinsam; ein dort bereits genannter
+/// Name wird nicht erneut gesendet.
+fn apply_custom_headers(
+    mut builder: reqwest::RequestBuilder,
+    custom_headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    binding_controls: bool,
+) -> reqwest::RequestBuilder {
+    let already_listed = custom_headers.iter().any(|(name, value)| {
+        name.as_str() == "anthropic-beta"
+            && value.to_str().is_ok_and(|betas| {
+                betas
+                    .split(',')
+                    .any(|beta| beta.trim() == THINKING_BINDING_BETA)
+            })
+    });
+    for (name, value) in custom_headers {
+        builder = builder.header(name, value);
+    }
+    if binding_controls && !already_listed {
+        builder = builder.header("anthropic-beta", THINKING_BINDING_BETA);
+    }
+    builder
+}
+
+/// Legt fest, was die API mit wiedergegebenem Thinking tut, dessen Präfix aus
+/// ihrer Sicht doch nicht passt.
+///
+/// # Description
+/// Nur eine Absicherung für Unterschiede, die harw nicht sehen kann: veraltete
+/// Blöcke entfernt bereits [`crate::anthropic_replay`]. Das Feld geht nur an
+/// die offizielle API und nur mit adaptivem Thinking; mit `disabled` oder
+/// `between_tools` und ohne den Beta-Header lehnt sie es mit HTTP 400 ab. Bei
+/// Modellen mit Präfixprüfung ist ein fehlendes `thinking` gleichbedeutend mit
+/// `adaptive`.
+/// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+///
+/// # Returns
+/// `true`, wenn das Feld gesetzt wurde und [`THINKING_BINDING_BETA`]
+/// mitgesendet werden muss; sonst bleibt `wire` unverändert.
+fn configure_thinking_binding(
+    wire: &mut Value,
+    endpoint: &str,
+    replayed_thinking: bool,
+    policy: crate::replay_bounds::ReplayPolicy,
+) -> bool {
+    if !replayed_thinking || !super::endpoint_is_official_host(endpoint, ANTHROPIC_API_HOST) {
+        return false;
+    }
+    match wire.get("thinking") {
+        None => wire["thinking"] = serde_json::json!({"type": "adaptive"}),
+        Some(thinking) if thinking["type"] == "adaptive" => {}
+        Some(_) => return false,
+    }
+    let behavior = match policy {
+        crate::replay_bounds::ReplayPolicy::Degrade => "drop_block",
+        crate::replay_bounds::ReplayPolicy::Strict => "error",
+    };
+    wire["thinking"]["block_binding"] = serde_json::json!({"prefix_mismatch_behavior": behavior});
+    true
+}
+
 /// Übersetzt eine nicht-erfolgreiche Anthropic-Antwort in den
 /// `ModelError`-Vertrag.
 ///
@@ -1169,16 +1234,21 @@ impl AnthropicMessagesProvider {
         let strategy =
             crate::cache_strategy::resolve_cache_strategy(&self.provider_id, model, None);
         let mut wire = build_messages_body(model, self.max_tokens, &request);
-        crate::cache_strategy::apply_messages_cache_control(&mut wire, strategy);
-        // Restore after cache decoration so signed native content stays untouched.
-        self.thinking_replay.apply(
+        let policy =
+            crate::replay_bounds::ReplayPolicy::for_model(&self.strict_replay_models, model);
+        // Signed thinking is bound to the undecorated content, so restore it
+        // before the cache markers, which turn `system` into an array.
+        let sent = self.thinking_replay.apply(
             &self.provider_id,
             &messages_url,
             model,
             &request,
             &mut wire,
-            crate::replay_bounds::ReplayPolicy::for_model(&self.strict_replay_models, model),
+            policy,
         )?;
+        let binding_controls =
+            configure_thinking_binding(&mut wire, &messages_url, sent.replayed_thinking, policy);
+        crate::cache_strategy::apply_messages_cache_control(&mut wire, strategy);
         let stream_sink = request
             .stream
             .as_ref()
@@ -1216,11 +1286,11 @@ impl AnthropicMessagesProvider {
         };
 
         builder = apply_anthropic_credential(builder, credential)?;
-        if let Some(custom_headers) = custom_headers {
-            for (name, value) in custom_headers {
-                builder = builder.header(name, value);
-            }
-        }
+        builder = apply_custom_headers(
+            builder,
+            custom_headers.unwrap_or_default(),
+            binding_controls,
+        );
 
         // Eingabe-Schätzung nur berechnen, wenn Budgets oder der Header-Pacer
         // sie tatsächlich brauchen (Serialisierung des Wire-Bodys).
@@ -1326,7 +1396,7 @@ impl AnthropicMessagesProvider {
                         &self.provider_id,
                         &messages_url,
                         model,
-                        &request,
+                        &sent,
                         &response,
                         &value,
                     ),
@@ -1409,7 +1479,7 @@ impl AnthropicMessagesProvider {
                     &self.provider_id,
                     &messages_url,
                     model,
-                    &request,
+                    &sent,
                     &response,
                     &value,
                 ),
@@ -2568,6 +2638,25 @@ mod tests {
     }
 
     #[test]
+    fn thinking_reserve_respects_output_limits_on_anthropic_messages() {
+        let request = request_with_effort(Some(harw_types::ReasoningEffort::Medium))
+            .with_max_output_tokens(Some(136_192));
+        for model in [
+            "claude-mythos-5-2",
+            "claude-fable-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+        ] {
+            let body = build_messages_body(model, DEFAULT_MAX_TOKENS, &request);
+            assert_eq!(body["max_tokens"], 128_000, "{model}");
+            assert!(body.get("thinking").is_none(), "{model}");
+            assert!(body.get("output_config").is_none(), "{model}");
+        }
+    }
+
+    #[test]
     fn test_build_messages_body_zero_or_missing_max_output_uses_default() {
         for hint in [None, Some(0)] {
             let request = request_with_history(harw_core::ConversationHistory::new())
@@ -3019,6 +3108,108 @@ mod tests {
                 .as_object()
                 .is_some_and(|object| object.is_empty())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_controls_pair_the_beta_header_with_adaptive_replay() {
+        use crate::replay_bounds::ReplayPolicy::{Degrade, Strict};
+
+        let endpoint = "https://api.anthropic.com/v1/messages";
+        for (policy, behavior) in [(Degrade, "drop_block"), (Strict, "error")] {
+            for original in [
+                serde_json::json!({}),
+                serde_json::json!({"thinking":{"type":"adaptive", "display":"omitted"}}),
+            ] {
+                let mut wire = original.clone();
+                assert!(configure_thinking_binding(
+                    &mut wire, endpoint, true, policy
+                ));
+                assert_eq!(wire["thinking"]["type"], "adaptive");
+                assert_eq!(wire["thinking"]["display"], original["thinking"]["display"]);
+                assert_eq!(
+                    wire["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+                    behavior
+                );
+            }
+        }
+        let absent = serde_json::json!({});
+        for (url, replayed, original) in [
+            (endpoint, false, absent.clone()),
+            (
+                endpoint,
+                true,
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                endpoint,
+                true,
+                serde_json::json!({"thinking":{"type":"between_tools"}}),
+            ),
+            ("https://gateway.example/v1/messages", true, absent.clone()),
+            (
+                "https://api.anthropic.com.invalid/v1/messages",
+                true,
+                absent,
+            ),
+        ] {
+            let mut wire = original.clone();
+            assert!(!configure_thinking_binding(
+                &mut wire, url, replayed, Degrade
+            ));
+            assert_eq!(wire, original, "{url}");
+        }
+    }
+
+    #[test]
+    fn binding_beta_joins_oauth_and_custom_betas_without_repeating() -> TestResult {
+        let credential = AnthropicCredential::OAuth(SecretString::new("dummy".into()));
+        let listed = "another-feature, thinking-binding-controls-2026-08-01";
+        for (configured, binding_controls, expected) in [
+            (
+                "another-feature",
+                true,
+                vec![
+                    ANTHROPIC_OAUTH_BETA,
+                    "another-feature",
+                    THINKING_BINDING_BETA,
+                ],
+            ),
+            (listed, true, vec![ANTHROPIC_OAUTH_BETA, listed]),
+            (
+                "another-feature",
+                false,
+                vec![ANTHROPIC_OAUTH_BETA, "another-feature"],
+            ),
+        ] {
+            let custom = vec![
+                (
+                    reqwest::header::HeaderName::from_static("anthropic-beta"),
+                    reqwest::header::HeaderValue::from_static(configured),
+                ),
+                (
+                    reqwest::header::HeaderName::from_static("x-extra"),
+                    reqwest::header::HeaderValue::from_static("preserved"),
+                ),
+            ];
+            let url = "https://api.anthropic.com/v1/messages";
+            let builder = super::super::http_client_for_endpoint(url)
+                .map_err(ctx("http_client"))?
+                .post(url);
+            let builder = apply_anthropic_credential(builder, &credential)
+                .map_err(ctx("credential header"))?;
+            let request = apply_custom_headers(builder, custom, binding_controls)
+                .build()
+                .map_err(ctx("request builds"))?;
+            let betas: Vec<_> = request
+                .headers()
+                .get_all("anthropic-beta")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            assert_eq!(betas, expected);
+            assert_eq!(request.headers()["x-extra"], "preserved");
+        }
         Ok(())
     }
 
