@@ -27,6 +27,16 @@ pub const REJECTED_TOOL_IMAGES_NOTICE: &str = "The provider rejected the request
 /// once more. Clients match this exact text, so it must not change.
 pub const ANSWERED_IMAGES_NOTICE: &str = "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages.";
 
+/// Fixed error item stored when the user cancels a running request, after the
+/// partial answer if there is one. Unlike every other error item it also reaches
+/// the model, see [`ConversationHistory::to_model_messages`]. Clients match this
+/// exact text, so it must not change.
+pub const CANCELLED_TURN_NOTICE: &str =
+    "The user cancelled this request. It is not continued unless they ask for it again.";
+
+/// What the model reads in place of a [`CANCELLED_TURN_NOTICE`].
+const CANCELLED_TURN_MODEL_TEXT: &str = "[The user cancelled the request above before it was finished. Treat it as withdrawn: do not continue or complete it unless the user asks for it again.]";
+
 /// What a refusal of the next request can mean for the images it carries, see
 /// [`ConversationHistory::refused_images_notice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +610,11 @@ impl ConversationHistory {
     /// ([`REJECTED_TOOL_IMAGES_NOTICE`]), wird zu einem Fehler-Ergebnis seines
     /// Aufrufs. Der [`ANSWERED_IMAGES_NOTICE`] wirkt hier nicht; ältere Bilder
     /// lässt schon `for_model` weg.
+    ///
+    /// Fehler-Items sieht das Modell nicht. Einzige Ausnahme ist der
+    /// [`CANCELLED_TURN_NOTICE`]: Er wird an seiner Stelle zu einer
+    /// User-Nachricht, damit das Modell den abgebrochenen Auftrag beim nächsten
+    /// Turn nicht nachholt.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
         self.messages_and_file_data_bytes().0
@@ -739,6 +754,12 @@ impl ConversationHistory {
                     out.push(ModelMessage::ToolResult {
                         call_id: r.call_id.clone(),
                         result,
+                    });
+                }
+                TurnItem::Error(error) if error.message == CANCELLED_TURN_NOTICE => {
+                    out.push(ModelMessage::User {
+                        text: CANCELLED_TURN_MODEL_TEXT.to_owned(),
+                        images: Vec::new(),
                     });
                 }
                 TurnItem::Reasoning(_) | TurnItem::Error(_) => {}
@@ -2797,6 +2818,79 @@ mod tests {
         assert_eq!(kept, vec!["user", "error"]);
         assert_eq!(outcome.items_dropped, 3);
         Ok(())
+    }
+
+    // --- Abgebrochene Aufträge --------------------------------------------
+
+    /// Role and text of every message the model gets.
+    fn model_view(history: &ConversationHistory) -> Vec<(&'static str, String)> {
+        history
+            .to_model_messages()
+            .into_iter()
+            .map(|message| match message {
+                ModelMessage::User { text, .. } => ("user", text),
+                ModelMessage::BackgroundData { text } => ("data", text),
+                ModelMessage::Assistant { text } => ("assistant", text),
+                ModelMessage::ToolCall { name, .. } => ("call", name),
+                ModelMessage::ToolResult { call_id, .. } => ("result", call_id.to_string()),
+            })
+            .collect()
+    }
+
+    fn seen(role: &'static str, text: &str) -> (&'static str, String) {
+        (role, text.to_owned())
+    }
+
+    #[test]
+    fn a_cancelled_request_reaches_the_model_as_cancelled() -> TestResult {
+        let cancelled = seen("user", CANCELLED_TURN_MODEL_TEXT);
+        for partial in [Some("1\n2\n3"), None] {
+            let mut history = ConversationHistory::new();
+            history.push_user_text("count to 300");
+            if let Some(text) = partial {
+                history.push_assistant_text(text, None);
+            }
+            history.push_error(CANCELLED_TURN_NOTICE, false);
+            history.push_user_text("are you there?");
+
+            let mut expected = vec![seen("user", "count to 300")];
+            expected.extend(partial.map(|text| seen("assistant", text)));
+            expected.push(cancelled.clone());
+            expected.push(seen("user", "are you there?"));
+            assert_eq!(model_view(&history), expected);
+
+            // The same after the chat was stored, closed and opened again.
+            let stored = serde_json::to_string(&history)?;
+            let reopened: ConversationHistory = serde_json::from_str(&stored)?;
+            assert_eq!(model_view(&reopened), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_during_tools_follows_all_their_results() {
+        let mut history = ConversationHistory::new();
+        history.push_user_text("look it up");
+        history.extend([
+            call("c1", "lookup"),
+            call("c2", "lookup"),
+            result("c1"),
+            result("c2"),
+            error_item(CANCELLED_TURN_NOTICE),
+        ]);
+        let roles: Vec<_> = model_view(&history).iter().map(|(role, _)| *role).collect();
+        assert_eq!(roles, ["user", "call", "call", "result", "result", "user"]);
+    }
+
+    #[test]
+    fn other_errors_stay_hidden_from_the_model() {
+        let quoted = format!("quoted: {CANCELLED_TURN_NOTICE}");
+        for message in [quoted.as_str(), "rate limited", ANSWERED_IMAGES_NOTICE] {
+            let mut history = ConversationHistory::new();
+            history.push_user_text("hello");
+            history.push_error(message, false);
+            assert_eq!(model_view(&history), [seen("user", "hello")]);
+        }
     }
 
     // --- Ältere Bilder nach einem Bild-Limit des Providers ----------------
