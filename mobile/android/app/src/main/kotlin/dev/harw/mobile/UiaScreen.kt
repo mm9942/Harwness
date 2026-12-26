@@ -306,7 +306,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
         // Each mode has its own scroll position.
         key(editId) {
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val editing = editId

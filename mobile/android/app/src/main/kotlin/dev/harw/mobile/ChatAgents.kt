@@ -68,7 +68,7 @@ internal fun rememberChatAgentControl(
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
     var saving by remember(sessionId, projectKey) { mutableStateOf(false) }
-    val data by produceState<Triple<List<UiaProfile>, Result<UiaProfile?>, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
+    val data by produceState<Triple<List<UiaProfile>, Result<Pair<UiaProfile?, Boolean>>, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val uias = store(context)
@@ -76,7 +76,8 @@ internal fun rememberChatAgentControl(
                 // An unavailable explicit assignment must not look like the
                 // default. Keep the picker usable to repair or clear it.
                 val current = runCatching {
-                    uias.uiaForSession(sessionId) ?: all.firstOrNull { it.active }
+                    val assigned = uias.uiaForSession(sessionId)
+                    (assigned ?: all.firstOrNull { it.active }) to (assigned != null)
                 }
                 val projectDefault = projectKey?.takeIf { it != NoProjectKey }?.let { uias.projectDefaultUia(it) }
                 Triple(all, current, projectDefault)
@@ -84,7 +85,8 @@ internal fun rememberChatAgentControl(
         }
     }
     val (all, selected, projectDefault) = data ?: return null
-    val current = selected.getOrNull()
+    val current = selected.getOrNull()?.first
+    val explicit = selected.getOrNull()?.second == true
     val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     fun save(close: () -> Unit, notifyChat: Boolean, update: (UiaStore) -> Unit) {
         if (saving || !canChange()) return
@@ -125,14 +127,17 @@ internal fun rememberChatAgentControl(
             })
         }
         DropdownMenuItem(
-            text = { Text(stringResource(R.string.personal_uia_use_profile)) },
+            text = {
+                val label = stringResource(R.string.personal_uia_use_profile)
+                Text(if (!missing && !explicit) "✓ $label" else label)
+            },
             onClick = {
                 save(close, notifyChat = true) { it.setSessionUia(sessionId, null) }
             },
         )
         options.forEach { uia ->
             DropdownMenuItem(
-                text = { PersonalUiaChoiceText(uia.name, uia.ordinal, selected = uia.effective) },
+                text = { PersonalUiaChoiceText(uia.name, uia.ordinal, selected = uia.effective && explicit) },
                 onClick = {
                     save(close, notifyChat = true) { it.setSessionUia(sessionId, uia.id) }
                 },

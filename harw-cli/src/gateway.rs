@@ -554,6 +554,13 @@ pub fn run(
     if shared_socket_tenant.is_some() && remote_serve.is_none() && session_serve.is_some() {
         return Err("shared_socket_tenant requires an enabled session listener".into());
     }
+    // Hosted sessions run permitted commands only through this port. The private
+    // remote writer has no approved place for job records and keeps refusing.
+    let private_writer =
+        remote_serve.is_some() && crate::session_serve_remote::private_remote_writer_requested()?;
+    if (session_serve.is_some() || remote_serve.is_some()) && !private_writer {
+        crate::chat::install_command_port(&home, &config.harness.jobs);
+    }
     let result = runtime.block_on(async {
         let remote = match remote_serve {
             Some((state_dir, model)) => {

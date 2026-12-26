@@ -8,6 +8,14 @@ Semantic Versioning within the 0.x pre-release range.
 
 ### Fixed
 
+- **Security watch: way back to the previous version.** The checkpoint of the
+  installed DoD owner no longer writes newer fields that carry nothing, so the
+  previous version can read such a state. When recorded gaps or remembered
+  verdicts are present, `harw-dod-owner rollback` previews and `harw-dod-owner
+  rollback --confirm DIGEST` rewrites the state for the previous version.
+  Source position, open rows, attempts, questions and receipts are kept. Older
+  states stay readable.
+
 - **Root-orchestrator stability** (PL-98, see
   [docs/planning/98-root-orchestrator-stability](docs/planning/98-root-orchestrator-stability/README.md)):
   - Lost native reasoning (Responses encrypted reasoning, Chat `reasoning_content`,
@@ -164,7 +172,10 @@ and release approval are pending.
   search words to the service in `[web.search]`, DuckDuckGo by default.
   `manage` for contact also covers topics and the look back, and `manage` for
   security assignments also covers automatic checks and learned preferences.
-  Switch them off if you do not want that.
+  A planning release for a goal now also shows its criteria, due date, priority
+  and dependencies. An approval of the working context for goals now also sends
+  the priority, due date and first criteria. Switch them off if you do not want
+  that.
 
 ### Going back to an older version
 
@@ -182,9 +193,10 @@ and release approval are pending.
 - Earlier 0.11.0 previews refuse files with newer entries, such as pinned
   memory profiles, notebooks with goals or a watched server, new kinds of
   suggestions, security incidents with a model answer or a containment plan,
-  and the chat state of a device whose terminal has opened an assistant on a
-  server. Nothing is converted, so use the copy you made before the update,
-  but keep the current `.onion-identity-custody` directory.
+  the daily look back after a new report, and the chat state of a device whose
+  terminal has opened an assistant on a server. Nothing is converted, so use
+  the copy you made before the update, but keep the current
+  `.onion-identity-custody` directory.
 - Before you go back to an earlier preview, switch off the host files and host
   commands of the conversation. A gateway that does not know them cannot read
   the chat settings.

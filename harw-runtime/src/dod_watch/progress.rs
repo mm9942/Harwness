@@ -356,6 +356,25 @@ impl Terminal {
 }
 
 impl Progress {
+    /// Whether nothing is recorded. Every field is named, so that a new one
+    /// needs a decision here.
+    pub fn is_empty(&self) -> bool {
+        let Self {
+            committed,
+            fenced_instance,
+            seen,
+            pending,
+            attempts,
+            recent_terminal,
+        } = self;
+        committed.is_none()
+            && fenced_instance.is_none()
+            && seen.is_empty()
+            && pending.is_empty()
+            && attempts.is_empty()
+            && recent_terminal.is_empty()
+    }
+
     pub fn valid(&self) -> bool {
         let position_valid =
             |row: &FindingsCursor| row.seq != 0 && harw_dod_dispatch::is_uuid_v4(&row.instance);

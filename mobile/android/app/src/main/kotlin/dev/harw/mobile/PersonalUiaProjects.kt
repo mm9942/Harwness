@@ -491,7 +491,7 @@ internal fun PersonalUiaProjectsBar(
 
     val enabled = idle() && active == null
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         val project = shown?.project

@@ -787,6 +787,9 @@ mod tests {
             ModelError::ContextLength {
                 message: "c".to_owned(),
             },
+            ModelError::ImageLimit {
+                message: "i".to_owned(),
+            },
             ModelError::RequestFailed("400".to_owned()),
             ModelError::Cancelled,
         ] {

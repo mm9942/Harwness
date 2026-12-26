@@ -9,6 +9,7 @@ mod incident;
 mod origin;
 mod owner;
 mod progress;
+mod rollback;
 mod snapshot;
 mod source;
 mod triage;
@@ -25,6 +26,7 @@ pub use incident::{
 };
 pub use owner::{DodOwnerHandle, DodOwnerReadOptions, RemoteDodOwner, serve_notify_owner};
 pub use progress::{DispatcherFollow, DispatcherGap, DispatcherState, DispatcherStop, GapReason};
+pub use rollback::{DodRollback, RollbackState, rollback_owner};
 pub use source::DodSystemSource;
 pub use triage::DodTriageSpawner;
 
@@ -198,6 +200,15 @@ impl Overrides {
     }
 }
 
+// The signature serde requires of `skip_serializing_if`.
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// The first line of the checkpoint.
+///
+/// Older versions refuse unknown fields. A field added later is therefore
+/// written only when it carries something, and [`rollback`] must handle it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -211,13 +222,13 @@ struct Header {
     skipped_unattributed: u64,
     dispatcher_digest: String,
     receipts: Vec<Receipt>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     journal_head: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     journal: Vec<wire::DispatchEventRow>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<SourceIdentity>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Progress::is_empty")]
     progress: Progress,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     overrides: Overrides,
@@ -736,6 +747,14 @@ impl Namespace {
     }
 
     fn load(&self, uid: u32, config: DispatchConfig) -> io::Result<(Header, Dispatcher)> {
+        let (file, bytes) = self.read_state()?;
+        let state = Self::decode(&bytes, uid, config)?;
+        self.settle_state(&file)?;
+        Ok(state)
+    }
+
+    /// The exact checkpoint bytes, not yet verified, with the file they are from.
+    fn read_state(&self) -> io::Result<(File, Vec<u8>)> {
         self.confirm()?;
         let file = open_beneath(self.root.as_fd(), Path::new(STATE), OpenMode::read_only())?;
         ensure_private_regular(&file)?;
@@ -748,12 +767,15 @@ impl Namespace {
         if bytes.len() > MAX_STATE {
             return Err(invalid());
         }
-        let state = Self::decode(&bytes, uid, config)?;
+        Ok((file, bytes))
+    }
+
+    /// Make a decoded checkpoint durable.
+    fn settle_state(&self, file: &File) -> io::Result<()> {
         // A previous atomic rename may have returned an uncertain directory sync.
         file.sync_all()?;
         self.root.sync_all()?;
-        self.confirm()?;
-        Ok(state)
+        self.confirm()
     }
 
     fn decode(bytes: &[u8], uid: u32, config: DispatchConfig) -> io::Result<(Header, Dispatcher)> {

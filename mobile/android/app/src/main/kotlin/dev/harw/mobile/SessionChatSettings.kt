@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -12,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -41,6 +43,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -114,25 +117,23 @@ internal fun ChatQuickPickerRow(pickers: ChatQuickPickers, local: Boolean) {
             { open?.invoke() }, modifier,
         )
     }
+    val buttons = listOfNotNull(
+        uiaButton.takeIf { local }, agentButton.takeIf { chatAgent != null }, modelButton, settingsButton,
+    )
+    val scale = LocalConfiguration.current.fontScale.coerceAtLeast(1f)
     val spacing = Arrangement.spacedBy(6.dp)
-    if (local && chatAgent != null) {
-        // Four buttons in one row would cut off every name.
-        Column(Modifier.fillMaxWidth(), verticalArrangement = spacing) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
-                uiaButton(Modifier.weight(1f))
-                agentButton(Modifier.weight(1f))
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
-                modelButton(Modifier.weight(1f))
-                settingsButton(Modifier.weight(1f))
-            }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = when {
+            maxWidth >= 148.dp * scale * buttons.size -> buttons.size
+            maxWidth >= 240.dp * scale -> 2
+            else -> 1
         }
-    } else {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
-            if (local) uiaButton(Modifier.weight(1f))
-            if (chatAgent != null) agentButton(Modifier.weight(1f))
-            modelButton(Modifier.weight(1f))
-            settingsButton(Modifier.weight(1f))
+        Column(Modifier.fillMaxWidth(), verticalArrangement = spacing) {
+            for (line in buttons.chunked(columns)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = spacing) {
+                    for (button in line) button(Modifier.weight(1f))
+                }
+            }
         }
     }
 }
@@ -147,18 +148,17 @@ private fun ChatQuickPickerButton(
     val label = choice.name?.takeIf { it.isNotBlank() }?.let { "$title · $it" } ?: title
     val colors = MaterialTheme.colorScheme
     Surface(
-        color = colors.harwAccentButtonContainer(choice.enabled),
-        contentColor = colors.harwAccentButtonContent(choice.enabled),
-        shape = RoundedCornerShape(9.dp),
-        modifier = modifier.heightIn(min = 34.dp)
+        color = colors.surfaceContainer,
+        contentColor = if (choice.enabled) colors.onSurface else colors.onSurfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.heightIn(min = 48.dp)
             .clickable(enabled = choice.enabled, role = Role.Button, onClick = onClick)
             .semantics(mergeDescendants = true) {
                 if (!choice.enabled && choice.whyDisabled != null) stateDescription = choice.whyDisabled
             },
     ) {
         Box(Modifier.padding(horizontal = 8.dp, vertical = 5.dp), contentAlignment = Alignment.CenterStart) {
-            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1,
-                softWrap = false, overflow = TextOverflow.Ellipsis)
+            Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -192,6 +192,7 @@ internal fun SessionChatSettings(
     connection: HarwConnection,
     agentVersion: Int,
     archiveMenu: ChatArchiveMenuEntry,
+    onAppSettings: (() -> Unit)? = null,
     onAgentChanged: () -> Unit,
 ) {
     // Outside the key: an uncertain result must stay visible after a reconnect.
@@ -212,7 +213,8 @@ internal fun SessionChatSettings(
     key(connection, sessionId, sessionHomeScope(state), state.generation) {
         ScopedChatSettings(
             state, window, sessionId, session, connection, budget, agentVersion, archiveMenu,
-            server, handOff, onHandOff = { handOffOpen = true }, onAgentChanged = onAgentChanged,
+            server, handOff, onHandOff = { handOffOpen = true },
+            onAppSettings = onAppSettings, onAgentChanged = onAgentChanged,
         )
     }
 }
@@ -231,6 +233,7 @@ private fun ScopedChatSettings(
     server: HarwConnection?,
     handOff: HandOffState?,
     onHandOff: () -> Unit,
+    onAppSettings: (() -> Unit)?,
     onAgentChanged: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -381,7 +384,7 @@ private fun ScopedChatSettings(
         ) {
             if (page == ChatSettingsPage.Models) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 15.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = pageInset),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -391,7 +394,7 @@ private fun ScopedChatSettings(
                 if (state.local) LocalModelSheet(onChanged = { localModelRefresh++ }, canChange = canChangeModel, sessionId = sessionId)
                 else ModelSwitchSheet(state, connection, sessionId, active, canChange = canChangeModel)
             } else if (page == ChatSettingsPage.Agents) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp)) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("UIA", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                         TextButton(onClick = { page = ChatSettingsPage.Overview }) { Text(stringResource(R.string.chat_screen_overview)) }
@@ -400,7 +403,7 @@ private fun ScopedChatSettings(
                 }
             } else if (page == ChatSettingsPage.ChatAgent) {
                 Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 15.dp),
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -435,10 +438,19 @@ private fun ScopedChatSettings(
                 }
             } else {
                 Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(stringResource(R.string.chat_screen_settings), style = MaterialTheme.typography.titleLarge)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.chat_screen_settings), Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                        if (onAppSettings != null) IconButton(onClick = {
+                            page = null
+                            onAppSettings()
+                        }) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
+                    }
                     if (state.local) {
                         AssistChip(
                             onClick = openModels,

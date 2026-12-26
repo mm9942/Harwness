@@ -53,6 +53,7 @@
 //! ```
 
 pub mod capture;
+pub mod chat_review;
 pub mod consolidation;
 pub mod context_policy;
 pub mod context_provider;

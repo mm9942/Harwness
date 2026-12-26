@@ -191,21 +191,21 @@ private fun CloudLibraryAttached(
         HarwHeader(title = stringResource(R.string.directory_cloud_library), onBack = onBack) {}
         Text(
             stringResource(R.string.cloud_screen_library_gateway, server),
-            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            Modifier.padding(horizontal = pageInset, vertical = 8.dp),
             style = MaterialTheme.typography.bodySmall,
         )
-        ServerVisibilityNote(Modifier.padding(horizontal = 16.dp))
-        FlowRow(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ServerVisibilityNote(Modifier.padding(horizontal = pageInset))
+        FlowRow(Modifier.padding(horizontal = pageInset), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = !busy && snapshot != null && !pickerBusy && photo == null, onClick = {
                 snapshot?.revision?.let(onPick)
             }) { Text(stringResource(R.string.cloud_screen_pick_image)) }
             TextButton(enabled = !busy, onClick = { perform { refresh() } }) { Text(stringResource(R.string.chat_approval_reload)) }
             if (busy) CircularProgressIndicator(Modifier.padding(8.dp))
         }
-        issue?.let { Text(stringResource(it), Modifier.padding(horizontal = 16.dp)) }
+        issue?.let { Text(stringResource(it), Modifier.padding(horizontal = pageInset)) }
         snapshot?.let { data ->
             if (data.assets.isEmpty()) Text(stringResource(R.string.cloud_screen_library_empty), Modifier.padding(16.dp))
-            LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            LazyColumn(Modifier.fillMaxWidth(), contentPadding = pageListPadding()) {
                 items(data.assets) { asset ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                         Text(asset.name, style = MaterialTheme.typography.titleMedium)

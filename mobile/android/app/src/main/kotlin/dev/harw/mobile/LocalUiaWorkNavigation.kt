@@ -202,7 +202,7 @@ internal fun LocalUiaWorkConversation(
     }
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         Column(Modifier.fillMaxSize()) {
-            HarwHeader(workTitle(link.title), onBack = onBack) {
+            HarwHeader(workTitle(link.title), onBack = onBack, subtitle = archiveMenu.quickPickers.model.name) {
                 ChatRouteBadge(state)
                 if (state.local) LocalMemoryProfileBadge(link.sessionId, enabled = true)
                 AgentTreeButton(connection, state, link.sessionId)

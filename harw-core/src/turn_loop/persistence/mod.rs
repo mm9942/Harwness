@@ -103,19 +103,28 @@ pub(super) fn model_failure_notice(error: &CoreError) -> Option<&'static str> {
     })
 }
 
-/// The fixed notice (`waiting`, see `ConversationHistory::refused_images_notice`)
-/// for images that were refused for good. `RequestFailed` carries no HTTP status, so an unrelated permanent refusal
-/// such as an unknown model name is treated the same way. Provider text never
-/// enters the transcript; the failure event still carries it.
+/// The fixed notice for images that were refused for good, see
+/// `ConversationHistory::refused_images_notice`. `RequestFailed` carries no HTTP
+/// status, so an unrelated permanent refusal such as an unknown model name is
+/// treated the same way; it only concerns images that wait for an answer. Only
+/// the typed `ImageLimit` reaches older images, and the images sent with the
+/// refused message are kept as long as older ones can go first. Provider text
+/// never enters the transcript; the failure event still carries it.
 pub(super) fn rejected_images_notice(
     error: &CoreError,
-    waiting: Option<&'static str>,
+    images: crate::history::RefusedImages,
 ) -> Option<&'static str> {
     use crate::model::ModelError;
-    waiting.filter(|_| {
-        matches!(
-            error,
-            CoreError::Model(ModelError::RequestFailed(_) | ModelError::ContextLength { .. })
-        )
-    })
+    let CoreError::Model(failure) = error else {
+        return None;
+    };
+    match failure {
+        ModelError::ImageLimit { .. } if images.older => {
+            Some(crate::history::ANSWERED_IMAGES_NOTICE)
+        }
+        ModelError::RequestFailed(_)
+        | ModelError::ContextLength { .. }
+        | ModelError::ImageLimit { .. } => images.waiting,
+        _ => None,
+    }
 }

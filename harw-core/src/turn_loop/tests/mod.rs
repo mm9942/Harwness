@@ -10287,17 +10287,20 @@ impl ImageRefusalModel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|messages| {
-                messages
-                    .iter()
-                    .map(|message| match message {
-                        crate::history::ModelMessage::User { images, .. } => images.len(),
-                        _ => 0,
-                    })
-                    .sum::<usize>()
-            })
+            .map(|messages| image_count(messages))
             .collect()
     }
+}
+
+/// How many images the user messages of one request carry.
+fn image_count(messages: &[crate::history::ModelMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            crate::history::ModelMessage::User { images, .. } => images.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 impl ModelProvider for ImageRefusalModel {
@@ -10504,7 +10507,8 @@ fn push_opened_image(session: &mut AgentSession, followed: bool) -> TestResult {
 
 #[tokio::test]
 async fn refused_tool_images_store_one_notice_and_do_not_block_the_next_message() -> TestResult {
-    for followed in [false, true] {
+    // The typed limit error stores the same notice when nothing older is sent.
+    for (followed, typed) in [(false, false), (true, false), (false, true), (true, true)] {
         let (tx, _events) = mpsc::unbounded_channel();
         let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
         let registry = ExtensionRegistryBuilder::default()
@@ -10516,22 +10520,29 @@ async fn refused_tool_images_store_one_notice_and_do_not_block_the_next_message(
         let store = crate::state_store::InMemoryStateStore::new();
         push_opened_image(&mut session, followed)?;
         assert_eq!(
-            session.history().refused_images_notice(),
+            session.history().refused_images_notice().waiting,
             Some(crate::history::REJECTED_TOOL_IMAGES_NOTICE)
         );
 
-        let refusing = ImageRefusalModel::new(vec![Err(crate::model::ModelError::RequestFailed(
-            PROVIDER_REASON.to_owned(),
-        ))]);
+        let refusal = if typed {
+            crate::model::ModelError::ImageLimit {
+                message: PROVIDER_REASON.to_owned(),
+            }
+        } else {
+            crate::model::ModelError::RequestFailed(PROVIDER_REASON.to_owned())
+        };
+        let refusing = ImageRefusalModel::new(vec![Err(refusal)]);
         let result = run_turn(&mut session, &refusing, &store, TurnInput::user("continue")).await;
-        assert!(
-            matches!(
-                &result,
-                Err(CoreError::Model(crate::model::ModelError::RequestFailed(reason)))
-                    if reason == PROVIDER_REASON
-            ),
-            "{result:?}"
-        );
+        let reason = match &result {
+            Err(CoreError::Model(crate::model::ModelError::RequestFailed(reason))) if !typed => {
+                reason
+            }
+            Err(CoreError::Model(crate::model::ModelError::ImageLimit { message })) if typed => {
+                message
+            }
+            _ => return Err(TestError::Unexpected(format!("{result:?}"))),
+        };
+        assert_eq!(reason, PROVIDER_REASON);
         assert_eq!(refusing.sent_images(), vec![1]);
         assert!(matches!(
             session.state(),
@@ -10584,8 +10595,280 @@ async fn refused_tool_images_store_one_notice_and_do_not_block_the_next_message(
                 .count(),
             1
         );
-        assert!(session.history().refused_images_notice().is_none());
+        assert!(session.history().refused_images_notice().waiting.is_none());
     }
+    Ok(())
+}
+
+/// Answers requests with at most `limit` images and refuses all others with the
+/// typed limit error. A request without tools is a summary call.
+struct PictureLimitModel {
+    limit: usize,
+    requests: Mutex<Vec<Vec<crate::history::ModelMessage>>>,
+}
+
+impl PictureLimitModel {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<Vec<crate::history::ModelMessage>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn sent_images(&self) -> Vec<usize> {
+        self.requests()
+            .iter()
+            .map(|messages| image_count(messages))
+            .collect()
+    }
+}
+
+impl ModelProvider for PictureLimitModel {
+    fn respond<'a>(&'a self, request: ModelRequest) -> crate::model::ModelFuture<'a> {
+        if request.tools.is_empty() {
+            return Box::pin(async { Ok(crate::model::ModelResponse::text("summary")) });
+        }
+        let messages = request.history.to_model_messages();
+        let refused = image_count(&messages) > self.limit;
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(messages);
+        Box::pin(async move {
+            if refused {
+                Err(crate::model::ModelError::ImageLimit {
+                    message: PROVIDER_REASON.to_owned(),
+                })
+            } else {
+                Ok(crate::model::ModelResponse::text("done"))
+            }
+        })
+    }
+}
+
+fn is_older_image_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error)
+        if error.message == crate::history::ANSWERED_IMAGES_NOTICE && !error.retryable)
+}
+
+fn use_model(session: &mut AgentSession, id: &str) {
+    session.set_active_model(Some(harw_types::ModelId::from(id)));
+}
+
+async fn answered_turn(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    input: TurnInput,
+) -> TestResult {
+    let outcome = run_turn(session, model, store, input)
+        .await
+        .map_err(ctx("the message is answered"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    Ok(())
+}
+
+/// The turn ends with the provider's own limit message, and the session accepts
+/// the next message.
+async fn limited_turn(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    input: TurnInput,
+) -> TestResult {
+    let result = run_turn(session, model, store, input).await;
+    assert!(
+        matches!(
+            &result,
+            Err(CoreError::Model(crate::model::ModelError::ImageLimit { message }))
+                if message == PROVIDER_REASON
+        ),
+        "{result:?}"
+    );
+    assert!(matches!(
+        session.state(),
+        crate::session::SessionState::Idle
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pictures_answered_by_one_model_do_not_block_the_next_one() -> TestResult {
+    let (tx, _events) = mpsc::unbounded_channel();
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
+    let registry = ExtensionRegistryBuilder::default()
+        .tool_provider(StubToolProvider::with_names(&["lookup"]))
+        .build();
+    let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+        .with_activation(SessionActivation::new(ToolProfile::Full))
+        .with_turn_event_sink(turn_tx);
+    let store = crate::state_store::InMemoryStateStore::new();
+    use_model(&mut session, "model-a");
+    let model_a = PictureLimitModel::new(usize::MAX);
+    for _ in 0..2 {
+        answered_turn(&mut session, &model_a, &store, image_turn()?).await?;
+    }
+    assert_eq!(model_a.sent_images(), vec![1, 2]);
+    drain_turn_events(&mut turn_rx);
+
+    use_model(&mut session, "model-b");
+    let model_b = PictureLimitModel::new(1);
+    limited_turn(&mut session, &model_b, &store, TurnInput::user("and now?")).await?;
+    // One request only: nothing is sent again inside the refused turn.
+    assert_eq!(model_b.sent_images(), vec![2]);
+    assert!(drain_turn_events(&mut turn_rx).iter().any(|event| matches!(
+        event,
+        TurnEvent::TurnFailed { reason, .. } if reason.contains(PROVIDER_REASON)
+    )));
+    let durable = store
+        .load_history(session.id())
+        .await
+        .map_err(ctx("reload refused turn"))?;
+    assert!(durable.last().is_some_and(is_older_image_notice));
+    assert!(!serde_json::to_string(session.history())?.contains(PROVIDER_REASON));
+
+    answered_turn(&mut session, &model_b, &store, TurnInput::user("again")).await?;
+    assert_eq!(model_b.sent_images(), vec![2, 0]);
+    let requests = model_b.requests();
+    let last = requests.last().ok_or(TestError::Missing("request"))?;
+    let marked = last
+        .iter()
+        .filter(|message| {
+            matches!(message, crate::history::ModelMessage::User { text, .. }
+                if text.contains("not sent again"))
+        })
+        .count();
+    assert_eq!(marked, 2);
+    let durable = store
+        .load_history(session.id())
+        .await
+        .map_err(ctx("reload answered turn"))?;
+    let items = durable.items();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| is_older_image_notice(item))
+            .count(),
+        1
+    );
+    assert!(!items.iter().any(is_image_notice));
+    // The transcript keeps the pictures; only the provider copy leaves them out.
+    let stored = items
+        .iter()
+        .filter(|item| {
+            matches!(item, TurnItem::UserMessage(message)
+                if message.content.iter().any(|part| matches!(part, ContentPart::Media { .. })))
+        })
+        .count();
+    assert_eq!(stored, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_picture_of_the_refused_message_is_kept_while_older_ones_can_go() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model_a = PictureLimitModel::new(usize::MAX);
+    answered_turn(&mut session, &model_a, &store, image_turn()?).await?;
+
+    use_model(&mut session, "model-b");
+    let model_b = PictureLimitModel::new(1);
+    limited_turn(&mut session, &model_b, &store, image_turn()?).await?;
+    answered_turn(&mut session, &model_b, &store, TurnInput::user("again")).await?;
+    assert_eq!(model_b.sent_images(), vec![2, 1]);
+    let items = session.history().items();
+    assert!(!items.iter().any(is_image_notice));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_picture_limits_leave_out_more_until_a_message_is_answered() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model_a = PictureLimitModel::new(usize::MAX);
+    answered_turn(&mut session, &model_a, &store, image_turn()?).await?;
+
+    use_model(&mut session, "model-b");
+    let model_b = PictureLimitModel::new(0);
+    limited_turn(&mut session, &model_b, &store, image_turn()?).await?;
+    limited_turn(&mut session, &model_b, &store, TurnInput::user("again")).await?;
+    answered_turn(&mut session, &model_b, &store, TurnInput::user("and now")).await?;
+    assert_eq!(model_b.sent_images(), vec![2, 1, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_untyped_refusal_never_leaves_out_answered_pictures() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = ImageRefusalModel::new(vec![
+        Ok(crate::model::ModelResponse::text("a square")),
+        Err(crate::model::ModelError::RequestFailed(
+            PROVIDER_REASON.to_owned(),
+        )),
+    ]);
+    answered_turn(&mut session, &model, &store, image_turn()?).await?;
+    let result = run_turn(&mut session, &model, &store, TurnInput::user("next")).await;
+    assert!(
+        matches!(
+            &result,
+            Err(CoreError::Model(crate::model::ModelError::RequestFailed(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(
+        !session
+            .history()
+            .items()
+            .iter()
+            .any(crate::history::is_rejected_images_notice)
+    );
+    answered_turn(&mut session, &model, &store, TurnInput::user("again")).await?;
+    assert_eq!(model.sent_images(), vec![1, 1, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn answered_tool_pictures_do_not_block_a_model_with_a_lower_limit() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    push_opened_image(&mut session, false)?;
+    session.history_mut().push_assistant_text("a square", None);
+
+    use_model(&mut session, "model-b");
+    let model_b = PictureLimitModel::new(0);
+    limited_turn(&mut session, &model_b, &store, TurnInput::user("continue")).await?;
+    assert!(session.history().last().is_some_and(is_older_image_notice));
+    answered_turn(&mut session, &model_b, &store, TurnInput::user("again")).await?;
+    assert_eq!(model_b.sent_images(), vec![1, 0]);
+    let requests = model_b.requests();
+    let last = requests.last().ok_or(TestError::Missing("request"))?;
+    assert!(last.iter().any(|message| matches!(
+        message,
+        crate::history::ModelMessage::ToolResult {
+            result: ToolCallResult::Error { message },
+            ..
+        } if message.contains("not sent again")
+    )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_picture_limit_on_the_first_message_refuses_its_own_picture() -> TestResult {
+    let mut session = image_session();
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = PictureLimitModel::new(0);
+    limited_turn(&mut session, &model, &store, image_turn()?).await?;
+    assert!(session.history().last().is_some_and(is_image_notice));
+    answered_turn(&mut session, &model, &store, TurnInput::user("again")).await?;
+    assert_eq!(model.sent_images(), vec![1, 0]);
     Ok(())
 }
 

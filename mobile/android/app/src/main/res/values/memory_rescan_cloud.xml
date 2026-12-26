@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_rescan_cloud_title">Enrich memory</string>
+    <string name="memory_rescan_cloud_space">Memory · %1$s</string>
+    <string name="memory_rescan_cloud_model">%1$s / %2$s</string>
+    <string name="memory_rescan_cloud_server">Server · %1$s</string>
+    <string name="memory_rescan_cloud_origin">Model endpoint · %1$s</string>
+    <string name="memory_rescan_cloud_origin_host">The server did not supply the model endpoint.</string>
+    <string name="memory_rescan_cloud_scope">This server checks your UIA chats and eligible work chats started by your devices, including archives. It skips memory exclusions, project chats and temporary chats. Work chats identify the creator only. Messages from other writers may be included. Up to 24 excerpts go to this model in one request of up to 8 KiB.</string>
+    <string name="memory_rescan_cloud_consent">Allow this model to review the excerpts once? You decide which suggestions to save.</string>
+    <string name="memory_rescan_cloud_confirm">Review permission</string>
+    <string name="memory_rescan_cloud_pending">The model is reviewing the excerpts. You can check progress here.</string>
+    <string name="memory_rescan_cloud_status">Check progress</string>
+    <string name="memory_rescan_cloud_counts">%1$s chats checked · %2$s skipped · %3$s new suggestions · %4$s already known</string>
+    <string name="memory_rescan_cloud_limited">Some chats were unavailable, older messages lacked permission to learn, or the excerpt limit was reached.</string>
+    <string name="memory_rescan_cloud_waiting">Suggestions stay pending until you decide.</string>
+    <string name="memory_rescan_cloud_review">Review suggestions</string>
+    <string name="memory_rescan_cloud_older">This server does not support chat review yet.</string>
+    <string name="memory_rescan_cloud_needs_target">Select one writable, online private memory space first.</string>
+</resources>

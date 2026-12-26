@@ -49,6 +49,7 @@ use syn::{FnArg, ItemFn, LitStr, Type, spanned::Spanned};
 /// Makro weist ihn ab. Beide Richtungen scheitern also sichtbar, sobald jemand
 /// den Reducer tatsächlich benutzt.
 const KNOWN_AUTHORITY_REDUCERS: &[&str] = &[
+    "reduce_to_projection_only",
     "reduce_to_read_only",
     "reduce_to_read_execute",
     "reduce_to_read_registry",

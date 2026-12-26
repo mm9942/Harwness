@@ -366,7 +366,7 @@ Die Auslassung steht für `--device DEVICE --instance UIA` und gegebenenfalls di
 
 Strg+L zeigt nur aktuell zulässige [Vorschläge und Korrekturen](../design/personal-uia-learning.md). Eine Zeile mit `learning approve --review TOKEN` übernehmen oder mit `learning reject --review TOKEN` ablehnen. Der einmalige Wert steht in `data.result.rows[].review`. Nur die jeweiligen Feld-, Geltungsbereichs- und Wertangaben werden zur Prüfung übertragen. Private Quellen, Arbeitsauswertungen und Modellaufrufe gehören nicht zu dieser Freigabe.
 
-In der Zugriffsübersicht (F4) und in der Verwaltung der Webseite zeigt „Was die UIA gelernt hat“ das Gelernte. Nimmst du dort ein Gespräch vom Lernen aus, löscht das wartende Lernnachrichten und die gespeicherte Zusammenfassung. Die Nachrichten selbst und alles bereits Gelernte bleiben. „Identität und Persönlichkeit“ zeigt die Beschreibung der UIA. Ändern kannst du sie dort erst, wenn du es diesem Gerät auf dem Gateway mit `harw uia persona --device DEVICE --instance UIA remote-edit --access edit` erlaubt hast.
+In der Zugriffsübersicht (F4) und in der Verwaltung der Webseite zeigt „Was die UIA gelernt hat“ das Gelernte. Nimmst du dort ein Gespräch vom Lernen aus, löscht das wartende Lernnachrichten und die gespeicherte Zusammenfassung. Die Nachrichten selbst und alles bereits Gelernte bleiben. Einen gelernten Wert korrigieren kannst du nur im Hauptgespräch, nicht in einem benannten Gespräch. „Identität und Persönlichkeit“ zeigt die Beschreibung der UIA. Ändern kannst du sie dort erst, wenn du es diesem Gerät auf dem Gateway mit `harw uia persona --device DEVICE --instance UIA remote-edit --access edit` erlaubt hast.
 
 ### Persönliche Erinnerungen
 

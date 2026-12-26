@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileAutomationView
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 import uniffi.harw_mobile_ffi.MobileRunNowState
+import uniffi.harw_mobile_ffi.MobilePersonalUiaFunction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerPage as Response
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as Command
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as Outcome
@@ -53,6 +54,7 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     Command.SharedMemory, is Command.OpenShared, is Command.PreviewSharedGrant, Command.MemoryProfile,
     Command.MemoryGrants, is Command.PreviewMemoryGrant,
     Command.MemorySettings, is Command.PreviewMemorySettings,
+    Command.PreviewMemoryRescan, Command.MemoryRescanStatus,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask,
     Command.GoalDraft, is Command.PreviewGoalEdit, is Command.PreviewGoalCreate, Command.PreviewGoalActivate -> false
     is Command.Automation -> step.changesSchedule()
@@ -60,8 +62,23 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
     is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant, Command.ConfirmMemorySettings,
-    is Command.SelectMemoryProfile -> true
+    is Command.SelectMemoryProfile, Command.RescanMemory -> true
 }
+
+internal fun Command.isCloudMemoryRescan(): Boolean =
+    this === Command.PreviewMemoryRescan || this === Command.RescanMemory || this === Command.MemoryRescanStatus
+
+/** Kotlin keeps the visible sequence; Rust retains and checks the actual authority. */
+internal fun Command.matchesCloudMemoryPage(result: Outcome?): Boolean = when (this) {
+    Command.PreviewMemoryRescan -> (result as? Outcome.Sources)?.cloudRescanTarget() != null
+    Command.RescanMemory -> result is Outcome.MemoryRescanPreview
+    Command.MemoryRescanStatus -> result === Outcome.MemoryRescanPending
+    else -> true
+}
+
+/** A pending scan can only be observed, never started again by refreshing. */
+internal fun cloudMemoryRefresh(initial: Command, result: Outcome?): Command =
+    if (result === Outcome.MemoryRescanPending) Command.MemoryRescanStatus else initial
 
 internal class OwnerActions(
     val canChange: Boolean,
@@ -69,6 +86,9 @@ internal class OwnerActions(
     val review: (Command, String) -> Unit,
     val changed: (Boolean) -> Unit,
     val goals: GoalForms = GoalForms(),
+    val memoryServer: String = "",
+    val canReviewWaitingMemories: Boolean = false,
+    val waitingMemories: () -> Unit = {},
 )
 
 private class ConfirmOwner(val command: Command, val description: String)
@@ -78,7 +98,7 @@ private class OwnerPage(val response: Response, private val started: Long) {
     fun close() { response.review?.close() }
 }
 
-private class OwnerWindow(val title: Int, val initial: Command) {
+private class OwnerWindow(val title: Int, val initial: Command, val thread: String?) {
     var page by mutableStateOf<OwnerPage?>(null)
     var running by mutableStateOf<Job?>(null)
     var writing by mutableStateOf(false)
@@ -86,6 +106,7 @@ private class OwnerWindow(val title: Int, val initial: Command) {
     var pending by mutableStateOf<ConfirmOwner?>(null)
     var dirty by mutableStateOf(false)
     var discard by mutableStateOf(false)
+    var rescanStarted by mutableStateOf(false)
     // A whole goal takes longer to type than one page lives. This ends only
     // with the window.
     val goals = GoalForms()
@@ -103,9 +124,9 @@ private val ownerDialog = DialogProperties(
     securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false,
 )
 
-/** An extra run may already be requested although its confirmation got no answer. */
+/** Expiry cannot establish whether a pending scan or an extra run completed. */
 private fun Outcome?.leavesRunOpen(): Boolean =
-    ((this as? Outcome.Automation)?.view as? MobileAutomationView.RunNow)?.state == MobileRunNowState.UNCONFIRMED
+    this === Outcome.MemoryRescanPending || ((this as? Outcome.Automation)?.view as? MobileAutomationView.RunNow)?.state == MobileRunNowState.UNCONFIRMED
 
 @Composable
 internal fun PersonalUiaOwnerReviews(
@@ -141,6 +162,18 @@ internal fun PersonalUiaOwnerReviews(
     fun request(window: OwnerWindow, command: Command, expected: OwnerPage?) {
         if (!idle() || !current() || active !== window || window.running != null ||
             window.page !== expected || window.discard) return
+        if (command.isCloudMemoryRescan() && access.thread != window.thread) {
+            window.clear()
+            window.notice = R.string.uia_notes_expired
+            return
+        }
+        if ((command === Command.PreviewMemoryRescan || command === Command.RescanMemory) &&
+            MobilePersonalUiaFunction.REMEMBER !in access.offeredFunctions()) {
+            window.clear()
+            window.notice = R.string.uia_management_unsupported
+            return
+        }
+        if (!command.matchesCloudMemoryPage(expected?.response?.result)) return
         if (command.writesOwnerState() &&
             (!canChange() || window.pending?.command !== command)) return
         val initial = command === window.initial
@@ -150,6 +183,7 @@ internal fun PersonalUiaOwnerReviews(
         window.clear()
         window.notice = null
         window.writing = command.writesOwnerState()
+        if (command === Command.RescanMemory) window.rescanStarted = true
         if (command.changesMemory()) access.memoryPicks.expire()
         if (command is Command.Select || command is Command.SelectMemoryProfile) forgetMemoryProfileLabel(entry.slot)
         val failure = if (window.writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
@@ -204,7 +238,7 @@ internal fun PersonalUiaOwnerReviews(
         access.requestedSuggestion.value = null
         if (current() && idle() && active == null) {
             onProtect()
-            val window = OwnerWindow(R.string.owner_note_from_turn, Command.Suggest(selector))
+            val window = OwnerWindow(R.string.owner_note_from_turn, Command.Suggest(selector), access.thread)
             active = window
             request(window, window.initial, null)
         }
@@ -221,7 +255,7 @@ internal fun PersonalUiaOwnerReviews(
         OutlinedButton(enabled = idle() && active == null, onClick = {
             if (idle() && current() && active == null) {
                 onProtect()
-                val window = OwnerWindow(title, first)
+                val window = OwnerWindow(title, first, access.thread)
                 active = window
                 request(window, first, null)
             }
@@ -270,6 +304,16 @@ internal fun PersonalUiaOwnerReviews(
         },
         changed = { if (window.page === page) window.dirty = it },
         goals = window.goals,
+        memoryServer = coordinator,
+        canReviewWaitingMemories = ready && MobilePersonalUiaFunction.REMEMBER in access.offeredFunctions(),
+        waitingMemories = {
+            if (ready && current() && active === window && window.page === page &&
+                page != null && page.remaining() > 0L && access.thread == window.thread &&
+                MobilePersonalUiaFunction.REMEMBER in access.offeredFunctions()) {
+                close()
+                access.rememberState.requestWaitingList(window.thread)
+            }
+        },
     )
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         AlertDialog(
@@ -305,8 +349,11 @@ internal fun PersonalUiaOwnerReviews(
                 }
             },
             confirmButton = {
-                if (window.initial !is Command.Suggest && window.running == null && !window.dirty && window.notice != R.string.uia_management_unconfirmed) {
-                    TextButton(enabled = idle(), onClick = { request(window, window.initial, page) }) {
+                if (window.initial !is Command.Suggest && window.running == null && !window.dirty &&
+                    window.notice != R.string.uia_management_unconfirmed &&
+                    (!window.rescanStarted || page?.response?.result === Outcome.MemoryRescanPending ||
+                        page?.response?.result is Outcome.MemoryRescanned)) {
+                    TextButton(enabled = idle(), onClick = { request(window, cloudMemoryRefresh(window.initial, page?.response?.result), page) }) {
                         Text(stringResource(R.string.owner_refresh))
                     }
                 }
@@ -415,6 +462,9 @@ private fun OwnerResults(
         is Outcome.SharedPreview -> SharedMemoryPreview(result, actions)
         is Outcome.MemoryGrants -> MemoryGrantsView(result, actions)
         is Outcome.MemoryGrantPreview -> MemoryGrantPreview(result, actions)
+        is Outcome.MemoryRescanPreview -> CloudMemoryRescanPreview(result, actions)
+        Outcome.MemoryRescanPending -> CloudMemoryRescanPending(actions)
+        is Outcome.MemoryRescanned -> CloudMemoryRescanResult(result, actions)
         is Outcome.MemorySettings -> MemorySettingsView(result, actions)
         is Outcome.MemorySettingsPreview -> MemorySettingsPreview(result, actions)
         is Outcome.MemoryProfile -> MemoryProfileView(result, actions)

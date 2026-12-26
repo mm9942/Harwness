@@ -4,7 +4,6 @@ import android.content.SharedPreferences
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -267,7 +266,7 @@ internal fun SessionHomeScreen(
     }
     Column(modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -300,7 +299,7 @@ internal fun SessionHomeScreen(
         val listNotice = error?.let { stringResource(it) }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 14.dp, top = 5.dp, end = 14.dp, bottom = 8.dp),
+            contentPadding = pageListPadding(top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             listNotice?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }

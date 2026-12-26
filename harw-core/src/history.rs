@@ -21,6 +21,23 @@ pub const REJECTED_IMAGES_NOTICE: &str = "The provider rejected this message wit
 /// own, because clients read the other one as a refusal of the prompt's images.
 pub const REJECTED_TOOL_IMAGES_NOTICE: &str = "The provider rejected the request with the images opened by tools. These images are not sent again with later messages.";
 
+/// Fixed error item stored when the provider refused the number or size of the
+/// images while older images were still sent. `ConversationHistory::for_model`
+/// then leaves the older images out; those of the refused message are tried
+/// once more. Clients match this exact text, so it must not change.
+pub const ANSWERED_IMAGES_NOTICE: &str = "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages.";
+
+/// What a refusal of the next request can mean for the images it carries, see
+/// [`ConversationHistory::refused_images_notice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedImages {
+    /// The fixed notice for images that still wait for an answer; `None` if
+    /// there are none.
+    pub waiting: Option<&'static str>,
+    /// Whether images from before the current message are still sent.
+    pub older: bool,
+}
+
 /// Eine reduzierte, provider-neutrale Sicht auf ein History-Item, wie sie ein
 /// `ModelProvider` zum Aufbau seines Wire-Formats konsumiert.
 #[derive(Debug, Clone, PartialEq)]
@@ -255,19 +272,27 @@ impl ConversationHistory {
             .count()
     }
 
-    /// The fixed notice to store when the provider refuses the next request for
-    /// good, or `None` if no image waits for an answer. Images opened by tools
-    /// wait until the next assistant message. A further tool call does not
-    /// answer them, because it can belong to the same response.
+    /// What a final refusal of the next request can mean for its images: the
+    /// notice for images that wait for an answer, and whether older images are
+    /// still sent. Images opened by tools wait until the next assistant message.
+    /// A further tool call does not answer them, because it can belong to the
+    /// same response.
     #[must_use]
-    pub fn refused_images_notice(&self) -> Option<&'static str> {
+    pub fn refused_images_notice(&self) -> RefusedImages {
+        RefusedImages {
+            waiting: self.waiting_images_notice(),
+            older: self.sends_older_images(),
+        }
+    }
+
+    fn waiting_images_notice(&self) -> Option<&'static str> {
         if self.unanswered_user_images() > 0 {
             return Some(REJECTED_IMAGES_NOTICE);
         }
         let start = self
             .items
             .iter()
-            .rposition(|item| is_assistant_message(item) || is_rejected_images_notice(item))
+            .rposition(|item| is_assistant_message(item) || refuses_waiting_images(item))
             .map_or(0, |index| index + 1);
         self.items[start..]
             .iter()
@@ -275,6 +300,85 @@ impl ConversationHistory {
                 matches!(item, TurnItem::ToolResult(result) if self.tool_image(result).is_some())
             })
             .then_some(REJECTED_TOOL_IMAGES_NOTICE)
+    }
+
+    /// Whether some image is still sent that is older than the current message:
+    /// one of an earlier user message, answered or not, or an answered one that
+    /// a tool opened.
+    fn sends_older_images(&self) -> bool {
+        let last_user = self
+            .items
+            .iter()
+            .rposition(|item| matches!(item, TurnItem::UserMessage(_)));
+        self.items.iter().enumerate().any(|(index, item)| {
+            let following = &self.items[index + 1..];
+            match item {
+                TurnItem::UserMessage(message) => {
+                    last_user.is_some_and(|last| index < last)
+                        && has_media(message)
+                        && !images_rejected(following)
+                        && !answered_images_withheld(item, following)
+                }
+                TurnItem::ToolResult(result) => {
+                    following.iter().any(is_assistant_message)
+                        && !tool_images_rejected(following)
+                        && !answered_images_withheld(item, following)
+                        && self.tool_image(result).is_some()
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Eine Kopie, in der jedes ältere Bild, das nach dem
+    /// [`ANSWERED_IMAGES_NOTICE`] nicht mehr gesendet wird, durch einen
+    /// sichtbaren Hinweis ersetzt ist. Entschieden wird an den Original-Items.
+    fn without_answered_images(&self) -> Self {
+        let not_sent = |media: &harw_protocol::MediaRef| {
+            format!(
+                "[{} not sent again: a provider refused the images of this conversation]",
+                media.describe()
+            )
+        };
+        let items = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if !answered_images_withheld(item, &self.items[index + 1..]) {
+                    return item.clone();
+                }
+                match item {
+                    TurnItem::UserMessage(message) if has_media(message) => {
+                        let mut message = message.clone();
+                        let mut notes = Vec::new();
+                        message.content.retain(|part| match part {
+                            ContentPart::Media { media, .. } => {
+                                notes.push(not_sent(media));
+                                false
+                            }
+                            _ => true,
+                        });
+                        let mut text = notes.join("\n");
+                        // Text parts are joined without a separator.
+                        if !flatten_text(&message.content).is_empty() {
+                            text.insert(0, '\n');
+                        }
+                        message.content.push(ContentPart::Text { text });
+                        TurnItem::UserMessage(message)
+                    }
+                    TurnItem::ToolResult(result) => {
+                        let mut result = result.clone();
+                        if let Some(descriptor) = self.tool_image(&result) {
+                            result.result = ToolCallResult::error(not_sent(descriptor.image().0));
+                        }
+                        TurnItem::ToolResult(result)
+                    }
+                    other => other.clone(),
+                }
+            })
+            .collect();
+        Self { items }
     }
 
     /// Eine Kopie, in der jedes gespeicherte Bild durch einen Hinweistext
@@ -494,7 +598,8 @@ impl ConversationHistory {
     /// ([`MAX_SUBMIT_IMAGE_B64_BYTES`], wie bei Anhängen). Ein Bild darüber und
     /// jedes Bild, dessen Anfrage der Provider abgelehnt hat
     /// ([`REJECTED_TOOL_IMAGES_NOTICE`]), wird zu einem Fehler-Ergebnis seines
-    /// Aufrufs.
+    /// Aufrufs. Der [`ANSWERED_IMAGES_NOTICE`] wirkt hier nicht; ältere Bilder
+    /// lässt schon `for_model` weg.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
         self.messages_and_file_data_bytes().0
@@ -502,8 +607,11 @@ impl ConversationHistory {
 
     /// Validate snapshots only on the provider copy. Keep the durable row
     /// unchanged when another session imports it or read permission expires.
+    /// Older images withheld by [`ANSWERED_IMAGES_NOTICE`] become visible notes
+    /// here, because a later byte-budget trim can drop the answer that shows
+    /// they are old.
     pub(crate) fn for_model(&self, session: &crate::AgentSession) -> Self {
-        let mut history = self.clone();
+        let mut history = self.without_answered_images();
         let scope = std::cell::OnceCell::new();
         for item in &mut history.items {
             let TurnItem::UserMessage(message) = item else {
@@ -1046,12 +1154,64 @@ fn group_is_pinned(group: &[TurnItem]) -> bool {
     group.iter().any(crate::compaction::is_pinned_summary)
 }
 
-/// `true` for a stored [`REJECTED_IMAGES_NOTICE`] or
-/// [`REJECTED_TOOL_IMAGES_NOTICE`]; any other error item, even one quoting such
-/// a text, is not a notice.
+/// `true` for every stored notice that keeps images out of later requests:
+/// [`REJECTED_IMAGES_NOTICE`], [`REJECTED_TOOL_IMAGES_NOTICE`] and
+/// [`ANSWERED_IMAGES_NOTICE`]. A trim must keep them. Any other error item, even
+/// one quoting such a text, is not a notice.
 pub(crate) fn is_rejected_images_notice(item: &TurnItem) -> bool {
+    refuses_waiting_images(item) || is_answered_images_notice(item)
+}
+
+/// `true` for the two notices that refuse images still waiting for an answer.
+fn refuses_waiting_images(item: &TurnItem) -> bool {
     matches!(item, TurnItem::Error(error)
         if error.message == REJECTED_IMAGES_NOTICE || error.message == REJECTED_TOOL_IMAGES_NOTICE)
+}
+
+fn is_answered_images_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error) if error.message == ANSWERED_IMAGES_NOTICE)
+}
+
+fn has_media(message: &UserMessageItem) -> bool {
+    message
+        .content
+        .iter()
+        .any(|part| matches!(part, ContentPart::Media { .. }))
+}
+
+/// Whether an [`ANSWERED_IMAGES_NOTICE`] after `item` keeps its images out of
+/// later requests.
+///
+/// The images of a user message need a newer user message before the notice, so
+/// the current message is never affected. They must also have been answered, or
+/// an earlier notice must show that they were already tried once more; without
+/// that second rule, unanswered images could block the chat again. The image of
+/// a tool result must have been answered by an assistant message.
+fn answered_images_withheld(item: &TurnItem, following: &[TurnItem]) -> bool {
+    match item {
+        TurnItem::UserMessage(_) => {
+            let (mut newer, mut answered, mut tried) = (false, false, false);
+            for next in following {
+                match next {
+                    TurnItem::UserMessage(_) => newer = true,
+                    TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_) => answered = true,
+                    _ if is_answered_images_notice(next) => {
+                        if newer && (answered || tried) {
+                            return true;
+                        }
+                        tried = true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        TurnItem::ToolResult(_) => following
+            .iter()
+            .skip_while(|next| !is_assistant_message(next))
+            .any(is_answered_images_notice),
+        _ => false,
+    }
 }
 
 fn is_assistant_message(item: &TurnItem) -> bool {
@@ -1071,7 +1231,7 @@ fn images_rejected(following: &[TurnItem]) -> bool {
                 TurnItem::UserMessage(_) | TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)
             )
         })
-        .any(is_rejected_images_notice)
+        .any(refuses_waiting_images)
 }
 
 /// Whether the image of a tool result was refused, judged by the items after
@@ -1087,7 +1247,7 @@ fn tool_images_rejected(following: &[TurnItem]) -> bool {
     following
         .iter()
         .take_while(|item| !is_assistant_message(item))
-        .any(is_rejected_images_notice)
+        .any(refuses_waiting_images)
 }
 
 /// Gruppiert Item-Indizes nach derselben Atomaritätsregel wie
@@ -2566,13 +2726,13 @@ mod tests {
             };
             assert_eq!(sent(&history), opened);
             assert_eq!(
-                history.refused_images_notice(),
+                history.refused_images_notice().waiting,
                 Some(REJECTED_TOOL_IMAGES_NOTICE)
             );
             history.push(tool_notice());
             history.push(user("next"));
             assert_eq!(sent(&history), 0);
-            assert_eq!(history.refused_images_notice(), None);
+            assert_eq!(history.refused_images_notice().waiting, None);
             let withheld = tool_errors(&history)
                 .into_iter()
                 .flatten()
@@ -2586,17 +2746,20 @@ mod tests {
     #[test]
     fn the_refusal_notice_names_the_images_that_wait_for_an_answer() -> TestResult {
         let mut history = ConversationHistory::new();
-        assert_eq!(history.refused_images_notice(), None);
+        assert_eq!(history.refused_images_notice().waiting, None);
         history.push_user_text("text only");
-        assert_eq!(history.refused_images_notice(), None);
+        assert_eq!(history.refused_images_notice().waiting, None);
         let mut prompt = history.clone();
         prompt.push_user_message("look", [stored_image(58, 48)?]);
-        assert_eq!(prompt.refused_images_notice(), Some(REJECTED_IMAGES_NOTICE));
+        assert_eq!(
+            prompt.refused_images_notice().waiting,
+            Some(REJECTED_IMAGES_NOTICE)
+        );
 
         view_images(&mut history, &[stored_image(59, 49)?])?;
         assert_eq!(history.unanswered_user_images(), 0);
         assert_eq!(
-            history.refused_images_notice(),
+            history.refused_images_notice().waiting,
             Some(REJECTED_TOOL_IMAGES_NOTICE)
         );
         for (following, expected) in [
@@ -2616,7 +2779,7 @@ mod tests {
             let mut next = history.clone();
             let kinds: Vec<_> = following.iter().map(signature).collect();
             next.extend(following);
-            assert_eq!(next.refused_images_notice(), expected, "{kinds:?}");
+            assert_eq!(next.refused_images_notice().waiting, expected, "{kinds:?}");
             assert_eq!(next.unanswered_user_images(), 0, "{kinds:?}");
         }
         Ok(())
@@ -2633,6 +2796,186 @@ mod tests {
         let kept: Vec<&'static str> = tail.items().iter().map(signature).collect();
         assert_eq!(kept, vec!["user", "error"]);
         assert_eq!(outcome.items_dropped, 3);
+        Ok(())
+    }
+
+    // --- Ältere Bilder nach einem Bild-Limit des Providers ----------------
+
+    fn older_notice() -> TurnItem {
+        error_item(ANSWERED_IMAGES_NOTICE)
+    }
+
+    /// Images a provider would still get after the older ones are left out.
+    fn sent_after_withholding(history: &ConversationHistory) -> usize {
+        user_views(&history.without_answered_images())
+            .iter()
+            .map(|(_, images)| images.len())
+            .sum()
+    }
+
+    #[test]
+    fn a_limit_notice_withholds_only_older_images() -> TestResult {
+        let quoted = format!("quoted: {ANSWERED_IMAGES_NOTICE}");
+        for (following, sent) in [
+            // Answered, and refused again with a newer message.
+            (vec![assistant("a"), user("next"), older_notice()], 0),
+            (
+                vec![
+                    call("c1", "lookup"),
+                    result("c1"),
+                    user("n"),
+                    older_notice(),
+                ],
+                0,
+            ),
+            // The image belongs to the current message.
+            (vec![older_notice()], 1),
+            (vec![assistant("a"), older_notice()], 1),
+            (vec![older_notice(), older_notice()], 1),
+            (vec![assistant("a"), older_notice(), user("next")], 1),
+            // Never answered: tried once more, then it counts as older.
+            (vec![user("next"), older_notice()], 1),
+            (vec![older_notice(), user("next")], 1),
+            (vec![older_notice(), user("next"), older_notice()], 0),
+            (
+                vec![user("next"), older_notice(), user("n"), older_notice()],
+                0,
+            ),
+            // Only the exact text counts.
+            (vec![assistant("a"), user("next"), error_item(&quoted)], 1),
+            (vec![assistant("a"), user("next")], 1),
+        ] {
+            let mut history = ConversationHistory::new();
+            history.push_user_message("look", [stored_image(70, 60)?]);
+            history.extend(following);
+            let kinds: Vec<_> = history.items().iter().map(signature).collect();
+            let before = serde_json::to_string(&history)?;
+            assert_eq!(sent_after_withholding(&history), sent, "{kinds:?}");
+            let views = user_views(&history.without_answered_images());
+            let (text, _) = views.first().ok_or(TestError::Missing("user message"))?;
+            if sent == 0 {
+                assert!(text.starts_with("look\n[image 70x60 "), "{text}");
+                assert!(
+                    text.ends_with(
+                        "not sent again: a provider refused the images of this conversation]"
+                    ),
+                    "{text}"
+                );
+            } else {
+                assert_eq!(text, "look");
+            }
+            assert_eq!(serde_json::to_string(&history)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_limit_notice_withholds_answered_tool_images() -> TestResult {
+        for (following, sent) in [
+            (vec![assistant("a square"), older_notice()], 0),
+            (vec![older_notice()], 1),
+            (vec![user("go on"), older_notice()], 1),
+            (vec![older_notice(), assistant("a square")], 1),
+        ] {
+            let mut history = ConversationHistory::new();
+            history.push_user_text("open");
+            view_images(&mut history, &[stored_image(71, 61)?])?;
+            history.extend(following);
+            assert_eq!(sent_after_withholding(&history), sent);
+            let errors = tool_errors(&history.without_answered_images());
+            let [error] = errors.as_slice() else {
+                return Err(TestError::Unexpected(format!("{errors:?}")));
+            };
+            assert_eq!(error.is_some(), sent == 0);
+            if let Some(text) = error {
+                assert!(text.starts_with("[image 71x61 "), "{text}");
+                assert!(text.contains("not sent again"), "{text}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn withheld_images_of_a_message_without_text_have_no_leading_newline() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_user_message("", [stored_image(72, 62)?, stored_image(73, 63)?]);
+        history.extend([assistant("two"), user("next"), older_notice()]);
+        let views = user_views(&history.without_answered_images());
+        let (text, images) = views.first().ok_or(TestError::Missing("user message"))?;
+        assert!(images.is_empty());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("[image 72x62 "), "{text}");
+        assert!(lines[1].starts_with("[image 73x63 "), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn older_images_are_reported_until_they_are_withheld() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_user_message("look", [stored_image(74, 64)?]);
+        assert!(!history.refused_images_notice().older);
+        history.push(assistant("a square"));
+        assert!(!history.refused_images_notice().older);
+        view_images(&mut history, &[stored_image(75, 65)?])?;
+        assert!(!history.refused_images_notice().older);
+        history.push(assistant("another square"));
+        assert!(history.refused_images_notice().older);
+        history.push_user_message("and this", [stored_image(76, 66)?]);
+        assert_eq!(
+            history.refused_images_notice(),
+            RefusedImages {
+                waiting: Some(REJECTED_IMAGES_NOTICE),
+                older: true,
+            }
+        );
+        history.push(older_notice());
+        // The new notice does not refuse the images of the current message.
+        assert_eq!(history.unanswered_user_images(), 1);
+        assert_eq!(
+            history.refused_images_notice(),
+            RefusedImages {
+                waiting: Some(REJECTED_IMAGES_NOTICE),
+                older: false,
+            }
+        );
+        assert_eq!(sent_after_withholding(&history), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_limit_notice_does_not_refuse_waiting_images() -> TestResult {
+        assert!(is_rejected_images_notice(&older_notice()));
+        assert!(!images_rejected(&[older_notice()]));
+        assert!(!tool_images_rejected(&[older_notice()]));
+        let mut history = ConversationHistory::new();
+        view_images(&mut history, &[stored_image(77, 67)?])?;
+        history.push(older_notice());
+        assert_eq!(
+            history.refused_images_notice().waiting,
+            Some(REJECTED_TOOL_IMAGES_NOTICE)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_trim_that_drops_the_answer_does_not_bring_an_older_image_back() -> TestResult {
+        let mut history = ConversationHistory::new();
+        history.push_user_message("look", [stored_image(78, 68)?]);
+        history.push(assistant(&"long answer ".repeat(2_000)));
+        history.extend([user("next"), older_notice(), user("again")]);
+        // Decided after the trim, the image would look unanswered.
+        let (late, _) = history.tail_preserving_current_turn(4_000, 4_000);
+        assert_eq!(sent_after_withholding(&late), 1);
+
+        let (tail, _) = history
+            .without_answered_images()
+            .tail_preserving_current_turn(4_000, 4_000);
+        let kept: Vec<_> = tail.items().iter().map(signature).collect();
+        assert_eq!(kept, ["user", "user", "error", "user"]);
+        let views = user_views(&tail);
+        assert!(views.iter().all(|(_, images)| images.is_empty()));
+        assert!(views[0].0.contains("not sent again"), "{}", views[0].0);
         Ok(())
     }
 }

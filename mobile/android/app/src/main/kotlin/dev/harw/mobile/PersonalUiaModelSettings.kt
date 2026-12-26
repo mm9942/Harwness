@@ -17,13 +17,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -32,6 +36,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaModelChoice
@@ -188,6 +193,63 @@ internal fun PersonalUiaModelSettings(
         idle = idle,
         canChange = canChange, onProtect = onProtect, onRetire = onRetire, onAskSetup = onAskSetup,
     )
+}
+
+/** A read-only label for the currently open named UIA. A missing grant never blocks chat. */
+@Composable
+internal fun PersonalUiaPrimaryModel(
+    access: PersonalUiaAccess,
+    entry: PersonalUiaEntry,
+    refreshPending: () -> Boolean,
+    currentVisit: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val current by rememberUpdatedState(currentVisit)
+    val pending by rememberUpdatedState(refreshPending)
+    val latestEntry by rememberUpdatedState(entry)
+    // Receipt and work updates replace the entry object while retaining the
+    // same selection. Only a different UIA binding should restart this read.
+    val slot = entry.slot
+    val reference = entry.reference
+    var label by remember(access, slot, reference) { mutableStateOf<String?>(null) }
+    LaunchedEffect(access, slot, reference, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            try {
+                snapshotFlow { current() to pending() }.collectLatest { (isCurrent, refreshing) ->
+                    label = null
+                    if (refreshing || !isCurrent) return@collectLatest
+                    val readEntry = latestEntry
+                    if (readEntry.slot !== slot || readEntry.reference !== reference) return@collectLatest
+                    var reply: MobilePersonalUiaSettings? = null
+                    try {
+                        reply = access.modelSettings(readEntry)
+                        val choice = reply?.takeIf {
+                            it.status == SettingsStatus.READY && it.configRevision != null && it.review != null
+                        }?.current
+                        if (current() && latestEntry.slot === slot && latestEntry.reference === reference &&
+                            choice != null && choice.provider.isNotBlank() && choice.model.isNotBlank() &&
+                            choice.provider.length <= 256 && choice.model.length <= 256 &&
+                            choice.provider.none(Char::isISOControl) && choice.model.none(Char::isISOControl)
+                        ) label = "${choice.provider} · ${choice.model}"
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // The independent settings grant may be absent or unsupported.
+                    } finally {
+                        reply?.review?.close()
+                    }
+                }
+            } finally {
+                label = null
+            }
+        }
+    }
+    if (current()) label?.let {
+        Text(stringResource(R.string.personal_uia_primary_model, it), modifier,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 /** A visit opened only for the settings dialog. [entry] never joins the saved selections or recovery. */

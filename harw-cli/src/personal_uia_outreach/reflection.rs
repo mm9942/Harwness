@@ -877,6 +877,37 @@ fn clean(text: &str) -> bool {
     redact(text) == text && !looks_like_instruction(text)
 }
 
+/// Older direct foreground completions can prove learning eligibility. A row
+/// recovered by looking for a generic completion receipt cannot prove it.
+pub(crate) fn legacy_memory_review_evidence(
+    dir: &File,
+    record: &PersonalUiaRecord,
+    thread: Option<&AssistantThreadId>,
+) -> Result<HashSet<crate::personal_uia_persona::learning::ReviewEvidence>, HostError> {
+    let ledger = storage::read::<Ledger>(dir, &record.instance)?;
+    if ledger.session.as_ref() != Some(&record.canonical_session) {
+        return Ok(HashSet::new());
+    }
+    Ok(ledger
+        .turns
+        .into_iter()
+        .filter(|turn| {
+            turn.thread.as_ref() == thread
+                && turn.source_instance.key == record.instance
+                && turn.tried_at.is_none()
+        })
+        .filter_map(|turn| {
+            let done = turn.done?;
+            Some(crate::personal_uia_persona::learning::ReviewEvidence {
+                user: turn.user,
+                assistant: done.assistant,
+                sequence: done.sequence,
+                digest: turn.digest,
+            })
+        })
+        .collect())
+}
+
 /// The marks and the waiting preferences of the learning side. Every caller
 /// holds the exact instance and its epoch.
 impl Target {

@@ -40,7 +40,7 @@ internal fun HarwLanguageSetting() {
     Column(
         Modifier.fillMaxWidth()
             .clickable(role = Role.Button, onClick = { pending = current })
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = pageInset, vertical = 8.dp),
     ) {
         Text(stringResource(R.string.harw_ui_language), style = MaterialTheme.typography.bodyLarge)
         Text(

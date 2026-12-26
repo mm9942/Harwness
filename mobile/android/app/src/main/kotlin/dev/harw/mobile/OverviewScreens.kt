@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -303,7 +302,7 @@ internal fun JobsOverviewScreen(
                     else -> {
                         val nowMs = System.currentTimeMillis()
                         LazyColumn(
-                            contentPadding = PaddingValues(12.dp),
+                            contentPadding = pageListPadding(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(data.jobs, key = { it.workId }) { job ->
@@ -463,7 +462,7 @@ private fun JobDetailView(
     }
 
     val d = detail
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         error?.let { StatusMessage(it, error = true) }
         decisionError?.let { StatusMessage(it, error = true) }
         notice?.let { StatusMessage(it) }
@@ -719,7 +718,7 @@ internal fun AgentsOverviewScreen(
             return@Column
         }
         LazyColumn(
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = pageListPadding(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item { HandOffButton(cloudState, handOff) { handOffOpen = true } }

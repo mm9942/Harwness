@@ -1053,7 +1053,7 @@ fn found(
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Kept, HostError> {
     let text = text.trim();
-    let mut draft = Draft {
+    let draft = Draft {
         fact: assistant_fact_name(text),
         text: text.to_owned(),
         sensitivity: Sensitivity::Unspecified,
@@ -1088,6 +1088,98 @@ fn found(
         sources,
         ContentDigest::of(text.as_bytes()),
     ))?;
+    let kept = hold_finding(context, &mut state, &target, id, draft)?;
+    if kept != Kept::Waiting {
+        return Ok(kept);
+    }
+    let next = mutations::increment(state.revision)?;
+    let request = noted(&namespace, identity, &id, next)?;
+    state.settle_candidate(
+        request.to_string(),
+        request,
+        next,
+        NonZeroU64::MIN,
+        store.head(),
+    )?;
+    store.commit(&state, until, recheck)?;
+    Ok(Kept::Waiting)
+}
+
+/// A fresh scan may see the same statement in many conversations. Its
+/// identity stays fixed for the device and destination even if unrelated
+/// messages have arrived since the owner last decided about it. The caller
+/// commits all waiting suggestions together with one receipt of the evidence.
+pub(super) fn stage_review(
+    context: &Context<'_>,
+    state: &mut State,
+    target: &WriteTarget,
+    text: &str,
+) -> Result<Kept, HostError> {
+    let Some(space) = target.space.as_ref() else {
+        return Ok(Kept::Closed);
+    };
+    if target.state != Standing::Ready
+        || target.learning == Learning::Off
+        || context.now >= target.until
+    {
+        return Ok(Kept::Closed);
+    }
+    let text = text.trim();
+    let draft = Draft {
+        fact: assistant_fact_name(text),
+        text: text.to_owned(),
+        sensitivity: Sensitivity::Unspecified,
+        valid_until: None,
+    };
+    if !screened(&draft) || looks_like_instruction(text) {
+        return Ok(Kept::Screened);
+    }
+    let Some(id) = review_id(context, state, space, text)? else {
+        return Ok(Kept::Duplicate);
+    };
+    hold_finding(context, state, target, id, draft)
+}
+
+/// Check prior decisions before the shortlist cap and before sharing excerpts.
+/// The test never opens sealed facts, waiting candidates or dismissed text.
+pub(super) fn review_id(
+    context: &Context<'_>,
+    state: &State,
+    space: &str,
+    text: &str,
+) -> Result<Option<ContentDigest>, HostError> {
+    let value = ContentDigest::of(text.as_bytes());
+    let selected = state.online(space)?;
+    if selected.shared || selected.external.is_some() {
+        return Err(HostError::Revoked);
+    }
+    if selected
+        .records
+        .values()
+        .any(|r| r.value.as_ref().is_some_and(|v| v.digest == value))
+    {
+        return Ok(None);
+    }
+    let id = digest(&(
+        "uia-chat-review-candidate/v1",
+        &state.namespace,
+        &context.identity,
+        space,
+        value,
+    ))?;
+    let seen = state.settled(&context.identity, &id)?
+        || state.waiting(&context.identity, &id, context.now).is_some();
+    Ok((!seen).then_some(id))
+}
+
+fn hold_finding(
+    context: &Context<'_>,
+    state: &mut State,
+    target: &WriteTarget,
+    id: ContentDigest,
+    mut draft: Draft,
+) -> Result<Kept, HostError> {
+    let identity = &context.identity;
     if state.settled(identity, &id)? || state.waiting(identity, &id, context.now).is_some() {
         return Ok(Kept::Duplicate);
     }
@@ -1102,26 +1194,16 @@ fn found(
     {
         draft.fact = name;
     }
-    let next = mutations::increment(state.revision)?;
     let notice = Notice {
         id,
         origin: Origin::LookBack,
-        space: target.space,
+        space: target.space.clone(),
         selection: target.selection,
         reason: Reason::LookBack,
         created: context.now,
         revision: NonZeroU64::MIN,
     };
     state.hold(context, notice, &draft)?;
-    let request = noted(&namespace, identity, &id, next)?;
-    state.settle_candidate(
-        request.to_string(),
-        request,
-        next,
-        NonZeroU64::MIN,
-        store.head(),
-    )?;
-    store.commit(&state, until, recheck)?;
     Ok(Kept::Waiting)
 }
 

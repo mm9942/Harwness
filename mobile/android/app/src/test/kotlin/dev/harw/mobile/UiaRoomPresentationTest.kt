@@ -170,6 +170,10 @@ class UiaRoomPresentationTest {
     @Test fun anUnapprovedModelNeverFallsBackToTheActiveOne() {
         val outdated = localUiaModelState(choice("api/one", approved = false), activeLocal = "active")
         assertTrue((outdated as LocalUiaModelState.NeedsChoice).outdated)
+        assertEquals("api/one", outdated.pending?.selection)
+        assertNull(choice("api/one", approved = true).pendingRoomApproval())
+        assertNull(choice("api/one", approved = false).copy(destination = "").pendingRoomApproval())
+        assertNull(choice("local-gguf/one", approved = false, onDevice = true).pendingRoomApproval())
         for (none in listOf(null, "")) {
             assertFalse((localUiaModelState(null, none) as LocalUiaModelState.NeedsChoice).outdated)
         }
