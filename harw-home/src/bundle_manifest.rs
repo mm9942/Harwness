@@ -26,14 +26,25 @@
 //! überschrieben, sondern höchstens eine `.harw-neu` daneben gelegt. I/O-Fehler
 //! an Bundle-Dateien brechen mit [`HomeError::Io`] ab.
 //!
+//! In einen für alle beschreibbaren Ordner ohne Sticky-Bit wird nie
+//! geschrieben. Der Fehler nennt dann genau diesen Ordner und die Abhilfe
+//! ([`shared_writable_remedy`]); [`shared_writable_folders`] listet alle
+//! solchen Ordner im Home. Rechte ändert dieses Modul nie selbst.
+//!
 //! # Nebenläufigkeit
 //! Kein Locking; ein `harw`-Prozess pro Root-Space ist die erwartete Nutzung
 //! (wie beim übrigen Scaffolding).
 
 use std::collections::BTreeMap;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use harw_fsutil::{AtomicWriteOptions, write_atomic};
+use harw_fsutil::atomic::is_shared_writable_refusal;
+use harw_fsutil::{
+    AtomicWriteOptions, EntryType, OpenMode, WalkLimits, ensure_not_shared_writable, open_beneath,
+    open_dir_nofollow, walk_beneath_fd, write_atomic,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -46,6 +57,15 @@ pub const BUNDLE_MANIFEST_FILE: &str = ".bundle-manifest.toml";
 /// Endung, unter der eine neue Bundle-Fassung neben einer von der Nutzerin
 /// geänderten Datei abgelegt wird.
 pub const BUNDLE_NEW_SUFFIX: &str = ".harw-neu";
+
+/// Größte Tiefe, bis zu der [`shared_writable_folders`] absteigt.
+const SHARED_WALK_MAX_DEPTH: usize = 32;
+
+/// Höchstzahl der Einträge, die [`shared_writable_folders`] ansieht.
+const SHARED_WALK_MAX_ENTRIES: usize = 250_000;
+
+/// Höchstdauer von [`shared_writable_folders`].
+const SHARED_WALK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Kopfkommentar des Manifests.
 const MANIFEST_HEADER: &str = "\
@@ -204,7 +224,8 @@ fn sidecar_path(target: &Path) -> PathBuf {
 ///
 /// # Errors
 /// [`HomeError::Io`] bei jedem fehlgeschlagenen Zugriff. Scheitert erst der
-/// abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar.
+/// abschließende Verzeichnis-`fsync`, ist der neue Inhalt schon sichtbar. Ist
+/// der Zielordner für alle beschreibbar, nennt der Fehler ihn samt Abhilfe.
 pub(crate) fn write_file(path: &Path, contents: &str) -> HomeResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -228,7 +249,133 @@ pub(crate) fn write_file(path: &Path, contents: &str) -> HomeResult<()> {
         }
         Err(error) => return Err(HomeError::io(path, error)),
     };
-    write_atomic(&target, contents.as_bytes(), options).map_err(|error| HomeError::io(path, error))
+    write_atomic(&target, contents.as_bytes(), options)
+        .map_err(|error| write_error(path, &target, error))
+}
+
+/// Fehler von [`write_file`]: nennt bei der Ablehnung eines für alle
+/// beschreibbaren Ordners diesen Ordner und die Abhilfe.
+///
+/// Der Ordner stammt aus dem aufgelösten `target`: bei einer verlinkten Datei
+/// ist der Ordner des Linkziels abgelehnt, nicht der des Links.
+fn write_error(path: &Path, target: &Path, error: std::io::Error) -> HomeError {
+    if !is_shared_writable_refusal(&error) {
+        return HomeError::io(path, error);
+    }
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let folder = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    HomeError::io(
+        path,
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Ordner {folder:?} ist für alle beschreibbar (ohne Sticky-Bit), deshalb wird hier \
+                 nichts geschrieben; Abhilfe: {}",
+                shared_writable_remedy(&folder)
+            ),
+        ),
+    )
+}
+
+/// Abhilfe für genau einen für alle beschreibbaren Ordner, immer einzeilig.
+///
+/// # Beschreibung
+/// Ein Shell-Befehl mit gequotetem Pfad, ohne `-R`. Lässt sich der Pfad nicht
+/// verlässlich als Befehl angeben (kein UTF-8 oder Steuerzeichen), steht
+/// stattdessen eine Beschreibung mit maskiertem Pfad da.
+///
+/// # Argumente
+/// - `folder` (`&Path`): der betroffene Ordner, absolut.
+#[must_use]
+pub fn shared_writable_remedy(folder: &Path) -> String {
+    match folder.to_str() {
+        Some(text) if !text.contains(char::is_control) => {
+            format!("chmod o-w '{}'", text.replace('\'', r"'\''"))
+        }
+        _ => format!("chmod o-w auf den Ordner {folder:?}"),
+    }
+}
+
+/// Ergebnis von [`shared_writable_folders`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedWritableFolders {
+    /// Betroffene Ordner, absolut und sortiert.
+    pub folders: Vec<PathBuf>,
+    /// `false`, wenn eine Grenze erreicht wurde oder ein Ordner nicht prüfbar
+    /// war; dann kann es weitere betroffene Ordner geben.
+    pub complete: bool,
+}
+
+/// Listet die Ordner im Home (samt Home selbst), in die wegen `o+w` ohne
+/// Sticky-Bit nichts geschrieben wird.
+///
+/// # Beschreibung
+/// Nur lesend und nach Tiefe, Anzahl und Zeit begrenzt. `home` selbst darf ein
+/// Link sein, darunter wird keinem Link gefolgt.
+///
+/// # Errors
+/// [`HomeError::Io`], wenn das Home selbst nicht geöffnet oder gelesen werden
+/// kann. Fehler darunter setzen nur [`SharedWritableFolders::complete`] auf
+/// `false`.
+pub fn shared_writable_folders(home: &Path) -> HomeResult<SharedWritableFolders> {
+    shared_writable_folders_within(
+        home,
+        WalkLimits {
+            max_depth: SHARED_WALK_MAX_DEPTH,
+            max_entries: SHARED_WALK_MAX_ENTRIES,
+            deadline: Some(Instant::now() + SHARED_WALK_TIMEOUT),
+        },
+    )
+}
+
+/// [`shared_writable_folders`] mit wählbaren Grenzen.
+fn shared_writable_folders_within(
+    home: &Path,
+    limits: WalkLimits,
+) -> HomeResult<SharedWritableFolders> {
+    let home = std::fs::canonicalize(home).map_err(|error| HomeError::io(home, error))?;
+    let root = open_dir_nofollow(&home).map_err(|error| HomeError::io(&home, error))?;
+    let mut folders = Vec::new();
+    let mut complete = true;
+    match ensure_not_shared_writable(root.as_fd()) {
+        Ok(()) => {}
+        Err(error) if is_shared_writable_refusal(&error) => folders.push(home.clone()),
+        Err(error) => return Err(HomeError::io(&home, error)),
+    }
+
+    // Walk und `open_beneath` hängen am selben geöffneten Verzeichnis.
+    let mut walk = root
+        .try_clone()
+        .and_then(|fd| walk_beneath_fd(fd, limits))
+        .map_err(|error| HomeError::io(&home, error))?;
+    for entry in walk.by_ref() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                // Inzwischen verschwunden zählt nicht als Lücke.
+                complete &= error.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        if entry.entry_type != EntryType::Dir {
+            continue;
+        }
+        let checked = open_beneath(root.as_fd(), &entry.rel_path, OpenMode::read_only())
+            .and_then(|dir| ensure_not_shared_writable(dir.as_fd()));
+        match checked {
+            Ok(()) => {}
+            Err(error) if is_shared_writable_refusal(&error) => {
+                folders.push(home.join(&entry.rel_path));
+            }
+            Err(error) => complete &= error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    complete &= walk.stopped().is_none();
+    folders.sort();
+    Ok(SharedWritableFolders { folders, complete })
 }
 
 /// Liest das Manifest; `None`, wenn es fehlt oder nicht lesbar/parsbar ist
@@ -269,7 +416,7 @@ pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestResult, ctx};
+    use crate::test_support::{TestError, TestResult, ctx};
 
     /// Ein frischer, leerer Root-Space im Temp-Verzeichnis.
     fn temp_home() -> TestResult<PathBuf> {
@@ -295,6 +442,17 @@ mod tests {
 
     fn read(path: &Path) -> TestResult<String> {
         std::fs::read_to_string(path).map_err(ctx("read file"))
+    }
+
+    fn chmod(path: &Path, mode: u32) -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(ctx("chmod"))
+    }
+
+    fn mode_of(path: &Path) -> TestResult<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).map_err(ctx("metadata"))?;
+        Ok(meta.permissions().mode() & 0o7777)
     }
 
     #[test]
@@ -459,6 +617,119 @@ mod tests {
         assert_eq!(read(&linked)?, "neu\n");
         std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
         Ok(())
+    }
+
+    #[test]
+    fn test_world_writable_folder_is_refused_by_name_until_the_remedy() -> TestResult {
+        let home = temp_home()?;
+        sync_bundle(&home, V1).map_err(ctx("install v1"))?;
+        let demo = home.join("skills").join("demo");
+        chmod(&home, 0o700)?;
+        chmod(&home.join("skills"), 0o755)?;
+        chmod(&demo, 0o777)?;
+        let folder = std::fs::canonicalize(&demo).map_err(ctx("canonicalize"))?;
+
+        let Err(error) = sync_bundle(&home, V2) else {
+            return Err(TestError::Unexpected("Ablehnung erwartet".to_owned()));
+        };
+        let text = error.to_string();
+        assert!(text.contains(&format!("Ordner {folder:?}")), "{text}");
+        assert!(text.contains(&shared_writable_remedy(&folder)), "{text}");
+        assert_eq!(read(&target(&home))?, "Fassung 1\n");
+        assert_eq!(mode_of(&demo)?, 0o777, "Rechte bleiben unverändert");
+        let listed = shared_writable_folders(&home).map_err(ctx("list"))?;
+        assert_eq!(
+            listed,
+            SharedWritableFolders {
+                folders: vec![folder],
+                complete: true,
+            }
+        );
+
+        // Nur `o+w` entfernt: nichts mehr gelistet, das Update läuft.
+        chmod(&demo, 0o775)?;
+        let listed = shared_writable_folders(&home).map_err(ctx("list again"))?;
+        assert!(listed.folders.is_empty() && listed.complete, "{listed:?}");
+        let sync = sync_bundle(&home, V2).map_err(ctx("install v2"))?;
+        assert_eq!(sync.updated, vec![target(&home)]);
+        assert_eq!(read(&target(&home))?, "Fassung 2\n");
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_linked_file_names_the_folder_of_the_link_target() -> TestResult {
+        let home = temp_home()?;
+        let outside = temp_home()?;
+        chmod(&home, 0o700)?;
+        let linked = outside.join("dotfile.md");
+        std::fs::write(&linked, "alt\n").map_err(ctx("write"))?;
+        let path = home.join("link.md");
+        std::os::unix::fs::symlink(&linked, &path).map_err(ctx("symlink"))?;
+        chmod(&outside, 0o777)?;
+
+        let Err(error) = write_file(&path, "neu\n") else {
+            return Err(TestError::Unexpected("Ablehnung erwartet".to_owned()));
+        };
+        let folder = std::fs::canonicalize(&outside).map_err(ctx("canonicalize"))?;
+        let text = error.to_string();
+        assert!(text.contains(&shared_writable_remedy(&folder)), "{text}");
+        assert_eq!(read(&linked)?, "alt\n");
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        std::fs::remove_dir_all(&outside).map_err(ctx("cleanup outside"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_listing_skips_linked_and_sticky_folders_and_includes_the_home() -> TestResult {
+        let home = temp_home()?;
+        let outside = temp_home()?;
+        chmod(&home, 0o700)?;
+        chmod(&outside, 0o777)?;
+        std::os::unix::fs::symlink(&outside, home.join("link")).map_err(ctx("symlink"))?;
+        let sticky = home.join("sticky");
+        std::fs::create_dir(&sticky).map_err(ctx("mkdir"))?;
+        chmod(&sticky, 0o1777)?;
+        let listed = shared_writable_folders(&home).map_err(ctx("list"))?;
+        assert!(listed.folders.is_empty() && listed.complete, "{listed:?}");
+
+        chmod(&home, 0o777)?;
+        let listed = shared_writable_folders(&home).map_err(ctx("list home"))?;
+        let canonical = std::fs::canonicalize(&home).map_err(ctx("canonicalize"))?;
+        assert_eq!(listed.folders, vec![canonical]);
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        std::fs::remove_dir_all(&outside).map_err(ctx("cleanup outside"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_listing_reports_a_reached_limit_as_incomplete() -> TestResult {
+        let home = temp_home()?;
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(home.join(name).join("nested")).map_err(ctx("mkdir"))?;
+        }
+        for (max_depth, max_entries) in [(32, 1), (1, 1_000)] {
+            let limits = WalkLimits {
+                max_depth,
+                max_entries,
+                deadline: None,
+            };
+            let listed = shared_writable_folders_within(&home, limits).map_err(ctx("list"))?;
+            assert!(!listed.complete, "{max_depth}/{max_entries}: {listed:?}");
+        }
+        std::fs::remove_dir_all(&home).map_err(ctx("cleanup"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_remedy_quotes_the_folder_and_stays_on_one_line() {
+        assert_eq!(
+            shared_writable_remedy(Path::new("/a b/c'd")),
+            r"chmod o-w '/a b/c'\''d'"
+        );
+        let odd = shared_writable_remedy(Path::new("/a\nb"));
+        assert!(!odd.contains('\n'), "{odd:?}");
+        assert!(odd.contains(r"/a\nb"), "{odd:?}");
     }
 
     #[test]
