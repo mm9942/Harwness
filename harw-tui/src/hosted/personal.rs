@@ -941,6 +941,20 @@ impl Screen {
         }
     }
 
+    /// A hard revocation ends this selection, unlike a recoverable read
+    /// error. No draft may come back on a later same-name selection. Keep
+    /// the localized reason in the header, outside the retired transcript.
+    fn revoke_view(&mut self) {
+        self.show(Err(
+            tr("personal.expired", "View expired. Open it again.").into()
+        ));
+        self.view.subtitle = self.view.rows.pop().unwrap_or_default();
+        self.resting.clear();
+        self.chosen_for = None;
+        self.choice = TurnChoice::default();
+        self.conversation.zeroize();
+    }
+
     fn read_activity(&mut self) -> bool {
         let Some(channel) = &mut self.view.activity else {
             return false;
@@ -953,9 +967,7 @@ impl Screen {
         };
         let update = channel.borrow_and_update().clone();
         if matches!(update, ActivityUpdate::Revoked) {
-            self.show(Err(
-                tr("personal.expired", "View expired. Open it again.").into()
-            ));
+            self.revoke_view();
             return true;
         }
         let expired = matches!(&update, ActivityUpdate::Status { valid_until, .. } if Instant::now() >= *valid_until);
@@ -982,9 +994,7 @@ impl Screen {
         };
         let mut update = stream.updates.borrow_and_update().clone();
         if update.phase == LivePhase::Revoked {
-            self.show(Err(
-                tr("personal.expired", "View expired. Open it again.").into()
-            ));
+            self.revoke_view();
             return true;
         }
         if closed {
@@ -2301,13 +2311,21 @@ mod pane_tests {
         assert_eq!(pane.tick(), Ok(true));
         let area = Rect::new(0, 0, 100, 30);
         assert!(drawn(&mut pane, area)?.contains("private words"));
+        pane.screen.insert("parked draft");
+        pane.screen.rest_draft();
+        assert!(!pane.screen.resting.is_empty());
         updates.send_replace(LiveUpdate {
             phase: LivePhase::Revoked,
             ..LiveUpdate::default()
         });
         assert_eq!(pane.tick(), Ok(true));
         assert!(pane.screen.live.is_none() && pane.screen.view.rows.is_empty());
+        assert!(pane.screen.resting.is_empty() && pane.screen.chosen_for.is_none());
+        assert!(pane.screen.view.submit_review.is_none() && updates.is_closed());
+        assert!(!pane.screen.view.subtitle.is_empty());
         assert!(!drawn(&mut pane, area)?.contains("private words"));
+        pane.screen.show(Ok(chat("")));
+        assert!(pane.screen.draft.is_empty());
         Ok(())
     }
 

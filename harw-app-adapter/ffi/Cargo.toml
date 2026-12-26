@@ -1,0 +1,17 @@
+[workspace]
+[package]
+name = "harw-app-adapter-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[lib]
+crate-type = ["cdylib", "rlib"]
+[dependencies]
+harw-app-adapter = { path = ".." }
+uniffi = { version = "=0.32.2", default-features = false }
+[features]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+[[bin]]
+name = "generate"
+path = "src/generate.rs"
+required-features = ["bindgen"]

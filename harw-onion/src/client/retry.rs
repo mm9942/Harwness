@@ -14,6 +14,11 @@ pub(super) async fn dial_before_deadline<T>(
     bootstrap: impl Future<Output = Result<(), OnionError>>,
     dial: impl Future<Output = Result<T, OnionError>>,
 ) -> Result<T, OnionError> {
+    // Tokio can poll a ready future even when the timer has expired.
+    // A queued dial must not start bootstrap after its caller's deadline.
+    if Instant::now() >= deadline {
+        return Err(OnionError::ConnectTimeout(total));
+    }
     tokio::time::timeout_at(deadline, bootstrap)
         .await
         .map_err(|_| OnionError::BootstrapTimeout(total))??;
@@ -113,6 +118,29 @@ mod tests {
             assert_eq!(budget, seconds(remaining));
             assert_eq!(initial_circuit_budget(now, now + budget), seconds(first));
         }
+    }
+
+    #[tokio::test]
+    async fn expired_shared_deadline_skips_bootstrap_and_dial() {
+        let total = Duration::from_secs(5);
+        let result = dial_before_deadline::<()>(
+            Instant::now(),
+            total,
+            async { panic!("expired dial polled bootstrap") },
+            async { panic!("expired dial polled connect") },
+        )
+        .await;
+        assert!(matches!(result, Err(OnionError::ConnectTimeout(t)) if t == total));
+    }
+
+    #[tokio::test]
+    async fn live_shared_deadline_returns_the_stream() -> Result<(), OnionError> {
+        let total = Duration::from_secs(30);
+        let stream =
+            dial_before_deadline(Instant::now() + total, total, ready(Ok(())), ready(Ok(42)))
+                .await?;
+        assert_eq!(stream, 42);
+        Ok(())
     }
 
     #[tokio::test]

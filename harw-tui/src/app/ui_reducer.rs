@@ -142,6 +142,7 @@ impl ConversationUi {
     }
 
     fn clear_visible_history(&mut self) {
+        self.projection = Default::default();
         self.cells.clear();
         self.tool_cells.clear();
         self.open_tool_group = None;
