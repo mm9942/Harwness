@@ -502,11 +502,19 @@ fn read_regular_file(path: &Path, not_regular: &'static str) -> SecretsResult<Op
 }
 
 /// Create `path` unless it already is a directory. A symlink to one is refused.
+/// On Unix a new directory is private to its owner from creation.
 fn create_real_directory(path: &Path) -> SecretsResult<()> {
     if is_real_directory(path)? {
         return Ok(());
     }
-    match fs::create_dir(path) {
+    #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if is_real_directory(path)? {
