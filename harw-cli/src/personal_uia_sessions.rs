@@ -32,7 +32,7 @@ use harw_session_host::{
     uia_catalog::PersonalUiaCatalog,
 };
 use harw_session_store::{
-    ApprovalStore, RecordKind, TranscriptRecord, TranscriptStore, peek_holder, session_part,
+    ApprovalStore, RecordKind, TranscriptRecord, TranscriptStore, meta, peek_holder, session_part,
 };
 use harw_types::{ContentDigest, ItemId, SessionId, SystemClock, TenantId};
 use jiff::{SignedDuration, Timestamp};
@@ -217,6 +217,33 @@ impl Sessions<'_> {
         Ok(found)
     }
 
+    // Ordinary projects share the default transcript part. The project key
+    // lives in a separate sidecar that can change without advancing the head
+    // or the hosted record. Reading a chat does not grant permission to learn
+    // from it, even when the owner explicitly granted access to that chat.
+    fn review_eligible(
+        &self,
+        store: &TranscriptStore,
+        row: &HostedSessionRecord,
+    ) -> Result<bool, HostError> {
+        let session = &row.session_id;
+        if row.owner_agent.is_some()
+            || store
+                .catalog_session_purpose(session)
+                .map_err(|_| unavailable())?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(meta::load(self.transcripts, session)
+            .map_err(|_| unavailable())?
+            .is_none_or(|saved| {
+                saved.version == meta::SESSION_META_VERSION
+                    && saved.session_id == *session
+                    && saved.project_key.as_deref().is_none_or(str::is_empty)
+            }))
+    }
+
     /// Bounded sources for a fresh memory review. The caller must separately
     /// prove both metadata and history rights before entering this method.
     pub(crate) fn review_sessions(
@@ -229,13 +256,7 @@ impl Sessions<'_> {
         rows.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
         let mut ids = Vec::new();
         for row in rows {
-            if owner(&row)
-                && row.owner_agent.is_none()
-                && store
-                    .catalog_session_purpose(&row.session_id)
-                    .map_err(|_| unavailable())?
-                    .is_none()
-            {
+            if owner(&row) && self.review_eligible(&store, &row)? {
                 ids.push(row.session_id);
             }
         }
@@ -256,12 +277,7 @@ impl Sessions<'_> {
             return Err(HostError::NotFound);
         }
         let store = TranscriptStore::new(self.transcripts);
-        if owner.owner_agent.is_some()
-            || store
-                .catalog_session_purpose(session)
-                .map_err(|_| unavailable())?
-                .is_some()
-        {
+        if !self.review_eligible(&store, &owner)? {
             return Err(HostError::NotFound);
         }
         let head = harw_session_store::head(&store, session).map_err(|_| unavailable())?;
@@ -326,7 +342,7 @@ impl Sessions<'_> {
             return Err(busy());
         }
         let after = self.find(session)?.ok_or(HostError::Revoked)?;
-        if after != owner || !authorized_owner(&after) {
+        if after != owner || !authorized_owner(&after) || !self.review_eligible(&store, &after)? {
             return Err(busy());
         }
         Ok(rows)
@@ -1200,6 +1216,81 @@ mod tests {
             host.sessions().review_sessions(&Scope::All {}, &|_| true)?,
             vec![id("owner")?]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_skips_ordinary_projects_even_when_selected() -> TestResult {
+        let host = Host::new()?;
+        for chat in ["general", "project"] {
+            host.save(chat, HostedState::Closed, |_| {})?;
+            host.append(
+                chat,
+                0,
+                RecordKind::Item,
+                text("user_message", "I prefer tea."),
+            )?;
+        }
+        let project = id("project")?;
+        let sessions = host.sessions();
+        let both = selected(&["general", "project"])?;
+        assert_eq!(sessions.review_sessions(&both, &|_| true)?.len(), 2);
+        meta::set_project(&host.transcripts, &project, None, None, Some("ordinary"))?;
+        assert!(session_part(&host.transcripts, &project)?.is_none());
+        assert!(sessions.find(&project)?.is_some());
+        for scope in [&ALL, &both] {
+            assert_eq!(
+                sessions.review_sessions(scope, &|_| true)?,
+                [id("general")?]
+            );
+        }
+        assert!(matches!(
+            sessions.review_texts(&project, 1, &|_| true),
+            Err(HostError::NotFound)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_rechecks_project_membership_after_reading() -> TestResult {
+        let host = Host::new()?;
+        host.save("chat", HostedState::Closed, |_| {})?;
+        host.append(
+            "chat",
+            0,
+            RecordKind::Item,
+            text("user_message", "I prefer tea."),
+        )?;
+        let chat = id("chat")?;
+        let first = std::cell::Cell::new(true);
+        let outcome = host.sessions().review_texts(&chat, 1, &|_| {
+            // Move the chat on the final owner check, without changing its transcript.
+            first.replace(false)
+                || meta::set_project(&host.transcripts, &chat, None, None, Some("moved")).is_ok()
+        });
+        assert_eq!(
+            meta::load(&host.transcripts, &chat)?
+                .and_then(|m| m.project_key)
+                .as_deref(),
+            Some("moved")
+        );
+        assert!(matches!(outcome, Err(HostError::Busy(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_never_treats_invalid_metadata_as_an_unassigned_chat() -> TestResult {
+        let host = Host::new()?;
+        host.save("chat", HostedState::Idle, |_| {})?;
+        let chat = id("chat")?;
+        let mut saved = meta::set_project(&host.transcripts, &chat, None, None, None)?;
+        saved.version += 1;
+        meta::save(&host.transcripts, &saved)?;
+        let sessions = host.sessions();
+        assert!(sessions.review_sessions(&ALL, &|_| true)?.is_empty());
+        std::fs::write(meta::meta_path(&host.transcripts, &chat), b"{")?;
+        assert!(sessions.review_sessions(&ALL, &|_| true).is_err());
+        assert!(sessions.review_texts(&chat, 1, &|_| true).is_err());
         Ok(())
     }
 
