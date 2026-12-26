@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "provision-owner-profile.py"
-PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
+PHONE = "test-phone"
 PIN = "ab" * 32
 
 
@@ -51,7 +51,7 @@ class OwnerIdentityTests(unittest.TestCase):
         # operational prepare/apply commands always query the installed CLI.
         with tempfile.TemporaryDirectory() as workdir:
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "--check-identity"],
+                [sys.executable, str(SCRIPT), "--check-identity", "--device", PHONE],
                 input=json.dumps({
                     "registry": "/root/.harw/profiles/default/session-host/remote/node-devices.conf",
                     "devices": devices,
@@ -154,7 +154,7 @@ class PeerPinPolicyTests(unittest.TestCase):
 
     def test_valid_unrelated_pin_and_comments_leave_phone_eligible(self):
         report = f"# peers\r\n {PHONE} | {'ab' * 1952}\r\nother|{'CD' * 1952}\r\n"
-        self.assertIsNone(self.provisioner.check_peer_pins(report.encode()))
+        self.assertIsNone(self.provisioner.check_peer_pins(report.encode(), (PHONE,)))
 
     def test_invalid_or_duplicate_unrelated_pins_block_gateway_startup(self):
         for case, other in {
@@ -167,7 +167,7 @@ class PeerPinPolicyTests(unittest.TestCase):
             with self.subTest(case=case):
                 peers = f"{PHONE}|{'ab' * 1952}\n{other}".encode()
                 with self.assertRaisesRegex(self.provisioner.Refused, "Owner identity refused"):
-                    self.provisioner.check_peer_pins(peers)
+                    self.provisioner.check_peer_pins(peers, (PHONE,))
 
 
 class ProtectedBuildInputTests(unittest.TestCase):
@@ -553,18 +553,20 @@ class DevicePlanTests(unittest.TestCase):
             path.write_bytes(files[path][0])
             path.chmod(0o600)
 
-    def test_without_names_only_the_default_phone_is_planned(self):
-        phone = self.provisioner.PHONE
+    def test_a_run_without_device_names_is_refused(self):
         for names in (None, []):
             with self.subTest(names=names):
-                self.assertEqual(self.provisioner.requested_devices(names), (phone,))
+                with self.assertRaisesRegex(self.provisioner.Refused, "Name every Owner device"):
+                    self.provisioner.requested_devices(names)
+
+    def test_one_device_gets_the_grants_and_the_security_watch(self):
         with self.config():
-            plan = self.provisioner.device_plan((phone,), [])
-        self.assertEqual(plan["dod_watch"], phone)
+            plan = self.provisioner.device_plan((PHONE,), [])
+        self.assertEqual(plan["dod_watch"], PHONE)
         self.assertEqual(plan["stay"], [])
         self.assertEqual(plan["would_be_removed"], [])
         self.assertEqual(plan["without_dod_watch"], [])
-        self.assertEqual([row["device"] for row in plan["added"]], [phone])
+        self.assertEqual([row["device"] for row in plan["added"]], [PHONE])
 
     def test_two_devices_get_two_grants_and_one_security_watch(self):
         devices = self.provisioner.requested_devices(["phone-a", "phone-b"])

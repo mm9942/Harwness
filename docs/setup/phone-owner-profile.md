@@ -38,14 +38,15 @@ owner_manifest=/root/harw-verification/owner-profile-candidates/provenance.json
 owner_grant_revision=$(date -u +%s)
 owner_grant_expires=$(date -u -d '+30 days' +%s)
 python3 -B scripts/provision-owner-profile.py --prepare \
-  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID
 ```
 
 The provisioner and `scripts/verify-owner-host.py` read build inputs under `/root` by default. Use `--input-root /absolute/protected/tree` when the reviewed build is staged elsewhere. The manifest and all binary inputs must be inside that tree. Its directories and ancestors must be root-owned and protected from group or other writes. Symlinks in input paths are rejected. The verifier's `--evidence-dir` selects the separate location for test output.
 
 Set terminal limits with a repeatable `--terminal-limit NAME=VALUE` on both `--prepare` and `--apply`. Installed limits are kept on later runs, and `NAME=default` removes one. `harw-terminal/README.md` lists the names and bounds.
 
-`--device NAME` is repeatable on `--prepare` and `--apply`. A name takes 1 to 256 characters from letters, digits, `.`, `_`, `:` and `-`. Give each name once, and at most 128 names. A grant policy that would exceed the gateway read limit is also refused. Every named device must pass the same identity and peer pin checks: an exact active mobile Owner, with device and node id both equal to `NAME` and its own key. Without `--device`, the run requests only the phone built into the script. Name every device that should keep access on every run, on both `--prepare` and `--apply`.
+`--device NAME` is required on `--prepare`, `--apply` and `--check-identity`, and repeatable. A name takes 1 to 256 characters from letters, digits, `.`, `_`, `:` and `-`. Give each name once, and at most 128 names. A grant policy that would exceed the gateway read limit is also refused. Every named device must pass the same identity and peer pin checks: an exact active mobile Owner, with device and node id both equal to `NAME` and its own key. A run without `--device` is refused. Name every device that should keep access on every run, on both `--prepare` and `--apply`.
 
 Each device gets its own terminal and command grants with the same revision and expiry. The gateway accepts one security-watch device, which holds both the read and the answer grant. The watch stays on the device that already has it, whatever the order of the names. Otherwise the first `--device` gets it. `--apply` prints the devices installed without it.
 
@@ -70,7 +71,8 @@ Use the protected preview and the verified integrated client/server artifacts be
 ```sh
 systemd-sysusers "$(pwd)/deploy/owner-profile/harw-dod-owner.sysusers.conf"
 python3 -B scripts/provision-owner-profile.py --apply \
-  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID
 ```
 
 `--apply` re-checks live identity, creates protected state directories where needed, installs content-verified binaries under `/usr/local/lib/harw-owner-profile`, and replaces the known executable files whose bytes differ. It saves prior executables and touched configuration files under the printed rollback receipt. Existing read-grant configuration, journals, decision lock, registry, peer pins, keys and telemetry stay in place. The command installs files only. It also performs file rollback if publication fails after saving the receipt. Keep the receipt and its directory for service-level rollback.

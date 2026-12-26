@@ -260,6 +260,14 @@ code, paths, command tokens, provider/model IDs and tool payloads are preserved.
 A language change redraws implemented live interface labels and affects future
 notices; it does not translate completed historical content.
 
+## Project memory read from another project
+
+A project with its own memory can release it for other projects to read. In a
+normal project, `/project memory` chooses which released projects its chat may
+read. An open terminal chat that has read one gets no further answer once that
+release ends. Open the chat again to continue. The model then no longer sees
+what the chat said from its first read of that project until you reopened it.
+
 ## Personal UIA (`harw uia`)
 
 ### Choose the operation
