@@ -6,6 +6,9 @@ use harw_job_store::{ClaimTerms, FsJobRecordStore};
 use harw_types::{ApprovalActor, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use std::{cell::Cell, rc::Rc};
+
+mod recovery;
+
 struct Peer;
 struct Permit;
 struct Fixture {
@@ -91,10 +94,7 @@ impl RunnerAuthority for Fixture {
         ))
     }
 }
-#[test]
-fn fenced_entrypoint() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = FsJobRecordStore::create_ambient(dir.path()).unwrap();
+fn claimed_worker(store: &FsJobRecordStore) -> Fixture {
     let now = Timestamp::now();
     let mut work = Job::new(
         WorkId::from_str("work-1"),
@@ -140,15 +140,28 @@ fn fenced_entrypoint() {
             },
         )
         .unwrap();
-    let a = fixture_admission(claim.token.epoch);
+    worker(claim)
+}
+
+fn worker(claim: JobClaim) -> Fixture {
+    let mut a = fixture_admission(claim.token.epoch);
+    a.request.budget_reservation.attempt = u64::from(claim.job.attempts) + 1;
     let peer = a.principal.clone();
-    let mut host = Fixture {
+    Fixture {
         peer,
         a,
         claim,
         calls: Rc::new(Cell::new(0)),
         fault: 0,
-    };
+    }
+}
+
+#[test]
+fn fenced_entrypoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsJobRecordStore::create_ambient(dir.path()).unwrap();
+    let mut host = claimed_worker(&store);
+    let id = host.claim.job.id.clone();
     assert_eq!(
         translate(&mut host, &store, &Peer, &Permit),
         Err(Error::Unsupported)

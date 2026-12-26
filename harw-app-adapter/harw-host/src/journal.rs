@@ -136,6 +136,11 @@ pub struct Journal<'a> {
     wrapper: &'a dyn DekWrapper,
 }
 impl<'a> Journal<'a> {
+    #[cfg(test)]
+    pub(super) fn records(&self) -> &RecordStore<impl StoreRecord> {
+        &self.rows
+    }
+
     pub fn open(path: &std::path::Path, wrapper: &'a dyn DekWrapper) -> Result<Self, Failure> {
         Ok(Self {
             rows: RecordStore::create_ambient(path)?,
@@ -197,9 +202,10 @@ impl<'a> Journal<'a> {
                 status: Status::Reserved,
             },
         )?;
-        // A crash between writes consumes the key. Never infer permission to retry.
-        self.rows.create(&marker)?;
-        Ok(self.rows.create(&row)?)
+        // A crash between writes consumes the key. Listing corrupt entries
+        // can quarantine even the marker, so neither ID may be reissued.
+        self.rows.create_once(&marker)?;
+        Ok(self.rows.create_once(&row)?)
     }
     pub(super) fn status(&self, id: &str, a: &Admission) -> Result<Status, Failure> {
         self.require_marker(id, a)?;

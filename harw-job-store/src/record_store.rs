@@ -354,17 +354,38 @@ impl<R: StoreRecord> RecordStore<R> {
     /// [`StoreError::Contended`], [`StoreError::Encode`], [`StoreError::Io`]
     /// (including a symlinked record or lock), [`StoreError::Unsupported`].
     pub fn create(&self, record: &R) -> StoreResult<()> {
+        self.create_record(record, false)
+    }
+
+    /// Like [`Self::create`], but also refuses an ID whose record was moved
+    /// into quarantine. Use for irreversible operations where a corrupt record
+    /// can still mean that an external effect already happened.
+    ///
+    /// This checks the directory under the same ID lock as publication. It
+    /// requires retained quarantine files and does not protect against removal
+    /// of the store itself. Ordinary jobs retain their existing reuse policy.
+    ///
+    /// # Errors
+    /// As [`Self::create`], including [`StoreError::AlreadyExists`] when a
+    /// matching quarantine entry remains, and I/O errors scanning the directory.
+    pub fn create_once(&self, record: &R) -> StoreResult<()> {
+        self.create_record(record, true)
+    }
+
+    fn create_record(&self, record: &R, once: bool) -> StoreResult<()> {
         let id = validate_id(record.record_id())?;
         self.ensure_layout()?;
         let lock = self.lock_valid(id)?;
-        let result = self.create_under_lock(id, record);
+        let result = self.create_under_lock(id, record, once);
         lock.finish(result)
     }
 
-    fn create_under_lock(&self, id: &str, record: &R) -> StoreResult<()> {
+    fn create_under_lock(&self, id: &str, record: &R, once: bool) -> StoreResult<()> {
         let records = self.records_dir()?;
         let name = record_name(id);
-        if fsops::exists_no_symlink(&records, &name, "record")? {
+        if fsops::exists_no_symlink(&records, &name, "record")?
+            || (once && fsops::has_quarantine(&records, &name)?)
+        {
             return Err(StoreError::AlreadyExists { id: id.to_owned() });
         }
         let bytes = encode(id, record)?;
@@ -718,6 +739,42 @@ mod tests {
         }
         names.sort();
         Ok(names)
+    }
+
+    #[test]
+    fn create_once_retains_the_exact_id_after_quarantine() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = RecordStore::create_ambient(temp.path())?;
+        let original = Counter {
+            id: "used-10".to_owned(),
+            value: 1,
+        };
+        store.create_once(&original)?;
+        std::fs::write(temp.path().join("records/used-10.json"), b"{")?;
+        assert!(store.list_all(|_| true)?.is_empty());
+        drop(store);
+
+        let reopened = RecordStore::create_ambient(temp.path())?;
+        assert!(matches!(
+            reopened.create_once(&original),
+            Err(StoreError::AlreadyExists { id }) if id == "used-10"
+        ));
+        let other = Counter {
+            id: "used-1".to_owned(),
+            value: 2,
+        };
+        let held = reopened.lock(&other.id)?;
+        assert!(matches!(
+            reopened.create_once(&other),
+            Err(StoreError::Contended { .. })
+        ));
+        held.release()?;
+        reopened.create_once(&other)?;
+        assert_eq!(reopened.load(&other.id)?, other);
+        // The opt-in policy has no effect on existing callers.
+        reopened.create(&original)?;
+        assert_eq!(reopened.load(&original.id)?, original);
+        Ok(())
     }
 
     #[test]
