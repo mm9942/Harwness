@@ -60,6 +60,33 @@ const MAX_LINEAGE_HOPS: usize = 64;
 /// Bereich des Invalidierungssignals auf dem Agenten-Bus.
 pub const JOBS_EVENT_AREA: &str = "jobs";
 
+/// Limits for the records of finished jobs, from `[retention.job_logs]`.
+/// `None` if that class is switched off; nothing is removed then.
+#[must_use]
+pub fn job_record_retention(
+    retention: &harw_config::RetentionSection,
+) -> Option<harw_tool_job::manager::JobRecordRetention> {
+    retention
+        .job_records()
+        .map(|class| harw_tool_job::manager::JobRecordRetention {
+            max_age: class.max_age_secs.map(std::time::Duration::from_secs),
+            max_bytes: class.max_bytes,
+            max_records: class.max_files,
+            keep_newest: class.keep_newest,
+        })
+}
+
+/// Like [`job_record_retention`], from the configuration of `home`. If it
+/// cannot be read this is `None`, so nothing is removed.
+#[must_use]
+pub fn home_job_record_retention(
+    home: &Path,
+) -> Option<harw_tool_job::manager::JobRecordRetention> {
+    let layers = harw_home::paths::config_layers(home).ok()?;
+    let config = harw_config::discover_config(&layers).ok()?;
+    job_record_retention(&config.harness.retention)
+}
+
 /// Wohin ein Job-Ereignis zugestellt wurde.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobDelivery {

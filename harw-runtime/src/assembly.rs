@@ -3325,6 +3325,10 @@ impl RuntimeAssemblyBuilder {
                     &port_options,
                 ) {
                     Ok((jobs, receiver)) => {
+                        jobs.manager
+                            .set_record_retention(crate::job_wiring::job_record_retention(
+                                &config.harness.retention,
+                            ));
                         // PL-100 WP 3.5: Freezer für `job.suspend`/`job.resume`
                         // (nur wenn beide in `ALWAYS_ASK_TOOLS` stehen, A2; nie
                         // fatal, der Grund ohne Freezer ist schon geloggt) und,
