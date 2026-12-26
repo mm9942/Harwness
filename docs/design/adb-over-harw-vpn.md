@@ -13,10 +13,10 @@ und für wie lange, regelt [phone-access-requests-and-tools.md](phone-access-req
 ## 1. Kurzfassung für die Eigentümerin
 
 **Was du danach kannst.** Will jemand auf deinem Telefon testen, bekommst du dort eine Anfrage. Gibst du sie mit
-Fingerabdruck frei, kann dein Server für die gewählte Zeit eine Testfassung deiner App installieren, starten, bedienen
-und ihre Meldungen lesen. Das geht mit eingeschaltetem Harw-VPN und auch ohne. Tailscale brauchst du dafür nicht mehr.
-Einen Schalter, der dauerhaft an bleibt, gibt es nicht. Wie Fragen, Freigeben und Beenden aussehen, steht im
-Anfrage-Entwurf, Abschnitt 1.
+Fingerabdruck frei, kann dein Server für die gewählte Zeit eine Testfassung deiner App installieren, starten und ihre
+Meldungen lesen, in einer zweiten Stufe auch bedienen. Das geht mit eingeschaltetem Harw-VPN und auch ohne. Tailscale
+brauchst du dafür nicht mehr. Einen Schalter, der dauerhaft an bleibt, gibt es nicht. Wie Fragen, Freigeben und Beenden
+aussehen, steht im Anfrage-Entwurf, Abschnitt 1.
 
 **Was du einmal tun musst:**
 
@@ -42,8 +42,8 @@ und danach wieder aus.
 - Es ist immer nur ein VPN aktiv. Schaltest du das Harw-VPN ein, geht Tailscale aus.
 
 **Was der Stopp nicht kann.** Er schließt den Zugang, macht aber nichts rückgängig. Eine installierte Testfassung
-bleibt. Laufende Programme soll der Stopp mit beenden; ob das auf deinem Telefon klappt, messen wir zuerst. Nach einer
-vollen Shell gilt im Zweifel: Telefon neu starten und unbekannte Apps löschen.
+bleibt. Laufende Programme soll der Stopp mit beenden; ob das auf deinem Telefon klappt, messen wir zuerst. Hast du am
+USB-Kabel selbst mit `adb` gearbeitet, gilt im Zweifel: Telefon neu starten und unbekannte Apps löschen.
 
 ## 2. Heute
 
@@ -185,14 +185,16 @@ Der Gateway reicht beide an den Dienst durch und sieht vom ADB-Kanal nur verschl
 keinen Port, an dem ein anderes Programm das Telefon ansprechen könnte.
 
 1. Du gibst eine Anfrage frei. Die App merkt sich die Freigabe und schickt sie unterschrieben über den Steuerkanal.
-2. Beim ersten Aufruf schickt der Dienst „vorbereiten“ mit der Kennung der Freigabe. Diese Nachricht hat **kein Feld für
-   Adresse oder Port**.
-3. Die App prüft Freigabe, Ablauf und Dienst. Wenn nötig setzt sie `adb_wifi_enabled` auf 1.
+2. Beim ersten Aufruf schickt der Dienst „vorbereiten“ mit der Kennung der Freigabe und laufender Nummer, unterschrieben
+   (Anfrage-Entwurf, 2.3). Diese Nachricht hat **kein Feld für Adresse oder Port**.
+3. Die App prüft Unterschrift, Nummer, Freigabe, Ablauf und Dienst. Wenn nötig setzt sie `adb_wifi_enabled` auf 1.
 4. Die App fragt Android nach dem Dienst `_adb-tls-connect._tcp`, nimmt nur Treffer mit einer eigenen Adresse des
    Telefons und davon nur den Port. So findet auch Shizuku ihn [SHIZUKU]. Der Port wird bei jedem Vorbereiten neu
-   gelesen. **Kein Durchprobieren von Ports.**
+   gelesen. **Kein Durchprobieren von Ports.** Gibt es mehr als einen Treffer mit eigener Adresse, bricht sie ab und
+   schreibt es ins Protokoll.
 5. Die App verbindet zu `127.0.0.1:Port`, öffnet den ADB-Kanal und meldet „bereit“.
-6. Der Dienst spricht mit `harw-adb` darüber: ADB-Begrüßung, dann TLS mit seinem eigenen Schlüssel, dann der Auftrag.
+6. Der Dienst spricht mit `harw-adb` darüber: `CNXN` senden, `STLS` empfangen, `STLS` senden, TLS
+   mit seinem eigenen Schlüssel, darin das `CNXN` von adbd, dann der Auftrag.
 7. Beginnt die erste Antwort von adbd nicht mit `STLS`, trennt die App. Damit geht nie unverschlüsseltes ADB durch den
    Tunnel.
 8. Danach fließen Bytes in Blöcken von höchstens 16 KiB, wie beim Terminal (`harw-protocol/src/terminal.rs:50`). Eine
@@ -200,7 +202,7 @@ keinen Port, an dem ein anderes Programm das Telefon ansprechen könnte.
 9. Reißt der Kanal ab, endet der laufende Auftrag mit einem festen Fehler. Von selbst wiederholt wird nichts. Der nächste
    Aufruf innerhalb der Freigabe beginnt wieder bei Schritt 2.
 10. Fehler haben feste Gründe: keine Freigabe, abgelaufen, kein WLAN, WLAN nicht vertraut, Recht fehlt, Port nicht
-    gefunden, adbd antwortet nicht, Telefon nicht verbunden.
+    gefunden, Port nicht eindeutig, adbd antwortet nicht, Telefon nicht verbunden.
 
 **Unbekanntes WLAN.** Dort öffnet jeder Versuch die Android-Frage, ob drahtloses Debugging erlaubt ist, und bis Android
 16 fällt der Wert auf 0 zurück [DM16, Z. 1062-1071]. In Android 17 kann er auf 1 stehen bleiben [DM17, Z. 956-965].
@@ -265,8 +267,9 @@ entfällt, weil auf dem Server kein `adb` mehr mit dem Telefon verbunden ist.
 - **Was die App nicht sehen kann.** Der Inhalt ist verschlüsselt. Was installiert wurde, steht deshalb nur im Protokoll
   des Dienstes.
 - **Restlücke am Telefon.** adbd zeigt bei jedem Start ein neues Zertifikat [AUTH], der Dienst kann es also nicht
-  wiedererkennen. Eine bösartige App auf dem Telefon könnte sich als adbd ausgeben und bekäme gesendete App-Pakete zu
-  sehen, aber keine Shell-Rechte. Ob Android verlässlich sagen kann, wem ein Port gehört, ist ungeprüft.
+  wiedererkennen. Eine bösartige App auf dem Telefon, auch eine Test-App, könnte sich als adbd ausgeben. Sie bekäme
+  gesendete App-Pakete zu sehen und könnte Ergebnisse fälschen, aber keine Shell-Rechte. Mehrere Treffer führen deshalb
+  zum Abbruch (4.2, Schritt 4). Ob Android verlässlich sagen kann, wem ein Port gehört, ist ungeprüft.
 - **Direkter Weg an der App vorbei.** Der gekoppelte Schlüssel gilt auch ohne unseren Tunnel, solange drahtloses
   Debugging an ist und der Server das Telefon direkt erreicht, etwa über Tailscale. Darum gehört er nur dem Dienst, und
   drahtloses Debugging ist außerhalb einer Freigabe aus (4.3).
@@ -276,13 +279,14 @@ entfällt, weil auf dem Server kein `adb` mehr mit dem Telefon verbunden ist.
 Agenten bekommen keine ADB-Shell, sondern benannte Handlungen für eine Test-App. Welche das sind, wer sie durchsetzt und
 wo die Grenze liegt, steht im Anfrage-Entwurf, Abschnitt 3. Hier nur, was den Weg selbst betrifft:
 
-- **Unter deinem Server-Konto** kann ein Agent weder den Schlüssel lesen noch die Verbindung benutzen. Beides gehört dem
-  Konto des Dienstes. Wer auf dem Server Root wird, umgeht auch das.
+- **Unter deinem Server-Konto** kann ein Agent weder den Schlüssel lesen noch selbst ADB sprechen. Beides gehört dem
+  Konto des Dienstes. Eine laufende Freigabe kann er in deren Umfang mitbenutzen (Anfrage-Entwurf, 2.4). Wer auf dem
+  Server Root wird, umgeht auch das.
 - **Andere Benutzer und Container mit Host-Netz** finden keinen Port vor. Den Socket des Dienstes dürfen nur Mitglieder
   der Gruppe `harw-phone-clients` öffnen, und auch sie bekommen nur Handlungen innerhalb einer Freigabe.
 - **Die echte Harw-App** ist nie eine Test-App. Wer sie ersetzen dürfte, könnte auch die Freigabe in ihr ändern.
 
-**Volle Shell.** Sie gibt es nur für dich und nur ausdrücklich. Solange sie offen ist, kann sie Apps installieren,
+**Volle Shell.** Über Harw gibt es sie nicht, nur von Hand am USB-Kabel. Solange sie offen ist, kann sie Apps installieren,
 ersetzen und samt Daten löschen, den Bildschirm ansehen, Eingaben auslösen, Dateien lesen, Daten debugbarer Apps öffnen
 [RUN-AS], Einstellungen ändern und Apps Rechte geben [SHELL]. **Der Stopp macht davon nichts rückgängig:**
 
@@ -299,7 +303,7 @@ Dienst neu gekoppelt werden.
 
 Die echten Apps und ihre Daten dürfen bei Tests nie berührt werden.
 
-- **Eigene Kennung.** Testfassungen heißen `dev.harw.mobile.pruef`, mit anderem Namen und Symbol. Android führt sie als
+- **Eigene Kennung.** Testfassungen heißen `dev.harw.mobile.pruef`, mit anderem Symbol und „PRÜF“ im Namen. Android führt sie als
   eigene Apps mit eigenen Daten; Gradle sieht das mit `applicationIdSuffix` vor [VARIANTS]. Heute hat der Debug-Bau
   dieselbe Kennung wie die echte App (`build.gradle.kts:65` ohne Suffix). Weitere eigene Apps folgen demselben Muster.
 - **Eigener Signaturschlüssel**, nie der der echten App. Dann lehnt Android ab, wenn eine Testfassung versehentlich mit
@@ -343,7 +347,7 @@ wie bisher.
 | 7 | Nur mobile Daten | „Wartet auf WLAN“, kein Dauerversuch | ja |
 | 8 | VPN während einer Freigabe an und aus | Abriss, der nächste Aufruf verbindet ohne Handgriff am Telefon | ja |
 | 9 | Neustart während einer Freigabe | Freigabe vorbei, drahtloses Debugging aus, neue Anfrage geht | ja |
-| 10 | Stopp während einer Installation und während einer vollen Shell | beides endet sofort, neue Verbindung abgelehnt | ja |
+| 10 | Stopp während einer Installation und während einer Shell am USB-Kabel | beides endet sofort, neue Verbindung abgelehnt | ja |
 | 11 | Stopp ohne Netz | Freigabe sofort weg, bleibt nach Rückkehr weg | beides |
 | 12 | Gerät auf dem Server gesperrt | offener Kanal endet, neuer wird abgelehnt | beides |
 | 13 | Anderer Server oder Schlüssel, oder „vorbereiten“ mit zusätzlichem Adressfeld | abgelehnt, keine Verbindung zu Loopback | nein |
@@ -355,7 +359,7 @@ wie bisher.
 | 19 | Während einer Freigabe: anderer Benutzer und Container mit Host-Netz suchen Port 5037, Schlüssel und Socket des Dienstes | kein Port, kein Zugriff | nein |
 | 20 | Recht entzogen oder Entwickleroptionen aus | „Braucht dich“ mit genau einem nächsten Schritt | ja |
 | 21 | Acht Tage nach dem Koppeln | verbindet ohne neues Koppeln | ja |
-| 22 | In der vollen Shell einen abgekoppelten Prozess starten, dann Stopp, einmal mit vorher eingeschaltetem USB-Debugging | adbd und Prozess sind weg | ja |
+| 22 | Während einer Freigabe über eine Shell am USB-Kabel einen abgekoppelten Prozess starten, dann Stopp | adbd und Prozess sind weg | ja |
 | 23 | Uhr während einer Freigabe zurückstellen | Restzeit läuft unverändert ab | beides |
 | 24 | App während einer Freigabe beenden: Absturz, Update, erzwungen | nach dem nächsten Start der App ist drahtloses Debugging aus, bis der nächste Aufruf kommt | ja |
 | 25 | Verbindung zum Server fällt länger als 5 Minuten aus | drahtloses Debugging aus, Freigabe läuft nur nach Zeit ab | ja |
@@ -402,8 +406,8 @@ Prozess den Stopp, muss die App beim Stopp zum Neustart des Telefons raten.
    Schalter?
 4. Findet `NsdManager` den Port, auch bei dunklem Bildschirm und mit VPN?
 5. Nimmt adbd den Schlüssel an, den ein einmaliges `adb pair` mit eigenem `HOME` und eigenem Socket erzeugt hat, wenn sich
-   danach ein anderes Programm als `adb` damit meldet? Dazu genügt eine kleine Probe mit rustls: `CNXN`, `STLS`, TLS 1.3,
-   ein harmloser Befehl.
+   danach ein anderes Programm als `adb` damit meldet? Dazu genügt eine kleine Probe mit rustls: `CNXN` senden,
+   `STLS` empfangen und zurückschicken, TLS 1.3, ein harmloser Befehl.
 6. Endet adbd wirklich, wenn beide Debugging-Schalter aus sind, und stirbt ein abgekoppelter Prozess mit? Öffnet adbd
    ohne USB-Debugging den Standardport 5555? Das tut es laut Quelltext, wenn es keinen USB-Endpunkt findet [MAIN-CPP,
    `!is_usb`]. Ist nach `adb tcpip` und Stopp der Port zu, und erkennt die App ihn beim nächsten Einschalten?
@@ -422,8 +426,9 @@ geprüft.
 ## 10. Entscheidungen
 
 Entschieden: kein Dauerschalter, sondern eine befristete Freigabe je Anfrage. Agenten bekommen benannte Handlungen für
-Test-Apps, die volle Shell bleibt der Eigentümerin. Offen sind drei Punkte, alle im Anfrage-Entwurf, Abschnitt 11: der
-eigene Dienst von Anfang an, Testläufe mit Automatik für das ganze Telefon, und unterwegs ohne WLAN (Weg C).
+Test-Apps, eine volle Shell gibt es über Harw nicht. Offen sind vier Punkte, alle im Anfrage-Entwurf, Abschnitt 11: der
+eigene Dienst von Anfang an, Testläufe mit Automatik für das ganze Telefon, unterwegs ohne WLAN (Weg C), und ob zuerst
+Stufe 1 ohne Bedienen reicht.
 
 ## 11. Quellen
 
