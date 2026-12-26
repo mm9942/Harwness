@@ -8,6 +8,14 @@ Semantic Versioning within the 0.x pre-release range.
 
 ### Fixed
 
+- **Security watch: way back to the previous version.** The checkpoint of the
+  installed DoD owner no longer writes newer fields that carry nothing, so the
+  previous version can read such a state. When recorded gaps or remembered
+  verdicts are present, `harw-dod-owner rollback` previews and `harw-dod-owner
+  rollback --confirm DIGEST` rewrites the state for the previous version.
+  Source position, open rows, attempts, questions and receipts are kept. Older
+  states stay readable.
+
 - **Root-orchestrator stability** (PL-98, see
   [docs/planning/98-root-orchestrator-stability](docs/planning/98-root-orchestrator-stability/README.md)):
   - Lost native reasoning (Responses encrypted reasoning, Chat `reasoning_content`,
