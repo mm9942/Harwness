@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Local review only. Neither manifest nor receipt authenticates a caller.
+pub mod private_job;
 pub mod translation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};

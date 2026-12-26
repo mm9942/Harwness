@@ -149,11 +149,20 @@ impl JobReceipt {
 /// Trusted implementers must check live grants, job ownership, role and quotas.
 /// All numeric references are local lookups, never bearer authority.
 pub trait TranslationJobPort {
-    fn submit_reviewed(&self, request: FunctionRequest) -> Result<JobReceipt, Error>;
-    fn observe(&self, job: u64, after: u64) -> Result<JobReceipt, Error>;
+    fn submit_reviewed(
+        &self,
+        plan: &crate::private_job::JobPlan,
+        request: crate::private_job::StageRequest,
+    ) -> Result<crate::private_job::StageResult, Error>;
+    fn committed_piece(
+        &self,
+        job: crate::private_job::JobRef,
+        piece: crate::private_job::PieceRef,
+    ) -> Result<Option<crate::private_job::PieceReceipt>, Error>;
+    fn observe(&self, job: crate::private_job::JobRef, after: u64) -> Result<JobReceipt, Error>;
     fn control(
         &self,
-        job: u64,
+        job: crate::private_job::JobRef,
         expected_sequence: u64,
         command: Control,
     ) -> Result<JobReceipt, Error>;
