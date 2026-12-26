@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:46 UTC.
+**Updated:** 2026-12-26 21:53 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -52,3 +52,7 @@ One build, compiler or test invocation in total at any time per physical environ
 Review pin `179a64dc1aed4e83a81a29446f77dd91fcd4a998` changes only `harw-app-adapter/harw-host/{Cargo.toml,README.md,src/{journal.rs,lib.rs,store_test.rs}}`: stable host work and logical operation row key, recovery with reauthorization and unresolved reservations reported as AckUnknown, optional bridge feature for isolated journal/schema tests. Source review passed; compilation and race tests remain open. No production translation, provider or replay permission; existing Android ABI unchanged. Full host descriptor checks remain necessary with default bridge enabled. Do not resume prior fixture-format rows without migration. No overlapping file changes from other workstreams.
 
 Other open contributors: [#184](https://github.com/mm9942/Harwness/pull/184) mobile/UIA/memory source review and [#185](https://github.com/mm9942/Harwness/pull/185) remaining #180/#182 source work remain separate drafts. Await the explicit shared co-operation branch and confirmed exact base/claims before changing integration target. No dev merge.
+
+## Arti deadline review — 2026-12-26 21:53 UTC
+
+Local review commit `0672174dafb5b38796304873f967623792baf46a` (base `ed1c1b50`) changes only `harw-onion/src/client/retry.rs`: return ConnectTimeout before polling bootstrap or dial when the shared deadline is already expired, keeping existing error and successful live-deadline behavior. Exact reviewed blob `b6268a08c81c1b076abd99a81a428834c2c2455a`, base matches prior draft. Main-agent package test `cargo test --locked --quiet -j 3 -p harw-onion --features vpn-client --lib client::` reported exit 0: 23 passed, 0 failed, 16 filtered; four isolated tests also passed. No live circuit, device or battery measurement. Build slot released. Combined draft regression remains open.
