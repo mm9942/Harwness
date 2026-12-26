@@ -51,8 +51,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachParams, CreateParams, Cursor, DEFAULT_TAIL_ITEMS, ForkFrom,
-    FrameEnvelope, InterruptParams, SessionFrame, StreamProfile, SubmitImage, SubmitParams,
+    ApprovalRespondParams, AttachParams, CreateInParams, CreateParams, Cursor, DEFAULT_TAIL_ITEMS,
+    ForkFrom, FrameEnvelope, InterruptParams, SessionFrame, SessionSummary, StreamProfile,
+    SubmitImage, SubmitParams,
 };
 use harw_protocol::{FrameSource, PortError, SessionPort};
 use harw_session_client::{
@@ -530,6 +531,59 @@ impl RemoteHarwness {
         self.create(title, None).await
     }
 
+    /// Creates a session in a project of the host and attaches to it.
+    ///
+    /// `workspace_key` is the opaque key the host lists in [`WorkspaceV1`] and
+    /// [`SessionRowV1::workspace_key`], never a path or a label. The host
+    /// decides on every call whether this client may create there.
+    ///
+    /// Sends one create request and never retries it. Dropping the future
+    /// after the request was sent leaves the outcome unknown.
+    ///
+    /// # Errors
+    /// [`SdkError::InvalidInput`] for an empty key or one over 128 bytes,
+    /// before any request.
+    ///
+    /// [`SdkError::RemoteCall`] with [`RemoteCallErrorKind::Transport`] or
+    /// [`RemoteCallErrorKind::Protocol`], on a local socket as well, means the
+    /// outcome is unknown: the session may exist. Look at [`Self::sessions`]
+    /// and repeat only when the user decides so.
+    ///
+    /// Every other [`SdkError::RemoteCall`] kind, and [`SdkError::Session`] on
+    /// a local socket, means the host refused or nothing was sent.
+    ///
+    /// [`SdkError::RemoteAttachAfterCreate`] carries the new reference when
+    /// the session exists but attaching failed. Use [`Self::attach_ref`] with
+    /// it instead of creating again.
+    pub async fn create_session_in(
+        &self,
+        workspace_key: &str,
+        title: Option<&str>,
+    ) -> Result<RemoteSession> {
+        if workspace_key.trim().is_empty() || workspace_key.len() > MAX_WORKSPACE_KEY_BYTES {
+            return Err(SdkError::invalid(
+                "workspace_key",
+                "must be non-empty and at most 128 bytes",
+            ));
+        }
+        let created = self
+            .port()
+            .create_in(CreateInParams {
+                project_key: workspace_key.to_owned(),
+                title: title.map(str::to_owned),
+            })
+            .await
+            .map_err(|error| match error {
+                // The session may exist. Unlike other calls this stays typed
+                // on a local socket too.
+                PortError::Transport(_) | PortError::Protocol(_) => {
+                    SdkError::RemoteCall(RemoteCallErrorKind::from_port(error))
+                }
+                error => call_error(&self.origin, error, session_error),
+            })?;
+        self.attach_created(created).await
+    }
+
     /// Creates a session that starts with the conversation of `source` before
     /// the user message `before_item` (that message is not included), and
     /// attaches to it. The source session is not changed.
@@ -584,6 +638,11 @@ impl RemoteHarwness {
             })
             .await
             .map_err(|error| call_error(&self.origin, error, session_error))?;
+        self.attach_created(created).await
+    }
+
+    /// Attaches to a session the host just confirmed as created.
+    async fn attach_created(&self, created: SessionSummary) -> Result<RemoteSession> {
         let session = self.session_ref(&created.session_id);
         self.open(created.session_id, None).await.map_err(|error| {
             SdkError::RemoteAttachAfterCreate {
@@ -686,6 +745,9 @@ async fn within<T>(limit: Option<Duration>, work: impl Future<Output = Result<T>
 
 /// Longest item ID a host accepts as a fork boundary.
 const MAX_ITEM_ID_BYTES: usize = 128;
+
+/// Longest project key accepted by the host.
+const MAX_WORKSPACE_KEY_BYTES: usize = 128;
 
 /// Obergrenze für das Anhängen am Nachfolger einer erneuerten Verbindung.
 const RENEWAL_ATTACH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -1470,8 +1532,8 @@ mod tests {
     use harw_protocol::session_wire::{
         AttachAck, ClientCaps, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
         FileReadResult, FileUploadState, HelloAck, HelloParams, HistoryParams, HostedState,
-        MediaGetParams, MediaGetResult, SessionFileRef, SessionSummary, SetEffortParams,
-        SetModeParams, SetModelParams,
+        MediaGetParams, MediaGetResult, SessionFileRef, SetEffortParams, SetModeParams,
+        SetModelParams,
     };
 
     type Queue = Arc<Mutex<VecDeque<FrameEnvelope>>>;
@@ -1504,6 +1566,12 @@ mod tests {
         attach_epoch: Option<u64>,
         files: Arc<HostFiles>,
         creates: Arc<Mutex<Vec<CreateParams>>>,
+        creates_in: Arc<Mutex<Vec<CreateInParams>>>,
+        /// What `create_in` answers instead of the new session.
+        create_in_error: Option<PortError>,
+        /// Ends the connection once `create_in` has recorded its request, so
+        /// the reply is lost.
+        hang_up: Option<tokio::sync::watch::Sender<bool>>,
     }
 
     /// Was der Host an Dateien hält und gesendet bekam; es überdauert eine
@@ -1606,6 +1674,27 @@ mod tests {
         Box::pin(async { Err(PortError::Protocol("not scripted".to_owned())) })
     }
 
+    fn hello_ack() -> HelloAck {
+        HelloAck {
+            wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
+            features: Vec::new(),
+            host_epoch: 0,
+            granted: ClientCaps::ALL,
+        }
+    }
+
+    fn created_summary() -> SessionSummary {
+        SessionSummary {
+            session_id: harw_types::SessionId::from_str("created"),
+            title: None,
+            tenant: None,
+            state: HostedState::Idle,
+            attached: 0,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            model: None,
+        }
+    }
+
     impl SessionPort for ScriptPort {
         fn plan_status(
             &self,
@@ -1637,7 +1726,7 @@ mod tests {
         }
 
         fn hello(&self, _: HelloParams) -> PortFuture<'_, HelloAck> {
-            unsupported()
+            Box::pin(async { Ok(hello_ack()) })
         }
         fn list(&self) -> PortFuture<'_, Vec<SessionSummary>> {
             unsupported()
@@ -1648,15 +1737,23 @@ mod tests {
                     .lock()
                     .map_err(|_| PortError::NotFound)?
                     .push(params);
-                Ok(SessionSummary {
-                    session_id: harw_types::SessionId::from_str("created"),
-                    title: None,
-                    tenant: None,
-                    state: HostedState::Idle,
-                    attached: 0,
-                    updated_at: jiff::Timestamp::UNIX_EPOCH,
-                    model: None,
-                })
+                Ok(created_summary())
+            })
+        }
+        fn create_in(&self, params: CreateInParams) -> PortFuture<'_, SessionSummary> {
+            Box::pin(async move {
+                self.creates_in
+                    .lock()
+                    .map_err(|_| PortError::NotFound)?
+                    .push(params);
+                if let Some(hang_up) = &self.hang_up {
+                    hang_up.send_replace(true);
+                    return std::future::pending().await;
+                }
+                match &self.create_in_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(created_summary()),
+                }
             })
         }
         fn attach(
@@ -1823,6 +1920,9 @@ mod tests {
             attach_epoch: None,
             files: Arc::default(),
             creates: Arc::default(),
+            creates_in: Arc::default(),
+            create_in_error: None,
+            hang_up: None,
         });
         let session = RemoteSession {
             id: SessionId::from_core(&harw_types::SessionId::from_str("s1")),
@@ -2114,6 +2214,9 @@ mod tests {
             attach_epoch: Some(epoch),
             files: Arc::default(),
             creates: Arc::default(),
+            creates_in: Arc::default(),
+            create_in_error: None,
+            hang_up: None,
         })
     }
 
@@ -2202,21 +2305,10 @@ mod tests {
         Ok(())
     }
 
-    /// A connected client over a port that records what it creates.
-    fn creating(attach_epoch: Option<u64>) -> (RemoteHarwness, Arc<Mutex<Vec<CreateParams>>>) {
-        let creates = Arc::<Mutex<Vec<CreateParams>>>::default();
-        let port: Arc<dyn SessionPort> = Arc::new(ScriptPort {
-            attach_epoch,
-            creates: Arc::clone(&creates),
-            ..ScriptPort::default()
-        });
-        let hello = HelloAck {
-            wire_minor: harw_protocol::session_wire::SESSION_WIRE_MINOR,
-            features: Vec::new(),
-            host_epoch: 0,
-            granted: ClientCaps::ALL,
-        };
-        let client = RemoteHarwness {
+    /// A connected client over `port`.
+    fn client_over(port: Arc<dyn SessionPort>) -> RemoteHarwness {
+        let hello = hello_ack();
+        RemoteHarwness {
             views: views::ViewGrants::negotiated(false, &hello),
             manage: control::ManageGrants::negotiated(false, &hello),
             project_memory: project_memory::ProjectMemoryGrant::default(),
@@ -2227,13 +2319,21 @@ mod tests {
             label: "test".to_owned(),
             compact: false,
             turn_timeout: None,
-        };
-        (client, creates)
+        }
     }
 
-    fn sent(
-        creates: &Mutex<Vec<CreateParams>>,
-    ) -> std::result::Result<Vec<CreateParams>, &'static str> {
+    /// A connected client over a port that records what it creates.
+    fn creating(attach_epoch: Option<u64>) -> (RemoteHarwness, Arc<Mutex<Vec<CreateParams>>>) {
+        let creates = Arc::<Mutex<Vec<CreateParams>>>::default();
+        let port: Arc<dyn SessionPort> = Arc::new(ScriptPort {
+            attach_epoch,
+            creates: Arc::clone(&creates),
+            ..ScriptPort::default()
+        });
+        (client_over(port), creates)
+    }
+
+    fn sent<T: Clone>(creates: &Mutex<Vec<T>>) -> std::result::Result<Vec<T>, &'static str> {
         Ok(creates.lock().map_err(|_| "creates poisoned")?.clone())
     }
 
@@ -2307,6 +2407,190 @@ mod tests {
                 fork_from: None,
             }]
         );
+        Ok(())
+    }
+
+    type HostResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Serves `port` like a real host: HTTP upgrade, then the session protocol.
+    async fn serve(
+        mut io: tokio::io::DuplexStream,
+        port: Arc<dyn SessionPort>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> HostResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(io.read_u8().await?);
+        }
+        let head = String::from_utf8(head)?;
+        let mut lines = head.lines();
+        let path = lines
+            .next()
+            .and_then(|line| line.split(' ').nth(1))
+            .ok_or("request line")?;
+        let mut request = hyper::Request::builder().uri(path);
+        for (name, value) in lines.filter_map(|line| line.split_once(": ")) {
+            request = request.header(name, value);
+        }
+        let response = harw_session_ws::upgrade::accept_response(&request.body(())?)?;
+        let mut reply = b"HTTP/1.1 101 Switching Protocols\r\n".to_vec();
+        for (name, value) in response.headers() {
+            reply.extend_from_slice(name.as_str().as_bytes());
+            reply.extend_from_slice(b": ");
+            reply.extend_from_slice(value.as_bytes());
+            reply.extend_from_slice(b"\r\n");
+        }
+        reply.extend_from_slice(b"\r\n");
+        io.write_all(&reply).await?;
+        let limits = harw_session_ws::WsLimits::default();
+        let ws = harw_session_ws::WebSocketStream::from_raw_socket(
+            io,
+            harw_session_ws::Role::Server,
+            Some(limits.tungstenite_config()),
+        )
+        .await;
+        harw_session_ws::serve_connection(ws, port, limits, shutdown).await;
+        Ok(())
+    }
+
+    /// A client whose calls cross a real session WebSocket to `port`. The
+    /// connection ends when the sender of `shutdown` signals or is dropped.
+    async fn wired(
+        port: ScriptPort,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> std::result::Result<RemoteHarwness, Box<dyn std::error::Error>> {
+        let (client_io, host_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve(host_io, Arc::new(port), shutdown));
+        let connection =
+            harw_session_remote::connect_io(client_io, ConnectOptions::new("test")).await?;
+        Ok(client_over(Arc::new(RemotePort::new(connection))))
+    }
+
+    #[tokio::test]
+    async fn a_session_in_a_project_is_one_request_with_the_key() -> TestResult {
+        let (_alive, shutdown) = tokio::sync::watch::channel(false);
+        let port = ScriptPort {
+            attach_epoch: Some(0),
+            ..ScriptPort::default()
+        };
+        let (creates, creates_in) = (Arc::clone(&port.creates), Arc::clone(&port.creates_in));
+        let client = wired(port, shutdown).await?;
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.create_session_in("proj-a", Some("New")),
+        )
+        .await??;
+        assert_eq!(session.id().as_str(), "created");
+        assert_eq!(
+            sent(&creates_in)?,
+            [CreateInParams {
+                project_key: "proj-a".to_owned(),
+                title: Some("New".to_owned()),
+            }]
+        );
+        assert!(sent(&creates)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_in_reply_is_unclear_and_never_repeated() -> TestResult {
+        let (hang_up, shutdown) = tokio::sync::watch::channel(false);
+        let port = ScriptPort {
+            attach_epoch: Some(0),
+            hang_up: Some(hang_up.clone()),
+            ..ScriptPort::default()
+        };
+        let (creates, creates_in) = (Arc::clone(&port.creates), Arc::clone(&port.creates_in));
+        let client = wired(port, shutdown).await?;
+        assert!(client.source().is_local());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.create_session_in("proj-a", None),
+        )
+        .await?;
+        assert_eq!(
+            outcome.err(),
+            Some(SdkError::RemoteCall(RemoteCallErrorKind::Transport))
+        );
+        assert_eq!(sent(&creates_in)?.len(), 1);
+        assert!(sent(&creates)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unclear_create_in_answer_differs_from_a_refusal() -> TestResult {
+        for (answer, unclear) in [
+            (
+                PortError::Transport("x".to_owned()),
+                Some(RemoteCallErrorKind::Transport),
+            ),
+            (
+                PortError::Protocol("x".to_owned()),
+                Some(RemoteCallErrorKind::Protocol),
+            ),
+            (PortError::Denied("x".to_owned()), None),
+        ] {
+            let (_alive, shutdown) = tokio::sync::watch::channel(false);
+            let port = ScriptPort {
+                attach_epoch: Some(0),
+                create_in_error: Some(answer),
+                ..ScriptPort::default()
+            };
+            let (creates, creates_in) = (Arc::clone(&port.creates), Arc::clone(&port.creates_in));
+            let client = wired(port, shutdown).await?;
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.create_session_in("proj-a", None),
+            )
+            .await?
+            .err()
+            .ok_or("the host did not create a session")?;
+            match unclear {
+                Some(kind) => assert_eq!(error, SdkError::RemoteCall(kind)),
+                None => assert!(matches!(error, SdkError::Session { .. })),
+            }
+            assert_eq!(sent(&creates_in)?.len(), 1);
+            assert!(sent(&creates)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_invalid_workspace_key_sends_nothing() -> TestResult {
+        let port = ScriptPort {
+            attach_epoch: Some(0),
+            ..ScriptPort::default()
+        };
+        let (creates, creates_in) = (Arc::clone(&port.creates), Arc::clone(&port.creates_in));
+        let client = client_over(Arc::new(port));
+        let long = "k".repeat(129);
+        for workspace_key in ["", "  ", long.as_str()] {
+            assert!(matches!(
+                client.create_session_in(workspace_key, None).await,
+                Err(SdkError::InvalidInput {
+                    field: "workspace_key",
+                    ..
+                })
+            ));
+        }
+        assert!(sent(&creates_in)?.is_empty());
+        assert!(sent(&creates)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_attach_after_create_in_returns_the_new_reference() -> TestResult {
+        let port = ScriptPort::default();
+        let creates_in = Arc::clone(&port.creates_in);
+        let client = client_over(Arc::new(port));
+        match client.create_session_in("proj-a", None).await {
+            Err(SdkError::RemoteAttachAfterCreate { session, .. }) => {
+                assert_eq!(session.id().as_str(), "created");
+            }
+            _ => return Err("the attach failure must carry the reference".into()),
+        }
+        assert_eq!(sent(&creates_in)?.len(), 1);
         Ok(())
     }
 }
