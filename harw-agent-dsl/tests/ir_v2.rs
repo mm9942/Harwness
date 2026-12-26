@@ -14,7 +14,8 @@ use harw_agent_dsl::ir_v2::{
 };
 use harw_agent_dsl::layers::DefinitionLayer;
 use harw_agent_dsl::lower_v2::{
-    LowerSources, MapInstructionsLoader, ParsedAgentSources, compile_agent, lower_v2,
+    IndexedSource, LowerSources, MapInstructionsLoader, ParsedAgentSources, compile_agent,
+    lower_indexed, lower_v2,
 };
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::resolve::resolve_definition;
@@ -203,6 +204,46 @@ fn parsed_batch_keeps_target_context_and_trace_per_resolution() -> TestResult {
                 .map_err(ctx("lower batch target"))?,
             direct
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_lowering_matches_fresh_sources_and_reloads_instructions() -> TestResult {
+    let mut originals = files(AGENT);
+    // An unrelated malformed file is ignored here, as in lower_v2. The
+    // resolver owns input validation and has already picked the target.
+    originals.push(SourceFile::new(
+        DefinitionLayer::Project,
+        "broken.toml",
+        "id = [",
+    ));
+    let indexed: Vec<_> = originals.iter().cloned().map(IndexedSource::new).collect();
+    assert_eq!(indexed.last().and_then(IndexedSource::declared_id), None);
+    let layers = [
+        (DefinitionLayer::BuiltIn, parse_toml(BASE)?),
+        (DefinitionLayer::UserGlobal, parse_toml(AGENT)?),
+    ];
+    let programs = ContextProgramLibrary::new();
+    for target in ["harwness.agent.v2-base@1", "acme.agent.reviewer@1"] {
+        let resolved = resolve_definition(&id(target)?, &layers, OffsetDateTime::UNIX_EPOCH)?;
+        for (instructions, missing) in [
+            (loader("first"), false),
+            (loader("changed"), false),
+            (MapInstructionsLoader::new(), true),
+        ] {
+            let plain = LowerSources::new(&originals)
+                .with_instructions(&instructions)
+                .with_context_programs(&programs);
+            let expected = lower_v2(&resolved, &plain);
+            if target == "acme.agent.reviewer@1" {
+                assert_eq!(expected.is_err(), missing);
+            }
+            assert_eq!(
+                lower_indexed(&resolved, indexed.iter(), &instructions, &programs),
+                expected
+            );
+        }
     }
     Ok(())
 }

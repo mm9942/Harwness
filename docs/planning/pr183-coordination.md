@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:57 UTC.
+**Updated:** 2026-12-26 22:02 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -60,3 +60,7 @@ Local review commit `0672174dafb5b38796304873f967623792baf46a` (base `ed1c1b50`)
 ## SDK host admission and quarantine review — 2026-12-26 21:57 UTC
 
 SDK pin `e5396a1469598ac9e3863f2e14155f0d654b04bf` changes the four host files `harw-app-adapter/harw-host/{README.md,src/{journal.rs,lib.rs,store_test.rs}}`: live stored JobPlan/evidence reauthorization before reserve/settle, pinned model and budget checks; immutable encrypted used-key marker separate from mutable status to prevent replay after status quarantine. Regression tests for denied keys, model mismatch, capacity, stale revision, quarantine. Review source only, tests and build pending. Production `Unsupported` gate remains; no inference/dispatch or absolute rollback resistance claimed. Android ABI unchanged; 16 KiB ELF alignment of the future preview artifact must be verified before APK delivery, not merely ZIP alignment. No new compile without exclusive slot.
+
+## Startup review integration — 2026-12-26 22:02 UTC
+
+Local review `59f2df1df72df5a8bd305a59c5297a82f5a709ce` contains three verified source blobs: `harw-agent-dsl/src/lower_v2.rs`, `harw-agent-dsl/tests/ir_v2.rs`, `harw-registry-defaults/src/config_agents.rs`. Immutable source IDs are indexed once as diagnostic/lookup hints; actual resolved identity, instruction loading and permissions are still evaluated on every call. Reference comparison test includes malformed unrelated source and fresh/changed/missing instructions. Local optimized CLI build Exit 0; three focused DSL/Registry/TUI test commands Exit 0 (final reported three TUI tests passed); formatted/Unicode/control-filter fixture passed. The paired startup performance result is not yet available because the loaded environment exceeded startup limits. Earlier baseline measured 8,316 ID calls and 3.935 s of 7.492 s before terminal takeover. No speedup claim, no production or combined draft build claim.
