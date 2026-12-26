@@ -1,5 +1,7 @@
 package dev.harw.mobile
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
@@ -15,6 +17,41 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaVisit
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbench
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbenchCommand
 import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkbenchReview
+
+/** Main thread only. Thread names can return to an old value while native replies are delayed. */
+internal class PersonalUiaMemoryReplyGuard {
+    private var revision = Any()
+    private var retired = false
+    var thread: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                revision = Any()
+            }
+        }
+
+    fun retire() { retired = true }
+
+    /** Transfer the reply only to the uninterrupted visit that requested it. */
+    suspend fun <T> request(
+        current: () -> Boolean, send: suspend () -> T, discard: (T) -> Unit,
+    ): T? {
+        if (retired || !current()) return null
+        val requested = revision
+        val reply = send()
+        var accepted = false
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!retired && revision === requested && current()) {
+                accepted = true
+                return reply
+            }
+            return null
+        } finally {
+            if (!accepted) discard(reply)
+        }
+    }
+}
 
 internal class PersonalUiaAccess(
     private val visit: MobilePersonalUiaVisit,
@@ -33,8 +70,12 @@ internal class PersonalUiaAccess(
     /** Entries for the next message of this visit only. */
     val memoryPicks = PersonalUiaMemoryPicks { if (current()) visit.memoryPicks() else null }
 
+    private val memoryReplies = PersonalUiaMemoryReplyGuard()
+
     /** The shown named conversation. Null is the main one. It selects and grants nothing. */
-    var thread: String? = null
+    var thread: String?
+        get() = memoryReplies.thread
+        set(value) { memoryReplies.thread = value }
 
     fun presentation() = if (current()) visit.presentation() else null
 
@@ -74,10 +115,14 @@ internal class PersonalUiaAccess(
         entry: PersonalUiaEntry, command: MobilePersonalUiaOwnerCommand,
         review: MobilePersonalUiaOwnerReview?,
     ): MobilePersonalUiaOwnerPage? {
+        if (command.isCloudMemoryRescan()) return memoryReplies.request(
+            current = { matchesSelection(entry) },
+            send = { visit.ownerReview(command, review) },
+            discard = { it.review?.close() },
+        )
         if (!matchesSelection(entry)) return null
-        val rescanThread = thread
         val reply = visit.ownerReview(command, review)
-        if (matchesSelection(entry) && (!command.isCloudMemoryRescan() || thread == rescanThread)) return reply
+        if (matchesSelection(entry)) return reply
         reply.review?.close()
         return null
     }
@@ -204,14 +249,11 @@ internal class PersonalUiaAccess(
     suspend fun rememberFacts(
         entry: PersonalUiaEntry, command: uniffi.harw_mobile_ffi.MobileRememberCommand,
         review: uniffi.harw_mobile_ffi.MobileRememberReview?,
-    ): uniffi.harw_mobile_ffi.MobileRememberPage? {
-        if (!matchesSelection(entry)) return null
-        val requestedThread = thread
-        val reply = visit.rememberFacts(command, review)
-        if (matchesSelection(entry) && thread == requestedThread) return reply
-        reply.review?.close()
-        return null
-    }
+    ): uniffi.harw_mobile_ffi.MobileRememberPage? = memoryReplies.request(
+        current = { matchesSelection(entry) },
+        send = { visit.rememberFacts(command, review) },
+        discard = { it.review?.close() },
+    )
 
     val proposalsState = PersonalUiaProposalsState()
 
@@ -607,6 +649,7 @@ internal class PersonalUiaAccess(
         if (current()) visit.readMessageFile(files, index).takeIf { current() } else null
 
     fun retire() {
+        memoryReplies.retire()
         requestedSuggestion.value = null
         workPresence.value = null
         memoryPicks.clear()

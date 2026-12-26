@@ -17,7 +17,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.CloudCatalog
 import uniffi.harw_mobile_ffi.MobileImageInput
@@ -101,6 +103,22 @@ internal fun newServerChatImageTarget(manage: ManageState, picked: String?): Cha
 internal fun ggufImageTarget(label: String?, seesImages: Boolean, direct: Boolean): ChatImageTarget =
     if (seesImages) ChatImageTarget(label, MobileImageInput.SUPPORTED, describedLocally = !direct, onDevice = true)
     else ChatImageTarget(label, MobileImageInput.UNSUPPORTED, onDevice = true)
+
+/** A lookup must still belong to the same model revision and chat before it can affect the UI or send. */
+internal suspend fun <T, R> withCurrentChatModelLookup(
+    revision: Long,
+    currentRevision: () -> Long,
+    current: () -> Boolean,
+    lookup: suspend () -> T,
+    accept: (T) -> R,
+): R? {
+    currentCoroutineContext().ensureActive()
+    if (revision != currentRevision() || !current()) return null
+    val target = lookup()
+    currentCoroutineContext().ensureActive()
+    if (revision != currentRevision() || !current()) return null
+    return accept(target)
+}
 
 /** Reads the saved model choice of a phone chat. Without [sessionId] it describes a new chat. */
 internal suspend fun readPhoneImageTarget(
