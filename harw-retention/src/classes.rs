@@ -16,6 +16,14 @@
 //! `session_corrupt_backups`) are opt-in: never deleted unless config says
 //! `enabled = true`. Their limits below only take effect after that opt-in.
 //!
+//! # Job records
+//! `[retention.job_logs]` also bounds whole records of finished jobs
+//! (`<state>/jobs/<id>/` with `meta.json`, logs and milestone files,
+//! [`RetentionConfig::job_records`]); `max_files` counts directories there.
+//! Only `harw_tool_job::JobManager` applies that, because it knows its live
+//! jobs. The generic sweeper never touches a directory, so `harw cleanup`
+//! does not cover these records.
+//!
 //! # DoD classes (PL-100 WP0.12)
 //! - `dod_spool`: 14 days, aligned with the sentinel spool retention (the
 //!   escalator only needs records of findings that can still be triaged).
@@ -158,7 +166,11 @@ harw_macros::retention_classes! {
         max_bytes = 256 * 1_048_576,
         max_files = 20,
     }
-    /// Job log files under `<home>/profiles/<name>/jobs`.
+    /// Job log files under `<home>/profiles/<name>/jobs`. The same limits
+    /// bound the whole record directories of finished jobs
+    /// ([`RetentionConfig::job_records`]), where `max_files` counts
+    /// directories; `harw_tool_job::JobManager` removes those, never the
+    /// generic sweeper.
     job_logs: ephemeral {
         dir = job_log_dirs,
         name = suffix(".log"),
@@ -254,6 +266,20 @@ harw_macros::retention_classes! {
     }
 }
 
+impl RetentionConfig {
+    /// The limits for whole job record directories (`<state>/jobs/<id>/`) of
+    /// finished jobs: those of `[retention.job_logs]`, with `max_files` as
+    /// the number of directories. Applied by `harw_tool_job::JobManager`.
+    ///
+    /// # Returns
+    /// `None` if the class is switched off (`enabled = false`): no record
+    /// may be removed then.
+    #[must_use]
+    pub fn job_records(&self) -> Option<crate::ResolvedClass> {
+        policy_for(self, "job_logs").filter(|class| class.enabled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +291,32 @@ mod tests {
 
     fn class(cfg: &RetentionConfig, id: &'static str) -> TestResult<ResolvedClass> {
         policy_for(cfg, id).ok_or(TestError::Missing(id))
+    }
+
+    #[test]
+    fn test_job_records_follow_the_job_logs_limits() -> TestResult {
+        let records = RetentionConfig::default()
+            .job_records()
+            .ok_or(TestError::Missing("default job record limits"))?;
+        assert_eq!(records.max_age_secs, Some(14 * DAY));
+        assert_eq!(records.max_bytes, Some(512 * 1_048_576));
+        assert_eq!(records.max_files, Some(200));
+        assert_eq!(records.keep_newest, 1);
+
+        let off: RetentionConfig =
+            toml::from_str("[job_logs]\nenabled = false\n").map_err(ctx("toml"))?;
+        assert!(off.job_records().is_none(), "switched off");
+
+        let narrowed: RetentionConfig =
+            toml::from_str("[job_logs]\nmax_files = 7\nmax_age_secs = 3600\n")
+                .map_err(ctx("toml"))?;
+        let records = narrowed
+            .job_records()
+            .ok_or(TestError::Missing("narrowed job record limits"))?;
+        assert_eq!(records.max_files, Some(7));
+        assert_eq!(records.max_age_secs, Some(3600));
+        assert_eq!(records.max_bytes, Some(512 * 1_048_576));
+        Ok(())
     }
 
     #[test]

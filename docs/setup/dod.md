@@ -377,6 +377,23 @@ gone on, the rerun can be refused with `installed DoD owner already has its own
 state`, and the legacy source stays unmarked. The full procedure is in the
 [Owner profile guide](phone-owner-profile.md#hand-over-existing-dodwatch-state-optional).
 
+#### Return the Owner service to the previous version
+
+The previous version refuses a state that contains recorded gaps or remembered verdicts, and its security watch then does not start. Rewrite the state before you install the previous version, with the `harw-dod-owner` of the version that is still installed. Replace `RELEASE` with the release directory from `ExecStart` in `harw-dod-owner.service`:
+
+```sh
+systemctl --user stop harw-gateway.service
+systemctl stop harw-dod-owner.service
+runuser -u harw-dod-owner -- RELEASE/harw-dod-owner rollback
+runuser -u harw-dod-owner -- RELEASE/harw-dod-owner rollback --confirm DIGEST
+```
+
+The first `rollback` call is a preview. It reports counts and a digest and does not change the state. Pass that digest in place of `DIGEST`. The result is `rewritten`, or `already-readable` when nothing has to change. If a confirmed call is interrupted, repeat it. Do not start this version again before installing the previous one, because it can record new gaps. If it did run, repeat both calls.
+
+The source position, open rows, attempts, questions, receipts and the journal are kept, so no reported finding is lost or repeated. Dropped are the details and totals of recorded gaps, the memory of earlier model verdicts, the count of "treat normally" answers, and overrides that `human_overrides_total` has not counted yet. The mark for an open gap stays. The previous version also forgets which activities were already known within one boot, so a new occurrence of such an activity can be asked about or triaged again.
+
+The command refuses to run as root, while the service runs, without a state, and when the state belongs to another Sentinel export. It also refuses with `DoD answer is still staged`. In that case start this version once so that it settles the answer, stop it and repeat the preview. Do not restore an older copy of `state.v1`: that would repeat findings.
+
 ### Independent approval of a timed freeze
 
 The Linux Escalator package includes an opt-in independent approval path

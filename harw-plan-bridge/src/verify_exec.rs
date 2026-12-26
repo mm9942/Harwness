@@ -35,6 +35,15 @@
 //!   nachgebildet, sondern als Unverifiable abgelehnt — der Befehl erreicht
 //!   den Runner dann gar nicht.
 //! - Ein unbekannter Exit, ein Runner-Fehler, ein leerer Lauf: Unverifiable.
+//! - Eine Prüfung darf nicht ändern, was sie prüft. Enthält der Lauf einen
+//!   Befehl, vergleicht der Executor den Workspace vor dem ersten und nach dem
+//!   letzten Schritt: Inhalts-Digest, Modus und Linkziel, nicht Länge oder
+//!   Zeit. Jede Abweichung und jeder nicht vergleichbare Zustand (I/O-Fehler,
+//!   Grenze überschritten) macht **alle** Schritte Unverifiable, auch
+//!   gescheiterte. **Nicht** verglichen werden nur das oberste `target/` und
+//!   [`VerifyConfig::service_dirs`]. Eine Prüfung, die woanders schreibt
+//!   (verschachteltes `target/`, `__pycache__`, `Cargo.lock`, ein
+//!   aufgefrischter `.git/index`), ist damit absichtlich Unverifiable.
 //!
 //! # Evidenz
 //! Ein ausgeführter Befehl ergibt ein [`EvidenceRef`], dessen Art aus dem
@@ -80,12 +89,18 @@
 //! Artefakt-Prüfungen lesen blockierend vom Dateisystem (begrenzt durch
 //! [`VerifyConfig::max_artifact_bytes`]).
 //!
+//! Der Workspace-Vergleich liest den ganzen Workspace zweimal, begrenzt durch
+//! [`VerifyConfig::max_snapshot_entries`] und
+//! [`VerifyConfig::max_snapshot_bytes`]; unter Tokio läuft er im
+//! Blocking-Pool. Die Sperre bleibt bis nach dem zweiten Lesen gehalten.
+//!
 //! # Fehler
 //! Keine `Result`-Rückgabe: jeder Fehlschlag ist ein Ergebnis
 //! ([`VerifyOutcome::Failed`] oder [`VerifyOutcome::Unverifiable`]) — ein
 //! Verifikationslauf kann nicht „abstürzen" und dabei still als bestanden
 //! gelten.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -116,6 +131,18 @@ pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Abstand zwischen zwei `try_lock`-Versuchen beim Warten auf die Sperre.
 pub const DEFAULT_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Standard: so viele Einträge darf der Workspace-Vergleich höchstens umfassen.
+pub const DEFAULT_MAX_SNAPSHOT_ENTRIES: usize = 400_000;
+/// Standard: so viele Bytes liest der Workspace-Vergleich je Erfassung höchstens.
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Build-Ausgabe direkt unter der Workspace-Wurzel; wird nicht verglichen.
+const BUILD_OUTPUT_DIR: &str = "target";
+/// Stückgröße beim Hashen von Dateien für den Workspace-Vergleich.
+const HASH_CHUNK_BYTES: usize = 1024 * 1024;
+/// So viele geänderte Pfade nennt ein Grund höchstens.
+const MAX_REPORTED_CHANGES: usize = 3;
+/// So viele Zeichen eines Pfads nennt ein Grund höchstens.
+const MAX_REPORTED_PATH_CHARS: usize = 80;
 /// Verzeichnis unter der Workspace-Wurzel, das die Lock-Datei hält.
 const LOCK_DIR_NAME: &str = ".harw";
 /// Name der Advisory-Lock-Datei im [`LOCK_DIR_NAME`]-Verzeichnis.
@@ -295,6 +322,9 @@ impl VerifyRunner for NoSandboxRunner {
 /// [`SandboxReport`] des Coordinators. Ein Executor ohne Sandbox-Backend
 /// (`LinuxSandboxBackend::None`) lässt den Job-Körper gar nicht erst
 /// laufen; das erscheint hier als [`RunnerError::NoSandbox`].
+///
+/// Das Profil darf in den Workspace schreiben; ob ein Befehl das außerhalb der
+/// Build-Ausgabe tat, erkennt der [`VerificationExecutor`].
 ///
 /// # Grenzen
 /// Der Coordinator behält Anfang und Ende jedes Stroms
@@ -490,6 +520,16 @@ pub struct VerifyConfig {
     /// Wie lange auf die Workspace-Sperre gewartet wird, bevor
     /// [`VerificationExecutor::run`] [`VerifyRunOutcome::Busy`] liefert.
     pub lock_timeout: Duration,
+    /// Höchstzahl der Einträge im Workspace-Vergleich; darüber ist der Lauf
+    /// Unverifiable.
+    pub max_snapshot_entries: usize,
+    /// Höchstzahl der gelesenen Bytes je Erfassung des Workspace; darüber ist
+    /// der Lauf Unverifiable.
+    pub max_snapshot_bytes: u64,
+    /// Verzeichnisse relativ zur Wurzel, in die der Dienst selbst während
+    /// eines Laufs schreibt (z. B. seine Job-Datensätze). Sie werden wie
+    /// `target/` **nicht** verglichen; leere Pfade bleiben wirkungslos.
+    pub service_dirs: Vec<PathBuf>,
 }
 
 impl VerifyConfig {
@@ -504,6 +544,9 @@ impl VerifyConfig {
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             stop: StopPolicy::RunAll,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            max_snapshot_entries: DEFAULT_MAX_SNAPSHOT_ENTRIES,
+            max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            service_dirs: Vec::new(),
         }
     }
 
@@ -539,6 +582,21 @@ impl VerifyConfig {
     #[must_use]
     pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
         self.lock_timeout = timeout;
+        self
+    }
+
+    /// Setzt die Grenzen des Workspace-Vergleichs (Einträge, gelesene Bytes).
+    #[must_use]
+    pub fn with_snapshot_limits(mut self, entries: usize, bytes: u64) -> Self {
+        self.max_snapshot_entries = entries;
+        self.max_snapshot_bytes = bytes;
+        self
+    }
+
+    /// Setzt die nicht verglichenen Verzeichnisse des Dienstes.
+    #[must_use]
+    pub fn with_service_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.service_dirs = dirs;
         self
     }
 }
@@ -862,6 +920,248 @@ async fn acquire_workspace_lock(
 }
 
 // ---------------------------------------------------------------------------
+// Workspace-Vergleich — eine Prüfung darf nicht ändern, was sie prüft
+// ---------------------------------------------------------------------------
+
+/// Inhalt eines Eintrags im [`WorkspaceState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryContent {
+    /// Verzeichnis; seine Einträge stehen selbst im Zustand.
+    Directory,
+    /// Reguläre Datei.
+    File {
+        /// Digest über die Digests der Stücke (siehe [`hash_file`]).
+        digest: ContentDigest,
+    },
+    /// Symlink; nie verfolgt.
+    Symlink {
+        /// Das Ziel, wie es im Link steht.
+        target: PathBuf,
+    },
+    /// FIFO, Socket, Gerät; die Art steckt in [`EntryState::mode`].
+    Special,
+}
+
+/// Vergleichbarer Zustand eines Eintrags. Bewusst ohne Zeiten, Inode und
+/// Größe: eine Zeit lässt sich zurücksetzen, der Rest folgt aus dem Inhalt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryState {
+    mode: u32,
+    content: EntryContent,
+}
+
+/// Zustand des Workspace, Pfade relativ zur Wurzel (die Wurzel selbst steht
+/// unter dem leeren Pfad).
+type WorkspaceState = BTreeMap<PathBuf, EntryState>;
+
+/// Erfasst den Workspace ohne Build-Ausgabe und Dienstverzeichnisse.
+///
+/// # Description
+/// Folgt keinem Symlink. Ausgenommen sind nur das oberste
+/// [`BUILD_OUTPUT_DIR`] und [`VerifyConfig::service_dirs`], und auch die nur
+/// als echte Verzeichnisse: ein Symlink oder eine Datei an ihrer Stelle wird
+/// verglichen.
+///
+/// # Errors
+/// Jeder I/O-Fehler und jede überschrittene Grenze; nichts wird still
+/// übersprungen, sonst gälte ein ungeprüfter Eintrag als unverändert.
+fn capture_workspace(config: &VerifyConfig) -> Result<WorkspaceState, String> {
+    let root = config
+        .workspace_root
+        .canonicalize()
+        .map_err(|error| capture_error(Path::new(""), &error))?;
+    let metadata =
+        fs::symlink_metadata(&root).map_err(|error| capture_error(Path::new(""), &error))?;
+    let mut state = WorkspaceState::new();
+    let mut bytes_read = 0_u64;
+    record_entry(
+        &mut state,
+        config,
+        PathBuf::new(),
+        EntryState {
+            mode: entry_mode(&metadata),
+            content: EntryContent::Directory,
+        },
+    )?;
+    let mut pending = vec![PathBuf::new()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(root.join(&directory))
+            .map_err(|error| capture_error(&directory, &error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| capture_error(&directory, &error))?;
+            let relative = directory.join(entry.file_name());
+            let absolute = root.join(&relative);
+            let metadata = fs::symlink_metadata(&absolute)
+                .map_err(|error| capture_error(&relative, &error))?;
+            let file_type = metadata.file_type();
+            let content = if file_type.is_dir() {
+                if is_uncompared_dir(config, &relative) {
+                    continue;
+                }
+                pending.push(relative.clone());
+                EntryContent::Directory
+            } else if file_type.is_symlink() {
+                EntryContent::Symlink {
+                    target: fs::read_link(&absolute)
+                        .map_err(|error| capture_error(&relative, &error))?,
+                }
+            } else if file_type.is_file() {
+                EntryContent::File {
+                    digest: hash_file(config, &absolute, &relative, &mut bytes_read)?,
+                }
+            } else {
+                EntryContent::Special
+            };
+            let entry_state = EntryState {
+                mode: entry_mode(&metadata),
+                content,
+            };
+            record_entry(&mut state, config, relative, entry_state)?;
+        }
+    }
+    Ok(state)
+}
+
+/// Trägt einen Eintrag ein, solange [`VerifyConfig::max_snapshot_entries`]
+/// nicht erreicht ist.
+fn record_entry(
+    state: &mut WorkspaceState,
+    config: &VerifyConfig,
+    relative: PathBuf,
+    entry: EntryState,
+) -> Result<(), String> {
+    if state.len() >= config.max_snapshot_entries {
+        return Err(format!(
+            "more than {} entries (snapshot entry limit)",
+            config.max_snapshot_entries
+        ));
+    }
+    state.insert(relative, entry);
+    Ok(())
+}
+
+/// Ob das echte Verzeichnis `relative` vom Vergleich ausgenommen ist. Die
+/// Wurzel (leerer Pfad) ist es nie.
+fn is_uncompared_dir(config: &VerifyConfig, relative: &Path) -> bool {
+    !relative.as_os_str().is_empty()
+        && (relative == Path::new(BUILD_OUTPUT_DIR)
+            || config.service_dirs.iter().any(|dir| dir == relative))
+}
+
+/// Dateityp und Rechte eines Eintrags.
+#[cfg(unix)]
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::mode(metadata)
+}
+
+/// Rechte eines Eintrags, soweit die Plattform sie portabel zeigt.
+#[cfg(not(unix))]
+fn entry_mode(metadata: &fs::Metadata) -> u32 {
+    u32::from(metadata.permissions().readonly())
+}
+
+/// Digest einer Datei in Stücken von [`HASH_CHUNK_BYTES`]: der Digest über
+/// die aneinandergereihten Stück-Digests, damit der Speicher begrenzt bleibt.
+/// `bytes_read` zählt über alle Dateien einer Erfassung.
+fn hash_file(
+    config: &VerifyConfig,
+    absolute: &Path,
+    relative: &Path,
+    bytes_read: &mut u64,
+) -> Result<ContentDigest, String> {
+    let mut file = File::open(absolute).map_err(|error| capture_error(relative, &error))?;
+    let mut chunk = Vec::new();
+    let mut digests = Vec::new();
+    loop {
+        chunk.clear();
+        let read = Read::by_ref(&mut file)
+            .take(HASH_CHUNK_BYTES as u64)
+            .read_to_end(&mut chunk)
+            .map_err(|error| capture_error(relative, &error))?;
+        if read == 0 {
+            return Ok(ContentDigest::of(&digests));
+        }
+        *bytes_read = bytes_read.saturating_add(read as u64);
+        if *bytes_read > config.max_snapshot_bytes {
+            return Err(format!(
+                "more than {} bytes (snapshot byte limit)",
+                config.max_snapshot_bytes
+            ));
+        }
+        digests.extend_from_slice(ContentDigest::of(&chunk).as_bytes());
+    }
+}
+
+/// Hinzugekommene, entfernte und veränderte Einträge, nach Pfad sortiert.
+fn changed_paths(before: &WorkspaceState, after: &WorkspaceState) -> Vec<PathBuf> {
+    let paths: BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
+
+/// Ein Pfad für einen Grund: gekürzt und maskiert, denn den Namen wählt der
+/// ausgeführte Befehl, und der Grund erreicht Menschen und dauerhaften Zustand.
+fn reported_path(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return ".".to_owned();
+    }
+    let short: String = path
+        .to_string_lossy()
+        .chars()
+        .take(MAX_REPORTED_PATH_CHARS)
+        .collect();
+    short.escape_debug().to_string()
+}
+
+/// Fehlertext der Erfassung mit relativem Pfad.
+fn capture_error(relative: &Path, error: &io::Error) -> String {
+    format!("'{}': {error}", reported_path(relative))
+}
+
+/// Verwirft jedes Ergebnis eines Laufs mit `reason`; Spuren und Zählung
+/// bleiben.
+///
+/// # Description
+/// Auch [`VerifyOutcome::Failed`] wird Unverifiable: ein Fehlschlag löste
+/// sonst eine weitere Runde aus, deren Verifikation die veränderte Datei als
+/// Ausgangszustand nähme und bestehen könnte. Der frühere Grund steht hinten,
+/// weil Aufrufer Gründe am Ende kürzen.
+fn discard_outcomes(mut run: VerifyRun, reason: &str) -> VerifyRun {
+    for report in &mut run.steps {
+        let earlier = match &report.outcome {
+            VerifyOutcome::Passed { .. } => None,
+            VerifyOutcome::Failed { failure, .. } => Some(failure.to_string()),
+            VerifyOutcome::Unverifiable { reason } => Some(reason.clone()),
+        };
+        report.outcome = VerifyOutcome::unverifiable(match earlier {
+            Some(earlier) => format!("{reason}; before: {earlier}"),
+            None => reason.to_owned(),
+        });
+    }
+    run
+}
+
+/// Ein Lauf, in dem kein Schritt startete: jeder ist Unverifiable mit `reason`.
+fn unstarted_run(steps: &[VerificationStep], reason: &str) -> VerifyRun {
+    VerifyRun {
+        steps: steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| StepReport {
+                index,
+                step: step.clone(),
+                outcome: VerifyOutcome::unverifiable(reason),
+                trace: None,
+            })
+            .collect(),
+        skipped: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Executor
 // ---------------------------------------------------------------------------
 
@@ -931,6 +1231,12 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
     /// Aufruf [`VerifyRunOutcome::Busy`] — kein Schritt lief, keine Evidenz
     /// entstand. Die Sperre wird über die gesamte Befehlsliste gehalten und
     /// vor der Rückgabe wieder freigegeben.
+    ///
+    /// Enthält `steps` einen Befehl, wird der Workspace unter der Sperre davor
+    /// und danach verglichen (siehe Moduldoku, „Fail closed"). Ist er vorher
+    /// nicht erfassbar, läuft kein Befehl; hat er sich außerhalb von `target/`
+    /// und [`VerifyConfig::service_dirs`] geändert, ist jeder Schritt
+    /// Unverifiable.
     pub async fn run(&self, steps: &[VerificationStep], now: OffsetDateTime) -> VerifyRunOutcome {
         let lock_path = self
             .config
@@ -950,28 +1256,86 @@ impl<R: VerifyRunner> VerificationExecutor<R> {
                 // Sperre nicht einmal versuchbar (z. B. keine Schreibrechte
                 // unter der Workspace-Wurzel): fail closed wie jeder andere
                 // Runner-Fehler, nie stillschweigend unsandboxed weiterlaufen.
-                let reports = steps
-                    .iter()
-                    .enumerate()
-                    .map(|(index, step)| StepReport {
-                        index,
-                        step: step.clone(),
-                        outcome: VerifyOutcome::unverifiable(format!(
-                            "workspace lock '{}' unusable: {error}",
-                            lock_path.display()
-                        )),
-                        trace: None,
-                    })
-                    .collect();
-                return VerifyRunOutcome::Completed(VerifyRun {
-                    steps: reports,
-                    skipped: 0,
-                });
+                return VerifyRunOutcome::Completed(unstarted_run(
+                    steps,
+                    &format!("workspace lock '{}' unusable: {error}", lock_path.display()),
+                ));
+            }
+        };
+        let run = self.run_compared(steps, now).await;
+        drop(guard);
+        VerifyRunOutcome::Completed(run)
+    }
+
+    /// [`Self::run_locked`] zwischen zwei Erfassungen des Workspace.
+    ///
+    /// # Description
+    /// Ein Vergleich deckt die ganze Liste ab: ein späterer Befehl kann einen
+    /// früheren Nachweis entwerten oder das Artefakt erst anlegen, das ein
+    /// `Artifact`-Schritt dann findet. Nachher wird immer erfasst, auch nach
+    /// einem Runner-Fehler, denn der Prozess kann trotzdem gelaufen sein.
+    async fn run_compared(&self, steps: &[VerificationStep], now: OffsetDateTime) -> VerifyRun {
+        if !steps
+            .iter()
+            .any(|step| matches!(step, VerificationStep::Command { .. }))
+        {
+            return self.run_locked(steps, now).await;
+        }
+        let before = match self.capture().await {
+            Ok(before) => before,
+            Err(error) => {
+                return unstarted_run(
+                    steps,
+                    &format!("workspace state before verification not comparable: {error}"),
+                );
             }
         };
         let run = self.run_locked(steps, now).await;
-        drop(guard);
-        VerifyRunOutcome::Completed(run)
+        let after = match self.capture().await {
+            Ok(after) => after,
+            Err(error) => {
+                return discard_outcomes(
+                    run,
+                    &format!(
+                        "workspace state after verification not comparable: {error}; \
+                         result discarded"
+                    ),
+                );
+            }
+        };
+        let changed = changed_paths(&before, &after);
+        if changed.is_empty() {
+            return run;
+        }
+        let paths = changed
+            .iter()
+            .take(MAX_REPORTED_CHANGES)
+            .map(|path| reported_path(path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        discard_outcomes(
+            run,
+            &format!(
+                "verification changed the workspace outside the build output \
+                 ({} entries: {paths}); result discarded",
+                changed.len()
+            ),
+        )
+    }
+
+    /// Erfasst den Workspace, unter Tokio im Blocking-Pool, sonst direkt
+    /// (dieses Modul verspricht keine bestimmte Async-Laufzeit).
+    async fn capture(&self) -> Result<WorkspaceState, String> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let config = self.config.clone();
+                handle
+                    .spawn_blocking(move || capture_workspace(&config))
+                    .await
+                    .unwrap_or_else(|_| Err("snapshot task did not finish".to_owned()))
+            }
+            Err(_) => capture_workspace(&self.config),
+        }
     }
 
     /// Der eigentliche sequentielle Lauf über `steps`, unter der bereits
@@ -1424,6 +1788,7 @@ fn read_capped(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use harw_job_runtime::EnforcementState;
 
@@ -2109,5 +2474,324 @@ mod tests {
         let second = run_completed(&exec, &[command("cargo test", 0)])?;
         assert_eq!(second.verdict(), RunVerdict::Passed);
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Workspace-Vergleich
+    // -----------------------------------------------------------------------
+
+    /// Runner, der wie ein Prüfbefehl in den Workspace schreibt und dann mit
+    /// `code` endet. `edit` bekommt die Nummer des Aufrufs (ab 0).
+    struct EditingRunner<F> {
+        edit: F,
+        code: i32,
+        calls: AtomicUsize,
+    }
+
+    fn editing<F>(code: i32, edit: F) -> EditingRunner<F>
+    where
+        F: Fn(usize) -> io::Result<()> + Sync,
+    {
+        EditingRunner {
+            edit,
+            code,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    impl<F> VerifyRunner for EditingRunner<F>
+    where
+        F: Fn(usize) -> io::Result<()> + Sync,
+    {
+        async fn run(&self, _request: &CommandRequest) -> Result<CommandRun, RunnerError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.edit)(call).map_err(|error| RunnerError::Backend {
+                reason: format!("fake edit: {error}"),
+            })?;
+            Ok(ran(self.code, b""))
+        }
+    }
+
+    /// Workspace mit `src/lib.rs`.
+    fn source_workspace() -> TestResult<tempfile::TempDir> {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        fs::create_dir(dir.path().join("src")).map_err(ctx("mkdir src"))?;
+        fs::write(dir.path().join("src/lib.rs"), b"fn a() {}").map_err(ctx("write lib"))?;
+        Ok(dir)
+    }
+
+    /// Prüft, dass kein Schritt etwas belegt, und liefert die Gründe.
+    fn discarded_reasons(run: &VerifyRun) -> TestResult<Vec<String>> {
+        assert_eq!(run.verdict(), RunVerdict::Unverifiable, "{run:?}");
+        assert!(run.passing_evidence().is_empty());
+        run.steps
+            .iter()
+            .map(|report| match &report.outcome {
+                VerifyOutcome::Unverifiable { reason } => Ok(reason.clone()),
+                other => Err(TestError::Unexpected(format!("{other:?}"))),
+            })
+            .collect()
+    }
+
+    /// Ein Befehl mit Exit 0, der `edit` ausführt, muss verworfen werden und
+    /// `path` nennen.
+    fn assert_edit_is_rejected<F>(root: &Path, path: &str, edit: F) -> TestResult
+    where
+        F: Fn(usize) -> io::Result<()> + Sync,
+    {
+        let exec = executor(editing(0, edit), root);
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        let reasons = discarded_reasons(&run)?;
+        assert!(
+            reasons.iter().all(|reason| {
+                reason.starts_with("verification changed the workspace") && reason.contains(path)
+            }),
+            "{path}: {reasons:?}"
+        );
+        assert!(run.steps.iter().all(|report| report.trace.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn same_length_edit_with_restored_time_is_rejected() -> TestResult {
+        let dir = source_workspace()?;
+        let file = dir.path().join("src/lib.rs");
+        let before = fs::metadata(&file).map_err(ctx("metadata before"))?;
+        let time = before.modified().map_err(ctx("mtime before"))?;
+        let target = file.clone();
+        let exec = executor(
+            editing(0, move |_| {
+                fs::write(&target, b"fn b() {}")?;
+                OpenOptions::new()
+                    .write(true)
+                    .open(&target)?
+                    .set_modified(time)
+            }),
+            dir.path(),
+        );
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+
+        // Länge und Zeit verraten die Änderung nicht.
+        let after = fs::metadata(&file).map_err(ctx("metadata after"))?;
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().map_err(ctx("mtime after"))?, time);
+        assert_eq!(fs::read(&file).map_err(ctx("read"))?, b"fn b() {}");
+
+        let reasons = discarded_reasons(&run)?;
+        assert!(reasons[0].contains("src/lib.rs"), "{reasons:?}");
+        assert!(run.steps[0].trace.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_and_link_type_changes_are_rejected() -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = source_workspace()?;
+        let file = dir.path().join("src/lib.rs");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).map_err(ctx("chmod"))?;
+        let target = file.clone();
+        assert_edit_is_rejected(dir.path(), "src/lib.rs", move |_| {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
+        })?;
+
+        // Gleicher Inhalt, aber nun hinter einem Symlink.
+        let outside = tempfile::tempdir().map_err(ctx("tempdir outside"))?;
+        let copy = outside.path().join("lib.rs");
+        fs::copy(&file, &copy).map_err(ctx("copy"))?;
+        assert_edit_is_rejected(dir.path(), "src/lib.rs", move |_| {
+            fs::remove_file(&file)?;
+            symlink(&copy, &file)
+        })
+    }
+
+    #[test]
+    fn added_and_removed_entries_are_rejected() -> TestResult {
+        let dir = source_workspace()?;
+        let root = dir.path().to_path_buf();
+        assert_edit_is_rejected(dir.path(), "src/new.rs", {
+            let root = root.clone();
+            move |_| fs::write(root.join("src/new.rs"), b"")
+        })?;
+        assert_edit_is_rejected(dir.path(), "src/lib.rs", {
+            let root = root.clone();
+            move |_| fs::remove_file(root.join("src/lib.rs"))
+        })?;
+        assert_edit_is_rejected(dir.path(), "empty", move |_| {
+            fs::create_dir(root.join("empty"))
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_top_level_build_output_may_change() -> TestResult {
+        let dir = source_workspace()?;
+        let root = dir.path().to_path_buf();
+        let exec = executor(
+            editing(0, {
+                let root = root.clone();
+                move |_| {
+                    fs::create_dir_all(root.join("target/debug"))?;
+                    fs::write(root.join("target/debug/x"), b"bin")
+                }
+            }),
+            dir.path(),
+        );
+        let run = run_completed(&exec, &[command("cargo build", 0)])?;
+        assert_eq!(run.verdict(), RunVerdict::Passed, "{run:?}");
+
+        assert_edit_is_rejected(dir.path(), "src/target", move |_| {
+            fs::create_dir(root.join("src/target"))
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_output_behind_a_symlink_is_rejected() -> TestResult {
+        let dir = source_workspace()?;
+        let outside = tempfile::tempdir().map_err(ctx("tempdir outside"))?;
+        let (link, elsewhere) = (dir.path().join("target"), outside.path().to_path_buf());
+        assert_edit_is_rejected(dir.path(), "target", move |_| {
+            std::os::unix::fs::symlink(&elsewhere, &link)
+        })
+    }
+
+    #[test]
+    fn a_later_edit_discards_earlier_passes_and_artifacts() -> TestResult {
+        let dir = source_workspace()?;
+        let file = dir.path().join("src/lib.rs");
+        let exec = executor(
+            editing(0, move |call| {
+                if call == 1 {
+                    fs::write(&file, b"fn c() {}")?;
+                }
+                Ok(())
+            }),
+            dir.path(),
+        );
+        let steps = [command("cargo test", 0), command("cargo clippy", 0)];
+        let run = run_completed(&exec, &steps)?;
+        assert_eq!(discarded_reasons(&run)?.len(), 2);
+
+        // Ein Artefakt, das erst die Prüfung selbst anlegt, belegt nichts.
+        let report = dir.path().join("report.txt");
+        let exec = executor(editing(0, move |_| fs::write(&report, b"ok")), dir.path());
+        let steps = [
+            command("make report", 0),
+            VerificationStep::Artifact {
+                path: "report.txt".to_owned(),
+            },
+        ];
+        let run = run_completed(&exec, &steps)?;
+        assert_eq!(discarded_reasons(&run)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failure_that_edits_is_unverifiable_and_a_clean_one_stays_failed() -> TestResult {
+        let dir = source_workspace()?;
+        let exec = executor(editing(1, |_| Ok(())), dir.path());
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        assert_eq!(run.verdict(), RunVerdict::Failed);
+
+        let file = dir.path().join("src/lib.rs");
+        let exec = executor(
+            editing(1, move |_| fs::write(&file, b"fn d() {}")),
+            dir.path(),
+        );
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        let reasons = discarded_reasons(&run)?;
+        assert!(
+            reasons[0].ends_with("; before: exit code 1, expected 0"),
+            "{reasons:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exceeded_snapshot_limits_never_pass() -> TestResult {
+        // Schon vorher zu groß: kein Befehl startet.
+        for (entries, bytes, limit) in [
+            (2, u64::MAX, "snapshot entry limit"),
+            (usize::MAX, 4, "snapshot byte limit"),
+        ] {
+            let dir = source_workspace()?;
+            let config =
+                VerifyConfig::new(dir.path(), "verifier").with_snapshot_limits(entries, bytes);
+            let exec = VerificationExecutor::new(editing(0, |_| Ok(())), config);
+            let run = run_completed(&exec, &[command("cargo test", 0)])?;
+            let reasons = discarded_reasons(&run)?;
+            assert!(
+                reasons[0].starts_with("workspace state before verification not comparable")
+                    && reasons[0].contains(limit),
+                "{reasons:?}"
+            );
+            assert!(run.steps[0].trace.is_none());
+            assert_eq!(exec.runner().calls.load(Ordering::SeqCst), 0);
+        }
+
+        // Erst danach zu groß: Wurzel, src, src/lib.rs, .harw und
+        // .harw/verify.lock füllen die Grenze genau aus.
+        let dir = source_workspace()?;
+        let added = dir.path().join("src/new.rs");
+        let config = VerifyConfig::new(dir.path(), "verifier").with_snapshot_limits(5, u64::MAX);
+        let exec = VerificationExecutor::new(editing(0, move |_| fs::write(&added, b"")), config);
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        assert_eq!(exec.runner().calls.load(Ordering::SeqCst), 1);
+        let reasons = discarded_reasons(&run)?;
+        assert!(
+            reasons[0].starts_with("workspace state after verification not comparable"),
+            "{reasons:?}"
+        );
+        assert!(run.steps[0].trace.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_configured_service_dirs_may_change() -> TestResult {
+        let dir = source_workspace()?;
+        let records = dir.path().join("state/jobs");
+        fs::create_dir_all(&records).map_err(ctx("mkdir records"))?;
+        let write = move |call: usize| fs::write(records.join("record.json"), format!("{call}"));
+
+        let config = VerifyConfig::new(dir.path(), "verifier")
+            .with_service_dirs(vec![PathBuf::from("state/jobs")]);
+        let exec = VerificationExecutor::new(editing(0, write.clone()), config);
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        assert_eq!(run.verdict(), RunVerdict::Passed, "{run:?}");
+
+        fs::remove_file(dir.path().join("state/jobs/record.json")).map_err(ctx("rm record"))?;
+        // Ein leerer Pfad nimmt nie die Wurzel aus.
+        let config =
+            VerifyConfig::new(dir.path(), "verifier").with_service_dirs(vec![PathBuf::new()]);
+        let exec = VerificationExecutor::new(editing(0, write.clone()), config);
+        let run = run_completed(&exec, &[command("cargo test", 0)])?;
+        discarded_reasons(&run)?;
+
+        fs::remove_file(dir.path().join("state/jobs/record.json")).map_err(ctx("rm record"))?;
+        assert_edit_is_rejected(dir.path(), "state/jobs/record.json", write)
+    }
+
+    #[test]
+    fn a_change_in_the_second_chunk_is_detected() -> TestResult {
+        let dir = source_workspace()?;
+        let file = dir.path().join("big.bin");
+        let mut bytes = vec![7_u8; HASH_CHUNK_BYTES + 16];
+        fs::write(&file, &bytes).map_err(ctx("write big"))?;
+        if let Some(last) = bytes.last_mut() {
+            *last = 8;
+        }
+        assert_edit_is_rejected(dir.path(), "big.bin", move |_| fs::write(&file, &bytes))
+    }
+
+    #[test]
+    fn reported_paths_are_short_and_escaped() {
+        assert_eq!(reported_path(Path::new("a\nb")), "a\\nb");
+        let long = "x".repeat(MAX_REPORTED_PATH_CHARS + 20);
+        assert_eq!(
+            reported_path(Path::new(&long)).chars().count(),
+            MAX_REPORTED_PATH_CHARS
+        );
     }
 }

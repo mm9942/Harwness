@@ -728,13 +728,20 @@ impl ConfiguredOwnerReporter {
                         result.is_ok() && cadence::active(&listener, &stop)
                     };
                     if !check().await {
-                        return false;
+                        return None;
                     }
-                    // Recheck the live assignment after authenticated dial, before POST.
-                    client
-                        .publish_owner_report_once(&assignment.fence, check)
-                        .await
-                        .is_ok()
+                    // Recheck the live assignment after authenticated dial, before
+                    // POST. The publisher answers `Denied` as well when this
+                    // recheck refuses, so remember that it was local.
+                    let refused_locally = AtomicBool::new(false);
+                    let published = client
+                        .publish_owner_report_once(&assignment.fence, || async {
+                            let allowed = check().await;
+                            refused_locally.store(!allowed, Ordering::Release);
+                            allowed
+                        })
+                        .await;
+                    (!refused_locally.load(Ordering::Acquire)).then_some(published)
                 }
             },
         )

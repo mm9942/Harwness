@@ -168,7 +168,7 @@ fn plain_request() -> ModelRequest {
     }
 }
 
-fn tool(name: &str) -> ToolSpec {
+pub(crate) fn tool(name: &str) -> ToolSpec {
     let mut properties = BTreeMap::new();
     properties.insert(
         "path".to_owned(),

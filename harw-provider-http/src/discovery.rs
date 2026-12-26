@@ -46,7 +46,8 @@ const ANTHROPIC_MODELS_MAX_PAGES: usize = 20;
 /// # Description
 /// Preisangaben und Tool-Unterstützung sind optional, da nur OpenRouter-
 /// kompatible Antworten (`pricing`, `supported_parameters`) sie liefern;
-/// reine OpenAI-/Anthropic-Antworten liefern nur `id`.
+/// reine OpenAI-Antworten liefern nur `id`, Anthropic zusätzlich die
+/// Ausgabegrenze.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredModel {
     /// Modell-ID, wie vom Provider gemeldet (z. B. `"gpt-4o"`,
@@ -54,6 +55,9 @@ pub struct DiscoveredModel {
     pub id: String,
     /// Kontextfenster in Token, sofern gemeldet.
     pub context_length: Option<u64>,
+    /// Höchste Ausgabe je Anfrage in Token, einschließlich Thinking; `None`,
+    /// wenn der Provider keine nennt.
+    pub max_output_tokens: Option<u64>,
     /// Eingabepreis in USD je Million Token, sofern gemeldet (aus
     /// `pricing.prompt`, einem Preis pro Token, hochgerechnet ×1_000_000).
     pub input_price_per_mtok: Option<f64>,
@@ -534,7 +538,7 @@ async fn list_anthropic_models_paginated(
 
         let body = read_catalog(response).await?;
 
-        let page_models = parse_models_response(&body);
+        let page_models = parse_anthropic_models_response(&body);
         let page_had_entries = !page_models.is_empty();
         all_models.extend(page_models);
 
@@ -569,8 +573,8 @@ async fn read_catalog(response: reqwest::Response) -> Result<Value, DiscoveryErr
 ///
 /// # Arguments
 /// - `body` (`&Value`): die vollständige JSON-Antwort einer Seite.
-/// - `page_had_entries`: `true`, wenn [`parse_models_response`] für diese
-///   Seite mindestens ein Modell geliefert hat.
+/// - `page_had_entries`: `true`, wenn [`parse_anthropic_models_response`] für
+///   diese Seite mindestens ein Modell geliefert hat.
 fn next_anthropic_page_cursor(body: &Value, page_had_entries: bool) -> Option<String> {
     let has_more = body
         .get("has_more")
@@ -619,6 +623,7 @@ fn parse_account_models_response(
             Some(DiscoveredModel {
                 id: id.into(),
                 context_length: entry.get("context_window").and_then(Value::as_u64),
+                max_output_tokens: None,
                 input_price_per_mtok: None,
                 output_price_per_mtok: None,
                 supports_tools: None,
@@ -639,18 +644,40 @@ fn classify_transport_detail(error: &reqwest::Error) -> String {
     }
 }
 
-/// Parst eine `{"data": [...]}`-Modellliste (OpenAI-/OpenRouter-/Anthropic-
-/// Schema) in [`DiscoveredModel`]-Einträge.
+/// Einträge einer Modellliste im Format `{"data": [...]}`.
+fn model_entries(body: &Value) -> impl Iterator<Item = &Value> {
+    body.get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Parst eine Seite der Anthropic Models API. Nur dort ist `max_tokens` als
+/// Ausgabegrenze definiert; `null`, `0` und unplausible Werte gelten als
+/// „nicht gemeldet“.
+/// Siehe <https://platform.claude.com/docs/en/api/models/list>.
+fn parse_anthropic_models_response(body: &Value) -> Vec<DiscoveredModel> {
+    model_entries(body)
+        .filter_map(|entry| {
+            let mut model = parse_one_model(entry)?;
+            model.max_output_tokens = entry
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .filter(|limit| (1..=u64::from(u32::MAX)).contains(limit));
+            Some(model)
+        })
+        .collect()
+}
+
+/// Parst eine `{"data": [...]}`-Modellliste (OpenAI-/OpenRouter-Schema) in
+/// [`DiscoveredModel`]-Einträge.
 ///
 /// # Description
 /// Reine, netzwerkfreie Hilfsfunktion für Tests und [`list_models`]. Einträge
 /// ohne lesbares `id`-Feld werden übersprungen; alle anderen Felder sind
 /// best-effort (`None`, wenn abwesend oder vom falschen Typ).
 fn parse_models_response(body: &Value) -> Vec<DiscoveredModel> {
-    body.get("data")
-        .and_then(Value::as_array)
-        .map(|entries| entries.iter().filter_map(parse_one_model).collect())
-        .unwrap_or_default()
+    model_entries(body).filter_map(parse_one_model).collect()
 }
 
 /// Parst ein einzelnes Modell-Objekt aus einer `/models`-Antwort.
@@ -695,6 +722,7 @@ fn parse_one_model(entry: &Value) -> Option<DiscoveredModel> {
     Some(DiscoveredModel {
         id,
         context_length,
+        max_output_tokens: None,
         input_price_per_mtok,
         output_price_per_mtok,
         supports_tools,
@@ -758,12 +786,30 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_models_response_anthropic_shape_yields_bare_ids() {
-        let body = json!({"data": [{"id": "claude-sonnet-4-6", "type": "model"}]});
-        let models = parse_models_response(&body);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "claude-sonnet-4-6");
+    fn test_parse_anthropic_models_response_reads_only_plausible_output_limits() {
+        let body = json!({"data": [
+            {"id": "claude-mythos-5-2", "type": "model", "max_input_tokens": 1_000_000, "max_tokens": 128_000},
+            {"id": "claude-sonnet-4-6", "type": "model"},
+            {"id": "null", "max_tokens": null},
+            {"id": "zero", "max_tokens": 0},
+            {"id": "huge", "max_tokens": u64::MAX},
+        ]});
+        let models = parse_anthropic_models_response(&body);
+        assert_eq!(models.len(), 5);
+        assert_eq!(models[0].id, "claude-mythos-5-2");
+        assert_eq!(models[0].max_output_tokens, Some(128_000));
         assert_eq!(models[0].supports_tools, None);
+        for model in &models[1..] {
+            assert_eq!(model.max_output_tokens, None, "{}", model.id);
+        }
+        // Ein von Hand verkleinertes Kontextfenster soll einen Scan überleben.
+        assert!(models.iter().all(|model| model.context_length.is_none()));
+        // In OpenAI-artigen Listen hat `max_tokens` keine feste Bedeutung.
+        assert!(
+            parse_models_response(&body)
+                .iter()
+                .all(|model| model.max_output_tokens.is_none())
+        );
     }
 
     /// Runde 7, Teil L3: vLLM meldet `max_model_len`, LM Studio

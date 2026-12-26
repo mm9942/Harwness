@@ -157,9 +157,25 @@ pub enum SecretsError {
     /// format, so no mutation may continue it. `reason` is a fixed text: it
     /// never names secrets, ids, hashes, counts or paths.
     #[msg(
-        "audit history of the secret store is unusable: {reason}; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored"
+        "audit history of the secret store is unusable: {reason}; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored or the owner starts a new history"
     )]
     AuditHistoryUnusable { reason: &'static str },
+
+    /// A repair of the audit history was asked for although the history is
+    /// usable. Nothing was changed.
+    #[msg("the audit history of the secret store is intact; nothing was repaired")]
+    AuditHistoryIntact,
+
+    /// The confirmation code of a repair does not belong to the damaged files
+    /// as they are now. Nothing was changed.
+    #[msg("the confirmation does not match the damaged audit history; run the preview again")]
+    AuditHistoryChanged,
+
+    /// The damaged audit history cannot be repaired in this state. `audit.log`
+    /// and `checkpoints.log` are unchanged. `reason` is a fixed text, as for
+    /// [`Self::AuditHistoryUnusable`].
+    #[msg("the audit history of the secret store cannot be repaired: {reason}")]
+    AuditHistoryNotRepairable { reason: &'static str },
 
     /// Another handle or process held the store lock for the whole waiting
     /// time. Nothing was changed.
@@ -386,9 +402,32 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "audit history of the secret store is unusable: audit.log is damaged; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored"
+            "audit history of the secret store is unusable: audit.log is damaged; stored secrets stay readable, changes are refused until audit.log and checkpoints.log are restored or the owner starts a new history"
         );
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn audit_history_repair_refusals_display_only_fixed_texts() {
+        for (error, text) in [
+            (
+                SecretsError::AuditHistoryIntact,
+                "the audit history of the secret store is intact; nothing was repaired",
+            ),
+            (
+                SecretsError::AuditHistoryChanged,
+                "the confirmation does not match the damaged audit history; run the preview again",
+            ),
+            (
+                SecretsError::AuditHistoryNotRepairable {
+                    reason: "no operator was named",
+                },
+                "the audit history of the secret store cannot be repaired: no operator was named",
+            ),
+        ] {
+            assert_eq!(error.to_string(), text);
+            assert!(error.source().is_none());
+        }
     }
 
     #[test]

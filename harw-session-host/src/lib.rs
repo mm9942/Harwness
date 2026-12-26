@@ -41,10 +41,6 @@ mod application_audit;
 pub use application_audit::ApplicationAudit;
 pub mod approvals;
 pub mod arbiter;
-#[allow(
-    dead_code,
-    reason = "archive admission and transport are not exposed in this isolated foundation"
-)]
 pub(crate) mod archived_fork;
 pub mod cloud_assistant;
 mod cloud_library;

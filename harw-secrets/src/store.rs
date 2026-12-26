@@ -37,6 +37,11 @@ use crate::kek::KekProvenance;
 use crate::policy::{CryptoPolicy, KemAlgo};
 use crate::record::{SecretEnvelopeFormat, SecretMetadata, SecretRecord};
 
+mod history_repair;
+
+use history_repair::break_of;
+pub use history_repair::{AuditHistoryBreak, AuditHistoryRepairPreview, HistoryFileState};
+
 /// Verified KEK material supplied by the configured key-provenance boundary.
 /// The public bytes are the canonical serialization of the validated hybrid
 /// HPKE recipient key for the store policy's KEM. The matching 32-byte root
@@ -113,6 +118,10 @@ impl V3MigrationReport {
 /// after the records changed and before `audit.log` was written, nothing is
 /// undone, and the change stays on disk without an audit event. Until its next
 /// mutation a handle reads the state it loaded last.
+///
+/// While the audit history is damaged, every mutation is refused. Either the
+/// files are restored from a backup, or the owner gives the history up with
+/// [`Self::repair_audit_history`]. That never happens on its own.
 pub struct SecretStore {
     root: PathBuf,
     policy: CryptoPolicy,
@@ -198,7 +207,9 @@ impl SecretStore {
     /// [`Self::audit_history_known`] is then `false`. Every mutation loads the
     /// history again and is refused with
     /// [`SecretsError::AuditHistoryUnusable`] while it is unusable, so damage
-    /// is never overwritten by a new, shorter log.
+    /// is never overwritten by a new, shorter log. Only the explicit
+    /// [`Self::repair_audit_history`] starts a new log, which records the
+    /// break.
     ///
     /// Opening takes the store lock to finish an interrupted rotation. If the
     /// lock is not available (another process holds it, or the file system
@@ -356,7 +367,8 @@ impl SecretStore {
     /// persisted history. `false` means that it was not loaded
     /// ([`Self::new`], [`Self::with_key_material`]) or could not be used; both
     /// logs are then empty because the history is unknown, not because it is
-    /// zero.
+    /// zero. A history that was given up and started again is known; see
+    /// [`Self::audit_history_break`].
     #[must_use]
     pub fn audit_history_known(&self) -> bool {
         self.audit_history_known
@@ -557,7 +569,9 @@ impl SecretStore {
     /// missing although `audit.log` records a checkpoint. If `audit.log`
     /// itself is missing or unusable, a missing file stays
     /// [`PersistedCheckpointStatus::Absent`];
-    /// [`Self::verify_persisted_audit_chain`] reports that finding.
+    /// [`Self::verify_persisted_audit_chain`] reports that finding. A file that
+    /// [`Self::repair_audit_history`] already set aside, but which is still in
+    /// place, is [`PersistedCheckpointStatus::Absent`] as well.
     pub fn verify_persisted_checkpoints(
         &self,
         audit_event_count: u64,
@@ -565,16 +579,23 @@ impl SecretStore {
     ) -> AuditResult<PersistedCheckpointStatus> {
         // Read audit.log first: this path takes no lock, and in the other order
         // a first signing in between would look like a lost file.
-        let checkpoint_recorded = matches!(
-            load_persisted_audit_log(&self.root.join(AUDIT_FILE)),
-            Ok(Some(audit)) if records_checkpoint(&audit)
-        );
+        let audit = load_persisted_audit_log(&self.root.join(AUDIT_FILE))
+            .ok()
+            .flatten();
+        let checkpoint_path = self.root.join(CHECKPOINT_FILE);
+        if let Some(audit) = &audit
+            && checkpoints_set_aside(audit, &checkpoint_path).map_err(audit_persistence_error)?
+        {
+            return Ok(PersistedCheckpointStatus::Absent);
+        }
         let status = crate::audit::checkpoint::load_and_verify_persisted_checkpoints(
-            &self.root.join(CHECKPOINT_FILE),
+            &checkpoint_path,
             audit_event_count,
             verification_key,
         )?;
-        if checkpoint_recorded && status == PersistedCheckpointStatus::Absent {
+        if status == PersistedCheckpointStatus::Absent
+            && audit.as_ref().is_some_and(records_checkpoint)
+        {
             return Err(AuditError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 CHECKPOINTS_LOST,
@@ -1522,8 +1543,12 @@ fn check_checkpoint_head(audit: &AuditLog, checkpoint: &Checkpoint) -> AuditResu
 fn audit_persistence_error(error: SecretsError) -> AuditError {
     let reason = match error {
         SecretsError::Io(source) => return AuditError::Io(source),
-        // The texts of these two are fixed.
-        SecretsError::AuditHistoryUnusable { .. } | SecretsError::StoreBusy => error.to_string(),
+        // The texts of these are fixed.
+        SecretsError::AuditHistoryUnusable { .. }
+        | SecretsError::AuditHistoryIntact
+        | SecretsError::AuditHistoryChanged
+        | SecretsError::AuditHistoryNotRepairable { .. }
+        | SecretsError::StoreBusy => error.to_string(),
         _ => "the secret store could not be loaded".to_owned(),
     };
     AuditError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
@@ -1565,6 +1590,26 @@ fn records_checkpoint(audit: &AuditLog) -> bool {
         .any(|event| event.action == CHECKPOINT_ACTION)
 }
 
+/// Whether the file at `checkpoint_path` is the old `checkpoints.log` that the
+/// break at the start of `audit` recorded as set aside. A crash or a failed
+/// write after the commit of [`SecretStore::repair_audit_history`] leaves it in
+/// place. A missing or non-regular file is left to the regular loader.
+fn checkpoints_set_aside(audit: &AuditLog, checkpoint_path: &Path) -> SecretsResult<bool> {
+    let Some(HistoryFileState::Present { bytes, sha256 }) =
+        break_of(audit).map(|recorded| recorded.checkpoints_log)
+    else {
+        return Ok(false);
+    };
+    match fs::symlink_metadata(checkpoint_path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() == bytes => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(SecretsError::Io(error)),
+    }
+    let content = fs::read(checkpoint_path)?;
+    Ok(content.len() as u64 == bytes && crate::audit::chain::sha256(&content) == sha256)
+}
+
 /// Load the persisted audit history and check that it is intact and that every
 /// checkpoint fits the log. Signatures are not checked: no verification key is
 /// available here.
@@ -1579,6 +1624,11 @@ fn records_checkpoint(audit: &AuditLog) -> bool {
 /// undetected: checkpoints signed by older versions, which recorded no event,
 /// and a file replaced by a valid but shorter or empty one, because a crash
 /// between recording the event and writing the checkpoint leaves the same state.
+///
+/// After [`SecretStore::repair_audit_history`] the old `checkpoints.log` may
+/// still be in place. It belongs to the history that was given up and counts as
+/// "no checkpoints" ([`checkpoints_set_aside`]). Putting exactly that file back
+/// later therefore hides newer checkpoints, like a valid empty file does.
 fn load_audit_state(root: &Path, has_secrets: bool) -> SecretsResult<(AuditLog, CheckpointLog)> {
     let checkpoint_path = root.join(CHECKPOINT_FILE);
     let Some(audit) =
@@ -1591,6 +1641,9 @@ fn load_audit_state(root: &Path, has_secrets: bool) -> SecretsResult<(AuditLog, 
         }
         return Ok((AuditLog::new(), CheckpointLog::new()));
     };
+    if checkpoints_set_aside(&audit, &checkpoint_path)? {
+        return Ok((audit, CheckpointLog::new()));
+    }
     let checkpoints = match load_persisted_checkpoint_log(&checkpoint_path, audit.len() as u64)
         .map_err(audit_history_error)?
     {
@@ -1941,6 +1994,24 @@ mod tests {
             }
         }
         replaced
+    }
+
+    fn truncate_audit_log(root: &Path) -> TestResult {
+        let path = root.join(AUDIT_FILE);
+        let bytes = fs::read(&path)?;
+        fs::write(&path, &bytes[..bytes.len() / 2])?;
+        Ok(())
+    }
+
+    /// Changes the hash by which the second event refers to the first.
+    fn break_audit_chain(root: &Path) -> TestResult {
+        let path = root.join(AUDIT_FILE);
+        let log = load_persisted_audit_log(&path)?.ok_or(TestError::Missing("audit log"))?;
+        let event0_hash = sha256(&canonical_bytes(&log.events()[0]));
+        let mut bytes = fs::read(&path)?;
+        assert_eq!(replace_hash(&mut bytes, event0_hash, [0xEE; 32]), 2);
+        fs::write(&path, &bytes)?;
+        Ok(())
     }
 
     fn actions(store: &SecretStore) -> Vec<&str> {
@@ -3248,25 +3319,12 @@ mod tests {
 
     #[test]
     fn a_truncated_audit_log_refuses_changes_but_not_reading() -> TestResult {
-        assert_damage_keeps_reading_and_refuses_changes("damage-truncated", |root| {
-            let path = root.join(AUDIT_FILE);
-            let bytes = fs::read(&path)?;
-            fs::write(&path, &bytes[..bytes.len() / 2])?;
-            Ok(())
-        })
+        assert_damage_keeps_reading_and_refuses_changes("damage-truncated", truncate_audit_log)
     }
 
     #[test]
     fn a_broken_audit_chain_refuses_changes_but_not_reading() -> TestResult {
-        assert_damage_keeps_reading_and_refuses_changes("damage-chain", |root| {
-            let path = root.join(AUDIT_FILE);
-            let log = load_persisted_audit_log(&path)?.ok_or(TestError::Missing("audit log"))?;
-            let event0_hash = sha256(&canonical_bytes(&log.events()[0]));
-            let mut bytes = fs::read(&path)?;
-            assert_eq!(replace_hash(&mut bytes, event0_hash, [0xEE; 32]), 2);
-            fs::write(&path, &bytes)?;
-            Ok(())
-        })
+        assert_damage_keeps_reading_and_refuses_changes("damage-chain", break_audit_chain)
     }
 
     #[test]
@@ -3696,6 +3754,500 @@ mod tests {
 
         drop(lock);
         assert!(open_without_waiting()?.contains(&id));
+        Ok(())
+    }
+
+    // ---- Owner repair of a damaged history ----------------------------------
+
+    const OPERATOR: &str = "owner";
+
+    fn state_of(content: &[u8]) -> HistoryFileState {
+        HistoryFileState::Present {
+            bytes: content.len() as u64,
+            sha256: sha256(content),
+        }
+    }
+
+    /// Content of every file below `secrets/`.
+    fn secret_files(root: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = durable_files(root)?;
+        files.retain(|path, _| path.starts_with(secrets_root(root)));
+        Ok(files)
+    }
+
+    fn root_history(root: &Path) -> TestResult<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            fs::read(root.join(AUDIT_FILE))?,
+            fs::read(root.join(CHECKPOINT_FILE))?,
+        ))
+    }
+
+    /// A store with one secret, a signed checkpoint and a truncated log, so
+    /// that the old checkpoints.log cannot fit the chain after a repair.
+    fn damaged_store_with_checkpoint(label: &str) -> TestResult<(PathBuf, SecretId)> {
+        let root = test_root(label);
+        let (signing_key, _) = checkpoint_keypair()?;
+        let mut store = store_with_root(root.clone())?;
+        let id = create_named(&mut store, "provider-token")?;
+        store.sign_checkpoint(&signing_key)?;
+        truncate_audit_log(&root)?;
+        Ok((root, id))
+    }
+
+    /// Fails the `failing`-th atomic write of this thread, counted from 1.
+    fn fail_write(failing: usize, fault: WriteFault) -> super::write_fault::FaultGuard {
+        let mut writes = 0;
+        inject(move |_| {
+            writes += 1;
+            (writes == failing).then_some(fault)
+        })
+    }
+
+    #[test]
+    fn a_repair_starts_a_new_chain_and_keeps_secrets_and_damaged_files() -> TestResult {
+        let damages: [(&str, fn(&Path) -> TestResult); 2] = [
+            ("repair-truncated", truncate_audit_log),
+            ("repair-chain", break_audit_chain),
+        ];
+        for (label, damage) in damages {
+            let root = test_root(label);
+            let mut store = store_with_root(root.clone())?;
+            let first = create_named(&mut store, "first")?;
+            let second = create_named(&mut store, "second")?;
+            drop(store);
+            damage(&root)?;
+            let before = durable_files(&root)?;
+            let secrets = secret_files(&root)?;
+            let (old_audit, old_checkpoints) = root_history(&root)?;
+
+            let mut store = reopen_strongest(&root)?;
+            assert_history_unusable(store.create("third", "provider-auth", &token_value()))?;
+            assert!(store.audit_history_break().is_none());
+
+            let preview = store.preview_audit_history_repair()?;
+            assert_eq!(durable_files(&root)?, before);
+            assert_eq!(preview.audit_log, state_of(&old_audit));
+            assert_eq!(preview.checkpoints_log, state_of(&old_checkpoints));
+            assert_eq!(preview.secrets_kept, 2);
+            assert!(!preview.possibly_newer_format);
+            assert_eq!(preview.confirmation.len(), 32);
+            let set_aside = preview
+                .set_aside
+                .ok_or(TestError::Missing("set-aside directory"))?;
+
+            let recorded = store.repair_audit_history(OPERATOR, &preview.confirmation)?;
+
+            assert_eq!(recorded.actor, Actor::Operator(OPERATOR.to_owned()));
+            assert_eq!(recorded.reason.as_deref(), Some(preview.reason));
+            assert_eq!(recorded.audit_log, preview.audit_log);
+            assert_eq!(recorded.checkpoints_log, preview.checkpoints_log);
+            assert_eq!(
+                recorded.set_aside,
+                Some(format!("audit-set-aside/{}", preview.confirmation))
+            );
+            assert_eq!(fs::read(set_aside.join(AUDIT_FILE))?, old_audit);
+            assert_eq!(fs::read(set_aside.join(CHECKPOINT_FILE))?, old_checkpoints);
+            assert_eq!(secret_files(&root)?, secrets);
+            for id in [&first, &second] {
+                assert_eq!(store.get(id)?.expose_secret().as_ref(), b"token-value");
+            }
+
+            let third = create_named(&mut store, "third")?;
+            // Both texts are persisted.
+            assert_eq!(actions(&store), ["audit.history_break", "secret.create"]);
+            assert_disk_matches_memory(&store)?;
+            drop(store);
+
+            let reopened = reopen_strongest(&root)?;
+            assert_eq!(reopened.len(), 3);
+            assert!(reopened.contains(&third));
+            assert_disk_matches_memory(&reopened)?;
+            assert_eq!(reopened.audit_history_break().as_ref(), Some(&recorded));
+            let unopened = store_with_root(root.clone())?;
+            assert!(unopened.audit_history_break().is_none());
+            assert_eq!(unopened.persisted_audit_history_break()?, Some(recorded));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_records_missing_history_files_as_missing() -> TestResult {
+        for (label, lose_checkpoints) in [("repair-no-log", false), ("repair-no-files", true)] {
+            let root = test_root(label);
+            let mut store = store_with_root(root.clone())?;
+            let id = create_named(&mut store, "provider-token")?;
+            fs::remove_file(root.join(AUDIT_FILE))?;
+            if lose_checkpoints {
+                fs::remove_file(root.join(CHECKPOINT_FILE))?;
+            }
+
+            let preview = store.preview_audit_history_repair()?;
+            let recorded = store.repair_audit_history(OPERATOR, &preview.confirmation)?;
+
+            assert_eq!(recorded.audit_log, HistoryFileState::Missing);
+            assert_eq!(
+                recorded.checkpoints_log == HistoryFileState::Missing,
+                lose_checkpoints
+            );
+            assert_eq!(preview.set_aside.is_none(), lose_checkpoints);
+            assert_eq!(recorded.set_aside.is_none(), lose_checkpoints);
+            assert_eq!(!root.join("audit-set-aside").exists(), lose_checkpoints);
+
+            let mut reopened = reopen_strongest(&root)?;
+            assert_eq!(reopened.audit_history_break(), Some(recorded));
+            assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+            create_named(&mut reopened, "second")?;
+            assert_disk_matches_memory(&reopened)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_after_damaged_checkpoints_allows_signing_again() -> TestResult {
+        let (signing_key, verification_key) = checkpoint_keypair()?;
+        for (label, lost) in [("repair-lost", true), ("repair-beyond", false)] {
+            let root = test_root(label);
+            let mut store = store_with_root(root.clone())?;
+            create_named(&mut store, "provider-token")?;
+            if lost {
+                store.sign_checkpoint(&signing_key)?;
+                fs::remove_file(root.join(CHECKPOINT_FILE))?;
+            } else {
+                let mut checkpoints = CheckpointLog::new();
+                checkpoints.emit([0x11; 32], 9, &signing_key)?;
+                persist_checkpoint_log(&root, &checkpoints)?;
+            }
+            let old_audit = fs::read(root.join(AUDIT_FILE))?;
+
+            let preview = store.preview_audit_history_repair()?;
+            assert_eq!(preview.audit_log, state_of(&old_audit));
+            assert_eq!(preview.checkpoints_log == HistoryFileState::Missing, lost);
+            store.repair_audit_history(OPERATOR, &preview.confirmation)?;
+
+            create_named(&mut store, "second")?;
+            store.sign_checkpoint(&signing_key)?;
+            store.verify_checkpoints(&verification_key)?;
+            assert_eq!(
+                store.verify_persisted_checkpoints(3, Some(&verification_key))?,
+                PersistedCheckpointStatus::Intact {
+                    checkpoint_count: 1,
+                    signatures_checked: true,
+                }
+            );
+            let reopened = reopen_strongest(&root)?;
+            reopened.verify_checkpoints(&verification_key)?;
+            assert!(reopened.audit_history_break().is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_refuses_an_intact_or_a_fresh_store() -> TestResult {
+        let absent = test_root("repair-absent");
+        let mut store = store_with_root(absent.clone())?;
+        assert!(matches!(
+            store.preview_audit_history_repair(),
+            Err(SecretsError::AuditHistoryIntact)
+        ));
+        assert!(matches!(
+            store.repair_audit_history(OPERATOR, "code"),
+            Err(SecretsError::AuditHistoryIntact)
+        ));
+        assert!(!absent.exists());
+
+        let fresh = test_root("repair-fresh");
+        let intact = test_root("repair-intact");
+        create_named(&mut store_with_root(intact.clone())?, "provider-token")?;
+        for root in [fresh, intact] {
+            let mut store = reopen_strongest(&root)?;
+            let before = durable_files(&root)?;
+            assert!(matches!(
+                store.preview_audit_history_repair(),
+                Err(SecretsError::AuditHistoryIntact)
+            ));
+            assert!(matches!(
+                store.repair_audit_history(OPERATOR, "code"),
+                Err(SecretsError::AuditHistoryIntact)
+            ));
+            assert_eq!(durable_files(&root)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_without_operator_or_current_confirmation_changes_nothing() -> TestResult {
+        let (root, _) = damaged_store_with_checkpoint("repair-confirmation")?;
+        let mut store = reopen_strongest(&root)?;
+        let stale = store.preview_audit_history_repair()?.confirmation;
+        let mut bytes = fs::read(root.join(AUDIT_FILE))?;
+        bytes.push(0);
+        fs::write(root.join(AUDIT_FILE), &bytes)?;
+        let current = store.preview_audit_history_repair()?.confirmation;
+        let before = durable_files(&root)?;
+
+        for confirmation in ["", "yes", stale.as_str()] {
+            assert!(matches!(
+                store.repair_audit_history(OPERATOR, confirmation),
+                Err(SecretsError::AuditHistoryChanged)
+            ));
+        }
+        for operator in ["", " \t"] {
+            assert!(matches!(
+                store.repair_audit_history(operator, &current),
+                Err(SecretsError::AuditHistoryNotRepairable { .. })
+            ));
+        }
+
+        assert!(!store.audit_history_known());
+        assert_eq!(durable_files(&root)?, before);
+        // An interrupted rotation is finished by opening, not by a preview.
+        fs::create_dir(backup_secrets_root(&root))?;
+        assert!(matches!(
+            store.preview_audit_history_repair(),
+            Err(SecretsError::AuditHistoryNotRepairable { .. })
+        ));
+        assert!(backup_secrets_root(&root).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_refuses_a_history_that_is_no_regular_file() -> TestResult {
+        for (label, symlink) in [("repair-symlink", true), ("repair-directory", false)] {
+            let root = test_root(label);
+            let mut store = store_with_root(root.clone())?;
+            create_named(&mut store, "provider-token")?;
+            let path = root.join(AUDIT_FILE);
+            if symlink {
+                let moved = root.join("moved.log");
+                fs::rename(&path, &moved)?;
+                std::os::unix::fs::symlink(&moved, &path)?;
+            } else {
+                fs::remove_file(&path)?;
+                fs::create_dir(&path)?;
+            }
+            let before = durable_files(&root)?;
+
+            assert!(matches!(
+                store.preview_audit_history_repair(),
+                Err(SecretsError::AuditHistoryNotRepairable { .. })
+            ));
+            assert!(matches!(
+                store.repair_audit_history(OPERATOR, "code"),
+                Err(SecretsError::AuditHistoryNotRepairable { .. })
+            ));
+
+            assert_eq!(fs::symlink_metadata(&path)?.is_symlink(), symlink);
+            assert_eq!(durable_files(&root)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_that_fails_before_its_commit_can_be_repeated() -> TestResult {
+        // The copies of both files, then audit.log itself.
+        for failing in 1..=3 {
+            let (root, id) = damaged_store_with_checkpoint("repair-crash")?;
+            let mut store = reopen_strongest(&root)?;
+            let code = store.preview_audit_history_repair()?.confirmation;
+            let before = root_history(&root)?;
+            {
+                let _fault = fail_write(failing, WriteFault::BeforeRename);
+                assert!(matches!(
+                    store.repair_audit_history(OPERATOR, &code),
+                    Err(SecretsError::Io(_))
+                ));
+            }
+            assert!(!store.audit_history_known());
+            assert_eq!(root_history(&root)?, before);
+
+            let mut reopened = reopen_strongest(&root)?;
+            assert!(!reopened.audit_history_known());
+            reopened.repair_audit_history(OPERATOR, &code)?;
+
+            let set_aside = root.join("audit-set-aside").join(&code);
+            assert_eq!(fs::read(set_aside.join(AUDIT_FILE))?, before.0);
+            assert_eq!(fs::read(set_aside.join(CHECKPOINT_FILE))?, before.1);
+            assert_eq!(reopened.get(&id)?.expose_secret().as_ref(), b"token-value");
+            assert_eq!(actions(&reopened), ["audit.history_break"]);
+            assert_disk_matches_memory(&reopened)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_checkpoint_file_left_after_a_repair_counts_as_set_aside() -> TestResult {
+        let (signing_key, verification_key) = checkpoint_keypair()?;
+        let (root, _) = damaged_store_with_checkpoint("repair-left-checkpoints")?;
+        let mut store = reopen_strongest(&root)?;
+        let code = store.preview_audit_history_repair()?.confirmation;
+        let (_, old_checkpoints) = root_history(&root)?;
+        {
+            let _fault = fail_write(4, WriteFault::BeforeRename);
+            store.repair_audit_history(OPERATOR, &code)?;
+        }
+        assert!(!store.audit_durability_uncertain());
+        assert_eq!(fs::read(root.join(CHECKPOINT_FILE))?, old_checkpoints);
+        drop(store);
+
+        let mut reopened = reopen_strongest(&root)?;
+
+        assert!(reopened.audit_history_known());
+        assert!(reopened.audit_history_break().is_some());
+        assert!(reopened.checkpoint_log().is_empty());
+        assert_eq!(
+            reopened.verify_persisted_checkpoints(1, None)?,
+            PersistedCheckpointStatus::Absent
+        );
+        create_named(&mut reopened, "second")?;
+        reopened.sign_checkpoint(&signing_key)?;
+        assert_eq!(
+            reopened.verify_persisted_checkpoints(3, Some(&verification_key))?,
+            PersistedCheckpointStatus::Intact {
+                checkpoint_count: 1,
+                signatures_checked: true,
+            }
+        );
+        assert_disk_matches_memory(&reopened)?;
+        // The digest excuses only the old file, not the loss of a newer one.
+        fs::remove_file(root.join(CHECKPOINT_FILE))?;
+        assert!(!reopen_strongest(&root)?.audit_history_known());
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_with_an_uncertain_commit_keeps_the_old_checkpoint_file() -> TestResult {
+        let (root, _) = damaged_store_with_checkpoint("repair-sync-failure")?;
+        let mut store = reopen_strongest(&root)?;
+        let code = store.preview_audit_history_repair()?.confirmation;
+        let (_, old_checkpoints) = root_history(&root)?;
+        {
+            let _fault = fail_write(3, WriteFault::DirectorySync);
+            store.repair_audit_history(OPERATOR, &code)?;
+        }
+
+        assert!(store.audit_durability_uncertain());
+        assert_eq!(fs::read(root.join(CHECKPOINT_FILE))?, old_checkpoints);
+        assert_disk_matches_memory(&store)?;
+        assert!(reopen_strongest(&root)?.audit_history_known());
+        Ok(())
+    }
+
+    #[test]
+    fn two_handles_repair_a_history_only_once() -> TestResult {
+        let (root, _) = damaged_store_with_checkpoint("repair-threads")?;
+        let code = reopen_strongest(&root)?
+            .preview_audit_history_repair()?
+            .confirmation;
+        let start = Arc::new(Barrier::new(2));
+        let mut repairers = Vec::new();
+        for operator in ["left", "right"] {
+            let root = root.clone();
+            let code = code.clone();
+            let start = Arc::clone(&start);
+            repairers.push(std::thread::spawn(move || -> Result<bool, String> {
+                let store = reopen_strongest(&root).map_err(|error| error.to_string());
+                start.wait();
+                match store?.repair_audit_history(operator, &code) {
+                    Ok(_) => Ok(true),
+                    Err(SecretsError::AuditHistoryIntact) => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                }
+            }));
+        }
+        let mut repaired = 0;
+        for repairer in repairers {
+            match repairer.join() {
+                Ok(result) => {
+                    repaired += usize::from(result.map_err(TestError::Unexpected)?);
+                }
+                Err(_) => {
+                    return Err(TestError::Unexpected("repair thread panicked".into()));
+                }
+            }
+        }
+
+        assert_eq!(repaired, 1);
+        let reopened = reopen_strongest(&root)?;
+        assert_eq!(actions(&reopened), ["audit.history_break"]);
+        assert_disk_matches_memory(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_repair_never_overwrites_foreign_set_aside_content() -> TestResult {
+        let (root, _) = damaged_store_with_checkpoint("repair-foreign")?;
+        let mut store = reopen_strongest(&root)?;
+        let preview = store.preview_audit_history_repair()?;
+        let set_aside = preview
+            .set_aside
+            .ok_or(TestError::Missing("set-aside directory"))?;
+        fs::create_dir_all(&set_aside)?;
+        fs::write(set_aside.join(AUDIT_FILE), b"foreign")?;
+        let before = durable_files(&root)?;
+
+        assert!(matches!(
+            store.repair_audit_history(OPERATOR, &preview.confirmation),
+            Err(SecretsError::AuditHistoryNotRepairable { .. })
+        ));
+
+        assert_eq!(durable_files(&root)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_preview_warns_about_a_newer_format() -> TestResult {
+        for (label, name, magic, version) in [
+            (
+                "repair-newer-log",
+                AUDIT_FILE,
+                AUDIT_MAGIC,
+                AUDIT_FORMAT_VERSION,
+            ),
+            (
+                "repair-newer-checkpoints",
+                CHECKPOINT_FILE,
+                CHECKPOINT_MAGIC,
+                CHECKPOINT_FORMAT_VERSION,
+            ),
+        ] {
+            let root = test_root(label);
+            let mut store = store_with_root(root.clone())?;
+            create_named(&mut store, "provider-token")?;
+            let path = root.join(name);
+            let mut bytes = fs::read(&path)?;
+            for (written, newer) in [(version + 1, true), (0, false)] {
+                bytes[magic.len()..magic.len() + 4].copy_from_slice(&written.to_be_bytes());
+                fs::write(&path, &bytes)?;
+                let preview = store.preview_audit_history_repair()?;
+                assert_eq!(preview.possibly_newer_format, newer);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_repair_keeps_the_files_of_the_first() -> TestResult {
+        let (root, _) = damaged_store_with_checkpoint("repair-twice")?;
+        let mut store = reopen_strongest(&root)?;
+        let first = store.preview_audit_history_repair()?;
+        store.repair_audit_history(OPERATOR, &first.confirmation)?;
+        create_named(&mut store, "second")?;
+        let first_directory = first
+            .set_aside
+            .ok_or(TestError::Missing("first set-aside directory"))?;
+        let first_files = durable_files(&first_directory)?;
+        truncate_audit_log(&root)?;
+
+        let second = store.preview_audit_history_repair()?;
+        let recorded = store.repair_audit_history(OPERATOR, &second.confirmation)?;
+
+        assert_ne!(second.confirmation, first.confirmation);
+        assert_eq!(first_files.len(), 2);
+        assert_eq!(durable_files(&first_directory)?, first_files);
+        assert_eq!(recorded.audit_log, second.audit_log);
+        assert_eq!(actions(&store), ["audit.history_break"]);
+        assert_disk_matches_memory(&store)?;
         Ok(())
     }
 

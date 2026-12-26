@@ -18,6 +18,8 @@
 //!   (PL-97 E3).
 //! - [`ExecutionChainCheck`] / [`execution_chain_checks`]: one check per
 //!   readiness stage of the execution chain report (PL-97 E5).
+//! - [`SharedWritableFoldersCheck`]: listet für alle beschreibbare Ordner im
+//!   harw-Home, in denen harw keine Dateien aktualisiert.
 //! - [`default_checks`]: baut die Standard-Check-Liste.
 //! - [`RuntimeCompositionEvidence`]: beobachtbare Evidenz der Tool-Komposition.
 //! - [`PlaintextSecretRefCheck`]: warnt vor unverschlüsselten Secret-Referenzen
@@ -53,6 +55,9 @@ use std::path::{Path, PathBuf};
 
 use harw_config::provider_toml::ProviderToml;
 use harw_config::{ResolvedConfig, SecretRef};
+use harw_home::bundle_manifest::{
+    SharedWritableFolders, shared_writable_folders, shared_writable_remedy,
+};
 
 use crate::platform::{Os, Platform};
 use crate::service::{ServiceKind, detect_service_manager};
@@ -606,6 +611,103 @@ impl DoctorCheck for HomePermsCheck {
     }
 }
 
+/// Höchstzahl der Ordner, die [`SharedWritableFoldersCheck`] einzeln nennt.
+const MAX_LISTED_SHARED_FOLDERS: usize = 20;
+
+/// Sucht für alle beschreibbare Ordner im harw-Home.
+///
+/// # Description
+/// In einem Ordner mit `o+w` ohne Sticky-Bit aktualisiert harw keine Dateien.
+/// Solche Ordner werden als [`CheckOutcome::Warn`] mit der Abhilfe je Ordner
+/// gemeldet, nie als [`CheckOutcome::Fail`]. Eine unvollständige Suche ist
+/// ebenfalls [`CheckOutcome::Warn`]. Read-only und begrenzt; Links im Home wird
+/// nicht gefolgt.
+#[derive(Debug, Clone)]
+pub struct SharedWritableFoldersCheck {
+    /// Pfad zum harw-Home-Verzeichnis (`~/.harw`).
+    home: PathBuf,
+}
+
+impl SharedWritableFoldersCheck {
+    /// Erzeugt einen [`SharedWritableFoldersCheck`] für das gegebene
+    /// Home-Verzeichnis.
+    ///
+    /// # Arguments
+    /// - `home` (`&Path`): Pfad zum harw-Home-Verzeichnis; wird kopiert.
+    ///
+    /// # Returns
+    /// Einen neuen [`SharedWritableFoldersCheck`].
+    pub fn new(home: &Path) -> Self {
+        SharedWritableFoldersCheck {
+            home: home.to_path_buf(),
+        }
+    }
+}
+
+impl DoctorCheck for SharedWritableFoldersCheck {
+    /// Liefert den Bezeichner `"home/shared-writable"`.
+    fn id(&self) -> &str {
+        "home/shared-writable"
+    }
+
+    /// Listet die betroffenen Ordner, ohne etwas zu ändern.
+    fn run(&self) -> CheckOutcome {
+        if !self.home.exists() {
+            return CheckOutcome::Warn(format!(
+                "Home-Verzeichnis fehlt, Ordner nicht prüfbar: {:?}",
+                self.home
+            ));
+        }
+        match shared_writable_folders(&self.home) {
+            Ok(found) => shared_writable_outcome(&self.home, &found),
+            // Der Fehlertext enthält den rohen Pfad; die Meldung bleibt einzeilig.
+            Err(error) => CheckOutcome::Warn(format!(
+                "Ordner im harw-Home nicht prüfbar: {}",
+                error.to_string().replace(char::is_control, " ")
+            )),
+        }
+    }
+}
+
+/// Übersetzt das Suchergebnis in ein einzeiliges [`CheckOutcome`].
+fn shared_writable_outcome(home: &Path, found: &SharedWritableFolders) -> CheckOutcome {
+    let count = found.folders.len();
+    if count == 0 {
+        return if found.complete {
+            CheckOutcome::Ok(format!(
+                "keine für alle beschreibbaren Ordner im harw-Home: {home:?}"
+            ))
+        } else {
+            CheckOutcome::Warn(format!(
+                "Ordner im harw-Home nicht vollständig geprüft, bisher keine für alle \
+                 beschreibbaren gefunden: {home:?}"
+            ))
+        };
+    }
+    let mut remedies = found
+        .folders
+        .iter()
+        .take(MAX_LISTED_SHARED_FOLDERS)
+        .map(|folder| shared_writable_remedy(folder))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if count > MAX_LISTED_SHARED_FOLDERS {
+        remedies.push_str(&format!(
+            " und {} weitere",
+            count - MAX_LISTED_SHARED_FOLDERS
+        ));
+    }
+    let incomplete = if found.complete {
+        ""
+    } else {
+        " (Prüfung nicht vollständig, die Anzahl ist ein Mindestwert)"
+    };
+    CheckOutcome::Warn(format!(
+        "{count} für alle beschreibbare(r) Ordner im harw-Home{incomplete}; harw aktualisiert \
+         dort keine Dateien. Abhilfe: {remedies}"
+    ))
+}
+
 /// Vorberechnete Evidenz der Audit-Integritätsprüfung
 /// (`docs/design/secrets-and-audit.md` §4.3): Hash-Kette (`audit.log`) und
 /// signierte ML-DSA-Checkpoints (`checkpoints.log`) eines konfigurierten
@@ -979,10 +1081,10 @@ fn plaintext_refs_outcome(found: &[String]) -> CheckOutcome {
 ///
 /// # Description
 /// Stellt die Reihenfolge System → Sandbox → Runtime-Tool-Grenzen →
-/// Service-Manager → Home-Existenz → Home-Berechtigungen →
-/// Klartext-Secret-Referenzen zusammen. Die Default-Composition übergibt
-/// keine Runtime-Evidenz; der Tool-Grenzen-Check meldet deshalb ausdrücklich
-/// "unbekannt/nicht konfiguriert".
+/// Service-Manager → Home-Existenz → Home-Berechtigungen → für alle
+/// beschreibbare Ordner → Klartext-Secret-Referenzen zusammen. Die
+/// Default-Composition übergibt keine Runtime-Evidenz; der Tool-Grenzen-Check
+/// meldet deshalb ausdrücklich "unbekannt/nicht konfiguriert".
 ///
 /// # Arguments
 /// - `home` (`&Path`): Pfad zum harw-Home-Verzeichnis (`~/.harw`).
@@ -999,7 +1101,7 @@ fn plaintext_refs_outcome(found: &[String]) -> CheckOutcome {
 /// use harw_install::doctor::default_checks;
 ///
 /// let checks = default_checks(Path::new("/home/u/.harw"));
-/// assert_eq!(checks.len(), 8);
+/// assert_eq!(checks.len(), 9);
 /// ```
 pub fn default_checks(home: &Path) -> Vec<Box<dyn DoctorCheck>> {
     vec![
@@ -1012,6 +1114,7 @@ pub fn default_checks(home: &Path) -> Vec<Box<dyn DoctorCheck>> {
         Box::new(ServiceManagerCheck),
         Box::new(HomeExistsCheck::new(home)),
         Box::new(HomePermsCheck::new(home)),
+        Box::new(SharedWritableFoldersCheck::new(home)),
         Box::new(PlaintextSecretRefCheck::new(home)),
     ]
 }
@@ -1038,7 +1141,7 @@ pub fn default_checks(home: &Path) -> Vec<Box<dyn DoctorCheck>> {
 ///
 /// let checks = default_checks(Path::new("/home/u/.harw"));
 /// let results = run_all(&checks);
-/// assert_eq!(results.len(), 8);
+/// assert_eq!(results.len(), 9);
 /// ```
 pub fn run_all(checks: &[Box<dyn DoctorCheck>]) -> Vec<(String, CheckOutcome)> {
     checks
@@ -1118,9 +1221,13 @@ mod tests {
     }
 
     #[test]
-    fn test_default_checks_len_is_eight() -> TestResult {
+    fn test_default_checks_len_is_nine() -> TestResult {
         let checks = default_checks(Path::new("/tmp/harw-doctor-test"));
-        assert_eq!(checks.len(), 8);
+        assert_eq!(checks.len(), 9);
+        checks
+            .iter()
+            .find(|check| check.id() == "home/shared-writable")
+            .ok_or(TestError::Missing("shared writable folders check"))?;
         checks
             .iter()
             .find(|check| check.id() == "install/harw-job-exec")
@@ -1533,6 +1640,107 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).map_err(ctx("temp dir anlegen"))?;
         Ok(dir)
+    }
+
+    fn chmod(path: &Path, mode: u32) -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(ctx("chmod"))
+    }
+
+    #[test]
+    fn shared_writable_check_names_the_folder_until_the_remedy() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = temp_dir("shared-writable")?;
+        chmod(&home, 0o700)?;
+        let skills = home.join("skills");
+        std::fs::create_dir(&skills).map_err(ctx("Ordner anlegen"))?;
+        chmod(&skills, 0o777)?;
+        let canonical = std::fs::canonicalize(&skills).map_err(ctx("canonicalize"))?;
+        let check = SharedWritableFoldersCheck::new(&home);
+
+        let outcome = check.run();
+        assert!(
+            matches!(&outcome, CheckOutcome::Warn(message)
+                if message.contains(&canonical.display().to_string())
+                    && message.contains("chmod o-w")
+                    && !message.contains('\n')),
+            "{outcome:?}"
+        );
+        let mode = std::fs::metadata(&skills)
+            .map_err(ctx("Metadaten"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o777, "der Check ändert keine Rechte");
+
+        chmod(&skills, 0o775)?;
+        let outcome = check.run();
+        assert!(matches!(&outcome, CheckOutcome::Ok(_)), "{outcome:?}");
+        std::fs::remove_dir_all(&home).map_err(ctx("aufräumen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_writable_check_does_not_follow_links_out_of_the_home() -> TestResult {
+        let home = temp_dir("shared-link-home")?;
+        let outside = temp_dir("shared-link-outside")?;
+        chmod(&home, 0o700)?;
+        chmod(&outside, 0o777)?;
+        std::os::unix::fs::symlink(&outside, home.join("link")).map_err(ctx("Link anlegen"))?;
+
+        let outcome = SharedWritableFoldersCheck::new(&home).run();
+        assert!(matches!(&outcome, CheckOutcome::Ok(_)), "{outcome:?}");
+        std::fs::remove_dir_all(&home).map_err(ctx("aufräumen"))?;
+        std::fs::remove_dir_all(&outside).map_err(ctx("aufräumen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_writable_check_on_a_missing_home_warns() {
+        let check = SharedWritableFoldersCheck::new(Path::new("/nonexistent/harw/home/xyz"));
+        let outcome = check.run();
+        assert!(matches!(&outcome, CheckOutcome::Warn(_)), "{outcome:?}");
+    }
+
+    #[test]
+    fn shared_writable_check_shortens_a_long_list() -> TestResult {
+        let home = temp_dir("shared-many")?;
+        chmod(&home, 0o700)?;
+        for index in 0..MAX_LISTED_SHARED_FOLDERS + 3 {
+            let folder = home.join(format!("folder-{index:02}"));
+            std::fs::create_dir(&folder).map_err(ctx("Ordner anlegen"))?;
+            chmod(&folder, 0o777)?;
+        }
+
+        let outcome = SharedWritableFoldersCheck::new(&home).run();
+        assert!(
+            matches!(&outcome, CheckOutcome::Warn(message)
+                if message.contains("und 3 weitere")
+                    && message.matches("chmod o-w").count() == MAX_LISTED_SHARED_FOLDERS),
+            "{outcome:?}"
+        );
+        std::fs::remove_dir_all(&home).map_err(ctx("aufräumen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn shared_writable_outcome_never_passes_an_incomplete_search() {
+        let mut found = SharedWritableFolders {
+            folders: Vec::new(),
+            complete: false,
+        };
+        let outcome = shared_writable_outcome(Path::new("/h"), &found);
+        assert!(
+            matches!(&outcome, CheckOutcome::Warn(message)
+                if message.contains("nicht vollständig geprüft")),
+            "{outcome:?}"
+        );
+        found.folders.push(PathBuf::from("/h/a"));
+        let outcome = shared_writable_outcome(Path::new("/h"), &found);
+        assert!(
+            matches!(&outcome, CheckOutcome::Warn(message) if message.contains("Mindestwert")),
+            "{outcome:?}"
+        );
     }
 
     #[test]

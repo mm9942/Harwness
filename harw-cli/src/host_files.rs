@@ -1029,6 +1029,10 @@ impl Hub {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Only a run that can reach the hosts may take the store.
+        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return;
+        }
         let hub = Arc::clone(self);
         runtime.spawn(async move {
             let transfers = hub.dir.join(TRANSFERS);

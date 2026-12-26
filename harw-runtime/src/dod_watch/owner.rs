@@ -45,7 +45,7 @@ use harw_dod_dispatch::{DispatchConfig, Dispatcher};
 mod workloads;
 
 const VERSION: u32 = 1;
-const PREPARED: &str = "answer-prepare.v1";
+pub(super) const PREPARED: &str = "answer-prepare.v1";
 const DECISION: &str = "decision.json";
 const STAGED_DECISION: &str = ".decision.pending";
 const DECISION_LOCK: &str = "lock";
