@@ -1,6 +1,7 @@
 //! Host-only integration. No public registry, general tool call or provider route.
 use harw_app_adapter::{Error, private_job::Role};
 use harw_app_adapter_host::{Admission, Authority};
+#[cfg(feature = "agent-bridge")]
 use harw_core_bridge::AgentToolAdapter;
 use harw_job_core::{JobClaim, RunnerId};
 use harw_job_store::JobRecordStore;
@@ -47,7 +48,7 @@ mod operation_gate {
 use operation_gate::PrivateTranslateOperation;
 #[cfg(test)]
 use operation_gate::TranslateArgs;
-fn descriptor(tier: PermissionTier) -> Result<AgentToolAdapter, Error> {
+fn descriptor(tier: PermissionTier) -> Result<(), Error> {
     let mut registry = OperationRegistry::new();
     registry
         .try_register(Arc::new(PrivateTranslateOperation))
@@ -58,7 +59,19 @@ fn descriptor(tier: PermissionTier) -> Result<AgentToolAdapter, Error> {
     if tier < op.meta().permission {
         return Err(Error::Denied);
     }
-    AgentToolAdapter::from_operation(op.clone()).ok_or(Error::Unsupported)
+    if !matches!(
+        op.meta().surfaces.as_slice(),
+        [harw_operations::Surface::AgentTool {
+            child_name: "private_translator",
+            authority_reducer: "reduce_to_projection_only",
+            budget_hint: "4k_tokens,0_tool_calls,30s",
+        }]
+    ) {
+        return Err(Error::Unsupported);
+    }
+    #[cfg(feature = "agent-bridge")]
+    check_ceiling(&AgentToolAdapter::from_operation(op.clone()).ok_or(Error::Unsupported)?)?;
+    Ok(())
 }
 
 /// Trusted host extension. Look up the exact binding in the authenticated
@@ -106,7 +119,7 @@ fn preflight<A: RunnerAuthority>(
         return Err(Error::Denied);
     }
     let (tier, runner, claim) = host.resolve_claim(caller, &admission)?;
-    let adapter = descriptor(tier)?;
+    descriptor(tier)?;
     let records = store
         .load_recovery_set(&runner)
         .map_err(|_| Error::Unknown)?;
@@ -132,7 +145,6 @@ fn preflight<A: RunnerAuthority>(
     {
         return Err(Error::Stale);
     }
-    check_ceiling(&adapter)?;
     Ok((admission, claim))
 }
 
@@ -145,12 +157,7 @@ mod tests {
             descriptor(PermissionTier::Observer),
             Err(Error::Denied)
         ));
-        let d = descriptor(PermissionTier::Operator).unwrap();
-        assert_eq!(d.operation().meta().surfaces.len(), 1);
-        assert_eq!(check_ceiling(&d), Ok(()));
-        assert_eq!(d.child_name(), "private_translator");
-        assert_eq!(d.authority_reducer(), "reduce_to_projection_only");
-        assert_eq!(d.budget_hint(), "4k_tokens,0_tool_calls,30s");
+        assert_eq!(descriptor(PermissionTier::Operator), Ok(()));
     }
     #[test]
     fn no_commands_or_embedded_payload() {
@@ -161,6 +168,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "agent-bridge")]
 fn check_ceiling(adapter: &AgentToolAdapter) -> Result<(), Error> {
     if adapter.authority_reducer() != "reduce_to_projection_only"
         || adapter.child_name() != "private_translator"
