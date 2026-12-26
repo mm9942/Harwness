@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:53 UTC.
+**Updated:** 2026-12-26 21:57 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -56,3 +56,7 @@ Other open contributors: [#184](https://github.com/mm9942/Harwness/pull/184) mob
 ## Arti deadline review — 2026-12-26 21:53 UTC
 
 Local review commit `0672174dafb5b38796304873f967623792baf46a` (base `ed1c1b50`) changes only `harw-onion/src/client/retry.rs`: return ConnectTimeout before polling bootstrap or dial when the shared deadline is already expired, keeping existing error and successful live-deadline behavior. Exact reviewed blob `b6268a08c81c1b076abd99a81a428834c2c2455a`, base matches prior draft. Main-agent package test `cargo test --locked --quiet -j 3 -p harw-onion --features vpn-client --lib client::` reported exit 0: 23 passed, 0 failed, 16 filtered; four isolated tests also passed. No live circuit, device or battery measurement. Build slot released. Combined draft regression remains open.
+
+## SDK host admission and quarantine review — 2026-12-26 21:57 UTC
+
+SDK pin `e5396a1469598ac9e3863f2e14155f0d654b04bf` changes the four host files `harw-app-adapter/harw-host/{README.md,src/{journal.rs,lib.rs,store_test.rs}}`: live stored JobPlan/evidence reauthorization before reserve/settle, pinned model and budget checks; immutable encrypted used-key marker separate from mutable status to prevent replay after status quarantine. Regression tests for denied keys, model mismatch, capacity, stale revision, quarantine. Review source only, tests and build pending. Production `Unsupported` gate remains; no inference/dispatch or absolute rollback resistance claimed. Android ABI unchanged; 16 KiB ELF alignment of the future preview artifact must be verified before APK delivery, not merely ZIP alignment. No new compile without exclusive slot.
