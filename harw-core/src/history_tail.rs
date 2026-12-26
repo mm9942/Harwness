@@ -46,7 +46,8 @@
 //! entfällt zugunsten der Verweis-Darstellung (`FragmentReference::Display`).
 //! `Reasoning`- und `Error`-Items werden — wie schon in
 //! [`crate::history::ConversationHistory::to_model_messages`] — grundsätzlich
-//! ausgelassen: Surface-Metadaten, kein Modell-Input.
+//! ausgelassen: Surface-Metadaten, kein Modell-Input. Ausnahme ist auch hier
+//! der [`crate::history::CANCELLED_TURN_NOTICE`].
 //!
 //! **Nur, wenn es tatsächlich billiger ist.** Ein Verweis trägt Fixkosten
 //! (Label-UUID, 64-Zeichen-Digest, Zeitstempel — siehe
@@ -326,6 +327,9 @@ fn render_group_body(group: &[&TurnItem]) -> Option<String> {
             ),
             TurnItem::BackgroundResult(item) if item.result.is_valid() => {
                 format!("background result: {}", item.result.body())
+            }
+            TurnItem::Error(error) if error.message == crate::history::CANCELLED_TURN_NOTICE => {
+                format!("user: {}", crate::history::CANCELLED_TURN_MODEL_TEXT)
             }
             TurnItem::BackgroundResult(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => {
                 return None;
