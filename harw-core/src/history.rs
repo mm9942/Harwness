@@ -612,9 +612,9 @@ impl ConversationHistory {
     /// lässt schon `for_model` weg.
     ///
     /// Fehler-Items sieht das Modell nicht. Einzige Ausnahme ist der
-    /// [`CANCELLED_TURN_NOTICE`]: Er wird an seiner Stelle zu einer
-    /// User-Nachricht, damit das Modell den abgebrochenen Auftrag beim nächsten
-    /// Turn nicht nachholt.
+    /// [`CANCELLED_TURN_NOTICE`]: Er wird zu einer User-Nachricht oder zum Ende
+    /// der User-Nachricht direkt davor, damit das Modell den abgebrochenen
+    /// Auftrag beim nächsten Turn nicht nachholt.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
         self.messages_and_file_data_bytes().0
@@ -757,10 +757,17 @@ impl ConversationHistory {
                     });
                 }
                 item if is_cancelled_notice(item) => {
-                    out.push(ModelMessage::User {
-                        text: CANCELLED_TURN_MODEL_TEXT.to_owned(),
-                        images: Vec::new(),
-                    });
+                    // Directly after the request it joins that message: some
+                    // local models refuse several user messages in a row.
+                    if let Some(ModelMessage::User { text, .. }) = out.last_mut() {
+                        text.push_str("\n\n");
+                        text.push_str(CANCELLED_TURN_MODEL_TEXT);
+                    } else {
+                        out.push(ModelMessage::User {
+                            text: CANCELLED_TURN_MODEL_TEXT.to_owned(),
+                            images: Vec::new(),
+                        });
+                    }
                 }
                 TurnItem::Reasoning(_) | TurnItem::Error(_) => {}
             }
@@ -2865,7 +2872,6 @@ mod tests {
 
     #[test]
     fn a_cancelled_request_reaches_the_model_as_cancelled() -> TestResult {
-        let cancelled = seen("user", CANCELLED_TURN_MODEL_TEXT);
         for partial in [Some("1\n2\n3"), None] {
             let mut history = ConversationHistory::new();
             history.push_user_text("count to 300");
@@ -2875,9 +2881,18 @@ mod tests {
             history.push_error(CANCELLED_TURN_NOTICE, false);
             history.push_user_text("are you there?");
 
-            let mut expected = vec![seen("user", "count to 300")];
-            expected.extend(partial.map(|text| seen("assistant", text)));
-            expected.push(cancelled.clone());
+            let mut expected = match partial {
+                Some(text) => vec![
+                    seen("user", "count to 300"),
+                    seen("assistant", text),
+                    seen("user", CANCELLED_TURN_MODEL_TEXT),
+                ],
+                // Without a partial answer the notice joins the request.
+                None => vec![(
+                    "user",
+                    format!("count to 300\n\n{CANCELLED_TURN_MODEL_TEXT}"),
+                )],
+            };
             expected.push(seen("user", "are you there?"));
             assert_eq!(model_view(&history), expected);
 
