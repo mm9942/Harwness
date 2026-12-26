@@ -1,10 +1,13 @@
 # Eigene Adresse für das Handy: Vergleich, Zielbild und Arbeitspakete
 
-> Status: Entwurf, nichts Neues davon ist gebaut · Stand: 2026-12-26 · Codebasis: `fab72b5b`
+> Status: Entwurf, nichts Neues davon ist gebaut · Stand: 2026-12-26 · Codebasis: `fab72b5b`, Begriffe abgeglichen mit `75cf25d7`
 
 „Eigene Adresse“ heißt hier: eine eigene Onion-Adresse des Handys im Tor-Netz. „Hub“ ist der Server mit Gateway und
 Geräteliste. **[neu]** markiert neue Fachregeln und Zahlen. Sie sind Vorschläge und brauchen vor dem Bauen Zustimmung.
 Bestehende Regeln ändert dieser Entwurf nicht. „Ungemessen“ heißt: Es gibt keinen Messwert. „Ungeprüft“ heißt: nicht belegt.
+**Begriffe:** „Stufe“ ist das vorhandene `PermissionTier` eines Geräts (`observer` bis `owner`, im Befehl `DeviceTier`).
+„Fleet-Rolle“ ist `Worker` oder `HubCandidate`. „Aufgabe“ ist nur eine Auswahl am Gerät: keine Stufe, keine Fleet-Rolle, kein
+Recht. Für Kennungen gilt Abschnitt 3 von `docs/planning/65-cloud-sessions/CLOUD-HOME-HUB-PROFILES-V2.md`, kurz „Hub-Profile“.
 Quellen stehen in Abschnitt 10. Kürzel für lange Pfade: `K/` = `mobile/android/app/src/main/kotlin/dev/harw/mobile/`, `R/` =
 `mobile/rust/src/`.
 
@@ -70,17 +73,17 @@ Handy Aufträge über seine eigene Verbindung ab (`R/core/endpoint.rs`, `harw-no
 | Im App-Paket enthalten: `android-vpn`, `fleet-hub-publisher` | `mobile/scripts/build-native:20`, `mobile/rust/Cargo.toml:34` | gebaut |
 | Dienst binden und starten | `R/fleet_hub_publisher.rs:62-138` | gebaut |
 | Eigene Onion-Adresse anlegen, merken und wiederfinden | `R/fleet_hub_publisher/local_identity.rs:95-201` | gebaut, Tests vorhanden |
-| Eigene Schlüssel der Rolle, getrennt vom Geräteschlüssel | `R/fleet_hub_custody.rs:171-215`, `K/PlatformKeystore.kt:68-142` | gebaut, Tests vorhanden |
+| Eigene Schlüssel der Fleet-Rolle, getrennt vom Geräteschlüssel | `R/fleet_hub_custody.rs:171-215`, `K/PlatformKeystore.kt:68-142` | gebaut, Tests vorhanden |
 | Adresse signiert wechseln, alte läuft 10 Minuten aus | `R/fleet_hub_publisher/rotation.rs`, `owner/address.rs:34` | gebaut, Tests vorhanden |
 | Start nur aus der sichtbaren App, kein eigener Neustart nach Prozessende oder Reboot | `K/FleetHubRoleService.kt:74-86`, `248-275` | gebaut, Test vorhanden (`FleetRoleLaunchGateTest.kt`) |
 | Netzwechsel beendet die Veröffentlichung, danach neu starten | `R/fleet_hub_publisher/owner.rs:1233-1251` | so gewollt |
 
-**Was die Rolle voraussetzt:**
+**Was diese Fleet-Rolle voraussetzt:**
 - **Harw-VPN muss nicht laufen.** Nur die Baufunktion `android-vpn` muss im Paket sein. Der Dienst nutzt das normale geprüfte
   Netz oder, wenn das VPN läuft, dessen geschützten Weg (`R/fleet_hub_publisher/network.rs:16-26`).
 - Vorbereitete Rollenschlüssel und ein Ursprungsdokument des bisherigen Hubs (`owner.rs:110-179`).
-- Eine Bestätigung der Eigentümerin am Handy (`owner.rs:868-947`) und eine gültige Rolle vom bisherigen Hub. Fehlt sie oder
-  wird sie entzogen, endet der Dienst (`owner.rs:1267-1307`).
+- Eine Bestätigung der Eigentümerin am Handy (`owner.rs:868-947`) und eine gültige Fleet-Rolle vom bisherigen Hub. Fehlt sie
+  oder wird sie entzogen, endet der Dienst (`owner.rs:1267-1307`).
 - Überholt ist die Aussage in `docs/architecture/onion-fleet-bottom-up-analysis-2026-11-30.md`, die Veröffentlichung auf
   Android fehle.
 
@@ -98,13 +101,15 @@ Handy Aufträge über seine eigene Verbindung ab (`R/core/endpoint.rs`, `harw-no
 | Wissen | Fundstelle | Stand |
 | --- | --- | --- |
 | Knotenkennung, Gerät, Mandant, Stufe, Widerruf, Name, Zusatzrecht `approve` | `harw-node-listener/src/identity.rs:133-150` | gebaut |
-| Stufen `observer`, `operator`, `maintainer`, `owner` | `harw-types/src/principal.rs:42` | gebaut |
-| Ende einer Rolle, in eigener Datei neben der Geräteliste | `harw-node-listener/src/identity/role_terms.rs:1-27` | gebaut |
+| Stufen `observer`, `operator`, `maintainer`, `owner` | `harw-types/src/principal.rs:42`; Befehl `harw-cli/src/cli/node.rs:26-39` | gebaut |
+| Ende einer Stufe, in eigener Datei neben der Geräteliste | `harw-node-listener/src/identity/role_terms.rs:1-27` | gebaut |
 | Anfrage stellen, ansehen, mit Prüfsumme entscheiden | `harw-protocol/src/device_access.rs:151`, `450-501` | gebaut |
 | Fleet-Rollen `Worker` und `HubCandidate` mit eigener Knotenadresse | `harw-cloud/harw-cloud-gateway/src/fleet/machine.rs:64-140` | gebaut, nur im Fleet |
+| Fleet-Mitglieder: Kennung, Schlüsselabdruck und Onion-Adresse (`PeerBinding`), aktiver Hub (`HubBinding`) | `harw-cloud/harw-cloud-gateway/src/fleet/machine.rs:64-80`, `121-168`, `471` | gebaut, nur für Fleet-Rollen |
+| Adressen und Zustand von Knoten im NetSec-Dienst (`NodeRecord`, `NodeState`) | `harw-netsec/src/model.rs:157-180`, `state_machine.rs:45` | gebaut, nur Netzplan, ohne Anrufer und Bestätigung |
 | Offene Verbindungen mit Gerät und Beginn | `harw-protocol/src/session_wire.rs:1844-1857` | gebaut |
 | Erreichbarkeit eines Diagnose-Endpunkts | `harw-protocol/src/endpoint.rs:216-235`, `517-535` | gebaut, nur Diagnose; die Zustände nutzen wir weiter (6.1) |
-| Adresse eines normalen Geräts, Aufgaben eines Geräts | – | **fehlt** |
+| Eigene Adresse eines normalen Geräts mit erlaubten Anrufern, Aufgaben eines Geräts | – | **fehlt** |
 
 ## 3. Vergleich
 
@@ -160,7 +165,7 @@ Sie folgt aus dem Aufbau, nicht aus Messungen. Nach S1, H5 und dem Vergleich aus
 | dein Handy mit deinem Server nutzen | **A**. Das ist die Vorgabe und bleibt immer dabei |
 | Nachrichten zwischen deinen Geräten | **D**. Der Hub hebt sie auf, wenn ein Handy gerade schläft (noch zu bauen, H7a) |
 | ein Handy erreichen, während der Server aus ist | **B** oder **C**, zeitweise (noch zu bauen, H7b) |
-| das Handy selbst als Hub benutzen | die vorhandene Rolle Hub-Kandidat |
+| das Handy selbst als Hub benutzen | die vorhandene Fleet-Rolle Hub-Kandidat |
 
 ### 3.5 Vergleich mit einem zweiten Programm
 
@@ -176,7 +181,7 @@ Eigentümerin zustimmt. Zwischenstand von dort:
 
 ## 4. Zielbild: die eigene Adresse
 
-### 4.1 Grundregeln, alle **[neu]**
+### 4.1 Grundregeln, alle **[neu]** außer Regel 3
 
 1. **Ab Werk aus.** Kein Update, kein Hub und kein anderes Gerät kann sie einschalten. Das geht nur am Handy selbst.
 2. **Der Server geht vor.** Baut die App gerade die Verbindung zum Server auf, startet die eigene Adresse erst danach,
@@ -184,7 +189,8 @@ Eigentümerin zustimmt. Zwischenstand von dort:
    bleibt:** arti kann den ganzen App-Prozess beenden, wenn diese Fassung für das Tor-Netz zu alt ist
    (`harw-onion/src/lib.rs:13-16`). Über Onion gibt es das Risiko heute schon. Wer direkt verbunden ist, bekommt es erst durch
    die eigene Adresse. H5 prüft, ob ein eigener Prozess dagegen hilft.
-3. **Eine Adresse ist kein Recht.** Jeder Anruf durchläuft alle Prüfungen aus 4.5.
+3. **Eine Adresse ist kein Recht.** Das ist eine bestehende Regel (Hub-Profile, Abschnitt 3). Jeder Anruf durchläuft alle
+   Prüfungen aus 4.5.
 4. **Eine Adresse je Hub, aktiv nur beim aktiven Server** (5.4). Dazu kommt wie bisher die Adresse eines Hub-Kandidaten.
 5. **Kein ADB, keine Shell, keine Dateien** über diese Adresse. Was dort geht, steht in Abschnitt 6.
 6. **Ohne Aufgabe keine Adresse.** Ist keine Aufgabe gewählt, die eine Adresse braucht, startet sie nicht.
@@ -195,8 +201,8 @@ Eigentümerin zustimmt. Zwischenstand von dort:
 | --- | --- |
 | Onion-Schlüssel | je Hub ein eigener. Bleibt im Tor-Verzeichnis, wird nie ausgelesen (`harw-onion/src/lib.rs:18-19`) |
 | Anrufschlüssel **[neu]** | je Hub ein eigener ML-DSA-65-Schlüssel. Er weist das Handy beim Anruf aus und muss vom Geräteschlüssel verschieden sein, wie bei der Hub-Rolle (`fleet_hub_custody.rs:205-213`) |
-| Getrennte Rollen **[neu]** | Schlüssel, Kennung und Onion-Adresse sind andere als beim Hub-Kandidaten. Dieselbe Prüfung wie `PeerBinding::overlaps` (`harw-cloud/harw-cloud-gateway/src/fleet/machine.rs:75-79`) |
-| Kennung **[neu]** | `phone-addr-` und 32 Hex-Zeichen aus dem Anrufschlüssel. Kein Gerätename |
+| Getrennt halten | Schlüssel, Kennung und Onion-Adresse sind andere als beim Hub-Kandidaten, Schlüssel und Kennung auch andere als beim Gerät selbst. Die Regeln gibt es im Fleet schon: `PeerBinding::overlaps` und `Member::independent_of` (`harw-cloud/harw-cloud-gateway/src/fleet/machine.rs:75-79`, `105-107`). Neu ist nur, dass sie auch hier gelten |
+| Kennung | eine normale `NodeId`, keine neue Art. Gebaut wie beim Hub-Kandidaten (`fleet_hub_custody.rs:494-496`): Vorsilbe `phone-addr-` **[neu]** und 32 Hex-Zeichen aus dem Abdruck des Anrufschlüssels. Kein Gerätename |
 | Ablage | Anrufschlüssel: `noBackupFilesDir/device-address-v1/<Profilkennung>/`, verschlüsselt über den Android-Keystore wie `WrappedKeyDomain.FleetHub`. Onion-Schlüssel: daneben im Verzeichnis von arti, im privaten App-Speicher, wie bei der Hub-Rolle |
 | Verlorener Schlüssel | keine stille Neuanlage. Meldung `KEY_LOST`, dann neu einrichten und neu bestätigen |
 
@@ -212,9 +218,11 @@ Der Hub bekommt „aus“ und gibt die Adresse nicht mehr heraus. Ist er nicht e
 Verbinden nach. Schlüssel und Adresse bleiben gespeichert. „Adresse löschen“ entfernt beides.
 
 **Erneuern [neu].** Nötig, wenn die Adresse in falsche Hände geraten ist. Das Handy legt eine neue Onion-Adresse an und
-unterschreibt den Wechsel mit seinem Anrufschlüssel und einer höheren Nummer. Bleibt der Anrufschlüssel gleich, sehen die
-Besitzergeräte nur einen Hinweis. Ein neuer Anrufschlüssel braucht eine neue Bestätigung. Die alte Adresse läuft 10 Minuten
-aus, wie beim Hub-Kandidaten. „Alte sofort abschalten“ ist wählbar. Wird ein Gerät
+meldet sie wie in 5.1 mit der nächsten Nummer. Nummer und Prüfung gibt es schon: `LocatorGeneration` und
+`validate_rotation_candidate` (`harw-onion/src/rotation.rs:40`, `109`). Den signierten Adresswechsel aus
+`harw-protocol/src/onion_rollover.rs` brauchen wir hier nicht, denn Anrufer erfahren die neue Adresse nur vom Hub. Bleibt der
+Anrufschlüssel gleich, sehen die Besitzergeräte nur einen Hinweis. Ein neuer Anrufschlüssel braucht eine neue Bestätigung.
+Die alte Adresse läuft 10 Minuten aus, wie beim Hub-Kandidaten. „Alte sofort abschalten“ ist wählbar. Wird ein Gerät
 widerrufen, das die Adresse kannte, schlägt die App das Erneuern vor und wählt „Alte sofort abschalten“ vor.
 
 ### 4.4 Laufzeiten, alle **[neu]**
@@ -237,13 +245,13 @@ abgewiesener Anrufe, keine Adresse.
    in der Liste stehen. Unbekannte werden abgewiesen, bevor das Handy selbst unterschreibt
    (`harw-node-transport/src/identity.rs:111-118`).
 2. **Gerät:** nicht widerrufen, gleicher Mandant, vom Besitzergerät als Anrufer ausgewählt.
-3. **Rolle:** noch nicht beendet und hoch genug für die Aufgabe (Abschnitt 6).
+3. **Stufe:** noch nicht beendet und hoch genug für die Aufgabe (Abschnitt 6).
 4. **Freigabe:** Die Aufgabe ist am Handy eingeschaltet **und** im Hub bestätigt.
 5. **Frische [neu]:** Die Liste vom Hub ist höchstens 24 Stunden alt. Danach zieht das Handy die Adresse zurück, bis es
    wieder Kontakt zum Hub hatte. So wirkt ein Widerruf spätestens nach einem Tag, auch ohne Server.
 
 **Auch laufende Anrufe werden geprüft [neu].** Vor jeder Nachricht gelten die Schritte 2 bis 5 erneut. Jede neue Liste,
-jedes Ende einer Rolle und der Ablauf der 24 Stunden trennt sofort alle Anrufe, die nicht mehr passen. So hält es der Server
+jedes Ende einer Stufe und der Ablauf der 24 Stunden trennt sofort alle Anrufe, die nicht mehr passen. So hält es der Server
 bei sich schon heute (`harw-node-listener/src/lib.rs:387-402`, `587`). Hier muss es eigens gebaut werden, weil H5 dessen
 Annahme nicht benutzt.
 
@@ -318,7 +326,10 @@ Handy                               Hub                              Besitzerger
 ```
 
 - **Meldung:** nur über die angemeldete Verbindung des Handys. Gerät und Mandant nimmt der Hub aus der Verbindung. Der
-  Anrufschlüssel unterschreibt Hub, Mandant, Gerät, Adresse, Nummer und eine frische Zufallszahl des Hubs.
+  Anrufschlüssel unterschreibt Hub, Mandant, Gerät, Adresse, Nummer und eine frische Zufallszahl des Hubs. Das beweist nur
+  seinen Besitz, wie beim Anmelden eines Geräts (`enrollment_proof_message`, `harw-node-transport/src/identity.rs:69-77`),
+  mit eigener Kennzeichnung. Einen Adresswechsel gegenüber anderen Geräten unterschreibt er nie: Dafür verlangt Harwness
+  einen eigenen Schlüssel, nie den Verbindungsschlüssel (`harw-protocol/src/onion_rollover.rs:81-82`).
 - **Probeanruf:** Der Hub wählt die Adresse und prüft den Anrufschlüssel. Er tut das bei der Meldung, auf Knopfdruck und
   höchstens alle 10 Minuten **[neu]**. Er fragt nicht dauernd nach, das kostet Akku.
 - **Bestätigen** darf nur ein Gerät mit Stufe `owner` **und** dem Recht `approve`. Das ist die bestehende Regel für
@@ -337,12 +348,18 @@ Handy                               Hub                              Besitzerger
   dort anrufen dürfen.
 - Datei `device-addresses-v1.json` neben `device-access-v1.json` (`harw-cli/src/device_access/ledger.rs:34`). Die Geräteliste
   `node-devices.conf` bleibt unverändert. Ältere Gateways lesen sie weiter.
+- **Warum kein vorhandener Speicher passt:** Das Fleet-Buch (`FleetSnapshot`) kennt nur `Worker` und `HubCandidate`. Der
+  NetSec-Dienst kennt nur den Netzplan und gibt seine Liste ganz heraus, nicht je Anrufer. Beide bleiben unverändert, und
+  das neue Buch wiederholt nichts aus ihnen.
 - **Die Geräteliste entscheidet immer [neu].** Bei jeder Ausgabe prüft der Hub das Buch gegen Widerruf, Geräteschlüssel und
-  Ende der Rolle. Das gilt für `list`, `callers` und `probe`. Löschen im Buch ist nur Aufräumen.
-- Fehlt die Datei oder ist sie beschädigt, gilt: keine Adresse, keine Aufgabe. Anmelden und Rollen gehen normal weiter.
-- **Felder je Gerät:** `device` und `device_key` (Abdruck aus der Geräteliste), `address`, `call_key`, `generation`,
-  `offered` und `confirmed` (Aufgaben), `callers` (höchstens 16 **[neu]**), `state` (`waiting`, `active`, `off`, `stale`),
-  `reported_at`, `verified_at`.
+  Ende der Stufe. Das gilt für `list`, `callers` und `probe`. Löschen im Buch ist nur Aufräumen.
+- Fehlt die Datei oder ist sie beschädigt, gilt: keine Adresse, keine Aufgabe. Anmelden und Stufen gehen normal weiter.
+- **Felder je Gerät:** `device` und `device_key` (Abdruck aus der Geräteliste), `node`, `call_key` und `address` (Kennung,
+  Schlüssel und Adresse wie `node`, `fingerprint` und `onion` in `PeerBinding`), `generation` (`LocatorGeneration`),
+  `offered` und `confirmed` (Aufgaben), `callers` (höchstens 16 **[neu]**), `state` (`waiting`, `active`, `off`),
+  `reported_at`, `verified_at`. Den Mandanten liefert die Geräteliste.
+- `state` gehört zum Eintrag, nicht zum Knoten. `NodeState` bleibt, wie es ist. „Veraltet“ (5.3) wird aus den beiden Zeiten
+  berechnet und nicht gespeichert, denn Erreichbarkeit ist nie ein Zustand (Hub-Profile, Abschnitt 6.1).
 - **Feste Fehlercodes [neu]:** `NOT_CONFIRMED`, `OWNER_REQUIRED` (Stufe oder `approve` fehlt), `CHANGED`, `OLD_GENERATION`,
   `BAD_PROOF`, `TOO_MANY`, `STALE`, `NO_NETWORK`, `OTHER_VPN`, `KEY_LOST`, `TEARDOWN`, `BUSY`. Eigener Fehlertyp je Crate,
   ohne freien Text. Adressen stehen in keinem Protokoll, höchstens gekürzt über `OnionLocator::redacted`.
@@ -355,7 +372,7 @@ Handy                               Hub                              Besitzerger
 | Gerät widerrufen (`harw device revoke`) | ab dann gibt der Hub weder seine Adresse noch das Gerät als Anrufer heraus, auch wenn das Buch noch nicht aufgeräumt ist (5.2). Verbundene Handys bekommen sofort die neue Liste und trennen offene Anrufe |
 | Handy verloren | Gerät widerrufen. Andere Geräte erfahren es beim nächsten Abgleich, spätestens nach 24 Stunden gilt ihre Liste nicht mehr |
 | Gerät neu angemeldet | anderer Schlüssel, also alter Eintrag ungültig. Neu melden, neu bestätigen |
-| Veraltet **[neu]** | 7 Tage weder Meldung noch gelungene Probe: `stale`. Der Hub gibt die Adresse nicht mehr heraus. Die nächste Meldung macht sie wieder gültig |
+| Veraltet **[neu]** | 7 Tage weder Meldung noch gelungene Probe: Antwort `STALE`. Der Hub gibt die Adresse nicht mehr heraus. Die nächste Meldung macht sie wieder gültig |
 | Profil am Handy gelöscht | Schlüssel und Adresse dieses Hubs werden gelöscht. Vorher ein Versuch, sich abzumelden |
 
 ### 5.4 Zwei Hubs
@@ -380,6 +397,8 @@ Der Hub kann auf ein anderes Gerät wechseln (`docs/superpowers/specs/2026-11-30
 
 - Der alte Hub gibt nach der Übergabe keine Adressen und Anruferlisten mehr heraus. Das Handy zieht die alte Adresse zurück,
   sobald es von der bestätigten Übergabe weiß, spätestens wenn die Liste 24 Stunden alt ist.
+- Welcher Hub gilt, sagt allein das vorhandene `HubBinding` mit seiner Nummer (`generation`). Eine eigene Umzugsnummer gibt
+  es nicht.
 - Dem neuen Hub vertraut das Handy erst nach bestätigter Übergabe oder neuem Koppeln, nie wegen eines Anrufs.
 - Danach fragt die App einmal: „Dein Server ist umgezogen. Eigene Adresse dort wieder einrichten?“ Bei Ja gibt es neue
   Schlüssel, eine neue Adresse, eine neue Meldung und eine neue Bestätigung.
@@ -395,7 +414,7 @@ Preis: einmal neu bestätigen. Gewinn: Die Übergabe bleibt unverändert, und de
 | Frage | Wer antwortet | Beispiel |
 | --- | --- | --- |
 | **Was kann es?** | das Gerät selbst, je nach App-Fassung | „Nachrichten empfangen“ |
-| **Was darf es?** | der Hub, aus Rolle, Ende und Freigabe | „bis 12. Januar“ |
+| **Was darf es?** | der Hub, aus Stufe, Ende und Freigabe | „bis 12. Januar“ |
 | **Ist es gerade erreichbar?** | der Hub, nur aus eigener Beobachtung | „verbunden seit 09:12“ |
 
 Die drei Angaben stehen immer getrennt. Keine wird aus einer anderen geraten. Fehlt eine, steht dort „unbekannt“.
@@ -413,12 +432,14 @@ Die drei Angaben stehen immer getrennt. Keine wird aus einer anderen geraten. Fe
 | Server bedienen, immer an | Du bedienst von hier aus den Server | Stufe des Geräts (`PermissionTier`) | nein | gebaut |
 | Direkte Nachrichten | Ausgewählte Geräte schicken Texte, auch ohne Server | Anrufer mindestens `operator` **[neu]** | ja | geplant, H7b. Über den Hub geht es ohne Adresse, H7a |
 | Diagnose für meine anderen Geräte | Ausgewählte Geräte sehen Stand und Diagnose, nur solange der Server läuft | Anrufer `owner` und stehende Freigabe `StandingGrant` (`harw-protocol/src/endpoint.rs:406`) | nein | gebaut. Hier nur ein Link zur vorhandenen Freigabe, kein Haken |
-| Aufgaben ausführen | Der Hub darf dem Gerät Arbeit geben | Fleet-Rolle `Worker` | eigene der Rolle | am Handy **nicht** gebaut; ausgegraut |
-| Hub-Kandidat | Das Gerät kann den Hub übernehmen | Fleet-Rolle `HubCandidate` | eigene der Rolle | gebaut, bleibt im Bildschirm „Fleet-Hub“ |
+| Aufgaben ausführen | Der Hub darf dem Gerät Arbeit geben | Fleet-Rolle `Worker` | eigene der Fleet-Rolle | am Handy **nicht** gebaut; ausgegraut |
+| Hub-Kandidat | Das Gerät kann den Hub übernehmen | Fleet-Rolle `HubCandidate` | eigene der Fleet-Rolle | gebaut, bleibt im Bildschirm „Fleet-Hub“ |
 
 - Es gibt **kein zweites Rechtesystem**. Die Auswahl kann ein Recht nur ausblenden, nie geben. Es gilt immer das Kleinste aus
-  Können, Auswahl am Handy, Bestätigung im Hub und Rolle.
-- `Worker` und `HubCandidate` zeigt der Hub nur an, wenn sie im Fleet wirklich erteilt sind.
+  Können, Auswahl am Handy, Bestätigung im Hub und Stufe. So rechnet Harwness auch sonst (Hub-Profile, Abschnitt 10).
+- `Worker` und `HubCandidate` zeigt der Hub nur an, wenn sie im Fleet wirklich erteilt sind (`RoleGrant`, nicht widerrufen).
+- Aktiver Hub und Worker dürfen nicht im selben Prozess laufen (Hub-Profile, Abschnitt 6). Wird „Aufgaben ausführen“ am
+  Handy gebaut und das Handy wird selbst Hub, muss es enden oder in einem eigenen Prozess laufen.
 - **Eine Nachricht ist Auskunft, nie eine Freigabe.** Das gilt wie in `phone-access-requests-and-tools.md`, Abschnitt 6.
 
 ### 6.3 In der App
@@ -530,7 +551,7 @@ Jedes Paket bringt seine Tests mit. Neue Crates sind nicht nötig. Eigene Fehler
 | H2 Buch im Hub | Datei, Regeln aus 5 samt `may_decide` und Abgleich mit der Geräteliste, Aufräumen beim Widerruf, Schluss nach Übergabe des Hubs, Einhängen in Host und Anschlüsse, Probeanruf | neu `harw-cli/src/device_address.rs`, `device_address/{ledger,probe,tests}.rs`, `harw-session-host/src/host/device_address.rs`; Zeilen in `harw-protocol/src/session_port.rs`, `harw-session-ws/src/dispatch.rs`, `harw-session-remote/src/port.rs`, `harw-session-host/src/host.rs`, `harw-cli/src/session_serve_remote.rs` | H1 | Gerät widerrufen: Es verschwindet sofort aus Liste und Anrufern, auch wenn der Befehl vor dem Aufräumen abbricht. Besitzergerät ohne `approve`: wird abgewiesen, nichts ändert sich. Datei beschädigt: Anmelden geht weiter, Adressen stehen auf „keine“ | – |
 | H3 Schlüssel am Handy | Anrufschlüssel und Onion-Adresse je Profil, Löschen mit dem Profil | neu `R/device_address/{mod,custody,identity,error}.rs`; `K/WrappedKeyDomain.kt`, `K/PlatformKeystore.kt`, `K/DeviceStore.kt` | H1 | App neu gestartet: dieselbe Adresse. Schlüssel weg: klare Meldung statt heimlich neuer Adresse | Neustart, Keystore-Eintrag löschen |
 | H4 Netz teilen | Eine Netzbeobachtung für mehrere Dienste, je Dienst eigener `role_lease`. Verhalten des Hub-Kandidaten bleibt gleich | `R/fleet_hub_publisher/network.rs`, `K/FleetPublisherNetworks.kt`, `K/FleetHubRoleService.kt` | – | Hub-Kandidat und eigene Adresse zugleich: Stoppst du die eine, läuft die andere weiter | beides starten, einzeln stoppen |
-| H5 Dienst am Handy | Veröffentlichen, Neustart nach Netzwechsel, Prüfungen und Grenzen aus 4.5, Zustände aus 4.7. Annahme direkt über `serve_io_fn` (`harw-node-transport/src/server.rs:363`), ohne die Gateway-Annahme. Deshalb eigenes Trennen laufender Anrufe. Klären: eigener Prozess, Bremse an den Einstiegspunkten | neu `R/device_address/{publisher,intake,supervisor}.rs`; `harw-onion/src/server/mod.rs` (Grenze für ungeprüfte Wege); `mobile/rust/Cargo.toml` (Funktion `device-address`), `mobile/scripts/build-native` | H1, H3, H4, S6 | Fremdes Gerät mit richtiger Adresse kommt nicht hinein. Netzwechsel: gleiche Adresse, wieder erreichbar. Serververbindung bleibt dabei bestehen. Tablet mitten im Anruf widerrufen, Rolle endet, Liste läuft ab: Der Anruf endet jeweils sofort. Fremder klopft pausenlos: Laufende Anrufe bleiben, die App schlägt „Adresse erneuern“ vor. Handy selbst widerrufen: Die Adresse geht aus und bleibt aus | WLAN zu Mobilfunk, Harw-VPN an und aus, anderes VPN |
+| H5 Dienst am Handy | Veröffentlichen, Neustart nach Netzwechsel, Prüfungen und Grenzen aus 4.5, Zustände aus 4.7. Annahme direkt über `serve_io_fn` (`harw-node-transport/src/server.rs:363`), ohne die Gateway-Annahme. Deshalb eigenes Trennen laufender Anrufe. Klären: eigener Prozess, Bremse an den Einstiegspunkten | neu `R/device_address/{publisher,intake,supervisor}.rs`; `harw-onion/src/server/mod.rs` (Grenze für ungeprüfte Wege); `mobile/rust/Cargo.toml` (Funktion `device-address`), `mobile/scripts/build-native` | H1, H3, H4, S6 | Fremdes Gerät mit richtiger Adresse kommt nicht hinein. Netzwechsel: gleiche Adresse, wieder erreichbar. Serververbindung bleibt dabei bestehen. Tablet mitten im Anruf widerrufen, Stufe endet, Liste läuft ab: Der Anruf endet jeweils sofort. Fremder klopft pausenlos: Laufende Anrufe bleiben, die App schlägt „Adresse erneuern“ vor. Handy selbst widerrufen: Die Adresse geht aus und bleibt aus | WLAN zu Mobilfunk, Harw-VPN an und aus, anderes VPN |
 | H6 App | „Dieses Gerät“, Einrichten, Laufzeiten, Meldung, Wiederkommen nach Neustart und Update, Prüfung von `REASON_USER_REQUESTED`, Wechsel und Umzug des Servers, Karte für Besitzergeräte. **Bleibt unsichtbar, bis H7b fertig ist** | neu `R/core/device_address.rs` (Befehle an den Hub), `K/DeviceAddressService.kt`, `K/DeviceScreen.kt`; `K/SettingsHub.kt`, `K/ConnectionBootReceiver.kt`, `K/AccessRequestsScreen.kt`, `AndroidManifest.xml`, Texte in vier Sprachen | H2, H5 | Schalter nie berührt: kein Dienst, keine Meldung, kein Schlüssel angelegt. „1 Stunde“ endet nach 1 Stunde. Nach Neustart kommt nur „dauerhaft“ beim aktiven Server wieder. „Stopp“, dann Neustart oder Update: Die Adresse bleibt aus, bis du zustimmst. Server gewechselt: Die alte Adresse ist aus | Neustart, Update, Stopp in der App-Liste, zwei Profile auf „dauerhaft“, eine Nacht mit `dumpsys deviceidle` [DOZE] |
 | H7a Nachrichten über den Hub | Texte von Gerät zu Gerät. Den Absender setzt der Hub aus der angemeldeten Verbindung. Er hebt sie für ein schlafendes Gerät auf. Grenzen wie in N12: 4 KiB, 64 ungelesene je Gerät, 24 Stunden **[neu]**. Anzeige in der App | neu `harw-protocol/src/device_message.rs`, `harw-session-host/src/host/device_message.rs`, `K/DeviceMessages.kt` | Absprache mit N12 | Zweites Handy schläft: Es bekommt die Nachricht nach dem Aufwachen, genau einmal und mit richtigem Absender | zwei Handys, eines im Schlaf |
 | H7b Nachrichten direkt | Anwählen eines eigenen Geräts. Erst über den Hub, direkt nur, wenn der Hub nicht antwortet. Gleiche Kennung auf beiden Wegen, damit nichts doppelt ankommt. Der Absender kommt aus dem geprüften Schlüssel, nie aus dem Text. Danach wird der Schalter aus H6 sichtbar | neu `R/device_address/caller.rs`, `R/device_address/intake.rs` | H5, H6, H7a | Server aus, beide Handys wach: Nachricht kommt einmal an. Server an: ebenfalls genau einmal | zwei Handys, Server stoppen |
