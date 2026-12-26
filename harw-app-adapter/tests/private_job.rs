@@ -254,3 +254,37 @@ fn j6() {
         }
     ));
 }
+
+#[test]
+fn sparse_reader_coverage_is_independent_of_batch_completion() {
+    let mut p = plan();
+    p.ordered_piece_refs.push(piece(4));
+    let receipts = [receipt(1), receipt(2), receipt(3)];
+    for labels in [vec![], vec![1], vec![1, 3]] {
+        // Simulate exact authenticated PieceRef membership, never a client cursor.
+        let confirmed: std::collections::BTreeSet<_> = labels.iter().copied().map(piece).collect();
+        let prefix = p
+            .ordered_piece_refs
+            .iter()
+            .take_while(|f| confirmed.contains(*f))
+            .count();
+        for validated in [0, p.watermark(job(), &receipts, |_| true)] {
+            for i in 1..=3 {
+                let allowed = |frontier| {
+                    p.permits_prior(Purpose::TranslationOnly, &piece(i), &piece(4), frontier)
+                };
+                assert_eq!(
+                    allowed(Frontier::Reader { confirmed: prefix }),
+                    i == 1 && !labels.is_empty()
+                );
+                assert_eq!(
+                    allowed(Frontier::Job {
+                        validated,
+                        granted: true
+                    }),
+                    validated == 3
+                );
+            }
+        }
+    }
+}

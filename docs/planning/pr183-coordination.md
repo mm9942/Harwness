@@ -1,0 +1,32 @@
+# PR #183 — Integration and ownership ledger
+
+**Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
+**Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
+**Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
+**Updated:** 2026-12-26 21:05 UTC.
+
+This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
+
+## Active ownership and handoff
+
+| Workstream | Primary write scope | Current source/evidence | Next handoff |
+| --- | --- | --- | --- |
+| App Adapter SDK and private translation jobs | `harw-app-adapter/`; narrowly claimed existing host registry/job/authority integration points | SDK `2990f91fcee9c2f6f68ed013c7a0bca3e73c9c28`: ARM64 native library + Kotlin bindings built, synthetic tests; `6be16f9809ee913c5e552bdf975c04dc3fec1f36`: sparse reader coverage regression (7 private-job tests reported passing) | Zero ambient-tool authority and durable idempotent piece reservation/receipt through existing Job System; Android runtime/packaging still needs evidence |
+| TUI presentation and startup | `harw-tui/` and `docs/planning/tui-presentation-latency/`; narrowly identified bootstrap hot path, claim shared files before edits | Initial source integrated at `707cf3a5`; 136 standalone focused tests and CLI build reported; synthetic startup benchmark | Before/after startup measurement, reviewable isolated change and combined regression |
+| Runtime configuration expansion | Existing local CLI settings mutation/schema/validation paths; no renderer, SDK or transport ownership | P0 CLI typed configuration and pre-save validation in progress; 4 integration tests written, build/result pending | Isolated reviewed patch; exact changed paths and completed proof, preserve remote allowlist |
+| Onion/Arti transport lifecycle | Existing transport lifecycle, connection deadline and bootstrap/dial paths; no TUI/SDK/settings ownership | Local focused implementation in progress; expired deadline must not initiate bootstrap or dial | Isolated reviewed patch and deterministic tests, no live relay or device claims |
+| Browser/reader clients | Independent application repositories; only public shared API/contract changes belong in this PR | Client integration ongoing; no public client-specific source or private data in this repository | Share SDK revision and capability/error/ABI evidence; track feature gaps independently |
+| Additional configuration work following #180 | Contributor claims precise domain and paths before implementation | Reconcile against current branch, do not assume pending work has landed | On verified handoff, integrate without overwriting existing changes |
+
+## Collaboration protocol
+
+1. **Before editing:** read the current PR head and this ledger. Record the intended requirement, narrow file/crate scope, source base SHA, contributor/workstream and expected acceptance test in the PR discussion or ledger. Coordinate any overlapping file with its current owner first. Changes to shared registry, macros, root Cargo files, provider or authority policy require explicit cross-workstream coordination.
+2. **During implementation:** keep independent worktrees/branches and small reviewable commits. Use parallel subagents only for disjoint bounded read/plan/edit work. Subagents must not execute shell/process/Cargo/test/build/compiler/install/debugger. No one tails or streams debug/build logs; the main task agent alone runs the necessary builds and tests and reads completed outputs and exit codes. Avoid duplicate builds on unchanged inputs.
+3. **Handoff:** provide base/head SHA, exact changed paths, requirement coverage, reviewer findings, exact command/results and remaining limits. Explicitly label source-only, compiled, fixture-tested, integrated, physical-device/live-runtime verified, or blocked. Include only public-safe repository material; exclude credentials, private application content, private conversations, user data and unpublished results.
+4. **Integration:** merge/cherry-pick the reviewed narrow delta into the current draft head, never overwrite another contributor's changes and never force-push. Re-read the head immediately before updating. If a changed file overlaps or the expected ref is stale, reconcile with the owner before retrying. Keep the public branch current after each reviewed milestone; announce the resulting SHA in this ledger/PR so other contributors can fetch it and continue.
+5. The common draft is a coordination surface, not a release. No merge to dev or deployment until explicit acceptance. All #180 acceptance chains and new feature gates remain independently tracked. Use the existing Harw authority, job, workbench, transport and cryptographic systems rather than parallel substitutes.
+
+## Integration evidence
+
+- `707cf3a5`: reviewed TUI overlay on SDK `2990f91f`; no combined build claim.
+- `6be16f98`: regression-only source delta, `harw-app-adapter/tests/private_job.rs`. Sparse confirmed reader coverage does not increase when background translation advances. Conservative prefix projection is distinct from exact membership. Seven private-job tests reported by the SDK workstream; combined draft build and production host dispatch are still open.
