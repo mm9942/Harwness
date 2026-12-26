@@ -6,6 +6,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+harw-secrets = { path = "../../harw-secrets" }
+secrecy = "0.8"
 harw-app-adapter-host = { path = "../host" }
 harw-app-adapter = { path = ".." }
 harw-core-bridge = { path = "../../harw-core-bridge" }

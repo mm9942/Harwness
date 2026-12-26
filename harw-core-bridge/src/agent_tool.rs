@@ -455,6 +455,12 @@ impl AgentToolAdapter {
         args: serde_json::Value,
     ) -> Result<OpOutput, OpError> {
         use tracing::Instrument;
+        // Projection-only operations never admit the generic JSON/spawn path.
+        if self.authority_reducer == "reduce_to_projection_only"
+            || self.child_name == "private_translator"
+        {
+            return Err(OpError::NotAvailable("private host only".into()));
+        }
         let json_bytes = args.to_string().len();
         let span = tracing::info_span!(
             "operation.agent_tool",
@@ -2532,6 +2538,7 @@ fn paused_child_result(
 /// `harw_registry_defaults::authority::REDUCE_TO_READ_*` (W5/RD), ebenso ihre
 /// Permission-Obergrenzen (siehe [`reducer_ceiling`]).
 const KNOWN_AUTHORITY_REDUCERS: &[&str] = &[
+    "reduce_to_projection_only",
     "reduce_to_read_only",
     "reduce_to_read_execute",
     "reduce_to_read_registry",
@@ -2577,6 +2584,7 @@ const KNOWN_AUTHORITY_REDUCERS: &[&str] = &[
 /// `Some(PermissionSet)` für eine bekannte Kennung, sonst `None`.
 fn reducer_ceiling(name: &str) -> Option<PermissionSet> {
     let permissions: &[Permission] = match name {
+        "reduce_to_projection_only" => &[],
         "reduce_to_read_only" => &[Permission::ReadWorkspace],
         "reduce_to_read_execute" => &[Permission::ReadWorkspace, Permission::ExecuteProcess],
         "reduce_to_read_registry" => &[Permission::ReadWorkspace, Permission::ReadCargoRegistry],
@@ -2626,6 +2634,9 @@ fn reducer_ceiling(name: &str) -> Option<PermissionSet> {
 /// Reine Funktion (bis auf das `tracing`-Event), lock-frei, threadsicher.
 pub(crate) fn resolve_authority_reducer(name: &str) -> fn(&SandboxSpec) -> SandboxSpec {
     match name {
+        "reduce_to_projection_only" => {
+            |parent| restrict_without_network(parent, "reduce_to_projection_only")
+        }
         "reduce_to_read_only" => reduce_to_read_only,
         "reduce_to_read_execute" => reduce_to_read_execute,
         "reduce_to_read_registry" => reduce_to_read_registry,
@@ -5482,6 +5493,26 @@ specialization = "bridge-contract-test"
     }
 
     #[tokio::test]
+    async fn projection_only_blocks_generic_calls_before_argument_handling() -> TestResult {
+        let mut adapter = AgentToolAdapter::from_operation(Arc::new(AgentOp))
+            .ok_or(TestError::Missing("agent"))?;
+        let (ctx, tmp) = make_test_ctx()?;
+        let original = adapter.authority_reducer;
+        adapter.authority_reducer = "reduce_to_projection_only";
+        let first = adapter.invoke(&ctx, serde_json::Value::Null).await;
+        adapter.authority_reducer = original;
+        adapter.child_name = "private_translator";
+        let second = adapter.invoke(&ctx, serde_json::json!({})).await;
+        std::fs::remove_dir_all(tmp).ok();
+        for result in [first, second] {
+            assert!(
+                matches!(result, Err(OpError::NotAvailable(msg)) if msg == "private host only")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invoke_returns_not_available_in_skeleton_phase() -> TestResult {
         let adapter = AgentToolAdapter::from_operation(Arc::new(AgentOp))
             .ok_or(TestError::Missing("Erwartet Some"))?;
@@ -5784,6 +5815,21 @@ specialization = "bridge-contract-test"
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_only_strips_all_permissions_and_hosts() -> TestResult {
+        let (ctx, tmp) = make_test_ctx()?;
+        let parent = SandboxSpec::from_resolved_for_test(
+            ctx.sandbox().workspace().clone(),
+            PermissionSet::from_policy(ALL_PERMISSIONS),
+            NetworkScope::from_hosts(["example.org".to_owned()]),
+        );
+        std::fs::remove_dir_all(tmp).ok();
+        let child = resolve_authority_reducer("reduce_to_projection_only")(&parent);
+        assert_eq!(child.permissions().iter().count(), 0);
+        assert_eq!(child.network_scope(), &NetworkScope::empty());
         Ok(())
     }
 
