@@ -16,6 +16,7 @@
 //! - [`LifecycleStatus`]: abgeleiteter Status zu einem Zeitpunkt.
 //! - [`ExplicitSelection`] und [`RetiredModelError`]: Ergebnis einer expliziten Auswahl.
 //! - [`LifecycleEntry`], [`bundled_lifecycles`], [`lookup`]: eingebettete Tabelle.
+//! - [`lifecycle_vendor`]: Anbieter-Schlüssel für die Tabelle aus Name und Basis-URL.
 //! - [`enforce_explicit`], [`implicitly_selectable_bundled`]: Prüfung gegen die eingebettete Tabelle.
 //!
 //! # Fehlerquellen
@@ -367,6 +368,61 @@ fn anthropic_haiku_5_5() -> Option<LifecycleEntry> {
             earliest_retirement_at: Some(date_only(2027, 10, 7)?),
             replacements: Vec::new(),
         },
+    })
+}
+
+/// Anbieter-Schlüssel der Anthropic-Einträge in der Lebenszyklus-Tabelle.
+const ANTHROPIC_VENDOR: &str = "anthropic";
+/// Offizieller Host der Anthropic-API.
+const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
+
+/// Bestimmt den Anbieter-Schlüssel für Abfragen der Lebenszyklus-Tabelle.
+///
+/// `base_url` ist die vollständige Basis-URL samt Schema. Zeigt sie auf die
+/// offizielle Anthropic-API, ist das Ergebnis `"anthropic"`, egal wie der
+/// Provider konfiguriert heißt. Sonst bleibt `provider` unverändert: Der Name
+/// `anthropic` und die Einträge anderer Anbieter gelten weiter, ein fremder
+/// Dienst findet keinen Eintrag und bleibt damit unbekannt.
+///
+/// `api = "anthropic-messages"` allein genügt nicht, denn auch fremde Dienste
+/// sprechen dieses Format. Das Ergebnis ist nur ein Suchschlüssel, kein
+/// Anzeigename und keine Vertrauens- oder Zugangsdaten-Entscheidung.
+///
+/// # Examples
+/// ```rust
+/// use harw_model_catalog::lifecycle::lifecycle_vendor;
+/// assert_eq!(
+///     lifecycle_vendor("claude-api", "https://api.anthropic.com/v1"),
+///     "anthropic"
+/// );
+/// assert_eq!(
+///     lifecycle_vendor("my-proxy", "https://proxy.example/v1"),
+///     "my-proxy"
+/// );
+/// ```
+#[must_use]
+pub fn lifecycle_vendor<'a>(provider: &'a str, base_url: &str) -> &'a str {
+    if is_official_anthropic_api(base_url) {
+        ANTHROPIC_VENDOR
+    } else {
+        provider
+    }
+}
+
+/// `true`, wenn `base_url` exakt `https://api.anthropic.com` auf Port 443 ist.
+///
+/// `reqwest::Url` schreibt den Host klein; ein abschließender Punkt zählt als
+/// derselbe Host. Subdomains, andere Ports, Benutzerangaben und nicht
+/// lesbare URLs zählen nicht.
+fn is_official_anthropic_api(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() == Some(443)
+            && url
+                .host_str()
+                .is_some_and(|host| host.strip_suffix('.').unwrap_or(host) == ANTHROPIC_API_HOST)
     })
 }
 
@@ -759,5 +815,78 @@ mod tests {
         ));
         assert!(implicitly_selectable_bundled("nope", "x", in_window));
         Ok(())
+    }
+
+    #[test]
+    fn lifecycle_vendor_resolves_official_host_for_any_provider_name() -> TestResult {
+        for base_url in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1",
+            "https://API.Anthropic.COM./v1",
+            "https://api.anthropic.com:443/v1",
+        ] {
+            assert_eq!(
+                lifecycle_vendor("claude-api", base_url),
+                "anthropic",
+                "{base_url}"
+            );
+        }
+
+        let model = "claude-sonnet-4-5-20250929";
+        let now = utc(2026, 10, 27, 0)?;
+        let by_name = enforce_explicit("claude-api", model, now)
+            .map_err(ctx("configured name has no entry"))?;
+        assert_eq!(by_name, None);
+
+        let vendor = lifecycle_vendor("claude-api", "https://api.anthropic.com/v1");
+        let warning = enforce_explicit(vendor, model, now)
+            .map_err(ctx("deprecated model stays selectable"))?
+            .ok_or(TestError::Missing("deprecation warning"))?;
+        assert!(warning.contains(model));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_vendor_rejects_lookalike_and_foreign_hosts() {
+        let entries = bundled_lifecycles();
+        for base_url in [
+            "https://api.anthropic.com.example.org/v1",
+            "https://example.org/api.anthropic.com/v1",
+            "https://example.org/?host=api.anthropic.com",
+            "https://api.anthropic.com@example.org/v1",
+            "https://user:pw@api.anthropic.com/v1",
+            "https://eu.api.anthropic.com/v1",
+            "https://notapi.anthropic.com/v1",
+            "https://anthropic.com/v1",
+            "http://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            // Fremder Dienst mit demselben Wire-Format.
+            "https://proxy.example/anthropic/v1/messages",
+            "api.anthropic.com",
+            "",
+        ] {
+            let vendor = lifecycle_vendor("claude-api", base_url);
+            assert_eq!(vendor, "claude-api", "{base_url}");
+            assert!(
+                lookup(&entries, vendor, "claude-sonnet-4-5-20250929").is_none(),
+                "{base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_vendor_keeps_provider_names() {
+        let entries = bundled_lifecycles();
+
+        for base_url in ["https://proxy.example/v1", ""] {
+            assert_eq!(lifecycle_vendor("anthropic", base_url), "anthropic");
+        }
+        let mistral = lifecycle_vendor("mistral", "https://api.mistral.ai/v1");
+        assert_eq!(mistral, "mistral");
+        assert!(lookup(&entries, mistral, "mistral-ocr-4-0").is_some());
+        assert_eq!(
+            lifecycle_vendor("openai", "https://api.openai.com/v1"),
+            "openai"
+        );
     }
 }
