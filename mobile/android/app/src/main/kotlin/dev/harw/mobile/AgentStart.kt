@@ -322,7 +322,7 @@ private fun AgentChoiceRow(
 @Composable
 internal fun rememberRunsOnDevice(local: Boolean, sessionId: String?, refresh: Int): Boolean? {
     val context = LocalContext.current
-    val runs by produceState<Boolean?>(if (local) null else false, local, sessionId, refresh) {
+    val runs by produceState<Boolean?>(if (local) null else false, local, sessionId, refresh, chatModelRevision(local)) {
         if (!local) {
             value = false
             return@produceState

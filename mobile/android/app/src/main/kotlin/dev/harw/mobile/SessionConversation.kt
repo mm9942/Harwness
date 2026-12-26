@@ -1451,7 +1451,7 @@ internal fun SessionConversation(
             val imagePickers = archiveMenu.quickPickers
             // The settings sheet is a window of its own, so closing it reads the image mode again.
             val windowFocused = LocalWindowInfo.current.isWindowFocused
-            val phoneImageTarget by key(attachmentIdentity) {
+            val phoneImageTarget by key(attachmentIdentity, chatModelRevision(state.local && hasImages)) {
                 produceState<ChatImageTarget?>(
                     null, hasImages, sessionId, agentVersion, imagePickers.model.name, windowFocused,
                 ) {
@@ -3369,7 +3369,9 @@ internal fun rememberLocalModelLabel(
     uiaId: String? = null,
 ): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
-    return produceState(stringResource(R.string.live_chat_model), refresh, sessionId, pendingSelection, newChat, uiaId) {
+    val placeholder = stringResource(R.string.live_chat_model)
+    return produceState(placeholder, refresh, sessionId, pendingSelection, newChat, uiaId, chatModelRevision()) {
+        value = placeholder
         value = withContext(Dispatchers.IO) {
             try {
                 val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
@@ -3460,7 +3462,7 @@ internal fun rememberLocalVisionHint(
     var error by remember { mutableStateOf<String?>(null) }
     val download by ModelDownloads.state.collectAsState()
     // Aktives Modell + Add-on; `null` = nichts anzubieten (kein Gerätemodell, kein Add-on, schon geladen).
-    val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId) {
+    val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId, chatModelRevision()) {
         value = withContext(Dispatchers.IO) {
             try {
                 val (provider, id) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
@@ -3578,8 +3580,9 @@ internal fun LocalModelSheet(
     val localId = "local-gguf"
     class Provider(val id: String, val title: String, val defaultModel: String)
     class Option(val id: String, val title: String)
+    val modelRevision = chatModelRevision()
     val overview by produceState<Triple<List<Provider>, String?, String?>?>(
-        null, reload, sessionId, pendingSelection, newChat, uiaId,
+        null, reload, sessionId, pendingSelection, newChat, uiaId, modelRevision,
     ) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -3607,7 +3610,7 @@ internal fun LocalModelSheet(
         }.getOrNull()
     }
     val projectorDownload by ModelDownloads.state.collectAsState()
-    val options by key(provider, reload) {
+    val options by key(provider, reload, modelRevision) {
         produceState<List<Option>?>(null) {
             val chosen = provider
             value = if (chosen == null) null else withContext(Dispatchers.IO) {
@@ -3662,6 +3665,7 @@ internal fun LocalModelSheet(
                     try {
                         if (sessionId != null) withContext(Dispatchers.IO) {
                             ProviderStore(files, AndroidPlatformKeystore(context)).use { it.setChatModel(sessionId, null) }
+                            notifyChatModelChange()
                         }
                         if (canChange()) {
                             onPick?.invoke(null)
@@ -3743,8 +3747,10 @@ internal fun LocalModelSheet(
                                                         )
                                                     }
                                                     ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
-                                                        if (sessionId != null) store.setChatModel(sessionId, selection)
-                                                        else store.validateChatModel(selection)
+                                                        if (sessionId != null) {
+                                                            store.setChatModel(sessionId, selection)
+                                                            notifyChatModelChange()
+                                                        } else store.validateChatModel(selection)
                                                     }
                                                 } else if (selectedRoute == localId) {
                                                     ModelManager(ModelStore(context.applicationContext)).useLocal(files, option.id)

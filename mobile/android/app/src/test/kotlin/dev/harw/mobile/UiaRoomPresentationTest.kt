@@ -8,6 +8,17 @@ import uniffi.harw_mobile_ffi.UiaModelChoice
 class UiaRoomPresentationTest {
     private val roomId = UiaRoomId.parse("uia-local-v1:0123456789abcdef0123456789abcdef")!!
 
+    @Test fun changingAChatOnlyRefreshesChatsWhileAnInheritedModelRefreshesBoth() {
+        val room = localUiaModelRevision.value
+        val chat = localChatModelRevision.value
+        notifyChatModelChange()
+        assertEquals(room, localUiaModelRevision.value)
+        assertEquals(chat + 1, localChatModelRevision.value)
+        notifyRoomModelChange()
+        assertEquals(room + 1, localUiaModelRevision.value)
+        assertEquals(chat + 2, localChatModelRevision.value)
+    }
+
     @Test fun roomIdCannotBeARegularCodingSessionOrForgedPath() {
         assertNull(UiaRoomId.parse("session/0123456789abcdef0123456789abcdef"))
         assertNull(UiaRoomId.parse("uia-local-v1:../0123456789abcdef0123456789abc"))

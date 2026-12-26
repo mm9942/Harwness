@@ -52,7 +52,21 @@ private const val LocalSelection = "$LocalRoute/"
 private val modelChanges = MutableStateFlow(0L)
 internal val localUiaModelRevision = modelChanges.asStateFlow()
 
-internal fun notifyRoomModelChange() = modelChanges.update { it + 1 }
+// A chat assignment changes the ordinary chat pickers only. Changing a UIA
+// or the device default can also affect every chat inheriting that model.
+private val chatModelChanges = MutableStateFlow(0L)
+internal val localChatModelRevision = chatModelChanges.asStateFlow()
+
+@Composable
+internal fun chatModelRevision(local: Boolean = true): Long =
+    if (local) localChatModelRevision.collectAsState().value else 0L
+
+internal fun notifyChatModelChange() = chatModelChanges.update { it + 1 }
+
+internal fun notifyRoomModelChange() {
+    modelChanges.update { it + 1 }
+    notifyChatModelChange()
+}
 
 internal fun ProviderStore.activateDeviceRoute(route: String, model: String) {
     activateRoute(route, model)
