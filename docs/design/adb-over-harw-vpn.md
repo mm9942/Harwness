@@ -116,6 +116,8 @@ Freigabe je Anfrage, ein festes Ziel, das der Server nicht wählen kann.
   Updates schon tut (`AppUpdate.kt:277-291`). Protokolle anderer Apps, Testläufe und Bildschirmfotos ohne Rückfrage
   gibt Android einer normalen App nicht. D ist die Ergänzung für unterwegs, kein Ersatz.
 
+Ob USB-Debugging selbst als Weg taugt, prüft [adb-usb-debugging-over-onion.md](adb-usb-debugging-over-onion.md).
+
 ### Empfehlung
 
 **A bauen.** Einfachster Weg, der installieren **und** testen kann, ohne dauerhaft offenen Port und ohne ADB-Schlüssel in
