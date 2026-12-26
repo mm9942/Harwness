@@ -72,3 +72,15 @@ The shared [Co-Op #186](https://github.com/mm9942/Harwness/pull/186) at `991cc3b
 ### Remaining CLI help handoff — 2026-12-26 22:29 UTC
 
 Claude's [updated ownership confirmation](https://github.com/mm9942/Harwness/pull/186#issuecomment-8104815029) releases all three P0 paths. The original source-only change in `harw-cli/src/cli/settings.rs` is one help-text line; exact baseline `737d0213e76393b4cb01a05581ed22e79f500db9`, target `78fd7eec9198c13fe1f0517c4f289d5817d462c0`. It documents the already integrated typed implementation without changing parser behavior. Include both #183 settings commits in the next agreed shared merge. Compile and tests remain open. No direct shared branch change.
+
+## Paired TUI startup measurement — 2026-12-26 23:01 UTC
+
+The main agent completed one serialized bounded benchmark invocation (exit 0) using already compiled Debug binaries before/after source-index change `59f2df1d` and the same PTY loopback fixture. Six A/B pairs with alternating order: 12 CLI starts, 24 synthetic model requests, zero failures. No additional build or tests.
+
+| Metric | Baseline p50 | Indexed p50 | Baseline p95 | Indexed p95 |
+|---|---:|---:|---:|---:|
+| Greeting | 5.225 s | 2.134 s | 6.158 s | 3.377 s |
+| Ready for input | 5.239 s | 2.140 s | 6.165 s | 3.389 s |
+| First simulated response | 66.4 ms | 76.5 ms | 170.8 ms | 165.7 ms |
+
+Every paired local startup improved; median greeting latency fell 59.2%. With six samples per variant p95 is the observed maximum, not a population estimate. No consistent first-message benefit; no live Tor, real inference, release binary, Android device or combined #186 startup measurement. Keep affected source and fixture/sample provenance separate from production performance claims. The originally reported one-off baseline and this paired result are distinct measurements.
