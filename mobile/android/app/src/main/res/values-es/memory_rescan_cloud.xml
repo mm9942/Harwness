@@ -17,4 +17,5 @@
     <string name="memory_rescan_cloud_review">Revisar sugerencias</string>
     <string name="memory_rescan_cloud_older">Este servidor aún no admite la revisión de chats.</string>
     <string name="memory_rescan_cloud_needs_target">Elige primero un espacio de memoria privado en línea con permiso de escritura.</string>
+    <string name="memory_rescan_cloud_check_later">La revisión puede continuar en el servidor al cerrar esta ventana. Consulta «%1$s» → «%2$s» antes de volver a iniciarla.</string>
 </resources>

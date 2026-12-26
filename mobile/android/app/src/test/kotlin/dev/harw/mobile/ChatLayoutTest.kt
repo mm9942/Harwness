@@ -70,6 +70,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.MobileDeviceMemorySelector
+import uniffi.harw_mobile_ffi.MobileMemoryAccess
+import uniffi.harw_mobile_ffi.MobileMemorySource
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerCommand as OwnerCommand
 import uniffi.harw_mobile_ffi.MobilePersonalUiaOwnerResult as OwnerResult
 import uniffi.harw_mobile_ffi.MobileTemporaryChatDestination
@@ -105,6 +107,34 @@ class ChatLayoutTest {
         val bitmap = ui.onRoot().captureToImage().asAndroidBitmap()
         check(folder.isDirectory || folder.mkdirs())
         File(folder, "$file.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    }
+
+    @Test
+    fun reopenedCloudMemoryCanReadWaitingSuggestionsWithoutStartingAnotherRun() {
+        val access = MobileMemoryAccess(
+            view = true, save = true, forget = false, select = false, revoke = false,
+            share = true, settings = false, release = false, rescan = true,
+        )
+        val source = MobileMemorySource(
+            space = "Personal", project = false, shared = false, online = true,
+            writable = true, readPosition = null, selectedWrite = true,
+        )
+        var requests = 0
+        val actions = OwnerActions(
+            canChange = false, canReviewWaitingMemories = true,
+            load = { error("Unexpected call: $it") }, changed = {},
+            review = { _, _ -> error("Unexpected write") },
+            waitingMemories = { requests++ },
+        )
+        render {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(pageInset)) {
+                MemorySources(OwnerResult.Sources(false, access, 1uL, listOf(source)), actions)
+            }
+        }
+        text(R.string.memory_rescan_cloud_title).assertIsNotEnabled()
+        assertEquals(0, requests)
+        text(R.string.memory_rescan_cloud_review).performScrollTo().performClick()
+        assertEquals(1, requests)
     }
 
     @Test

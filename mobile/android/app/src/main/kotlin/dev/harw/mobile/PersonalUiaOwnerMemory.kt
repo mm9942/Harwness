@@ -296,6 +296,11 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
             enabled = available && actions.canChange && !changed,
             onClick = { actions.load(Command.PreviewMemoryRescan) },
         ) { Text(stringResource(R.string.memory_rescan_cloud_title)) }
+        // A server-side review can outlive this secure dialog. Load the waiting
+        // list with a fresh grant without retaining the old proof or resubmitting.
+        if (result.access.rescan) OutlinedButton(
+            enabled = !changed, onClick = actions.waitingMemories,
+        ) { Text(stringResource(R.string.memory_rescan_cloud_review)) }
         if (!available && !result.partial) Text(
             stringResource(
                 if (!result.access.rescan) R.string.memory_rescan_cloud_older else R.string.memory_rescan_cloud_needs_target,
@@ -1244,6 +1249,18 @@ internal fun CloudMemoryRescanPending(actions: OwnerActions) {
     OutlinedButton(onClick = { actions.load(Command.MemoryRescanStatus) }) {
         Text(stringResource(R.string.memory_rescan_cloud_status))
     }
+    CloudMemoryCheckLater()
+}
+
+@Composable
+internal fun CloudMemoryCheckLater() {
+    Text(
+        stringResource(
+            R.string.memory_rescan_cloud_check_later, stringResource(R.string.owner_memory),
+            stringResource(R.string.memory_rescan_cloud_review),
+        ),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable

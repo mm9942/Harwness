@@ -205,6 +205,7 @@ internal fun PersonalUiaOwnerReviews(
                             if (next.remaining() == 0L) {
                                 window.notice = if (window.writing) failure else R.string.uia_notes_expired
                             } else {
+                                if (answer is Outcome.MemoryRescanned) window.rescanStarted = false
                                 window.page = next
                                 pending = null
                             }
@@ -331,6 +332,9 @@ internal fun PersonalUiaOwnerReviews(
                                 Text(stringResource(if (window.writing) R.string.uia_notes_writing else R.string.uia_management_check))
                             } else {
                                 window.notice?.let { Text(stringResource(it)) }
+                                if (window.rescanStarted && page == null && window.notice != null) {
+                                    CloudMemoryCheckLater()
+                                }
                                 // An unconfirmed change offers no reload in this window.
                                 if (page == null && window.goals.open != null &&
                                     window.notice != R.string.uia_management_unconfirmed) {
