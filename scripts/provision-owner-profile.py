@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare and install the exact gateway-mobile Owner profile for one phone."""
+"""Prepare and install the exact gateway-mobile Owner profile for Owner devices."""
 
 import argparse
 import fcntl
@@ -66,6 +66,11 @@ STATE_DIRS = ("terminal-gateway", "terminal-launcher", "commands-gateway", "comm
 DESTINATIONS = (*[CONFIG / name for name in CONFIG_FILES],
                 *[SYSTEM_UNITS / name for name in UNITS], GATEWAY, SENTINEL, GATEWAY_DROPIN)
 POLICY_MAX_BYTES = 1024 * 1024
+# The terminal broker enforces both bounds for each grant file.
+GRANTS_MAX = 128
+GRANT_POLICY_MAX_BYTES = 128 * 1024
+# The gateway reads one four-field grant from each, for the same device.
+DOD_GRANT_VARIABLES = ("HARW_DOD_MOBILE_READ_GRANT", "HARW_DOD_MOBILE_ANSWER_GRANT")
 # The bounds the terminal broker enforces at startup (harw-terminal/README.md).
 TERMINAL_LIMITS = {
     "lifetime_secs": (60, 8 * 60 * 60),
@@ -91,7 +96,20 @@ def is_hex(value, size):
     return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value) is not None
 
 
-def owner_pin(report):
+def requested_devices(names):
+    devices = tuple(names or (PHONE,))
+    if len(devices) > GRANTS_MAX:
+        raise Refused(f"Expected at most {GRANTS_MAX} --device names")
+    for device in devices:
+        # The charset the gateway accepts in a security-watch grant.
+        if re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", device) is None:
+            raise Refused(f"Invalid --device name {device!r}")
+    if len(set(devices)) != len(devices):
+        raise Refused("Name each --device only once")
+    return devices
+
+
+def owner_pin(report, device=PHONE):
     if not isinstance(report, dict):
         raise Refused("Owner identity refused: expected a device list report")
     devices = report.get("devices")
@@ -100,19 +118,23 @@ def owner_pin(report):
         raise Refused("Owner identity refused: missing device list")
     if rejected != []:
         raise Refused("Owner identity refused: malformed registry rows or missing diagnostics")
-    matches = [row for row in devices if PHONE in (row.get("device"), row.get("node_id"))]
+    matches = [row for row in devices if device in (row.get("device"), row.get("node_id"))]
     if len(matches) != 1:
-        raise Refused("Owner identity refused: phone device or node is unknown or ambiguous")
+        raise Refused(f"Owner identity refused: device or node {device} is unknown or ambiguous")
     row = matches[0]
     if (row.get("device"), row.get("node_id"), row.get("tenant"), row.get("tier"),
-            row.get("status")) != (PHONE, PHONE, TENANT, "owner", "active"):
-        raise Refused("Owner identity refused: expected the exact active mobile Owner")
+            row.get("status")) != (device, device, TENANT, "owner", "active"):
+        raise Refused(f"Owner identity refused: expected {device} as an exact active mobile Owner")
     pin = row.get("cloud_files_fingerprint")
     if not is_hex(pin, 64) or pin == "0" * 64:
         raise Refused("Owner identity refused: no complete vetted public-key fingerprint")
     if any(other is not row and other.get("cloud_files_fingerprint") == pin for other in devices):
-        raise Refused("Owner identity refused: phone key is also pinned to another device")
+        raise Refused("Owner identity refused: device key is also pinned to another device")
     return pin
+
+
+def owner_pins(report, devices):
+    return {device: owner_pin(report, device) for device in devices}
 
 
 def protected_dir(path, uid=0, gid=None, mode=None):
@@ -152,7 +174,7 @@ def fingerprint_stamp(metadata):
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns
 
 
-def check_peer_pins(raw):
+def check_peer_pins(raw, devices=(PHONE,)):
     """Apply the gateway's bounded UTF-8 pin-table admission before deriving a grant."""
     if len(raw) > POLICY_MAX_BYTES:
         raise Refused("Owner identity refused: peer pins exceed the gateway read limit")
@@ -171,19 +193,20 @@ def check_peer_pins(raw):
         if not node or node in keys or re.fullmatch(r"[0-9a-fA-F]{3904}", key) is None:
             raise Refused("Owner identity refused: malformed or ambiguous peer pins")
         keys[node] = key.lower()
-    if PHONE not in keys:
-        raise Refused("Owner identity refused: expected exactly one ML-DSA-65 phone pin")
-    if any(node != PHONE and key == keys[PHONE] for node, key in keys.items()):
-        raise Refused("Owner identity refused: phone key is also pinned to another peer node")
+    for device in devices:
+        if device not in keys:
+            raise Refused(f"Owner identity refused: expected exactly one ML-DSA-65 pin for {device}")
+        if any(node != device and key == keys[device] for node, key in keys.items()):
+            raise Refused("Owner identity refused: device key is also pinned to another peer node")
 
 
-def live_pin():
+def live_pins(devices):
     with (read_protected(GATEWAY, executable=True),
           read_protected(REGISTRY) as (_, registry),
           read_protected(PEERS) as (peers, peer_file)):
         if registry.st_size > POLICY_MAX_BYTES:
             raise Refused("Owner identity refused: registry exceeds the gateway read limit")
-        check_peer_pins(peers.read(POLICY_MAX_BYTES + 1))
+        check_peer_pins(peers.read(POLICY_MAX_BYTES + 1), devices)
         report = subprocess.run(
             [str(GATEWAY), "--home", str(HOME), "--profile", "default", "device", "list", "--json"],
             env={"HOME": str(ROOT_HOME), "PATH": "/usr/bin:/bin"}, cwd=HOME,
@@ -195,7 +218,7 @@ def live_pin():
     document = json.loads(report.stdout)
     if not isinstance(document, dict) or document.get("registry") != str(REGISTRY):
         raise Refused("Owner identity refused: trusted CLI reported a different registry")
-    return owner_pin(document)
+    return owner_pins(document, devices)
 
 
 def hash_stream(source, target=None):
@@ -425,11 +448,98 @@ def terminal_limits(options):
     return limits
 
 
-def deployment_files(pin, revision, expires, release, directory_ids, owner_uid, limits=None):
+def installed_dod_device():
+    """Return the device the installed environment file grants the security watch."""
+    path = CONFIG / "gateway.env"
+    try:
+        with read_protected(path) as (file, _):
+            text = file.read().decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except UnicodeDecodeError as error:
+        raise Refused(f"Installed {path} is not valid UTF-8") from error
+    found = {}
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        if name not in DOD_GRANT_VARIABLES:
+            continue
+        if name in found:
+            raise Refused(f"Installed {path} sets {name} more than once")
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        fields = value.split()
+        if len(fields) != 4:
+            raise Refused(f"Installed {path} has a malformed {name}")
+        found[name] = fields[1]
+    if len(set(found.values())) > 1:
+        raise Refused(f"Installed {path} grants the security watch to different devices")
+    return next(iter(found.values()), None)
+
+
+def installed_grants():
+    """Map each device in the installed files to its grants, expired ones included."""
+    granted = {}
+    for name in ("terminal", "commands"):
+        path = CONFIG / f"{name}-grant.json"
+        try:
+            policy = read_json(path)
+        except FileNotFoundError:
+            continue
+        grants = policy.get("grants") if isinstance(policy, dict) else None
+        if not isinstance(grants, list):
+            raise Refused(f"Installed {path} has no valid grant list")
+        for grant in grants:
+            identity = grant.get("identity") if isinstance(grant, dict) else None
+            device = identity.get("device") if isinstance(identity, dict) else None
+            if not isinstance(device, str) or not device:
+                raise Refused(f"Installed {path} has a grant without a valid device")
+            granted.setdefault(device, set()).add(name)
+    device = installed_dod_device()
+    if device is not None:
+        granted.setdefault(device, set()).add("dod_watch")
+    return granted
+
+
+def device_plan(devices, confirmed):
+    """Compare the requested devices with the installed grants."""
+    installed = installed_grants()
+    # Request order never moves the watch away from a device that stays.
+    dod_device = next((device for device in devices if "dod_watch" in installed.get(device, ())),
+                      devices[0])
+    removed = sorted(installed.keys() - set(devices))
+    for device in confirmed:
+        if device not in removed:
+            raise Refused(f"--confirm-remove {device!r} names no device this change would remove")
+    plan = {"dod_watch": dod_device, "stay": [], "added": [],
+            "would_be_removed": [{"device": device, "installed_grants": sorted(installed[device]),
+                                  "confirmed": device in confirmed} for device in removed],
+            "without_dod_watch": [device for device in devices if device != dod_device]}
+    for device in devices:
+        planned = ["commands", "dod_watch", "terminal"] if device == dod_device else ["commands", "terminal"]
+        plan["stay" if device in installed else "added"].append({
+            "device": device, "installed_grants": sorted(installed.get(device, ())),
+            "planned_grants": planned})
+    return plan
+
+
+def require_confirmed_removals(plan):
+    missing = [row["device"] for row in plan["would_be_removed"] if not row["confirmed"]]
+    if missing:
+        raise Refused(f"This apply would remove granted devices: {', '.join(missing)}. Keep each one "
+                      "with --device or name it with --confirm-remove")
+
+
+def deployment_files(pins, dod_device, revision, expires, release, directory_ids, owner_uid,
+                     limits=None):
     scope = {"execution_scope": "owner_host"}
-    identity = {"tenant": TENANT, "device": PHONE, "peer_node": PHONE, "node": NODE,
-                "key_fingerprint": list(bytes.fromhex(pin))}
-    grant = {"identity": identity, "profile": PROFILE, "expires_unix_secs": expires}
+    grants = [{"identity": {"tenant": TENANT, "device": device, "peer_node": device, "node": NODE,
+                            "key_fingerprint": list(bytes.fromhex(pin))},
+               "profile": PROFILE, "expires_unix_secs": expires} for device, pin in pins.items()]
     command = {"id": PROFILE, "account": "root", "cwd": str(ROOT_HOME), "argv": ["/usr/bin/id"]}
     files = {}
     for name, capability in (("terminal", "terminal"), ("commands", "operator_command")):
@@ -452,12 +562,14 @@ def deployment_files(pin, revision, expires, release, directory_ids, owner_uid, 
             config.update(scope, state_dir=str(EXEC_STATE / state),
                           state_dir_identity=directory_ids[state])
             files[CONFIG / f"{state}.json"] = (json_bytes(config), 0o600)
-        policy = {**scope, "capability": capability, "revision": revision, "grants": [grant]}
-        files[grant_path] = (json_bytes(policy), 0o600)
+        policy = json_bytes({**scope, "capability": capability, "revision": revision, "grants": grants})
+        if len(policy) > GRANT_POLICY_MAX_BYTES:
+            raise Refused(f"Too many devices: {grant_path} would exceed the gateway read limit")
+        files[grant_path] = (policy, 0o600)
 
     client = {"socket": str(DOD_SOCKET), "owner_uid": owner_uid, "decision_dir": str(DECISIONS)}
     files[CONFIG / "dod-owner-client.json"] = (json_bytes(client), 0o600)
-    dod_grant = f"{TENANT} {PHONE} {PHONE} {pin}"
+    dod_grant = f"{TENANT} {dod_device} {dod_device} {pins[dod_device]}"
     files[CONFIG / "gateway.env"] = (f"""HARW_ONION_TERMINAL_CONFIG={CONFIG}/terminal-gateway.json
 HARW_ONION_OPERATOR_COMMAND_CONFIG={CONFIG}/commands-gateway.json
 HARW_DOD_OWNER_CONFIG={CONFIG}/dod-owner-client.json
@@ -641,26 +753,31 @@ def ensure_grant_revision(revision):
             raise Refused(f"Grant revision must increase for {path}")
 
 
-def install(args, pin, manifest, release):
+def install(args, devices, pins, manifest, release):
     with deploy_lock():
-        if live_pin() != pin or args.expires <= int(time.time()):
+        if live_pins(devices) != pins or args.expires <= int(time.time()):
             raise Refused("Owner identity or grant expiry changed during preflight")
         ensure_grant_revision(args.revision)
+        plan = device_plan(devices, args.confirm_remove)
+        require_confirmed_removals(plan)
         limits = terminal_limits(args.terminal_limit)
         owner = dod_account()
         executables = executable_plan(manifest)
         stage_release(args.manifest.parent, release, manifest, args.input_root)
         ids = setup_state(owner)
-        files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid,
-                                 limits)
+        files = deployment_files(pins, plan["dod_watch"], args.revision, args.expires, release, ids,
+                                 owner.pw_uid, limits)
         changes = {path: {"mode": mode, "gid": 0, "sha256": hashlib.sha256(data).hexdigest()}
                    for path, (data, mode) in files.items()}
         changes.update({path: after for path, (_, after, _) in executables.items()})
-        receipt = save_rollback(changes, {**manifest, "device_key_fingerprint": pin,
-                                          "grant_revision": args.revision, "grant_expiry": args.expires})
+        provenance = {**manifest, "device_key_fingerprints": pins,
+                      "grant_revision": args.revision, "grant_expiry": args.expires}
+        if len(devices) == 1:
+            provenance["device_key_fingerprint"] = pins[devices[0]]
+        receipt = save_rollback(changes, provenance)
         print(f"Rollback receipt: {receipt}", flush=True)
         try:
-            if live_pin() != pin or args.expires <= int(time.time()):
+            if live_pins(devices) != pins or args.expires <= int(time.time()):
                 raise Refused("Owner identity or grant expiry changed before publication")
             for path, (data, mode) in files.items():
                 if path != GATEWAY_DROPIN:
@@ -673,6 +790,9 @@ def install(args, pin, manifest, release):
         except (OSError, ValueError, subprocess.SubprocessError):
             rollback(receipt)
             raise
+        if plan["without_dod_watch"]:
+            print("The gateway accepts one security-watch device. Installed without that grant: "
+                  + ", ".join(plan["without_dod_watch"]))
 
 
 def main():
@@ -688,6 +808,10 @@ def main():
     parser.add_argument("--manifest", type=Path, help="absolute path to the recorded release digest manifest")
     parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT,
                         help="absolute protected directory containing the manifest and binaries (default: /root)")
+    parser.add_argument("--device", action="append", metavar="DEVICE",
+                        help="Owner device to grant; repeat for each device (default: the enrolled phone)")
+    parser.add_argument("--confirm-remove", action="append", default=[], metavar="DEVICE",
+                        help="name one already granted device that this apply may remove (repeatable)")
     parser.add_argument("--revision", type=int, help="positive, increasing grant publication revision")
     parser.add_argument("--expires", type=int, help="grant expiration as UTC Unix seconds")
     parser.add_argument("--terminal-limit", action="append", default=[], metavar="NAME=VALUE",
@@ -698,8 +822,13 @@ def main():
     try:
         if args.confirm_digest is not None and not args.dod_handoff:
             raise Refused("--confirm-digest requires --dod-handoff")
+        if args.device is not None and (args.rollback or args.dod_handoff):
+            raise Refused("--device does not apply to --rollback or --dod-handoff")
+        if args.confirm_remove and (args.rollback or args.dod_handoff or args.check_identity):
+            raise Refused("--confirm-remove requires --prepare or --apply")
+        devices = requested_devices(args.device)
         if args.check_identity:
-            print(owner_pin(json.load(sys.stdin)))
+            print("\n".join(owner_pins(json.load(sys.stdin), devices).values()))
             return 0
         if os.getuid() != 0 or os.geteuid() != 0:
             raise Refused("Live provisioning requires root")
@@ -721,23 +850,27 @@ def main():
                 or args.expires is None or not int(time.time()) < args.expires < 2**64):
             raise Refused("Supply --manifest, a positive --revision and future --expires")
         manifest, release = verified_release(args.manifest, args.input_root)
-        pin = live_pin()
+        pins = live_pins(devices)
         check_sentinel_layout()
+        plan = device_plan(devices, args.confirm_remove)
         ensure_grant_revision(args.revision)
+        # Built for an apply too, so an oversized grant policy is refused before any change.
+        files = deployment_files(pins, plan["dod_watch"], args.revision, args.expires, release,
+                                 dict.fromkeys(STATE_DIRS), None, terminal_limits(args.terminal_limit))
         if args.apply:
-            install(args, pin, manifest, release)
+            install(args, devices, pins, manifest, release)
         else:
-            files = deployment_files(pin, args.revision, args.expires, release,
-                                     dict.fromkeys(STATE_DIRS), None,
-                                     terminal_limits(args.terminal_limit))
             executables = executable_plan(manifest)
-            preview = {"device": PHONE, "peer_node": PHONE, "tenant": TENANT, "target": NODE,
-                       "key_fingerprint": pin, "revision": args.revision, "expires": args.expires,
+            preview = {"owner_devices": plan, "key_fingerprints": pins, "tenant": TENANT,
+                       "target": NODE, "revision": args.revision, "expires": args.expires,
                        "release": str(release), "provenance": manifest,
                        "replace_executables": [str(path) for path, (_, _, replace) in executables.items()
                                                if replace],
                        "files": {str(path): {"mode": oct(mode), "contents": data.decode()}
                                  for path, (data, mode) in files.items()}}
+            if len(devices) == 1:
+                preview.update(device=devices[0], peer_node=devices[0],
+                               key_fingerprint=pins[devices[0]])
             print(json_bytes(preview).decode(), end="")
         return 0
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
