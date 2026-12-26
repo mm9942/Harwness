@@ -28,8 +28,12 @@ private fun store(context: Context) = UiaStore(context.filesDir.path)
 /** Neuer Chat im Projekt: die Standard-UIA des Projekts wird dem Chat zugeordnet (falls eine gesetzt ist). */
 internal fun applyProjectAgent(context: Context, projectKey: String, sessionId: String) {
     runCatching {
-        val uias = store(context)
-        uias.projectDefaultUia(projectKey)?.let { uias.setSessionUia(sessionId, it.id) }
+        store(context).use { uias ->
+            uias.projectDefaultUia(projectKey)?.let {
+                uias.setSessionUia(sessionId, it.id)
+                notifyChatModelChange()
+            }
+        }
     }
 }
 
@@ -38,11 +42,12 @@ internal fun applyProjectAgent(context: Context, projectKey: String, sessionId: 
 internal fun rememberChatAgentName(sessionId: String, local: Boolean, version: Int): String? {
     val context = LocalContext.current
     val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
-    val name by produceState<String?>(null, sessionId, local, version) {
+    val name by produceState<String?>(null, sessionId, local, version, chatModelRevision(local)) {
         value = if (!local) null else withContext(Dispatchers.IO) {
             runCatching {
-                val uias = store(context)
-                (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name
+                store(context).use { uias ->
+                    (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name
+                }
             }.getOrNull()
         }
     }
@@ -68,19 +73,21 @@ internal fun rememberChatAgentControl(
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
     var saving by remember(sessionId, projectKey) { mutableStateOf(false) }
-    val data by produceState<Triple<List<UiaProfile>, Result<Pair<UiaProfile?, Boolean>>, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
+    val data by produceState<Triple<List<UiaProfile>, Result<Pair<UiaProfile?, Boolean>>, UiaProfile?>?>(
+        null, sessionId, projectKey, version, reload, chatModelRevision(),
+    ) {
         value = withContext(Dispatchers.IO) {
             runCatching {
-                val uias = store(context)
-                val all = uias.listUias()
-                // An unavailable explicit assignment must not look like the
-                // default. Keep the picker usable to repair or clear it.
-                val current = runCatching {
-                    val assigned = uias.uiaForSession(sessionId)
-                    (assigned ?: all.firstOrNull { it.active }) to (assigned != null)
+                store(context).use { uias ->
+                    val all = uias.listUias()
+                    // Keep the picker usable to repair an unavailable explicit assignment.
+                    val current = runCatching {
+                        val assigned = uias.uiaForSession(sessionId)
+                        (assigned ?: all.firstOrNull { it.active }) to (assigned != null)
+                    }
+                    val projectDefault = projectKey?.takeIf { it != NoProjectKey }?.let { uias.projectDefaultUia(it) }
+                    Triple(all, current, projectDefault)
                 }
-                val projectDefault = projectKey?.takeIf { it != NoProjectKey }?.let { uias.projectDefaultUia(it) }
-                Triple(all, current, projectDefault)
             }.getOrNull()
         }
     }
@@ -94,9 +101,11 @@ internal fun rememberChatAgentControl(
         close()
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { store(context).use(update) }
+                withContext(Dispatchers.IO) {
+                    store(context).use(update)
+                    notifyChatModelChange()
+                }
                 if (canChange()) {
-                    reload++
                     if (notifyChat) onChanged()
                 }
             } catch (error: CancellationException) {

@@ -461,7 +461,8 @@ internal fun NewChatScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val busy = targetState.creating
     var refreshUias by remember(draft.draftId) { mutableIntStateOf(0) }
-    val agents by key(draft.draftId, draft.projectKey, draft.uiaId, targetState.generation, refreshUias) {
+    val modelRevision = chatModelRevision(draft.local)
+    val agents by key(draft.draftId, draft.projectKey, draft.uiaId, targetState.generation, refreshUias, modelRevision) {
         produceState<Pair<List<UiaProfile>, String?>?>(null) {
             if (draft.local) value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
@@ -478,9 +479,9 @@ internal fun NewChatScreen(
         }
     }
     // The model that will really answer: the pick for this draft, or the one of its UIA.
-    val localLabel by rememberLocalModelLabel(
-        0, pendingSelection = draft.model.takeIf { draft.local }, newChat = true, uiaId = draft.uiaId ?: agents?.second,
-    )
+    val localLabel = if (draft.local) rememberLocalModelLabel(
+        0, pendingSelection = draft.model, newChat = true, uiaId = draft.uiaId ?: agents?.second,
+    ).value else ""
     val uiaReady = draft.uiaReady(agents?.first)
     val missingUia = !uiaReady && agents != null
     val real = targetState.projects.filter { it.projectKey != NoProjectKey }
@@ -664,7 +665,7 @@ internal fun NewChatScreen(
         val hasImages = draft.images.isNotEmpty()
         val effectiveUia = draft.uiaId ?: agents?.second
         val windowFocused = LocalWindowInfo.current.isWindowFocused
-        val phoneImageTarget by key(draft.draftId, draft.local) {
+        val phoneImageTarget by key(draft.draftId, draft.local, modelRevision) {
             produceState<ChatImageTarget?>(null, hasImages, draft.model, effectiveUia, windowFocused) {
                 value = if (draft.local && hasImages) {
                     readPhoneImageTarget(context, pending = draft.model, uiaId = effectiveUia)

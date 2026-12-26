@@ -306,9 +306,10 @@ internal fun PersonalUiaOwnerReviews(
         changed = { if (window.page === page) window.dirty = it },
         goals = window.goals,
         memoryServer = coordinator,
-        canReviewWaitingMemories = ready && MobilePersonalUiaFunction.REMEMBER in access.offeredFunctions(),
+        canReviewWaitingMemories = ready && access.thread == window.thread &&
+            MobilePersonalUiaFunction.REMEMBER in access.offeredFunctions(),
         waitingMemories = {
-            if (ready && current() && active === window && window.page === page &&
+            if (ready && idle() && current() && active === window && window.page === page &&
                 page != null && page.remaining() > 0L && access.thread == window.thread &&
                 MobilePersonalUiaFunction.REMEMBER in access.offeredFunctions()) {
                 close()
