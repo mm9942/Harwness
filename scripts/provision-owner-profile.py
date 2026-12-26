@@ -21,7 +21,6 @@ from pathlib import Path
 from owner_profile_input import is_protected_file, open_input, open_protected_file
 
 
-PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
 TENANT = "mobile"
 NODE = "gateway-mobile"
 PROFILE = "owner-root"
@@ -97,7 +96,9 @@ def is_hex(value, size):
 
 
 def requested_devices(names):
-    devices = tuple(names or (PHONE,))
+    if not names:
+        raise Refused("Name every Owner device with --device")
+    devices = tuple(names)
     if len(devices) > GRANTS_MAX:
         raise Refused(f"Expected at most {GRANTS_MAX} --device names")
     for device in devices:
@@ -109,7 +110,7 @@ def requested_devices(names):
     return devices
 
 
-def owner_pin(report, device=PHONE):
+def owner_pin(report, device):
     if not isinstance(report, dict):
         raise Refused("Owner identity refused: expected a device list report")
     devices = report.get("devices")
@@ -174,7 +175,7 @@ def fingerprint_stamp(metadata):
     return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns
 
 
-def check_peer_pins(raw, devices=(PHONE,)):
+def check_peer_pins(raw, devices):
     """Apply the gateway's bounded UTF-8 pin-table admission before deriving a grant."""
     if len(raw) > POLICY_MAX_BYTES:
         raise Refused("Owner identity refused: peer pins exceed the gateway read limit")
@@ -809,7 +810,8 @@ def main():
     parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT,
                         help="absolute protected directory containing the manifest and binaries (default: /root)")
     parser.add_argument("--device", action="append", metavar="DEVICE",
-                        help="Owner device to grant; repeat for each device (default: the enrolled phone)")
+                        help="Owner device to grant; repeat for each device "
+                             "(required for --prepare, --apply and --check-identity)")
     parser.add_argument("--confirm-remove", action="append", default=[], metavar="DEVICE",
                         help="name one already granted device that this apply may remove (repeatable)")
     parser.add_argument("--revision", type=int, help="positive, increasing grant publication revision")
@@ -826,8 +828,8 @@ def main():
             raise Refused("--device does not apply to --rollback or --dod-handoff")
         if args.confirm_remove and (args.rollback or args.dod_handoff or args.check_identity):
             raise Refused("--confirm-remove requires --prepare or --apply")
-        devices = requested_devices(args.device)
         if args.check_identity:
+            devices = requested_devices(args.device)
             print("\n".join(owner_pins(json.load(sys.stdin), devices).values()))
             return 0
         if os.getuid() != 0 or os.geteuid() != 0:
@@ -849,6 +851,7 @@ def main():
         if (args.manifest is None or args.revision is None or not 0 < args.revision < 2**64
                 or args.expires is None or not int(time.time()) < args.expires < 2**64):
             raise Refused("Supply --manifest, a positive --revision and future --expires")
+        devices = requested_devices(args.device)
         manifest, release = verified_release(args.manifest, args.input_root)
         pins = live_pins(devices)
         check_sentinel_layout()
