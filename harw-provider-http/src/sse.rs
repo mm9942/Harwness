@@ -275,11 +275,7 @@ impl StreamPolicy {
         config: &harw_config::ResolvedConfig,
     ) -> Self {
         let mut overrides = std::collections::HashMap::new();
-        for model in config
-            .models
-            .values()
-            .filter(|m| m.provider == provider_name)
-        {
+        for model in config.models_of(provider_name) {
             if let Some(stream) = model.stream {
                 overrides.insert(model.id.clone(), stream);
                 for alias in &model.aliases {
