@@ -1451,11 +1451,20 @@ internal fun SessionConversation(
             val imagePickers = archiveMenu.quickPickers
             // The settings sheet is a window of its own, so closing it reads the image mode again.
             val windowFocused = LocalWindowInfo.current.isWindowFocused
-            val phoneImageTarget by key(attachmentIdentity, chatModelRevision(state.local && hasImages)) {
-                produceState<ChatImageTarget?>(
-                    null, hasImages, sessionId, agentVersion, imagePickers.model.name, windowFocused,
-                ) {
-                    value = if (state.local && hasImages) readPhoneImageTarget(ctx, sessionId) else null
+            val imageModelRevision = chatModelRevision(state.local && hasImages)
+            val phoneImageTarget by key(
+                attachmentIdentity, imageModelRevision, hasImages, sessionId, agentVersion,
+                imagePickers.model.name, windowFocused,
+            ) {
+                produceState<ChatImageTarget?>(null) {
+                    if (state.local && hasImages) {
+                        withCurrentChatModelLookup(
+                            revision = imageModelRevision,
+                            currentRevision = { localChatModelRevision.value },
+                            current = { true },
+                            lookup = { readPhoneImageTarget(ctx, sessionId) },
+                        ) { target -> value = target }
+                    }
                 }
             }
             val imageTarget = when {
@@ -1464,6 +1473,7 @@ internal fun SessionConversation(
                 else -> serverChatImageTarget(state.manage, sessionId, session?.model)
             }
             var imageWarning by remember(attachmentIdentity) { mutableStateOf<ChatImageTarget?>(null) }
+            var imageWarningRevision by remember(attachmentIdentity) { mutableStateOf<Long?>(null) }
             var checkingImages by remember(attachmentIdentity) { mutableStateOf(false) }
 
             /** Decides on the state at this moment; `true` when the message must not be sent directly. */
@@ -1546,21 +1556,34 @@ internal fun SessionConversation(
                     sendDraft(at)
                 } else if (!state.local) {
                     val target = serverChatImageTarget(connection.state.value.manage, sessionId, session?.model)
-                    if (target.refusesImages) imageWarning = target else sendDraft(at)
+                    if (target.refusesImages) {
+                        imageWarningRevision = null
+                        imageWarning = target
+                    } else sendDraft(at)
                 } else {
                     val currentFiles = window.chatFiles[fileSlot]
+                    val revision = localChatModelRevision.value
                     checkingImages = true
                     scope.launch {
                         try {
-                            val target = readPhoneImageTarget(ctx, sessionId)
-                            if (window.draft(fileSlot) != current || window.chatFiles[fileSlot] != currentFiles ||
-                                !galleryCurrent()
-                            ) return@launch
-                            // Keep the head of the tap: a chat that moved on is still refused as stale.
-                            if (target.refusesImages) {
-                                imageWarning = target
-                            } else {
-                                sendDraft(at)
+                            val handled = withCurrentChatModelLookup(
+                                revision = revision,
+                                currentRevision = { localChatModelRevision.value },
+                                current = {
+                                    window.draft(fileSlot) == current && window.chatFiles[fileSlot] == currentFiles &&
+                                        galleryCurrent()
+                                },
+                                lookup = { readPhoneImageTarget(ctx, sessionId) },
+                            ) { target ->
+                                // Keep the head of the tap: a chat that moved on is still refused as stale.
+                                if (target.refusesImages) {
+                                    imageWarningRevision = revision
+                                    imageWarning = target
+                                } else sendDraft(at)
+                                true
+                            }
+                            if (handled == null && galleryCurrent() && localChatModelRevision.value != revision) {
+                                window.failImage(fileSlot, ctx.getString(R.string.live_chat_changed))
                             }
                         } finally { checkingImages = false }
                     }
@@ -1580,7 +1603,14 @@ internal fun SessionConversation(
                     }) else null,
                     onSendAnyway = if (target.canSendAnyway) ({
                         imageWarning = null
-                        if (head != null && canSendNow && !viewingHistory) sendDraft(head)
+                        if (head != null && canSendNow && !viewingHistory && currentChatVisible()) {
+                            val changed = if (state.local) {
+                                imageWarningRevision != localChatModelRevision.value
+                            } else {
+                                serverChatImageTarget(connection.state.value.manage, sessionId, session?.model) != target
+                            }
+                            if (changed) requestSend() else sendDraft(head)
+                        }
                     }) else null,
                     onCancel = { imageWarning = null },
                 )
@@ -3370,22 +3400,33 @@ internal fun rememberLocalModelLabel(
 ): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
     val placeholder = stringResource(R.string.live_chat_model)
-    return produceState(placeholder, refresh, sessionId, pendingSelection, newChat, uiaId, chatModelRevision()) {
-        value = placeholder
-        value = withContext(Dispatchers.IO) {
-            try {
-                val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
-                    effectiveLocalModel(it, sessionId, pendingSelection, newChat, uiaId)
-                }
-                val base = localModelLabel(context, provider, model)
-                if (provider == "local-gguf" && localVisionLoaded(model)) {
-                    context.getString(R.string.live_chat_vision_tag, base)
-                } else {
-                    base
-                }
-            } catch (_: Exception) {
-                context.getString(R.string.live_chat_model)
-            }
+    val revision = chatModelRevision()
+    return key(refresh, sessionId, pendingSelection, newChat, uiaId, revision) {
+        produceState(placeholder) {
+            withCurrentChatModelLookup(
+                revision = revision,
+                currentRevision = { localChatModelRevision.value },
+                current = { true },
+                lookup = {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                                effectiveLocalModel(it, sessionId, pendingSelection, newChat, uiaId)
+                            }
+                            val base = localModelLabel(context, provider, model)
+                            if (provider == "local-gguf" && localVisionLoaded(model)) {
+                                context.getString(R.string.live_chat_vision_tag, base)
+                            } else {
+                                base
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            context.getString(R.string.live_chat_model)
+                        }
+                    }
+                },
+            ) { label -> value = label }
         }
     }
 }
