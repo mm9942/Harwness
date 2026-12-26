@@ -548,7 +548,7 @@ internal fun AccessRequestsScreen(
         key(open?.id, reviewed != null) {
             Column(
                 Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 17.dp),
+                    .padding(horizontal = pageInset, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (!state.online) AccessOffline(state, onConnect)

@@ -268,7 +268,7 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
                     onPick = { id ->
                         launchOp {
                             ensureCodexHome(context)
-                            withContext(Dispatchers.IO) { providers.activateRoute(CODEX_ROUTE, id) }
+                            withContext(Dispatchers.IO) { providers.activateDeviceRoute(CODEX_ROUTE, id) }
                             notice = context.getString(R.string.provider_screen_model_is_active, id)
                         }
                     },

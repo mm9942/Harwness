@@ -187,7 +187,7 @@ internal fun FleetHubScreen(
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.fleet_screen_title), onBack = onBack) {}
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             origin?.let { pinned ->
                 Text(stringResource(R.string.fleet_screen_pinned_predecessor), style = MaterialTheme.typography.titleMedium)

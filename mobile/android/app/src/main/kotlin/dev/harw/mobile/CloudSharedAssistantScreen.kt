@@ -3,7 +3,6 @@ package dev.harw.mobile
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,8 +11,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -29,7 +32,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -291,7 +293,7 @@ internal fun CloudSharedAssistantScreen(
         if (!idle || sending) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = pageListPadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (page == SharedPage.Conversation && canRead && current != null) {
@@ -299,10 +301,12 @@ internal fun CloudSharedAssistantScreen(
                 items(current.turns) { turn ->
                     if (turn.clientMessageId == CloudSummaryId) CloudSummaryTurn(turn.answer)
                     else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(stringResource(R.string.cloud_shared_assistant_message), style = MaterialTheme.typography.labelLarge)
-                        Text(turn.text)
-                        Text(stringResource(R.string.cloud_shared_assistant_answer), style = MaterialTheme.typography.labelLarge)
-                        Text(turn.answer)
+                        ChatTurn(true, stringResource(R.string.cloud_shared_assistant_message)) {
+                            Text(turn.text, style = MaterialTheme.typography.bodyLarge)
+                        }
+                        ChatTurn(false, stringResource(R.string.cloud_shared_assistant_answer)) {
+                            Text(turn.answer, style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                 }
             } else {
@@ -366,10 +370,10 @@ internal fun CloudSharedAssistantScreen(
             }
         }
         notice?.let { id ->
-            Text(stringResource(id), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
+            Text(stringResource(id), Modifier.padding(horizontal = pageInset, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val writing = page == SharedPage.Conversation && canRead
@@ -404,19 +408,18 @@ internal fun CloudSharedAssistantScreen(
             )
         }
         if (page == SharedPage.Conversation && canRead) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Text(stringResource(R.string.cloud_shared_assistant_recipient_disclosure), style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(
+                ChatInput(
                     value = draft,
                     onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes) draft = it },
-                    label = { Text(stringResource(R.string.cloud_shared_assistant_prompt)) },
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(
+                    hint = stringResource(R.string.cloud_shared_assistant_prompt),
+                ) {
+                    FilledIconButton(
                         enabled = draft.isNotBlank() && followUps.loaded && !followUps.full,
-                        modifier = Modifier.weight(1f, fill = false),
                         onClick = {
                             val text = draft
                             draft = ""
@@ -425,12 +428,12 @@ internal fun CloudSharedAssistantScreen(
                             }
                         },
                     ) {
-                        Text(stringResource(
+                        Icon(Icons.AutoMirrored.Outlined.Send, stringResource(
                             if (sending) R.string.assistant_follow_up_add else R.string.cloud_shared_assistant_send,
                         ))
                     }
-                    stop?.let { AssistantStopButton(it, stopSupported, onStop = { requestStop(it) }) }
                 }
+                stop?.let { AssistantStopButton(it, stopSupported, onStop = { requestStop(it) }) }
                 stop?.let { AssistantStopNote(it, stopSupported) }
             }
         }

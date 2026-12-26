@@ -2,7 +2,6 @@ package dev.harw.mobile
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
-
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +15,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
@@ -27,7 +28,6 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -108,14 +108,11 @@ internal fun UiaRoomPanel(
     // The owner still must obscure screenshots and clear active state when the vault relocks.
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
         Column(
-            modifier = modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = modifier.fillMaxSize().imePadding().padding(horizontal = pageInset).chatBottomInset().padding(top = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    answerer?.name ?: stringResource(R.string.local_uia_room_assistant),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
+            // The provider stays fully readable even when its label needs more than one line.
+            if (state is UiaRoomState.Open) Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     answerer?.destination?.label() ?: stringResource(R.string.local_uia_room_on_device_subtitle),
                     style = MaterialTheme.typography.labelMedium,
@@ -210,7 +207,7 @@ private fun RoomNotice(
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            modifier = Modifier.verticalScroll(rememberScrollState()).semantics { liveRegion = LiveRegionMode.Polite },
         ) {
             if (showLock) Icon(Icons.Outlined.Lock, contentDescription = null)
             Text(title, style = MaterialTheme.typography.titleMedium)
@@ -356,7 +353,7 @@ private fun RoomConversation(
             memoryIssue = result !is UiaMemoryResult.Current
         }
         if (memoryPort != null) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            HarwActions {
                 TextButton(onClick = { savedOnly = !savedOnly }, enabled = selections != null) {
                     Text(
                         stringResource(
@@ -496,160 +493,154 @@ private fun RoomConversation(
                 }
             }
         }
-        when (val work = state.work) {
-            UiaRoomWork.Idle -> Unit
-            UiaRoomWork.Continuing -> Column(
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            ) {
-                Text(stringResource(R.string.local_uia_room_continuing), style = MaterialTheme.typography.labelMedium)
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            is UiaRoomWork.Processing -> Column(
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            ) {
-                // Null until the user asked to stop exactly this reply.
-                var stopping by remember(work.attempt) { mutableStateOf<Boolean?>(null) }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (answerer == null) stringResource(R.string.local_uia_room_working)
-                        else stringResource(R.string.local_uia_room_uia_working, answerer.name),
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    TextButton(enabled = stopping != true, onClick = { stopping = cancel() }) {
-                        Text(
-                            stringResource(
-                                if (stopping == true) R.string.assistant_follow_up_stopping
-                                else R.string.assistant_follow_up_stop,
-                            ),
-                        )
-                    }
-                }
-                if (stopping == false) Text(
-                    stringResource(R.string.assistant_follow_up_stop_refused),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            }
-            is UiaRoomWork.Failed -> Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                ) {
-                    Text(
-                        if (answerer == null) work.issue.label() else work.issue.uiaLabel(answerer),
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = dismissIssue) { Text(stringResource(R.string.local_uia_room_close)) }
-                }
-            }
-        }
         val partFull = answerer != null && state.snapshot.needsNextPart
-        if (answerer != null && (partFull || when ((state.work as? UiaRoomWork.Failed)?.issue) {
-                UiaRoomRetryable.PartFull, UiaRoomRetryable.ContinueFailed, UiaRoomRetryable.ContinueUnknown -> true
-                else -> state.work === UiaRoomWork.Continuing
-            })
-        ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.local_uia_room_continue_body))
-                    Button(enabled = state.permitsSend, onClick = { onContinue(state.snapshot.segment) }) {
-                        Text(stringResource(R.string.local_uia_room_continue))
-                    }
-                }
-            }
-        }
-
-        linkedWorkCard()
-        if (image != null) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (image.isFor(state)) stringResource(R.string.private_library_assistant_photo_draft, image.selection.name)
-                    else stringResource(R.string.private_library_assistant_photo_changed),
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                TextButton(enabled = state.permitsSend && !settledCommit, onClick = {
-                    if (!settledCommit && imageDraftState?.value === image) imageDraftState?.value = null
-                }) { Text(stringResource(R.string.private_library_assistant_remove_photo)) }
-            }
-        }
-        val unsent = submitted?.takeIf { it.unsent }
-        AssistantStoppedNotice(
-            unsent?.text,
-            canUse = draft.isBlank() && state.work !== UiaRoomWork.Continuing,
-            onUse = { text ->
-                if (draft.isBlank() && submitted === unsent) {
-                    draft = text
-                    submitted = unsent?.earlier
-                }
-            },
-            onClose = { if (submitted === unsent) submitted = unsent?.earlier },
-            // The room already names why there is no reply.
-            stopped = false,
-        )
-        AssistantFollowUpList(
-            items = followUps,
-            reasons = emptyMap(),
-            edit = followUpEdit,
-            onEdit = onFollowUpEdit,
-            accepts = ::uiaRoomAcceptsDraft,
-            onSave = { id, text -> onSaveFollowUp(id, text) },
-            onRemove = onRemoveFollowUp,
-            onResume = onResumeFollowUps,
-            onUseAsNew = { item ->
-                if (draft.isBlank()) {
-                    draft = item.text
-                    onRemoveFollowUp(item.id)
-                }
-            },
-            canUseAsNew = draft.isBlank(),
-            onCheck = { onCheckDelivery() },
-            canCheck = state.permitsSend,
-            note = R.string.assistant_follow_up_private_note,
-            keyboard = KeyboardOptions(autoCorrectEnabled = false),
-        )
         // A waiting message keeps its place in front of a new one.
         val queueing = state.work is UiaRoomWork.Processing || followUps.firstOrNull()?.state == FollowUpState.Waiting
         // The running message brought its own photo. Another one is sent only by hand.
         val photoWaits = queueing && image != null && image !== submitted?.image
-        if (photoWaits) Text(
-            stringResource(R.string.assistant_follow_up_photo_wait),
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { if (it.length <= 8 * 1024) draft = it },
-                // Stays enabled at the end of a reply, so the keyboard does not close while typing.
-                enabled = state.work !== UiaRoomWork.Continuing,
-                label = {
-                    Text(
-                        if (answerer == null) stringResource(R.string.local_uia_room_message_label)
-                        else stringResource(R.string.local_uia_room_uia_message_label, answerer.name),
+        ChatExtras(spacing = 8.dp) {
+            when (val work = state.work) {
+                UiaRoomWork.Idle -> Unit
+                UiaRoomWork.Continuing -> Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    Text(stringResource(R.string.local_uia_room_continuing), style = MaterialTheme.typography.labelMedium)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                is UiaRoomWork.Processing -> Column(
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    // Null until the user asked to stop exactly this reply.
+                    var stopping by remember(work.attempt) { mutableStateOf<Boolean?>(null) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (answerer == null) stringResource(R.string.local_uia_room_working)
+                            else stringResource(R.string.local_uia_room_uia_working, answerer.name),
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        TextButton(enabled = stopping != true, onClick = { stopping = cancel() }) {
+                            Text(
+                                stringResource(
+                                    if (stopping == true) R.string.assistant_follow_up_stopping
+                                    else R.string.assistant_follow_up_stop,
+                                ),
+                            )
+                        }
+                    }
+                    if (stopping == false) Text(
+                        stringResource(R.string.assistant_follow_up_stop_refused),
+                        style = MaterialTheme.typography.bodySmall,
                     )
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                is UiaRoomWork.Failed -> Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) {
+                        Text(
+                            if (answerer == null) work.issue.label() else work.issue.uiaLabel(answerer),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = dismissIssue) { Text(stringResource(R.string.local_uia_room_close)) }
+                    }
+                }
+            }
+            if (answerer != null && (partFull || when ((state.work as? UiaRoomWork.Failed)?.issue) {
+                    UiaRoomRetryable.PartFull, UiaRoomRetryable.ContinueFailed, UiaRoomRetryable.ContinueUnknown -> true
+                    else -> state.work === UiaRoomWork.Continuing
+                })
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.local_uia_room_continue_body))
+                        Button(enabled = state.permitsSend, onClick = { onContinue(state.snapshot.segment) }) {
+                            Text(stringResource(R.string.local_uia_room_continue))
+                        }
+                    }
+                }
+            }
+
+            linkedWorkCard()
+            if (image != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (image.isFor(state)) stringResource(R.string.private_library_assistant_photo_draft, image.selection.name)
+                        else stringResource(R.string.private_library_assistant_photo_changed),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(enabled = state.permitsSend && !settledCommit, onClick = {
+                        if (!settledCommit && imageDraftState?.value === image) imageDraftState?.value = null
+                    }) { Text(stringResource(R.string.private_library_assistant_remove_photo)) }
+                }
+            }
+            val unsent = submitted?.takeIf { it.unsent }
+            AssistantStoppedNotice(
+                unsent?.text,
+                canUse = draft.isBlank() && state.work !== UiaRoomWork.Continuing,
+                onUse = { text ->
+                    if (draft.isBlank() && submitted === unsent) {
+                        draft = text
+                        submitted = unsent?.earlier
+                    }
                 },
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                maxLines = 5,
-                modifier = Modifier.weight(1f),
+                onClose = { if (submitted === unsent) submitted = unsent?.earlier },
+                // The room already names why there is no reply.
+                stopped = false,
             )
+            AssistantFollowUpList(
+                items = followUps,
+                reasons = emptyMap(),
+                edit = followUpEdit,
+                onEdit = onFollowUpEdit,
+                accepts = ::uiaRoomAcceptsDraft,
+                onSave = { id, text -> onSaveFollowUp(id, text) },
+                onRemove = onRemoveFollowUp,
+                onResume = onResumeFollowUps,
+                onUseAsNew = { item ->
+                    if (draft.isBlank()) {
+                        draft = item.text
+                        onRemoveFollowUp(item.id)
+                    }
+                },
+                canUseAsNew = draft.isBlank(),
+                onCheck = { onCheckDelivery() },
+                canCheck = state.permitsSend,
+                note = R.string.assistant_follow_up_private_note,
+                keyboard = KeyboardOptions(autoCorrectEnabled = false),
+            )
+            if (photoWaits) Text(
+                stringResource(R.string.assistant_follow_up_photo_wait),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        ChatInput(
+            value = draft, onValueChange = { if (it.length <= 8 * 1024) draft = it },
+            // Stays enabled at the end of a reply, so the keyboard does not close while typing.
+            enabled = state.work !== UiaRoomWork.Continuing,
+            hint = if (answerer == null) stringResource(R.string.local_uia_room_message_label)
+                else stringResource(R.string.local_uia_room_uia_message_label, answerer.name),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        ) {
             FilledIconButton(
                 onClick = {
                     val typed = draft
@@ -736,26 +727,11 @@ private fun RoomBubble(
     photoMarker: String? = null,
     onOpenPhoto: (() -> Unit)? = null,
 ) {
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = if (fromUser) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        Surface(
-            color = if (fromUser) MaterialTheme.colorScheme.primaryContainer
-            else MaterialTheme.colorScheme.surfaceContainer,
-            contentColor = if (fromUser) MaterialTheme.colorScheme.onPrimaryContainer
-            else MaterialTheme.colorScheme.onSurface,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(.92f),
-        ) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(author, style = MaterialTheme.typography.labelMedium)
-                if (photoMarker != null) Text(photoMarker, style = MaterialTheme.typography.labelMedium)
-                Text(text, style = MaterialTheme.typography.bodyLarge)
-                if (onOpenPhoto != null) TextButton(onClick = onOpenPhoto) {
-                    Text(stringResource(R.string.private_library_assistant_open_photo))
-                }
-            }
+    ChatTurn(fromUser, author) {
+        if (photoMarker != null) Text(photoMarker, style = MaterialTheme.typography.labelMedium)
+        Text(text, style = MaterialTheme.typography.bodyLarge)
+        if (onOpenPhoto != null) TextButton(onClick = onOpenPhoto) {
+            Text(stringResource(R.string.private_library_assistant_open_photo))
         }
     }
 }

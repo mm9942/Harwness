@@ -1,0 +1,24 @@
+<resources>
+    <string name="local_review_title">Gedächtnis anreichern</string>
+    <string name="local_review_room">Lokal · %1$s</string>
+    <string name="local_review_scanning">Freigegebene Chats auf diesem Gerät werden geprüft…</string>
+    <string name="local_review_selecting">Das ausgewählte Modell prüft die Auszüge…</string>
+    <string name="local_review_source">Nur deine Nachrichten aus diesem privaten Raum und freigegebenen lokalen Chats, auch aus dem Archiv. Projekte, temporäre und ausgeschlossene Chats sowie Anhänge bleiben außen vor.</string>
+    <string name="local_review_count">%1$d Chats geprüft · %2$d übersprungen · %3$d schon gespeichert</string>
+    <string name="local_review_limited">Einige Chats waren nicht lesbar oder die Auswahl an Auszügen ist voll.</string>
+    <string name="local_review_empty">Keine neuen Vorschläge. Es wurde nichts gespeichert.</string>
+    <string name="local_review_phone">Das Modell prüft die markierten Auszüge (%1$d) auf diesem Gerät. Was gespeichert wird, entscheidest du.</string>
+    <string name="local_review_provider">Erst nach deiner Bestätigung erhält dieser Anbieter die markierten Auszüge (%1$d). Der Eingabetext ist auf 8 KiB begrenzt. Was gespeichert wird, entscheidest du danach.</string>
+    <string name="local_review_show">Auszüge anzeigen</string>
+    <string name="local_review_hide">Auszüge ausblenden</string>
+    <string name="local_review_send">Auszüge zur Prüfung senden</string>
+    <string name="local_review_run">Auf diesem Gerät prüfen</string>
+    <string name="local_review_choose">Wähle aus, was sich dieser Assistent merken soll.</string>
+    <string name="local_review_save">Auswahl speichern (%1$d)</string>
+    <string name="local_review_invalid">Das Modell hat keine gültige Auswahl geliefert. Es wurde nichts gespeichert.</string>
+    <string name="local_review_changed">Raum, Modell oder Chatfreigabe haben sich geändert. Öffne die Prüfung erneut.</string>
+    <string name="local_review_offline">Starte den lokalen Host und warte, bis der private Chat bereit ist.</string>
+    <string name="local_review_missing">Wähle zuerst ein verfügbares Modell in diesem privaten Chat.</string>
+    <string name="local_review_failed">Die Prüfung konnte nicht abgeschlossen werden. Prüfe das gewählte Modell und öffne das Gedächtnis erneut.</string>
+    <string name="local_review_full">Wähle weniger Vorschläge, damit sie in den freien Speicher passen.</string>
+</resources>

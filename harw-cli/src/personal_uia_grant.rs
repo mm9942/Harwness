@@ -1465,6 +1465,17 @@ impl Target {
         Ok((instance, store))
     }
 
+    /// The separate hosted-chat scope of this exact live device grant. A
+    /// conversation grant by itself never authorizes reading other sessions.
+    pub(crate) fn memory_session_access(
+        &self,
+        epoch: NonZeroU64,
+        grant: &PersonalUiaGrantState,
+    ) -> Result<Option<harw_session_host::uia_grants::SessionAccess>, HostError> {
+        let (_, store) = self.store_at_epoch(epoch)?;
+        store.session_access(&self.member, grant.revision, grant.expires_at, &self.record)
+    }
+
     /// Hold the exact read/send grant while admitting one short local work effect.
     /// The caller retains independent owner, epoch and catalog authority.
     pub(crate) fn with_current_work_grant<T>(

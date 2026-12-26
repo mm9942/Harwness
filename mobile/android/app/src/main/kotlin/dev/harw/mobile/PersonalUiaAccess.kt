@@ -75,8 +75,9 @@ internal class PersonalUiaAccess(
         review: MobilePersonalUiaOwnerReview?,
     ): MobilePersonalUiaOwnerPage? {
         if (!matchesSelection(entry)) return null
+        val rescanThread = thread
         val reply = visit.ownerReview(command, review)
-        if (matchesSelection(entry)) return reply
+        if (matchesSelection(entry) && (!command.isCloudMemoryRescan() || thread == rescanThread)) return reply
         reply.review?.close()
         return null
     }

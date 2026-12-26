@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_rescan_cloud_title">Enriquecer memoria</string>
+    <string name="memory_rescan_cloud_space">Memoria · %1$s</string>
+    <string name="memory_rescan_cloud_model">%1$s / %2$s</string>
+    <string name="memory_rescan_cloud_server">Servidor · %1$s</string>
+    <string name="memory_rescan_cloud_origin">Destino del modelo · %1$s</string>
+    <string name="memory_rescan_cloud_origin_host">El servidor no ha indicado el destino del modelo.</string>
+    <string name="memory_rescan_cloud_scope">Este servidor revisa tus chats de UIA y los chats de trabajo permitidos iniciados desde tus dispositivos, incluidos los archivados. Omite las exclusiones de memoria, los proyectos y los chats temporales. En los chats de trabajo solo se identifica al creador. Pueden incluir mensajes de otras personas. El modelo recibirá hasta 24 fragmentos en una petición de hasta 8 KiB.</string>
+    <string name="memory_rescan_cloud_consent">¿Permites que el modelo revise estos fragmentos una vez? Tú decides qué guardar.</string>
+    <string name="memory_rescan_cloud_confirm">Revisar permiso</string>
+    <string name="memory_rescan_cloud_pending">La revisión está en curso. Puedes consultar el progreso aquí.</string>
+    <string name="memory_rescan_cloud_status">Consultar progreso</string>
+    <string name="memory_rescan_cloud_counts">%1$s chats revisados · %2$s omitidos · %3$s sugerencias nuevas · %4$s ya conocidas</string>
+    <string name="memory_rescan_cloud_limited">Algunos chats no estaban disponibles, faltaba constancia del permiso para mensajes antiguos o se alcanzó el límite de fragmentos.</string>
+    <string name="memory_rescan_cloud_waiting">Las sugerencias quedan pendientes de tu decisión.</string>
+    <string name="memory_rescan_cloud_review">Revisar sugerencias</string>
+    <string name="memory_rescan_cloud_older">Este servidor aún no admite la revisión de chats.</string>
+    <string name="memory_rescan_cloud_needs_target">Elige primero un espacio de memoria privado en línea con permiso de escritura.</string>
+</resources>

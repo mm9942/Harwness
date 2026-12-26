@@ -362,27 +362,27 @@ internal fun CloudModelsScreen(
         ) {}
         tabs()
         if (source == null) {
-            StatusMessage(stringResource(R.string.models_screen_need_connection), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.models_screen_need_connection), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
             return@Column
         }
         val support = manage.support
         if (support != null && !support.manage) {
-            StatusMessage(stringResource(R.string.models_screen_no_manage), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.models_screen_no_manage), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
             return@Column
         }
         manage.card?.let { card ->
             CommandResultCard(
                 card = card,
                 onClose = connection::clearCommandCard,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = pageInset, vertical = 6.dp),
             )
         }
         (manage.catalogError ?: manage.modelError)?.let {
-            StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true)
+            StatusMessage(it, Modifier.padding(horizontal = pageInset, vertical = 4.dp), error = true)
             TextButton(onClick = { connection.refreshCatalog(sessionId) }, enabled = !running) { Text(stringResource(R.string.models_screen_reload_catalog)) }
         }
         if (catalog == null) {
-            if (manage.catalogError == null) StatusMessage(stringResource(R.string.models_screen_loading_models), Modifier.padding(12.dp))
+            if (manage.catalogError == null) StatusMessage(stringResource(R.string.models_screen_loading_models), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
             return@Column
         }
         when (val current = view) {
@@ -426,7 +426,7 @@ internal fun CloudModelsScreen(
                 onClose = { view = CloudView.Overview },
             )
             CloudView.Overview -> Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (blockText != null) StatusMessage(blockText)
@@ -596,7 +596,7 @@ private fun RoleEditor(
         else providers.any { it.name == provider } && chosen != null
     val canSave = block == null && !running && valid
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(role.label, style = MaterialTheme.typography.titleMedium)
@@ -712,7 +712,7 @@ private fun ProviderAddForm(
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(stringResource(R.string.models_screen_tab_custom)) })
         }
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (block != null) StatusMessage(block)

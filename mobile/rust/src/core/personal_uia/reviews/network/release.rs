@@ -352,6 +352,7 @@ mod tests {
             revoke: false,
             share,
             release: share,
+            rescan: false,
             settings: false,
         };
         Authority {

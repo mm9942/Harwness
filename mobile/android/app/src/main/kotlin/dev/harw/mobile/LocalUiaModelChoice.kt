@@ -30,8 +30,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.LocalModel
@@ -45,6 +47,18 @@ import uniffi.harw_mobile_ffi.UiaStore
 private const val LocalRoute = "local-gguf"
 private const val LocalSelection = "$LocalRoute/"
 
+// A room may be visible alongside a second activity that changes the
+// device default or an explicit UIA choice. Never cache either across a write.
+private val modelChanges = MutableStateFlow(0L)
+internal val localUiaModelRevision = modelChanges.asStateFlow()
+
+internal fun notifyRoomModelChange() = modelChanges.update { it + 1 }
+
+internal fun ProviderStore.activateDeviceRoute(route: String, model: String) {
+    activateRoute(route, model)
+    notifyRoomModelChange()
+}
+
 /** Which model answers in the private chat of one phone UIA. */
 internal sealed interface LocalUiaModelState {
     data object Loading : LocalUiaModelState
@@ -53,14 +67,30 @@ internal sealed interface LocalUiaModelState {
     class Chosen(val choice: UiaModelChoice) : LocalUiaModelState
     class ActiveLocal(val model: String) : LocalUiaModelState
     /** [outdated]: a model is stored, but not or no longer approved for the private chat. */
-    class NeedsChoice(val outdated: Boolean) : LocalUiaModelState
+    class NeedsChoice(val outdated: Boolean, val pending: UiaModelChoice? = null) : LocalUiaModelState
 }
 
 /** An unapproved choice is never replaced by the active model or by another provider. */
 internal fun localUiaModelState(choice: UiaModelChoice?, activeLocal: String?): LocalUiaModelState = when {
-    choice != null -> if (choice.approved) LocalUiaModelState.Chosen(choice) else LocalUiaModelState.NeedsChoice(true)
+    choice != null -> if (choice.approved) LocalUiaModelState.Chosen(choice)
+        else LocalUiaModelState.NeedsChoice(true, choice.pendingRoomApproval())
     !activeLocal.isNullOrBlank() -> LocalUiaModelState.ActiveLocal(activeLocal)
     else -> LocalUiaModelState.NeedsChoice(false)
+}
+
+internal fun UiaModelChoice.pendingRoomApproval(): UiaModelChoice? =
+    takeIf { !approved && !onDevice && selection.isNotBlank() && destination.isNotBlank() && providerName.isNotBlank() }
+
+/** A private-chat confirmation must never replace a model changed elsewhere.
+ * Re-read both halves of the choice under localUiaWrites. */
+internal fun UiaStore.approveStoredRoomModel(uiaId: String, shown: UiaModelChoice): Boolean {
+    val current = roomModel(uiaId)?.pendingRoomApproval() ?: return false
+    if (shown.selection != current.selection || shown.destination != current.destination) return false
+    setUiaModel(
+        uiaId = uiaId, model = current.selection, effort = current.effort,
+        approvedDestination = current.destination,
+    )
+    return true
 }
 
 internal val LocalUiaModelState.sendable: Boolean
@@ -107,7 +137,6 @@ private fun UiaStore.saveRoomModel(uiaId: String, selection: String?, approvedDe
     setUiaModel(uiaId = uiaId, model = selection, effort = effort, approvedDestination = approvedDestination)
 }
 
-private val roomModelWrites = Mutex()
 
 /** The native check of an on-device model needs the current model folder. */
 private fun configureRoomModels(context: Context): String {
@@ -183,8 +212,11 @@ internal fun localUiaRoomModelLabel(state: LocalUiaModelState): String = when (s
     is LocalUiaModelState.Chosen ->
         if (state.choice.onDevice) state.choice.selection.removePrefix(LocalSelection) else state.choice.selection
     is LocalUiaModelState.ActiveLocal -> state.model
-    LocalUiaModelState.Loading, LocalUiaModelState.Failed, is LocalUiaModelState.NeedsChoice ->
-        stringResource(R.string.local_uia_room_choose_model)
+    is LocalUiaModelState.NeedsChoice -> state.pending?.let {
+        stringResource(R.string.local_uia_room_review_saved, it.selection)
+    } ?: stringResource(R.string.local_uia_room_choose_model)
+    LocalUiaModelState.Loading -> stringResource(R.string.local_uia_room_models_loading)
+    LocalUiaModelState.Failed -> stringResource(R.string.local_uia_room_models_failed)
 }
 
 /**
@@ -208,7 +240,8 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
     var problem by remember { mutableStateOf<Int?>(null) }
     var confirming by remember { mutableStateOf<UiaModelChoice?>(null) }
     var openRoute by remember { mutableStateOf<String?>(null) }
-    val page by produceState<RoomModelPage?>(null, version) { value = readRoomModelPage(context, uiaId) }
+    val modelRevision by localUiaModelRevision.collectAsState()
+    val page by produceState<RoomModelPage?>(null, version, modelRevision) { value = readRoomModelPage(context, uiaId) }
     val manager = remember(context) { ModelManager(ModelStore(context.applicationContext)) }
     val download by ModelDownloads.state.collectAsState()
 
@@ -232,14 +265,18 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         }
     }
 
-    fun save(selection: String?, approvedDestination: String?) = act(R.string.local_uia_room_model_save_failed) {
+    fun save(
+        selection: String?, approvedDestination: String?, pending: UiaModelChoice? = null,
+    ) = act(R.string.local_uia_room_model_save_failed) {
         try {
             withContext(Dispatchers.IO) {
-                roomModelWrites.withLock {
+                localUiaWrites.withLock {
                     if (selection?.startsWith(LocalSelection) == true) configureRoomModels(context)
                     UiaStore(context.filesDir.path).use {
-                        it.saveRoomModel(uiaId = uiaId, selection = selection, approvedDestination = approvedDestination)
+                        if (pending != null) check(it.approveStoredRoomModel(uiaId, pending))
+                        else it.saveRoomModel(uiaId = uiaId, selection = selection, approvedDestination = approvedDestination)
                     }
+                    notifyRoomModelChange()
                 }
             }
         } finally {
@@ -281,6 +318,9 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         problem?.let { StatusMessage(stringResource(it), error = true) }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (shown != null) {
+            (state as? LocalUiaModelState.NeedsChoice)?.pending?.let { pending ->
+                StoredRoomApproval(uiaId, pending, usable) { save(it.selection, it.destination, it) }
+            }
             TextButton(enabled = usable, onClick = { save(null, null) }) {
                 Text(stringResource(R.string.local_uia_room_use_active_model))
             }
@@ -332,33 +372,55 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
     }
 
     confirming?.let { choice ->
-        AlertDialog(
-            onDismissRequest = { confirming = null },
-            title = { Text(stringResource(R.string.local_uia_room_provider_confirm_title)) },
-            text = {
-                Column(
-                    Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(stringResource(R.string.local_uia_room_provider_confirm_target, choice.providerName, choice.selection))
-                    Text(stringResource(R.string.local_uia_room_provider_confirm_intro))
-                    for (item in listOf(
-                        R.string.local_uia_room_sent_message, R.string.local_uia_room_sent_history,
-                        R.string.local_uia_room_sent_persona, R.string.local_uia_room_sent_memory,
-                        R.string.local_uia_room_sent_photo,
-                    )) Text(stringResource(R.string.local_uia_room_list_item, stringResource(item)))
-                    Text(stringResource(R.string.local_uia_room_notes_not_sent))
-                }
-            },
-            confirmButton = {
-                TextButton(enabled = usable, onClick = {
-                    confirming = null
-                    save(choice.selection, choice.destination)
-                }) { Text(stringResource(R.string.local_uia_room_provider_confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.common_cancel)) }
-            },
-        )
+        RoomProviderConfirmation(choice, usable, onClose = { confirming = null }) {
+            save(choice.selection, choice.destination)
+        }
     }
+}
+
+@Composable
+internal fun StoredRoomApproval(
+    uiaId: String, pending: UiaModelChoice, enabled: Boolean, onApprove: (UiaModelChoice) -> Unit,
+) {
+    var review by remember(uiaId, pending.selection, pending.destination) { mutableStateOf(false) }
+    TextButton(enabled = enabled, onClick = { review = true }) {
+        Text(stringResource(R.string.local_uia_room_review_saved, pending.selection))
+    }
+    if (review) {
+        RoomProviderConfirmation(pending, enabled, onClose = { review = false }) { onApprove(pending) }
+    }
+}
+
+@Composable
+private fun RoomProviderConfirmation(
+    choice: UiaModelChoice, usable: Boolean, onClose: () -> Unit, onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(stringResource(R.string.local_uia_room_provider_confirm_title)) },
+        text = {
+            Column(
+                Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(stringResource(R.string.local_uia_room_provider_confirm_target, choice.providerName, choice.selection))
+                Text(stringResource(R.string.local_uia_room_provider_confirm_intro))
+                for (item in listOf(
+                    R.string.local_uia_room_sent_message, R.string.local_uia_room_sent_history,
+                    R.string.local_uia_room_sent_persona, R.string.local_uia_room_sent_memory,
+                    R.string.local_uia_room_sent_photo,
+                )) Text(stringResource(R.string.local_uia_room_list_item, stringResource(item)))
+                Text(stringResource(R.string.local_uia_room_notes_not_sent))
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = usable, onClick = {
+                onClose()
+                onConfirm()
+            }) { Text(stringResource(R.string.local_uia_room_provider_confirm)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) { Text(stringResource(R.string.common_cancel)) }
+        },
+    )
 }

@@ -376,6 +376,7 @@ internal fun DeviceMemoryComposerBar(
     enabled: Boolean,
     refresh: Any? = null,
     hosted: Boolean = target is DeviceMemoryTarget.Session,
+    showPicker: Boolean = true,
 ) {
     val protect = LocalDeviceMemoryProtection.current
     val picks = memory.picks(slot)
@@ -411,9 +412,11 @@ internal fun DeviceMemoryComposerBar(
         } else null
     }
     if (picks.isNotEmpty() || lastUse != null) SideEffect { protect() }
+    if (!showPicker && !choosing && picks.isEmpty() && lastUse == null && problem == null) return
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            AssistChip(
+            if (showPicker || picks.isNotEmpty()) AssistChip(
+                border = null,
                 onClick = {
                     // Before the sheet: its window copies the protection when it opens.
                     protect()

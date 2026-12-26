@@ -1,0 +1,24 @@
+<resources>
+    <string name="local_review_title">Enrich memory</string>
+    <string name="local_review_room">Local · %1$s</string>
+    <string name="local_review_scanning">Checking eligible chats on this phone…</string>
+    <string name="local_review_selecting">The selected model is reviewing the excerpts…</string>
+    <string name="local_review_source">Only your own messages from this private room and eligible local chats, including archived chats. Projects, temporary chats, excluded chats and attachments stay out.</string>
+    <string name="local_review_count">%1$d chats checked · %2$d skipped · %3$d already saved</string>
+    <string name="local_review_limited">Some chats could not be read or the excerpt limit was reached.</string>
+    <string name="local_review_empty">No new suggestions. Nothing was saved.</string>
+    <string name="local_review_phone">Selected excerpts (%1$d) will be checked on this phone. You decide what to save.</string>
+    <string name="local_review_provider">Only the selected excerpts (%1$d) go to this provider after you confirm. The prompt is limited to 8 KiB. You decide what to save.</string>
+    <string name="local_review_show">Show excerpts</string>
+    <string name="local_review_hide">Hide excerpts</string>
+    <string name="local_review_send">Send excerpts for review</string>
+    <string name="local_review_run">Review on this phone</string>
+    <string name="local_review_choose">Select the suggestions you want this assistant to remember.</string>
+    <string name="local_review_save">Save selected (%1$d)</string>
+    <string name="local_review_invalid">The model did not return a valid selection. Nothing was saved.</string>
+    <string name="local_review_changed">The room, model or chat access changed. Open the review again.</string>
+    <string name="local_review_offline">Open the local host and wait for the private chat to be ready.</string>
+    <string name="local_review_missing">Choose an available model in this private chat first.</string>
+    <string name="local_review_failed">Review could not finish. Check the selected model and reopen memory.</string>
+    <string name="local_review_full">Choose fewer suggestions to fit the remaining space.</string>
+</resources>

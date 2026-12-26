@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="memory_rescan_cloud_title">Enrichir la mémoire</string>
+    <string name="memory_rescan_cloud_space">Mémoire · %1$s</string>
+    <string name="memory_rescan_cloud_model">%1$s / %2$s</string>
+    <string name="memory_rescan_cloud_server">Serveur · %1$s</string>
+    <string name="memory_rescan_cloud_origin">Destination du modèle · %1$s</string>
+    <string name="memory_rescan_cloud_origin_host">Le serveur n’a pas précisé la destination du modèle.</string>
+    <string name="memory_rescan_cloud_scope">Ce serveur examine vos discussions UIA et les discussions de travail autorisées ouvertes depuis vos appareils, archives comprises. Les exclusions de mémoire, les projets et les discussions temporaires sont ignorés. Seul le créateur des discussions de travail est identifié. Elles peuvent inclure des messages d’autres personnes. Le modèle recevra jusqu’à 24 extraits dans une requête de 8 Kio maximum.</string>
+    <string name="memory_rescan_cloud_consent">Autoriser ce modèle à examiner ces extraits une seule fois ? Vous déciderez quoi enregistrer.</string>
+    <string name="memory_rescan_cloud_confirm">Vérifier l’autorisation</string>
+    <string name="memory_rescan_cloud_pending">L’examen est en cours. Vous pouvez suivre sa progression ici.</string>
+    <string name="memory_rescan_cloud_status">Voir la progression</string>
+    <string name="memory_rescan_cloud_counts">%1$s discussions vérifiées · %2$s ignorées · %3$s nouvelles suggestions · %4$s déjà connues</string>
+    <string name="memory_rescan_cloud_limited">Certaines discussions étaient indisponibles, des messages anciens sans preuve de consentement ont été ignorés ou la limite des extraits a été atteinte.</string>
+    <string name="memory_rescan_cloud_waiting">Les suggestions attendent votre décision.</string>
+    <string name="memory_rescan_cloud_review">Examiner les suggestions</string>
+    <string name="memory_rescan_cloud_older">Ce serveur ne prend pas encore en charge l’examen des discussions.</string>
+    <string name="memory_rescan_cloud_needs_target">Choisissez d’abord un espace de mémoire privé en ligne avec un droit d’écriture.</string>
+</resources>
