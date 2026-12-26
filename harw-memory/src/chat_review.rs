@@ -5,6 +5,8 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use harw_types::ContentDigest;
+
 use crate::{facts::redact, learning_gate::looks_like_instruction};
 
 const MAX_SUGGESTIONS: usize = 24;
@@ -98,6 +100,7 @@ impl Default for Counts {
 struct Suggestion {
     text: String,
     key: String,
+    source: Option<ContentDigest>,
     explicit: bool,
     count: u32,
     first: u32,
@@ -138,6 +141,13 @@ impl ChatReview {
         self.suppressed
     }
 
+    /// Also used when checking a previously shortlisted message. Later
+    /// opt-outs still apply even when their text is not being shortlisted.
+    #[must_use]
+    pub fn excludes_chat(message: &str) -> bool {
+        matches!(exclusion(message), Exclusion::Transcript)
+    }
+
     /// Reads one eligible owner message. Only complete, reviewable wording is kept.
     pub fn observe(&mut self, message: &str) {
         self.try_observe(message, &|_| Ok::<_, std::convert::Infallible>(false))
@@ -149,6 +159,17 @@ impl ChatReview {
     pub fn try_observe<E>(
         &mut self,
         message: &str,
+        known: &dyn Fn(&str) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        self.try_observe_from(message, None, known)
+    }
+
+    /// Carries an opaque reference to the exact message that supplied the
+    /// wording. Repetition only affects ranking, never this reference.
+    pub fn try_observe_from<E>(
+        &mut self,
+        message: &str,
+        source: Option<ContentDigest>,
         known: &dyn Fn(&str) -> Result<bool, E>,
     ) -> Result<(), E> {
         if self.suppressed {
@@ -194,11 +215,11 @@ impl ChatReview {
                 if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
                     && (end == trimmed.len() || trimmed[end..].starts_with(char::is_whitespace))
                 {
-                    self.consider(&trimmed[start..end], known)?;
+                    self.consider(&trimmed[start..end], source, known)?;
                     start = end;
                 }
             }
-            self.consider(&trimmed[start..], known)?;
+            self.consider(&trimmed[start..], source, known)?;
         }
         Ok(())
     }
@@ -211,33 +232,38 @@ impl ChatReview {
 
     /// Returns unique suggestions in descending order of support.
     #[must_use]
-    pub fn finish(mut self) -> Vec<String> {
+    pub fn finish(self) -> Vec<String> {
+        self.finish_with_sources().map(|(text, _)| text).collect()
+    }
+
+    /// Returns the same shortlist with the reference supplied at observation.
+    pub fn finish_with_sources(mut self) -> impl Iterator<Item = (String, Option<ContentDigest>)> {
         self.suggestions
             .sort_by_key(|suggestion| Reverse(suggestion.rank()));
         let count = fitting_count(self.suggestions.iter());
         self.suggestions
             .into_iter()
             .take(count)
-            .map(|suggestion| suggestion.text)
-            .collect()
+            .map(|suggestion| (suggestion.text, suggestion.source))
     }
 
     fn consider<E>(
         &mut self,
         sentence: &str,
+        source: Option<ContentDigest>,
         known: &dyn Fn(&str) -> Result<bool, E>,
     ) -> Result<(), E> {
         if let Some((text, explicit)) = fact(sentence.trim()) {
             if known(text)? {
                 self.saved.insert(words(text), true);
             } else {
-                self.keep(text, explicit);
+                self.keep(text, explicit, source);
             }
         }
         Ok(())
     }
 
-    fn keep(&mut self, text: &str, explicit: bool) {
+    fn keep(&mut self, text: &str, explicit: bool, source: Option<ContentDigest>) {
         let key = words(text);
         if let Some(found) = self.saved.get_mut(&key) {
             *found = true;
@@ -265,6 +291,7 @@ impl ChatReview {
         let suggestion = || Suggestion {
             text: text.to_owned(),
             key,
+            source,
             explicit,
             count,
             first,
@@ -1228,6 +1255,30 @@ mod tests {
     }
 
     #[test]
+    fn ranking_keeps_the_exact_message_that_supplied_the_wording()
+    -> Result<(), std::convert::Infallible> {
+        let mut review = ChatReview::default();
+        let first = ContentDigest::of(b"first");
+        let next = ContentDigest::of(b"next");
+        let unseen = |_: &str| Ok::<_, std::convert::Infallible>(false);
+        review.try_observe_from("I prefer mint tea.", Some(first), &unseen)?;
+        review.try_observe_from("I prefer green tea.", Some(next), &unseen)?;
+        review.try_observe_from(
+            "I prefer green tea.",
+            Some(ContentDigest::of(b"last")),
+            &unseen,
+        )?;
+        assert_eq!(
+            review.finish_with_sources().collect::<Vec<_>>(),
+            vec![
+                ("I prefer green tea.".to_owned(), Some(next)),
+                ("I prefer mint tea.".to_owned(), Some(first))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shortlist_limit_counts_serialized_bytes() {
         // Quotes are currently excluded at admission. Exercise the sizing
         // guard separately so a less restrictive filter cannot break it.
@@ -1236,6 +1287,7 @@ mod tests {
             review.keep(
                 &format!("{index:02}{}", "\"".repeat(MAX_FACT_BYTES - 2)),
                 true,
+                None,
             );
         }
         assert!(review.limited());

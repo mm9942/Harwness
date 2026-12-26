@@ -376,6 +376,11 @@ fn dispatch(
         return Err(HostError::Revoked);
     }
     let mut deadline = enrollment.deadline(context, until)?;
+    let check_source = |origin: &learning::ReviewSource| {
+        let (source, _) = scans.ok_or(HostError::Revoked)?;
+        chat_sources::require_current(source, context, origin)
+    };
+    let review = candidates::ReviewGuard::new(&check_source);
     let (result, commit) = if request.action.requires_rescan() {
         let (source, scans) = scans.ok_or(HostError::Revoked)?;
         if partial {
@@ -396,7 +401,14 @@ fn dispatch(
             false,
         )
     } else if request.action.writes() {
-        enrollment.stage(context, &mut state, request, store.head(), &mut deadline)?
+        enrollment.stage(
+            context,
+            &mut state,
+            request,
+            store.head(),
+            &mut deadline,
+            &review,
+        )?
     } else {
         (
             enrollment.project(&state, context, &request.action, &mut deadline)?,
@@ -427,7 +439,10 @@ fn dispatch(
         expiry: enrollment.expires_at,
     };
     if commit {
-        store.commit(&state, deadline, recheck)?;
+        store.commit(&state, deadline, || {
+            review.recheck()?;
+            recheck()
+        })?;
     } else {
         store.current()?;
         recheck()?;

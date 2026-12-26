@@ -81,7 +81,7 @@ impl Ticket {
 /// A hosted profile has one effective pin for this device. A narrowed pin
 /// with no write destination excludes all conversations, even on a manual run.
 /// The conversation and individual message exclusions apply in addition.
-fn approved_target(
+pub(super) fn approved_target(
     enrollment: &Enrollment,
     state: &State,
     context: &Context<'_>,
@@ -515,8 +515,13 @@ impl Job {
                     let mut evidence = Vec::new();
                     for &index in selected {
                         let proposal = collected.proposals.get(index).ok_or(HostError::Revoked)?;
-                        match learning::stage_review(&context, &mut state, &write, &proposal.text)?
-                        {
+                        match learning::stage_review(
+                            &context,
+                            &mut state,
+                            &write,
+                            &proposal.text,
+                            &proposal.source,
+                        )? {
                             learning::Kept::Waiting => {
                                 counts.added += 1;
                                 evidence.push(proposal.evidence);

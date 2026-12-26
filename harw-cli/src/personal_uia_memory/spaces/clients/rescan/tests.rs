@@ -14,8 +14,18 @@ use crate::{
     session_serve_remote::remote_state_dir,
 };
 
+mod acceptance;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const EXCERPT: &str = "I prefer green tea with breakfast.";
+
+fn example_source(context: &Context<'_>) -> learning::ReviewSource {
+    learning::ReviewSource {
+        session: context.record().canonical_session.clone(),
+        chat: learning::ReviewChat::Assistant { thread: None },
+        message: ContentDigest::of(b"eligible pair in the original conversation"),
+    }
+}
 
 struct ScanFixture {
     rig: Rig,
@@ -376,7 +386,13 @@ fn a_pending_reply_survives_its_own_write_but_keeps_exact_authority() -> TestRes
         let mut state = store.read()?;
         state.clients.get_mut(&slot).ok_or("enrollment")?.binding = binding;
         assert_eq!(
-            learning::stage_review(&context, &mut state, &target, EXCERPT)?,
+            learning::stage_review(
+                &context,
+                &mut state,
+                &target,
+                EXCERPT,
+                &example_source(&context)
+            )?,
             learning::Kept::Waiting
         );
         let next = mutations::increment(state.revision)?;
@@ -416,12 +432,10 @@ fn a_pending_reply_survives_its_own_write_but_keeps_exact_authority() -> TestRes
     Ok(())
 }
 
-#[test]
-fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult {
-    let fixture = ScanFixture::new()?;
+fn publish_waiting(fixture: &ScanFixture) -> TestResult<(NonZeroU64, ContentDigest)> {
     let context = fixture.rig.f.context(true);
     let namespace = fixture.rig.f.namespace()?;
-    let (sharing, row_id) = {
+    {
         let mut store = store::Store::existing(context.instance, &namespace, true)?;
         let mut state = store.read()?;
         let enrollment = &state.clients[&context.identity.slot()?];
@@ -431,12 +445,24 @@ fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult 
         assert!(state.spaces["a"].records.is_empty() && state.saved.is_empty());
         assert!(learning::review_id(&context, &state, "a", EXCERPT)?.is_some());
         assert_eq!(
-            learning::stage_review(&context, &mut state, &target, EXCERPT)?,
+            learning::stage_review(
+                &context,
+                &mut state,
+                &target,
+                EXCERPT,
+                &example_source(&context)
+            )?,
             learning::Kept::Waiting
         );
         assert!(learning::review_id(&context, &state, "a", EXCERPT)?.is_none());
         assert_eq!(
-            learning::stage_review(&context, &mut state, &target, EXCERPT)?,
+            learning::stage_review(
+                &context,
+                &mut state,
+                &target,
+                EXCERPT,
+                &example_source(&context)
+            )?,
             learning::Kept::Duplicate
         );
         let row_id = state.candidates.values().next().ok_or("candidate")?.id;
@@ -451,9 +477,15 @@ fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult 
             store.head(),
         )?;
         store.commit(&state, target.until, || Ok(()))?;
-        (sharing, row_id)
-    };
+        Ok((sharing, row_id))
+    }
+}
 
+#[test]
+fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let context = fixture.rig.f.context(true);
+    let (sharing, row_id) = publish_waiting(&fixture)?;
     let grant = context.send.ok_or("device grant")?;
     let request = AssistantMemoryRequest {
         instance: fixture.source.instance.clone(),
