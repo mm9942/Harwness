@@ -51,6 +51,11 @@ impl AdmittedTool {
         self.projected.unwrap_or(self.full)
     }
 
+    /// Always part of the model surface, independent of any reveal.
+    fn is_resident(&self) -> bool {
+        RESIDENT.contains(&self.full.name())
+    }
+
     fn descriptor_digest(&self) -> Option<ContentDigest> {
         serde_json::to_vec(&self.full)
             .ok()
@@ -66,6 +71,7 @@ struct Reveal {
     name: ContentDigest,
     descriptor: ContentDigest,
     source: Weak<dyn ToolProvider>,
+    resident: bool,
 }
 
 impl Reveal {
@@ -77,6 +83,7 @@ impl Reveal {
             name: tool.name_digest(),
             descriptor: tool.descriptor_digest()?,
             source: Arc::downgrade(&tool.source),
+            resident: tool.is_resident(),
         })
     }
 
@@ -127,6 +134,11 @@ impl ProgressiveTools {
     fn reveal_all(&mut self, reveals: impl IntoIterator<Item = Reveal>) {
         if self.enabled {
             for reveal in reveals {
+                // A resident is always visible. It needs no place here and
+                // must not evict a deferred tool.
+                if reveal.resident {
+                    continue;
+                }
                 self.reveals.retain(|entry| entry.name != reveal.name);
                 if self.reveals.len() == MAX_REVEALED_TOOLS {
                     self.reveals.pop_front();
@@ -208,8 +220,11 @@ pub(super) fn prepare_model_catalog(
     };
     let mut tools = Vec::with_capacity(catalog.len());
     for tool in catalog {
-        let revealed = state.is_revealed(&tool);
-        let tier = if revealed || RESIDENT.contains(&tool.full.name()) {
+        // A resident keeps the same spec for the whole visit, so the provider
+        // prompt cache stays valid. Its full help is in the discovery result.
+        let resident = tool.is_resident();
+        let revealed = !resident && state.is_revealed(&tool);
+        let tier = if resident || revealed {
             ToolExposure::Resident
         } else {
             ToolExposure::Deferred
@@ -458,20 +473,224 @@ fn search_page<'a>(
 
 fn describe_matches(pages: &[SearchPage<'_>]) -> Option<(Vec<ToolSpec>, Vec<Reveal>)> {
     let mut names = BTreeSet::new();
-    let mut descriptions = Vec::new();
-    let mut reveals = Vec::new();
+    let mut candidates = Vec::new();
     // Give each query a chance at the shared schema budget before continuing
     // down a broad page of matches.
     for index in 0..PAGE_SIZE {
-        for tool in pages.iter().filter_map(|page| page.tools.get(index)) {
+        for tool in pages
+            .iter()
+            .filter_map(|page| page.tools.get(index).copied())
+        {
             if names.insert(tool.full.name()) {
-                reveals.push(Reveal::from_current(tool)?);
-                descriptions.push(tool.full.clone());
-                if reveals.len() == MAX_REVEALED_TOOLS {
-                    return Some((descriptions, reveals));
-                }
+                candidates.push(tool);
             }
         }
     }
+
+    // Residents are visible without a reveal. They use only the part of the
+    // budget that deferred matches leave free.
+    let mut deferred_places = candidates
+        .iter()
+        .filter(|tool| !tool.is_resident())
+        .count()
+        .min(MAX_REVEALED_TOOLS);
+    let mut resident_places = MAX_REVEALED_TOOLS - deferred_places;
+    let mut descriptions = Vec::new();
+    let mut reveals = Vec::new();
+    for tool in candidates {
+        let places = if tool.is_resident() {
+            &mut resident_places
+        } else {
+            &mut deferred_places
+        };
+        if *places == 0 {
+            continue;
+        }
+        *places -= 1;
+        reveals.push(Reveal::from_current(tool)?);
+        descriptions.push(tool.full.clone());
+    }
     Some((descriptions, reveals))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activation::{SessionActivation, ToolProfile};
+    use crate::test_support::{TestError, TestResult};
+    use harw_extension_api::ExtensionRegistryBuilder;
+    use harw_tools::{FunctionToolSpec, JsonSchema, ToolExecutor, ToolName};
+    use harw_types::AgentRole;
+
+    const DEFERRED: [&str; 6] = [
+        "mcp.fixture.lookup0",
+        "mcp.fixture.lookup1",
+        "mcp.fixture.lookup2",
+        "mcp.fixture.lookup3",
+        "mcp.fixture.lookup4",
+        "mcp.fixture.lookup5",
+    ];
+
+    /// Offers a shorter authored description for each of its tools.
+    struct Fixture {
+        specs: Vec<ToolSpec>,
+    }
+
+    impl ToolProvider for Fixture {
+        fn tools(&self) -> Vec<ToolSpec> {
+            self.specs.clone()
+        }
+
+        fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
+            let mut spec = self
+                .specs
+                .iter()
+                .find(|spec| spec.name() == name.as_str())
+                .cloned()?;
+            let ToolSpec::Function(function) = &mut spec;
+            function.description = "Short help.".to_owned();
+            Some(spec)
+        }
+
+        fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            None
+        }
+    }
+
+    fn full_spec(name: &str) -> ToolSpec {
+        ToolSpec::Function(FunctionToolSpec {
+            name: ToolName::new(name),
+            description: format!("Complete help for {name} with every condition of its use."),
+            parameters: JsonSchema::default(),
+            strict: false,
+        })
+    }
+
+    fn fixture_session() -> AgentSession {
+        let provider = Arc::new(Fixture {
+            specs: RESIDENT
+                .iter()
+                .chain(&DEFERRED)
+                .map(|name| full_spec(name))
+                .collect(),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = ExtensionRegistryBuilder::default()
+            .tool_provider(provider)
+            .build();
+        let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
+            .with_activation(SessionActivation::new(ToolProfile::Full));
+        session.set_compact_tool_schemas(true);
+        session.set_progressive_tool_metadata(true);
+        session
+    }
+
+    fn describe(
+        session: &AgentSession,
+        arguments: serde_json::Value,
+    ) -> TestResult<(Vec<ToolSpec>, Option<DiscoveryReceipt>)> {
+        let query = serde_json::from_value::<ToolDiscoveryQuery>(arguments)?;
+        let catalog = collect_tool_catalog(session, false)?;
+        let (response, receipt) = page(session, catalog, query);
+        let described = match response {
+            ToolDiscoveryResponse::Page(page) => page.described_tools,
+            ToolDiscoveryResponse::Batch(batch) => batch.described_tools,
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        };
+        Ok((described, receipt))
+    }
+
+    fn discover(
+        session: &mut AgentSession,
+        arguments: serde_json::Value,
+    ) -> TestResult<Vec<ToolSpec>> {
+        let (described, receipt) = describe(session, arguments)?;
+        assert!(receipt.is_some());
+        let mut result = ToolCallResult::success(serde_json::json!({}));
+        finish_tool_discovery(session, receipt, &mut result);
+        assert!(result.is_success());
+        Ok(described)
+    }
+
+    fn visible(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
+        let (tools, projection) = prepare_model_catalog(session)?;
+        let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
+        Ok(tools
+            .into_iter()
+            .filter(|spec| projection.allows_current(session, spec))
+            .collect())
+    }
+
+    fn select(specs: Vec<ToolSpec>, names: &[&str]) -> Vec<ToolSpec> {
+        specs
+            .into_iter()
+            .filter(|spec| names.contains(&spec.name()))
+            .collect()
+    }
+
+    fn full_specs(names: &[&str]) -> Vec<ToolSpec> {
+        names.iter().map(|name| full_spec(name)).collect()
+    }
+
+    #[test]
+    fn resident_specs_stay_byte_identical_after_discovery() -> TestResult {
+        let mut session = fixture_session();
+        let before = visible(&session)?;
+        assert_eq!(
+            before.iter().map(ToolSpec::name).collect::<BTreeSet<_>>(),
+            RESIDENT.iter().copied().collect::<BTreeSet<_>>()
+        );
+        assert!(before.iter().all(|spec| *spec != full_spec(spec.name())));
+        let before = serde_json::to_vec(&before)?;
+
+        let described = discover(&mut session, serde_json::json!({"queries": RESIDENT}))?;
+        assert_eq!(described, full_specs(RESIDENT));
+        assert_eq!(serde_json::to_vec(&visible(&session)?)?, before);
+
+        discover(&mut session, serde_json::json!({"query": DEFERRED[0]}))?;
+        let after = visible(&session)?;
+        let revealed = select(after.clone(), &DEFERRED);
+        assert_eq!(revealed, full_specs(&DEFERRED[..1]));
+        assert_eq!(serde_json::to_vec(&select(after, RESIDENT))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_residents_do_not_evict_revealed_tools() -> TestResult {
+        let mut session = fixture_session();
+        discover(&mut session, serde_json::json!({"query": "mcp.fixture."}))?;
+        let revealed = select(visible(&session)?, &DEFERRED);
+        assert_eq!(revealed, full_specs(&DEFERRED));
+
+        discover(&mut session, serde_json::json!({"queries": RESIDENT}))?;
+        let revealed = select(visible(&session)?, &DEFERRED);
+        assert_eq!(revealed, full_specs(&DEFERRED));
+        Ok(())
+    }
+
+    #[test]
+    fn broad_discovery_describes_deferred_tools_before_residents() -> TestResult {
+        let mut session = fixture_session();
+        let described = discover(&mut session, serde_json::json!({"query": ""}))?;
+        assert_eq!(described, full_specs(&DEFERRED));
+        let revealed = select(visible(&session)?, &DEFERRED);
+        assert_eq!(revealed, full_specs(&DEFERRED));
+        Ok(())
+    }
+
+    #[test]
+    fn resident_receipt_still_expires() -> TestResult {
+        let mut session = fixture_session();
+        let (described, receipt) =
+            describe(&session, serde_json::json!({"query": TOOL_DISCOVER_NAME}))?;
+        assert_eq!(described, full_specs(&[TOOL_DISCOVER_NAME]));
+        assert!(receipt.is_some());
+        session.set_mode(crate::mode::InteractionMode::Plan);
+        session.set_mode(crate::mode::InteractionMode::Chat);
+
+        let mut result = ToolCallResult::success(serde_json::json!({}));
+        finish_tool_discovery(&mut session, receipt, &mut result);
+        assert!(!result.is_success());
+        Ok(())
+    }
 }
