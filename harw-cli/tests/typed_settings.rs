@@ -1,5 +1,5 @@
 //! Exercise the actual CLI and its profile writer without user configuration.
-use std::{fs, path::Path, process::Command};
+use std::{collections::BTreeMap, ffi::OsString, fs, path::Path, process::Command};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -32,7 +32,7 @@ fn typed_profile_round_trip_and_backup() -> Result {
         true,
     )?;
     assert_eq!(
-        fs::read_to_string(file.with_file_name("config.toml.bak.1"))?,
+        fs::read_to_string(file.with_file_name("config.toml.bak.2"))?,
         original
     );
     for (limit, enabled) in [(1, false), (256, true)] {
@@ -58,15 +58,26 @@ fn typed_profile_round_trip_and_backup() -> Result {
     Ok(())
 }
 
+fn backup_snapshot(profile: &Path) -> std::io::Result<BTreeMap<OsString, Vec<u8>>> {
+    let mut backups = BTreeMap::new();
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("config.toml.bak.") {
+            backups.insert(name, fs::read(entry.path())?);
+        }
+    }
+    Ok(backups)
+}
+
 #[test]
 fn invalid_candidates_never_rotate_or_replace() -> Result {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     set(home, "policy_profile", "strict", "--global", true)?;
-    let file = home.join("profiles/default/config.toml");
-    let backup = file.with_file_name("config.toml.bak.1");
+    let profile = home.join("profiles/default");
+    let file = profile.join("config.toml");
     let original = fs::read(&file)?;
-    let previous = fs::read(&backup).ok();
     for (key, input) in [
         ("jobs.max_running", "0"),
         ("jobs.max_running", "257"),
@@ -78,9 +89,10 @@ fn invalid_candidates_never_rotate_or_replace() -> Result {
         ("agent_compiler.auto_build_uia", "yes"),
         ("active_uia_definition", "missing-fixture@999"),
     ] {
+        let previous = backup_snapshot(&profile)?;
         set(home, key, input, "--global", false)?;
         assert_eq!(fs::read(&file)?, original);
-        assert_eq!(fs::read(&backup).ok(), previous);
+        assert_eq!(backup_snapshot(&profile)?, previous, "{key}");
     }
     Ok(())
 }
