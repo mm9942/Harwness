@@ -4,6 +4,7 @@
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
+use harw_cloud_gateway::owner_placement::OwnerPlacementLookupError;
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
@@ -16,10 +17,70 @@ struct Slot<T> {
     pending: Option<Id>,
 }
 
+/// Coarse, non-private class of an unconfirmed report. It never carries
+/// addresses, identifiers or error text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReportFailure {
+    LocalCheck,
+    Connect,
+    Timeout,
+    Refused,
+    Protocol,
+    Configuration,
+    Unknown,
+}
+
+impl ReportFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LocalCheck => "local_check",
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::Refused => "refused",
+            Self::Protocol => "protocol",
+            Self::Configuration => "configuration",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Result of one report attempt, reduced to what may be logged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ReportOutcome(Result<(), ReportFailure>);
+
+impl From<bool> for ReportOutcome {
+    fn from(confirmed: bool) -> Self {
+        // A bare `false` names no cause.
+        Self(if confirmed {
+            Ok(())
+        } else {
+            Err(ReportFailure::Unknown)
+        })
+    }
+}
+
+/// `None` means the local check refused, before any dial or before the POST.
+impl From<Option<Result<(), OwnerPlacementLookupError>>> for ReportOutcome {
+    fn from(attempt: Option<Result<(), OwnerPlacementLookupError>>) -> Self {
+        Self(match attempt {
+            None => Err(ReportFailure::LocalCheck),
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(match error {
+                OwnerPlacementLookupError::Unavailable => ReportFailure::Connect,
+                OwnerPlacementLookupError::Deadline => ReportFailure::Timeout,
+                OwnerPlacementLookupError::Denied => ReportFailure::Refused,
+                OwnerPlacementLookupError::WrongProtocol => ReportFailure::Protocol,
+                OwnerPlacementLookupError::Configuration => ReportFailure::Configuration,
+            }),
+        })
+    }
+}
+
 /// Report transitions only. The Hub remains authoritative for current status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReportTransition {
-    Missing,
+    /// Carries the class of the failure that opened the gap.
+    Missing(ReportFailure),
     Confirmed,
 }
 
@@ -36,13 +97,18 @@ impl ReportHealth {
         }
     }
 
-    fn record(&mut self, index: usize, confirmed: bool) -> Option<ReportTransition> {
+    fn record(&mut self, index: usize, outcome: ReportOutcome) -> Option<ReportTransition> {
         let waiting = self.awaiting_confirmation.get_mut(index)?;
-        if !confirmed && !self.outage {
+        let confirmed = outcome.0.is_ok();
+        // Only the opening failure is reported. A later class change within
+        // the same gap stays silent, or mixed assignments would flood the log.
+        if let Err(failure) = outcome.0
+            && !self.outage
+        {
             // Require a new confirmation for *every* assignment after a gap.
             self.awaiting_confirmation.fill(true);
             self.outage = true;
-            return Some(ReportTransition::Missing);
+            return Some(ReportTransition::Missing(failure));
         }
         let newly_confirmed = *waiting && confirmed;
         *waiting = !confirmed;
@@ -79,7 +145,7 @@ pub(super) async fn run<T, F, Attempt>(
 ) where
     T: Clone,
     F: Fn(T, AbortHandle, watch::Receiver<bool>) -> Attempt,
-    Attempt: Future<Output = bool> + Send + 'static,
+    Attempt: Future<Output: Into<ReportOutcome>> + Send + 'static,
 {
     if assignments.is_empty() || assignments.len() > MAX_ASSIGNMENTS {
         return;
@@ -100,17 +166,17 @@ pub(super) async fn run<T, F, Attempt>(
         })
         .collect();
     let mut health = ReportHealth::new(slots.len());
-    let mut work = JoinSet::<bool>::new();
+    let mut work = JoinSet::<ReportOutcome>::new();
     loop {
         // Dropping the JoinSet cancels every in-flight report on shutdown.
-        let (index, confirmed) = tokio::select! {
+        let (index, outcome) = tokio::select! {
             biased;
             // Consume the watch reference before select enters another arm.
             _ = async { let _ = stop.wait_for(|stop| *stop).await; } => return,
             Some(result) = work.join_next_with_id(), if !work.is_empty() => {
-                let (id, confirmed) = match result {
-                    Ok((id, confirmed)) => (id, confirmed),
-                    Err(error) => (error.id(), false),
+                let (id, outcome) = match result {
+                    Ok((id, outcome)) => (id, outcome),
+                    Err(error) => (error.id(), ReportOutcome(Err(ReportFailure::Unknown))),
                 };
                 let Some((index, slot)) = slots.iter_mut().enumerate()
                     .find(|(_, slot)| slot.pending == Some(id))
@@ -118,7 +184,7 @@ pub(super) async fn run<T, F, Attempt>(
                     return;
                 };
                 slot.pending = None;
-                (index, confirmed)
+                (index, outcome)
             },
             index = next_due(&mut slots) => {
                 if !active(&listener, &stop) {
@@ -127,21 +193,22 @@ pub(super) async fn run<T, F, Attempt>(
                 let Some(slot) = slots.get_mut(index) else { return };
                 if slot.pending.is_none() {
                     let report = attempt(slot.assignment.clone(), listener.clone(), stop.clone());
-                    slot.pending = Some(work.spawn(report).id());
+                    slot.pending = Some(work.spawn(async move { report.await.into() }).id());
                     continue;
                 }
                 // The previous attempt is still running. Consume this tick
                 // without a duplicate send or a catch-up queue.
-                (index, false)
+                (index, ReportOutcome(Err(ReportFailure::Timeout)))
             }
         };
         if !active(&listener, &stop) {
             return;
         }
-        match health.record(index, confirmed) {
-            Some(ReportTransition::Missing) => tracing::warn!(
+        match health.record(index, outcome) {
+            Some(ReportTransition::Missing(failure)) => tracing::warn!(
                 target: "harw::owner_status",
                 parent: None,
+                reason = failure.label(),
                 "Owner Hub report confirmation unavailable"
             ),
             Some(ReportTransition::Confirmed) => tracing::info!(
@@ -304,21 +371,27 @@ mod tests {
         use ReportTransition::{Confirmed, Missing};
 
         let mut single = ReportHealth::new(1);
-        assert_eq!(single.record(0, true), Some(Confirmed));
-        assert_eq!(single.record(0, true), None);
-        assert_eq!(single.record(0, false), Some(Missing));
-        assert_eq!(single.record(0, false), None);
-        assert_eq!(single.record(0, true), Some(Confirmed));
-        assert_eq!(single.record(0, false), Some(Missing));
+        assert_eq!(single.record(0, true.into()), Some(Confirmed));
+        assert_eq!(single.record(0, true.into()), None);
+        assert_eq!(
+            single.record(0, false.into()),
+            Some(Missing(ReportFailure::Unknown))
+        );
+        assert_eq!(single.record(0, false.into()), None);
+        assert_eq!(single.record(0, true.into()), Some(Confirmed));
+        assert_eq!(
+            single.record(0, false.into()),
+            Some(Missing(ReportFailure::Unknown))
+        );
 
         let mut health = ReportHealth::new(4);
         for index in [3, 0, 0, 2] {
-            assert_eq!(health.record(index, true), None);
+            assert_eq!(health.record(index, true.into()), None);
         }
-        assert_eq!(health.record(4, false), None);
-        assert_eq!(health.record(1, true), Some(Confirmed));
+        assert_eq!(health.record(4, false.into()), None);
+        assert_eq!(health.record(1, true.into()), Some(Confirmed));
         for index in 0..4 {
-            assert_eq!(health.record(index, true), None);
+            assert_eq!(health.record(index, true.into()), None);
         }
     }
 
@@ -327,17 +400,77 @@ mod tests {
         use ReportTransition::{Confirmed, Missing};
 
         let mut health = ReportHealth::new(4);
-        assert_eq!(health.record(3, true), None);
-        assert_eq!(health.record(2, false), Some(Missing));
+        assert_eq!(health.record(3, true.into()), None);
+        assert_eq!(
+            health.record(2, false.into()),
+            Some(Missing(ReportFailure::Unknown))
+        );
         for index in [2, 0, 1] {
             // The early success for 3 predates the warning.
-            assert_eq!(health.record(index, true), None);
+            assert_eq!(health.record(index, true.into()), None);
         }
         // Losing confirmation again for 0 blocks recovery even after 3 returns.
-        assert_eq!(health.record(0, false), None);
-        assert_eq!(health.record(3, true), None);
-        assert_eq!(health.record(0, false), None);
-        assert_eq!(health.record(0, true), Some(Confirmed));
-        assert_eq!(health.record(1, false), Some(Missing));
+        assert_eq!(health.record(0, false.into()), None);
+        assert_eq!(health.record(3, true.into()), None);
+        assert_eq!(health.record(0, false.into()), None);
+        assert_eq!(health.record(0, true.into()), Some(Confirmed));
+        assert_eq!(
+            health.record(1, false.into()),
+            Some(Missing(ReportFailure::Unknown))
+        );
+    }
+
+    #[test]
+    fn a_gap_names_the_class_of_the_failure_that_opened_it() {
+        use OwnerPlacementLookupError as Error;
+        use ReportTransition::{Confirmed, Missing};
+
+        for (attempt, expected, label) in [
+            (None, ReportFailure::LocalCheck, "local_check"),
+            (
+                Some(Err(Error::Unavailable)),
+                ReportFailure::Connect,
+                "connect",
+            ),
+            (
+                Some(Err(Error::Deadline)),
+                ReportFailure::Timeout,
+                "timeout",
+            ),
+            (Some(Err(Error::Denied)), ReportFailure::Refused, "refused"),
+            (
+                Some(Err(Error::WrongProtocol)),
+                ReportFailure::Protocol,
+                "protocol",
+            ),
+            (
+                Some(Err(Error::Configuration)),
+                ReportFailure::Configuration,
+                "configuration",
+            ),
+        ] {
+            assert_eq!(ReportOutcome::from(attempt), ReportOutcome(Err(expected)));
+            assert_eq!(expected.label(), label);
+        }
+        assert_eq!(ReportOutcome::from(Some(Ok(()))), ReportOutcome(Ok(())));
+        assert_eq!(
+            ReportOutcome::from(false),
+            ReportOutcome(Err(ReportFailure::Unknown))
+        );
+        assert_eq!(ReportFailure::Unknown.label(), "unknown");
+
+        let refused = ReportOutcome::from(Some(Err(Error::Denied)));
+        let late = ReportOutcome::from(Some(Err(Error::Deadline)));
+        let mut health = ReportHealth::new(1);
+        assert_eq!(
+            health.record(0, refused),
+            Some(Missing(ReportFailure::Refused))
+        );
+        assert_eq!(health.record(0, late), None);
+        assert_eq!(health.record(0, true.into()), Some(Confirmed));
+        assert_eq!(
+            health.record(0, late),
+            Some(Missing(ReportFailure::Timeout))
+        );
     }
 }

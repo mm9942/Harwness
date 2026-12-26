@@ -6038,6 +6038,8 @@ impl HostConnection {
             };
             let reader = crate::replay::StoreTranscripts::new(TranscriptStore::new(&source_root));
             let items = reader.displayed_fork_prefix(&source, &selection, &binding.thread)?;
+            // No own picture count: the verified prefix already bounds the number of
+            // references, and their bytes are bounded here.
             let mut seen = std::collections::HashSet::new();
             let mut media_bytes = 0u64;
             for item in &items {
@@ -6048,7 +6050,7 @@ impl HostConnection {
                             media_bytes = media_bytes.saturating_add(media.bytes());
                             let store = driver.archive_media_store()
                                 .ok_or_else(|| HostError::Denied("Displayed attachments are not available in this profile".into()))?;
-                            if seen.len() > 128 || media_bytes > 128 * 1024 * 1024
+                            if media_bytes > 128 * 1024 * 1024
                                 || media.bytes() > store.limits().max_bytes || !store.contains(media)
                             {
                                 return Err(HostError::Denied("An attachment in the displayed chat is missing or exceeds the fork limit; nothing was copied".into()));
@@ -10367,9 +10369,15 @@ mod share_tests {
         own: Mutex<Option<Option<u64>>>,
         /// Child agents run.
         running: AtomicBool,
+        /// Picture store. Unset, the driver offers none, like the default.
+        media: OnceLock<harw_media::MediaStore>,
     }
 
     impl TurnDriver for FolderDriver {
+        fn archive_media_store(&self) -> Option<&harw_media::MediaStore> {
+            self.media.get()
+        }
+
         fn own_head_since(&self, _: &SessionId, _: u64) -> Result<Option<u64>, HostError> {
             self.own
                 .lock()
@@ -10497,6 +10505,7 @@ mod share_tests {
                 forgotten: Mutex::new(Vec::new()),
                 own: Mutex::new(None),
                 running: AtomicBool::new(false),
+                media: OnceLock::new(),
             });
             let transcripts = Arc::new(MemoryTranscripts::new());
             let fx = share_fixture_over(
@@ -11060,6 +11069,119 @@ mod share_tests {
         let plain = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
         assert_eq!(t.fork(&plain).await?, NOTHING_TO_FORK);
         assert_eq!(t.built()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_displayed_fork_keeps_more_than_128_pictures_but_no_missing_one() -> TestResult {
+        use harw_protocol::MediaRef;
+        use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
+        use harw_protocol::session_wire::{
+            DisplayedForkRoleV1, DisplayedForkRowV1, DisplayedForkV1, displayed_fork_body_v1,
+        };
+        use harw_types::{ContentDigest, ItemId};
+
+        let t = Folders::open(Leg::Complete).await?;
+        t.bind_journal()?;
+        let store = harw_media::MediaStore::open_with(
+            t.fx.state.path().join("media"),
+            harw_media::MediaLimits::default(),
+        )?;
+        // Distinct one-pixel images, told apart by one palette byte.
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x44\x00\x3b".to_vec();
+        let mut stored = Vec::new();
+        for n in 0..150_u8 {
+            gif[13] = n;
+            stored.push(store.put(&gif)?);
+        }
+        let distinct: std::collections::HashSet<_> = stored.iter().collect();
+        assert_eq!(distinct.len(), 150);
+        let mut with_missing = stored.clone();
+        with_missing.push(MediaRef::new(
+            ContentDigest::of(b"missing"),
+            stored[0].format(),
+            1,
+            1,
+            1,
+        )?);
+        t.driver
+            .media
+            .set(store)
+            .map_err(|_| "media store already set")?;
+
+        for (pictures, accepted) in [(stored, true), (with_missing, false)] {
+            let id = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
+            let item_id = ItemId::new();
+            let mut text = String::from("many pictures");
+            let mut content = vec![ContentPart::Text { text: text.clone() }];
+            for media in &pictures {
+                text.push_str("\n[image]");
+                content.push(ContentPart::Media {
+                    media: media.clone(),
+                    detail: None,
+                });
+            }
+            let item = TurnItem::UserMessage(UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
+                id: item_id.clone(),
+                content,
+            });
+            let record = TranscriptRecord::new(
+                id.clone(),
+                ThreadRef::from_str("root"),
+                0,
+                jiff::Timestamp::now(),
+                RecordKind::Item,
+                serde_json::to_value(&item)?,
+            );
+            // The fork reads the journal, the host takes its head from memory.
+            harw_session_store::TranscriptStore::new(t.root()).append(&record)?;
+            t.transcripts.append(record);
+
+            // The fork needs an open attachment.
+            let (ack, _frames) = t.caller.attach(attach(&id)).await?;
+            let body = displayed_fork_body_v1(&text, &pictures)?;
+            let fork = ForkFrom {
+                session_id: id,
+                before_item: item_id.as_str().to_owned(),
+                displayed: Some(DisplayedForkV1 {
+                    head: ack.head,
+                    rows: vec![DisplayedForkRowV1 {
+                        item_id: item_id.as_str().to_owned(),
+                        role: DisplayedForkRoleV1::User,
+                        body_digest: *ContentDigest::of(&body).as_bytes(),
+                    }],
+                    durable_receipt: true,
+                }),
+            };
+            match t.caller.prepare_displayed_fork(&fork).await {
+                Ok((items, folder, _)) => {
+                    assert!(accepted, "a fork with a missing picture was accepted");
+                    assert!(folder.is_none());
+                    let [TurnItem::UserMessage(message)] = items.as_slice() else {
+                        return Err("expected exactly one user message".into());
+                    };
+                    let kept: Vec<_> = message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Media { media, .. } => Some(media.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(kept, pictures);
+                }
+                Err(HostError::Denied(reason)) => {
+                    assert!(!accepted, "{reason}");
+                    assert!(
+                        reason.contains("missing or exceeds the fork limit"),
+                        "{reason}"
+                    );
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
         Ok(())
     }
 

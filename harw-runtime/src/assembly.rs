@@ -3325,6 +3325,10 @@ impl RuntimeAssemblyBuilder {
                     &port_options,
                 ) {
                     Ok((jobs, receiver)) => {
+                        jobs.manager
+                            .set_record_retention(crate::job_wiring::job_record_retention(
+                                &config.harness.retention,
+                            ));
                         // PL-100 WP 3.5: Freezer für `job.suspend`/`job.resume`
                         // (nur wenn beide in `ALWAYS_ASK_TOOLS` stehen, A2; nie
                         // fatal, der Grund ohne Freezer ist schon geloggt) und,
@@ -10738,6 +10742,28 @@ mod tests {
             model_limits_for(&ResolvedConfig::default(), "grok-4.3"),
         );
         Ok(())
+    }
+
+    /// The thinking reserve is part of `max_tokens` and must stay within the output limit.
+    #[test]
+    fn uia_thinking_reserve_respects_output_limits_for_claude_versions() {
+        let mut config = ResolvedConfig::default();
+        for id in [
+            "claude-mythos-5-2",
+            "claude-fable-5-2",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+        ] {
+            let mut model = model_toml(id, None, None);
+            model.provider = "claude-api".to_owned();
+            config.models.insert(id.to_owned(), model);
+            let limits = session_model_limits(&config, false, Some(id), None, None);
+            assert!(limits.thinking, "{id}");
+            assert_eq!(limits.context_window, 1_000_000, "{id}");
+            assert_eq!(limits.catalog_max_output, Some(128_000), "{id}");
+            assert_eq!(limits.output_reserve_tokens(), 128_000, "{id}");
+        }
     }
 
     /// A new GPT-6.1 model must not reject the first request under the 32k fallback.

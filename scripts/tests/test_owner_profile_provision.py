@@ -521,3 +521,129 @@ class DodHandoffTests(unittest.TestCase):
                 setup.run.assert_called_once()
                 self.assertFalse((setup.legacy / "handed-over.v1").exists())
                 self.assertEqual((setup.legacy / "state.v1").read_bytes(), setup.state)
+
+
+class DevicePlanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.provisioner = load_script(SCRIPT.name)
+        cls.paths = sys.modules["owner_profile_input"]
+
+    fixture_tree = ProtectedBuildInputTests.fixture_tree
+
+    @contextmanager
+    def config(self):
+        with self.fixture_tree() as root, patch.object(self.provisioner, "CONFIG", root):
+            yield root
+
+    def render(self, devices, dod_device):
+        pins = {device: f"{index + 1:02x}" * 32 for index, device in enumerate(devices)}
+        with patch.object(self.provisioner, "owner_terminal_shell", return_value={}):
+            files = self.provisioner.deployment_files(
+                pins, dod_device, 1, 2, Path("/isolated/release"),
+                dict.fromkeys(self.provisioner.STATE_DIRS), None,
+            )
+        return pins, files
+
+    def install(self, devices, dod_device):
+        # Only the files the plan reads back, inside the patched CONFIG.
+        _, files = self.render(devices, dod_device)
+        for name in ("terminal-grant.json", "commands-grant.json", "gateway.env"):
+            path = self.provisioner.CONFIG / name
+            path.write_bytes(files[path][0])
+            path.chmod(0o600)
+
+    def test_without_names_only_the_default_phone_is_planned(self):
+        phone = self.provisioner.PHONE
+        for names in (None, []):
+            with self.subTest(names=names):
+                self.assertEqual(self.provisioner.requested_devices(names), (phone,))
+        with self.config():
+            plan = self.provisioner.device_plan((phone,), [])
+        self.assertEqual(plan["dod_watch"], phone)
+        self.assertEqual(plan["stay"], [])
+        self.assertEqual(plan["would_be_removed"], [])
+        self.assertEqual(plan["without_dod_watch"], [])
+        self.assertEqual([row["device"] for row in plan["added"]], [phone])
+
+    def test_two_devices_get_two_grants_and_one_security_watch(self):
+        devices = self.provisioner.requested_devices(["phone-a", "phone-b"])
+        with self.config() as root:
+            pins, files = self.render(devices, "phone-a")
+        for name in ("terminal", "commands"):
+            with self.subTest(grant=name):
+                grants = json.loads(files[root / f"{name}-grant.json"][0])["grants"]
+                self.assertEqual(len(grants), 2)
+                identities = [grant["identity"] for grant in grants]
+                for key in ("device", "peer_node"):
+                    self.assertEqual([identity[key] for identity in identities], ["phone-a", "phone-b"])
+                for identity in identities:
+                    self.assertEqual(identity["key_fingerprint"],
+                                     list(bytes.fromhex(pins[identity["device"]])))
+        environment = files[root / "gateway.env"][0]
+        lines = environment.decode().splitlines()
+        for variable in ("HARW_DOD_MOBILE_READ_GRANT", "HARW_DOD_MOBILE_ANSWER_GRANT"):
+            with self.subTest(variable=variable):
+                self.assertIn(f'{variable}="mobile phone-a phone-a {pins["phone-a"]}"', lines)
+        self.assertNotIn(b"phone-b", environment)
+
+    def test_duplicate_and_invalid_device_names_are_refused(self):
+        for names, message in (
+            (["phone-a", "phone-a"], "only once"),
+            ([""], "Invalid --device name"),
+            (["phone a"], "Invalid --device name"),
+            (["phone/a"], "Invalid --device name"),
+            (["phone|a"], "Invalid --device name"),
+            (["phone-a\n"], "Invalid --device name"),
+            (["a" * 257], "Invalid --device name"),
+        ):
+            with self.subTest(names=names):
+                with self.assertRaisesRegex(self.provisioner.Refused, message):
+                    self.provisioner.requested_devices(names)
+
+    def test_removing_a_granted_device_needs_its_confirmation(self):
+        with self.config():
+            self.install(("phone-a", "phone-b"), "phone-a")
+            unconfirmed = self.provisioner.device_plan(("phone-a",), [])
+            confirmed = self.provisioner.device_plan(("phone-a",), ["phone-b"])
+        row = {"device": "phone-b", "installed_grants": ["commands", "terminal"], "confirmed": False}
+        self.assertEqual(unconfirmed["would_be_removed"], [row])
+        with self.assertRaisesRegex(self.provisioner.Refused, "would remove granted devices: phone-b"):
+            self.provisioner.require_confirmed_removals(unconfirmed)
+        self.assertEqual(confirmed["would_be_removed"], [{**row, "confirmed": True}])
+        self.assertIsNone(self.provisioner.require_confirmed_removals(confirmed))
+
+    def test_confirming_the_removal_of_a_device_that_stays_is_refused(self):
+        with self.config():
+            self.install(("phone-a", "phone-b"), "phone-a")
+            with self.assertRaisesRegex(self.provisioner.Refused,
+                                        "names no device this change would remove"):
+                self.provisioner.device_plan(("phone-a", "phone-b"), ["phone-a"])
+
+    def test_the_security_watch_stays_whatever_the_request_order(self):
+        with self.config():
+            self.install(("phone-a", "phone-b"), "phone-b")
+            for devices in (("phone-a", "phone-b"), ("phone-b", "phone-a")):
+                with self.subTest(devices=devices):
+                    plan = self.provisioner.device_plan(devices, [])
+                    self.assertEqual(plan["dod_watch"], "phone-b")
+                    self.assertEqual(plan["without_dod_watch"], ["phone-a"])
+            plan = self.provisioner.device_plan(("phone-c", "phone-b"), ["phone-a"])
+            self.assertEqual(plan["dod_watch"], "phone-b")
+
+    def test_a_malformed_installed_environment_file_is_refused(self):
+        read = f'HARW_DOD_MOBILE_READ_GRANT="mobile phone-a phone-a {PIN}"\n'
+        answer = f'HARW_DOD_MOBILE_ANSWER_GRANT="mobile phone-b phone-b {PIN}"\n'
+        with self.config() as root:
+            environment = root / "gateway.env"
+            for contents, message in (
+                (b"\xff", "not valid UTF-8"),
+                (b'HARW_DOD_MOBILE_READ_GRANT="mobile phone-a phone-a"\n', "malformed"),
+                ((read + read).encode(), "more than once"),
+                ((read + answer).encode(), "different devices"),
+            ):
+                with self.subTest(message=message):
+                    environment.write_bytes(contents)
+                    environment.chmod(0o600)
+                    with self.assertRaisesRegex(self.provisioner.Refused, message):
+                        self.provisioner.device_plan(("phone-a",), [])

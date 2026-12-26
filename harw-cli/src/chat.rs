@@ -35,7 +35,11 @@
 //! # Nebenläufigkeit
 //! Synchroner Einstieg. Der One-shot-Zweig startet eine eigene
 //! `current_thread`-Tokio-Runtime; der interaktive Zweig überlässt das
-//! [`harw_tui::run_tui`]. Geteilte Speicher liegen als `Arc` in
+//! [`harw_tui::run_tui`]. Die erste Montage entsteht vor dieser Runtime und
+//! deshalb im Kontext einer eigenen (`ChatBackground`): deren Aufgaben, etwa
+//! die Wiederaufnahme von Jobs, laufen auf einem eigenen Thread, sobald die
+//! Oberfläche antworten kann, und bis die TUI endet. Spätere Montagen nutzen
+//! die Runtime der TUI. Geteilte Speicher liegen als `Arc` in
 //! `ChatRuntimeInputs` und werden je Montage nur per `Arc::clone` weitergegeben
 //! — ein `/resume` öffnet nie einen zweiten Speicher auf demselben Verzeichnis.
 //!
@@ -62,13 +66,14 @@ use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_config::ResolvedConfig;
 use harw_core::{
-    ApprovalResolution, InteractionMode, ModelMessage, StateStore, TurnInput, TurnOutcome,
-    resume_after_approval, run_turn,
+    ApprovalResolution, InteractionMode, ManagedAgentSpawner, ModelMessage, StateStore, TurnInput,
+    TurnOutcome, resume_after_approval, run_turn,
 };
 use harw_extension_api::{ApprovalMode, ContextProvider};
 use harw_home::{ProjectMemoryState, ResolvedHomeContext};
@@ -208,7 +213,10 @@ pub(crate) struct ChatOptions {
 /// they report "no job runtime" instead of spawning anything themselves.
 /// PL-97 E3: `[jobs] cgroup_root` and `[jobs] trampoline` (trusted layers
 /// only) reach the host port here.
-fn install_command_port(home: &std::path::Path, jobs: &harw_config::harness_config::JobsToml) {
+pub(crate) fn install_command_port(
+    home: &std::path::Path,
+    jobs: &harw_config::harness_config::JobsToml,
+) {
     // First installer wins; `SessionJobs::open_with_port` uses the same place.
     harw_command::install_host(
         &harw_runtime::job_wiring::command_jobs_dir(home),
@@ -384,7 +392,9 @@ pub fn run_chat(
             }
             let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs)
                 .with_first_folder(remote_workspace);
-            let (assembly, wiring) = factory.assemble(existing_session_id)?;
+            let background = ChatBackground::new()?;
+            let (assembly, wiring) =
+                background.assemble(|| factory.assemble(existing_session_id))?;
             let options = TuiRunOptions {
                 wiring,
                 keybindings_path: harw_home::profile_dir(
@@ -482,8 +492,11 @@ pub fn run_chat(
             } else {
                 sources
             };
-            harw_tui::run_tui_with_sources(assembly, options, sources)
-                .map_err(|error| error.to_string())
+            let running = background.drive(assembly.spawner().cloned())?;
+            let result = harw_tui::run_tui_with_sources(assembly, options, sources)
+                .map_err(|error| error.to_string());
+            drop(running);
+            result
         }
     }
 }
@@ -984,6 +997,104 @@ impl ChatTuiFactory {
             "chat.tui.assembled"
         );
         Ok((Arc::new(assembly), wiring))
+    }
+}
+
+/// Wie oft der Hintergrund-Thread prüft, ob die Oberfläche bereit ist.
+const SCREEN_READY_POLL: Duration = Duration::from_millis(10);
+/// So lange wartet das Beenden höchstens auf blockierende Hintergrundarbeit.
+const BACKGROUND_STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Laufzeit der Hintergrundarbeit der ersten Montage.
+///
+/// # Description
+/// Die Montage startet Job-Wiederaufnahme, Kind-Reaper und Job-Meldungen mit
+/// `tokio::spawn`. In dieser `current_thread`-Runtime bleiben sie eingereiht,
+/// bis [`Self::drive`] sie antreibt: eine gescheiterte Montage hat dann noch
+/// keinen Job übernommen.
+struct ChatBackground {
+    runtime: tokio::runtime::Runtime,
+}
+
+impl ChatBackground {
+    fn new() -> Result<Self, String> {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|runtime| Self { runtime })
+            .map_err(|error| format!("could not start local runtime: {error}"))
+    }
+
+    // Nur `enter`, kein `block_on`: die Montage darf selbst blockieren.
+    fn assemble<T>(&self, build: impl FnOnce() -> T) -> T {
+        let _context = self.runtime.enter();
+        build()
+    }
+
+    /// Treibt die eingereihten Aufgaben auf einem eigenen Thread an, sobald
+    /// die Oberfläche Freigabe-Fragen von Kindern annimmt. Ohne `spawner`
+    /// beginnt er sofort.
+    ///
+    /// # Errors
+    /// Der Thread lässt sich nicht starten; dann lief keine Aufgabe.
+    fn drive(
+        self,
+        spawner: Option<Arc<ManagedAgentSpawner>>,
+    ) -> Result<RunningChatBackground, String> {
+        let runtime = self.runtime;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (finished_tx, finished) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("harw-chat-jobs".to_owned())
+            .spawn(move || {
+                let mut ready = true;
+                // Die Referenz endet vor dem Antreiben: sonst überlebte eine
+                // mit `/new` ersetzte Montage in diesem Thread.
+                if let Some(spawner) = spawner {
+                    while !spawner.child_approvals_relayable() {
+                        if !matches!(
+                            stopped.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        ) {
+                            ready = false;
+                            break;
+                        }
+                        std::thread::sleep(SCREEN_READY_POLL);
+                    }
+                }
+                if ready {
+                    runtime.block_on(async {
+                        let _ = stopped.await;
+                    });
+                }
+                runtime.shutdown_timeout(BACKGROUND_STOP_LIMIT);
+                drop(finished_tx);
+            })
+            .map_err(|error| format!("could not start background thread: {error}"))?;
+        Ok(RunningChatBackground {
+            stop: Some(stop),
+            finished,
+        })
+    }
+}
+
+/// Die angetriebene Hintergrundarbeit; `Drop` beendet sie mit Zeitgrenze.
+struct RunningChatBackground {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    // Schließt, sobald der Thread fertig ist.
+    finished: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for RunningChatBackground {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        // Kein `join`: ein blockiertes Werkzeug darf das Beenden nicht aufhalten.
+        let limit = BACKGROUND_STOP_LIMIT + Duration::from_secs(1);
+        if self.finished.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("chat.background.stop_timeout");
+        }
     }
 }
 
@@ -3127,6 +3238,246 @@ mod tests {
             Arc::ptr_eq(resumed.state_store(), fresh.state_store()),
             "every assembly of one factory must share the same transcript store"
         );
+        Ok(())
+    }
+
+    // ---- Hintergrundarbeit der ersten Montage ----
+
+    /// Oberfläche, die Fragen annimmt, aber keine beantwortet.
+    struct SilentScreen;
+
+    impl harw_core::child_approval::ChildApprovalBroker for SilentScreen {
+        fn submit(
+            &self,
+            _request: harw_core::child_approval::ChildApprovalRequest,
+        ) -> Option<tokio::sync::oneshot::Receiver<harw_core::child_approval::ChildApprovalAnswer>>
+        {
+            None
+        }
+    }
+
+    /// Frische Zutaten wie in einem neuen Prozess.
+    fn restart_inputs(fixture: &ChatFixture) -> TestResult<ChatRuntimeInputs> {
+        fixture_inputs(
+            fixture,
+            EntryKind::Tui,
+            IngressSurface::Tui,
+            startup(InteractionMode::Chat),
+        )
+    }
+
+    /// Startet den Chat wie `run_chat`, nur ohne Oberfläche.
+    fn start_chat(
+        inputs: ChatRuntimeInputs,
+        root: &SessionId,
+    ) -> TestResult<(
+        RunningChatBackground,
+        Arc<RuntimeAssembly>,
+        TuiSessionWiring,
+    )> {
+        let factory = ChatTuiFactory::new(inputs, echo_model_source, Vec::new());
+        let background = ChatBackground::new().map_err(ctx("build background runtime"))?;
+        let (assembly, wiring) = background
+            .assemble(|| factory.assemble(Some(root.clone())))
+            .map_err(ctx("assemble the restarted chat"))?;
+        let running = background
+            .drive(assembly.spawner().cloned())
+            .map_err(ctx("drive the background work"))?;
+        Ok((running, assembly, wiring))
+    }
+
+    /// Hinterlässt einen Job, dessen Prozess nach der Antwort des Kindes und
+    /// vor dem Abschluss endete: `Running` mit abgelaufener Lease.
+    fn leave_interrupted_job(
+        fixture: &ChatFixture,
+        root: &SessionId,
+        answer: &str,
+    ) -> TestResult<(SessionId, harw_types::WorkId)> {
+        use harw_extension_api::{AgentSpawner, SpawnInput};
+        use harw_job_runtime::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob};
+        use jiff::SignedDuration;
+
+        let inputs = restart_inputs(fixture)?;
+        let jobs = Arc::clone(&inputs.job_store);
+        let transcripts = Arc::clone(&inputs.state_store);
+        let factory = ChatTuiFactory::new(inputs, echo_model_source, Vec::new());
+        // Ohne Runtime montiert: dieser Prozess nimmt selbst nichts wieder auf.
+        let (assembly, _wiring) = factory
+            .assemble(Some(root.clone()))
+            .map_err(ctx("assemble the first process"))?;
+        let spawner = assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?;
+        let child = block_on(spawner.spawn_child(
+            "root-orchestrator",
+            SpawnInput {
+                parent_session_id: root.clone(),
+                handoff_call_id: ToolCallId::new(),
+                instructions: None,
+                context: serde_json::json!({"task": "restart"}),
+                ceiling: None,
+            },
+            assembly.sandbox().clone(),
+            None,
+        ))?
+        .map_err(ctx("admit the child"))?;
+        let snapshot = spawner
+            .child_recovery_view(&child)
+            .ok_or(TestError::Missing("child recovery view"))?;
+        let reply = TurnItem::AssistantMessage(harw_protocol::AssistantMessageItem {
+            id: harw_types::ItemId::new(),
+            content: vec![harw_protocol::ContentPart::Text {
+                text: answer.to_owned(),
+            }],
+            phase: None,
+        });
+        for item in [user_item("restart")?, reply] {
+            block_on(transcripts.save_turn(&child, &item))?
+                .map_err(ctx("save the child transcript"))?;
+        }
+
+        let submitted = jiff::Timestamp::now()
+            .checked_sub(SignedDuration::from_secs(300))
+            .map_err(ctx("submission time"))?;
+        let work_id = harw_types::WorkId::new();
+        let retry = RetryPolicy::try_new(3, SignedDuration::ZERO, 1.0, SignedDuration::ZERO)
+            .map_err(ctx("retry policy"))?;
+        let workspace = assembly.sandbox().workspace();
+        jobs.admit(&StoredJob {
+            job: Job::new(
+                work_id.clone(),
+                JobKind::Custom("agent".to_owned()),
+                Budget::unbounded(),
+                retry,
+                submitted,
+            ),
+            scope: JobScope::new(
+                workspace.tenant().clone(),
+                workspace.workspace().clone(),
+                harw_types::ApprovalActor::Operator {
+                    id: "chat-test".to_owned(),
+                },
+            ),
+            input: serde_json::json!({
+                "kind": "agent",
+                "child_id": child.as_str(),
+                "task": "restart",
+                "recovery": {
+                    "schema": "harw.agent-job.recovery/v1",
+                    "snapshot": snapshot,
+                },
+                "root_session_id": root.as_str(),
+            }),
+            submitted_at: submitted,
+            not_before: submitted,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+        .map_err(ctx("admit the job"))?;
+        spawner
+            .bind_child_job_owner(&child, &work_id)
+            .map_err(ctx("bind the job to the child"))?;
+        jobs.mark_ready(&work_id, submitted)
+            .map_err(ctx("ready the job"))?;
+        jobs.claim(
+            &work_id,
+            &harw_session_store::ClaimRequest {
+                worker_id: "harw-agent-runtime".to_owned(),
+                lease_ttl: SignedDuration::from_secs(30),
+                now: submitted,
+            },
+        )
+        .map_err(ctx("claim the job"))?;
+        Ok((child, work_id))
+    }
+
+    #[test]
+    fn a_job_left_by_a_dead_process_is_settled_and_delivered_once_after_a_restart() -> TestResult {
+        use harw_core::BackgroundStatus;
+        use harw_job_runtime::{JobOutcome, JobState};
+
+        const ANSWER: &str = "finished before the crash";
+        let fixture = chat_fixture()?;
+        let root = SessionId::from_str("session-restart");
+        let (child, work_id) = leave_interrupted_job(&fixture, &root, ANSWER)?;
+
+        // Der Neustart: nichts beginnt, bevor die Oberfläche bereit ist.
+        let inputs = restart_inputs(&fixture)?;
+        let jobs = Arc::clone(&inputs.job_store);
+        let (running, assembly, wiring) = start_chat(inputs, &root)?;
+        let spawner = assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?;
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            jobs.get(&work_id)
+                .map_err(ctx("job before the screen"))?
+                .job
+                .state,
+            JobState::Running,
+            "nothing is recovered before the screen can answer"
+        );
+        spawner.attach_child_approval_broker(Arc::new(SilentScreen));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !spawner.background_children().has_notices(&root)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let notices = spawner.background_children().take_notices(&root);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].child, child);
+        assert_eq!(notices[0].status, BackgroundStatus::Completed);
+        assert_eq!(notices[0].text, ANSWER);
+        let settled = jobs.get(&work_id).map_err(ctx("settled job"))?;
+        assert_eq!(settled.job.state, JobState::Completed);
+        let Some(JobOutcome::Succeeded { result }) = settled
+            .completion
+            .as_ref()
+            .map(|completion| &completion.outcome)
+        else {
+            return Err(TestError::Missing("result of the recovered job"));
+        };
+        assert_eq!(result["recovered_without_replay"], true);
+        drop((running, assembly, wiring));
+
+        // Ein weiterer Neustart führt nichts erneut aus und meldet nichts erneut.
+        let inputs = restart_inputs(&fixture)?;
+        let jobs = Arc::clone(&inputs.job_store);
+        let (_running, assembly, _wiring) = start_chat(inputs, &root)?;
+        let spawner = assembly
+            .spawner()
+            .ok_or(TestError::Missing("managed child spawner"))?;
+        spawner.attach_child_approval_broker(Arc::new(SilentScreen));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!spawner.background_children().has_notices(&root));
+        assert_eq!(
+            jobs.get(&work_id)
+                .map_err(ctx("job after another restart"))?,
+            settled
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_background_that_never_ran_starts_nothing() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let started = Arc::new(AtomicBool::new(false));
+        let background = ChatBackground::new().map_err(ctx("build background runtime"))?;
+        let flag = Arc::clone(&started);
+        drop(background.assemble(|| {
+            tokio::spawn(async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+        }));
+        drop(background);
+        assert!(!started.load(Ordering::SeqCst));
         Ok(())
     }
 
