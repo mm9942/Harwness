@@ -226,6 +226,7 @@ impl Enrollment {
         request: &AssistantMemoryRequest,
         previous: Option<ContentDigest>,
         deadline: &mut Timestamp,
+        review: &candidates::ReviewGuard<'_>,
     ) -> Result<(ResultView, bool), HostError> {
         if !request.action.writes()
             || !self.access.admits(&request.action)
@@ -233,8 +234,8 @@ impl Enrollment {
         {
             return Err(HostError::Revoked);
         }
-        if let Request::Candidates { action } = &request.action {
-            return self.stage_candidate(context, state, request, action, previous, deadline);
+        if matches!(request.action, Request::Candidates { .. }) {
+            return self.stage_candidate(context, state, request, review, previous, deadline);
         }
         let fingerprint = digest(&(
             "uia-memory-client-request/v1",

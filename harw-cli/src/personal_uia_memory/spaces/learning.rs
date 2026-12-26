@@ -18,7 +18,7 @@ use harw_protocol::uia::{
 };
 use harw_secrets::SecretRecord;
 use harw_session_host::{AssistantAdmission, uia_catalog::PersonalUiaCatalog};
-use harw_types::ItemId;
+use harw_types::{ItemId, SessionId};
 use jiff::SignedDuration;
 use std::{path::PathBuf, time::Duration};
 
@@ -43,6 +43,23 @@ const QUOTES: [char; 10] = ['"', '“', '”', '„', '«', '»', '\'', '‘', '
 const ATTEMPTS: usize = 4;
 const PAUSE: Duration = Duration::from_millis(250);
 
+/// Kept inside the sealed store only. The client can edit the proposed
+/// text, never the chat and exact message that authorized the proposal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewSource {
+    pub session: SessionId,
+    pub chat: ReviewChat,
+    pub message: ContentDigest,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ReviewChat {
+    Ordinary,
+    Assistant { thread: Option<AssistantThreadId> },
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Origin {
@@ -51,13 +68,16 @@ pub(super) enum Origin {
         role: AssistantHistoryRole,
     },
     LookBack,
+    ChatReview {
+        source: ReviewSource,
+    },
 }
 
 impl Origin {
     pub(super) fn item(&self) -> Option<&ItemId> {
         match self {
             Self::Message { item, .. } => Some(item),
-            Self::LookBack => None,
+            Self::LookBack | Self::ChatReview { .. } => None,
         }
     }
 }
@@ -1088,7 +1108,7 @@ fn found(
         sources,
         ContentDigest::of(text.as_bytes()),
     ))?;
-    let kept = hold_finding(context, &mut state, &target, id, draft)?;
+    let kept = hold_finding(context, &mut state, &target, id, draft, Origin::LookBack)?;
     if kept != Kept::Waiting {
         return Ok(kept);
     }
@@ -1114,6 +1134,7 @@ pub(super) fn stage_review(
     state: &mut State,
     target: &WriteTarget,
     text: &str,
+    source: &ReviewSource,
 ) -> Result<Kept, HostError> {
     let Some(space) = target.space.as_ref() else {
         return Ok(Kept::Closed);
@@ -1137,7 +1158,16 @@ pub(super) fn stage_review(
     let Some(id) = review_id(context, state, space, text)? else {
         return Ok(Kept::Duplicate);
     };
-    hold_finding(context, state, target, id, draft)
+    hold_finding(
+        context,
+        state,
+        target,
+        id,
+        draft,
+        Origin::ChatReview {
+            source: source.clone(),
+        },
+    )
 }
 
 /// Check prior decisions before the shortlist cap and before sharing excerpts.
@@ -1178,6 +1208,7 @@ fn hold_finding(
     target: &WriteTarget,
     id: ContentDigest,
     mut draft: Draft,
+    origin: Origin,
 ) -> Result<Kept, HostError> {
     let identity = &context.identity;
     if state.settled(identity, &id)? || state.waiting(identity, &id, context.now).is_some() {
@@ -1196,7 +1227,7 @@ fn hold_finding(
     }
     let notice = Notice {
         id,
-        origin: Origin::LookBack,
+        origin,
         space: target.space.clone(),
         selection: target.selection,
         reason: Reason::LookBack,

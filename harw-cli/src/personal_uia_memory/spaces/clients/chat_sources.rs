@@ -1,5 +1,6 @@
 //! Fresh, read-only chat review under the caller's existing delivery guards.
-//! No Target, grant lock, model, mutation or logging belongs in this module.
+//! Grant reads must be delivery-safe. Never open a Target, start a model,
+//! mutate state or log conversation contents here.
 use std::{collections::BTreeSet, fs::File, path::Path};
 
 use harw_memory::chat_review::{ChatReview, review_prompt};
@@ -10,6 +11,7 @@ use harw_session_host::{
 };
 use harw_types::{ContentDigest, SessionId};
 
+use super::super::learning::{ReviewChat, ReviewSource};
 use crate::{
     admin::membership::Registry,
     personal_uia_grant::require_delegate_owner,
@@ -21,11 +23,15 @@ use crate::{
     session_serve_remote::personal_uia::load_profile,
 };
 
+mod acceptance;
+pub(super) use acceptance::require_current;
+
 /// The text is an unapproved proposal, never a fact. Evidence is stable across
 /// repeated scans of unchanged sources and contains no plaintext.
 pub(super) struct Proposal {
     pub(super) text: String,
     pub(super) evidence: ContentDigest,
+    pub(super) source: ReviewSource,
 }
 
 pub(super) struct Collected {
@@ -107,9 +113,15 @@ pub(super) fn collect(
                 pass.limited |= limited;
                 let mut chat = pass.chat();
                 for row in rows {
-                    pass.observe(&mut chat, &session, row.sequence, row.digest, &row.asked)?;
+                    pass.observe(
+                        &mut chat,
+                        &session,
+                        row.sequence,
+                        pair_identity(&row)?,
+                        &row.asked,
+                    )?;
                 }
-                pass.complete(&session, chat);
+                pass.complete_from(&session, chat, ReviewChat::Assistant { thread });
             }
             Err(_) => {
                 pass.skipped = pass.skipped.saturating_add(1);
@@ -120,22 +132,7 @@ pub(super) fn collect(
     match sessions.filter(|(_, access)| has_history(access)) {
         Some((sessions, access)) => {
             let registry = Registry::open(source.remote.clone()).map_err(|_| HostError::Revoked)?;
-            let owner = |row: &HostedSessionRecord| {
-                let Some(device) = row
-                    .owner_principal
-                    .strip_prefix("device:")
-                    .and_then(|id| harw_types::DeviceId::try_from_str(id).ok())
-                else {
-                    return false;
-                };
-                let Ok(creator) = registry.owner_provisioning_membership(&device) else {
-                    return false;
-                };
-                creator.user_id == member.user_id
-                    && creator.tenant == member.tenant
-                    && require_delegate_owner(&source.remote, &creator).is_ok()
-                    && Sessions::review_owner(row, &creator)
-            };
+            let owner = |row: &HostedSessionRecord| owned(source, member, &registry, row);
             pass.ordinary(
                 sessions,
                 &access.scope,
@@ -152,6 +149,34 @@ pub(super) fn collect(
         return Err(HostError::Revoked);
     }
     pass.finish()
+}
+
+fn owned(
+    source: &Source,
+    member: &VerifiedUserMembership,
+    registry: &Registry,
+    row: &HostedSessionRecord,
+) -> bool {
+    let Some(device) = row
+        .owner_principal
+        .strip_prefix("device:")
+        .and_then(|id| harw_types::DeviceId::try_from_str(id).ok())
+    else {
+        return false;
+    };
+    let Ok(creator) = registry.owner_provisioning_membership(&device) else {
+        return false;
+    };
+    creator.user_id == member.user_id
+        && creator.tenant == member.tenant
+        && require_delegate_owner(&source.remote, &creator).is_ok()
+        && Sessions::review_owner(row, &creator)
+}
+
+fn pair_identity(
+    pair: &crate::personal_uia_persona::learning::MarkedTurn,
+) -> Result<ContentDigest, HostError> {
+    super::digest(&(&pair.user, &pair.assistant, pair.digest))
 }
 
 fn has_history(access: &SessionAccess) -> bool {
@@ -212,6 +237,7 @@ struct Ranked {
     key: String,
     position: usize,
     chat: [u8; 32],
+    source: ReviewSource,
 }
 
 impl Ranked {
@@ -228,6 +254,7 @@ struct Pass<'a> {
     scanned: u32,
     skipped: u32,
     limited: bool,
+    checking: Option<acceptance::Check>,
 }
 
 impl<'a> Pass<'a> {
@@ -240,6 +267,7 @@ impl<'a> Pass<'a> {
             scanned: 0,
             skipped: 0,
             limited: false,
+            checking: None,
         }
     }
 
@@ -294,14 +322,22 @@ impl<'a> Pass<'a> {
     ) -> Result<(), HostError> {
         let source =
             serde_json::to_vec(&(session, sequence, digest)).map_err(|_| HostError::Revoked)?;
+        let message = ContentDigest::of(&source);
+        if let Some(check) = &mut self.checking {
+            return check.observe(message, text);
+        }
         self.sources.update(&(source.len() as u64).to_le_bytes());
         self.sources.update(&source);
         // Even a chat-wide exclusion keeps all authorized source evidence,
         // so changing a later text still invalidates an in-flight review.
-        chat.try_observe(text, self.known)
+        chat.try_observe_from(text, Some(message), self.known)
     }
 
     fn complete(&mut self, session: &SessionId, chat: ChatReview) {
+        self.complete_from(session, chat, ReviewChat::Ordinary);
+    }
+
+    fn complete_from(&mut self, session: &SessionId, chat: ChatReview, kind: ReviewChat) {
         if chat.suppressed() {
             self.skipped = self.skipped.saturating_add(1);
             return;
@@ -310,12 +346,21 @@ impl<'a> Pass<'a> {
         self.existing.extend(chat.existing().map(str::to_owned));
         self.limited |= chat.limited();
         let conversation = *blake3::hash(session.as_str().as_bytes()).as_bytes();
-        for (position, text) in chat.finish().into_iter().enumerate() {
+        for (position, (text, message)) in chat.finish_with_sources().enumerate() {
+            let Some(message) = message else {
+                self.limited = true;
+                continue;
+            };
             let candidate = Ranked {
                 key: ChatReview::key(&text),
                 text,
                 position,
                 chat: conversation,
+                source: ReviewSource {
+                    session: session.clone(),
+                    chat: kind.clone(),
+                    message,
+                },
             };
             if let Some(known) = self.pool.iter_mut().find(|row| row.key == candidate.key) {
                 if candidate.priority() < known.priority() {
@@ -335,7 +380,11 @@ impl<'a> Pass<'a> {
     fn finish(mut self) -> Result<Collected, HostError> {
         let evidence = ContentDigest::of(self.sources.finalize().as_bytes());
         self.pool.sort_by(|a, b| a.priority().cmp(&b.priority()));
-        let mut texts: Vec<String> = self.pool.into_iter().map(|row| row.text).collect();
+        let (mut texts, sources): (Vec<_>, Vec<_>) = self
+            .pool
+            .into_iter()
+            .map(|row| (row.text, row.source))
+            .unzip();
         // Different chats can contribute a larger combined encoding than
         // either local shortlist. Respect the shared model prompt limit.
         while !texts.is_empty() && review_prompt(&texts).is_none() {
@@ -344,11 +393,14 @@ impl<'a> Pass<'a> {
         }
         let proposals = texts
             .into_iter()
-            .map(|text| {
-                let bytes = serde_json::to_vec(&("cloud-chat-proposal/v1", evidence, &text));
+            .zip(sources)
+            .map(|(text, source)| {
+                let bytes =
+                    serde_json::to_vec(&("cloud-chat-proposal/v2", evidence, &text, &source));
                 bytes
                     .map(|bytes| Proposal {
                         text,
+                        source,
                         evidence: ContentDigest::of(&bytes),
                     })
                     .map_err(|_| HostError::Revoked)
