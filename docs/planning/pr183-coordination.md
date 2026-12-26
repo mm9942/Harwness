@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:05 UTC.
+**Updated:** 2026-12-26 21:26 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -30,3 +30,11 @@ This is the shared source-of-truth for parallel contributions, including indepen
 
 - `707cf3a5`: reviewed TUI overlay on SDK `2990f91f`; no combined build claim.
 - `6be16f98`: regression-only source delta, `harw-app-adapter/tests/private_job.rs`. Sparse confirmed reader coverage does not increase when background translation advances. Conservative prefix projection is distinct from exact membership. Seven private-job tests reported by the SDK workstream; combined draft build and production host dispatch are still open.
+
+## Current exact claims — 2026-12-26 21:26 UTC
+
+- Runtime configuration P0: `harw-cli/src/cli/settings.rs`, `harw-cli/src/settings.rs`, `harw-cli/tests/typed_settings.rs`. Local review `ad214b6114f76cad698736de7c96703a90773f5c`; patch applicability and formatting checked; five CLI integration tests written, package build and test receipts pending. Broad CLI claim overlap explicitly raised, waiting for confirmation/reconciliation before integrating.
+- Onion/Arti: only `harw-onion/src/client/retry.rs`. Local review `0672174`, four isolated module tests passed; package test still pending. No new claim on other transport files.
+- Startup: `harw-agent-dsl/src/lower_v2.rs`, `harw-agent-dsl/tests/ir_v2.rs`, `harw-registry-defaults/src/config_agents.rs`, `docs/planning/tui-presentation-latency/{pty_fixture.py,startup_probe.py,test_startup_probe.py,startup-profile.md}`. Optimized local CLI reportedly built, three Python tests passed, paired measurements/Rust tests pending. No shared job/host wiring claimed.
+- SDK: `harw-app-adapter/harw-host/` and narrowly scoped registry/AgentTool/macro files (exact list pending). Current local host changes not yet integrated or fully tested. Existing published pin `6be16f98` with unchanged ARM64/Kotlin ABI from `2990f91f`.
+- External contributor's [base claim](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103352860) and [host/job follow-up](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103507007) are acknowledged in the [exact scope reply](https://github.com/mm9942/Harwness/pull/183#issuecomment-8103678093). Do not edit their claimed runtime assembly/job wiring, CLI job-worker/recovery or verification paths without scope handoff and explicit coordination. The published branch does not claim their local work has merged. 
