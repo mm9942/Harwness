@@ -118,7 +118,7 @@ internal class PersonalUiaRememberState {
     /** The message a row asked for. The dialog is not part of the row, because a refresh replaces rows. */
     var wanted by mutableStateOf<String?>(null)
 
-    /** One explicit request from the Cloud rescan receipt to review waiting entries. */
+    /** One explicit request from Memory or its Cloud rescan receipt to review waiting entries. */
     var waitingListRequest by mutableStateOf<RememberWaitingListRequest?>(null)
         private set
 
@@ -636,7 +636,7 @@ private fun PersonalUiaRemember(props: PersonalUiaSlotProps) {
             session.open(wanted)
         }
     }
-    // Named conversations use the explicit rescan receipt path. An open dialog stays until closed.
+    // Named conversations use the explicit Memory action. An open dialog stays until closed.
     if (session.active == null && (state.offered != true || props.access.thread != null)) return
     OutlinedButton(enabled = props.idle() && session.active == null, onClick = { session.open(null) }) {
         Text(stringResource(R.string.uia_remember_list))

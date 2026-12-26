@@ -17,4 +17,5 @@
     <string name="memory_rescan_cloud_review">Review suggestions</string>
     <string name="memory_rescan_cloud_older">This server does not support chat review yet.</string>
     <string name="memory_rescan_cloud_needs_target">Select one writable, online private memory space first.</string>
+    <string name="memory_rescan_cloud_check_later">The review can continue on the server after you close this window. Check %1$s → %2$s before starting again.</string>
 </resources>

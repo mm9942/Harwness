@@ -729,10 +729,9 @@ internal fun SessionConversation(
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
             // The core writes the image notice for server chats too, and even a stale
             // "running" summary must not bring its raw English text to the screen.
-            val imagesRefused = currentFailure?.text == RejectedImagesNotice || currentFailure?.text == RejectedToolImagesNotice
-            val localNotice = if (imagesRefused || state.local && !replyRunning) {
+            val localNotice = if (state.local && !replyRunning) {
                 localFailureLabel(currentFailure?.text, snapshot?.lastFailure)
-            } else null
+            } else imageFailureLabel(currentFailure?.text, snapshot?.lastFailure)
             val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
                 ?: snapshot?.lastFailure
                 ?: ordinaryDetail?.takeIf { preservingReply && !reloading }
@@ -1744,9 +1743,7 @@ internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? =
     "The model request timed out." -> R.string.chat_model_timeout
     "The model request failed before a complete reply was available." ->
         if (liveDiagnostic.isNullOrBlank()) R.string.chat_model_failure else null
-    RejectedImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_image_send_rejected else null
-    RejectedToolImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_tool_images_rejected else null
-    else -> null
+    else -> imageFailureLabel(notice, liveDiagnostic)
 }
 
 internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =

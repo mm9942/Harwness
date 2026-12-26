@@ -35,6 +35,19 @@ internal const val RejectedImagesNotice =
 internal const val RejectedToolImagesNotice =
     "The provider rejected the request with the images opened by tools. These images are not sent again with later messages."
 
+/** harw-core ANSWERED_IMAGES_NOTICE applies to older images only. Keep the current prompt pending. */
+internal const val AnsweredImagesNotice =
+    "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages."
+
+/** Both local and server chats persist the same fixed notices. A provider detail alone
+ * cannot tell the owner which images will be included in the next request. */
+internal fun imageFailureLabel(notice: String?, liveDiagnostic: String?): Int? = when (notice) {
+    AnsweredImagesNotice -> R.string.chat_answered_images_withheld
+    RejectedImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_image_send_rejected else null
+    RejectedToolImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_tool_images_rejected else null
+    else -> null
+}
+
 /** The model the images of the next message go to; [label] is `null` while it is unknown. */
 internal data class ChatImageTarget(
     val label: String?,
