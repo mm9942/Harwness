@@ -30,6 +30,9 @@ pub mod mcp_toml;
 pub mod memory_toml;
 pub mod merge;
 pub mod mode_toml;
+// Eigene Modellwerte (`model-prefs.toml`) und Modelle nach Anbieter und ID.
+pub mod model_index;
+pub mod model_prefs;
 pub mod model_toml;
 pub mod network_toml;
 pub mod permissions_toml;
@@ -108,6 +111,12 @@ pub use mcp_toml::{McpServerToml, McpTransportToml};
 pub use memory_toml::MemorySection;
 pub use merge::{LayerRole, ScopeDiagnostic, merge_layer_toml_into};
 pub use mode_toml::ModeSection;
+pub use model_index::{ModelCapability, ModelEntry, model_file_name};
+pub use model_prefs::{
+    BrokenModelPrefs, MODEL_PREFS_FILE, MODEL_PREFS_VERSION, ModelField, ModelPrefs, ModelRef,
+    ModelVisibility, OwnModelPrefs, PresetValue, ProviderPrefs, RolePreset, is_visible,
+    preset_key_allowed,
+};
 pub use model_toml::{
     ChatReasoningReplay, ModelCapabilitiesToml, ModelToml, PromptCachingMode, ReasoningReplayPolicy,
 };
