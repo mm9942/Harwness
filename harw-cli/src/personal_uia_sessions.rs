@@ -137,6 +137,13 @@ fn page<T>(rows: Vec<T>, offset: u16) -> Page<T> {
     Page { rows, next_offset }
 }
 
+/// Only already authorized ordinary chats can be counted as unavailable.
+#[derive(Default)]
+pub(crate) struct ReviewSessions {
+    pub(crate) ids: Vec<SessionId>,
+    pub(crate) unavailable: u32,
+}
+
 pub(crate) struct History {
     /// Newest first.
     pub(crate) rows: Vec<Message>,
@@ -235,13 +242,13 @@ impl Sessions<'_> {
         {
             return Ok(false);
         }
-        Ok(meta::load(self.transcripts, session)
-            .map_err(|_| unavailable())?
-            .is_none_or(|saved| {
-                saved.version == meta::SESSION_META_VERSION
-                    && saved.session_id == *session
-                    && saved.project_key.as_deref().is_none_or(str::is_empty)
-            }))
+        let Some(saved) = meta::load(self.transcripts, session).map_err(|_| unavailable())? else {
+            return Ok(true);
+        };
+        if saved.version != meta::SESSION_META_VERSION || saved.session_id != *session {
+            return Err(unavailable());
+        }
+        Ok(saved.project_key.as_deref().is_none_or(str::is_empty))
     }
 
     /// Bounded sources for a fresh memory review. The caller must separately
@@ -250,17 +257,24 @@ impl Sessions<'_> {
         &self,
         scope: &Scope,
         owner: &dyn Fn(&HostedSessionRecord) -> bool,
-    ) -> Result<Vec<SessionId>, HostError> {
+    ) -> Result<ReviewSessions, HostError> {
         let store = TranscriptStore::new(self.transcripts);
         let mut rows = self.covered(scope)?;
         rows.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
-        let mut ids = Vec::new();
+        let mut result = ReviewSessions::default();
         for row in rows {
-            if owner(&row) && self.review_eligible(&store, &row)? {
-                ids.push(row.session_id);
+            if !owner(&row) {
+                continue;
+            }
+            match self.review_eligible(&store, &row) {
+                Ok(true) => result.ids.push(row.session_id),
+                Ok(false) => {}
+                // Only this chat's sidecar or purpose is unreadable. Errors
+                // checking the grant or enumerating the scope still abort.
+                Err(_) => result.unavailable = result.unavailable.saturating_add(1),
             }
         }
-        Ok(ids)
+        Ok(result)
     }
 
     /// Complete owner text from one bounded snapshot. This is separate from
@@ -1142,7 +1156,7 @@ mod tests {
         )?;
         let owner = |row: &HostedSessionRecord| Sessions::review_owner(row, &member);
         assert_eq!(
-            host.sessions().review_sessions(&ALL, &owner)?,
+            host.sessions().review_sessions(&ALL, &owner)?.ids,
             vec![id("owned")?]
         );
         assert_eq!(
@@ -1209,11 +1223,13 @@ mod tests {
             sessions: vec![id("owner")?],
         };
         assert_eq!(
-            host.sessions().review_sessions(&selected, &|_| true)?,
+            host.sessions().review_sessions(&selected, &|_| true)?.ids,
             vec![id("owner")?]
         );
         assert_eq!(
-            host.sessions().review_sessions(&Scope::All {}, &|_| true)?,
+            host.sessions()
+                .review_sessions(&Scope::All {}, &|_| true)?
+                .ids,
             vec![id("owner")?]
         );
         Ok(())
@@ -1234,15 +1250,14 @@ mod tests {
         let project = id("project")?;
         let sessions = host.sessions();
         let both = selected(&["general", "project"])?;
-        assert_eq!(sessions.review_sessions(&both, &|_| true)?.len(), 2);
+        assert_eq!(sessions.review_sessions(&both, &|_| true)?.ids.len(), 2);
         meta::set_project(&host.transcripts, &project, None, None, Some("ordinary"))?;
         assert!(session_part(&host.transcripts, &project)?.is_none());
         assert!(sessions.find(&project)?.is_some());
         for scope in [&ALL, &both] {
-            assert_eq!(
-                sessions.review_sessions(scope, &|_| true)?,
-                [id("general")?]
-            );
+            let review = sessions.review_sessions(scope, &|_| true)?;
+            assert_eq!(review.ids, [id("general")?]);
+            assert_eq!(review.unavailable, 0);
         }
         assert!(matches!(
             sessions.review_texts(&project, 1, &|_| true),
@@ -1287,9 +1302,16 @@ mod tests {
         saved.version += 1;
         meta::save(&host.transcripts, &saved)?;
         let sessions = host.sessions();
-        assert!(sessions.review_sessions(&ALL, &|_| true)?.is_empty());
+        let unsupported = sessions.review_sessions(&ALL, &|_| true)?;
+        assert!(unsupported.ids.is_empty());
+        assert_eq!(unsupported.unavailable, 1);
+        let hidden = sessions.review_sessions(&ALL, &|_| false)?;
+        assert_eq!(hidden.unavailable, 0);
+        host.save("intact", HostedState::Closed, |_| {})?;
         std::fs::write(meta::meta_path(&host.transcripts, &chat), b"{")?;
-        assert!(sessions.review_sessions(&ALL, &|_| true).is_err());
+        let damaged = sessions.review_sessions(&ALL, &|_| true)?;
+        assert_eq!(damaged.ids, [id("intact")?]);
+        assert_eq!(damaged.unavailable, 1);
         assert!(sessions.review_texts(&chat, 1, &|_| true).is_err());
         Ok(())
     }

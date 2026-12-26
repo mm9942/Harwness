@@ -3,10 +3,10 @@
 use std::{collections::BTreeSet, fs::File, path::Path};
 
 use harw_memory::chat_review::{ChatReview, review_prompt};
-use harw_protocol::uia::{AssistantSessionRight, AssistantThreadId};
+use harw_protocol::uia::{AssistantSessionRight, AssistantSessionScope, AssistantThreadId};
 use harw_session_host::{
-    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
-    uia_grants::SessionAccess,
+    HostError, membership::VerifiedUserMembership, record::HostedSessionRecord,
+    uia_catalog::PersonalUiaRecord, uia_grants::SessionAccess,
 };
 use harw_types::{ContentDigest, SessionId};
 
@@ -120,7 +120,7 @@ pub(super) fn collect(
     match sessions.filter(|(_, access)| has_history(access)) {
         Some((sessions, access)) => {
             let registry = Registry::open(source.remote.clone()).map_err(|_| HostError::Revoked)?;
-            let owner = |row: &harw_session_host::record::HostedSessionRecord| {
+            let owner = |row: &HostedSessionRecord| {
                 let Some(device) = row
                     .owner_principal
                     .strip_prefix("device:")
@@ -136,32 +136,13 @@ pub(super) fn collect(
                     && require_delegate_owner(&source.remote, &creator).is_ok()
                     && Sessions::review_owner(row, &creator)
             };
-            for session in sessions.review_sessions(&access.scope, &owner)? {
-                current()?;
-                if !permissions.allows(&session) {
-                    pass.skipped = pass.skipped.saturating_add(1);
-                    continue;
-                }
-                match sessions.review_texts(&session, usize::MAX, &owner) {
-                    Ok(rows) => {
-                        let mut chat = pass.chat();
-                        for (sequence, text) in rows {
-                            pass.observe(
-                                &mut chat,
-                                &session,
-                                sequence,
-                                ContentDigest::of(text.as_bytes()),
-                                &text,
-                            )?;
-                        }
-                        pass.complete(&session, chat);
-                    }
-                    Err(_) => {
-                        pass.skipped = pass.skipped.saturating_add(1);
-                        pass.limited = true;
-                    }
-                }
-            }
+            pass.ordinary(
+                sessions,
+                &access.scope,
+                &owner,
+                &|id| permissions.allows(id),
+                current,
+            )?;
         }
         None => pass.limited = true,
     }
@@ -266,6 +247,43 @@ impl<'a> Pass<'a> {
         ChatReview::default()
     }
 
+    fn ordinary(
+        &mut self,
+        sessions: &Sessions<'_>,
+        scope: &AssistantSessionScope,
+        owner: &dyn Fn(&HostedSessionRecord) -> bool,
+        allows: &dyn Fn(&SessionId) -> bool,
+        current: &dyn Fn() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        let review = sessions.review_sessions(scope, owner)?;
+        self.skipped = self.skipped.saturating_add(review.unavailable);
+        self.limited |= review.unavailable > 0;
+        for session in review.ids {
+            current()?;
+            if !allows(&session) {
+                self.skipped = self.skipped.saturating_add(1);
+                continue;
+            }
+            let Ok(rows) = sessions.review_texts(&session, usize::MAX, owner) else {
+                self.skipped = self.skipped.saturating_add(1);
+                self.limited = true;
+                continue;
+            };
+            let mut chat = self.chat();
+            for (sequence, text) in rows {
+                self.observe(
+                    &mut chat,
+                    &session,
+                    sequence,
+                    ContentDigest::of(text.as_bytes()),
+                    &text,
+                )?;
+            }
+            self.complete(&session, chat);
+        }
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         chat: &mut ChatReview,
@@ -350,7 +368,63 @@ impl<'a> Pass<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::uia::AssistantSessionScope;
+    use crate::personal_uia_sessions::fixture::{Host, TestResult, id, text};
+    use harw_protocol::HostedState;
+    use harw_session_store::{RecordKind, meta};
+
+    #[test]
+    fn a_damaged_chat_is_skipped_and_a_project_move_invalidates_the_model_selection() -> TestResult
+    {
+        let host = Host::new()?;
+        for (chat, statement) in [
+            ("one", "I prefer mint tea."),
+            ("two", "I prefer mint tea."),
+            ("damaged", "I prefer coffee."),
+        ] {
+            host.save(chat, HostedState::Closed, |_| {})?;
+            host.append(chat, 0, RecordKind::Item, text("user_message", statement))?;
+        }
+        let (one, two) = (id("one")?, id("two")?);
+        meta::set_project(&host.transcripts, &two, None, None, Some("project"))?;
+        let damaged = id("damaged")?;
+        meta::set_project(&host.transcripts, &damaged, None, None, None)?;
+        std::fs::write(meta::meta_path(&host.transcripts, &damaged), b"{")?;
+        let read = || {
+            let mut pass = Pass::new(&|_| Ok(false));
+            pass.ordinary(
+                &host.sessions(),
+                &AssistantSessionScope::All {},
+                &|_| true,
+                &|_| true,
+                &|| Ok(()),
+            )?;
+            pass.finish()
+        };
+        let selected = read()?;
+        assert_eq!(
+            (selected.scanned, selected.skipped, selected.limited),
+            (1, 1, true)
+        );
+        assert_eq!(selected.proposals.len(), 1);
+        assert_eq!(selected.proposals[0].text, "I prefer mint tea.");
+        selected.require_same(&read()?)?;
+
+        // The text and all counts stay the same, but its source changed.
+        // Neither the old model admission nor its reply may be reused.
+        meta::set_project(&host.transcripts, &one, None, None, Some("project"))?;
+        meta::set_project(&host.transcripts, &two, None, None, None)?;
+        let changed = read()?;
+        assert_eq!(changed.proposals[0].text, selected.proposals[0].text);
+        assert_eq!(
+            (changed.scanned, changed.skipped, changed.limited),
+            (1, 1, true)
+        );
+        assert!(matches!(
+            selected.require_same(&changed),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
 
     fn add_chat(pass: &mut Pass<'_>, id: &str, texts: &[String]) -> Result<(), HostError> {
         let session = SessionId::try_from_str(id).map_err(|_| HostError::Revoked)?;
