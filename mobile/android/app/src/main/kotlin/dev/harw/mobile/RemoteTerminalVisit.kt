@@ -211,6 +211,11 @@ internal class RemoteTerminalVisit(
         private set
     var busy by mutableStateOf(false)
         private set
+    // Tied to the operation, so a dismissed confirmation, refresh or lookup
+    // can never leave a different profile marked as connecting.
+    var openingProfile by mutableStateOf<MobileTerminalProfile?>(null)
+        private set
+    val connectingSource get() = busy && pendingOperation == null
     var plan by mutableStateOf<Plan?>(null)
         private set
     var ending by mutableStateOf<Choice?>(null)
@@ -837,7 +842,7 @@ internal class RemoteTerminalVisit(
         if (plan !== approved || !approved.grid.matchesOpenViewport(viewport) || !current(source) || busy || !hasTabRoom) return
         val view = navigationEpoch
         plan = null
-        operation(source, { terminalStartIssue(it, attachedInApp()) }) {
+        operation(source, { terminalStartIssue(it, attachedInApp()) }, opening = approved.profile) {
             try {
                 approved.native.use {
                     val started = it.start()
@@ -934,9 +939,11 @@ internal class RemoteTerminalVisit(
     private fun operation(
         source: Source,
         issue: (Exception) -> Int = ::terminalIssue,
+        opening: MobileTerminalProfile? = null,
         work: suspend () -> Unit,
     ) {
         if (!current(source) || busy) return
+        openingProfile = opening
         busy = true
         notice = null
         observed = null
@@ -952,6 +959,7 @@ internal class RemoteTerminalVisit(
                 if (pendingOperationId === operationId) {
                     pendingOperationId = null
                     pendingOperation = null
+                    openingProfile = null
                     if (current(source)) {
                         busy = false
                         continueCarrierReplacement()
@@ -967,6 +975,7 @@ internal class RemoteTerminalVisit(
         val cancelled = pendingOperation ?: return
         pendingOperation = null
         pendingOperationId = null
+        openingProfile = null
         busy = false
         cancelled.cancel()
     }

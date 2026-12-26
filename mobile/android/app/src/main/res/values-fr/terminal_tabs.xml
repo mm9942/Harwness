@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="terminal_tab_connecting">Connexion en cours…</string>
+    <string name="terminal_tab_root_target">root · %1$s</string>
+</resources>

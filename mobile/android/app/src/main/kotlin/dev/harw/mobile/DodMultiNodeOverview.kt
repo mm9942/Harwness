@@ -131,7 +131,7 @@ internal fun DodMultiNodeOverview(
     ) {
         CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
             Surface(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.fillMaxSize().padding(horizontal = pageInset, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(R.string.dod_overview_servers_open), style = MaterialTheme.typography.titleLarge)
                     val available = sources
                     LazyColumn(
@@ -190,7 +190,7 @@ internal fun DodMultiNodeOverview(
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    HarwActions {
                         TextButton(onClick = ::back) {
                             Text(stringResource(if (observed == null) R.string.review_close else R.string.common_back))
                         }

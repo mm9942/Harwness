@@ -1651,13 +1651,15 @@ async fn open_local_with_tools(
             return Err(MobileError::from(e));
         }
     };
-    Ok(Backend::local(
+    let mut backend = Backend::local(
         Arc::new(connection),
         ack,
         Box::new(LocalGuard {
             host: std::sync::Mutex::new(host),
         }),
-    ))
+    );
+    backend.local_home = Some(home);
+    Ok(backend)
 }
 
 /// Keeps the host alive for the backend's lifetime and drains it on drop.

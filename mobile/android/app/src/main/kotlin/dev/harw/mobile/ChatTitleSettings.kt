@@ -164,7 +164,7 @@ internal fun ChatTitleSettings(
     var providerFilter by remember(current?.profile, saved.model?.provider) { mutableStateOf(saved.model?.provider) }
     var providersOpen by remember { mutableStateOf(false) }
     var modelsOpen by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(stringResource(R.string.chat_title_heading), style = MaterialTheme.typography.titleSmall)
         Text(
             stringResource(R.string.chat_title_purpose),

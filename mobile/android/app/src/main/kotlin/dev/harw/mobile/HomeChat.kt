@@ -4,23 +4,34 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -32,43 +43,36 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.runtime.produceState
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import java.text.Normalizer
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileLocalMemoryProfile
-import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.UiaProfile
 
 /** Ordner-/Projektname aus freiem Text: Kleinbuchstaben, Umlaute aufgeloest, Rest als `-`, max. 40 Zeichen. */
@@ -83,19 +87,18 @@ internal fun slugify(text: String): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BackendSwitch(local: Boolean, enabled: Boolean, onSelect: (Boolean) -> Unit, modifier: Modifier = Modifier) {
-    SingleChoiceSegmentedButtonRow(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        SegmentedButton(
-            selected = local,
-            onClick = { onSelect(true) },
-            enabled = enabled,
-            shape = SegmentedButtonDefaults.itemShape(0, 2),
-        ) { Text(stringResource(R.string.directory_local)) }
-        SegmentedButton(
-            selected = !local,
-            onClick = { onSelect(false) },
-            enabled = enabled,
-            shape = SegmentedButtonDefaults.itemShape(1, 2),
-        ) { Text(stringResource(R.string.directory_cloud)) }
+    Surface(
+        modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(Modifier.selectableGroup().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (here in listOf(true, false)) {
+                HarwSegment(
+                    stringResource(if (here) R.string.directory_local else R.string.directory_cloud),
+                    local == here, Modifier.weight(1f), enabled,
+                ) { onSelect(here) }
+            }
+        }
     }
 }
 
@@ -119,8 +122,12 @@ internal fun HomeShortcutLayout(
     onMenuExpandedChange: (Boolean) -> Unit,
     content: @Composable (Modifier) -> Unit,
 ) {
+    val density = LocalDensity.current
+    var toolbarBottom by remember(density, shortcuts.isNotEmpty()) { mutableStateOf(24.dp) }
     Box(Modifier.fillMaxSize()) {
-        content(Modifier.fillMaxSize())
+        CompositionLocalProvider(LocalHomeListBottom provides toolbarBottom) {
+            content(Modifier.fillMaxSize())
+        }
         if (shortcuts.isNotEmpty()) {
             HomeShortcutStack(
                 shortcuts, onSettings, onNewSession, onPersonalUia, onLocalAssistant,
@@ -128,8 +135,11 @@ internal fun HomeShortcutLayout(
                 expanded = menuExpanded,
                 onExpandedChange = onMenuExpandedChange,
                 modifier = Modifier.align(Alignment.BottomEnd)
+                    .onSizeChanged { size ->
+                        if (!menuExpanded) toolbarBottom = with(density) { size.height.toDp() } + 12.dp
+                    }
                     .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
-                    .padding(end = 20.dp, bottom = 12.dp),
+                    .padding(start = pageInset, end = pageInset, bottom = 12.dp),
             )
         }
     }
@@ -482,100 +492,6 @@ internal fun NewChatScreen(
     val manage = cloudState.manage
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(title = stringResource(R.string.directory_new_chat), onBack = onBack) { ConnectionBadge(targetState) }
-        if (draft.operatorCommandOwner == null) {
-            BackendSwitch(local = draft.local, enabled = !busy, onSelect = onSwitch)
-        } else {
-            Text(
-                "${stringResource(R.string.operator_commands_review_target)} · ${draft.operatorCommandOwner.profile?.serverNodeId.orEmpty()}",
-                Modifier.padding(horizontal = 15.dp, vertical = 6.dp),
-            )
-        }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 2.dp)) {
-            if (draft.local) {
-                AssistChip(
-                    onClick = { modelsOpen = true },
-                    enabled = !busy,
-                    label = { Text(localLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                )
-                val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
-                val options = remember(agents, draft.uiaId, unnamed) {
-                    draftUiaOptions(agents?.first.orEmpty(), draft.uiaId, agents?.second, unnamed)
-                }
-                val selectedAgent = options.firstOrNull { it.effective }
-                Box {
-                    AssistChip(
-                        onClick = { agentsOpen = true },
-                        enabled = !busy && (missingUia || agents?.first?.isNotEmpty() == true),
-                        label = { Text(selectedAgent?.label()?.let { "UIA · $it" } ?: "UIA") },
-                    )
-                    DropdownMenu(expanded = agentsOpen && draft.local, onDismissRequest = { agentsOpen = false }) {
-                        if (missingUia) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
-                                agentsOpen = false
-                                refreshUias++
-                            })
-                        }
-                        DropdownMenuItem(text = {
-                            val label = stringResource(R.string.personal_uia_inherit_default)
-                            Text(if (draft.uiaId == null) "✓ $label" else label)
-                        }, onClick = {
-                            onUia(null)
-                            agentsOpen = false
-                        })
-                        options.forEach { agent ->
-                            DropdownMenuItem(text = {
-                                PersonalUiaChoiceText(agent.name, agent.ordinal, selected = agent.id == draft.uiaId)
-                            }, onClick = {
-                                onUia(agent.id)
-                                agentsOpen = false
-                            })
-                        }
-                    }
-                }
-                if (onMemoryProfile != null) {
-                    AssistChip(
-                        onClick = { memoryOpen = true },
-                        enabled = !busy,
-                        label = {
-                            Text(localMemoryProfileLabel(draft.memoryProfile), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        },
-                    )
-                    if (memoryOpen) LocalMemoryProfileDialog(
-                        current = draft.memoryProfile,
-                        target = DeviceMemoryTarget.NewChat(draft.model, draft.uiaId ?: agents?.second),
-                        enabled = !busy,
-                        onChoose = { profile ->
-                            if (profile == MobileLocalMemoryProfile.NO_MEMORY) window.deviceMemory.clear(fileSlot)
-                            onMemoryProfile(profile)
-                            memoryOpen = false
-                        },
-                        onTemporary = {
-                            memoryOpen = false
-                            onTemporaryChat()
-                        },
-                        onDismiss = { memoryOpen = false },
-                    )
-                }
-                if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), error = true)
-            } else {
-                val block = modelChipBlock(manage.support, true)?.let { stringResource(it) }
-                val catalog = manage.modelCatalogFor(null)
-                AssistChip(
-                    onClick = { modelsOpen = true },
-                    enabled = block == null && !busy,
-                    label = {
-                        Text(
-                            draft.model ?: modelChipLabel(null, catalog?.liveModel, catalog?.liveProvider)
-                                ?: stringResource(R.string.live_chat_model),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
-                block?.let {
-                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
         if (modelsOpen) {
             ModalBottomSheet(
                 onDismissRequest = { modelsOpen = false },
@@ -600,44 +516,122 @@ internal fun NewChatScreen(
             }
         }
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = pageInset, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(stringResource(R.string.directory_project), style = MaterialTheme.typography.labelLarge)
-            Box {
-                OutlinedButton(onClick = { menu = true }, enabled = !busy) {
-                    Text(real.firstOrNull { it.projectKey == choice }?.displayLabel() ?: stringResource(R.string.directory_topic_project))
-                }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.directory_topic_project)) },
-                        onClick = { onProject(null); menu = false },
-                    )
-                    for (project in real) {
-                        DropdownMenuItem(
-                            text = { Text(project.displayLabel()) },
-                            onClick = { onProject(project.projectKey); menu = false },
+            if (draft.operatorCommandOwner == null) {
+                BackendSwitch(local = draft.local, enabled = !busy, onSelect = onSwitch)
+            } else {
+                Text(
+                    "${stringResource(R.string.operator_commands_review_target)} · ${draft.operatorCommandOwner.profile?.serverNodeId.orEmpty()}",
+                    Modifier.padding(vertical = 6.dp),
+                )
+            }
+            ChatOptionGroup {
+                if (draft.local) {
+                    ChatChoice(
+                        Icons.Outlined.Tune, stringResource(R.string.chat_quick_picker_model), localLabel,
+                        enabled = !busy,
+                    ) { modelsOpen = true }
+                    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
+                    val options = remember(agents, draft.uiaId, unnamed) {
+                        draftUiaOptions(agents?.first.orEmpty(), draft.uiaId, agents?.second, unnamed)
+                    }
+                    val selectedAgent = options.firstOrNull { it.effective }
+                    Box {
+                        ChatChoice(
+                            Icons.Outlined.PersonOutline, "UIA",
+                            selectedAgent?.label() ?: stringResource(R.string.personal_uia_inherit_default),
+                            enabled = !busy && (missingUia || agents?.first?.isNotEmpty() == true),
+                        ) { agentsOpen = true }
+                        DropdownMenu(expanded = agentsOpen && draft.local, onDismissRequest = { agentsOpen = false }) {
+                            if (missingUia) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
+                                    agentsOpen = false
+                                    refreshUias++
+                                })
+                            }
+                            DropdownMenuItem(text = {
+                                val label = stringResource(R.string.personal_uia_inherit_default)
+                                Text(if (draft.uiaId == null) "✓ $label" else label)
+                            }, onClick = {
+                                onUia(null)
+                                agentsOpen = false
+                            })
+                            options.forEach { agent ->
+                                DropdownMenuItem(text = {
+                                    PersonalUiaChoiceText(agent.name, agent.ordinal, selected = agent.id == draft.uiaId)
+                                }, onClick = {
+                                    onUia(agent.id)
+                                    agentsOpen = false
+                                })
+                            }
+                        }
+                    }
+                    if (onMemoryProfile != null) {
+                        ChatChoice(
+                            Icons.Outlined.Bookmarks, stringResource(R.string.device_memory_button),
+                            stringResource(if (draft.memoryProfile == MobileLocalMemoryProfile.NO_MEMORY)
+                                R.string.uia_memory_profile_choose_none else R.string.uia_memory_profile_local_choice),
+                            enabled = !busy,
+                        ) { memoryOpen = true }
+                        if (memoryOpen) LocalMemoryProfileDialog(
+                            current = draft.memoryProfile,
+                            target = DeviceMemoryTarget.NewChat(draft.model, draft.uiaId ?: agents?.second),
+                            enabled = !busy,
+                            onChoose = { profile ->
+                                if (profile == MobileLocalMemoryProfile.NO_MEMORY) window.deviceMemory.clear(fileSlot)
+                                onMemoryProfile(profile)
+                                memoryOpen = false
+                            },
+                            onTemporary = {
+                                memoryOpen = false
+                                onTemporaryChat()
+                            },
+                            onDismiss = { memoryOpen = false },
                         )
+                    }
+                    if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), Modifier.padding(horizontal = cardInset), error = true)
+                } else {
+                    val block = modelChipBlock(manage.support, true)?.let { stringResource(it) }
+                    val catalog = manage.modelCatalogFor(null)
+                    ChatChoice(
+                        Icons.Outlined.Tune, stringResource(R.string.chat_quick_picker_model),
+                        draft.model ?: modelChipLabel(null, catalog?.liveModel, catalog?.liveProvider)
+                            ?: stringResource(R.string.live_chat_model),
+                        enabled = block == null && !busy,
+                    ) { modelsOpen = true }
+                    block?.let {
+                        Text(it, Modifier.padding(horizontal = cardInset), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Box {
+                    ChatChoice(
+                        Icons.Outlined.FolderOpen, stringResource(R.string.directory_project),
+                        real.firstOrNull { it.projectKey == choice }?.displayLabel() ?: stringResource(R.string.chat_project_auto),
+                        detail = stringResource(if (topicMode) R.string.directory_topic_explain else R.string.directory_chosen_explain),
+                        enabled = !busy,
+                    ) { menu = true }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.directory_topic_project)) },
+                            onClick = { onProject(null); menu = false },
+                        )
+                        for (project in real) {
+                            DropdownMenuItem(
+                                text = { Text(project.displayLabel()) },
+                                onClick = { onProject(project.projectKey); menu = false },
+                            )
+                        }
                     }
                 }
             }
-            Text(
-                if (topicMode) {
-                    stringResource(R.string.directory_topic_explain)
-                } else {
-                    stringResource(R.string.directory_chosen_explain)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
             if (targetState.projectsLoaded && !targetState.projectsSupported) {
                 Text(
                     stringResource(R.string.directory_projects_unsupported),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
                 )
             }
             if (!targetState.online) {
@@ -655,13 +649,12 @@ internal fun NewChatScreen(
                 }
             }
             if (draft.operatorCommandOwner == null && !busy) {
-                OutlinedButton(onClick = onTemporaryChat) { Text(stringResource(R.string.temporary_chat_title)) }
-                Text(
-                    stringResource(R.string.temporary_chat_entry_detail),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
+                ChatOptionGroup {
+                    ChatChoice(
+                        Icons.Outlined.Timer, stringResource(R.string.temporary_chat_title),
+                        detail = stringResource(R.string.temporary_chat_entry_detail), onClick = onTemporaryChat,
+                    )
+                }
             }
         }
         val fileComposer = chatFileComposer(window, connection, targetState, fileSlot) {
@@ -738,7 +731,7 @@ internal fun NewChatScreen(
             enabled = !busy,
             canSend = canSend && !checkingImages,
             busy = busy || checkingImages,
-            hint = stringResource(R.string.directory_first_message),
+            hint = stringResource(R.string.chat_message_hint),
             onEdit = onEdit,
             onReview = {},
             onSend = ::requestSend,
@@ -746,11 +739,11 @@ internal fun NewChatScreen(
             onAttachImage = if (imagesSupported) onAttach else null,
             onDetachImage = onDetach,
             onImageError = onImageError,
-            beforeInput = {
+            beforeInput = { toolsOpen ->
                 if (draft.local && draft.memoryProfile != MobileLocalMemoryProfile.NO_MEMORY) {
                     DeviceMemoryComposerBar(
                         window.deviceMemory, fileSlot, DeviceMemoryTarget.NewChat(draft.model, effectiveUia),
-                        enabled = !busy,
+                        enabled = !busy, showPicker = toolsOpen,
                     )
                 }
                 if (imageTarget != null) ChatImageTargetLine(imageTarget)

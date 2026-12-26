@@ -53,6 +53,7 @@ pub(crate) use local::install_proactive;
 use policy::{
     AllowedTopic, Outbox, OutreachKind, Quiet, Rule, State, Suppression, Timing, Topic, Update,
 };
+pub(crate) use reflection::legacy_memory_review_evidence;
 pub(crate) use remote::{install, install_contact};
 use storage::{Transaction, invalid};
 

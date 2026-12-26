@@ -26,13 +26,40 @@ const MAX_MESSAGES: usize = 256;
 const MAX_MESSAGE_ID_BYTES: usize = 256;
 const VERSION: u8 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Memory {
     version: u8,
     excluded: Vec<SessionId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     messages: Vec<KeptOut>,
+}
+
+/// One verified view per pass. Recheck it at the end of traversal so an
+/// exclusion on an earlier page invalidates the entire selection.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReviewPermissions(Memory);
+
+impl ReviewPermissions {
+    pub(crate) fn read(dir: &File) -> Result<Self, HostError> {
+        load(dir).map(Self)
+    }
+
+    pub(crate) fn allows(&self, session: &SessionId) -> bool {
+        !self.0.excluded.contains(session)
+    }
+
+    pub(crate) fn allows_message(
+        &self,
+        thread: Option<&AssistantThreadId>,
+        message: &ItemId,
+    ) -> bool {
+        !self
+            .0
+            .messages
+            .iter()
+            .any(|entry| entry.is(thread, message))
+    }
 }
 
 /// One message that never teaches anything. The same message ID can stand in

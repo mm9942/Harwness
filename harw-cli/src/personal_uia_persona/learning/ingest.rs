@@ -1,9 +1,9 @@
-//! Receipt adapter for an explicit, exact owner preference, and the mark that
-//! a completed turn may be a source of the daily look back. Ordinary text
-//! never marks a field dirty or causes a second model turn. It is marked only
-//! while the owner has the look back switched on, and otherwise writes nothing.
-//! The caller parses only messages that may teach. A message without a mark is
-//! never a source, because the transcript does not tell the difference.
+//! Receipt adapter for an explicit owner preference and learning evidence.
+//! The caller supplies only messages which may teach. Ordinary text never
+//! marks a field dirty or causes a second model turn. The scheduled look back
+//! keeps its own opt-in ledger. A manual review can use a separate eligibility
+//! witness for a completed pair, because its ordinary receipt does not prove
+//! that the turn was eligible to teach.
 
 use harw_memory::facts::Sensitivity;
 use harw_protocol::uia::AssistantOwnerWorkReference;
@@ -194,6 +194,7 @@ impl Signal {
         config_revision: NonZeroU64,
         user_message: ItemId,
         assistant_message: ItemId,
+        user_sequence: u64,
     ) {
         let handle = tokio::runtime::Handle::current();
         let result = tokio::task::spawn_blocking(move || {
@@ -218,17 +219,8 @@ impl Signal {
                     ))
                     .map_err(|_| HostError::Revoked)?
             } else {
-                // Ordinary text ends here while nothing wants it, and it never
-                // waits for a lookup in the network.
-                let mounted = Target::open_mounted(&home, device, admission.instance())
-                    .map_err(|_| HostError::Revoked)?;
-                let wanted = mounted.with_current_work_directory(|directory, record| {
-                    mounted.wants_turn(directory, record, (thread, false))
-                })?;
-                if !wanted {
-                    return Ok(());
-                }
-                mounted
+                Target::open_mounted(&home, device, admission.instance())
+                    .map_err(|_| HostError::Revoked)?
             };
             if target.member() != admission.member() {
                 return Err(HostError::Revoked);
@@ -243,6 +235,28 @@ impl Signal {
                     || source.instance.coordinator.epoch != epoch
                 {
                     return Err(HostError::Revoked);
+                }
+                if crate::personal_uia_memory::matches_source(&source, record, epoch)
+                    && may_teach(directory, record, thread, &source.user_message)
+                {
+                    let witnessed = target.with_current_recall_grant(&send, || {
+                        let session = conversation::session_of(directory, record, thread)?;
+                        episodes::note_memory_review(
+                            directory,
+                            &target.instance_dir(),
+                            record,
+                            &session,
+                            ReviewEvidence {
+                                user: source.user_message.clone(),
+                                assistant: source.assistant_message.clone(),
+                                sequence: user_sequence,
+                                digest: source.text_digest,
+                            },
+                        )
+                    });
+                    if witnessed.is_err() {
+                        tracing::debug!("Personal UIA memory review witness was not stored.");
+                    }
                 }
                 let slot = self.slot_key()?;
                 // A missing mark only means that the turn is no source.

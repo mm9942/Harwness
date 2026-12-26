@@ -54,6 +54,12 @@ pub enum MobilePersonalUiaOwnerCommand {
     },
     ConfirmPlan,
     Memory,
+    /// Preview the selected AI and destination from a current memory overview.
+    PreviewMemoryRescan,
+    /// Start only the exact rescan that the host previewed.
+    RescanMemory,
+    /// Read the outcome of the pending rescan without starting it again.
+    MemoryRescanStatus,
     Search {
         query: String,
     },
@@ -649,6 +655,9 @@ pub struct MobileMemoryAccess {
     /// this phone.
     #[uniffi(default = false)]
     pub release: bool,
+    /// This exact host negotiated owner-confirmed chat review.
+    #[uniffi(default = false)]
+    pub rescan: bool,
 }
 
 /// How new entries reach a private space.
@@ -1130,6 +1139,20 @@ pub enum MobilePersonalUiaOwnerResult {
         #[uniffi(default = None)]
         processor: Option<MobileMemoryReleaseProcessor>,
     },
+    MemoryRescanPreview {
+        space: String,
+        provider: String,
+        model: String,
+        origin: Option<String>,
+    },
+    MemoryRescanPending,
+    MemoryRescanned {
+        scanned: u32,
+        skipped: u32,
+        added: u32,
+        existing: u32,
+        limited: bool,
+    },
     MemorySettings {
         access: MobileMemoryAccess,
         rows: Vec<MobileMemorySettingsRow>,
@@ -1203,6 +1226,7 @@ impl MobilePersonalUiaVisit {
                 MobilePersonalUiaOwnerCommand::SelectMemoryProfile { .. }
                     | MobilePersonalUiaOwnerCommand::ConfirmMemoryGrant { .. }
                     | MobilePersonalUiaOwnerCommand::WithdrawMemoryGrant { .. }
+                    | MobilePersonalUiaOwnerCommand::RescanMemory
                     | MobilePersonalUiaOwnerCommand::ConfirmMemorySettings
             );
             match self.review_owner_request(command, reviewed).await {

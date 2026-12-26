@@ -2,7 +2,6 @@ package dev.harw.mobile
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -134,7 +133,7 @@ internal fun AgentTreeDialog(
             Column(Modifier.fillMaxSize()) {
                 HarwHeader(title = stringResource(R.string.agent_tree_title), onBack = onClose) {}
                 LazyColumn(
-                    contentPadding = PaddingValues(12.dp),
+                    contentPadding = pageListPadding(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (stale && content != AgentTreeContent.Loading) {

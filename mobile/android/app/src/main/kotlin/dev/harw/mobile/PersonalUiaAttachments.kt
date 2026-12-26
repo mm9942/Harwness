@@ -803,7 +803,9 @@ private fun Note(text: String, color: Color = Color.Unspecified) {
 
 /** The files above the text field. Only a writable field also offers to add some. */
 @Composable
-internal fun PersonalUiaFileArea(bar: PersonalUiaFileBar, permit: PersonalUiaComposerPermit, writable: Boolean) {
+internal fun PersonalUiaFileArea(
+    bar: PersonalUiaFileBar, permit: PersonalUiaComposerPermit, writable: Boolean, showPicker: Boolean = true,
+) {
     val draft = bar.draft
     val request = draft?.request
     val shown = draft != null &&
@@ -838,7 +840,7 @@ internal fun PersonalUiaFileArea(bar: PersonalUiaFileBar, permit: PersonalUiaCom
         TextButton(onClick = bar::cancelUpload) { Text(stringResource(R.string.uia_attachments_cancel_upload)) }
     } else if (writable && permit.choiceSupported) {
         when (bar.offer?.status) {
-            Status.READY -> AttachMenu(bar, permit)
+            Status.READY -> if (showPicker) AttachMenu(bar, permit)
             Status.LOST -> TextButton(enabled = !bar.asking, onClick = bar::askAgain) {
                 Text(stringResource(R.string.uia_attachments_check_again))
             }
