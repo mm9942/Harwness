@@ -9,9 +9,9 @@
 //! [`model_error_for_status`] und [`model_error_for_transport`] übersetzen
 //! HTTP-Status bzw. `reqwest`-Transportfehler in die W3-Varianten von
 //! [`harw_core::ModelError`] (`Transient`, `Auth`, `QuotaExceeded`,
-//! `ContextLength`, `Timeout`, `Truncated`). Nur `Transient`/`Timeout` sind
+//! `ContextLength`, `ImageLimit`, `Timeout`, `Truncated`). Nur `Transient`/`Timeout` sind
 //! laut [`harw_core::ModelError::is_retryable`] wiederholbar; Kontingent-,
-//! Auth- und Kontextlängenfehler werden deshalb bewusst **nicht** als
+//! Auth-, Kontextlängen- und Bild-Limit-Fehler werden deshalb bewusst **nicht** als
 //! `Transient` gemeldet. Alle Meldungen laufen über
 //! [`HttpProviderError::remote_response`] und enthalten nie den Roh-Body.
 
@@ -317,6 +317,53 @@ pub(crate) fn is_context_length_message(text: &str) -> bool {
         .any(|pattern| lower.contains(pattern))
 }
 
+/// Fehlercodes, die zu viele oder zu große Bilder melden.
+const IMAGE_LIMIT_ERROR_CODES: &[&str] =
+    &["image_too_large", "image_file_too_large", "too_many_images"];
+
+/// `true`, wenn `code` zu viele oder zu große Bilder meldet.
+pub(crate) fn is_image_limit_code(code: &str) -> bool {
+    IMAGE_LIMIT_ERROR_CODES
+        .iter()
+        .any(|known| code.eq_ignore_ascii_case(known))
+}
+
+/// `true`, wenn `text` eindeutig zu viele oder zu große Bilder meldet
+/// (ASCII-case-insensitiv).
+///
+/// Abgedeckt: `too many images` (OpenAI-kompatible Gateways, Anthropic `Too
+/// many images and documents`), Anthropic `image exceeds 5 MB maximum` und
+/// `image dimensions exceed max allowed size`, vLLM `At most 1 image(s) may be
+/// provided`. „Bilder nicht unterstützt“ ist kein Limit.
+fn is_image_limit_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("too many images")
+        || (lower.contains("image exceeds") && lower.contains("maximum"))
+        || lower.contains("image dimensions exceed")
+        || lower.split("at most ").skip(1).any(|rest| {
+            let unit = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            unit.len() < rest.len() && unit.trim_start().starts_with("image")
+        })
+}
+
+/// `true`, wenn der Provider den Request wegen zu vieler oder zu großer Bilder
+/// abgelehnt hat.
+///
+/// Geprüft werden nur der Fehlercode und die strukturierte Meldung, nie der
+/// Roh-Body: der kann einen Prompt wiedergeben, und ein falscher Treffer ließe
+/// zu Unrecht Bilder weg.
+pub(crate) fn is_image_limit_refusal(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422) {
+        return false;
+    }
+    provider_error_code(body).is_some_and(|code| is_image_limit_code(&code))
+        || matches!(
+            HttpProviderError::remote_response(status, None, body),
+            HttpProviderError::RemoteResponse { message: Some(message), .. }
+                if is_image_limit_message(&message)
+        )
+}
+
 /// Obergrenze für einen aus `Retry-After` gelesenen Wert, bevor er in
 /// Sekunden gespeichert wird (verhindert Überläufe bei absurden Headern).
 const MAX_RETRY_AFTER_HINT_SECS: u64 = 24 * 60 * 60;
@@ -379,6 +426,7 @@ pub(crate) fn retry_after_hint(
 /// | 429 | `error.code/type` ∈ Kontingent-Codes | `QuotaExceeded` |
 /// | 429 | sonst | `Transient{status:429, retry_after_secs}` |
 /// | 401, 403 | — | `Auth` |
+/// | 400, 413, 422 | Bild-Limit-Code oder eindeutige Bild-Limit-Meldung ([`is_image_limit_refusal`]) | `ImageLimit` |
 /// | 400, 413, 422 | Kontextlängen-Code oder bekannte Kontextlängen-Meldung ([`is_context_length_message`]) | `ContextLength` |
 /// | 408, 500–599 (inkl. 529) | — | `Transient{status, retry_after_secs}` |
 /// | sonst | — | `RequestFailed` |
@@ -414,6 +462,7 @@ pub(crate) fn model_error_for_status(
             message,
         },
         401 | 403 => ModelError::Auth { message },
+        _ if is_image_limit_refusal(status, body) => ModelError::ImageLimit { message },
         400 | 413 | 422
             if code_in(CONTEXT_LENGTH_ERROR_CODES)
                 || is_context_length_message(&message)
@@ -501,7 +550,8 @@ impl From<reqwest::Error> for HttpProviderError {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpProviderError, is_context_length_message, model_error_for_status, retry_after_hint,
+        HttpProviderError, is_context_length_message, is_image_limit_message,
+        model_error_for_status, retry_after_hint,
     };
     use harw_core::ModelError;
 
@@ -603,6 +653,105 @@ mod tests {
             model_error_for_status(503, None, None, "prompt is too long"),
             ModelError::Transient { .. }
         ));
+    }
+
+    #[test]
+    fn test_model_error_for_status_detects_picture_limits() {
+        let bodies = [
+            (
+                r#"{"error":{"message":"Too many images in request","type":"invalid_request_error"}}"#,
+                "Too many images in request",
+            ),
+            (
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Too many images and documents: 101 + 0 > 100"}}"#,
+                "101 + 0 > 100",
+            ),
+            (
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0.image.source.base64: image exceeds 5 MB maximum: 6000000 bytes > 5242880 bytes"}}"#,
+                "5 MB maximum",
+            ),
+            (
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"At least one of the image dimensions exceed max allowed size: 8000 pixels"}}"#,
+                "8000 pixels",
+            ),
+            (
+                r#"{"object":"error","message":"At most 1 image(s) may be provided in one request.","type":"BadRequestError","code":400}"#,
+                "At most 1 image(s)",
+            ),
+            (
+                r#"{"error":{"message":"bad input","code":"image_too_large"}}"#,
+                "bad input",
+            ),
+            (r#"{"error":{"code":"too_many_images"}}"#, "too_many_images"),
+        ];
+        for (body, shown) in bodies {
+            for status in [400_u16, 413, 422] {
+                let error = model_error_for_status(status, None, None, body);
+                assert!(
+                    matches!(&error, ModelError::ImageLimit { message } if message.contains(shown)),
+                    "status {status} body {body}: {error}"
+                );
+                assert!(!error.is_retryable());
+            }
+        }
+    }
+
+    #[test]
+    fn test_model_error_for_status_keeps_other_refusals_apart_from_picture_limits() {
+        let too_many = r#"{"error":{"message":"too many images per minute"}}"#;
+        for status in [429_u16, 503] {
+            assert!(matches!(
+                model_error_for_status(status, None, None, too_many),
+                ModelError::Transient { .. }
+            ));
+        }
+        for (status, body) in [
+            (400_u16, r#"{"error":{"message":"invalid image format"}}"#),
+            (
+                400,
+                r#"{"error":{"message":"model does not support images"}}"#,
+            ),
+            (413, "{}"),
+            (
+                413,
+                r#"{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#,
+            ),
+            // Ein Roh-Body kann einen Prompt wiedergeben.
+            (400, "echo: too many images"),
+            (
+                400,
+                r#"{"error":{"message":"bad request"},"input":"too many images"}"#,
+            ),
+            (404, too_many),
+        ] {
+            assert!(
+                matches!(
+                    model_error_for_status(status, None, None, body),
+                    ModelError::RequestFailed(_)
+                ),
+                "status {status} body {body}"
+            );
+        }
+        assert!(matches!(
+            model_error_for_status(
+                400,
+                None,
+                None,
+                r#"{"error":{"message":"prompt is too long: 215000 tokens > 200000 maximum"}}"#
+            ),
+            ModelError::ContextLength { .. }
+        ));
+    }
+
+    #[test]
+    fn test_is_image_limit_message_checks_every_at_most() {
+        assert!(is_image_limit_message("AT MOST 4 IMAGES"));
+        assert!(is_image_limit_message(
+            "at most 2 tools and at most 10images are allowed"
+        ));
+        assert!(!is_image_limit_message("at most images"));
+        assert!(!is_image_limit_message("at most 4 tools per image"));
+        assert!(!is_image_limit_message(""));
     }
 
     #[test]

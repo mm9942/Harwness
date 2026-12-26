@@ -906,6 +906,16 @@ pub enum ModelError {
         message: String,
     },
 
+    /// Der Provider hat den Request abgelehnt, weil er zu viele oder zu große
+    /// Bilder enthält. **Nicht** retryable. Wird nur aus einer eindeutig
+    /// erkannten Provider-Antwort gesetzt; es gilt allein das Limit des
+    /// Providers, ein eigenes festes Limit gibt es nicht.
+    #[msg("provider refused the pictures: {message}")]
+    ImageLimit {
+        /// Rohtext der Fehlermeldung des Providers.
+        message: String,
+    },
+
     /// Der Modell-Aufruf hat die konfigurierte Zeitgrenze überschritten.
     #[msg("model request timed out: {message}")]
     Timeout {
@@ -950,7 +960,7 @@ impl ModelError {
     /// erst durch Zeitablauf oder Eingriff des Betreibers. Alle übrigen
     /// Varianten (`RequestFailed`, `EmptyResponse`, `SerdeJson`,
     /// `ContextAssembly`, `Refusal`, `Truncated`, `Auth`, `ContextLength`,
-    /// `Cancelled`) sind ebenfalls nicht retryable.
+    /// `ImageLimit`, `Cancelled`) sind ebenfalls nicht retryable.
     ///
     /// `crate::turn_loop::transition_after_turn_failure` (privat) konsultiert
     /// diese Methode als kanonische Quelle für die Session-Zustandsentscheidung
@@ -1652,6 +1662,12 @@ mod tests {
                 false,
             ),
             (
+                ModelError::ImageLimit {
+                    message: "too many images".to_owned(),
+                },
+                false,
+            ),
+            (
                 ModelError::Timeout {
                     message: "deadline exceeded".to_owned(),
                 },
@@ -1710,6 +1726,13 @@ mod tests {
             }
             .to_string(),
             "provider quota exceeded: exhausted"
+        );
+        assert_eq!(
+            ModelError::ImageLimit {
+                message: "too many images".to_owned()
+            }
+            .to_string(),
+            "provider refused the pictures: too many images"
         );
     }
 }

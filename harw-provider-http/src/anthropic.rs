@@ -979,7 +979,8 @@ fn apply_anthropic_credential(
 /// [`crate::error::retry_after_hint`] für `retry-after-ms`/`Retry-After`/
 /// Body-Hinweis): 529 (overloaded) und 408/5xx → `Transient`, 401/403 →
 /// `Auth`, Kontextlängen-/Kontingent-Fehler → `ContextLength`/
-/// `QuotaExceeded`, übrige 4xx → `RequestFailed`. Einzige Abweichung: ein
+/// `QuotaExceeded`, zu viele oder zu große Bilder → `ImageLimit`, übrige 4xx →
+/// `RequestFailed`. Einzige Abweichung: ein
 /// kurzfristiges 429 wird wie bisher als [`ModelError::RateLimited`]
 /// gemeldet (ebenfalls retryable); ohne Wartehinweis gilt der Fallback von
 /// [`super::parse_retry_after`] (30 s).
