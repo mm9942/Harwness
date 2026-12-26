@@ -206,8 +206,9 @@ internal class PersonalUiaAccess(
         review: uniffi.harw_mobile_ffi.MobileRememberReview?,
     ): uniffi.harw_mobile_ffi.MobileRememberPage? {
         if (!matchesSelection(entry)) return null
+        val requestedThread = thread
         val reply = visit.rememberFacts(command, review)
-        if (matchesSelection(entry)) return reply
+        if (matchesSelection(entry) && thread == requestedThread) return reply
         reply.review?.close()
         return null
     }

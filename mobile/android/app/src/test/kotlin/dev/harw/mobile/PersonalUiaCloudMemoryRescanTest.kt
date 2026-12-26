@@ -93,13 +93,30 @@ class PersonalUiaCloudMemoryRescanTest {
         assertEquals("named-thread", first.thread)
         state.requestWaitingList(null)
         val newer = requireNotNull(state.waitingListRequest)
-        assertFalse(state.takeWaitingListRequest(first))
+        assertFalse(state.takeWaitingListRequest(first, "named-thread", true))
         assertSame(newer, state.waitingListRequest)
         assertNull(newer.thread)
-        assertTrue(state.takeWaitingListRequest(newer))
-        assertFalse(state.takeWaitingListRequest(newer))
+        assertTrue(state.takeWaitingListRequest(newer, null, true))
+        assertFalse(state.takeWaitingListRequest(newer, null, true))
         state.requestWaitingList("another-thread")
         state.clear()
         assertNull(state.waitingListRequest)
+    }
+
+    @Test
+    fun switchingAccountOrThreadOrLosingTheGrantDropsNavigationWithoutReplay() {
+        val original = PersonalUiaRememberState()
+        val other = PersonalUiaRememberState()
+        original.requestWaitingList("one")
+        val request = requireNotNull(original.waitingListRequest)
+        assertFalse(other.takeWaitingListRequest(request, "one", true))
+        assertFalse(original.takeWaitingListRequest(request, "two", true))
+        assertFalse(original.takeWaitingListRequest(request, "one", true))
+
+        original.requestWaitingList(null)
+        val denied = requireNotNull(original.waitingListRequest)
+        assertFalse(original.takeWaitingListRequest(denied, null, false))
+        assertNull(original.waitingListRequest)
+        assertFalse(original.takeWaitingListRequest(denied, null, true))
     }
 }

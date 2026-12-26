@@ -64,6 +64,7 @@ import uniffi.harw_mobile_ffi.MobileDeviceMemoryException
 import uniffi.harw_mobile_ffi.MobileDeviceMemorySpace
 import uniffi.harw_mobile_ffi.MobileLocalMemoryProfile
 import uniffi.harw_mobile_ffi.MobileMemoryLearning as Learning
+import uniffi.harw_mobile_ffi.MobilePersonalUiaFunction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 import uniffi.harw_mobile_ffi.MobileRememberCommand as RememberCommand
@@ -123,10 +124,11 @@ internal class PersonalUiaRememberState {
         private set
 
     fun requestWaitingList(thread: String?) { waitingListRequest = RememberWaitingListRequest(thread) }
-    fun takeWaitingListRequest(request: RememberWaitingListRequest): Boolean {
+    // Drop a stale navigation request even when this visit later regains the grant.
+    fun takeWaitingListRequest(request: RememberWaitingListRequest, thread: String?, permitted: Boolean): Boolean {
         if (waitingListRequest !== request) return false
         waitingListRequest = null
-        return true
+        return permitted && request.thread == thread
     }
 
     /** The newest sent message, if it was a `/remember`. In memory only. */
@@ -600,7 +602,9 @@ private fun rememberRememberSession(props: PersonalUiaSlotProps): RememberSessio
     val latest by rememberUpdatedState(props)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
-    val session = remember(access, entry.slot, entry.reference) { RememberSession(access, entry, jobs) { latest } }
+    val session = remember(access, entry.slot, entry.reference, access.thread) {
+        RememberSession(access, entry, jobs) { latest }
+    }
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
@@ -625,8 +629,9 @@ private fun PersonalUiaRemember(props: PersonalUiaSlotProps) {
     val waitingListRequest = state.waitingListRequest
     LaunchedEffect(session, waitingListRequest, props.access.thread) {
         if (waitingListRequest != null) {
-            if (state.takeWaitingListRequest(waitingListRequest) && props.current() && props.idle() &&
-                props.access.thread == waitingListRequest.thread) session.open(null)
+            val permitted = props.current() && props.idle() &&
+                MobilePersonalUiaFunction.REMEMBER in props.access.offeredFunctions()
+            if (state.takeWaitingListRequest(waitingListRequest, props.access.thread, permitted)) session.open(null)
         }
     }
     val wanted = state.wanted
