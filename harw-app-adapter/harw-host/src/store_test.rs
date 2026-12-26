@@ -9,7 +9,6 @@ use std::{cell::Cell, rc::Rc};
 struct Peer;
 struct Permit;
 struct Fixture {
-    key: harw_secrets::SecretId,
     claim: JobClaim,
     peer: Principal,
     a: Admission,
@@ -116,7 +115,6 @@ fn fenced_entrypoint() {
     let a = fixture_admission(claim.token.epoch);
     let peer = a.principal.clone();
     let mut host = Fixture {
-        key: harw_secrets::SecretId::new(),
         peer,
         a,
         claim,
@@ -158,6 +156,12 @@ fn fenced_entrypoint() {
         ),
         Ok(())
     );
+    drop(journal);
+    let journal = journal::Journal::open(private.path(), &wrapper).unwrap();
+    assert!(matches!(
+        journal.recover(&mut host, &store, &Peer, &Permit),
+        Ok(journal::Status::AckUnknown)
+    ));
     assert_eq!(
         journal.record(
             &mut host,
@@ -262,7 +266,7 @@ fn fixture_admission(epoch: u64) -> Admission {
 #[test]
 fn journal_fences_duplicates_and_ambiguous_delivery() {
     use crate::journal::{Failure, Journal, Status};
-    use harw_secrets::{CryptoPolicy, LocalHpkeDekWrapper, SecretId};
+    use harw_secrets::{CryptoPolicy, LocalHpkeDekWrapper};
     let wrapper = LocalHpkeDekWrapper::new(
         "tests/private-operation",
         1,
@@ -272,12 +276,12 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
-    let id = SecretId::new();
+    let id = "op-work-1-0000000000000001";
     let a = fixture_admission(1);
     let barrier = std::sync::Barrier::new(2);
     let reserve = || {
-        let j = Journal::open(path, &wrapper).unwrap();
         barrier.wait();
+        let j = Journal::open(path, &wrapper).unwrap();
         j.reserve(id, &a)
     };
     std::thread::scope(|scope| {
@@ -308,8 +312,8 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     );
     assert!(matches!(j.status(id, &a), Ok(Status::Reserved)));
     let settle = || {
-        let other = Journal::open(path, &wrapper).unwrap();
         barrier.wait();
+        let other = Journal::open(path, &wrapper).unwrap();
         other.settle(id, &a, &r, 1, || Ok(()))
     };
     std::thread::scope(|scope| {
@@ -331,7 +335,7 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     let mut other = a.clone();
     other.principal.installation += 1;
     assert!(matches!(j.status(id, &other), Err(Failure::Invalid)));
-    let unknown = SecretId::new();
+    let unknown = "op-work-1-0000000000000002";
     other.request.operation_id = 2;
     other.request.budget_reservation.operation_id = 2;
     j.reserve(unknown, &other).unwrap();
@@ -339,12 +343,4 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     assert_eq!(j.reserve(unknown, &other), Err(Failure::Occupied));
     assert!(matches!(j.status(unknown, &other), Ok(Status::AckUnknown)));
 }
-impl journal::IndexedRunner for Fixture {
-    fn operation_key(
-        &mut self,
-        _: &Admission,
-        _: &JobClaim,
-    ) -> Result<harw_secrets::SecretId, Error> {
-        Ok(self.key)
-    }
-}
+

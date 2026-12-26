@@ -3,7 +3,7 @@
 **Target:** `draft/presentation-app-adapters-runtime-config` → `dev` (draft only).  
 **Baseline:** `ed1c1b50b612fe62fea101429b3510fb17dbb168` (dev after #180).  
 **Last reviewed integration parent:** `707cf3a53a9cbbec5cff2400659b16d915a61c71`.  
-**Updated:** 2026-12-26 21:31 UTC.
+**Updated:** 2026-12-26 21:46 UTC.
 
 This is the shared source-of-truth for parallel contributions, including independently working contributors. Do not equate an isolated test with full integration or production acceptance.
 
@@ -42,3 +42,13 @@ This is the shared source-of-truth for parallel contributions, including indepen
 ## SDK host review source — 2026-12-26 21:31 UTC
 
 SDK branch commit `06bb1b4f64191df643f810953c6e4acef524d1e8` adds the no-tools projection-only authority profile and reducer, bounded value parser and encrypted operation reservation/receipt journal. Actual paths: `harw-app-adapter/harw-host/{Cargo.lock,Cargo.toml,README.md,src/{journal.rs,lib.rs,store_test.rs,value.rs}}`, `harw-core-bridge/src/agent_tool.rs`, `harw-macros/src/operation.rs`, `harw-macros/tests/compile_fail/08_unknown_authority_reducer.stderr`, `harw-registry-defaults/src/{authority.rs,profile.rs}`. All 12 paths are disjoint from the previous draft delta and the listed server claims. **Review source only; combined host/registry/macro build and tests pending.** Generic invocation of the host-only role/reducer is denied, and `translate` still returns Unsupported after preflight. There is no production job dispatch, provider execution, account-wide budget, authenticated stable operation index or app capability activation yet. The host nested lockfile changed substantially; dependency build/review remains open. Android preview ABI remains pinned to `2990f91f`/test revision `6be16f98`.
+
+## Serialized build and test policy — 2026-12-26 21:46 UTC
+
+One build, compiler or test invocation in total at any time per physical environment. Worktrees or separate target directories do not count as separate environments. Only the main agent may run a build/test, with an exclusive environment-level lease and nonblocking shared lock; no retries on contention, no tailing or live log polling. Separate completed output and exit receipt before releasing the slot. Use existing compatible build artifacts, toolchains and a bounded local sccache for compiler outputs, and mold only for supported Linux host linker configurations; preserve verified Android NDK toolchain compatibility. Avoid duplicate builds, unnecessary target copies, and broad cache cleanup. APK and shared dependency work receive priority slots; other contributors can continue isolated source review/edit tasks. Do not claim successful compilation, test or device verification from static source review.
+
+## SDK recovery follow-on — 2026-12-26 21:46 UTC
+
+Review pin `179a64dc1aed4e83a81a29446f77dd91fcd4a998` changes only `harw-app-adapter/harw-host/{Cargo.toml,README.md,src/{journal.rs,lib.rs,store_test.rs}}`: stable host work and logical operation row key, recovery with reauthorization and unresolved reservations reported as AckUnknown, optional bridge feature for isolated journal/schema tests. Source review passed; compilation and race tests remain open. No production translation, provider or replay permission; existing Android ABI unchanged. Full host descriptor checks remain necessary with default bridge enabled. Do not resume prior fixture-format rows without migration. No overlapping file changes from other workstreams.
+
+Other open contributors: [#184](https://github.com/mm9942/Harwness/pull/184) mobile/UIA/memory source review and [#185](https://github.com/mm9942/Harwness/pull/185) remaining #180/#182 source work remain separate drafts. Await the explicit shared co-operation branch and confirmed exact base/claims before changing integration target. No dev merge.

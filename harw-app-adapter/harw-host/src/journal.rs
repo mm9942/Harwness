@@ -1,4 +1,4 @@
-//! One immutable host-assigned secret ID per logical operation, including retries.
+//! Stable host work and operation IDs index the encrypted row across attempts.
 //! Storage only. A write is never a dispatch credential.
 use super::*;
 use harw_app_adapter::private_job::{Charge, Digest, PieceReceipt};
@@ -126,6 +126,7 @@ pub enum Status {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    key: String,
     binding: Binding,
     status: Status,
 }
@@ -152,64 +153,65 @@ impl<'a> Journal<'a> {
         )
         .map_err(|_| Failure::Uncertain)?;
         Ok(Row {
-            key: id.to_string(),
+            key: entry.key.clone(),
             sealed,
         })
     }
-    fn decode(&self, id: SecretId, a: &Admission, row: &Row) -> Result<Entry, Failure> {
-        if row.key != id.to_string() || row.sealed.id != id {
+    fn decode(&self, id: &str, a: &Admission, row: &Row) -> Result<Entry, Failure> {
+        if row.key != id {
             return Err(Failure::Invalid);
         }
         let bytes = envelope::open_v3(self.wrapper, &row.sealed).map_err(|_| Failure::Uncertain)?;
         let entry: Entry =
             serde_json::from_slice(bytes.expose_secret()).map_err(|_| Failure::Invalid)?;
-        if entry.binding != Binding::new(a)? {
+        if entry.key != id || entry.binding != Binding::new(a)? {
             return Err(Failure::Invalid);
         }
         Ok(entry)
     }
-    pub(super) fn reserve(&self, id: SecretId, a: &Admission) -> Result<(), Failure> {
+    pub(super) fn reserve(&self, id: &str, a: &Admission) -> Result<(), Failure> {
         let row = self.seal(
-            id,
+            SecretId::new(),
             &Entry {
+                key: id.to_owned(),
                 binding: Binding::new(a)?,
                 status: Status::Reserved,
             },
         )?;
         Ok(self.rows.create(&row)?)
     }
-    pub fn status(&self, id: SecretId, a: &Admission) -> Result<Status, Failure> {
+    pub(super) fn status(&self, id: &str, a: &Admission) -> Result<Status, Failure> {
         Ok(self
-            .decode(id, a, &self.rows.load(&id.to_string())?)?
+            .decode(id, a, &self.rows.load(id)?)?
             .status)
     }
     fn transition(
         &self,
-        id: SecretId,
+        id: &str,
         a: &Admission,
         next: Status,
         check: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.rows.update_locked_checked(
-            &id.to_string(),
+            id,
             |row| {
                 let mut entry = self.decode(id, a, row)?;
                 if entry.status != Status::Reserved {
                     return Err(Failure::Occupied);
                 }
                 entry.status = next;
-                *row = self.seal(id, &entry)?;
+                *row = self.seal(row.sealed.id, &entry)?;
                 Ok(())
             },
             check,
         )
     }
-    pub(super) fn unknown(&self, id: SecretId, a: &Admission) -> Result<(), Failure> {
+    pub(super) fn unknown(&self, id: &str, a: &Admission) -> Result<(), Failure> {
         self.transition(id, a, Status::AckUnknown, || Ok(()))
     }
     pub(super) fn settle(
         &self,
-        id: SecretId,
+        id: &str,
         a: &Admission,
         r: &PieceReceipt,
         micros: u64,
@@ -236,11 +238,10 @@ impl<'a> Journal<'a> {
         )
     }
 }
-/// Trusted persistent index. The same logical operation must retain its ID across
-/// attempts and restarts. A missing mapping fails closed. Never accept an IPC ID.
-pub trait IndexedRunner: RunnerAuthority {
-    fn operation_key(&mut self, admission: &Admission, claim: &JobClaim)
-    -> Result<SecretId, Error>;
+// The work ID must be opaque and the operation stable across attempts.
+// RecordStore validates the full component. No app or model supplies a path.
+fn operation_key(claim: &JobClaim, a: &Admission) -> String {
+    format!("op-{}-{:016x}", claim.job.id.as_str(), a.request.operation_id)
 }
 
 pub enum Mutation<'a> {
@@ -253,9 +254,27 @@ pub enum Mutation<'a> {
 }
 
 impl Journal<'_> {
+    /// Query an already-authorized operation. Recovery never returns dispatch
+    /// permission. A reservation may have reached the endpoint before a crash.
+    pub fn recover<A: RunnerAuthority>(
+        &self, host: &mut A, store: &harw_job_store::FsJobRecordStore,
+        caller: &A::Caller, grant: &A::Grant,
+    ) -> Result<Status, Error> {
+        let (a, claim) = preflight(host, store, caller, grant)?;
+        let status = self.status(&operation_key(&claim, &a), &a).map_err(|_| Error::Unknown)?;
+        let (current, live) = preflight(host, store, caller, grant)?;
+        if current != a || live.job.id != claim.job.id || live.scope != claim.scope || live.token != claim.token {
+            return Err(Error::Stale);
+        }
+        Ok(match status {
+            Status::Reserved => Status::AckUnknown,
+            other => other,
+        })
+    }
+
     /// Lock order: existing Harw job, then journal record. No scheduling or
     /// provider work inside this critical section. Authorizers must be local.
-    pub fn record<A: IndexedRunner>(
+    pub fn record<A: RunnerAuthority>(
         &self,
         host: &mut A,
         store: &harw_job_store::FsJobRecordStore,
@@ -264,7 +283,8 @@ impl Journal<'_> {
         mutation: Mutation<'_>,
     ) -> Result<(), Error> {
         let (a, claim) = preflight(host, store, caller, grant)?;
-        let id = host.operation_key(&a, &claim)?;
+        let key = operation_key(&claim, &a);
+        let id = key.as_str();
         let lock = store
             .records()
             .lock(claim.job.id.as_str())
@@ -283,10 +303,6 @@ impl Journal<'_> {
                     .authorize(caller, grant)
                     .map_err(|_| Failure::Invalid)?
                     != a
-                || host
-                    .operation_key(&a, &claim)
-                    .map_err(|_| Failure::Invalid)?
-                    != id
                 || host.now() >= a.request.deadline
                 || !current.admits_endpoint_attempt(
                     claim.job.attempts.checked_add(1).ok_or(Failure::Invalid)?,
@@ -312,3 +328,4 @@ impl Journal<'_> {
         })
     }
 }
+
