@@ -1,0 +1,171 @@
+{
+  "schema": "harw-local-score-v1",
+  "status": "source_only",
+  "permissions": {
+    "live_execution": false,
+    "external_egress": false,
+    "telemetry": false,
+    "uploads": false,
+    "download": false,
+    "training": false,
+    "paid_micro_usd": 0
+  },
+  "sources": {
+    "M5_NANO": {
+      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+      "license": "mistral-5-ecosystem-open-weight-license",
+      "role": "post_trained_preview",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "M5_FLASH": {
+      "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "revision": "5941d164b2d55751022d52304750b9878eafac29",
+      "license": "mistral-5-ecosystem-open-weight-license",
+      "role": "post_trained_preview",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "MINISTRAL_BASE": {
+      "repo": "mistralai/Ministral-3-3B-Base-2512",
+      "revision": "6f9c4b12a95b139af68670a6713616b757923735",
+      "license": "apache-2.0",
+      "role": "pretrained_base",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "QWEN_BASE": {
+      "repo": "Qwen/Qwen3-0.6B-Base",
+      "revision": "da87bfb608c14b7cf20ba1ce41287e8de496c0cd",
+      "license": "apache-2.0",
+      "role": "pretrained_base",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "QWEN_EMBED": {
+      "repo": "Qwen/Qwen3-Embedding-0.6B",
+      "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+      "license": "apache-2.0",
+      "role": "encoder",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "E5_SMALL": {
+      "repo": "intfloat/multilingual-e5-small",
+      "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "license": "mit",
+      "role": "encoder",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    },
+    "QWEN_RERANK": {
+      "repo": "Qwen/Qwen3-Reranker-0.6B",
+      "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+      "license": "apache-2.0",
+      "role": "reranker",
+      "weights": "safetensors_listed",
+      "verified_file_digest": null
+    }
+  },
+  "lens": {
+    "revision": "6b3f31c645a2a1b15dd1f1fe2124ce1a93d11f0c",
+    "fixture_blob": "c189403d9a97c0603b69dfbe7b45e8fe9ff0db69",
+    "metrics_blob": "6eae0e336e1455ce624a9a9918f7791c83d28c82",
+    "splits": [
+      "Development",
+      "Check"
+    ],
+    "synthetic": true,
+    "queries_per_split": 180,
+    "unanswerable_per_split": 45,
+    "partition_size": 40,
+    "shuffle": false,
+    "labels": "evaluator_only",
+    "languages": [
+      "English",
+      "German",
+      "Japanese"
+    ]
+  },
+  "pipeline": {
+    "encoders": [
+      {
+        "key": "E5_SMALL",
+        "widths": [
+          384
+        ],
+        "pool": "masked_mean",
+        "query_prefix": "query: ",
+        "document_prefix": "passage: "
+      },
+      {
+        "key": "QWEN_EMBED",
+        "widths": [
+          512,
+          1024
+        ],
+        "pool": "last_nonpadding",
+        "query_prefix": "Instruct: Retrieve the relevant passage for the given query.\nQuery:",
+        "document_prefix": ""
+      }
+    ],
+    "input_cap_tokens": 512,
+    "overlength": "reject",
+    "normalize": "L2_after_prefix_slice",
+    "score": "cosine",
+    "first_stage_k": 20,
+    "tie": "ascending_u16_id",
+    "rerank": [
+      null,
+      "QWEN_RERANK"
+    ],
+    "pair_cap_tokens": 8192,
+    "pair_template": "pinned HF Transformers example with yes/no logits",
+    "instruction": "Retrieve the relevant passage for the given query.",
+    "pair_score": "softmax_yes_over_no_and_yes",
+    "abstention_threshold": null,
+    "abstention_evaluation": "disabled_until_threshold_frozen_on_development",
+    "metrics": [
+      "recall@5",
+      "recall@10",
+      "recall@20",
+      "nDCG@10",
+      "MRR@10"
+    ],
+    "timing": "nearest_rank_p50_p95_warm_query_only_indexing_separate",
+    "hardware": null,
+    "engine": null,
+    "precision": null,
+    "actual_measurements": null
+  },
+  "future_synthetic_adapter_proposal": {
+    "enabled": false,
+    "selected_base": null,
+    "requires": [
+      "explicit owner grant per purpose",
+      "rights review",
+      "verified file digests",
+      "separate exclusive lease",
+      "verified resource envelope"
+    ],
+    "task": "synthetic intent to one of five family labels",
+    "allowed_source": "independently hand-authored synthetic training split only",
+    "forbidden_source": [
+      "Development",
+      "Check",
+      "telemetry",
+      "real Harwness records"
+    ],
+    "max_examples": 32,
+    "max_tokens_per_example": 128,
+    "max_epochs": 1,
+    "max_total_input_plus_target_tokens": 4096,
+    "adapter": "LoRA",
+    "rank": 4,
+    "remote_jobs": 0,
+    "paid_micro_usd": 0,
+    "device": null,
+    "execution_permit": null
+  }
+}

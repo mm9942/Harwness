@@ -1,0 +1,11 @@
+[package]
+name = "independent-model-consumer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+harw-model-contract = { path = ".." }
+
+[workspace]
