@@ -541,11 +541,69 @@ auf die Quelle gespeichert. Ihre offenen Vorschläge laufen beim Update ab.
 Für neue Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
 Erinnerungen bleiben beim Update erhalten.
 
-Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
+Bei der Schnellprüfung erhält das Modell bis zu 24 vorab ausgewählte Auszüge. Es
 kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem
 Server ohne nachweisbare Lernfreigabe bleiben außen vor. Prüfe in beiden
 Ansichten, dass weder Projekttexte noch ausgeschlossene Nachrichten oder
 Texte von der jeweils anderen Seite in den Vorschlägen auftauchen.
+
+## 20 Erweiterte Gedächtnisprüfung
+
+Für diese Prüfung brauchst du den Android-Folgestand zu #184. In der Cloud
+muss auch der ausgewählte Server die erweiterte Prüfung anbieten. Ein
+älterer Server mit Schnellprüfung soll diese weiterhin anbieten.
+
+1. Öffne bei der persönlichen UIA **Gedächtnis anreichern**. Wähle lokal
+   **Weitere Formulierungen prüfen** oder in der Cloud **Breitere
+   Chat-Prüfung**. Kontrolliere den Raum, das Modell und gegebenenfalls
+   den Server und die Anbieteradresse. Brich vor der Bestätigung ab. Dabei
+   darf keine Anfrage an das Modell gehen.
+2. Wähle lokal einen externen Anbieter. Zu Beginn ist kein Auszug markiert.
+   Markiere einige erfundene Aussagen, prüfe die Zahl der Anfragen und
+   wähle **Auswahl aufheben**. Der Sendeknopf muss wieder gesperrt sein.
+   Auf dem Gerät sind verfügbare Auszüge anfangs markiert. Du kannst sie
+   einzeln abwählen. In der Cloud entscheidet der Server nach deinen
+   Freigaben, welche Auszüge an das bestätigte Ziel gehen.
+3. Bestätige einen Durchlauf mit mehreren Abschnitten. Das Modell erhält
+   höchstens vier Anfragen mit jeweils bis zu 24 wörtlichen Auszügen und
+   insgesamt höchstens 8 KiB Eingabetext je Anfrage, einschließlich der
+   Anweisungen. Es kann nur aus diesen Auszügen auswählen. Prüfe bis zu
+   24 Vorschläge und speichere nur die gewünschten Einträge.
+4. Starte mit anderen Testdaten neu. Brich lokal während der Prüfung ab
+   oder wähle in der Cloud **Breitere Prüfung stoppen** und bestätige.
+   Bereits gesendete Auszüge lassen sich nicht zurückrufen. Wenn der
+   Server den Abbruch bestätigt, darf aus diesem Lauf kein Vorschlag
+   veröffentlicht werden. War das Speichern der Vorschläge schon fertig,
+   muss die App stattdessen das Ergebnis anzeigen.
+5. Prüfe in der Cloud die Restzeit. **Fortschritt abrufen** fragt
+   denselben Lauf erneut ab. Die Berechtigung im Dialog gilt nach jeder
+   Antwort für höchstens 90 Sekunden. Nach Ablauf oder Schließen des
+   Dialogs kann der Server weiterarbeiten. Er darf nach fünf Minuten
+   keine weiteren Modellanfragen oder Vorschläge für diesen Lauf mehr
+   freigeben. Öffne später **Vorschläge prüfen**, ohne neu zu starten.
+
+## 21 Prüfen auf einem schmalen Bildschirm
+
+Verwende 320 dp Breite und 150 % Schriftgröße. Drehe das Gerät danach ins
+Querformat und prüfe die wichtigsten Schritte auch dort.
+
+1. Öffne eine persönliche UIA und ihre gespeicherte Unterhaltung, auch
+   offline. Deine Beiträge stehen rechts. Öffne **Chat-Werkzeuge** und
+   prüfe, ob das aktive Projekt, das Modell und ausstehende Bestätigungen
+   beim Einklappen erkennbar bleiben.
+2. Halte in einem Arbeitschat eine Nachricht gedrückt. Die verfügbaren
+   Aktionen müssen sich auf genau diese Version der Nachricht beziehen.
+   Öffne im allgemeinen und im geteilten Assistenten das Plusmenü.
+   Prüfe auch formatierten Antworttext, Warteliste und Modellwahl.
+3. Filtere die DoD-Fragenliste. Prüfe vor dem Senden an ein externes Modell
+   die angezeigten Fragen. Bis zu acht offene Fragen dürfen mit Titel,
+   Bedeutung und Schweregrad erscheinen. Weitere Fragen müssen in der
+   Gesamtzahl erkennbar sein. Ändere die Liste vor der Bestätigung.
+   Der alte Auftrag darf anschließend nicht mehr starten.
+4. Blende die Gestenleiste in den Einstellungen aus. Öffne den
+   DoD-Dialog und einen Chat-Dialog. Zeige die Tastatur an und schließe
+   sie wieder. Bei Tastennavigation oder aktivierter Touch-Erkundung
+   müssen die Bedienelemente des Systems erreichbar bleiben.
 
 ## Ältere Prüfungen
 
