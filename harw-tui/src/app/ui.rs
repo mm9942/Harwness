@@ -318,7 +318,7 @@ pub(crate) struct ViewportRenderer {
     /// hartcodierten Werten arbeiten. `Cell` statt eines Feldes hinter `&mut`,
     /// weil `draw_viewport` nur `&ChatApp` erhält (Zeichnen soll den Zustand
     /// nicht mutieren müssen) — vor dem ersten Draw ist der Wert `0`.
-    pub(super) last_history_total_lines: Cell<u16>,
+    pub(super) last_history_total_lines: Cell<usize>,
     /// Letzte in `draw_viewport` gemessene sichtbare Zeilenzahl des
     /// History-Bereichs (`history_area.height`). Fallback vor dem ersten
     /// Draw ist `20`, passend zum früheren hartcodierten Platzhalterwert.

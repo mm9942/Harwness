@@ -73,9 +73,10 @@ impl ChatApp {
     /// History zurück (`0` vor dem ersten Draw).
     ///
     /// # Rückgabe
-    /// `u16` — Anzahl aller (gewrappten) History-Zeilen beim letzten Zeichnen.
+    /// `usize` — Gesamtzahl der umbrochenen Zeilen, auch über die
+    /// Koordinatengrenze eines einzelnen Terminalfensters hinaus.
     #[must_use]
-    pub(crate) fn last_history_total_lines(&self) -> u16 {
+    pub(crate) fn last_history_total_lines(&self) -> usize {
         self.viewport.last_history_total_lines.get()
     }
 
