@@ -499,6 +499,7 @@ struct HostInner {
     overview: std::sync::OnceLock<Arc<crate::overview::Overview>>,
     plan_status: std::sync::OnceLock<Arc<dyn plan_status::PlanStatusSource>>,
     device_access: std::sync::OnceLock<device_access::Installed>,
+    app_jobs: std::sync::OnceLock<Arc<dyn AppJobService>>,
     cloud_assistant: std::sync::OnceLock<Arc<crate::cloud_assistant::CloudAssistant>>,
     user_memberships: std::sync::OnceLock<Arc<dyn crate::membership::UserMembershipResolver>>,
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
@@ -634,6 +635,7 @@ impl SessionHost {
                 overview: std::sync::OnceLock::new(),
                 plan_status: std::sync::OnceLock::new(),
                 device_access: std::sync::OnceLock::new(),
+                app_jobs: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
                 user_memberships: std::sync::OnceLock::new(),
                 owner_process: std::sync::OnceLock::new(),
@@ -709,6 +711,15 @@ impl SessionHost {
         }
         authority.check_live()?;
         Ok(receipt)
+    }
+
+    /// Mount once on the paired listener only. No grant is implied by mounting.
+    ///
+    /// # Errors
+    /// Rejects replacing a live service.
+    pub fn install_app_jobs(&self, service: Arc<dyn AppJobService>) -> Result<(), HostError> {
+        self.inner.app_jobs.set(service)
+            .map_err(|_| HostError::Protocol("App jobs already configured".into()))
     }
 
     /// Install the separate Cloud Assistant for this server-side profile.
@@ -7954,6 +7965,23 @@ impl SessionPort for HostConnection {
         })
     }
 
+    fn app_adapter_job(
+        &self,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
+        Box::pin(async move {
+            let service = self.host.app_jobs.get().ok_or(HostError::Revoked)?;
+            let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
+            let reply = service.request(self, &member, request).await?;
+            if !self.identity_is_current()
+                || self.authenticated_membership().await?.as_ref() != Some(&member)
+            {
+                return Err(PortError::Revoked);
+            }
+            Ok(reply)
+        })
+    }
+
     fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
@@ -11268,4 +11296,15 @@ mod share_tests {
         }
         Ok(())
     }
+}
+
+/// Independently authorized application jobs. Implementations must validate
+/// the live application grant at the effect, not just the device membership.
+pub trait AppJobService: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        connection: &'a HostConnection,
+        member: &'a crate::membership::VerifiedUserMembership,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'a, harw_protocol::app_adapter::Reply>;
 }

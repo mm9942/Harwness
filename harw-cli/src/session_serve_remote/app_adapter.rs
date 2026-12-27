@@ -7,44 +7,9 @@ use harw_job_runtime::{
 use harw_job_store::{FsJobRecordStore, StoreError};
 use harw_session_host::{HostConnection, HostError, membership::VerifiedUserMembership};
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
+use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
 const KIND: &str = "app-adapter.private-translate.v1";
-
-/// The wire carries the prior server-issued job reference only.
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Request {
-    Submit { job: WorkId },
-    Status { job: WorkId },
-    Result { job: WorkId },
-}
-
-impl Request {
-    fn job(&self) -> &WorkId {
-        match self {
-            Self::Submit { job } | Self::Status { job } | Self::Result { job } => job,
-        }
-    }
-}
-
-/// No authority, lease, provider output or diagnostic is serialized here.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Reply {
-    Status { state: JobState, revision: u64 },
-    Result { receipt: SealedReceipt },
-}
-
-/// Commitment to an encrypted receipt, never a bearer URL.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SealedReceipt {
-    job: WorkId,
-    binding: [u8; 32],
-    epoch: u64,
-    digest: [u8; 32],
-}
 
 /// Produced only by the server's owner-approved Workbench index. The binding
 /// commits to the app installation and signing lineage, membership revision,
@@ -179,7 +144,16 @@ impl ApprovedJob {
         }
         let row = self.load(store)?;
         if !matches!(request, Request::Result { .. }) {
-            return Ok(Reply::Status { state: row.job.state, revision: row.revision });
+            let state = match row.job.state {
+                JobState::Pending => Status::Pending,
+                JobState::Ready => Status::Ready,
+                JobState::Running => Status::Running,
+                JobState::Completed => Status::Completed,
+                JobState::Blocked => Status::Blocked,
+                JobState::Failed => Status::Failed,
+                JobState::Cancelled => Status::Cancelled,
+            };
+            return Ok(Reply::Status { state, revision: row.revision });
         }
         if row.job.state != JobState::Completed || row.cancellation.is_some() || row.lease.is_some() {
             return Err(HostError::Revoked);
@@ -197,23 +171,29 @@ impl ApprovedJob {
     }
 }
 
-/// Resolve the connection again for every request, including result reads.
-pub(super) async fn dispatch(
-    connection: &HostConnection,
-    index: &impl GrantIndex,
-    store: &FsJobRecordStore,
-    request: Request,
-) -> Result<Reply, HostError> {
-    let member = connection.authenticated_membership().await?.ok_or(HostError::Revoked)?;
-    index.with_current(&member, &request, |approved| {
-        if member != approved.member || !connection.identity_is_current() {
-            return Err(HostError::Revoked);
-        }
-        let response = approved.handle(store, &request)?;
-        approved.check(Timestamp::now())?;
-        if !connection.identity_is_current() {
-            return Err(HostError::Revoked);
-        }
-        Ok(response)
-    })
+/// Installed only by a paired listener with an authoritative index.
+pub(super) struct Server<I> {
+    pub(super) index: I,
+    pub(super) store: FsJobRecordStore,
+}
+
+impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {
+    fn request<'a>(
+        &'a self,
+        connection: &'a HostConnection,
+        member: &'a VerifiedUserMembership,
+        request: Request,
+    ) -> harw_protocol::PortFuture<'a, Reply> {
+        Box::pin(async move {
+            let response = self.index.with_current(member, &request, |approved| {
+                if member != &approved.member || !connection.identity_is_current() {
+                    return Err(HostError::Revoked);
+                }
+                let response = approved.handle(&self.store, &request)?;
+                approved.check(Timestamp::now())?;
+                Ok(response)
+            })?;
+            Ok(response)
+        })
+    }
 }

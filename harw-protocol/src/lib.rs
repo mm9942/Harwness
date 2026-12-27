@@ -7,6 +7,7 @@
 
 pub mod agent_tools;
 pub mod agent_tree;
+pub mod app_adapter;
 pub mod approvals;
 pub mod channel;
 pub mod cloud_files;
