@@ -1,1 +1,332 @@
-Ly8hIEJvcnJvdyBhIHNpbmdsZSBhdXRob3JpemVkIHNuYXBzaG90LiBWYWxpZGF0ZSB0aGUgZW50aXJlIHZpc2libGUgZ3JhcGgKLy8hIGJlZm9yZSBlbWlzc2lvbi4gRmlsdGVyIG9ubHkgYWZ0ZXIgdmFsaWRhdGlvbiBhbmQgYWdncmVnYXRpb24uCnVzZSBzdGQ6OmNvbGxlY3Rpb25zOjp7QlRyZWVNYXAsIEJUcmVlU2V0fTsKCnVzZSBjcmF0ZTo6c2Vzc2lvbl9wcm9qZWN0aW9uOjpkaXNwbGF5YWJsZV9pZDsKCiNbZGVyaXZlKENsb25lLCBDb3B5LCBEZWJ1ZywgRXEsIFBhcnRpYWxFcSwgT3JkLCBQYXJ0aWFsT3JkKV0KcHViIGVudW0gU3RhdGUgewogICAgTmV4dCwKICAgIFdhaXRpbmcsCiAgICBFbGlnaWJsZSwKICAgIFNraXBQZW5kaW5nLAogICAgU2tpcHBlZCwKICAgIFJ1bm5pbmcsCiAgICBQYXVzZWQsCiAgICBEb25lLAogICAgQmxvY2tlZCwKICAgIEZhaWxlZCwKICAgIENhbmNlbGxlZCwKfQoKcHViIHN0cnVjdCBUYXNrPCdhPiB7CiAgICBwdWIgaWQ6IHU2NCwKICAgIHB1YiBsYWJlbDogJidhIHN0ciwKICAgIHB1YiBzdGF0ZTogU3RhdGUsCiAgICBwdWIgcm9sZTogJidhIHN0ciwKICAgIHB1YiBhdHRlbXB0OiBPcHRpb248dTY0PiwKICAgIHB1YiBkZXBlbmRzX29uOiAmJ2EgW3U2NF0sCn0KCiNbZGVyaXZlKENsb25lLCBDb3B5LCBEZWJ1ZywgRXEsIFBhcnRpYWxFcSldCnB1YiBlbnVtIEpvaW4gewogICAgQWxsLAogICAgQXRMZWFzdCh1MTYpLAp9CgovLy8gQWxyZWFkeSBvcmRlcmVkIHBoYXNlIGRlcGVuZGVuY2llcy4gTm8gdGFzayBJRHMgaW4gdGhpcyBuYW1lc3BhY2UuCiNbZGVyaXZlKENsb25lLCBDb3B5LCBEZWJ1ZywgRXEsIFBhcnRpYWxFcSldCnB1YiBzdHJ1Y3QgVG9wb2xvZ3k8J2E+IHsKICAgIHB1YiBhZnRlcjogJidhIFt1NjRdLAogICAgcHViIGpvaW46IEpvaW4sCiAgICBwdWIgcGFyZW50OiBPcHRpb248dTY0PiwKfQoKaW1wbCBUb3BvbG9neTwnXz4gewogICAgI1ttdXN0X3VzZV0KICAgIHB1YiBjb25zdCBmbiByb290KCkgLT4gU2VsZiB7CiAgICAgICAgU2VsZiB7IGFmdGVyOiAmW10sIGpvaW46IEpvaW46OkFsbCwgcGFyZW50OiBOb25lIH0KICAgIH0KfQoKcHViIHN0cnVjdCBQaGFzZTwnYT4gewogICAgcHViIHRvcG9sb2d5OiBUb3BvbG9neTwnYT4sCiAgICBwdWIgaWQ6IHU2NCwKICAgIHB1YiBsYWJlbDogJidhIHN0ciwKICAgIHB1YiBzdGF0ZTogU3RhdGUsCiAgICBwdWIgdGFza3M6ICYnYSBbVGFzazwnYT5dLAp9CgojW2Rlcml2ZShEZWZhdWx0KV0KcHViIHN0cnVjdCBGaWx0ZXI8J2E+IHsKICAgIHB1YiBzdGF0ZTogT3B0aW9uPFN0YXRlPiwKICAgIHB1YiByb2xlOiBPcHRpb248JidhIHN0cj4sCn0KCmltcGwgRmlsdGVyPCdfPiB7CiAgICBwdWIoc3VwZXIpIGZuIG1hdGNoZXMoJnNlbGYsIHRhc2s6ICZUYXNrPCdfPikgLT4gYm9vbCB7CiAgICAgICAgc2VsZi5zdGF0ZS5pc19ub25lX29yKHxzfCBzID09IHRhc2suc3RhdGUpICYmIHNlbGYucm9sZS5pc19ub25lX29yKHxyfCByID09IHRhc2sucm9sZSkKICAgIH0KfQoKI1tkZXJpdmUoRGVmYXVsdCldCnB1YiBzdHJ1Y3QgU3VtbWFyeSB7CiAgICBjb3VudHM6IEJUcmVlTWFwPFN0YXRlLCB1c2l6ZT4sCiAgICBjb21wbGV0ZTogYm9vbCwKfQoKaW1wbCBTdW1tYXJ5IHsKICAgICNbbXVzdF91c2VdCiAgICBwdWIgZm4gb2JzZXJ2ZWQoJnNlbGYsIHN0YXRlOiBTdGF0ZSkgLT4gdXNpemUgewogICAgICAgIHNlbGYuY291bnRzLmdldCgmc3RhdGUpLmNvcGllZCgpLnVud3JhcF9vcl9kZWZhdWx0KCkKICAgIH0KCiAgICAvLy8gRG9uZSBtZWFucyBzdWNjZXNzZnVsLiBGYWlsZWQsIGJsb2NrZWQgYW5kIGNhbmNlbGxlZCBzdGF5IHNlcGFyYXRlLgogICAgI1ttdXN0X3VzZV0KICAgIHB1YiBmbiBleGFjdF9wcm9ncmVzcygmc2VsZikgLT4gT3B0aW9uPCh1c2l6ZSwgdXNpemUpPiB7CiAgICAgICAgc2VsZi5jb21wbGV0ZS50aGVuKHx8IChzZWxmLm9ic2VydmVkKFN0YXRlOjpEb25lKSwgc2VsZi5jb3VudHMudmFsdWVzKCkuc3VtKCkpKQogICAgfQoKICAgIC8vLyBTdWNjZXNzZnVsIHBoYXNlcyBhbmQgdGhlIGZ1bGwgc2NvcGVkIGRlbm9taW5hdG9yIGJlZm9yZSBsb2NhbCBmaWx0ZXJzLgogICAgLy8vIEEgc2tpcHBlZCBwaGFzZSByZW1haW5zIGRpc3RpbmN0IGZyb20gYSBzdWNjZXNzZnVsIHBoYXNlLgogICAgcHViKHN1cGVyKSBmbiBwaGFzZXMocGhhc2VzOiAmW1BoYXNlPCdfPl0sIGNvbXBsZXRlOiBib29sKSAtPiBTZWxmIHsKICAgICAgICBsZXQgbXV0IHN1bW1hcnkgPSBTZWxmIHsgY29tcGxldGUsIC4uU2VsZjo6ZGVmYXVsdCgpIH07CiAgICAgICAgZm9yIHBoYXNlIGluIHBoYXNlcyB7CiAgICAgICAgICAgICpzdW1tYXJ5LmNvdW50cy5lbnRyeShwaGFzZS5zdGF0ZSkub3JfZGVmYXVsdCgpICs9IDE7CiAgICAgICAgfQogICAgICAgIHN1bW1hcnkKICAgIH0KCiAgICBmbiByZWNvcmQoJm11dCBzZWxmLCB0YXNrOiAmVGFzazwnXz4pIHsKICAgICAgICAqc2VsZi5jb3VudHMuZW50cnkodGFzay5zdGF0ZSkub3JfZGVmYXVsdCgpICs9IDE7CiAgICB9Cn0KCnB1YiBlbnVtIE5vZGU8J2E+IHsKICAgIEN5Y2xlKFN1bW1hcnkpLAogICAgUGhhc2UgewogICAgICAgIGlkOiB1NjQsIGxhYmVsOiAmJ2Egc3RyLCBzdGF0ZTogU3RhdGUsIHN1bW1hcnk6IFN1bW1hcnksCiAgICAgICAgdG9wb2xvZ3k6IFRvcG9sb2d5PCdhPiwKICAgICAgICBmaWx0ZXJlZF9hZnRlcjogVmVjPHU2ND4sCiAgICB9LAogICAgVGFzayB7IHBoYXNlOiB1NjQsIHRhc2s6ICYnYSBUYXNrPCdhPiwgZmlsdGVyZWRfYWZ0ZXI6IFZlYzx1NjQ+IH0sCiAgICBSb2xlIHsgcm9sZTogJidhIHN0ciwgc3VtbWFyeTogU3VtbWFyeSB9LAp9CgojW2Rlcml2ZShDbG9uZSwgQ29weSwgRGVidWcsIEVxLCBQYXJ0aWFsRXEpXQpwdWIgZW51bSBJbnZhbGlkIHsKICAgIExpbWl0LAogICAgTGFiZWwsCiAgICBEdXBsaWNhdGUsCiAgICBEZXBlbmRlbmN5LAogICAgTG9vcCwKfQoKLy8vIFZhbGlkYXRlIGEgZHJhZnQgb3IgYW4gYWxyZWFkeSBzY29wZWQgZ3JhcGguIE9taXR0ZWQgbm9kZXMgbXVzdCBuZXZlcgovLy8gbGVhdmUgZGFuZ2xpbmcgaWRlbnRpZmllcnMgaW4gdmlzaWJsZSBlZGdlcy4gTm8gcmVjdXJzaXZlIHRyYXZlcnNhbC4KcHViIGZuIHZhbGlkYXRlKHBoYXNlczogJltQaGFzZTwnXz5dKSAtPiBSZXN1bHQ8KCksIEludmFsaWQ+IHsKICAgIGlmIHBoYXNlcy5sZW4oKSA+IDY0IHsKICAgICAgICByZXR1cm4gRXJyKEludmFsaWQ6OkxpbWl0KTsKICAgIH0KICAgIGxldCBtdXQgaWRzID0gQlRyZWVTZXQ6Om5ldygpOwogICAgbGV0IG11dCBydW5zID0gQlRyZWVTZXQ6Om5ldygpOwogICAgbGV0IG11dCBwZW5kaW5nID0gQlRyZWVNYXA6Om5ldygpOwogICAgZm9yIHBoYXNlIGluIHBoYXNlcyB7CiAgICAgICAgbGV0IFRvcG9sb2d5IHsgYWZ0ZXIsIGpvaW4sIHBhcmVudCB9ID0gcGhhc2UudG9wb2xvZ3k7CiAgICAgICAgaWYgYWZ0ZXIubGVuKCkgPiA4IHsKICAgICAgICAgICAgcmV0dXJuIEVycihJbnZhbGlkOjpMaW1pdCk7CiAgICAgICAgfQogICAgICAgIGxldCB1bmlxdWU6IEJUcmVlU2V0PF8+ID0gYWZ0ZXIuaXRlcigpLmNvcGllZCgpLmNvbGxlY3QoKTsKICAgICAgICBpZiB1bmlxdWUubGVuKCkgIT0gYWZ0ZXIubGVuKCkgewogICAgICAgICAgICByZXR1cm4gRXJyKEludmFsaWQ6OkR1cGxpY2F0ZSk7CiAgICAgICAgfQogICAgICAgIGlmIHBoYXNlLmlkID09IDAgfHwgIXVuaXF1ZS5pc19zdWJzZXQoJmlkcykKICAgICAgICAgICAgfHwgcGFyZW50LmlzX3NvbWVfYW5kKHxwfCAhdW5pcXVlLmNvbnRhaW5zKCZwKSkKICAgICAgICAgICAgfHwgbWF0Y2hlcyEoam9pbiwgSm9pbjo6QXRMZWFzdChuKSBpZiBuID09IDAgfHwgdXNpemU6OmZyb20obikgPiBhZnRlci5sZW4oKSkKICAgICAgICB7CiAgICAgICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6RGVwZW5kZW5jeSk7CiAgICAgICAgfQogICAgICAgIGlmICFpZHMuaW5zZXJ0KHBoYXNlLmlkKSB7CiAgICAgICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6RHVwbGljYXRlKTsKICAgICAgICB9CiAgICAgICAgaWYgIWRpc3BsYXlhYmxlX2lkKHBoYXNlLmxhYmVsKSB7CiAgICAgICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6TGFiZWwpOwogICAgICAgIH0KICAgICAgICBmb3IgdGFzayBpbiBwaGFzZS50YXNrcyB7CiAgICAgICAgICAgIGlmIHBlbmRpbmcubGVuKCkgPj0gMjAwIHx8IHRhc2suZGVwZW5kc19vbi5sZW4oKSA+IDMyIHsKICAgICAgICAgICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6TGltaXQpOwogICAgICAgICAgICB9CiAgICAgICAgICAgIGlmICFkaXNwbGF5YWJsZV9pZCh0YXNrLmxhYmVsKSB8fCAhZGlzcGxheWFibGVfaWQodGFzay5yb2xlKSB7CiAgICAgICAgICAgICAgICByZXR1cm4gRXJyKEludmFsaWQ6OkxhYmVsKTsKICAgICAgICAgICAgfQogICAgICAgICAgICBsZXQgZGVwczogQlRyZWVTZXQ8Xz4gPSB0YXNrLmRlcGVuZHNfb24uaXRlcigpLmNvcGllZCgpLmNvbGxlY3QoKTsKICAgICAgICAgICAgaWYgZGVwcy5sZW4oKSAhPSB0YXNrLmRlcGVuZHNfb24ubGVuKCkKICAgICAgICAgICAgICAgIHx8IHBlbmRpbmcuaW5zZXJ0KHRhc2suaWQsIGRlcHMpLmlzX3NvbWUoKQogICAgICAgICAgICAgICAgfHwgdGFzay5hdHRlbXB0LmlzX3NvbWVfYW5kKHxpZHwgIXJ1bnMuaW5zZXJ0KGlkKSkKICAgICAgICAgICAgewogICAgICAgICAgICAgICAgcmV0dXJuIEVycihJbnZhbGlkOjpEdXBsaWNhdGUpOwogICAgICAgICAgICB9CiAgICAgICAgfQogICAgfQogICAgaWYgcGVuZGluZy52YWx1ZXMoKS5mbGF0dGVuKCkuYW55KHxpZHwgIXBlbmRpbmcuY29udGFpbnNfa2V5KGlkKSkgewogICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6RGVwZW5kZW5jeSk7CiAgICB9CiAgICB3aGlsZSAhcGVuZGluZy5pc19lbXB0eSgpIHsKICAgICAgICBsZXQgU29tZShpZCkgPSBwZW5kaW5nLml0ZXIoKS5maW5kX21hcCh8KCZrLCBkZXBzKXwgZGVwcy5pc19lbXB0eSgpLnRoZW5fc29tZShrKSkgZWxzZSB7CiAgICAgICAgICAgIHJldHVybiBFcnIoSW52YWxpZDo6TG9vcCk7CiAgICAgICAgfTsKICAgICAgICBwZW5kaW5nLnJlbW92ZSgmaWQpOwogICAgICAgIGZvciBkZXBzIGluIHBlbmRpbmcudmFsdWVzX211dCgpIHsKICAgICAgICAgICAgZGVwcy5yZW1vdmUoJmlkKTsKICAgICAgICB9CiAgICB9CiAgICBPaygoKSkKfQoKcHViIGZuIGNvbXBpbGU8J2E+KAogICAgcGhhc2VzOiAmJ2EgW1BoYXNlPCdhPl0sCiAgICBjb21wbGV0ZTogYm9vbCwKICAgIGZpbHRlcjogRmlsdGVyPCdfPiwKICAgIGVtaXQ6IGltcGwgRm5NdXQoTm9kZTwnYT4pLAopIC0+IFJlc3VsdDwoKSwgSW52YWxpZD4gewogICAgdmFsaWRhdGUocGhhc2VzKT87CiAgICBlbWl0X3ZhbGlkYXRlZChwaGFzZXMsIGNvbXBsZXRlLCBmaWx0ZXIsIGVtaXQpOwogICAgT2soKCkpCn0KCnB1YihzdXBlcikgZm4gZW1pdF92YWxpZGF0ZWQ8J2E+KAogICAgcGhhc2VzOiAmJ2EgW1BoYXNlPCdhPl0sCiAgICBjb21wbGV0ZTogYm9vbCwKICAgIGZpbHRlcjogRmlsdGVyPCdfPiwKICAgIG11dCBlbWl0OiBpbXBsIEZuTXV0KE5vZGU8J2E+KSwKKSB7CiAgICBsZXQgZW1wdHkgPSB8fCBTdW1tYXJ5IHsgY29tcGxldGUsIC4uU3VtbWFyeTo6ZGVmYXVsdCgpIH07CiAgICBsZXQgbXV0IGN5Y2xlID0gZW1wdHkoKTsKICAgIGxldCBtdXQgcm9sZXMgPSBCVHJlZU1hcDo6bmV3KCk7CiAgICBmb3IgdGFzayBpbiBwaGFzZXMuaXRlcigpLmZsYXRfbWFwKHxwaGFzZXwgcGhhc2UudGFza3MuaXRlcigpKSB7CiAgICAgICAgY3ljbGUucmVjb3JkKHRhc2spOwogICAgICAgIGxldCAoc3VtbWFyeSwgdmlzaWJsZSkgPSByb2xlcy5lbnRyeSh0YXNrLnJvbGUpLm9yX2luc2VydF93aXRoKHx8IChlbXB0eSgpLCBmYWxzZSkpOwogICAgICAgIHN1bW1hcnkucmVjb3JkKHRhc2spOwogICAgICAgICp2aXNpYmxlIHw9IGZpbHRlci5tYXRjaGVzKHRhc2spOwogICAgfQogICAgLy8gVGhlc2UgSURzIGhhdmUgcGFzc2VkIHRoZSBob3N0J3Mgc2NvcGUgY2hlY2suIEtlZXAgdGhlbSBkaXN0aW5jdAogICAgLy8gZnJvbSBleGNsdWRlZCBkYXRhLiBBIHBvcnQgZHJhd3Mgb25seSBlZGdlcyB3aXRoIGJvdGggZW5kcG9pbnRzLgogICAgbGV0IHZpc2libGVfdGFza3M6IEJUcmVlU2V0PF8+ID0gcGhhc2VzLml0ZXIoKS5mbGF0X21hcCh8cHwgcC50YXNrcy5pdGVyKCkpCiAgICAgICAgLmZpbHRlcih8dGFza3wgZmlsdGVyLm1hdGNoZXModGFzaykpLm1hcCh8dGFza3wgdGFzay5pZCkuY29sbGVjdCgpOwogICAgbGV0IHZpc2libGVfcGhhc2VzOiBCVHJlZVNldDxfPiA9IHBoYXNlcy5pdGVyKCkuZmlsdGVyKHxwfCB7CiAgICAgICAgKGZpbHRlci5yb2xlLmlzX25vbmUoKSAmJiBmaWx0ZXIuc3RhdGUuaXNfbm9uZV9vcih8c3wgcyA9PSBwLnN0YXRlKSkKICAgICAgICAgICAgfHwgcC50YXNrcy5pdGVyKCkuYW55KHx0fCB2aXNpYmxlX3Rhc2tzLmNvbnRhaW5zKCZ0LmlkKSkKICAgIH0pLm1hcCh8cHwgcC5pZCkuY29sbGVjdCgpOwogICAgZW1pdChOb2RlOjpDeWNsZShjeWNsZSkpOwogICAgZm9yIHBoYXNlIGluIHBoYXNlcyB7CiAgICAgICAgbGV0IG11dCBzdW1tYXJ5ID0gZW1wdHkoKTsKICAgICAgICBmb3IgdGFzayBpbiBwaGFzZS50YXNrcyB7CiAgICAgICAgICAgIHN1bW1hcnkucmVjb3JkKHRhc2spOwogICAgICAgIH0KICAgICAgICBpZiB2aXNpYmxlX3BoYXNlcy5jb250YWlucygmcGhhc2UuaWQpIHsKICAgICAgICAgICAgZW1pdChOb2RlOjpQaGFzZSB7IGlkOiBwaGFzZS5pZCwgbGFiZWw6IHBoYXNlLmxhYmVsLCBzdGF0ZTogcGhhc2Uuc3RhdGUsCiAgICAgICAgICAgICAgICBzdW1tYXJ5LCB0b3BvbG9neTogcGhhc2UudG9wb2xvZ3ksCiAgICAgICAgICAgICAgICBmaWx0ZXJlZF9hZnRlcjogcGhhc2UudG9wb2xvZ3kuYWZ0ZXIuaXRlcigpLmNvcGllZCgpCiAgICAgICAgICAgICAgICAgICAgLmZpbHRlcih8cHwgIXZpc2libGVfcGhhc2VzLmNvbnRhaW5zKHApKS5jb2xsZWN0KCksCiAgICAgICAgICAgIH0pOwogICAgICAgICAgICBmb3IgdGFzayBpbiBwaGFzZS50YXNrcy5pdGVyKCkuZmlsdGVyKHx0YXNrfCB2aXNpYmxlX3Rhc2tzLmNvbnRhaW5zKCZ0YXNrLmlkKSkgewogICAgICAgICAgICAgICAgZW1pdChOb2RlOjpUYXNrIHsgcGhhc2U6IHBoYXNlLmlkLCB0YXNrLAogICAgICAgICAgICAgICAgICAgIGZpbHRlcmVkX2FmdGVyOiB0YXNrLmRlcGVuZHNfb24uaXRlcigpLmNvcGllZCgpCiAgICAgICAgICAgICAgICAgICAgICAgIC5maWx0ZXIofGlkfCAhdmlzaWJsZV90YXNrcy5jb250YWlucyhpZCkpLmNvbGxlY3QoKSwKICAgICAgICAgICAgICAgIH0pOwogICAgICAgICAgICB9CiAgICAgICAgfQogICAgfQogICAgZm9yIChyb2xlLCAoc3VtbWFyeSwgdmlzaWJsZSkpIGluIHJvbGVzIHsKICAgICAgICBpZiB2aXNpYmxlIHsKICAgICAgICAgICAgZW1pdChOb2RlOjpSb2xlIHsgcm9sZSwgc3VtbWFyeSB9KTsKICAgICAgICB9CiAgICB9Cn0KCiNbY2ZnKHRlc3QpXQptb2QgdGVzdHMgewogICAgdXNlIHN1cGVyOjoqOwoKICAgIGZuIHRhc2soaWQ6IHU2NCwgc3RhdGU6IFN0YXRlLCBkZXBzOiAmW3U2NF0pIC0+IFRhc2s8J18+IHsKICAgICAgICBUYXNrIHsgaWQsIGxhYmVsOiAiQ2hlY2siLCBzdGF0ZSwgcm9sZTogInJlYWRlciIsIGF0dGVtcHQ6IFNvbWUoaWQpLCBkZXBlbmRzX29uOiBkZXBzIH0KICAgIH0KCiAgICBmbiBwaGFzZTwnYT4odGFza3M6ICYnYSBbVGFzazwnYT5dKSAtPiBQaGFzZTwnYT4gewogICAgICAgIFBoYXNlIHsgdG9wb2xvZ3k6IFRvcG9sb2d5Ojpyb290KCksIGlkOiA3LCBsYWJlbDogIlJldmlldyIsIHN0YXRlOiBTdGF0ZTo6UnVubmluZywgdGFza3MgfQogICAgfQoKICAgICNbdGVzdF0KICAgIGZuIGZpbHRlcl9wcmVzZXJ2ZXNfZWRnZXNfYW5kX2NvdW50c19zdWNjZXNzX29ubHkoKSB7CiAgICAgICAgbGV0IHRhc2tzID0gW3Rhc2soMSwgU3RhdGU6OkRvbmUsICZbXSksIHRhc2soMiwgU3RhdGU6OkZhaWxlZCwgJltdKSwKICAgICAgICAgICAgdGFzaygzLCBTdGF0ZTo6UnVubmluZywgJlsxXSldOwogICAgICAgIGxldCBtdXQgc2VlbiA9IFZlYzo6bmV3KCk7CiAgICAgICAgbGV0IGZpbHRlciA9IEZpbHRlciB7IHN0YXRlOiBTb21lKFN0YXRlOjpSdW5uaW5nKSwgcm9sZTogU29tZSgicmVhZGVyIikgfTsKICAgICAgICBsZXQgcmVzdWx0ID0gY29tcGlsZSgmW3BoYXNlKCZ0YXNrcyldLCB0cnVlLCBmaWx0ZXIsIHxub2RlfCBtYXRjaCBub2RlIHsKICAgICAgICAgICAgTm9kZTo6VGFzayB7IHRhc2ssIGZpbHRlcmVkX2FmdGVyLCAuLiB9ID0+IHsKICAgICAgICAgICAgICAgIGFzc2VydF9lcSEodGFzay5kZXBlbmRzX29uLCAmWzFdKTsKICAgICAgICAgICAgICAgIGFzc2VydF9lcSEoZmlsdGVyZWRfYWZ0ZXIsIFsxXSk7CiAgICAgICAgICAgICAgICBzZWVuLnB1c2godGFzay5pZCk7CiAgICAgICAgICAgIH0KICAgICAgICAgICAgTm9kZTo6Q3ljbGUocykgfCBOb2RlOjpQaGFzZSB7IHN1bW1hcnk6IHMsIC4uIH0gfCBOb2RlOjpSb2xlIHsgc3VtbWFyeTogcywgLi4gfSA9PiB7CiAgICAgICAgICAgICAgICBhc3NlcnRfZXEhKHMuZXhhY3RfcHJvZ3Jlc3MoKSwgU29tZSgoMSwgMykpKTsKICAgICAgICAgICAgICAgIHNlZW4ucHVzaCgwKTsKICAgICAgICAgICAgfQogICAgICAgIH0pOwogICAgICAgIGFzc2VydF9lcSEocmVzdWx0LCBPaygoKSkpOwogICAgICAgIGFzc2VydF9lcSEoc2VlbiwgWzAsIDAsIDMsIDBdKTsKICAgIH0KCiAgICAjW3Rlc3RdCiAgICBmbiBwYXJ0aWFsX21lbWJlcnNoaXBfaGlkZXNfcmF0aW8oKSB7CiAgICAgICAgbGV0IHRhc2tzID0gW3Rhc2soMSwgU3RhdGU6OkRvbmUsICZbXSldOwogICAgICAgIGxldCByZXN1bHQgPSBjb21waWxlKCZbcGhhc2UoJnRhc2tzKV0sIGZhbHNlLCBGaWx0ZXI6OmRlZmF1bHQoKSwgfG5vZGV8IHsKICAgICAgICAgICAgaWYgbGV0IE5vZGU6OkN5Y2xlKHMpID0gbm9kZSB7CiAgICAgICAgICAgICAgICBhc3NlcnRfZXEhKHMuZXhhY3RfcHJvZ3Jlc3MoKSwgTm9uZSk7CiAgICAgICAgICAgIH0KICAgICAgICB9KTsKICAgICAgICBhc3NlcnRfZXEhKHJlc3VsdCwgT2soKCkpKTsKICAgIH0KCiAgICAjW3Rlc3RdCiAgICBmbiBqb2luc19yZXF1aXJlX3ByaW9yX3BoYXNlc19ldmVuX3doZW5fdGFza19pZHNfbWF0Y2goKSB7CiAgICAgICAgbGV0IHRhc2tzID0gW3Rhc2soMiwgU3RhdGU6OlNraXBwZWQsICZbXSldOwogICAgICAgIGxldCBmaXJzdCA9IHBoYXNlKCZ0YXNrcyk7CiAgICAgICAgbGV0IHNlY29uZCA9IFBoYXNlIHsKICAgICAgICAgICAgaWQ6IDgsCiAgICAgICAgICAgIHRvcG9sb2d5OiBUb3BvbG9neSB7IGFmdGVyOiAmWzJdLCBqb2luOiBKb2luOjpBbGwsIHBhcmVudDogTm9uZSB9LAogICAgICAgICAgICAuLnBoYXNlKCZbXSkKICAgICAgICB9OwogICAgICAgIGFzc2VydF9lcSEodmFsaWRhdGUoJltmaXJzdCwgc2Vjb25kXSksIEVycihJbnZhbGlkOjpEZXBlbmRlbmN5KSk7CiAgICAgICAgbGV0IHNlY29uZCA9IFBoYXNlIHsKICAgICAgICAgICAgaWQ6IDgsCiAgICAgICAgICAgIHRvcG9sb2d5OiBUb3BvbG9neSB7IGFmdGVyOiAmWzddLCBqb2luOiBKb2luOjpBdExlYXN0KDIpLCBwYXJlbnQ6IE5vbmUgfSwKICAgICAgICAgICAgLi5waGFzZSgmW10pCiAgICAgICAgfTsKICAgICAgICBhc3NlcnRfZXEhKHZhbGlkYXRlKCZbcGhhc2UoJnRhc2tzKSwgc2Vjb25kXSksIEVycihJbnZhbGlkOjpEZXBlbmRlbmN5KSk7CiAgICAgICAgbGV0IHNlY29uZCA9IFBoYXNlIHsKICAgICAgICAgICAgaWQ6IDgsCiAgICAgICAgICAgIHRvcG9sb2d5OiBUb3BvbG9neSB7IGFmdGVyOiAmWzddLCBqb2luOiBKb2luOjpBdExlYXN0KDEpLCBwYXJlbnQ6IE5vbmUgfSwKICAgICAgICAgICAgLi5waGFzZSgmW10pCiAgICAgICAgfTsKICAgICAgICBsZXQgbXV0IHByb2dyZXNzID0gTm9uZTsKICAgICAgICBsZXQgcmVzdWx0ID0gY29tcGlsZSgmW3BoYXNlKCZ0YXNrcyksIHNlY29uZF0sIHRydWUsIEZpbHRlcjo6ZGVmYXVsdCgpLCB8cm93fCB7CiAgICAgICAgICAgIGlmIGxldCBOb2RlOjpDeWNsZShzKSA9IHJvdyB7CiAgICAgICAgICAgICAgICBwcm9ncmVzcyA9IHMuZXhhY3RfcHJvZ3Jlc3MoKTsKICAgICAgICAgICAgfQogICAgICAgIH0pOwogICAgICAgIGFzc2VydF9lcSEocmVzdWx0LCBPaygoKSkpOwogICAgICAgIGFzc2VydF9lcSEocHJvZ3Jlc3MsIFNvbWUoKDAsIDEpKSk7CiAgICB9CgogICAgI1t0ZXN0XQogICAgZm4gaW52YWxpZF9ncmFwaF9lbWl0c19ub3RoaW5nKCkgewogICAgICAgIGxldCBtdXQgZW1pdHRlZCA9IGZhbHNlOwogICAgICAgIGZvciAoZGVwcywgZXJyb3IpIGluIFsoJlsxXVsuLl0sIEludmFsaWQ6Okxvb3ApLCAoJlsyXVsuLl0sIEludmFsaWQ6OkRlcGVuZGVuY3kpXSB7CiAgICAgICAgICAgIGxldCB0YXNrcyA9IFt0YXNrKDEsIFN0YXRlOjpOZXh0LCBkZXBzKV07CiAgICAgICAgICAgIGFzc2VydF9lcSEoY29tcGlsZSgmW3BoYXNlKCZ0YXNrcyldLCB0cnVlLCBGaWx0ZXI6OmRlZmF1bHQoKSwgfF98IGVtaXR0ZWQgPSB0cnVlKSwKICAgICAgICAgICAgICAgIEVycihlcnJvcikpOwogICAgICAgIH0KICAgICAgICBhc3NlcnQhKCFlbWl0dGVkKTsKICAgIH0KfQo=
+//! Borrow a single authorized snapshot. Validate the entire visible graph
+//! before emission. Filter only after validation and aggregation.
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::session_projection::displayable_id;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum State {
+    Next,
+    Waiting,
+    Eligible,
+    SkipPending,
+    Skipped,
+    Running,
+    Paused,
+    Done,
+    Blocked,
+    Failed,
+    Cancelled,
+}
+
+pub struct Task<'a> {
+    pub id: u64,
+    pub label: &'a str,
+    pub state: State,
+    pub role: &'a str,
+    pub attempt: Option<u64>,
+    pub depends_on: &'a [u64],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Join {
+    All,
+    AtLeast(u16),
+}
+
+/// Already ordered phase dependencies. No task IDs in this namespace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Topology<'a> {
+    pub after: &'a [u64],
+    pub join: Join,
+    pub parent: Option<u64>,
+}
+
+impl Topology<'_> {
+    #[must_use]
+    pub const fn root() -> Self {
+        Self { after: &[], join: Join::All, parent: None }
+    }
+}
+
+pub struct Phase<'a> {
+    pub topology: Topology<'a>,
+    pub id: u64,
+    pub label: &'a str,
+    pub state: State,
+    pub tasks: &'a [Task<'a>],
+}
+
+#[derive(Default)]
+pub struct Filter<'a> {
+    pub state: Option<State>,
+    pub role: Option<&'a str>,
+}
+
+impl Filter<'_> {
+    pub(super) fn matches(&self, task: &Task<'_>) -> bool {
+        self.state.is_none_or(|s| s == task.state) && self.role.is_none_or(|r| r == task.role)
+    }
+}
+
+#[derive(Default)]
+pub struct Summary {
+    counts: BTreeMap<State, usize>,
+    complete: bool,
+}
+
+impl Summary {
+    #[must_use]
+    pub fn observed(&self, state: State) -> usize {
+        self.counts.get(&state).copied().unwrap_or_default()
+    }
+
+    /// Done means successful. Failed, blocked and cancelled stay separate.
+    #[must_use]
+    pub fn exact_progress(&self) -> Option<(usize, usize)> {
+        self.complete.then(|| (self.observed(State::Done), self.counts.values().sum()))
+    }
+
+    /// Successful phases and the full scoped denominator before local filters.
+    /// A skipped phase remains distinct from a successful phase.
+    pub(super) fn phases(phases: &[Phase<'_>], complete: bool) -> Self {
+        let mut summary = Self { complete, ..Self::default() };
+        for phase in phases {
+            *summary.counts.entry(phase.state).or_default() += 1;
+        }
+        summary
+    }
+
+    fn record(&mut self, task: &Task<'_>) {
+        *self.counts.entry(task.state).or_default() += 1;
+    }
+}
+
+pub enum Node<'a> {
+    Cycle(Summary),
+    Phase {
+        id: u64, label: &'a str, state: State, summary: Summary,
+        topology: Topology<'a>,
+        filtered_after: Vec<u64>,
+    },
+    Task { phase: u64, task: &'a Task<'a>, filtered_after: Vec<u64> },
+    Role { role: &'a str, summary: Summary },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Invalid {
+    Limit,
+    Label,
+    Duplicate,
+    Dependency,
+    Loop,
+}
+
+/// Validate a draft or an already scoped graph. Omitted nodes must never
+/// leave dangling identifiers in visible edges. No recursive traversal.
+pub fn validate(phases: &[Phase<'_>]) -> Result<(), Invalid> {
+    if phases.len() > 64 {
+        return Err(Invalid::Limit);
+    }
+    let mut ids = BTreeSet::new();
+    let mut runs = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    for phase in phases {
+        let Topology { after, join, parent } = phase.topology;
+        if after.len() > 8 {
+            return Err(Invalid::Limit);
+        }
+        let unique: BTreeSet<_> = after.iter().copied().collect();
+        if unique.len() != after.len() {
+            return Err(Invalid::Duplicate);
+        }
+        if phase.id == 0 || !unique.is_subset(&ids)
+            || parent.is_some_and(|p| !unique.contains(&p))
+            || matches!(join, Join::AtLeast(n) if n == 0 || usize::from(n) > after.len())
+        {
+            return Err(Invalid::Dependency);
+        }
+        if !ids.insert(phase.id) {
+            return Err(Invalid::Duplicate);
+        }
+        if !displayable_id(phase.label) {
+            return Err(Invalid::Label);
+        }
+        for task in phase.tasks {
+            if pending.len() >= 200 || task.depends_on.len() > 32 {
+                return Err(Invalid::Limit);
+            }
+            if !displayable_id(task.label) || !displayable_id(task.role) {
+                return Err(Invalid::Label);
+            }
+            let deps: BTreeSet<_> = task.depends_on.iter().copied().collect();
+            if deps.len() != task.depends_on.len()
+                || pending.insert(task.id, deps).is_some()
+                || task.attempt.is_some_and(|id| !runs.insert(id))
+            {
+                return Err(Invalid::Duplicate);
+            }
+        }
+    }
+    if pending.values().flatten().any(|id| !pending.contains_key(id)) {
+        return Err(Invalid::Dependency);
+    }
+    while !pending.is_empty() {
+        let Some(id) = pending.iter().find_map(|(&k, deps)| deps.is_empty().then_some(k)) else {
+            return Err(Invalid::Loop);
+        };
+        pending.remove(&id);
+        for deps in pending.values_mut() {
+            deps.remove(&id);
+        }
+    }
+    Ok(())
+}
+
+pub fn compile<'a>(
+    phases: &'a [Phase<'a>],
+    complete: bool,
+    filter: Filter<'_>,
+    emit: impl FnMut(Node<'a>),
+) -> Result<(), Invalid> {
+    validate(phases)?;
+    emit_validated(phases, complete, filter, emit);
+    Ok(())
+}
+
+pub(super) fn emit_validated<'a>(
+    phases: &'a [Phase<'a>],
+    complete: bool,
+    filter: Filter<'_>,
+    mut emit: impl FnMut(Node<'a>),
+) {
+    let empty = || Summary { complete, ..Summary::default() };
+    let mut cycle = empty();
+    let mut roles = BTreeMap::new();
+    for task in phases.iter().flat_map(|phase| phase.tasks.iter()) {
+        cycle.record(task);
+        let (summary, visible) = roles.entry(task.role).or_insert_with(|| (empty(), false));
+        summary.record(task);
+        *visible |= filter.matches(task);
+    }
+    // These IDs have passed the host's scope check. Keep them distinct
+    // from excluded data. A port draws only edges with both endpoints.
+    let visible_tasks: BTreeSet<_> = phases.iter().flat_map(|p| p.tasks.iter())
+        .filter(|task| filter.matches(task)).map(|task| task.id).collect();
+    let visible_phases: BTreeSet<_> = phases.iter().filter(|p| {
+        (filter.role.is_none() && filter.state.is_none_or(|s| s == p.state))
+            || p.tasks.iter().any(|t| visible_tasks.contains(&t.id))
+    }).map(|p| p.id).collect();
+    emit(Node::Cycle(cycle));
+    for phase in phases {
+        let mut summary = empty();
+        for task in phase.tasks {
+            summary.record(task);
+        }
+        if visible_phases.contains(&phase.id) {
+            emit(Node::Phase { id: phase.id, label: phase.label, state: phase.state,
+                summary, topology: phase.topology,
+                filtered_after: phase.topology.after.iter().copied()
+                    .filter(|p| !visible_phases.contains(p)).collect(),
+            });
+            for task in phase.tasks.iter().filter(|task| visible_tasks.contains(&task.id)) {
+                emit(Node::Task { phase: phase.id, task,
+                    filtered_after: task.depends_on.iter().copied()
+                        .filter(|id| !visible_tasks.contains(id)).collect(),
+                });
+            }
+        }
+    }
+    for (role, (summary, visible)) in roles {
+        if visible {
+            emit(Node::Role { role, summary });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: u64, state: State, deps: &[u64]) -> Task<'_> {
+        Task { id, label: "Check", state, role: "reader", attempt: Some(id), depends_on: deps }
+    }
+
+    fn phase<'a>(tasks: &'a [Task<'a>]) -> Phase<'a> {
+        Phase { topology: Topology::root(), id: 7, label: "Review", state: State::Running, tasks }
+    }
+
+    #[test]
+    fn filter_preserves_edges_and_counts_success_only() {
+        let tasks = [task(1, State::Done, &[]), task(2, State::Failed, &[]),
+            task(3, State::Running, &[1])];
+        let mut seen = Vec::new();
+        let filter = Filter { state: Some(State::Running), role: Some("reader") };
+        let result = compile(&[phase(&tasks)], true, filter, |node| match node {
+            Node::Task { task, filtered_after, .. } => {
+                assert_eq!(task.depends_on, &[1]);
+                assert_eq!(filtered_after, [1]);
+                seen.push(task.id);
+            }
+            Node::Cycle(s) | Node::Phase { summary: s, .. } | Node::Role { summary: s, .. } => {
+                assert_eq!(s.exact_progress(), Some((1, 3)));
+                seen.push(0);
+            }
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, [0, 0, 3, 0]);
+    }
+
+    #[test]
+    fn partial_membership_hides_ratio() {
+        let tasks = [task(1, State::Done, &[])];
+        let result = compile(&[phase(&tasks)], false, Filter::default(), |node| {
+            if let Node::Cycle(s) = node {
+                assert_eq!(s.exact_progress(), None);
+            }
+        });
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn joins_require_prior_phases_even_when_task_ids_match() {
+        let tasks = [task(2, State::Skipped, &[])];
+        let first = phase(&tasks);
+        let second = Phase {
+            id: 8,
+            topology: Topology { after: &[2], join: Join::All, parent: None },
+            ..phase(&[])
+        };
+        assert_eq!(validate(&[first, second]), Err(Invalid::Dependency));
+        let second = Phase {
+            id: 8,
+            topology: Topology { after: &[7], join: Join::AtLeast(2), parent: None },
+            ..phase(&[])
+        };
+        assert_eq!(validate(&[phase(&tasks), second]), Err(Invalid::Dependency));
+        let second = Phase {
+            id: 8,
+            topology: Topology { after: &[7], join: Join::AtLeast(1), parent: None },
+            ..phase(&[])
+        };
+        let mut progress = None;
+        let result = compile(&[phase(&tasks), second], true, Filter::default(), |row| {
+            if let Node::Cycle(s) = row {
+                progress = s.exact_progress();
+            }
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(progress, Some((0, 1)));
+    }
+
+    #[test]
+    fn invalid_graph_emits_nothing() {
+        let mut emitted = false;
+        for (deps, error) in [(&[1][..], Invalid::Loop), (&[2][..], Invalid::Dependency)] {
+            let tasks = [task(1, State::Next, deps)];
+            assert_eq!(compile(&[phase(&tasks)], true, Filter::default(), |_| emitted = true),
+                Err(error));
+        }
+        assert!(!emitted);
+    }
+}
