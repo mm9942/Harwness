@@ -1535,8 +1535,9 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
 
         val localOnlyHome = localOnlyHomeAvailable(firstRunDone, localState, cloudState)
+        val canShowCloudHome = CloudDirectoryCache.supported() && cloudDirectoryScope(state) != null
         val showSetup = settingsRoute == SettingsRoute.Connection || (
-            !localOnlyHome && sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
+            !localOnlyHome && !canShowCloudHome && sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
                 state.phase != ConnectionPhase.RECONNECTING && !(state.local && cloudState.sessionsLoaded)
             )
         // Ohne Cloud-Profil beginnt die Ansicht bei Lokal; die Zuordnung einer geoeffneten Session folgt ihrem Besitzer.

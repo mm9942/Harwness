@@ -82,10 +82,16 @@ internal fun SessionHomeScreen(
     projectLinks: HomeProjectLinks,
     modifier: Modifier = Modifier,
 ) {
-    val scope = remember(state.local, state.profile, state.deviceNodeId) { sessionHomeScope(state) }
+    val scope = sessionHomeScope(state)
     val generation = state.generation
+    val cache = rememberCloudDirectoryPresentation(state, connection)
+    val context = LocalContext.current
+    // A disconnected Cloud directory can display its encrypted last-good view;
+    // the actual Local backend must never be replaced by a cached Cloud record.
     if (scope == null || generation == null || !state.online) {
-        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val retained = cache.snapshot
+        if (!state.local && retained != null) CloudDirectoryPreview(retained, modifier)
+        else Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             DirectoryEmpty(
                 if (state.local) stringResource(R.string.unified_home_no_local)
                 else stringResource(R.string.unified_home_no_cloud),
@@ -93,7 +99,6 @@ internal fun SessionHomeScreen(
         }
         return
     }
-    val context = LocalContext.current
     val prefs = remember(context) { SessionHomePreferences(context) }
     var pins by remember(prefs, scope) { mutableStateOf(prefs.pins(scope)) }
     var grouping by remember(prefs, scope) { mutableStateOf(prefs.grouping(scope)) }
@@ -138,8 +143,27 @@ internal fun SessionHomeScreen(
         cursor = null
         error = null
         try {
+            val visit = cache.visit
+            val ticket = CloudDirectoryCache.ticket()
             val first = connection.sessionHomePage(scope, generation, null) ?: return@LaunchedEffect
             applyPage(first, replace = true, previousCursor = null)
+            // Persist only the verified first slice. No session IDs, native capabilities or cursor.
+            val captureRetention = CloudDirectoryCache.retention(context)
+            if (visit.scope != null && visit.currentLive(generation) && captureRetention > 0) {
+                val observed = CloudDirectoryCache.stamp(context)
+                val owner = visit.scope
+                if (observed != null) {
+                    val preview = CloudDirectorySlice(observed, first.nextCursor == null && !first.legacy,
+                        first.sessions.take(CloudDirectoryMaxRows).map { CloudDirectoryLabel.display(it.displayTitle(context.getString(R.string.cloud_view_untitled)), it.updatedAt) }, captureRetention)
+                    uiScope.launch {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            CloudDirectoryCache.capture(context, owner, ticket, CloudDirectorySection.Sessions, preview) {
+                                visit.currentLive(generation) && connection.canUseSessionHome(scope, generation)
+                            }
+                        }
+                    }
+                }
+            }
             // Resolve a few older pins without keeping unverified cached titles or scanning endlessly.
             val wanted = pins.mapTo(hashSetOf()) { it.sessionId }
             repeat(MaxInitialPinPages - 1) {
@@ -157,6 +181,32 @@ internal fun SessionHomeScreen(
         }
     }
 
+    // Project observation has its own freshness; a session page must never refresh it.
+    LaunchedEffect(cache.visit, generation, state.projectSummariesGeneration, state.projectSummariesObserved, state.projectSummariesCacheTicket, state.projectSummariesRetention, state.projectsLoaded, state.projects, state.projectsError) {
+        val visit = cache.visit
+        val owner = visit.scope ?: return@LaunchedEffect
+        val captureRetention = state.projectSummariesRetention
+        if (!state.projectsLoaded || state.projectSummariesGeneration != generation || state.projectsError != null ||
+            !visit.currentLive(generation) || captureRetention == 0) return@LaunchedEffect
+        val observed = state.projectSummariesObserved ?: return@LaunchedEffect
+        val ticket = state.projectSummariesCacheTicket ?: return@LaunchedEffect
+        val preview = CloudDirectorySlice(observed, state.projectSummariesComplete && state.projects.size <= CloudDirectoryMaxRows,
+            state.projects.take(CloudDirectoryMaxRows).map {
+                CloudDirectoryLabel.display(it.label, context.getString(R.string.cloud_view_project_count, it.sessionCount.toString()))
+            }, captureRetention)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            CloudDirectoryCache.capture(context, owner, ticket, CloudDirectorySection.Projects, preview) {
+                visit.currentLive(generation) && connection.canUseSessionHome(scope, generation)
+            }
+        }
+    }
+
+    if (rows.isEmpty() && state.projects.isEmpty() && (loading || error != null) && cache.snapshot != null) {
+        // Keep the last-good display usable during the first live request. Unlike a live tile,
+        // its rows cannot open a host session. The refresh button is the only requested action.
+        CloudDirectoryPreview(cache.snapshot, modifier, onRefresh = if (!loading) ({ revision++; connection.refreshProjects() }) else null)
+        return
+    }
     val byId = remember(rows) { rows.associateBy { it.sessionId } }
     val projection = remember(scope, rows, pins) {
         projectUnifiedSessionHome(

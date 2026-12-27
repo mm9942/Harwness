@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_view_cached_title">Letzter bekannter Cloud-Stand</string>
+    <string name="cloud_view_read_only">Offline · nur lesbar. Zum Öffnen oder Ändern erneut verbinden.</string>
+    <string name="cloud_view_observed">Stand: %1$s</string>
+    <string name="cloud_view_partial">Teilliste; weitere Einträge können vorhanden sein.</string>
+    <string name="cloud_view_empty">Keine Einträge in dieser Momentaufnahme.</string>
+    <string name="cloud_view_retention">Cloud-Ansicht aufbewahren</string>
+    <string name="cloud_view_retention_detail">Nur verschlüsselte Anzeige; lokale Chats und Dateien bleiben erhalten.</string>
+    <string name="cloud_view_requires_api">Dauerhafte Cloud-Ansichten benötigen Android 15 oder neuer.</string>
+    <string name="cloud_view_clear">Cloud-Ansicht löschen</string>
+    <string name="cloud_view_disabled">Aus</string>
+    <string name="cloud_view_minutes">%1$d Min.</string>
+    <string name="cloud_view_hour">1 Stunde</string>
+    <string name="cloud_view_hours">%1$d Stunden</string>
+    <string name="cloud_view_project_count">%1$s Sitzungen</string>
+    <string name="cloud_view_untitled">Unbenannte Sitzung</string>
+</resources>

@@ -247,6 +247,11 @@ internal data class WorkspaceState(
     val projects: List<MobileProject> = emptyList(),
     val projectsLoaded: Boolean = false,
     val projectSummariesGeneration: Long? = null,
+    /** Actual observation, not the time a previously loaded screen is composed. */
+    val projectSummariesObserved: CloudDirectoryStamp? = null,
+    val projectSummariesCacheTicket: Long? = null,
+    val projectSummariesRetention: Int = 0,
+    val projectSummariesComplete: Boolean = false,
     val existingProjectAssignment: Boolean = false,
     val projectsError: String? = null,
     val projectsLegacy: Boolean = false,
@@ -294,6 +299,10 @@ internal data class WorkspaceState(
         projects = emptyList(),
         projectsLoaded = false,
         projectSummariesGeneration = null,
+        projectSummariesObserved = null,
+        projectSummariesCacheTicket = null,
+        projectSummariesRetention = 0,
+        projectSummariesComplete = false,
         existingProjectAssignment = false,
         projectsError = null,
         projectsLegacy = false,
@@ -1231,6 +1240,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         clearSessionActions()
         stopRetainedCloudDial()
         unwatchNetwork()
+        // Profile replacement retires the single active Cloud display cache, not the local store.
+        if (!localBackend) withContext(Dispatchers.IO) { CloudDirectoryCache.clear(context) }
         listLoop?.cancelAndJoin()
         refreshJob?.cancelAndJoin()
         projectsJob?.cancelAndJoin()
@@ -2588,6 +2599,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val native = core ?: return
         if (projectsJob?.isActive == true) return
         projectsJob = scope.launch {
+            val snapshotTicket = if (localBackend) null else CloudDirectoryCache.ticket()
             try {
                 val (supported, page, canAssignExisting) = withContext(Dispatchers.IO) {
                     Triple(
@@ -2596,6 +2608,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                         native.existingProjectAssignmentSupported(),
                     )
                 }
+                val (observed, retention) = if (localBackend) null to 0 else withContext(Dispatchers.IO) {
+                    CloudDirectoryCache.stamp(context) to CloudDirectoryCache.retention(context)
+                }
                 if (generation == gate.generation) {
                     change {
                         it.copy(
@@ -2603,6 +2618,10 @@ internal class HarwConnection(private val context: Context, private val localBac
                             projects = page.projects,
                             projectsLoaded = true,
                             projectSummariesGeneration = generation,
+                            projectSummariesObserved = observed,
+                            projectSummariesCacheTicket = snapshotTicket,
+                            projectSummariesRetention = retention,
+                            projectSummariesComplete = page.nextCursor == null && !page.legacy,
                             existingProjectAssignment = canAssignExisting,
                             projectsError = null,
                             projectsLegacy = page.legacy,
@@ -5132,7 +5151,11 @@ internal class HarwConnection(private val context: Context, private val localBac
                 else R.string.connection_status_server_not_authorized,
             ))
         }
-        if (!localBackend) HostTools.changed()
+        if (!localBackend) {
+            // Rare, security-sensitive retirement: fence and destroy the display cache before returning.
+            CloudDirectoryCache.clear(context)
+            HostTools.changed()
+        }
     }
 
     private fun beginForgetSetup() {
@@ -5149,6 +5172,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         clearArchiveAccess()
         setupJob?.cancel()
         change { it.forgetSetup(statusText(R.string.connection_status_removing_setup)) }
+        if (!localBackend) CloudDirectoryCache.clear(context)
         purgeSetup()
     }
 

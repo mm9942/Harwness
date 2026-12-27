@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_view_cached_title">Last known Cloud directory</string>
+    <string name="cloud_view_read_only">Offline · read-only. Reconnect to open or change sessions.</string>
+    <string name="cloud_view_observed">Observed: %1$s</string>
+    <string name="cloud_view_partial">Partial list; additional records may exist.</string>
+    <string name="cloud_view_empty">No entries in this snapshot.</string>
+    <string name="cloud_view_retention">Cloud directory retention</string>
+    <string name="cloud_view_retention_detail">Encrypted display only; never removes local chats or files.</string>
+    <string name="cloud_view_requires_api">Persistent cloud views require Android 15 or newer.</string>
+    <string name="cloud_view_clear">Clear cached Cloud view</string>
+    <string name="cloud_view_disabled">Disabled</string>
+    <string name="cloud_view_minutes">%1$d min</string>
+    <string name="cloud_view_hour">1 hour</string>
+    <string name="cloud_view_hours">%1$d hours</string>
+    <string name="cloud_view_project_count">%1$s sessions</string>
+    <string name="cloud_view_untitled">Untitled session</string>
+</resources>
