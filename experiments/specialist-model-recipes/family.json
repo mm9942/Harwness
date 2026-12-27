@@ -1,0 +1,114 @@
+{
+  "version": "harwness.specialists/1.0.0",
+  "enabled": false,
+  "mode": "synthetic_local_only",
+  "authority": "harw_rust_turn_loop",
+  "core_revision": "f32362471f83fdb718dc2ca2ca93bc908c4c1b27",
+  "catalog_revision": "197a92e92d438bf6bf93b129bb964f4852686149",
+  "roles": [
+    "intent",
+    "tool_selection",
+    "argument_builder",
+    "observation",
+    "verification",
+    "continuation"
+  ],
+  "profiles": {
+    "micro": {
+      "repo": "HuggingFaceTB/SmolLM2-135M-Instruct",
+      "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+      "license": "apache-2.0",
+      "role": "phase_adapter",
+      "model_type": "llama",
+      "width": 576,
+      "layers": 30,
+      "heads": 9,
+      "kv": 3,
+      "vocab": 49152,
+      "context_config": 8192,
+      "parameters": 134515008
+    },
+    "student": {
+      "repo": "Qwen/Qwen3-1.7B",
+      "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "license": "apache-2.0",
+      "role": "joint_advisory",
+      "model_type": "qwen3",
+      "width": 2048,
+      "layers": 28,
+      "heads": 16,
+      "kv": 8,
+      "vocab": 151936,
+      "context_config": 40960
+    },
+    "control": {
+      "repo": "Qwen/Qwen3-4B",
+      "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+      "license": "apache-2.0",
+      "role": "baseline_only",
+      "model_type": "qwen3",
+      "width": 2560,
+      "layers": 36,
+      "heads": 32,
+      "kv": 8,
+      "vocab": 151936,
+      "context_config": 40960
+    },
+    "encoder": {
+      "repo": "intfloat/multilingual-e5-small",
+      "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "license": "mit",
+      "role": "optional_router_probe_only",
+      "width": 384,
+      "context_config": 512,
+      "owner": "E5_SMALL"
+    },
+    "preview": {
+      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+      "license": "other",
+      "license_name": "mistral-5-ecosystem-open-weight-license",
+      "role": "review_only",
+      "params_file": "params.json",
+      "width": 3072,
+      "layers": 72,
+      "heads": 16,
+      "kv": 1,
+      "vocab": 262144,
+      "context_config": 1048576,
+      "total_b": 95.2,
+      "active_b": 6.7,
+      "routed": 512,
+      "top_k": 10,
+      "shared": 1,
+      "precision": [
+        "fp8_e4m3",
+        "packed_mxfp4_routed"
+      ]
+    }
+  },
+  "recipe": {
+    "template": "canonical_json_completion_v1",
+    "max_tokens": 512,
+    "max_new": 96,
+    "seed": 2718,
+    "precision": "bf16",
+    "targets": [
+      "q_proj",
+      "v_proj"
+    ],
+    "rank": 8,
+    "alpha": 16,
+    "dropout": 0,
+    "lr": 0.0001,
+    "weight_decay": 0,
+    "epochs": 1,
+    "batch": 1,
+    "accumulate": 4,
+    "max_steps": 68,
+    "clip": 1,
+    "optimizer": "AdamW",
+    "teacher_vote": "two_distinct_approved_train_only_exact_matches",
+    "enable_remote": false
+  }
+}
