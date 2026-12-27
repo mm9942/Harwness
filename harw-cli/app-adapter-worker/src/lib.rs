@@ -10,13 +10,26 @@ pub mod execution;
 pub use harw_app_adapter::Error as ExecutionError;
 pub use harw_app_adapter_host::{Authority, Outcome};
 
-use harw_app_adapter::private_job::{Digest, Frontier, JobRef, Purpose, Role};
+use harw_app_adapter::private_job::{Digest, Frontier, JobRef, PieceRef, Purpose, Role};
 use harw_app_adapter_host::Admission;
 use harw_secrets::DekWrapper;
 use harw_translation_memory::{
     Decision, Error, Grant, Head, Hint, Link, Memory, Result, Review, Scope, SqliteCustody,
 };
+use harw_translation_memory::review::{Approval, Confirmed, Settlement};
 use rusqlite::Transaction;
+use zeroize::Zeroizing;
+
+/// One assertion from the owner's authenticated review journal. The frozen
+/// commitment must come from that assertion's own review, never from the
+/// live stage or a sibling assertion.
+pub struct ReviewedFact<'a> {
+    pub stage: &'a Stage<'a>,
+    pub approved_commitment: Digest,
+    pub slot_id: u64,
+    pub review: Review,
+    pub decision: Decision,
+}
 
 /// Live inputs from the authenticated worker, never deserialized from a request.
 pub struct Stage<'a> {
@@ -80,6 +93,7 @@ impl Stage<'_> {
         now: u64,
         frontier: Frontier,
         link: Option<&Link>,
+        original: impl FnOnce(PieceRef) -> Result<(PieceRef, Zeroizing<String>)>,
     ) -> Result<Option<Hint>> {
         if !self.grant.opted_in {
             return Ok(None);
@@ -90,35 +104,65 @@ impl Stage<'_> {
         }
         let mut custody = SqliteCustody::attach(tx, vault.partition, vault.scope.clone())?;
         let memory = Memory::new(&mut custody, vault.key, vault.scope.clone())?;
-        memory.lookup(
+        let hint = memory.lookup(
             &self.grant, vault.head, now, self.grant.target, self.grant.subject,
             self.grant.sense, frontier, link,
-        )
+        )?;
+        if let Some(found) = &hint {
+            let (current, run) = original(found.evidence)?;
+            found.verify_source(current, &run)?;
+        }
+        Ok(hint)
     }
 
-    /// Called only by the explicit owner-review path. Consume the transaction
-    /// so any failed source check, receipt write or CAS rolls back the change.
-    /// The owner callback revalidates the live assignment and advances the
-    /// independent journal head with its receipt in this same transaction.
-    pub fn confirm(
+    /// One settled piece, one owner transaction. The owner supplies the
+    /// approval manifest and independently opens the settled receipt and
+    /// current source. A failed receipt or head CAS rolls everything back.
+    pub fn confirm_reviewed(
         &self,
         mut tx: Transaction<'_>,
         vault: &Vault<'_>,
         now: u64,
-        review: Review,
-        decision: Decision,
-        original: &str,
+        approval: &Approval<'_>,
+        settled: &Settlement<'_>,
+        facts: Vec<ReviewedFact<'_>>,
         publish: impl FnOnce(&Transaction<'_>, &Admission, Head, Head) -> Result<()>,
     ) -> Result<Head> {
         tx.set_drop_behavior(rusqlite::DropBehavior::Rollback);
         self.check(now)?;
-        if self.scope != vault.scope || decision.expires_at > self.grant.expires_at {
+        if facts.is_empty() || facts.len() > 8 {
+            return Err(Error::Limit);
+        }
+        if self.scope != vault.scope || approval.job != self.job
+            || approval.request != &self.admission.request
+            || approval.grant_epoch != self.admission.grant_epoch
+            || approval.projection != self.admission.projection
+            || settled.claim_epoch != self.claim_epoch
+        {
             return Err(Error::Denied);
+        }
+        let mut entries = Vec::with_capacity(facts.len());
+        for fact in facts {
+            let stage = fact.stage;
+            stage.check(now)?;
+            if stage.admission != self.admission || stage.scope != self.scope
+                || stage.job != self.job || stage.claim_epoch != self.claim_epoch
+            {
+                return Err(Error::Denied);
+            }
+            entries.push(Confirmed {
+                grant: &stage.grant,
+                approved_commitment: fact.approved_commitment,
+                live_commitment: stage.review_commitment()?,
+                slot_id: fact.slot_id,
+                review: fact.review,
+                decision: fact.decision,
+            });
         }
         let next = {
             let mut custody = SqliteCustody::attach(&tx, vault.partition, vault.scope.clone())?;
             let mut memory = Memory::new(&mut custody, vault.key, vault.scope.clone())?;
-            memory.confirm(&self.grant, vault.head, now, review, decision, original)?
+            memory.confirm_reviewed(vault.head, now, approval, settled, entries)?
         };
         publish(&tx, self.admission, vault.head, next)?;
         tx.commit().map_err(|_| Error::Custody)?;

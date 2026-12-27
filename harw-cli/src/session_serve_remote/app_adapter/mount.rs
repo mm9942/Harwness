@@ -305,7 +305,7 @@ impl Issuer {
         };
         let name = format!("grant-{}", permit.job.as_str());
         let request = Request::Submit { job: permit.job.clone() };
-        let mut binding = None;
+        let mut registration = None;
         index.members.with_endpoint_members(std::slice::from_ref(member), &mut || {
             let records = index.records.records();
             let _lock = records.lock(&name).map_err(|_| PortError::Revoked)?;
@@ -323,12 +323,12 @@ impl Issuer {
             if previous.is_none() {
                 records.write_control(&name, &bytes).map_err(|_| PortError::Revoked)?;
             }
-            binding = Some(job.binding);
+            registration = Some((job.binding, previous.is_none()));
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
-        let binding = binding.ok_or(HostError::Revoked)?;
+        let (binding, first_issue) = registration.ok_or(HostError::Revoked)?;
         Ok(IssuedRegistration {
-            binding, job: permit.job, session: permit.session, generation: permit.generation,
+            binding, first_issue, job: permit.job, session: permit.session, generation: permit.generation,
             expires: permit.expires, partition: permit.partition, signer: permit.signer,
             installation_key: permit.installation_key, device: permit.device,
             tenant: permit.tenant, profile: permit.profile, gateway: permit.gateway,
@@ -344,6 +344,8 @@ impl Issuer {
 /// Local handoff to the authenticated enrollment owner. No serialization of
 /// the permit, approval, key wrapper, session content or owner allocation.
 struct IssuedRegistration {
+    // A retry following a lost response must restore, never initialize new custody.
+    first_issue: bool,
     binding: [u8; 32],
     job: WorkId,
     session: SessionId,
