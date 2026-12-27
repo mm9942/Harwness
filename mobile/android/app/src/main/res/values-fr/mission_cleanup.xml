@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mission_history_count">Tâches terminées (%1$d)</string>
+    <string name="mission_hide_completed">Masquer les tâches terminées affichées</string>
+    <string name="mission_restore_hidden">Restaurer les tâches masquées (%1$d)</string>
+    <string name="mission_no_active_jobs">Aucune tâche active</string>
+    <string name="mission_snapshot_refresh_failed">Dernière liste connue · actualisation impossible</string>
+    <string name="mission_show_details">Afficher les détails</string>
+    <string name="mission_hide_details">Masquer les détails</string>
+</resources>
