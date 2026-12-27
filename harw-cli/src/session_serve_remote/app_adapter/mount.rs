@@ -322,12 +322,13 @@ impl Issuer {
         &self,
         member: &VerifiedUserMembership,
         binding: [u8; 32],
-        claim: &JobClaim,
+        admitted: &mut worker::ManagedClaim,
         stage: &Stage<'_>,
         owner: &mut A,
         caller: &A::Caller,
         grant: &A::Grant,
     ) -> Result<Outcome, ExecutionError> {
+        let claim = admitted.begin(binding)?;
         let request = Request::Submit { job: claim.job.id.clone() };
         let commitment = stage.review_commitment().map_err(|_| ExecutionError::Denied)?;
         let live = || self.0.with_current(member, &request, |job| {
@@ -350,11 +351,15 @@ impl Issuer {
         &self,
         member: &VerifiedUserMembership,
         stage: &Stage<'_>,
+        admitted: &worker::ManagedClaim,
         output: harw_app_adapter_worker::delivery::Delivery<'_>,
         key: &dyn harw_secrets::DekWrapper,
         now: u64,
         owner_current: impl FnOnce() -> bool,
     ) -> Result<(), HostError> {
+        if !admitted.matches(output.binding, output.claim) {
+            return Err(HostError::Revoked);
+        }
         let request = Request::Result { job: output.claim.job.id.clone() };
         self.0.with_current(member, &request, |job| {
             if job.binding != output.binding || job.recipient != output.recipient
@@ -375,9 +380,8 @@ impl Issuer {
 }
 
 impl Issuer {
-    /// Managed runner entry only. The caller already holds its lane permit.
-    /// Compare the reviewed revision inside the existing job record lock so
-    /// a pause/resume or cancellation cannot race an older dispatch decision.
+    /// One already selected job from the trusted owner. The serve worker
+    /// reserves its profile lane outside all membership and grant locks.
     pub(crate) fn claim_ready(
         &self,
         member: &VerifiedUserMembership,
@@ -385,35 +389,20 @@ impl Issuer {
         binding: [u8; 32],
         revision: u64,
         runner: &harw_job_runtime::RunnerId,
-    ) -> Result<JobClaim, HostError> {
+        reserve: impl FnOnce(&StoredJob, &str) -> std::io::Result<Option<
+            harw_job_runtime::lanes::profile::ProfileAdmission,
+        >>,
+    ) -> Result<Option<worker::ManagedClaim>, HostError> {
         let request = Request::Submit { job: job.clone() };
-        self.0.with_current(member, &request, |approved| {
-            let before = approved.load(&self.0.records)?;
-            if approved.binding != binding || before.revision != revision
-                || before.job.state != JobState::Ready || before.lease.is_some()
-                || before.completion.is_some() || before.cancellation.is_some()
-                || before.lease_epoch != 0
-            {
-                return Err(HostError::Revoked);
-            }
-            struct Refused;
-            impl From<StoreError> for Refused {
-                fn from(_: StoreError) -> Self { Self }
-            }
-            self.0.records.records().update_locked_checked(
-                job.as_str(),
-                |row| {
-                    let now = Timestamp::now();
-                    let ttl = now.duration_until(approved.expires).min(SignedDuration::from_secs(30));
-                    if row != &before || ttl <= SignedDuration::ZERO || row.not_before > now {
-                        return Err(Refused);
-                    }
-                    Ok(harw_job_store::mechanics::claim(
-                        row, runner.as_str(), ttl, now, WorkId::new().as_str().to_owned(),
-                    )?)
-                },
-                || approved.check(Timestamp::now()).map_err(|_| Refused),
-            ).map_err(|_| HostError::Revoked)
-        })
+        let before = self.0.with_current(member, &request, |approved| {
+            worker::ready(&self.0.records, approved, binding, revision)
+        })?;
+        let Some(seat) = reserve(&before, runner.as_str()).map_err(|_| unavailable())? else {
+            return Ok(None);
+        };
+        let claim = self.0.with_current(member, &request, |approved| {
+            worker::activate(&self.0.records, approved, &before, runner, seat)
+        })?;
+        Ok(Some(claim))
     }
 }

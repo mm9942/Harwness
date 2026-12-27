@@ -10,6 +10,7 @@ use jiff::{SignedDuration, Timestamp};
 use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
 pub(crate) mod mount;
+pub(crate) mod worker;
 pub(super) use mount::mount;
 
 const KIND: &str = "app-adapter.private-translate.v1";

@@ -4,7 +4,7 @@ use harw_types::{ApprovalActor, DeviceId, NodeId, TenantId, WorkspaceId};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn approved() -> ApprovedJob {
+pub(super) fn approved() -> ApprovedJob {
     let tenant = TenantId::from_str("tenant");
     let member = VerifiedUserMembership {
         user_id: "owner".into(),
