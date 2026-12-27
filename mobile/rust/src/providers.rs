@@ -5,6 +5,9 @@
 //! slot bound to the route, API and endpoint. Older route-ID slots remain
 //! readable until the user replaces the key.
 
+mod app_models;
+pub use app_models::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider};
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -2087,6 +2090,37 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    #[test]
+    fn application_model_choices_use_existing_provider_store_and_survive_reopen() -> TestResult {
+        let (dir, keys, store) = store()?;
+        for (id, url) in [
+            ("first", "https://first.example.invalid/v1"),
+            ("second", "https://second.example.invalid/v1"),
+        ] {
+            store.import_route(route(id, ProviderKind::OpenAiCompatible, url, "shared"), Vec::new())?;
+            store.set_route_models(id.into(), vec!["shared".into(), "org/model".into()])?;
+        }
+        let catalog = store.app_model_catalog()?;
+        for provider in ["first", "second"] {
+            assert!(catalog.iter().any(|entry| entry.provider == provider
+                && entry.models.contains(&"org/model".to_owned())));
+        }
+        let first = AppModelChoice::Exact {provider:"first".into(),model:"shared".into()};
+        let second = AppModelChoice::Exact {provider:"second".into(),model:"shared".into()};
+        store.set_app_model_assignment(AppFunction::Chat, first.clone())?;
+        store.set_app_model_assignment(AppFunction::Translation, second.clone())?;
+        let reopened = ProviderStore::new(dir.path().to_str().ok_or("profile path")?.to_owned(),keys)?;
+        assert_eq!(reopened.app_model_assignment(AppFunction::Chat)?.selection,first);
+        assert_eq!(reopened.app_model_assignment(AppFunction::Translation)?.selection,second);
+        reopened.delete_route("second".into())?;
+        let missing = reopened.app_model_assignment(AppFunction::Translation)?;
+        assert!(missing.unavailable);
+        assert_eq!(missing.selection,second);
+        assert!(missing.provider.is_none());
+        assert_eq!(reopened.app_model_assignment(AppFunction::Chat)?.provider.as_deref(),Some("first"));
+        Ok(())
     }
 
     /// One route `mine`; each model file gets `declared` appended.

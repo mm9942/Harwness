@@ -434,7 +434,8 @@ pub use overview::{
     OverviewJob, OverviewJobDetail, OverviewJobEvent, OverviewJobs, OverviewSelectedAgent,
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
-pub use providers::{MobileImageInput, ProviderStore, activate_local_model, active_local_model};
+pub use providers::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider,
+    MobileImageInput, ProviderStore, activate_local_model, active_local_model};
 pub use qr::{
     MobileQrError, ScannedEnrollment, ScannedProfile, decode_enrollment_code, decode_pairing_text,
     device_key_code, scan_enrollment_frame, scan_pairing_frame, scan_server_profile_frame,
