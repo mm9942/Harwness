@@ -3047,6 +3047,7 @@ dependencies = [
  "harw-types",
  "jiff 0.2.37",
  "rusqlite",
+ "secrecy 0.8.0",
  "serde",
  "serde_json",
  "tempfile",

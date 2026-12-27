@@ -1,7 +1,10 @@
 //! Trusted serve-worker entry for one already activated profile lane.
 //! Keep provider custody in the native owner. Never call a second dispatcher.
 use super::*;
-use harw_app_adapter_worker::execution::settlement::{Commit, Readback};
+use harw_app_adapter_worker::execution::{
+    owner::{Domain, Head, Reopened},
+    settlement::Commit,
+};
 
 #[must_use]
 pub(in crate::session_serve_remote) enum Completion {
@@ -27,11 +30,11 @@ impl Issuer {
         caller: &A::Caller,
         grant: &A::Grant,
         key: &dyn harw_secrets::DekWrapper,
-        open: impl FnOnce(&mut A, &JobClaim, &Commit) -> Result<(Readback, F), ExecutionError>,
+        open: impl FnOnce(&mut A, &JobClaim, &Commit) -> Result<(Reopened, F), ExecutionError>,
     ) -> Completion
     where
         A: Authority,
-        F: FnOnce() -> bool,
+        F: FnOnce(Domain, Head) -> bool,
     {
         let Ok(claim) = admitted.begin(binding) else {
             // Another caller may already be inside the provider fence.
@@ -73,10 +76,13 @@ impl Issuer {
         let Ok((row, current)) = open(owner, claim, &committed) else {
             return Completion::Reconcile;
         };
-        let published = committed.deliver(stage, claim, binding, recipient, row, |output| {
-            self.publish_settled(member, stage, admitted, output, key, owner.now(), current)
-                .map_err(|_| ExecutionError::Unknown)
-        });
+        let published = row.deliver(
+            *committed, stage, claim, binding, recipient, |output, domain, checkpoint| {
+                self.publish_settled(member, stage, admitted, output, key, owner.now(), || {
+                    current(domain, checkpoint)
+                }).map_err(|_| ExecutionError::Unknown)
+            },
+        );
         match published {
             Ok(()) => Completion::Delivered,
             Err(_) => Completion::Reconcile,
