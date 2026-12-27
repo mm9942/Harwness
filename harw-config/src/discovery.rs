@@ -38,9 +38,11 @@ use std::sync::{Mutex, PoisonError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDiagnostic {
     /// Wo die Referenz gefunden wurde, z. B. `"default_model"`,
-    /// `"uia_provider"`, `"provider 'x' models"` oder `"agent 'y' models"`.
+    /// `"uia_provider"`, `"provider 'x' models"`, `"agent 'y' models"` oder
+    /// `"model-prefs preset 'z'"`.
     pub site: String,
-    /// Die Art der referenzierten Sache: `"model"` oder `"provider"`.
+    /// Die Art der referenzierten Sache: `"model"`, `"provider"` oder
+    /// `"role key"` (unbekannter Schlüssel einer Zusammenstellung).
     pub kind: String,
     /// Die hängende Referenz selbst (nie geheim — Katalog-Bezeichner).
     pub reference: String,
@@ -102,8 +104,15 @@ pub struct ResolvedConfig {
     /// Alle gelesenen Modelle nach Anbieter und ID (siehe
     /// [`crate::model_index`]).
     pub model_index: BTreeMap<ModelRef, ModelEntry>,
+    /// Alle gelesenen Dateien je Paar aus Anbieter und ID, in Lesereihenfolge:
+    /// Home vor Profil, innerhalb einer Ebene nach Dateiname. Die letzte ist
+    /// die wirksame und gleich [`ModelEntry::file`], die übrigen sind von ihr
+    /// verdeckt. Wer das Modell entfernt, muss alle berücksichtigen, sonst
+    /// kommt es aus einer verdeckten Datei zurück.
+    pub model_files: BTreeMap<ModelRef, Vec<PathBuf>>,
     /// Eigene Festlegungen aus `model-prefs.toml` von Home und aktivem Profil,
-    /// das Profil überlagert Home. Ohne Datei die Vorgabe.
+    /// das Profil überlagert Home. Ohne Datei die Vorgabe. Abgelehnte
+    /// Zusammenstellungen stehen in [`ModelPrefs::refused_presets`].
     pub model_prefs: ModelPrefs,
     /// Vorhandene, aber nicht lesbare `model-prefs.toml`. Ihr Inhalt gilt
     /// nicht. Wer schreibt, muss einen hier genannten Pfad ablehnen.
@@ -272,7 +281,9 @@ impl ResolvedConfig {
     /// # Returns
     /// Eine [`ConfigDiagnostic`] je hängender Referenz, in deterministischer
     /// Reihenfolge (sortierte Katalog-Schlüssel). Die `models`-Liste eines
-    /// ausgeschalteten Anbieters zählt nicht: niemand benutzt sie.
+    /// ausgeschalteten Anbieters zählt nicht: niemand benutzt sie. Am Ende
+    /// folgt je unbekanntem Schlüssel einer abgelehnten Zusammenstellung ein
+    /// Fund mit ihrem Namen und dem Schlüssel, nie mit dem Wert.
     #[must_use]
     pub fn compute_diagnostics(&self) -> Vec<ConfigDiagnostic> {
         let mut diagnostics = Vec::new();
@@ -343,6 +354,16 @@ impl ResolvedConfig {
                         model,
                     ));
                 }
+            }
+        }
+
+        for preset in &self.model_prefs.refused_presets {
+            for key in &preset.keys {
+                diagnostics.push(ConfigDiagnostic::new(
+                    format!("model-prefs preset '{}'", preset.name),
+                    "role key",
+                    key,
+                ));
             }
         }
 
@@ -919,8 +940,14 @@ fn discover_config_inner(
 
         // models/*.toml
         discover_flat_dir_with(base, "models", |path: &Path, item: ModelToml| {
+            let target = ModelRef::new(item.provider.as_str(), item.id.as_str());
+            // Die Home-Ebene kann zweimal gelesen werden (Start im
+            // Home-Verzeichnis): kein Pfad doppelt, der letzte ist wirksam.
+            let files = resolved.model_files.entry(target.clone()).or_default();
+            files.retain(|known| known.as_path() != path);
+            files.push(path.to_path_buf());
             resolved.model_index.insert(
-                ModelRef::new(item.provider.as_str(), item.id.as_str()),
+                target,
                 ModelEntry {
                     effective: item.clone(),
                     reported: item.clone(),
@@ -4154,6 +4181,156 @@ default_reasoning_effort = "high"
     }
 
     #[test]
+    fn model_files_name_every_source_of_a_pair() -> TestResult {
+        let (home, profile) = home_and_profile("model-files")?;
+        write_model_of_a(&home)?;
+        write_layer_file(&home, "models/b.toml", "id = \"m\"\nprovider = \"b\"\n")?;
+        write_layer_file(&home, "models/z.toml", "id = \"m\"\nprovider = \"a\"\n")?;
+        write_model_of_a(&profile)?;
+        let home_a = home.join("models").join("a.toml");
+        let home_z = home.join("models").join("z.toml");
+        let profile_a = profile.join("models").join("a.toml");
+        let target = ModelRef::new("a", "m");
+
+        for (layers, expected) in [
+            (
+                vec![home.clone(), profile.clone()],
+                [&home_a, &home_z, &profile_a],
+            ),
+            // Start im Home-Verzeichnis: Home wird zuletzt erneut gelesen.
+            (
+                vec![home.clone(), profile.clone(), home.clone()],
+                [&profile_a, &home_a, &home_z],
+            ),
+        ] {
+            let config = discover_config(&layers).map_err(ctx("Konfiguration entdecken"))?;
+            let files = config
+                .model_files
+                .get(&target)
+                .ok_or(TestError::Missing("Dateien von a/m"))?;
+            assert_eq!(files.iter().collect::<Vec<_>>(), expected);
+            let entry = config
+                .model_index
+                .get(&target)
+                .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+            assert_eq!(files.last(), entry.file.as_ref());
+            assert_eq!(
+                config.model_files.get(&ModelRef::new("b", "m")),
+                Some(&vec![home.join("models").join("b.toml")])
+            );
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn own_name_tool_calling_and_reasoning_apply_profile_over_home() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-fields")?;
+        write_layer_file(
+            &home,
+            "models/a.toml",
+            "id = \"m\"\nprovider = \"a\"\nname = \"gemeldet\"\nreasoning = true\n\
+             [capabilities]\ntool_calling = true\n",
+        )?;
+        let write_own = |base: &Path, name: &str, flag: bool| {
+            write_layer_file(
+                base,
+                "model-prefs.toml",
+                &format!(
+                    "version = 1\n[[model]]\nprovider = \"a\"\nid = \"m\"\nname = \"{name}\"\n\
+                     tool_calling = {flag}\nreasoning = {flag}\n"
+                ),
+            )
+        };
+        let check = |expected: &str| -> TestResult {
+            let config = discover_config(&[home.clone(), profile.clone()])
+                .map_err(ctx("Konfiguration entdecken"))?;
+            let entry = config
+                .model_index
+                .get(&ModelRef::new("a", "m"))
+                .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+            for model in [&config.models["m"], &entry.effective] {
+                assert_eq!(model.name.as_deref(), Some(expected));
+                assert_eq!(model.capabilities.tool_calling, Some(false));
+                assert!(!model.reasoning);
+            }
+            assert_eq!(entry.reported.name.as_deref(), Some("gemeldet"));
+            assert_eq!(entry.reported.capabilities.tool_calling, Some(true));
+            assert!(entry.reported.reasoning);
+            assert_eq!(
+                entry.own_fields,
+                BTreeSet::from([
+                    ModelField::Name,
+                    ModelField::ToolCalling,
+                    ModelField::Reasoning,
+                ])
+            );
+            Ok(())
+        };
+
+        write_own(&home, "home", true)?;
+        write_own(&profile, "profil", false)?;
+        check("profil")?;
+
+        std::fs::remove_file(profile.join("model-prefs.toml"))
+            .map_err(ctx("Profil-Werte entfernen"))?;
+        write_own(&home, "home", false)?;
+        check("home")?;
+
+        std::fs::remove_dir_all(&home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_role_key_refuses_only_that_preset() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-refused")?;
+        write_model_of_a(&home)?;
+        let document = format!(
+            "{OWN_VALUES_OF_A}\n[[preset]]\nname = \"gut\"\n[preset.values]\n\
+             default_model = \"m\"\n\n[[preset]]\nname = \"neu\"\n[preset.values]\n\
+             \"internal_models.zukunft\" = {{ provider = \"geheim\", extra = \"geheim\" }}\n"
+        );
+        write_layer_file(&profile, "model-prefs.toml", &document)?;
+
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration entdecken"))?;
+
+        assert!(config.model_prefs_broken.is_empty());
+        assert_eq!(config.models["m"].context_window, Some(400));
+        assert!(config.model_prefs.preset("gut").is_some());
+        assert_eq!(config.model_prefs.preset("neu"), None);
+        let refused: Vec<(&str, &[String])> = config
+            .model_prefs
+            .refused_presets
+            .iter()
+            .map(|preset| (preset.name.as_str(), preset.keys.as_slice()))
+            .collect();
+        let key = "internal_models.zukunft";
+        assert_eq!(refused, [("neu", [key.to_owned()].as_slice())]);
+
+        let found: Vec<&ConfigDiagnostic> = config
+            .diagnostics
+            .iter()
+            .filter(|found| found.site.starts_with("model-prefs"))
+            .collect();
+        assert_eq!(
+            found,
+            [&ConfigDiagnostic::new(
+                "model-prefs preset 'neu'",
+                "role key",
+                key
+            )]
+        );
+        for diagnostic in &config.diagnostics {
+            assert!(!diagnostic.to_string().contains("geheim"), "{diagnostic}");
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
     fn own_model_values_are_visible_through_the_old_map() -> TestResult {
         let (home, profile) = home_and_profile("model-prefs-own")?;
         write_model_of_a(&profile)?;
@@ -4268,11 +4445,11 @@ default_reasoning_effort = "high"
         write_layer_file(&home, "model-prefs.toml", OWN_VALUES_OF_A)?;
         let path = profile.join("model-prefs.toml");
 
-        for document in [
-            "version = 1\n[[model]\nid = \"geheim\"\n",
-            "version = 2\n[[provider]]\nname = \"geheim\"\n",
-            "version = 1\nunbekannt = \"geheim\"\n",
-            "version = 1\n[[provider]]\nname = \"geheim/x\"\n",
+        for (document, line) in [
+            ("version = 1\n[[model]\nid = \"geheim\"\n", 2),
+            ("version = 2\n[[provider]]\nname = \"geheim\"\n", 1),
+            ("version = 1\nunbekannt = \"geheim\"\n", 2),
+            ("version = 1\n[[provider]]\nname = \"geheim/x\"\n", 2),
         ] {
             write_layer_file(&profile, "model-prefs.toml", document)?;
             let config = discover_config(&[home.clone(), profile.clone()])
@@ -4281,6 +4458,7 @@ default_reasoning_effort = "high"
             assert_eq!(config.model_prefs_broken.len(), 1);
             for broken in &config.model_prefs_broken {
                 assert_eq!(broken.path, path);
+                assert_eq!(broken.line, Some(line), "{document}");
                 assert!(!broken.reason.contains("geheim"), "{}", broken.reason);
             }
             // Die gültigen Werte der Home-Ebene gelten weiter.

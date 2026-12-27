@@ -14,6 +14,11 @@
 //! - Ist sie defekt, lädt die Konfiguration trotzdem. Die Datei steht dann in
 //!   [`crate::ResolvedConfig::model_prefs_broken`]; wer schreibt, muss einen
 //!   dort genannten Pfad ablehnen.
+//! - Nennt eine Zusammenstellung einen Schlüssel, den diese Version nicht
+//!   kennt, gilt nur sie nicht. Sie steht dann in
+//!   [`ModelPrefs::refused_presets`] und weiter in der Datei. Wer schreibt,
+//!   ändert das Dokument an Ort und Stelle (`toml_edit`) und lässt sie stehen;
+//!   [`ModelPrefs`] als Ganzes lässt sich dann nicht serialisieren.
 //! - Sichtbarkeit ([`is_visible`]) wirkt nur auf Listen, nie auf die
 //!   Namensauflösung und nie auf die Zulassungsliste des Anbieters.
 //!
@@ -25,7 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use harw_types::ReasoningEffort;
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize, Serializer};
+use toml::Spanned;
 
 use crate::error::{ConfigError, ConfigResult};
 use crate::internal_models::InternalModelChoice;
@@ -44,6 +51,9 @@ const MAX_MODEL_PREFS_BYTES: u64 = 1024 * 1024;
 
 /// Obergrenze je Name, ID, Alias und Listeneintrag.
 const MAX_TEXT_BYTES: usize = 512;
+
+/// Obergrenze eines fremden Schlüssels in Meldungen, in Zeichen.
+const MAX_REPORTED_KEY_CHARS: usize = 80;
 
 /// Schalter unter `internal_models.`; alle anderen Schlüssel dort sind
 /// Modellstellen.
@@ -110,6 +120,41 @@ pub struct ModelPrefs {
     /// `[[preset]]` — Zusammenstellungen der Modellrollen.
     #[serde(rename = "preset", default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<RolePreset>,
+    /// Zusammenstellungen der Datei, die nicht gelten (siehe
+    /// [`RefusedPreset`]). Kein Feld der Datei; [`Self::parse`] füllt es.
+    ///
+    /// Solange hier etwas steht, schlägt das Serialisieren absichtlich fehl:
+    /// die Datei verlöre diese Einträge sonst still. Wer schreibt, ändert das
+    /// Dokument an Ort und Stelle und lässt sie stehen. Eine neue
+    /// Zusammenstellung mit demselben Namen lehnt [`Self::validate`] als
+    /// doppelt ab.
+    #[serde(
+        skip_deserializing,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "refuse_incomplete_write"
+    )]
+    pub refused_presets: Vec<RefusedPreset>,
+}
+
+/// Eine Zusammenstellung der Datei, die diese Version nicht versteht: sie
+/// setzt mindestens einen Schlüssel, den [`preset_key_allowed`] ablehnt. Ihre
+/// Werte werden weder geprüft noch behalten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPreset {
+    /// Name der Zusammenstellung.
+    pub name: String,
+    /// Die abgelehnten Schlüssel, für Meldungen maskiert und gekürzt.
+    pub keys: Vec<String>,
+}
+
+/// Verhindert, dass ein Schreiber abgelehnte Zusammenstellungen verliert.
+fn refuse_incomplete_write<S: Serializer>(
+    _refused: &[RefusedPreset],
+    _serializer: S,
+) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(
+        "model-prefs: a refused preset would be lost",
+    ))
 }
 
 impl Default for ModelPrefs {
@@ -119,6 +164,7 @@ impl Default for ModelPrefs {
             providers: Vec::new(),
             models: Vec::new(),
             presets: Vec::new(),
+            refused_presets: Vec::new(),
         }
     }
 }
@@ -202,57 +248,256 @@ pub enum PresetValue {
     Choice(InternalModelChoice),
 }
 
+/// Nur die Version der Datei; alles andere bleibt hier ungeprüft.
+#[derive(Deserialize)]
+struct VersionHeader {
+    version: Spanned<u32>,
+}
+
+/// Lesefassung von [`ModelPrefs`] mit den Stellen der Einträge.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelPrefsFile {
+    version: u32,
+    #[serde(rename = "provider", default)]
+    providers: Vec<Spanned<ProviderPrefs>>,
+    #[serde(rename = "model", default)]
+    models: Vec<Spanned<OwnModelPrefs>>,
+    #[serde(rename = "preset", default)]
+    presets: Vec<Spanned<PresetForm>>,
+}
+
+/// Lesefassung von [`RolePreset`]: erst die Schlüssel entscheiden, ob die
+/// Werte zählen.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetForm {
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    values: BTreeMap<String, Spanned<PresetValueForm>>,
+}
+
+/// Ein Wert, dessen Form unter einem fremden Schlüssel beliebig sein darf.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PresetValueForm {
+    Known(PresetValue),
+    Other(IgnoredAny),
+}
+
+/// Warum [`read_prefs`] ein Dokument ablehnt.
+struct ReadFailure {
+    /// Zeile ab 1, wenn bekannt.
+    line: Option<usize>,
+    error: ConfigError,
+}
+
+impl ReadFailure {
+    /// Fehler an der Byte-Stelle `offset` von `document`.
+    fn at(document: &str, offset: usize, error: ConfigError) -> Self {
+        Self {
+            line: line_at(document, offset),
+            error,
+        }
+    }
+
+    fn toml(document: &str, error: &toml::de::Error) -> Self {
+        let span = error.span();
+        Self {
+            line: span.as_ref().and_then(|span| line_at(document, span.start)),
+            error: ConfigError::TomlParse(ConfigError::toml_reason(
+                document,
+                span,
+                error.message(),
+            )),
+        }
+    }
+}
+
+/// Zeile ab 1 der Byte-Stelle `offset`; `None` außerhalb des Dokuments.
+fn line_at(document: &str, offset: usize) -> Option<usize> {
+    let before = document.as_bytes().get(..offset)?;
+    Some(1 + before.iter().filter(|byte| **byte == b'\n').count())
+}
+
+/// Bereitet einen fremden Schlüssel für Meldungen auf: ohne Steuerzeichen und
+/// höchstens [`MAX_REPORTED_KEY_CHARS`] Zeichen lang.
+fn reported_key(key: &str) -> String {
+    key.escape_debug().take(MAX_REPORTED_KEY_CHARS).collect()
+}
+
+fn check_version(version: u32) -> ConfigResult<()> {
+    if version == MODEL_PREFS_VERSION {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(format!(
+        "model-prefs: 'version' must be {MODEL_PREFS_VERSION}"
+    )))
+}
+
+/// Liest und prüft ein Dokument, siehe [`ModelPrefs::parse`].
+///
+/// Die Version kommt zuerst: eine neuere Datei darf Felder haben, die hier
+/// unbekannt sind, und soll trotzdem an ihrer Version scheitern.
+fn read_prefs(document: &str) -> Result<ModelPrefs, ReadFailure> {
+    let header: VersionHeader =
+        toml::from_str(document).map_err(|e| ReadFailure::toml(document, &e))?;
+    check_version(*header.version.get_ref())
+        .map_err(|error| ReadFailure::at(document, header.version.span().start, error))?;
+
+    let file: ModelPrefsFile =
+        toml::from_str(document).map_err(|e| ReadFailure::toml(document, &e))?;
+    let provider_starts: Vec<usize> = file.providers.iter().map(|e| e.span().start).collect();
+    let model_starts: Vec<usize> = file.models.iter().map(|e| e.span().start).collect();
+    let (presets, refused_presets) = read_presets(document, file.presets)?;
+    let prefs = ModelPrefs {
+        version: file.version,
+        providers: file
+            .providers
+            .into_iter()
+            .map(Spanned::into_inner)
+            .collect(),
+        models: file.models.into_iter().map(Spanned::into_inner).collect(),
+        presets,
+        refused_presets,
+    };
+    prefs.check().map_err(|(at, error)| {
+        // Zusammenstellungen sind hier schon geprüft.
+        let starts = match at.table {
+            "provider" => provider_starts.as_slice(),
+            "model" => model_starts.as_slice(),
+            _ => &[],
+        };
+        ReadFailure {
+            line: starts
+                .get(at.number - 1)
+                .and_then(|start| line_at(document, *start)),
+            error,
+        }
+    })?;
+    Ok(prefs)
+}
+
+/// Trennt die gültigen Zusammenstellungen von denen mit fremden Schlüsseln.
+/// Fehlertexte zählen die Einträge der Datei, auch die abgelehnten.
+fn read_presets(
+    document: &str,
+    forms: Vec<Spanned<PresetForm>>,
+) -> Result<(Vec<RolePreset>, Vec<RefusedPreset>), ReadFailure> {
+    let mut presets = Vec::new();
+    let mut refused = Vec::new();
+    let mut names = BTreeSet::new();
+    for (index, form) in forms.into_iter().enumerate() {
+        let at = Position::new("preset", index);
+        let start = form.span().start;
+        let fail = |error| ReadFailure::at(document, start, error);
+        let form = form.into_inner();
+        at.check_preset_texts(&form.name, form.label.as_deref())
+            .map_err(fail)?;
+        if !names.insert(form.name.clone()) {
+            return Err(fail(at.invalid("name", "repeats an earlier entry")));
+        }
+
+        let keys: Vec<String> = form
+            .values
+            .keys()
+            .filter(|key| !preset_key_allowed(key))
+            .map(|key| reported_key(key))
+            .collect();
+        if !keys.is_empty() {
+            refused.push(RefusedPreset {
+                name: form.name,
+                keys,
+            });
+            continue;
+        }
+
+        let mut values = BTreeMap::new();
+        for (key, value) in form.values {
+            let value_start = value.span().start;
+            match value.into_inner() {
+                PresetValueForm::Known(value) => {
+                    values.insert(key, value);
+                }
+                PresetValueForm::Other(IgnoredAny) => {
+                    let error = at.invalid(&key, "has an unsuitable value");
+                    return Err(ReadFailure::at(document, value_start, error));
+                }
+            }
+        }
+        let preset = RolePreset {
+            name: form.name,
+            label: form.label,
+            values,
+        };
+        preset.validate(at).map_err(fail)?;
+        presets.push(preset);
+    }
+    Ok((presets, refused))
+}
+
 impl ModelPrefs {
     /// Liest und prüft den Inhalt einer `model-prefs.toml`.
+    ///
+    /// Die Version wird vor allem anderen geprüft. Eine Zusammenstellung mit
+    /// einem fremden Schlüssel macht die Datei nicht ungültig, sie steht dann
+    /// in [`Self::refused_presets`]; alles andere Unbekannte ist ein Fehler.
     ///
     /// # Errors
     /// [`ConfigError::TomlParse`] mit Zeile und Grund (ohne Dateiinhalt) oder
     /// die Fehler von [`Self::validate`].
     pub fn parse(document: &str) -> ConfigResult<Self> {
-        let prefs: Self = toml::from_str(document).map_err(|e| {
-            ConfigError::TomlParse(ConfigError::toml_reason(document, e.span(), e.message()))
-        })?;
-        prefs.validate()?;
-        Ok(prefs)
+        read_prefs(document).map_err(|failure| failure.error)
     }
 
     /// Prüft, was die TOML-Deserialisierung nicht ausdrücken kann: Version,
     /// Textform, doppelte Einträge, Grenzen und die erlaubten Schlüssel einer
-    /// Zusammenstellung.
+    /// Zusammenstellung. Anders als beim Lesen ist ein fremder Schlüssel in
+    /// [`Self::presets`] hier immer ein Fehler.
     ///
     /// # Errors
     /// [`ConfigError::Invalid`] mit Tabelle, Position (ab 1) und Feld.
     pub fn validate(&self) -> ConfigResult<()> {
-        if self.version != MODEL_PREFS_VERSION {
-            return Err(ConfigError::Invalid(format!(
-                "model-prefs: 'version' must be {MODEL_PREFS_VERSION}"
-            )));
-        }
+        check_version(self.version)?;
+        self.check().map_err(|(_, error)| error)
+    }
 
+    /// Alle Regeln außer der Version, im Fehlerfall mit dem Ort des Eintrags.
+    fn check(&self) -> Result<(), (Position, ConfigError)> {
         let mut names = BTreeSet::new();
         for (index, provider) in self.providers.iter().enumerate() {
             let at = Position::new("provider", index);
-            provider.validate(at)?;
+            provider.validate(at).map_err(|error| (at, error))?;
             if !names.insert(provider.name.as_str()) {
-                return Err(at.invalid("name", "repeats an earlier entry"));
+                return Err((at, at.invalid("name", "repeats an earlier entry")));
             }
         }
 
         let mut targets = BTreeSet::new();
         for (index, model) in self.models.iter().enumerate() {
             let at = Position::new("model", index);
-            model.validate(at)?;
+            model.validate(at).map_err(|error| (at, error))?;
             if !targets.insert((model.provider.as_str(), model.id.as_str())) {
-                return Err(at.invalid("id", "repeats an earlier entry of this provider"));
+                return Err((
+                    at,
+                    at.invalid("id", "repeats an earlier entry of this provider"),
+                ));
             }
         }
 
-        let mut names = BTreeSet::new();
+        // Abgelehnte stehen noch in der Datei, ihr Name ist also vergeben.
+        let mut names: BTreeSet<&str> = self
+            .refused_presets
+            .iter()
+            .map(|refused| refused.name.as_str())
+            .collect();
         for (index, preset) in self.presets.iter().enumerate() {
             let at = Position::new("preset", index);
-            preset.validate(at)?;
+            preset.validate(at).map_err(|error| (at, error))?;
             if !names.insert(preset.name.as_str()) {
-                return Err(at.invalid("name", "repeats an earlier entry"));
+                return Err((at, at.invalid("name", "repeats an earlier entry")));
             }
         }
         Ok(())
@@ -281,6 +526,9 @@ impl ModelPrefs {
     /// Legt die stärkere Ebene (Profil) über diese (Home). Nur gesetzte
     /// Felder wirken; `visibility` und `models` bilden dabei eine Einheit,
     /// eine Zusammenstellung wird als Ganzes ersetzt.
+    ///
+    /// Auch eine abgelehnte Zusammenstellung verdeckt die gleichnamige der
+    /// schwächeren Ebene: sonst gälten unter ihrem Namen still andere Werte.
     pub(crate) fn overlay(&mut self, stronger: ModelPrefs) {
         for provider in stronger.providers {
             match self
@@ -303,6 +551,8 @@ impl ModelPrefs {
             }
         }
         for preset in stronger.presets {
+            self.refused_presets
+                .retain(|refused| refused.name != preset.name);
             match self
                 .presets
                 .iter_mut()
@@ -311,6 +561,12 @@ impl ModelPrefs {
                 Some(entry) => *entry = preset,
                 None => self.presets.push(preset),
             }
+        }
+        for refused in stronger.refused_presets {
+            self.presets.retain(|preset| preset.name != refused.name);
+            self.refused_presets
+                .retain(|earlier| earlier.name != refused.name);
+            self.refused_presets.push(refused);
         }
     }
 }
@@ -449,10 +705,7 @@ impl OwnModelPrefs {
 
 impl RolePreset {
     fn validate(&self, at: Position) -> ConfigResult<()> {
-        at.check_text("name", &self.name)?;
-        if let Some(label) = &self.label {
-            at.check_text("label", label)?;
-        }
+        at.check_preset_texts(&self.name, self.label.as_deref())?;
         for (key, value) in &self.values {
             // Der fremde Schlüssel wird nicht genannt, er stammt aus der Datei.
             if !preset_key_allowed(key) {
@@ -585,6 +838,11 @@ impl Position {
         Ok(())
     }
 
+    fn check_preset_texts(self, name: &str, label: Option<&str>) -> ConfigResult<()> {
+        self.check_text("name", name)?;
+        label.map_or(Ok(()), |label| self.check_text("label", label))
+    }
+
     fn check_list(self, field: &str, items: &[String]) -> ConfigResult<()> {
         let mut seen = BTreeSet::new();
         for item in items {
@@ -603,6 +861,8 @@ impl Position {
 pub struct BrokenModelPrefs {
     /// Pfad der Datei.
     pub path: PathBuf,
+    /// Zeile des Fehlers ab 1, wenn bekannt.
+    pub line: Option<usize>,
     /// Grund ohne Dateiinhalt.
     pub reason: String,
 }
@@ -621,6 +881,7 @@ pub(crate) fn load_model_prefs(base: &Path) -> Result<Option<ModelPrefs>, Broken
     let path = base.join(MODEL_PREFS_FILE);
     let broken = |reason: String| BrokenModelPrefs {
         path: path.clone(),
+        line: None,
         reason,
     };
     match std::fs::symlink_metadata(&path) {
@@ -642,30 +903,45 @@ pub(crate) fn load_model_prefs(base: &Path) -> Result<Option<ModelPrefs>, Broken
         return Err(broken(format!("exceeds {MAX_MODEL_PREFS_BYTES} bytes")));
     }
     let document = String::from_utf8(bytes).map_err(|_| broken("not valid UTF-8".to_owned()))?;
-    ModelPrefs::parse(&document)
+    read_prefs(&document)
         .map(Some)
-        .map_err(|error| broken(error.to_string()))
+        .map_err(|failure| BrokenModelPrefs {
+            line: failure.line,
+            ..broken(failure.error.to_string())
+        })
 }
 
-/// Bereits per `warn!` gemeldete defekte Dateien dieses Prozesses. Die
-/// Discovery läuft je Prozess oft mehrfach; die Menge bleibt klein (höchstens
-/// Home und Profil).
-static REPORTED_BROKEN_PREFS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Bereits per `warn!` gemeldete defekte Dateien dieses Prozesses, je mit der
+/// Zeile des Fehlers. Die Discovery läuft je Prozess oft mehrfach; die Menge
+/// bleibt klein (Home und Profil, je Fehlerzeile ein Eintrag).
+static REPORTED_BROKEN_PREFS: Mutex<BTreeSet<(PathBuf, Option<usize>)>> =
+    Mutex::new(BTreeSet::new());
 
-/// Meldet eine defekte Datei: je Prozess und Pfad genau ein `warn!` ohne Pfad
-/// und Grund, beides nur auf `debug`. `layer` ist `"home"` oder `"profile"`.
+/// Text der Warnung: Dateiname und Zeile, nie Pfad, Grund oder Inhalt.
+fn broken_prefs_notice(broken: &BrokenModelPrefs) -> String {
+    match broken.line {
+        Some(line) => format!(
+            "config: {MODEL_PREFS_FILE} line {line} is not valid; the file is ignored and will \
+             not be overwritten"
+        ),
+        None => format!(
+            "config: {MODEL_PREFS_FILE} is unreadable; it is ignored and will not be overwritten"
+        ),
+    }
+}
+
+/// Meldet eine defekte Datei: je Prozess, Pfad und Zeile genau ein `warn!` mit
+/// [`broken_prefs_notice`]. Pfad und Grund stehen nur auf `debug`. `layer` ist
+/// `"home"` oder `"profile"`.
 pub(crate) fn report_broken_model_prefs(broken: &BrokenModelPrefs, layer: &'static str) {
     // Eine vergiftete Sperre wird übernommen: es geht nur um doppelte
     // Logzeilen.
     let first = REPORTED_BROKEN_PREFS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(broken.path.clone());
+        .insert((broken.path.clone(), broken.line));
     if first {
-        tracing::warn!(
-            layer,
-            "config: model-prefs.toml is unreadable; it is ignored and will not be overwritten"
-        );
+        tracing::warn!(layer, "{}", broken_prefs_notice(broken));
     }
     tracing::debug!(
         layer,
@@ -856,7 +1132,6 @@ default_model = "claude-haiku-4-5"
         for document in [
             "version = \"geheim\"\n".to_owned(),
             "version = 1\n[[provider]]\nname = \"a\"\nvisibility = \"geheim\"\n".to_owned(),
-            preset_document("geheim = \"x\""),
             preset_document("\"reasoning.uia\" = \"geheim\""),
         ] {
             let message = rejection(&document)?;
@@ -891,7 +1166,27 @@ default_model = "claude-haiku-4-5"
             "active_uia_definition",
         ] {
             assert!(!preset_key_allowed(key), "{key}");
-            rejection(&preset_document(&format!("\"{key}\" = \"x\"")))?;
+            let prefs = ModelPrefs::parse(&preset_document(&format!("\"{key}\" = \"x\"")))
+                .map_err(ctx("fremder Rollenschlüssel"))?;
+            assert!(prefs.presets.is_empty(), "{key}");
+            assert_eq!(
+                prefs.refused_presets,
+                [RefusedPreset {
+                    name: "p".to_owned(),
+                    keys: vec![key.to_owned()],
+                }]
+            );
+
+            // Nur das Lesen ist nachsichtig.
+            let by_hand = ModelPrefs {
+                presets: vec![RolePreset {
+                    name: "p".to_owned(),
+                    label: None,
+                    values: BTreeMap::from([(key.to_owned(), PresetValue::Text("x".to_owned()))]),
+                }],
+                ..ModelPrefs::default()
+            };
+            assert!(by_hand.validate().is_err(), "{key}");
         }
         Ok(())
     }
@@ -911,6 +1206,7 @@ default_model = "claude-haiku-4-5"
             "default_model = \"\"",
             "default_model = true",
             "default_model = 5",
+            "default_model = 1979-05-27",
             "default_model = { model = \"m\" }",
             "\"internal_models.explorer\" = \"a/m\"",
             "\"internal_models.explorer\" = { model = \" \" }",
@@ -949,5 +1245,208 @@ default_model = "claude-haiku-4-5"
         assert!(preset.values.is_empty());
         assert_eq!(preset.label, None);
         Ok(())
+    }
+
+    /// Jedes eigene Feld mit Schlüssel und zwei verschiedenen Werten.
+    const OWN_FIELDS: [(ModelField, &str, &str, &str); 8] = [
+        (ModelField::Name, "name", "\"eins\"", "\"zwei\""),
+        (ModelField::Aliases, "aliases", "[\"eins\"]", "[\"zwei\"]"),
+        (ModelField::ContextWindow, "context_window", "1000", "2000"),
+        (ModelField::MaxTokens, "max_tokens", "10", "20"),
+        (ModelField::ImageInput, "image_input", "false", "true"),
+        (ModelField::ToolCalling, "tool_calling", "false", "true"),
+        (ModelField::Reasoning, "reasoning", "false", "true"),
+        (
+            ModelField::DefaultReasoningEffort,
+            "default_reasoning_effort",
+            "\"low\"",
+            "\"high\"",
+        ),
+    ];
+
+    /// Eigene Werte für `a/m` aus Zeilen `schlüssel = wert`.
+    fn own_values(lines: &str) -> TestResult<ModelPrefs> {
+        ModelPrefs::parse(&format!(
+            "version = 1\n[[model]]\nprovider = \"a\"\nid = \"m\"\n{lines}"
+        ))
+        .map_err(ctx("eigene Werte lesen"))
+    }
+
+    /// Modell `a/m` mit den ersten Werten aus [`OWN_FIELDS`]; nur `changed`
+    /// hat den zweiten.
+    fn model_with(changed: Option<ModelField>) -> TestResult<ModelToml> {
+        let mut top = String::from("id = \"m\"\nprovider = \"a\"\n");
+        let mut capabilities = String::from("[capabilities]\n");
+        for (field, key, first, second) in OWN_FIELDS {
+            let value = if changed == Some(field) {
+                second
+            } else {
+                first
+            };
+            let part = match field {
+                ModelField::ImageInput | ModelField::ToolCalling => &mut capabilities,
+                _ => &mut top,
+            };
+            part.push_str(&format!("{key} = {value}\n"));
+        }
+        toml::from_str(&format!("{top}{capabilities}")).map_err(ctx("Modell-TOML parsen"))
+    }
+
+    #[test]
+    fn each_own_field_reaches_the_model() -> TestResult {
+        let target = ModelRef::new("a", "m");
+        for (field, key, _, second) in OWN_FIELDS {
+            let prefs = own_values(&format!("{key} = {second}\n"))?;
+            let own = prefs
+                .model(&target)
+                .ok_or(TestError::Missing("eigene Werte von a/m"))?;
+            assert_eq!(own.own_fields(), BTreeSet::from([field]));
+
+            let mut model = model_with(None)?;
+            own.apply_to(&mut model);
+            assert_eq!(
+                format!("{model:?}"),
+                format!("{:?}", model_with(Some(field))?),
+                "{key}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_own_field_overlays_and_survives() -> TestResult {
+        let lines = |changed: Option<ModelField>| -> String {
+            OWN_FIELDS
+                .into_iter()
+                .map(|(field, key, first, second)| {
+                    let value = if changed == Some(field) {
+                        second
+                    } else {
+                        first
+                    };
+                    format!("{key} = {value}\n")
+                })
+                .collect()
+        };
+        let home = own_values(&lines(None))?;
+        for (field, key, _, second) in OWN_FIELDS {
+            // Das Profil setzt nur dieses Feld; die sieben anderen bleiben.
+            let mut merged = home.clone();
+            merged.overlay(own_values(&format!("{key} = {second}\n"))?);
+            assert_eq!(merged, own_values(&lines(Some(field)))?, "{key}");
+        }
+        let mut merged = home.clone();
+        merged.overlay(own_values("")?);
+        assert_eq!(merged, home);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_version_is_reported_before_anything_else() -> TestResult {
+        for document in [
+            "version = 2\nunbekannt = \"geheim\"\n",
+            "unbekannt = \"geheim\"\nversion = 2\n",
+            "version = 2\n[[preset]]\nname = \"p\"\n[preset.values]\nunbekannt = \"geheim\"\n",
+        ] {
+            let message = rejection(document)?;
+            assert!(message.contains("'version' must be 1"), "{message}");
+            assert!(!message.contains("unbekannt"), "{message}");
+            assert!(!message.contains("geheim"), "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_presets_cannot_be_lost_by_writing() -> TestResult {
+        let foreign = preset_document("zukunft = { wert = [1, 2] }");
+        let mut prefs = ModelPrefs::parse(&foreign).map_err(ctx("fremder Schlüssel"))?;
+        assert_eq!(prefs.refused_presets.len(), 1);
+        assert!(toml::to_string(&prefs).is_err());
+
+        // Der Name ist vergeben, solange der Eintrag in der Datei steht.
+        prefs.validate().map_err(ctx("abgelehnte allein"))?;
+        prefs.presets.push(RolePreset {
+            name: "p".to_owned(),
+            label: None,
+            values: BTreeMap::new(),
+        });
+        assert!(prefs.validate().is_err());
+        let message = rejection(&format!("{foreign}[[preset]]\nname = \"p\"\n"))?;
+        assert!(message.contains("[[preset]] #2"), "{message}");
+
+        // Das Feld gibt es in der Datei nicht.
+        rejection("version = 1\nrefused_presets = []\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn preset_errors_count_refused_entries() -> TestResult {
+        let document = format!(
+            "{}[[preset]]\nname = \"q\"\n[preset.values]\ndefault_model = \"\"\n",
+            preset_document("zukunft = 1")
+        );
+        match read_prefs(&document) {
+            Ok(_) => Err(TestError::Unexpected("leeres Modell gilt".to_owned())),
+            Err(failure) => {
+                let message = failure.error.to_string();
+                assert!(message.contains("[[preset]] #2"), "{message}");
+                assert_eq!(failure.line, Some(6));
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn refused_keys_are_escaped_and_shortened() -> TestResult {
+        let prefs = ModelPrefs::parse(&preset_document(r#""a\u0007b" = 1"#))
+            .map_err(ctx("Schlüssel mit Steuerzeichen"))?;
+        let keys: Vec<&String> = prefs.refused_presets.iter().flat_map(|p| &p.keys).collect();
+        assert_eq!(keys, ["a\\u{7}b"]);
+        assert_eq!(
+            reported_key(&"x".repeat(500)).chars().count(),
+            MAX_REPORTED_KEY_CHARS
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_never_mixes_refused_and_valid_presets() -> TestResult {
+        let valid = ModelPrefs::parse(&preset_document("default_model = \"m\""))
+            .map_err(ctx("gültige Zusammenstellung"))?;
+        let refused = ModelPrefs::parse(&preset_document("zukunft = \"m\""))
+            .map_err(ctx("abgelehnte Zusammenstellung"))?;
+
+        let mut merged = valid.clone();
+        merged.overlay(refused.clone());
+        assert_eq!(merged.preset("p"), None);
+        assert_eq!(merged.refused_presets, refused.refused_presets);
+
+        let mut merged = refused.clone();
+        merged.overlay(valid.clone());
+        assert_eq!(merged, valid);
+
+        let mut merged = refused.clone();
+        merged.overlay(refused.clone());
+        assert_eq!(merged, refused);
+        Ok(())
+    }
+
+    #[test]
+    fn broken_prefs_notice_names_file_and_line_only() {
+        let mut broken = BrokenModelPrefs {
+            path: PathBuf::from("/heim/geheim/model-prefs.toml"),
+            line: Some(3),
+            reason: "unknown field `vertraulich`".to_owned(),
+        };
+        let with_line = broken_prefs_notice(&broken);
+        assert!(with_line.contains("line 3"), "{with_line}");
+        broken.line = None;
+        let without_line = broken_prefs_notice(&broken);
+        assert!(!without_line.contains("line "), "{without_line}");
+        for notice in [with_line, without_line] {
+            assert!(notice.contains(MODEL_PREFS_FILE), "{notice}");
+            assert!(!notice.contains("geheim"), "{notice}");
+            assert!(!notice.contains("vertraulich"), "{notice}");
+        }
     }
 }

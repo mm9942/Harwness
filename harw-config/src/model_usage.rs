@@ -26,6 +26,10 @@
 //! Quelle nicht lesen oder ist [`ResolvedConfig::model_prefs_broken`] nicht
 //! leer, ist die Aufzählung unvollständig: der Aufrufer muss das Entfernen
 //! dann ablehnen.
+//!
+//! Steht in [`crate::ModelPrefs::refused_presets`] etwas, fehlen hier die
+//! Modelle dieser Zusammenstellungen. Wer entfernt, muss dann ablehnen, wie
+//! bei einer defekten Datei.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

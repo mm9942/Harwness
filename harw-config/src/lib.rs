@@ -118,8 +118,8 @@ pub use mode_toml::ModeSection;
 pub use model_index::{ModelCapability, ModelEntry, model_file_name};
 pub use model_prefs::{
     BrokenModelPrefs, MODEL_PREFS_FILE, MODEL_PREFS_VERSION, ModelField, ModelPrefs, ModelRef,
-    ModelVisibility, OwnModelPrefs, PresetValue, ProviderPrefs, RolePreset, is_visible,
-    preset_key_allowed,
+    ModelVisibility, OwnModelPrefs, PresetValue, ProviderPrefs, RefusedPreset, RolePreset,
+    is_visible, preset_key_allowed,
 };
 pub use model_toml::{
     ChatReasoningReplay, ModelCapabilitiesToml, ModelToml, PromptCachingMode, ReasoningReplayPolicy,

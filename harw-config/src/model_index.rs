@@ -3,7 +3,8 @@
 //! # Hintergrund
 //! [`ResolvedConfig::models`] ist nur nach Modell-ID geschlüsselt. Bieten zwei
 //! Anbieter dieselbe ID an, bleibt dort allein der zuletzt gelesene Eintrag.
-//! [`ResolvedConfig::model_index`] behält beide.
+//! [`ResolvedConfig::model_index`] behält beide. Alle Quelldateien eines
+//! Paares, auch verdeckte, nennt [`ResolvedConfig::model_files`].
 //!
 //! # Regel
 //! Eigene Werte aus `model-prefs.toml` werden beim Laden in den Index **und**
