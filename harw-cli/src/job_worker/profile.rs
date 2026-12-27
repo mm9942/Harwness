@@ -74,6 +74,28 @@ impl JobWorkerOptions {
         Ok(Self::from_config(config))
     }
 
+    /// Enter the profile's existing WorkDriver lane. The private handle
+    /// supplies only the job row. Limits, locks and expiry for ordinary
+    /// jobs continue to come from the active profile.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn reserve_paired(
+        home: &Path,
+        profile: &str,
+        private: &harw_job_store::FsJobRecordStore,
+        job: &StoredJob,
+        holder: &str,
+    ) -> io::Result<Option<ProfileAdmission>> {
+        if harw_home::active_profile_name(home) != profile {
+            return Err(io::Error::other("Paired job profile changed."));
+        }
+        let dir = harw_home::profile_dir(home, profile).map_err(io::Error::other)?;
+        let jobs = JobStore::new(&dir);
+        let limits = Self::for_profile(home, &jobs).map_err(io::Error::other)?.limits();
+        ProfileAdmission::reserve_paired(
+            jobs.root(), limits, private.records(), job, holder, |row| expire(&jobs, row),
+        )
+    }
+
     fn limits(self) -> [usize; 2] {
         [self.lane_limit(), self.memory_limit()]
     }

@@ -942,6 +942,15 @@ impl UpgradeHandler {
                     && (channel.domain_route().is_none()
                         || policy.client_domain_identity_current(&admitted))
             }));
+            // Only the same-request private Onion witness above proves the
+            // client route and matching authenticated device. Registration
+            // and every application right are checked separately by the host.
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            if channel == ClientChannel::Session && files_ingress.is_some()
+                && exact_client_upgrade(&request, subprotocol)
+            {
+                port.bind_app_job_carrier(closed.clone());
+            }
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let mut assistant_delivery = None;

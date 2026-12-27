@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
+# Independently built SDK targets keep their own feature sets and lockfiles.
+exclude = [
+    "harw-app-adapter/ffi",
+    "harw-app-adapter/harw-host",
+    "harw-app-adapter/paired-ffi",
+]
 members = [
+    "harw-app-adapter",
+    "harw-app-adapter/host",
+    "harw-cli/app-adapter-worker",
+    "harw-translation-memory",
     # R10 Wave 2A: agent-artifact-v1 container + executable footer (leaf crate).
     "harw-agent-artifact",
     # R10 Wave 2B: compiler driver, passes, backends, `harw agent …` commands.
