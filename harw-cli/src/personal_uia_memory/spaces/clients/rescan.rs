@@ -4,12 +4,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use harw_protocol::PortError;
-use harw_session_host::record::RecordStore;
+use harw_session_host::{record::RecordStore, uia_catalog::PersonalUiaCatalog};
 use tokio::runtime::Handle;
 
 use super::{
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::{
     personal_uia_persona::learning::may_remember,
-    personal_uia_provision::open_private,
+    personal_uia_provision::{STORE, open_private},
     personal_uia_sessions::{Sessions, review_conversations, transcript_root},
     personal_uia_workbench::setup::Source,
 };
@@ -121,17 +122,29 @@ fn owner_key(
     ))
 }
 
+// The host already holds the catalog read guard for this exact record during
+// admission and frame delivery. Read policy there without acquiring it again.
+fn require_capture(source: &Source, record: &PersonalUiaRecord) -> Result<(), HostError> {
+    let directory = open_private(&source.remote.join(STORE).join("catalog"))?;
+    let catalog = PersonalUiaCatalog::from_directory(directory)?;
+    if !catalog.policy(record)?.settings.memory_capture {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
+}
+
 impl Reviews {
-    /// The job may finish after a pending response was prepared. Deliver it
-    /// only while its exact ticket and the enrollment that can query it stand.
-    pub(super) fn deliver_pending(
+    /// A preview must still be the current unconfirmed ticket. A pending
+    /// receipt may describe work that finished before it could be sent.
+    pub(super) fn deliver_ticket(
         &self,
         source: &Source,
         context: &Context<'_>,
         state: &State,
         (proof, sharing): (ContentDigest, NonZeroU64),
+        preview: bool,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
-    ) -> Result<(), PortError> {
+    ) -> Result<Poll<()>, PortError> {
         let context = context.installed()?;
         if context.source_epoch != Some(source.instance.coordinator.epoch) {
             return Err(PortError::Revoked);
@@ -149,13 +162,20 @@ impl Reviews {
             .ok_or(HostError::Revoked)?;
         let target = approved_target(enrollment, state, &context)?;
         let key = owner_key(source, &context, grant, sharing)?;
+        if preview {
+            require_capture(source, context.catalog)?;
+        }
+        let tickets = match self.tickets.try_lock() {
+            Ok(tickets) => tickets,
+            Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
+            Err(TryLockError::Poisoned(_)) => return Err(PortError::Revoked),
+        };
         let destination = chat_model::destination(source, context.catalog)?;
-        let tickets = self.tickets.lock().map_err(|_| unavailable())?;
         let now = Timestamp::now();
         if now >= grant.1.min(target.until).min(enrollment.expires_at)
             || !tickets.get(&key).is_some_and(|entry| {
                 entry.live(now)
-                    && !matches!(entry.phase, Phase::Preview)
+                    && matches!(entry.phase, Phase::Preview) == preview
                     && entry.proof == proof
                     && entry.destination == destination
                     && Some(&entry.space) == target.space.as_ref()
@@ -164,7 +184,7 @@ impl Reviews {
         {
             return Err(PortError::Revoked);
         }
-        transmit()
+        transmit().map(Poll::Ready)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -178,6 +198,12 @@ impl Reviews {
         deadline: &mut Timestamp,
         current: &dyn Fn() -> Result<(), HostError>,
     ) -> Result<ResultView, HostError> {
+        if matches!(
+            action,
+            Request::PreviewRescan { .. } | Request::Rescan { .. }
+        ) {
+            require_capture(source, context.catalog)?;
+        }
         let target = approved_target(enrollment, state, context)?;
         let space = target.space.ok_or(HostError::Revoked)?;
         let grant = context.device_grant.ok_or(HostError::Revoked)?;
@@ -188,7 +214,10 @@ impl Reviews {
         if now >= *deadline {
             return Err(HostError::Revoked);
         }
-        let mut tickets = self.tickets.lock().map_err(|_| unavailable())?;
+        let mut tickets = self.tickets.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => HostError::Busy("Memory review in progress".into()),
+            TryLockError::Poisoned(_) => unavailable(),
+        })?;
         tickets.retain(|_, entry| entry.live(now));
         current()?;
         let proof = match action {
@@ -534,6 +563,19 @@ impl Job {
                         }
                     }
                     if !evidence.is_empty() {
+                        // Only the frozen owner selection can contribute a row.
+                        // Recheck its evidence inside the final commit callback.
+                        let sources = selected
+                            .iter()
+                            .take(24)
+                            .map(|&index| {
+                                collected
+                                    .proposals
+                                    .get(index)
+                                    .map(|proposal| proposal.source.clone())
+                                    .ok_or(HostError::Revoked)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
                         let next = mutations::increment(state.revision)?;
                         let receipt = digest(&(
                             "uia-chat-review/v1",
@@ -550,6 +592,7 @@ impl Job {
                             store.head(),
                         )?;
                         store.commit(&state, self.until.min(write.until), || {
+                            chat_sources::require_page(&self.source, &context, &sources)?;
                             current()?;
                             if chat_model::destination(&self.source, record)? != self.destination {
                                 return Err(HostError::Revoked);

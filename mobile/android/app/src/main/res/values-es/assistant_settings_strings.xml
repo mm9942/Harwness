@@ -15,7 +15,7 @@
     <string name="assistant_settings_effort">Esfuerzo de razonamiento</string>
     <string name="assistant_settings_effort_note">No se aplica a un chat con modelo propio. Un proveedor puede ignorar o rechazar un nivel.</string>
     <string name="assistant_settings_save_failed">No se pudo confirmar el cambio. Comprueba el ajuste mostrado.</string>
-    <string name="assistant_settings_changed">La UIA elegida ha cambiado entretanto. No se guardó nada.</string>
+    <string name="assistant_settings_changed">La configuración del asistente ha cambiado. No se guardó tu selección.</string>
     <string name="assistant_settings_manage">Crear, editar o eliminar UIA</string>
     <string name="assistant_settings_cloud_set">Elegida para este servidor</string>
     <string name="assistant_settings_cloud_unset">Aún sin elegir para este servidor</string>

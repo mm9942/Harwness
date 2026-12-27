@@ -15,7 +15,7 @@
     <string name="assistant_settings_effort">Thinking effort</string>
     <string name="assistant_settings_effort_note">Does not apply to a chat with its own model. A provider may ignore or refuse a level.</string>
     <string name="assistant_settings_save_failed">The change could not be confirmed. Check the setting shown.</string>
-    <string name="assistant_settings_changed">The chosen UIA changed in the meantime. Nothing was saved.</string>
+    <string name="assistant_settings_changed">The assistant settings have changed. Your selection wasn’t saved.</string>
     <string name="assistant_settings_manage">Create, edit or delete UIAs</string>
     <string name="assistant_settings_cloud_set">Chosen for this server</string>
     <string name="assistant_settings_cloud_unset">Not chosen yet for this server</string>

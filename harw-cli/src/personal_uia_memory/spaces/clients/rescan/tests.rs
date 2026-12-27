@@ -176,6 +176,69 @@ fn confirm(space: &str, expected: u64, proof: ContentDigest) -> Request {
 }
 
 #[test]
+fn preview_delivery_rechecks_the_current_ticket_route_and_capture_policy() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let first = fixture.preview("a", 1)?;
+    let proof = fixture.preview("a", 1)?;
+    let context = fixture.rig.f.context(true);
+    let mut state = fixture.rig.f.state()?;
+    let enrollment = state
+        .clients
+        .get_mut(&context.identity.slot()?)
+        .ok_or("enrollment")?;
+    enrollment.binding = digest(&(
+        fixture.source.profile.as_str(),
+        fixture.source.identity,
+        context.record(),
+    ))?;
+    let sharing = enrollment.revision;
+    let deliver = |proof| {
+        let mut sent = false;
+        let result = fixture.reviews.deliver_ticket(
+            &fixture.source,
+            &context,
+            &state,
+            (proof, sharing),
+            true,
+            &mut || {
+                sent = true;
+                Ok(())
+            },
+        );
+        assert_eq!(sent, matches!(result, Ok(Poll::Ready(()))));
+        result
+    };
+    assert_eq!(deliver(first), Err(PortError::Revoked));
+    {
+        let _busy = fixture.reviews.tickets.lock().map_err(|_| "tickets")?;
+        assert_eq!(deliver(proof), Ok(Poll::Pending));
+    }
+    assert_eq!(deliver(proof)?, Poll::Ready(()));
+    fixture.destination("v2")?;
+    assert_eq!(deliver(proof), Err(PortError::Revoked));
+    fixture.destination("v1")?;
+
+    crate::personal_uia_policy::tests::store_policy(
+        &fixture.source.remote,
+        context.record(),
+        |policy| policy.settings.memory_capture = false,
+    )?;
+    assert_eq!(deliver(proof), Err(PortError::Revoked));
+    assert!(matches!(
+        fixture.request(confirm("a", 1, proof)),
+        Err(HostError::Revoked)
+    ));
+    assert!(matches!(
+        fixture.request(Request::PreviewRescan {
+            space: "a".into(),
+            expected: 1
+        }),
+        Err(HostError::Revoked)
+    ));
+    Ok(())
+}
+
+#[test]
 fn the_latest_preview_binds_the_exact_route_space_and_sharing() -> TestResult {
     let fixture = ScanFixture::new()?;
     let before = fixture.rig.f.state()?.revision;
@@ -364,24 +427,25 @@ fn a_pending_reply_survives_its_own_write_but_keeps_exact_authority() -> TestRes
     }
     let transmit = |state: &State, (proof, sharing)| {
         let mut sent = false;
-        let result = fixture.reviews.deliver_pending(
+        let result = fixture.reviews.deliver_ticket(
             &fixture.source,
             &context,
             state,
             (proof, sharing),
+            false,
             &mut || {
                 sent = true;
                 Ok(())
             },
         );
-        assert_eq!(sent, result.is_ok());
+        assert_eq!(sent, matches!(result, Ok(Poll::Ready(()))));
         result
     };
     assert!(matches!(
         fixture.request(Request::RescanStatus { proof })?,
         ResultView::RescanPending { proof: report } if report == proof
     ));
-    transmit(&before, (proof, sharing))?;
+    assert_eq!(transmit(&before, (proof, sharing))?, Poll::Ready(()));
     {
         let mut store = store::Store::existing(context.instance, &namespace, true)?;
         let mut state = store.read()?;
@@ -420,7 +484,7 @@ fn a_pending_reply_survives_its_own_write_but_keeps_exact_authority() -> TestRes
     }
     let after = fixture.rig.f.state()?;
     assert_ne!(digest(&before)?, digest(&after)?);
-    transmit(&after, (proof, sharing))?;
+    assert_eq!(transmit(&after, (proof, sharing))?, Poll::Ready(()));
     assert!(transmit(&after, (ContentDigest::of(b"different proof"), sharing)).is_err());
     fixture.destination("changed")?;
     assert!(transmit(&after, (proof, sharing)).is_err());
@@ -508,6 +572,23 @@ fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult 
     let ResultView::Candidates { result } = reply.result else {
         return Err("expected waiting candidates".into());
     };
+    // A caller lacking the original source witness cannot see the draft.
+    assert!(result.rows.is_empty() && result.next_offset.is_none());
+    let state = fixture.rig.f.state()?;
+    let enrolled = &state.clients[&context.identity.slot()?];
+    let mut deadline = enrolled.deadline(&context, grant.expires_at)?;
+    let check = |source: &learning::ReviewSource| {
+        (source == &example_source(&context))
+            .then_some(())
+            .ok_or(HostError::Revoked)
+    };
+    let mut guard = candidates::ReviewGuard::new(&check);
+    let ResultView::Candidates { result } =
+        enrolled.project(&state, &context, &request.action, &mut deadline, &mut guard)?
+    else {
+        return Err("expected authorized candidates".into());
+    };
+    assert!(guard.shown == [example_source(&context)]);
     let [row] = result.rows.as_slice() else {
         return Err("expected one waiting candidate".into());
     };

@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +60,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -79,6 +81,7 @@ import uniffi.harw_mobile_ffi.MobileTemporaryChatReply
 import uniffi.harw_mobile_ffi.TemporaryChatInterface
 import uniffi.harw_mobile_ffi.TemporaryChatObserver
 import uniffi.harw_mobile_ffi.TranscriptKind
+import uniffi.harw_mobile_ffi.UiaModelChoice
 
 /** Renders production composables with invented examples. Never starts the application, a model or a network. */
 @RunWith(RobolectricTestRunner::class)
@@ -107,6 +110,59 @@ class ChatLayoutTest {
         val bitmap = ui.onRoot().captureToImage().asAndroidBitmap()
         check(folder.isDirectory || folder.mkdirs())
         File(folder, "$file.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    }
+
+    @Test
+    fun agentStartDoesNotRenderThePreviousChatsDeviceWarningDuringLookup() {
+        var visit by mutableIntStateOf(0)
+        val pending = CompletableDeferred<Boolean>()
+        val frames = mutableListOf<Pair<Int, Boolean?>>()
+        render {
+            val step = visit
+            val device = rememberRunsOnDevice(step != 2, if (step == 0) "first" else "next", 0) { _, session ->
+                if (session == "first") true else pending.await()
+            }
+            SideEffect { frames += step to device }
+        }
+        ui.runOnIdle {
+            assertEquals(0 to true, frames.last())
+            visit = 1
+        }
+        ui.runOnIdle {
+            assertEquals(1 to null, frames.last())
+            assertTrue(frames.none { (step, value) -> step == 1 && value != null })
+            pending.complete(true)
+        }
+        ui.runOnIdle {
+            assertEquals(1 to true, frames.last())
+            visit = 2
+        }
+        ui.runOnIdle {
+            assertEquals(2 to false, frames.last())
+            assertTrue(frames.none { (step, value) -> step == 2 && value != false })
+        }
+    }
+
+    @Test
+    fun aNewRevisionClosesTheProviderDialogEvenWhenTheChoiceLooksIdentical() {
+        val choice = UiaModelChoice(
+            selection = "provider/a", onDevice = false, providerName = "Provider",
+            destination = "binding", approved = false, effort = null,
+        )
+        val review = RuntimeEnvironment.getApplication().getString(R.string.local_uia_room_review_saved, choice.selection)
+        var revision by mutableStateOf(1L)
+        var approved = 0
+        render {
+            Column { StoredRoomApproval("assistant", choice, true, revision) { approved++ } }
+        }
+        ui.onNodeWithText(review).performClick()
+        text(R.string.local_uia_room_provider_confirm_title).assertIsDisplayed()
+        ui.runOnIdle { revision++ }
+        text(R.string.local_uia_room_provider_confirm_title).assertDoesNotExist()
+        assertEquals(0, approved)
+        ui.onNodeWithText(review).performClick()
+        text(R.string.local_uia_room_provider_confirm).performClick()
+        assertEquals(1, approved)
     }
 
     @Test
@@ -230,6 +286,37 @@ class ChatLayoutTest {
         capture("memory-review")
         ui.onNodeWithText(application.getString(R.string.local_review_save, 1)).performClick()
         assertEquals(listOf(setOf(0)), saved)
+    }
+
+    @Test
+    fun unconfirmedMemorySaveKeepsTheSelectionVisibleAndDisablesResubmission() {
+        val excerpts = listOf("I prefer to take the train.")
+        val preview = LocalMemoryPreview(
+            LocalReviewModel("example/test", false, "approved"),
+            MobileTemporaryChatDestination(false, "example/test", "example", "test",
+                "https://example.test", "binding", null),
+            LocalMemoryBatch(excerpts, scanned = 1L, skipped = 0L, existing = 0, limited = false),
+        )
+        val book = LocalUiaBookResult.Book(2L, emptyList())
+        val application = RuntimeEnvironment.getApplication()
+        val save = application.getString(R.string.local_review_save, 1)
+        var closed = false
+        render {
+            var failure by remember { mutableStateOf<Int?>(null) }
+            LocalMemoryReviewContent(
+                "Ari", book, preview, excerpts, busy = null, issue = failure,
+                onConfirm = {}, onSave = { failure = R.string.local_review_save_unconfirmed },
+                onClose = { closed = true },
+            )
+        }
+        ui.onNodeWithText(excerpts.single()).performClick()
+        ui.onNodeWithText(save).performClick()
+        text(R.string.local_review_save_unconfirmed).assertIsDisplayed()
+        ui.onNodeWithText(excerpts.single()).assertIsDisplayed()
+        ui.onNodeWithText(save).assertIsNotEnabled()
+        assertTrue(!closed)
+        text(R.string.common_back).performClick()
+        assertTrue(closed)
     }
 
     @Test

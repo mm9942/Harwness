@@ -15,7 +15,7 @@
     <string name="assistant_settings_effort">Denkaufwand</string>
     <string name="assistant_settings_effort_note">Gilt nicht für einen Chat mit eigenem Modell. Ein Anbieter kann eine Stufe ignorieren oder ablehnen.</string>
     <string name="assistant_settings_save_failed">Die Änderung konnte nicht bestätigt werden. Prüfe die angezeigte Einstellung.</string>
-    <string name="assistant_settings_changed">Die gewählte UIA hat sich inzwischen geändert. Es wurde nichts gespeichert.</string>
+    <string name="assistant_settings_changed">Die Einstellungen des Assistenten haben sich geändert. Deine Auswahl wurde nicht gespeichert.</string>
     <string name="assistant_settings_manage">UIAs anlegen, bearbeiten oder löschen</string>
     <string name="assistant_settings_cloud_set">Für diesen Server gewählt</string>
     <string name="assistant_settings_cloud_unset">Für diesen Server noch nicht gewählt</string>

@@ -24,7 +24,7 @@ use crate::{
 };
 
 mod acceptance;
-pub(super) use acceptance::require_current;
+pub(super) use acceptance::{require_current, require_page};
 
 /// The text is an unapproved proposal, never a fact. Evidence is stable across
 /// repeated scans of unchanged sources and contains no plaintext.

@@ -8,13 +8,12 @@ use harw_session_host::{
     record::RecordStore, uia_catalog::PersonalUiaCatalog, uia_grants::PersonalUiaGrantStore,
 };
 
-use super::super::{Installed, provider};
+use super::super::{Context, Installed, provider};
 use super::*;
 use crate::personal_uia_sessions::{review_conversations, transcript_root};
 
 pub(super) struct Check {
-    expected: ContentDigest,
-    seen: bool,
+    missing: Vec<ContentDigest>,
 }
 
 impl Check {
@@ -23,24 +22,23 @@ impl Check {
         if ChatReview::excludes_chat(text) {
             return Err(HostError::Revoked);
         }
-        self.seen |= message == self.expected;
+        self.missing.retain(|expected| *expected != message);
         Ok(())
     }
 }
 
 impl Pass<'_> {
-    fn checking(expected: ContentDigest) -> Self {
+    fn checking(expected: impl IntoIterator<Item = ContentDigest>) -> Self {
         let mut pass = Self::new(&|_| Err(HostError::Revoked));
         pass.checking = Some(Check {
-            expected,
-            seen: false,
+            missing: expected.into_iter().collect(),
         });
         pass
     }
 
     fn require_seen(self) -> Result<(), HostError> {
         match self.checking {
-            Some(check) if check.seen => Ok(()),
+            Some(check) if check.missing.is_empty() => Ok(()),
             _ => Err(HostError::Revoked),
         }
     }
@@ -51,11 +49,52 @@ pub(in super::super) fn require_current(
     context: &Installed<'_, '_>,
     origin: &ReviewSource,
 ) -> Result<(), HostError> {
+    require_page(source, context, std::slice::from_ref(origin))
+}
+
+/// Revisit a distinct source chat once per publication, even if several
+/// displayed excerpts came from it. A matching message in a different
+/// session or private thread is never evidence for this group.
+pub(in super::super) fn require_page(
+    source: &Source,
+    context: &Context<'_>,
+    page: &[ReviewSource],
+) -> Result<(), HostError> {
+    if page.is_empty() {
+        return Ok(());
+    }
+    let context = context.installed()?;
+    let permissions = ReviewPermissions::read(&source.directory)?;
+    for (index, origin) in page.iter().enumerate() {
+        let same =
+            |other: &ReviewSource| other.session == origin.session && other.chat == origin.chat;
+        if page[..index].iter().any(same) {
+            continue;
+        }
+        let expected = page[index..]
+            .iter()
+            .filter(|row| same(row))
+            .map(|row| row.message);
+        let pass = Pass::checking(expected);
+        require_chat(source, &context, origin, &permissions, pass)?;
+    }
+    if ReviewPermissions::read(&source.directory)? != permissions {
+        return Err(HostError::Revoked);
+    }
+    provider::current(source, context.catalog, context.member)
+}
+
+fn require_chat(
+    source: &Source,
+    context: &Installed<'_, '_>,
+    origin: &ReviewSource,
+    permissions: &ReviewPermissions,
+    mut pass: Pass<'_>,
+) -> Result<(), HostError> {
     let record = context.catalog;
     let member = context.member;
     provider::current(source, record, member)?;
     let dir = source.directory.as_ref();
-    let permissions = ReviewPermissions::read(dir)?;
     if !permissions.allows(&record.canonical_session) || !permissions.allows(&origin.session) {
         return Err(HostError::Revoked);
     }
@@ -66,7 +105,6 @@ pub(in super::super) fn require_current(
     {
         return Err(HostError::Revoked);
     }
-    let mut pass = Pass::checking(origin.message);
     match &origin.chat {
         ReviewChat::Assistant { thread } => {
             if thread
@@ -87,7 +125,7 @@ pub(in super::super) fn require_current(
                 record,
                 thread.as_ref(),
                 &origin.session,
-                &permissions,
+                permissions,
             )?;
             let mut chat = pass.chat();
             for row in rows {
@@ -139,11 +177,7 @@ pub(in super::super) fn require_current(
             current()?;
         }
     }
-    pass.require_seen()?;
-    if ReviewPermissions::read(dir)? != permissions {
-        return Err(HostError::Revoked);
-    }
-    provider::current(source, record, member)
+    pass.require_seen()
 }
 
 #[cfg(test)]
@@ -159,7 +193,7 @@ mod tests {
         owner: bool,
         permitted: bool,
     ) -> Result<(), HostError> {
-        let mut pass = Pass::checking(source.message);
+        let mut pass = Pass::checking([source.message]);
         pass.ordinary(
             &host.sessions(),
             &AssistantSessionScope::Selected {
@@ -170,6 +204,21 @@ mod tests {
             &|| Ok(()),
         )?;
         pass.require_seen()
+    }
+
+    #[test]
+    fn a_page_requires_every_original_message_even_if_the_first_still_exists() -> TestResult {
+        let one = ContentDigest::of(b"first");
+        let two = ContentDigest::of(b"second");
+        let mut check = Check {
+            missing: vec![one, two],
+        };
+        check.observe(one, "I prefer mint tea.")?;
+        check.observe(one, "I prefer mint tea.")?;
+        assert_eq!(check.missing, [two]);
+        check.observe(two, "I prefer quiet rooms.")?;
+        assert!(check.missing.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -244,7 +293,7 @@ mod tests {
             (6, original, false),
             (5, ContentDigest::of(b"replacement"), false),
         ] {
-            let mut pass = Pass::checking(source.message);
+            let mut pass = Pass::checking([source.message]);
             let mut chat = pass.chat();
             pass.observe(&mut chat, &session, sequence, digest, wording)?;
             assert_eq!(pass.require_seen().is_ok(), valid);
