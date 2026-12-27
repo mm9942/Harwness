@@ -78,6 +78,7 @@
 //! for recovery.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -103,11 +104,17 @@ use super::executor::{
 };
 use super::frames::{DEFAULT_FRAME_BUFFER, FrameTap, JobFrame, JobFrames};
 use super::store::{CoordinatorStore, ExistingJobReview};
+use crate::namespaces::NamespaceRegistry;
 
 /// Default lease validity.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 /// Shortest accepted lease TTL (the heartbeat runs at TTL/3).
 pub const MIN_LEASE_TTL: Duration = Duration::from_millis(30);
+/// Maximum remembered namespace addresses per coordinator by default.
+pub const DEFAULT_NAMESPACE_CAPACITY: NonZeroUsize = match NonZeroUsize::new(4096) {
+    Some(value) => value,
+    None => NonZeroUsize::MIN,
+};
 
 /// Coordinator configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +139,9 @@ pub struct CoordinatorConfig {
     /// [`JobFrames`](super::JobFrames)); a subscriber that falls further
     /// behind lags instead of slowing the job.
     pub frame_buffer: usize,
+    /// Bound for the process-local namespace directory, including tombstones.
+    /// This does not change durable job admission or authorize new scopes.
+    pub namespace_capacity: NonZeroUsize,
 }
 
 impl CoordinatorConfig {
@@ -161,6 +171,7 @@ impl CoordinatorConfig {
             },
             output_capture: OutputCapture::default(),
             frame_buffer: DEFAULT_FRAME_BUFFER,
+            namespace_capacity: DEFAULT_NAMESPACE_CAPACITY,
         }
     }
 
@@ -436,6 +447,7 @@ struct Inner<S, E> {
     executor: E,
     config: CoordinatorConfig,
     lease_ttl: SignedDuration,
+    namespaces: NamespaceRegistry,
     active: Mutex<HashMap<String, Arc<watch::Sender<bool>>>>,
     taps: Mutex<HashMap<String, FrameTap>>,
     /// Output files of jobs submitted with [`SubmitOptions::output_files`].
@@ -608,6 +620,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             inner: Arc::new(Inner {
                 store: Arc::new(store),
                 executor,
+                namespaces: NamespaceRegistry::new(config.namespace_capacity),
                 config,
                 lease_ttl,
                 active: Mutex::new(HashMap::new()),
@@ -622,6 +635,14 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     #[must_use]
     pub fn config(&self) -> &CoordinatorConfig {
         &self.inner.config
+    }
+
+    /// Host-owned, process-local namespace directory. All coordinator clones
+    /// share this instance. Callers must already have authority for the scope;
+    /// registry placement alone neither grants rights nor attaches a process.
+    #[must_use]
+    pub fn namespaces(&self) -> &NamespaceRegistry {
+        &self.inner.namespaces
     }
 
     /// The store.

@@ -67,6 +67,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -148,6 +149,7 @@ pub struct JobRuntimeBuilder<S, E> {
     workspace_root: Option<PathBuf>,
     lease_ttl: Option<Duration>,
     output_capture: Option<OutputCapture>,
+    namespace_capacity: Option<NonZeroUsize>,
 }
 
 impl<S, E> JobRuntimeBuilder<S, E> {
@@ -160,6 +162,7 @@ impl<S, E> JobRuntimeBuilder<S, E> {
             workspace_root: self.workspace_root,
             lease_ttl: self.lease_ttl,
             output_capture: self.output_capture,
+            namespace_capacity: self.namespace_capacity,
         }
     }
 
@@ -172,6 +175,7 @@ impl<S, E> JobRuntimeBuilder<S, E> {
             workspace_root: self.workspace_root,
             lease_ttl: self.lease_ttl,
             output_capture: self.output_capture,
+            namespace_capacity: self.namespace_capacity,
         }
     }
 
@@ -193,6 +197,13 @@ impl<S, E> JobRuntimeBuilder<S, E> {
     /// Sets the lease TTL (default 30 s; heartbeats run at TTL/3).
     pub fn lease_ttl(mut self, ttl: Duration) -> Self {
         self.lease_ttl = Some(ttl);
+        self
+    }
+
+    /// Sets the bounded namespace directory capacity, including tombstones.
+    /// The directory is local to this coordinator and is not an authority grant.
+    pub fn namespace_capacity(mut self, capacity: NonZeroUsize) -> Self {
+        self.namespace_capacity = Some(capacity);
         self
     }
 
@@ -234,6 +245,9 @@ impl<S: CoordinatorStore, E: Executor> JobRuntimeBuilder<S, E> {
         if let Some(capture) = self.output_capture {
             config.output_capture = capture;
         }
+        if let Some(capacity) = self.namespace_capacity {
+            config.namespace_capacity = capacity;
+        }
         Ok(JobRuntime {
             coordinator: Coordinator::new(self.store, self.executor, config)?,
         })
@@ -264,6 +278,7 @@ impl JobRuntime<Unset, Unset> {
             workspace_root: None,
             lease_ttl: None,
             output_capture: None,
+            namespace_capacity: None,
         }
     }
 }
@@ -316,6 +331,13 @@ impl<S: CoordinatorStore, E: Executor> JobRuntime<S, E> {
         &self.coordinator.config().runner_id
     }
 
+    /// The shared host namespace directory (expert API). Logical lifecycle
+    /// only; kernel placement, lease recovery, and grants remain separate.
+    #[must_use]
+    pub fn namespaces(&self) -> &NamespaceRegistry {
+        self.coordinator.namespaces()
+    }
+
     /// The underlying coordinator (expert API).
     #[must_use]
     pub fn coordinator(&self) -> &Coordinator<S, E> {
@@ -346,6 +368,61 @@ mod tests {
 
     fn ctx<E: fmt::Display>(context: &'static str) -> impl FnOnce(E) -> TestError {
         move |error| TestError(format!("{context}: {error}"))
+    }
+
+    #[test]
+    fn runtime_clone_shares_bounded_namespace_owner() -> TestResult {
+        use super::{JobScopeId, NamespaceRegistryError, NamespaceSegment};
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store =
+            FsJobRecordStore::create_ambient(&dir.path().join("jobs")).map_err(ctx("store"))?;
+        let capacity = NonZeroUsize::new(1).ok_or_else(|| TestError("capacity".into()))?;
+        let runtime = JobRuntime::builder()
+            .namespace_capacity(capacity)
+            .store(store)
+            .executor(LinuxExecutor::default())
+            .workspace_root(dir.path())
+            .build()
+            .map_err(ctx("build"))?;
+        let clone = runtime.clone();
+        let scope = JobScopeId::new("workspace").map_err(ctx("scope"))?;
+        let root = runtime
+            .namespaces()
+            .register_root(
+                scope.clone(),
+                NamespaceSegment::new("owner").map_err(ctx("root"))?,
+            )
+            .map_err(ctx("register"))?;
+        assert!(
+            clone
+                .namespaces()
+                .is_current(&root)
+                .map_err(ctx("current"))?
+        );
+        assert!(std::ptr::eq(
+            clone.namespaces(),
+            runtime.coordinator().namespaces()
+        ));
+        assert!(matches!(
+            clone.namespaces().register_root(
+                scope,
+                NamespaceSegment::new("another").map_err(ctx("other"))?
+            ),
+            Err(NamespaceRegistryError::CapacityExhausted)
+        ));
+        clone
+            .namespaces()
+            .retire_subtree(&root)
+            .map_err(ctx("retire"))?;
+        assert!(
+            !runtime
+                .namespaces()
+                .is_current(&root)
+                .map_err(ctx("fenced"))?
+        );
+        Ok(())
     }
 
     #[tokio::test]
