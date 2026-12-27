@@ -80,18 +80,24 @@ internal class FollowUpStore(
      */
     inner class QueueWindow(private val target: FollowUpKey) {
         private var expected: String? = null
+        private var unconfirmed: String? = null
 
         private fun revision(): String = sealedBytes(target)?.let(::sha256Hex).orEmpty()
 
         fun load(): FollowUpLoad = synchronized(Lock) {
             expected = null
+            unconfirmed = null
             readLocked(target) { bytes -> expected = bytes?.let(::sha256Hex).orEmpty() }
         }
 
-        fun save(queue: FollowUpQueue): QueueWrite = synchronized(Lock) {
+        fun save(queue: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite = synchronized(Lock) {
             var replaced = false
             try {
-                if (expected == null || expected != revision()) return@synchronized QueueWrite.Rejected
+                // A failed handoff to the composer may undo only its own replacement.
+                // Restored plaintext would hide a change from paused to waiting.
+                val before = if (undoUnconfirmed) unconfirmed else expected
+                unconfirmed = null
+                if (before == null || before != revision()) return@synchronized QueueWrite.Rejected
                 saveLocked(target, queue) { replaced = true }
                 expected = revision()
                 QueueWrite.Saved
@@ -99,8 +105,16 @@ internal class FollowUpStore(
                 throw cancelled
             } catch (_: Exception) {
                 if (!replaced) return@synchronized QueueWrite.Rejected
-                // Require a fresh read before another change, including the start of delivery.
+                // Read back under the same lock. Normal writes, including the start of
+                // delivery, still require an explicit reload after an uncertain save.
                 expected = null
+                unconfirmed = try {
+                    revision()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 QueueWrite.Unconfirmed
             }
         }

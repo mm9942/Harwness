@@ -20,9 +20,9 @@ class CloudAssistantFollowUpTest {
         var afterReplace = false
         var refuseClear = false
 
-        override suspend fun writeQueue(queue: FollowUpQueue): QueueWrite {
+        override suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean): QueueWrite {
             if (refuseClear && queue.items.isEmpty()) return QueueWrite.Rejected
-            val result = super<AssistantFollowUpStorage>.writeQueue(queue)
+            val result = super<AssistantFollowUpStorage>.writeQueue(queue, undoUnconfirmed)
             return if (afterReplace && result == QueueWrite.Saved) QueueWrite.Unconfirmed else result
         }
 
@@ -106,6 +106,106 @@ class CloudAssistantFollowUpTest {
         assertNull(followUps.choice(item.id))
         assertNull(followUps.next())
         assertNull(followUps.storageWarning)
+    }
+
+    @Test fun useAsNewDoesNotCopyWhenAnotherWindowAlreadyChangedTheList() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "old")
+        val shown = list.items.single()
+        disk.refuseClear = true
+        disk.queue = FollowUpQueue(listOf(FollowUp("other", "other window")))
+        list.moveToDraft(shown) { error("the stale text must not reach the composer") }
+        assertEquals(shown, list.items.single())
+        assertFalse(list.canMove)
+        assertNull(list.next())
+        list.reload()
+        assertEquals("other window", list.items.single().text)
+        list.moveToDraft(shown) { error("a stale tap must do nothing") }
+        assertEquals("other window", disk.queue?.items?.single()?.text)
+    }
+
+    @Test fun movingTextHoldsDeliveryAndRestoresTheQueueIfTheOwnerHasTyped() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val original = list.items
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        var draft = ""
+        val moving = async(start = CoroutineStart.UNDISPATCHED) {
+            list.moveToDraft(original.first()) { text ->
+                if (draft.isNotEmpty()) false else { draft = text; true }
+            }
+        }
+        try {
+            assertNull(list.next())
+            assertFalse(list.canMove)
+            list.moveToDraft(original.first()) { error("a second tap cannot move the same text") }
+            draft = "typed while saving"
+        } finally {
+            gate.complete(Unit)
+        }
+        moving.await()
+        assertEquals("typed while saving", draft)
+        assertEquals(original, list.items)
+        assertEquals(original, disk.queue?.items)
+        assertTrue(list.canMove)
+    }
+
+    @Test fun anUnconfirmedRemovalKeepsOneCopyAndHoldsTheNextMessage() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        disk.afterReplace = true
+        val draft = mutableListOf<String>()
+        list.moveToDraft(list.items.first()) { draft.add(it) }
+        assertEquals(listOf("one"), draft)
+        assertEquals("two", list.items.single().text)
+        assertEquals(R.string.assistant_follow_up_queue_unconfirmed, list.storageWarning)
+        assertNull(list.next())
+        disk.afterReplace = false
+        list.reload()
+        assertEquals("two", list.items.single().text)
+        assertNull(list.next())
+    }
+
+    @Test fun hidingWhileMovingNeverRefillsAPrivateComposer() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        val moving = async(start = CoroutineStart.UNDISPATCHED) {
+            list.moveToDraft(list.items.first()) { error("the chat is no longer visible") }
+        }
+        list.hide()
+        gate.complete(Unit)
+        moving.await()
+        assertTrue(list.items.isEmpty())
+        assertEquals(listOf("one", "two"), disk.queue?.items?.map { it.text })
+    }
+
+    @Test fun anEditorAdmitsOneFrozenSaveAtATimeAndReopensAfterFailure() = runBlocking {
+        val edit = AssistantFollowUpEdit("message", "first")
+        val gate = CompletableDeferred<Unit>()
+        val saved = mutableListOf<String>()
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            edit.save { _, text ->
+                gate.await()
+                saved += text
+                false
+            }
+        }
+        try {
+            assertTrue(edit.saving)
+            edit.update("late edit")
+            assertEquals("first", edit.text)
+            assertFalse(edit.save { _, _ -> error("second save admitted") })
+        } finally {
+            gate.complete(Unit)
+        }
+        assertFalse(pending.await())
+        assertFalse(edit.saving)
+        edit.update("retry")
+        assertTrue(edit.save { _, text -> saved.add(text) })
+        assertEquals(listOf("first", "retry"), saved)
     }
 
     @Test fun aSlowSaveCannotReleaseAProvisionalMessage() = runBlocking {

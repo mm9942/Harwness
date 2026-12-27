@@ -121,6 +121,29 @@ class FollowUpStoreTest {
     }
 
     @Test
+    fun cancelledMoveMayUndoOnlyTheExactUnconfirmedReplacement() {
+        val target = key(cloud(session = CloudFollowUps))
+        var fail = false
+        val disk = FollowUpStore(root, { ByteArray(32) { 7 } }, { directory ->
+            if (fail && directory.parentFile == root) throw IOException("directory sync failed")
+        }, 1_000_000L)
+        val window = disk.QueueWindow(target)
+        assertEquals(FollowUpLoad.Missing, window.load())
+        assertEquals(QueueWrite.Saved, window.save(one("original")))
+        fail = true
+        assertEquals(QueueWrite.Unconfirmed, window.save(FollowUpQueue()))
+        fail = false
+        assertEquals(QueueWrite.Saved, window.save(one("original"), undoUnconfirmed = true))
+        fail = true
+        assertEquals(QueueWrite.Unconfirmed, window.save(one("newer")))
+        fail = false
+        // A later writer saved the same restored text, but resumed delivery.
+        disk.save(target, one("newer").resume())
+        assertEquals(QueueWrite.Rejected, window.save(one("original"), undoUnconfirmed = true))
+        assertEquals(FollowUpLoad.Found(one("newer")), window.load())
+    }
+
+    @Test
     fun aQueueReturnsPausedOrUncertain() {
         val long = "ü".repeat(40_000)
         val target = key(cloud())

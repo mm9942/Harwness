@@ -63,9 +63,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -124,7 +126,7 @@ internal interface AssistantFollowUpStorage {
 
     /** Waiting lists maintain an independent view of the file in each window. */
     suspend fun readQueue(): FollowUpLoad = load()?.let { FollowUpLoad.Found(it) } ?: FollowUpLoad.Missing
-    suspend fun writeQueue(queue: FollowUpQueue): QueueWrite {
+    suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite {
         if (queue.items.isEmpty()) clear() else if (!save(queue)) return QueueWrite.Rejected
         return QueueWrite.Saved
     }
@@ -155,9 +157,9 @@ private class SavedFollowUps(
         window.load()
     }
 
-    override suspend fun writeQueue(queue: FollowUpQueue): QueueWrite = onDisk(QueueWrite.Rejected) {
+    override suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean): QueueWrite = onDisk(QueueWrite.Rejected) {
         check(reset == sessions.resets && !store.hasPendingReset())
-        window.save(queue)
+        window.save(queue, undoUnconfirmed)
     }
 
     private suspend fun <T> onDisk(failed: T, use: () -> T): T = withContext(Dispatchers.IO) {
@@ -205,10 +207,11 @@ internal class AssistantFollowUps(
         private set
     var adding by mutableStateOf(false)
         private set
+    private var moving by mutableStateOf(false)
     var storageWarning by mutableStateOf<Int?>(null)
         private set
     private var reloading by mutableStateOf(false)
-    val canReload get() = storage != null && loaded && !adding && !hidden && !reloading &&
+    val canReload get() = storage != null && loaded && !adding && !moving && !hidden && !reloading &&
         storageWarning != null && queue.items.none { it.state == FollowUpState.Sending }
     /** Why a paused message was not sent, as a string resource. */
     var reasons by mutableStateOf(emptyMap<String, Int>())
@@ -217,7 +220,8 @@ internal class AssistantFollowUps(
         private set
     val durable: Boolean get() = storage != null
     val full: Boolean get() = queue.items.size >= MaxFollowUps
-    val canAdd: Boolean get() = loaded && !hidden && !adding && !reloading && !full && storageWarning == null
+    val canMove: Boolean get() = loaded && !hidden && !adding && !moving && !reloading && storageWarning == null
+    val canAdd: Boolean get() = canMove && !full
     val unresolved: Boolean get() = queue.items.any { it.state == FollowUpState.Uncertain }
 
     fun item(id: String): FollowUp? = queue.items.firstOrNull { it.id == id }
@@ -233,9 +237,9 @@ internal class AssistantFollowUps(
 
     /** Its ID may already stand for the present text at the host. */
     fun canEdit(id: String): Boolean =
-        id !in delivered && item(id)?.state.let { it == FollowUpState.Waiting || it == FollowUpState.Paused }
+        !moving && id !in delivered && item(id)?.state.let { it == FollowUpState.Waiting || it == FollowUpState.Paused }
 
-    fun next(): FollowUp? = if (hidden || adding || reloading || storageWarning != null) null else queue.nextToSend()
+    fun next(): FollowUp? = if (hidden || adding || moving || reloading || storageWarning != null) null else queue.nextToSend()
 
     suspend fun load() {
         if (loaded) return
@@ -324,7 +328,7 @@ internal class AssistantFollowUps(
     }
 
     suspend fun remove(id: String) {
-        if (reloading || storageWarning != null) return
+        if (moving || reloading || storageWarning != null) return
         val before = queue
         val after = before.remove(id)
         if (after === before) return
@@ -332,14 +336,48 @@ internal class AssistantFollowUps(
         if (save()) forget(id) else if (queue === after) queue = before
     }
 
+    /** Hand a message to an empty composer only after the file changed. A denied
+     * replacement must never leave the same text in both the queue and the editor. */
+    suspend fun moveToDraft(displayed: FollowUp, use: (String) -> Boolean) {
+        if (!canMove || item(displayed.id) !== displayed) return
+        val caller = currentCoroutineContext()
+        val visit = cleared
+        moving = true
+        try {
+            withContext(NonCancellable) {
+                saving.withLock {
+                    if (!caller.isActive || hidden || visit !== cleared || storageWarning != null ||
+                        item(displayed.id) !== displayed) return@withLock
+                    val remaining = queue.remove(displayed.id)
+                    if (remaining === queue) return@withLock
+                    val result = persist(remaining)
+                    if (result == QueueWrite.Rejected || visit !== cleared || item(displayed.id) !== displayed) return@withLock
+                    // A directory sync failure follows a completed replacement. The list
+                    // stays blocked until reload, but the removed text must survive once.
+                    if (caller.isActive && !hidden && use(displayed.text)) {
+                        queue = queue.remove(displayed.id)
+                        forget(displayed.id)
+                    } else {
+                        // The owner typed meanwhile, changed chats or closed this screen.
+                        // Keep the original in its place. Never overwrite another writer.
+                        persist(queue, undoUnconfirmed = result == QueueWrite.Unconfirmed)
+                    }
+                }
+            }
+        } finally {
+            moving = false
+        }
+    }
+
     suspend fun resume() {
+        if (moving || reloading || hidden) return
         reasons = emptyMap()
         queue = queue.resume()
         save()
     }
 
     fun canResumeCloud(displayed: List<FollowUp>, choice: AssistantSendChoice?): Boolean =
-        loaded && !hidden && !adding && !reloading && storageWarning == null && displayed == items &&
+        canMove && displayed == items &&
             displayed.any { it.state == FollowUpState.Paused } &&
             (choice != null || displayed.none { it.state == FollowUpState.Paused && it.id !in choices })
 
@@ -431,7 +469,7 @@ internal class AssistantFollowUps(
 
     /** Only on a tap. The saved state stays unclear until [begin] saves it again. */
     fun resend(id: String) {
-        if (!canResend(id)) return
+        if (moving || reloading || storageWarning != null || !canResend(id)) return
         checked -= id
         checkedAgain -= id
         queue = queue.with(id, FollowUpState.Waiting)
@@ -484,12 +522,12 @@ internal class AssistantFollowUps(
         saving.withLock { persist(queue) == QueueWrite.Saved }
     }
 
-    private suspend fun persist(current: FollowUpQueue): QueueWrite {
+    private suspend fun persist(current: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite {
         if (storage == null) return QueueWrite.Saved
         // An earlier delivery must still count after a restart, also while its resend waits.
         val result = storage.writeQueue(current.copy(items = current.items.map {
             if (it.id in delivered && it.state != FollowUpState.Sending) it.copy(state = FollowUpState.Uncertain) else it
-        }))
+        }), undoUnconfirmed)
         storageWarning = when (result) {
             QueueWrite.Saved -> null
             QueueWrite.Rejected -> R.string.assistant_follow_up_queue_changed
@@ -623,6 +661,24 @@ internal fun AssistantForegroundCheck(lifecycle: Lifecycle, owner: Any, check: s
 /** The message whose text is being changed. Nothing is sent while it is open. */
 internal class AssistantFollowUpEdit(val id: String, text: String) {
     var text by mutableStateOf(text)
+        private set
+    var saving by mutableStateOf(false)
+        private set
+
+    fun update(value: String) {
+        if (!saving) text = value
+    }
+
+    suspend fun save(write: suspend (String, String) -> Boolean): Boolean {
+        if (saving) return false
+        val submitted = text
+        saving = true
+        return try {
+            write(id, submitted)
+        } finally {
+            saving = false
+        }
+    }
 }
 
 @Composable
@@ -732,7 +788,7 @@ private fun AssistantFollowUpEditor(
     var refused by remember(edit) { mutableStateOf(false) }
     val valid = edit.text.isBlank() || accepts(edit.text)
     AlertDialog(
-        onDismissRequest = onClose,
+        onDismissRequest = { if (!edit.saving) onClose() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
         title = { Text(stringResource(R.string.assistant_follow_up_edit_title)) },
         text = {
@@ -740,7 +796,8 @@ private fun AssistantFollowUpEditor(
             CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
                 OutlinedTextField(
                     value = edit.text,
-                    onValueChange = { edit.text = it; refused = false },
+                    readOnly = edit.saving,
+                    onValueChange = { edit.update(it); refused = false },
                     isError = !valid || refused,
                     supportingText = if (valid && !refused) null
                     else ({ Text(stringResource(if (valid) R.string.assistant_follow_up_queue_changed else R.string.assistant_follow_up_invalid)) }),
@@ -751,13 +808,17 @@ private fun AssistantFollowUpEditor(
             }
         },
         confirmButton = {
-            TextButton(enabled = edit.text.isNotBlank() && valid, onClick = {
-                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    if (onSave(edit.id, edit.text)) onClose() else refused = true
+            TextButton(enabled = !edit.saving && edit.text.isNotBlank() && valid, onClick = {
+                if (!edit.saving) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    if (edit.save(onSave)) onClose() else refused = true
                 }
             }) { Text(stringResource(R.string.assistant_follow_up_save)) }
         },
-        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.common_cancel)) } },
+        dismissButton = {
+            TextButton(enabled = !edit.saving, onClick = { if (!edit.saving) onClose() }) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
     )
 }
 
@@ -1288,12 +1349,14 @@ internal fun CloudAssistantScreen(
                     }
                 },
                 onUseAsNew = { item ->
-                    if (draft.isBlank()) {
-                        draft = item.text
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(item.id) }
+                    if (draft.isBlank()) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        followUps.moveToDraft(item) { text ->
+                            if (draft.isNotBlank() || snapshot?.status != MobileCloudAssistantStatus.READY) false
+                            else { draft = text; true }
+                        }
                     }
                 },
-                canUseAsNew = draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
+                canUseAsNew = followUps.canMove && draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
                 onCheck = { enqueue(CloudAssistantCommand.Status) },
                 canCheck = idle,
                 canEdit = followUps::canEdit,

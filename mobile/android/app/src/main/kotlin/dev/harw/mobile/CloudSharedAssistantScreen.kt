@@ -392,12 +392,14 @@ internal fun CloudSharedAssistantScreen(
                 onRemove = { id -> scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(id) } },
                 onResume = { scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.resume() } },
                 onUseAsNew = { item ->
-                    if (draft.isBlank()) {
-                        draft = item.text
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(item.id) }
+                    if (draft.isBlank()) scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        followUps.moveToDraft(item) { text ->
+                            if (draft.isNotBlank() || page != SharedPage.Conversation || !canReadSharedHistory(snapshot?.status)) false
+                            else { draft = text; true }
+                        }
                     }
                 },
-                canUseAsNew = draft.isBlank() && writing,
+                canUseAsNew = followUps.canMove && draft.isBlank() && writing,
                 onCheck = { enqueue(CloudSharedAssistantAction.Status) },
                 canCheck = idle,
                 canEdit = followUps::canEdit,

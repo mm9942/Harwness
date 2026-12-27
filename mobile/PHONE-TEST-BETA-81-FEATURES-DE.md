@@ -491,6 +491,10 @@ können dort ebenfalls geschrieben haben.
     `A/m` und die ursprüngliche Auswahl zeigen. Fehlt der Austausch vor
     dem Versand, muss die Nachricht auf deine Entscheidung warten.
     Beim Gateway-Standard legt der Server das Modell erst beim Versand fest.
+13. Öffne in zwei Fenstern dieselbe Liste mit einer Nachricht, deren
+    Zustellung unklar ist. Entferne sie im ersten Fenster. Tippe im zweiten
+    auf **Als neue Nachricht verwenden**. Das Eingabefeld muss leer bleiben.
+    Lade die Liste neu und prüfe, dass die Nachricht verschwunden ist.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
