@@ -6,7 +6,7 @@ use harw_types::{ApprovalActor, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, TransactionBehavior};
 
-fn claim() -> Result<JobClaim, Error> {
+fn fresh_claim() -> Result<JobClaim, Error> {
     let now = Timestamp::now();
     let mut job = Job::new(
         WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -63,12 +63,19 @@ fn ledger(key: &dyn DekWrapper) -> Ledger<'_> {
 fn unknown_keeps_every_hold_and_a_changed_assignment_cannot_resume() -> Result<(), Error> {
     let (admission, plan, scope) = inputs();
     let stage = fixture(&admission, &plan, &scope, false);
-    let claim = claim()?;
+    let claim = fresh_claim()?;
     let mut a = assignment(&stage, &claim);
     let (mut db, key, head) = setup(&a)?;
     let ledger = ledger(&key);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
+    let mut replacement = admission.clone();
+    replacement.request.operation_id += 1;
+    replacement.request.budget_reservation.operation_id += 1;
+    replacement.request.budget_reservation.id += 1;
+    let other = fixture(&replacement, &plan, &scope, false);
+    assert!(matches!(ledger.assign(&tx, head, &assignment(&other, &claim), || Ok(1)),
+        Err(Error::Conflict)));
     assert!(ledger.compare_exchange(&tx, head, &a, Change::Reserve,
         || Err(Error::Revoked)).is_err());
     assert!(ledger.compare_exchange(&tx, head, &a, Change::Reserve, || Ok(50)).is_err());
@@ -81,6 +88,7 @@ fn unknown_keeps_every_hold_and_a_changed_assignment_cannot_resume() -> Result<(
     let unknown = ledger.compare_exchange(&tx, held, &a, Change::Unknown, || Ok(2))?;
     tx.commit().map_err(|_| Error::Unknown)?;
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
+    assert!(ledger.reopen(&tx, unknown, &a, || Ok(3)).is_err());
     assert!(matches!(ledger.readback(&tx, unknown, &a, || Ok(3))?, Allocation::Unknown));
     assert!(ledger.compare_exchange(&tx, unknown, &a, Change::Reserve, || Ok(3)).is_err());
     let book = ledger.load(&tx, unknown)?;
@@ -92,7 +100,7 @@ fn unknown_keeps_every_hold_and_a_changed_assignment_cannot_resume() -> Result<(
 fn the_last_exhausted_limit_prevents_all_debits() -> Result<(), Error> {
     let (admission, plan, scope) = inputs();
     let stage = fixture(&admission, &plan, &scope, false);
-    let claim = claim()?;
+    let claim = fresh_claim()?;
     let a = assignment(&stage, &claim);
     let (mut db, key, head) = setup(&a)?;
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
@@ -108,7 +116,7 @@ fn the_last_exhausted_limit_prevents_all_debits() -> Result<(), Error> {
 fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> Result<(), Error> {
     let (admission, plan, scope) = inputs();
     let stage = fixture(&admission, &plan, &scope, false);
-    let claim = claim()?;
+    let claim = fresh_claim()?;
     let a = assignment(&stage, &claim);
     let (mut db, key, head) = setup(&a)?;
     let ledger = ledger(&key);
@@ -152,6 +160,11 @@ fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> R
     assert!(ledger.compare_exchange(&tx, done, &a, settle("fixture literal"), || Ok(3)).is_err());
     let book = ledger.load(&tx, done)?;
     assert!(book.balances.iter().all(|b| (b.tokens, b.micros, b.admissions) == (98, 39, 1)));
+    let sealed = ledger.reopen(&tx, done, &a, || Ok(3))?;
+    assert!(sealed.matches(&stage, &claim, a.binding, a.recipient));
+    assert!(!sealed.matches(&stage, &claim, [9; 32], a.recipient));
+    assert!(!sealed.matches(&stage, &claim, a.binding, [9; 32]));
+    assert!(!sealed.matches(&stage, &fresh_claim()?, a.binding, a.recipient));
     let Allocation::Settled(row) = ledger.readback(&tx, done, &a, || Ok(3))? else {
         return Err(Error::Stale);
     };

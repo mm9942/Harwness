@@ -55,8 +55,9 @@ pub struct Ledger<'a> {
     pub key: &'a dyn DekWrapper,
 }
 
-/// The live, already reviewed assignment. Retain the original lease token
-/// across heartbeats. No client request is decoded into this structure.
+/// The live, already reviewed assignment. Retain the original claim snapshot
+/// across heartbeats and validate its token against the live lease.
+/// No client request is decoded into this structure.
 pub struct Assignment<'a> {
     pub stage: &'a Stage<'a>,
     pub claim: &'a JobClaim,
@@ -91,6 +92,7 @@ struct Book {
 
 #[derive(Serialize, Deserialize)]
 struct Row {
+    job: Digest,
     operation: u64,
     reservation: u64,
     assignment: Digest,
@@ -106,6 +108,12 @@ enum Status {
 }
 
 impl Assignment<'_> {
+    // The private store accepts one immutable permit and one operation
+    // per WorkId. A replacement lease or changed IDs cannot reopen it.
+    fn job_key(&self) -> Digest {
+        blake3::derive_key("harwness.paired.owner.work-id.v1", self.claim.job.id.as_str().as_bytes())
+    }
+
     fn buckets(&self) -> [Bucket; 5] {
         [Bucket::Job(self.stage.job.job), Bucket::Account(self.account),
             Bucket::Route(self.route), Bucket::Model(self.model), Bucket::Translate]
@@ -140,7 +148,8 @@ impl Book {
     fn position(&self, a: &Assignment<'_>) -> Result<usize, Error> {
         let pin = a.pin(self.domain)?;
         let r = &a.stage.admission.request;
-        self.rows.iter().position(|row| row.operation == r.operation_id
+        let job = a.job_key();
+        self.rows.iter().position(|row| row.job == job && row.operation == r.operation_id
             && row.reservation == r.budget_reservation.id && row.assignment == pin)
             .ok_or(Error::Stale)
     }
@@ -192,5 +201,40 @@ impl Book {
         };
         self.rows[i].state = status;
         Ok(())
+    }
+}
+
+/// One owner readback for an exact assignment. Only Ledger::reopen can
+/// construct it. The final publication fence checks the same domain and head.
+pub struct Reopened {
+    domain: Domain,
+    head: Head,
+    claim: JobClaim,
+    stage: Digest,
+    binding: Digest,
+    recipient: Digest,
+    row: Box<Readback>,
+}
+
+impl Reopened {
+    fn matches(
+        &self, stage: &Stage<'_>, claim: &JobClaim, binding: Digest, recipient: Digest,
+    ) -> bool {
+        &self.claim == claim && self.binding == binding && self.recipient == recipient
+            && stage.review_commitment().ok() == Some(self.stage)
+    }
+
+    /// Consume the verified owner row and the original bridge commit together.
+    /// The host checks the live authority and checkpoint inside publication.
+    pub fn deliver<T>(
+        self, commit: super::settlement::Commit, stage: &Stage<'_>, claim: &JobClaim,
+        binding: Digest, recipient: Digest,
+        publish: impl FnOnce(crate::delivery::Delivery<'_>, Domain, Head) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if !self.matches(stage, claim, binding, recipient) { return Err(Error::Stale); }
+        let Self { domain, head, row, .. } = self;
+        commit.deliver(stage, claim, binding, recipient, *row, |output| {
+            publish(output, domain, head)
+        })
     }
 }

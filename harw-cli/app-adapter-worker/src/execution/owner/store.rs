@@ -111,7 +111,8 @@ impl Ledger<'_> {
         let mut book = self.load(tx, expected)?;
         let r = &a.stage.admission.request;
         if book.rows.len() >= MAX_ROWS { return Err(Error::Busy); }
-        if book.rows.iter().any(|row| row.operation == r.operation_id
+        let job = a.job_key();
+        if book.rows.iter().any(|row| row.job == job || row.operation == r.operation_id
             || row.reservation == r.budget_reservation.id)
         {
             return Err(Error::Conflict);
@@ -121,7 +122,7 @@ impl Ledger<'_> {
         }
         let assignment = a.pin(self.domain)?;
         book.rows.push(Row {
-            operation: r.operation_id, reservation: r.budget_reservation.id,
+            job, operation: r.operation_id, reservation: r.budget_reservation.id,
             assignment, state: Status::Available,
         });
         self.save(tx, Some(expected), book, || {
@@ -157,6 +158,22 @@ impl Ledger<'_> {
             Status::Reserved => Allocation::Reserved,
             Status::Unknown => Allocation::Unknown,
             Status::Settled(batch) => Allocation::Settled(Box::new(batch.open(a.stage)?)),
+        })
+    }
+
+    /// Supply run_managed with an actual settled row. Keep the authoritative
+    /// checkpoint guard separate from this short read transaction.
+    pub fn reopen(
+        &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
+        current: impl FnOnce() -> Result<u64, Error>,
+    ) -> Result<Reopened, Error> {
+        let Allocation::Settled(row) = self.readback(tx, expected, a, current)? else {
+            return Err(Error::Stale);
+        };
+        Ok(Reopened {
+            domain: self.domain, head: expected, claim: a.claim.clone(),
+            stage: a.stage.review_commitment().map_err(|_| Error::Stale)?,
+            binding: a.binding, recipient: a.recipient, row,
         })
     }
 }
