@@ -352,6 +352,7 @@ async fn canonical_root(path: PathBuf) -> Result<PathBuf, HostError> {
 struct SlotState {
     record: HostedSessionRecord,
     arbiter: Arbiter,
+    chat: app_chat::Correlation,
     ring: LiveRing,
     /// Last turn that ended here; its late events never reopen it.
     ended_turn: Option<TurnId>,
@@ -414,6 +415,7 @@ impl SlotState {
         Self {
             record,
             arbiter: Arbiter::new(limits),
+            chat: app_chat::Correlation::default(),
             ring: LiveRing::default(),
             ended_turn: None,
             last_terminal: None,
@@ -2364,6 +2366,8 @@ struct SlotSink {
     rewrite_receipt: Option<String>,
 }
 
+mod app_chat;
+pub use app_chat::{ChatEvidence, ChatObservation};
 mod work_audit;
 
 impl EventSink for SlotSink {
@@ -2546,6 +2550,8 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
                 let Some(input) = state.arbiter.next_input() else {
                     return;
                 };
+                let durable = state.durable_head;
+                state.chat.begin(&input, durable);
                 // Normally taken at submit already; a queue resumed after a
                 // restart takes it here (plan §3.5: no turn without lease).
                 match host.ensure_lease(&slot.id, &mut state) {
@@ -2597,6 +2603,10 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
                     .as_ref()
                     .map(|_| input.client_msg_id.clone()),
             });
+            let sink = match slot.lock() {
+                Ok(state) => state.chat.wrap(sink),
+                Err(_) => return,
+            };
             let outcome = host
                 .driver
                 .run_turn(input, cancel_rx, sink)
@@ -2631,7 +2641,8 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
     let Ok(mut state) = slot.lock() else {
         return false;
     };
-    if let Ok(head) = host.transcripts.head(&slot.id) {
+    let observed_head = host.transcripts.head(&slot.id).ok();
+    if let Some(head) = observed_head {
         state.durable_head = head;
     }
     state.cancel = None;
@@ -2645,6 +2656,19 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
         } else {
             outcome
         };
+    let generation = state.record.generation;
+    let live = !state.record.state.is_terminal() && (state.lease.is_some() || host.share().is_none());
+    if live {
+        let SlotState { chat, last_terminal, ring, .. } = &mut *state;
+        let terminal = match last_terminal.as_ref().map(|frame| &frame.frame) {
+            Some(SessionFrame::Turn(TurnEvent::TurnCompleted { turn_id, .. }))
+                if ring.is_finished() && ring.active_turn() == Some(turn_id) => Some(turn_id),
+            _ => None,
+        };
+        chat.finish(outcome, generation, observed_head, terminal);
+    } else {
+        state.chat = app_chat::Correlation::default();
+    }
     session_control::settle_stops(host, &mut state, outcome);
     match outcome {
         TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
@@ -2908,6 +2932,7 @@ fn resume_parked(
             return;
         }
         let Some(resume) = in_resume_epoch(&host, &slot, || {
+            let sink = slot.lock().ok()?.chat.wrap(sink);
             Some(host.driver.resume_after_approval(&slot.id, cancel_rx, sink))
         })
         .await
@@ -5149,8 +5174,11 @@ impl HostConnection {
             },
             live: 0,
         };
+        let eligible = idle && !params.force && state.arbiter.depth() == 0
+            && state.durable_head == head.durable && !state.background_ready;
+        let pending = state.chat.take_request(self, &input, params.expect_head, head, eligible);
         let SlotState {
-            arbiter, record, ..
+            arbiter, record, chat, ..
         } = &mut *state;
         let result = arbiter.submit_reserved(
             input,
@@ -5165,6 +5193,9 @@ impl HostConnection {
                             input,
                             self.upload_binding(&input.session_id, record.generation)?,
                         )?;
+                    }
+                    if pending.strong_count() > 0 {
+                        chat.queued = pending;
                     }
                     return Ok(());
                 }
