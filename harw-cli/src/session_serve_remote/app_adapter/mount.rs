@@ -463,22 +463,23 @@ struct IssuedRegistration {
     page: Option<harw_protocol::app_adapter::page::PageProjection>,
 }
 
-use harw_app_adapter_worker::{Authority, ExecutionError, Outcome, Stage};
+use harw_app_adapter_worker::{Authority, ExecutionError, Stage, execution::settlement::Dispatch};
+
+pub(in crate::session_serve_remote) mod completion;
 
 impl Issuer {
     /// Called only by the trusted worker with the reviewed binding from
     /// issuance, never from the remote submit handler. No lock spans inference.
-    pub(crate) fn execute_claim<A: Authority>(
+    fn execute_claim<A: Authority>(
         &self,
         member: &VerifiedUserMembership,
         binding: [u8; 32],
-        admitted: &mut worker::ManagedClaim,
+        claim: &JobClaim,
         stage: &Stage<'_>,
         owner: &mut A,
         caller: &A::Caller,
         grant: &A::Grant,
-    ) -> Result<Outcome, ExecutionError> {
-        let claim = admitted.begin(binding)?;
+    ) -> Result<Dispatch, ExecutionError> {
         let request = Request::Submit { job: claim.job.id.clone() };
         let commitment = stage.review_commitment().map_err(|_| ExecutionError::Denied)?;
         use harw_app_adapter_worker::execution::Boundary;
@@ -497,14 +498,14 @@ impl Issuer {
             }).map_err(|_| ExecutionError::Revoked)
         };
         live(Boundary::Dispatch)?;
-        stage.execute_claim(claim, owner, caller, grant, live)
+        Ok(stage.execute_managed(claim, owner, caller, grant, live))
     }
 }
 
 impl Issuer {
     /// Reconcile only from the owner's settled journal. The final callback
     /// rechecks the owner fence without re-entering the job or membership lock.
-    pub(crate) fn publish_settled(
+    fn publish_settled(
         &self,
         member: &VerifiedUserMembership,
         stage: &Stage<'_>,

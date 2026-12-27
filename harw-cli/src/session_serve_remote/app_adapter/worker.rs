@@ -1,6 +1,7 @@
 //! One private-store claim for the existing serve worker. No poller, process
 //! launch or provider fallback. Only a real profile admission activates it.
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use harw_app_adapter_worker::ExecutionError;
 use harw_job_runtime::{RunnerId, lanes::profile::{ProfileAdmission, ProfilePermit}};
 
@@ -9,7 +10,7 @@ use harw_job_runtime::{RunnerId, lanes::profile::{ProfileAdmission, ProfilePermi
 pub(crate) struct ManagedClaim {
     claim: JobClaim,
     binding: [u8; 32],
-    started: bool,
+    started: AtomicBool,
     _permit: ProfilePermit,
 }
 
@@ -18,16 +19,19 @@ impl ManagedClaim {
         &self.claim
     }
 
-    pub(super) fn begin(&mut self, binding: [u8; 32]) -> Result<&JobClaim, ExecutionError> {
-        if self.started || binding != self.binding || !self.claim.lease.matches_token(&self.claim.token) {
+    pub(super) fn begin(&self, binding: [u8; 32]) -> Result<&JobClaim, ExecutionError> {
+        // The native transaction already borrows claim(). Acquiring the
+        // one-shot send right must not replace or clone that assignment.
+        if binding != self.binding || !self.claim.lease.matches_token(&self.claim.token)
+            || self.started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
             return Err(ExecutionError::Revoked);
         }
-        self.started = true;
         Ok(&self.claim)
     }
 
     pub(super) fn matches(&self, binding: [u8; 32], claim: &JobClaim) -> bool {
-        self.started && self.binding == binding && self.claim.token == claim.token
+        self.started.load(Ordering::Acquire) && self.binding == binding && self.claim.token == claim.token
             && self.claim.scope == claim.scope && self.claim.job.id == claim.job.id
             && self.claim.job.attempts == claim.job.attempts
             && self.claim.lease.holder == claim.lease.holder
@@ -93,10 +97,11 @@ fn finish_admission(
             return Err(error);
         }
     };
-    Ok(ManagedClaim { claim, binding, started: false, _permit: permit })
+    Ok(ManagedClaim { claim, binding, started: AtomicBool::new(false), _permit: permit })
 }
 
-fn fail_unstarted(
+// Also used on a definite local rejection before entering owner.reserve.
+pub(super) fn fail_unstarted(
     store: &FsJobRecordStore, claim: &JobClaim, binding: [u8; 32],
 ) -> Result<(), HostError> {
     use harw_job_store::mechanics;
@@ -127,7 +132,7 @@ fn fail_unstarted(
                 }
             } else {
                 mechanics::complete(row, &claim.token, now, JobOutcome::Failed {
-                    reason: "paired worker admission failed before dispatch".into(),
+                    reason: "paired worker refused before reservation".into(),
                 })?;
             }
             Ok(())

@@ -5,6 +5,9 @@ use harw_app_adapter_host::{Admission, Authority, Bridge, Cost, Outcome, Princip
 use harw_job_core::JobClaim;
 use jiff::Timestamp;
 
+pub mod settlement;
+use settlement::{Attempt, Dispatch};
+
 /// The caller must check owner, lease and grant on both paths. Only the
 /// settlement of an already invoked operation may outlive a visit.
 #[derive(Clone, Copy)]
@@ -32,6 +35,7 @@ struct Pinned<'a, 's, A, F> {
     claim: &'a JobClaim,
     live: F,
     phase: Phase,
+    attempt: &'a mut Attempt,
 }
 
 impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Pinned<'_, '_, A, F> {
@@ -77,6 +81,9 @@ impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Authority for
         if self.phase != Phase::Initial { return Err(Error::Conflict); }
         self.check(a, Boundary::Dispatch)?;
         self.phase = Phase::Uncertain;
+        // The call itself may lose its acknowledgement. Set the flag
+        // before crossing the first potentially durable owner boundary.
+        self.attempt.entered = true;
         self.owner.reserve(a)?;
         self.phase = Phase::Reserved;
         Ok(())
@@ -96,6 +103,7 @@ impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Authority for
         self.check(a, Boundary::Settlement)?;
         self.phase = Phase::Uncertain;
         self.owner.settle(a, r, v)?;
+        self.attempt.record(self.claim, a, v)?;
         self.phase = Phase::Settled;
         Ok(())
     }
@@ -109,7 +117,25 @@ impl Stage<'_> {
         &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
         live: impl FnMut(Boundary) -> Result<Timestamp, Error>,
     ) -> Result<Outcome, Error> {
-        let pinned = Pinned { owner, stage: self, claim, live, phase: Phase::Initial };
+        self.dispatch(claim, owner, caller, grant, live, &mut Attempt::default())
+    }
+
+    /// Classify the same single bridge invocation for a managed runner. Only
+    /// a refusal before entering owner.reserve is known to be uncharged.
+    pub fn execute_managed<A: Authority>(
+        &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
+        live: impl FnMut(Boundary) -> Result<Timestamp, Error>,
+    ) -> Dispatch {
+        let mut attempt = Attempt::default();
+        let result = self.dispatch(claim, owner, caller, grant, live, &mut attempt);
+        attempt.finish(result)
+    }
+
+    fn dispatch<A: Authority>(
+        &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
+        live: impl FnMut(Boundary) -> Result<Timestamp, Error>, attempt: &mut Attempt,
+    ) -> Result<Outcome, Error> {
+        let pinned = Pinned { owner, stage: self, claim, live, phase: Phase::Initial, attempt };
         Bridge::attach(pinned, caller)?.translate(caller, grant)
     }
 }
