@@ -1,0 +1,28 @@
+[package]
+publish.workspace = true
+name = "harw-python-core"
+description = "Pure plan model for structured Python work: versioned IR, strict decoding, bounded validation and canonical plan digests (no CPython, no IO, no async, no authority)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Layer `F` in `xtask/arch-policy.toml`. The `forbidden_crates` entry there
+# keeps PyO3, async runtimes and network stacks out of the closure.
+[dependencies]
+# The one content-addressing primitive (blake3, 32 bytes, hex on the wire).
+harw-digest = { path = "../harw-digest" }
+# `HarwId` (validated string newtypes) and `HarwError` (Display/Error/From).
+harw-macros = { path = "../harw-macros" }
+# The one definition of invisible and controlling characters.
+harw-untrusted-text = { path = "../harw-untrusted-text" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# `define_test_error!` (TestError/TestResult) for tests without panics.
+harw-test-support = { path = "../harw-test-support" }
+
+[lints]
+workspace = true
