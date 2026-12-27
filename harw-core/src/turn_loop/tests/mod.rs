@@ -1,6 +1,7 @@
 use super::*;
 
 mod attachments;
+mod discovery_guidance;
 mod personal;
 mod retrieval;
 
