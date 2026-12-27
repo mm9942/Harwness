@@ -138,9 +138,21 @@ fn reviewed_slots_share_one_cas_and_roll_back_with_owner() {
     let approval = Approval {
         job: first.job, request: &req, projection: [6; 32], grant_epoch: 8, slots: &slots,
     };
+    let source = harw_app_adapter::SourceRef {
+        dialect: harw_app_adapter::Dialect::Reader, document: 31, revision: 1,
+    };
+    let current = harw_app_adapter::Snapshot {
+        source,
+        slots: vec![
+            harw_app_adapter::TextSlot { id: 101, text: "灯".into() },
+            harw_app_adapter::TextSlot { id: 102, text: "灯".into() },
+        ],
+    };
+    let mapped = SourceSlot::from_snapshot(first.target, source, &[101, 102], &current, run)
+        .unwrap();
     let live = Settlement {
         receipt: &receipt, claim_epoch: 2, grant_epoch: 8, result_digest: [7; 32],
-        live_slots: &slots, original_run: run,
+        live_slots: &mapped, original_run: run,
     };
     let facts = || vec![
         Confirmed {
@@ -237,4 +249,52 @@ fn wrong_scope_cannot_erase_and_expired_permissions_do_not_disclose() {
     let mut wrong = SqliteCustody::attach(&db, [3; 32], other.clone()).unwrap();
     assert_eq!(Memory::new(&mut wrong, &key, other).unwrap().forget(h), Err(Error::Stale));
     assert_eq!(store.load(&s).unwrap().0, h);
+}
+
+#[test]
+fn page_source_is_exact_and_dialect_bound() {
+    use harw_app_adapter::{Dialect, Snapshot, SourceRef, TextSlot};
+    use harw_translation_memory::review::SourceSlot;
+
+    let source = SourceRef { dialect: Dialect::Browser, document: 3, revision: 1 };
+    let mut snapshot = Snapshot {
+        source,
+        slots: vec![
+            TextSlot { id: 72, text: "章".into() },
+            TextSlot { id: 19, text: "😀".into() },
+        ],
+    };
+    let run = "前章😀後";
+    let mut p = piece(6, 2);
+    p.utf8_range = (3, 10);
+    p.source_hash = Sha256::digest("章😀".as_bytes()).into();
+    let ids = [72, 19];
+    let slots = SourceSlot::from_snapshot(p, source, &ids, &snapshot, run).unwrap();
+    assert_eq!(slots[0].span, (3, 6));
+    assert_eq!(slots[1].span, (6, 10));
+    assert_eq!(slots[1].source_hash, <[u8; 32]>::from(Sha256::digest("😀".as_bytes())));
+
+    for other in [
+        SourceRef { dialect: Dialect::Reader, ..source },
+        SourceRef { document: 4, ..source },
+        SourceRef { revision: 2, ..source },
+    ] {
+        assert!(matches!(SourceSlot::from_snapshot(p, other, &ids, &snapshot, run),
+                         Err(Error::Stale)));
+    }
+    assert!(SourceSlot::from_snapshot(p, source, &[19, 72], &snapshot, run).is_err());
+    assert!(SourceSlot::from_snapshot(p, source, &[72], &snapshot, run).is_err());
+    assert!(SourceSlot::from_snapshot(p, source, &ids, &snapshot, "前章😁後").is_err());
+    snapshot.slots[1].id = 72;
+    assert!(SourceSlot::from_snapshot(p, source, &[72, 72], &snapshot, run).is_err());
+    snapshot.slots[1].id = 19;
+    snapshot.slots[1].text = "字".into();
+    assert!(SourceSlot::from_snapshot(p, source, &ids, &snapshot, run).is_err());
+
+    // The first literal alone is a valid prefix but cannot cover the piece.
+    snapshot.slots.truncate(1);
+    assert!(SourceSlot::from_snapshot(p, source, &[72], &snapshot, run).is_err());
+    snapshot.slots[0].text = "a".repeat(4097);
+    assert!(matches!(SourceSlot::from_snapshot(p, source, &[72], &snapshot, run),
+                     Err(Error::Limit)));
 }

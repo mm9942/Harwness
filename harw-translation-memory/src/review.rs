@@ -19,6 +19,74 @@ pub struct SourceSlot {
     pub source_hash: Digest,
 }
 
+impl SourceSlot {
+    /// Map a fresh, already authorized Browser or Reader capture onto a single
+    /// continuous source piece. The owner independently checks PageProjection
+    /// (including originals, dialect and Reader coordinates) before calling.
+    /// Use the frozen source ID and ordered slot IDs from that approval.
+    ///
+    /// Offsets are absolute in the original run. No normalization, separators,
+    /// substring search or reordering. A gap requires a different approved piece.
+    pub fn from_snapshot(
+        piece: PieceRef,
+        approved: harw_app_adapter::SourceRef,
+        slot_ids: &[u64],
+        snapshot: &harw_app_adapter::Snapshot,
+        original_run: &str,
+    ) -> Result<Vec<Self>> {
+        if approved.document == 0 || approved.revision == 0
+            || snapshot.source != approved || piece.source_revision != approved.revision
+            || piece.edition_or_work == 0 || piece.chunker_version == 0
+            || piece.protected_group_digest == [0; 32]
+        {
+            return Err(Error::Stale);
+        }
+        let (start, end) = piece.utf8_range;
+        if start >= end || slot_ids.is_empty() || slot_ids.len() != snapshot.slots.len() {
+            return Err(Error::Invalid);
+        }
+        // Match the PageProjection source ceilings before hashing or allocating.
+        if slot_ids.len() > 64 || end - start > 32_768 {
+            return Err(Error::Limit);
+        }
+        checked_range(original_run, piece.utf8_range, piece.source_hash)?;
+        let mut cursor = start;
+        let mut slots = Vec::with_capacity(slot_ids.len());
+        for (index, (&id, captured)) in slot_ids.iter().zip(&snapshot.slots).enumerate() {
+            if id == 0 || slot_ids[..index].contains(&id) {
+                return Err(Error::Invalid);
+            }
+            if id != captured.id {
+                return Err(Error::Stale);
+            }
+            let text = captured.text.as_str();
+            if text.len() > 4096 {
+                return Err(Error::Limit);
+            }
+            if text.trim().is_empty()
+                || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            {
+                return Err(Error::Invalid);
+            }
+            let length = u32::try_from(text.len()).map_err(|_| Error::Limit)?;
+            let next = cursor.checked_add(length).ok_or(Error::Invalid)?;
+            if next > end || original_run.get(cursor as usize..next as usize) != Some(text) {
+                return Err(Error::Stale);
+            }
+            slots.push(Self {
+                id,
+                span: (cursor, next),
+                source_hash: Sha256::digest(text.as_bytes()).into(),
+            });
+            cursor = next;
+        }
+        if cursor != end {
+            return Err(Error::Stale);
+        }
+        Ok(slots)
+    }
+}
+
 /// Frozen at approval. The host resolves the opaque protected-group digest
 /// against its immutable manifest, never from an echoed list of aliases.
 pub struct Approval<'a> {
