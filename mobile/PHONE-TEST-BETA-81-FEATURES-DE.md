@@ -523,6 +523,11 @@ können dort ebenfalls geschrieben haben.
     danach das Modellziel. Die alte Vorschau darf keinen Auftrag mehr
     auslösen. Bei deaktivierter Gedächtniserfassung muss bereits die
     Vorschau abgelehnt werden.
+19. Öffne im privaten Chat einer lokalen UIA die Bestätigung für ein
+    Anbietermodell. Lass sie offen und wähle für dieselbe UIA im zweiten
+    Fenster ein anderes Modell. Der alte Dialog muss verschwinden. Prüfe
+    beide Fenster nach erneutem Öffnen. Wiederhole den Versuch mit der
+    Modellauswahl in den Assistenteneinstellungen als erstem Fenster.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

@@ -47,8 +47,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.LocalAssistantSetup
 import uniffi.harw_mobile_ffi.MobileException
@@ -59,9 +57,6 @@ import uniffi.harw_mobile_ffi.UiaModelChoice
 import uniffi.harw_mobile_ffi.UiaStore
 
 private const val LOCAL_MODEL_PREFIX = "local-gguf/"
-
-// setUiaModel replaces model and effort together. The page can be open twice.
-internal val localUiaWrites = Mutex()
 
 /** `null` = the device default. Model names can contain slashes; only the first one separates the route. */
 internal fun localUiaModelLabel(context: Context, selection: String?): String = when {
@@ -151,12 +146,14 @@ internal fun LocalAssistantSettingsScreen(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
-    var page by remember { mutableStateOf<LocalUiaPage?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    // Capture the rendered version in callbacks, including delayed sheet results.
+    val modelRevision = localUiaModelRevision.collectAsState().value
+    var page by remember(modelRevision) { mutableStateOf<LocalUiaPage?>(null) }
+    var failed by remember(modelRevision) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<Pair<LocalUiaPlace, Int>?>(null) }
     // The UIA for which the sheet was opened.
-    var modelFor by remember { mutableStateOf<String?>(null) }
+    var modelFor by remember(modelRevision) { mutableStateOf<String?>(null) }
     var writes by remember { mutableIntStateOf(0) }
     var loads by remember { mutableIntStateOf(0) }
 
@@ -170,7 +167,7 @@ internal fun LocalAssistantSettingsScreen(
             null
         }
         // Read before or during a write: it can show the old setting again.
-        if (started != writes) return
+        if (started != writes || modelRevision != localUiaModelRevision.value) return
         page = next
         failed = next == null
         if (modelFor != next?.setup?.uiaId) modelFor = null
@@ -187,10 +184,8 @@ internal fun LocalAssistantSettingsScreen(
             try {
                 val problem = try {
                     val saved = withContext(Dispatchers.IO + NonCancellable) {
-                        localUiaWrites.withLock {
-                            UiaStore(context.filesDir.path).use { it.write() }.also {
-                                if (it) notifyRoomModelChange()
-                            }
+                        writeLocalUiaIfCurrent(modelRevision) {
+                            UiaStore(context.filesDir.path).use { it.write() }
                         }
                     }
                     if (saved) null else R.string.assistant_settings_changed
@@ -200,16 +195,16 @@ internal fun LocalAssistantSettingsScreen(
                     R.string.assistant_settings_save_failed
                 }
                 notice = problem?.let { place to it }
-                writes++
-                reload()
             } finally {
                 busy = false
+                // Reload the current revision, including failed writes and revisions
+                // that arrived in another window while this one was busy.
+                writes++
             }
         }
     }
 
-    val modelRevision by localUiaModelRevision.collectAsState()
-    LaunchedEffect(lifecycle, modelRevision) {
+    LaunchedEffect(lifecycle, modelRevision, writes) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { if (!busy) reload() }
     }
 
@@ -291,7 +286,7 @@ internal fun LocalAssistantSettingsScreen(
                         Text(stringResource(R.string.assistant_settings_model_change))
                     }
                     shown.pending?.let { pending ->
-                        StoredRoomApproval(uiaId, pending, !busy) { exact ->
+                        StoredRoomApproval(uiaId, pending, !busy, modelRevision) { exact ->
                             save(LocalUiaPlace.Model) {
                                 localAssistant().uiaId == uiaId && approveStoredRoomModel(uiaId, exact)
                             }

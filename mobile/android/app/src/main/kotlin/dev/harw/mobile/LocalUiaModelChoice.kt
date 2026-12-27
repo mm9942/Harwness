@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.LocalModel
@@ -67,6 +68,22 @@ internal fun notifyRoomModelChange() {
     modelChanges.update { it + 1 }
     notifyChatModelChange()
 }
+
+private val localUiaWrites = Mutex()
+
+/** Serialize the settings page and private room. A native write may have saved
+ * the assignment before it fails to store the separate provider approval. */
+internal suspend fun writeLocalUiaIfCurrent(revision: Long, write: () -> Boolean): Boolean =
+    localUiaWrites.withLock {
+        if (revision != localUiaModelRevision.value) return@withLock false
+        var mayHaveChanged = true
+        try {
+            mayHaveChanged = write()
+            mayHaveChanged
+        } finally {
+            if (mayHaveChanged) notifyRoomModelChange()
+        }
+    }
 
 internal fun ProviderStore.activateDeviceRoute(route: String, model: String) {
     activateRoute(route, model)
@@ -252,10 +269,14 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
     var version by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<Int?>(null) }
-    var confirming by remember { mutableStateOf<UiaModelChoice?>(null) }
+    // A provider lookup may finish after another window changes the model.
+    // Its result belongs only to the selection that started that lookup.
+    val modelRevision = localUiaModelRevision.collectAsState().value
+    var confirming by remember(modelRevision) { mutableStateOf<UiaModelChoice?>(null) }
     var openRoute by remember { mutableStateOf<String?>(null) }
-    val modelRevision by localUiaModelRevision.collectAsState()
-    val page by produceState<RoomModelPage?>(null, version, modelRevision) { value = readRoomModelPage(context, uiaId) }
+    val page by key(modelRevision) {
+        produceState<RoomModelPage?>(null, version) { value = readRoomModelPage(context, uiaId) }
+    }
     val manager = remember(context) { ModelManager(ModelStore(context.applicationContext)) }
     val download by ModelDownloads.state.collectAsState()
 
@@ -283,16 +304,19 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         selection: String?, approvedDestination: String?, pending: UiaModelChoice? = null,
     ) = act(R.string.local_uia_room_model_save_failed) {
         try {
-            withContext(Dispatchers.IO) {
-                localUiaWrites.withLock {
+            val saved = withContext(Dispatchers.IO) {
+                writeLocalUiaIfCurrent(modelRevision) {
                     if (selection?.startsWith(LocalSelection) == true) configureRoomModels(context)
                     UiaStore(context.filesDir.path).use {
-                        if (pending != null) check(it.approveStoredRoomModel(uiaId, pending))
-                        else it.saveRoomModel(uiaId = uiaId, selection = selection, approvedDestination = approvedDestination)
+                        if (pending != null) it.approveStoredRoomModel(uiaId, pending)
+                        else {
+                            it.saveRoomModel(uiaId = uiaId, selection = selection, approvedDestination = approvedDestination)
+                            true
+                        }
                     }
-                    notifyRoomModelChange()
                 }
             }
+            if (!saved) problem = R.string.assistant_settings_changed
         } finally {
             // Also after an error: show what is really stored.
             version++
@@ -304,6 +328,7 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         val choice = withContext(Dispatchers.IO) {
             UiaStore(context.filesDir.path).use { it.checkRoomModel(selection) }
         }
+        if (modelRevision != localUiaModelRevision.value) return@act
         if (choice.onDevice || choice.destination.isBlank()) problem = R.string.local_uia_room_model_check_failed
         else confirming = choice
     }
@@ -333,7 +358,7 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (shown != null) {
             (state as? LocalUiaModelState.NeedsChoice)?.pending?.let { pending ->
-                StoredRoomApproval(uiaId, pending, usable) { save(it.selection, it.destination, it) }
+                StoredRoomApproval(uiaId, pending, usable, modelRevision) { save(it.selection, it.destination, it) }
             }
             TextButton(enabled = usable, onClick = { save(null, null) }) {
                 Text(stringResource(R.string.local_uia_room_use_active_model))
@@ -394,9 +419,9 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
 
 @Composable
 internal fun StoredRoomApproval(
-    uiaId: String, pending: UiaModelChoice, enabled: Boolean, onApprove: (UiaModelChoice) -> Unit,
+    uiaId: String, pending: UiaModelChoice, enabled: Boolean, modelRevision: Long, onApprove: (UiaModelChoice) -> Unit,
 ) {
-    var review by remember(uiaId, pending.selection, pending.destination) { mutableStateOf(false) }
+    var review by remember(uiaId, pending.selection, pending.destination, modelRevision) { mutableStateOf(false) }
     TextButton(enabled = enabled, onClick = { review = true }) {
         Text(stringResource(R.string.local_uia_room_review_saved, pending.selection))
     }
