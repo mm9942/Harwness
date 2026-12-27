@@ -165,7 +165,25 @@ mod tests {
                 TextSlot { id: 18, text: "Yes".into() },
             ],
         };
-        let page = ReviewedPage::capture(&snapshot, a)?;
+        use harw_protocol::app_adapter::page::{PageProjection, source_digest};
+        let request = &a.request;
+        let approved = PageProjection {
+            document: 7, revision: 4, slot_ids: vec![77, 18],
+            originals: source_digest(7, 4, [(77, "Yes"), (18, "Yes")]).ok_or(Error::Invalid)?,
+            manifest: request.job_ref.manifest, source_hash: request.piece_ref.source_hash,
+            protected_group: request.piece_ref.protected_group_digest, input: request.input_digest,
+            projection: a.projection, route: request.budget_reservation.resolution,
+        };
+        let page = ReviewedPage::capture(&snapshot, a, &approved)?;
+        snapshot.source.document = 8;
+        assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
+        snapshot.source.document = 7;
+        snapshot.slots[1].text = "No".into();
+        assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
+        snapshot.slots[1].text = "Yes".into();
+        let mut wrong_route = approved.clone();
+        wrong_route.route = [99; 32];
+        assert!(ReviewedPage::capture(&snapshot, a, &wrong_route).is_err());
         assert!(page.bind_literals(vec!["Ja".into()]).is_err());
         let batch = page.bind_literals(vec!["Ja".into(), "Doch".into()])?;
         assert_eq!(batch.slots[0].id, 77);
@@ -189,10 +207,10 @@ mod tests {
             page.bind_literals(vec!["Doch".into(), "Ja".into()])
         }).is_err());
         snapshot.source.revision += 1;
-        assert!(ReviewedPage::capture(&snapshot, a).is_err());
+        assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
         snapshot.source.revision -= 1;
         snapshot.source.dialect = Dialect::Reader;
-        assert!(ReviewedPage::capture(&snapshot, a).is_err());
+        assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
         Ok(())
     }
 }

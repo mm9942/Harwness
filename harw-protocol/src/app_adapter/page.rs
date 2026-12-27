@@ -90,6 +90,22 @@ pub struct PageBatch {
     pub slots: Vec<Literal>,
 }
 
+/// Leave room in the 64 KiB sealed JSON record for the job, binding,
+/// recipient wrapping and ciphertext encoded as an array of decimal bytes.
+/// The actual envelope still has an independent size check at publication.
+pub const MAX_BATCH_JSON_BYTES: usize = 10 * 1024;
+
+/// Count serialized bytes without making a second plaintext copy.
+struct Remaining(usize);
+impl std::io::Write for Remaining {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("page batch too large"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 impl PageBatch {
     /// Exact ordered coverage. A missing or changed slot rejects the whole batch.
     #[must_use]
@@ -106,6 +122,7 @@ impl PageBatch {
             h.update(&(actual.text.len() as u64).to_be_bytes());
             h.update(actual.text.as_bytes());
         }
+        serde_json::to_writer(Remaining(MAX_BATCH_JSON_BYTES), self).ok()?;
         Some(*h.finalize().as_bytes())
     }
 }
@@ -174,6 +191,22 @@ mod tests {
         assert!(batch.digest().is_none());
         let mut batch = sample();
         batch.slots[0].text = "x".repeat(4097);
+        assert!(batch.digest().is_none());
+    }
+
+    #[test]
+    fn serialized_limit_counts_escaping_and_unicode_bytes() {
+        let mut batch = sample();
+        batch.slots[0].text = "文".repeat(1000);
+        assert!(batch.digest().is_some());
+        for escaped in ['"', '\\', '\n', '\t'] {
+            for slot in &mut batch.slots {
+                slot.text = format!("x{}", escaped.to_string().repeat(4095));
+            }
+            assert!(batch.digest().is_none());
+        }
+        batch.page.slot_ids = (1..=8).collect();
+        batch.slots = (1..=8).map(|id| Literal { id, text: "x".repeat(4096) }).collect();
         assert!(batch.digest().is_none());
     }
 

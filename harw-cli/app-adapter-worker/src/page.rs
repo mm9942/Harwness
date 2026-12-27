@@ -2,31 +2,26 @@
 //! selector, markup or app-selected target enters model output.
 use harw_app_adapter::{Dialect, Snapshot, private_job::{Charge, Role, Value}};
 use harw_app_adapter_host::{Admission, VerifiedOutput};
-use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection, source_digest};
+use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection};
 use harw_translation_memory::{Error, Result};
 
 #[derive(PartialEq, Eq)]
 pub struct ReviewedPage(PageProjection);
 
 impl ReviewedPage {
-    /// The native compiler supplies an approved Snapshot in text-node order.
-    /// Only the owner can authorize it against the protected group manifest.
-    pub fn capture(snapshot: &Snapshot, admission: &Admission) -> Result<Self> {
+    /// The owner supplies the independently frozen compiler projection.
+    /// Never infer approval by pairing arbitrary current text with a request.
+    pub fn capture(
+        snapshot: &Snapshot, admission: &Admission, approved: &PageProjection,
+    ) -> Result<Self> {
         let source = snapshot.source;
-        let request = &admission.request;
-        if source.dialect != Dialect::Browser || snapshot.slots.len() > 64 {
+        if source.dialect != Dialect::Browser
+            || !approved.matches_source(source.document, source.revision,
+                snapshot.slots.iter().map(|s| (s.id, s.text.as_str())))
+        {
             return Err(Error::Denied);
         }
-        let originals = source_digest(source.document, source.revision,
-            snapshot.slots.iter().map(|s| (s.id, s.text.as_str()))).ok_or(Error::Invalid)?;
-        let page = Self(PageProjection {
-            document: source.document, revision: source.revision,
-            slot_ids: snapshot.slots.iter().map(|s| s.id).collect(), originals,
-            manifest: request.job_ref.manifest, source_hash: request.piece_ref.source_hash,
-            protected_group: request.piece_ref.protected_group_digest,
-            input: request.input_digest, projection: admission.projection,
-            route: request.budget_reservation.resolution,
-        });
+        let page = Self(approved.clone());
         page.check(admission)?;
         Ok(page)
     }
