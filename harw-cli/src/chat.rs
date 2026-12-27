@@ -1171,6 +1171,17 @@ impl ModelUseSource for AssemblyModelUses {
             |source| source.uses(),
         )
     }
+
+    fn with_stable_uses(
+        &self,
+        home: &ResolvedHomeContext,
+        action: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        self.0
+            .get()
+            .ok_or_else(|| "model use source is not bound".to_owned())?
+            .with_stable_uses(home, action)
+    }
 }
 
 impl TuiAssemblyFactory for ChatTuiFactory {
@@ -3398,6 +3409,70 @@ mod tests {
     #[test]
     fn an_unbound_model_use_source_is_unreadable() {
         assert!(AssemblyModelUses::default().uses().is_err());
+    }
+
+    #[test]
+    fn assembly_model_uses_forwards_the_profile_and_holds_the_write_guard() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Probe {
+            expected: ResolvedHomeContext,
+            busy: AtomicBool,
+            held: AtomicBool,
+        }
+
+        impl ModelUseSource for Probe {
+            fn uses(&self) -> Result<Vec<ExternalUse>, String> {
+                Ok(Vec::new())
+            }
+
+            fn with_stable_uses(
+                &self,
+                home: &ResolvedHomeContext,
+                action: &mut dyn FnMut(),
+            ) -> Result<(), String> {
+                assert!(std::ptr::eq(home, &self.expected));
+                if self.busy.load(Ordering::SeqCst) {
+                    return Err("busy".to_owned());
+                }
+                self.held.store(true, Ordering::SeqCst);
+                action();
+                self.held.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let fixture = chat_fixture()?;
+        let project = harw_home::project::discover_project(&fixture.cwd, &[])
+            .map_err(ctx("discover project"))?;
+        let probe = Arc::new(Probe {
+            expected: ResolvedHomeContext::new(&fixture.home, "default".to_owned(), project)
+                .map_err(ctx("resolve profile"))?,
+            busy: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+        });
+        let source = AssemblyModelUses::default();
+        let home = &probe.expected;
+        let mut calls = 0;
+        assert!(source.with_stable_uses(home, &mut || calls += 1).is_err());
+        assert_eq!(calls, 0);
+        assert!(source.0.set(probe.clone()).is_ok());
+        assert_eq!(
+            source.with_stable_uses(home, &mut || {
+                assert!(probe.held.load(Ordering::SeqCst));
+                calls += 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 1);
+        assert!(!probe.held.load(Ordering::SeqCst));
+        probe.busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            source.with_stable_uses(home, &mut || calls += 1),
+            Err("busy".to_owned())
+        );
+        assert_eq!(calls, 1);
+        Ok(())
     }
 
     #[test]
