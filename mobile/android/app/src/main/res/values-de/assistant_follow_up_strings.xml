@@ -39,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">Die wartenden Nachrichten konnten nicht aktualisiert werden. Lade die Liste neu und prüfe den gespeicherten Stand.</string>
     <string name="assistant_follow_up_queue_unconfirmed">Das Handy konnte das Speichern nicht bestätigen. Prüfe die Liste, bevor du erneut sendest.</string>
     <string name="assistant_follow_up_reload_queue">Wartende Nachrichten neu laden</string>
+    <string name="assistant_follow_up_clear_failed">Der Zugriff ist beendet. Das Handy konnte nicht bestätigen, dass die wartenden Nachrichten dieses Chats gelöscht wurden.</string>
+    <string name="assistant_follow_up_retry_clear">Wartende Nachrichten vom Handy löschen</string>
 </resources>

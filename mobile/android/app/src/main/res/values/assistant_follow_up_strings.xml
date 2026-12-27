@@ -39,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">Could not update waiting messages. Reload the list to check what is saved.</string>
     <string name="assistant_follow_up_queue_unconfirmed">This phone could not confirm the save. Check the list before sending again.</string>
     <string name="assistant_follow_up_reload_queue">Reload waiting messages</string>
+    <string name="assistant_follow_up_clear_failed">Access ended. This phone could not confirm deletion of the waiting messages for this chat.</string>
+    <string name="assistant_follow_up_retry_clear">Delete waiting messages from this phone</string>
 </resources>

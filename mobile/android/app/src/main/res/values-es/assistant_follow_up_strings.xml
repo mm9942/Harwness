@@ -39,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">No se pudieron actualizar los mensajes pendientes. Vuelve a cargar la lista para comprobar qué se guardó.</string>
     <string name="assistant_follow_up_queue_unconfirmed">El teléfono no pudo confirmar que se guardaran los cambios. Revisa la lista antes de volver a enviar.</string>
     <string name="assistant_follow_up_reload_queue">Recargar mensajes pendientes</string>
+    <string name="assistant_follow_up_clear_failed">El acceso ha terminado. Este teléfono no pudo confirmar que se borraran los mensajes pendientes de este chat.</string>
+    <string name="assistant_follow_up_retry_clear">Borrar los mensajes pendientes de este teléfono</string>
 </resources>

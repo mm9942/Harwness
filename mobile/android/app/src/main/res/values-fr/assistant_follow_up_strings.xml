@@ -39,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">Impossible de mettre à jour les messages en attente. Rechargez la liste pour vérifier les messages enregistrés.</string>
     <string name="assistant_follow_up_queue_unconfirmed">Le téléphone n’a pas pu confirmer l’enregistrement. Vérifiez la liste avant de renvoyer le message.</string>
     <string name="assistant_follow_up_reload_queue">Recharger les messages en attente</string>
+    <string name="assistant_follow_up_clear_failed">L’accès a pris fin. Ce téléphone n’a pas pu confirmer la suppression des messages en attente de cette discussion.</string>
+    <string name="assistant_follow_up_retry_clear">Supprimer les messages en attente de ce téléphone</string>
 </resources>

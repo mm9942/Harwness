@@ -131,6 +131,7 @@ internal fun CloudSharedAssistantScreen(
         snapshot = result
         if (!canReadSharedHistory(result.status)) {
             draft = ""
+            edit = null
             page = SharedPage.Status
             followUps.clear()
             return
@@ -375,8 +376,10 @@ internal fun CloudSharedAssistantScreen(
         Column(
             Modifier.fillMaxWidth().padding(horizontal = pageInset),
             verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            val writing = page == SharedPage.Conversation && canRead
+        ) waiting@{
+            if (followUps.clearFailed) AssistantQueueWarning(followUps)
+            if (!canRead) return@waiting
+            val writing = page == SharedPage.Conversation
             AssistantStoppedNotice(
                 followUps.stoppedText, canUse = draft.isBlank() && writing,
                 onUse = { text -> draft = text; followUps.closeStopped() },
@@ -415,7 +418,7 @@ internal fun CloudSharedAssistantScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(stringResource(R.string.cloud_shared_assistant_recipient_disclosure), style = MaterialTheme.typography.bodySmall)
-                AssistantQueueWarning(followUps)
+                if (!followUps.clearFailed) AssistantQueueWarning(followUps)
                 ChatInput(
                     value = draft,
                     readOnly = followUps.adding,

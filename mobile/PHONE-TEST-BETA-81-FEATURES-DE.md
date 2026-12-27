@@ -495,6 +495,12 @@ können dort ebenfalls geschrieben haben.
     Zustellung unklar ist. Entferne sie im ersten Fenster. Tippe im zweiten
     auf **Als neue Nachricht verwenden**. Das Eingabefeld muss leer bleiben.
     Lade die Liste neu und prüfe, dass die Nachricht verschwunden ist.
+14. Lass eine Nachricht im Cloud-Assistenten warten. Entziehe mit einem
+    Testprofil den Zugriff und aktualisiere den Status im anderen Fenster.
+    Die wartende Nachricht darf auch nach einer erneuten Freigabe nicht
+    zurückkehren. Die Warteliste eines anderen Chats muss erhalten bleiben.
+    Kann das Handy die Löschung nicht bestätigen, bietet es die Löschung
+    erneut an, ohne den privaten Text anzuzeigen.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

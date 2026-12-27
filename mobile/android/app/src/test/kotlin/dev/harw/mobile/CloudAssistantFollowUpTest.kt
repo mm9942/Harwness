@@ -19,6 +19,13 @@ class CloudAssistantFollowUpTest {
         var gate: CompletableDeferred<Unit>? = null
         var afterReplace = false
         var refuseClear = false
+        var refusePurge = false
+
+        override suspend fun purgeQueue(): Boolean {
+            if (refusePurge) return false
+            clear()
+            return true
+        }
 
         override suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean): QueueWrite {
             if (refuseClear && queue.items.isEmpty()) return QueueWrite.Rejected
@@ -479,6 +486,41 @@ class CloudAssistantFollowUpTest {
         assertTrue(followUps.items.isEmpty())
         assertNull(disk.queue)
         assertEquals(1, disk.clears)
+    }
+
+    @Test fun confirmedRevocationPurgesEvenBeforeLoadAndDoesNotUseAnOldWindowRevision() = runBlocking {
+        val disk = Disk(FollowUpQueue(listOf(FollowUp("other", "other window"))))
+        disk.refuseClear = true
+        val list = AssistantFollowUps(disk) { true }
+        list.clear()
+        list.load()
+        assertTrue(list.items.isEmpty())
+        assertNull(disk.queue)
+        assertFalse(list.clearFailed)
+        assertEquals(1, disk.clears)
+    }
+
+    @Test fun failedPurgeHidesPrivateMessagesAndOffersOnlyDeletionUntilConfirmed() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "private")
+        disk.refusePurge = true
+        list.clear()
+        assertTrue(list.items.isEmpty())
+        assertTrue(list.clearFailed)
+        assertEquals(R.string.assistant_follow_up_clear_failed, list.storageWarning)
+        assertFalse(list.canReload)
+        assertFalse(list.canAdd)
+        list.reload()
+        list.resume()
+        assertTrue(list.items.isEmpty())
+        assertEquals("private", disk.queue?.items?.single()?.text)
+        assertNull(list.next())
+        disk.refusePurge = false
+        list.clear()
+        assertNull(disk.queue)
+        assertNull(list.storageWarning)
+        assertFalse(list.clearFailed)
+        assertTrue(list.canAdd)
     }
 
     @Test fun anUnclearMessageIsReadOnceAndOnceMoreAtTheForeground() = runBlocking {

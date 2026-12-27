@@ -124,6 +124,12 @@ internal interface AssistantFollowUpStorage {
     suspend fun save(queue: FollowUpQueue): Boolean
     suspend fun clear()
 
+    /** A revoked room must also lose waiting messages saved by another window. */
+    suspend fun purgeQueue(): Boolean {
+        clear()
+        return true
+    }
+
     /** Waiting lists maintain an independent view of the file in each window. */
     suspend fun readQueue(): FollowUpLoad = load()?.let { FollowUpLoad.Found(it) } ?: FollowUpLoad.Missing
     suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite {
@@ -151,6 +157,11 @@ private class SavedFollowUps(
     }
 
     override suspend fun clear() = onDisk(Unit) { store.followUps.delete(target) }
+
+    override suspend fun purgeQueue(): Boolean = onDisk(false) {
+        check(reset == sessions.resets && !store.hasPendingReset())
+        window.purge()
+    }
 
     override suspend fun readQueue(): FollowUpLoad = onDisk<FollowUpLoad>(FollowUpLoad.Unreadable) {
         check(reset == sessions.resets && !store.hasPendingReset())
@@ -208,10 +219,13 @@ internal class AssistantFollowUps(
     var adding by mutableStateOf(false)
         private set
     private var moving by mutableStateOf(false)
+    private var clearing by mutableStateOf(false)
+    var clearFailed by mutableStateOf(false)
+        private set
     var storageWarning by mutableStateOf<Int?>(null)
         private set
     private var reloading by mutableStateOf(false)
-    val canReload get() = storage != null && loaded && !adding && !moving && !hidden && !reloading &&
+    val canReload get() = storage != null && loaded && !clearing && !clearFailed && !adding && !moving && !hidden && !reloading &&
         storageWarning != null && queue.items.none { it.state == FollowUpState.Sending }
     /** Why a paused message was not sent, as a string resource. */
     var reasons by mutableStateOf(emptyMap<String, Int>())
@@ -220,7 +234,7 @@ internal class AssistantFollowUps(
         private set
     val durable: Boolean get() = storage != null
     val full: Boolean get() = queue.items.size >= MaxFollowUps
-    val canMove: Boolean get() = loaded && !hidden && !adding && !moving && !reloading && storageWarning == null
+    val canMove: Boolean get() = loaded && !clearing && !clearFailed && !hidden && !adding && !moving && !reloading && storageWarning == null
     val canAdd: Boolean get() = canMove && !full
     val unresolved: Boolean get() = queue.items.any { it.state == FollowUpState.Uncertain }
 
@@ -481,13 +495,28 @@ internal class AssistantFollowUps(
         return queue.items.filter { it.state == FollowUpState.Uncertain }.count { used.add(it.id) } > 0
     }
 
+    /** Called only after confirmed loss of room access or an explicit retry of that cleanup.
+     * Hide private data immediately. Normal removal of the final item still compares the file. */
     suspend fun clear() {
+        if (clearing) return
+        clearing = true
+        clearFailed = false
         cleared = Any()
+        loaded = true
         storageWarning = null
         queue.items.forEach { forget(it.id) }
         queue = FollowUpQueue()
         stoppedText = null
-        save()
+        try {
+            withContext(NonCancellable) {
+                saving.withLock {
+                    clearFailed = storage?.purgeQueue() == false
+                    storageWarning = if (clearFailed) R.string.assistant_follow_up_clear_failed else null
+                }
+            }
+        } finally {
+            clearing = false
+        }
     }
 
     /** Drops what is shown. The outcome of a running delivery can still be saved. */
@@ -519,7 +548,7 @@ internal class AssistantFollowUps(
 
     /** Leaving the screen must not drop a change. Each save takes the newest queue. */
     private suspend fun save(): Boolean = withContext(NonCancellable) {
-        saving.withLock { persist(queue) == QueueWrite.Saved }
+        saving.withLock { !clearing && !clearFailed && persist(queue) == QueueWrite.Saved }
     }
 
     private suspend fun persist(current: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite {
@@ -690,8 +719,16 @@ internal fun AssistantQueueWarning(followUps: AssistantFollowUps) {
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
     )
-    TextButton(enabled = followUps.canReload, onClick = { scope.launch { followUps.reload() } }) {
-        Text(stringResource(R.string.assistant_follow_up_reload_queue))
+    if (followUps.clearFailed) {
+        TextButton(onClick = {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { if (followUps.clearFailed) followUps.clear() }
+        }) {
+            Text(stringResource(R.string.assistant_follow_up_retry_clear))
+        }
+    } else {
+        TextButton(enabled = followUps.canReload, onClick = { scope.launch { followUps.reload() } }) {
+            Text(stringResource(R.string.assistant_follow_up_reload_queue))
+        }
     }
 }
 
@@ -1000,6 +1037,7 @@ internal fun CloudAssistantScreen(
             followUps.confirmFrom(result.turns.mapTo(HashSet()) { it.clientMessageId })
         } else {
             draft = ""
+            edit = null
             recallMode = false
             selectedRecall = emptySet()
             followUps.clear()
@@ -1325,11 +1363,14 @@ internal fun CloudAssistantScreen(
             }
         }
         ChatExtras(Modifier.padding(horizontal = pageInset)) {
+            if (followUps.clearFailed) AssistantQueueWarning(followUps)
             notice?.let {
                 Text(stringResource(it), Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.error)
             }
+            // Encrypted queues can finish loading before this visit's first status reply.
+            if (result?.status != MobileCloudAssistantStatus.READY) return@ChatExtras
             AssistantStoppedNotice(
-                followUps.stoppedText, canUse = draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
+                followUps.stoppedText, canUse = draft.isBlank(),
                 onUse = { text -> draft = text; followUps.closeStopped() },
                 onClose = followUps::closeStopped,
             )
@@ -1356,7 +1397,7 @@ internal fun CloudAssistantScreen(
                         }
                     }
                 },
-                canUseAsNew = followUps.canMove && draft.isBlank() && result?.status == MobileCloudAssistantStatus.READY,
+                canUseAsNew = followUps.canMove && draft.isBlank(),
                 onCheck = { enqueue(CloudAssistantCommand.Status) },
                 canCheck = idle,
                 canEdit = followUps::canEdit,
@@ -1385,7 +1426,7 @@ internal fun CloudAssistantScreen(
                     stringResource(R.string.cloud_assistant_recall_count, selectedRecall.size, AssistantRecallTurns),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                AssistantQueueWarning(followUps)
+                if (!followUps.clearFailed) AssistantQueueWarning(followUps)
                 ChatInput(
                     value = draft,
                     readOnly = followUps.adding,
