@@ -67,6 +67,8 @@ use std::path::{Path, PathBuf};
 
 /// Approved assistant reminders and bounded read-only source checks.
 pub mod agenda;
+/// Native local approval for a single reviewed paired installation.
+pub mod app_effect;
 /// Persistent read-only watches which report each event exactly once.
 pub mod watch;
 

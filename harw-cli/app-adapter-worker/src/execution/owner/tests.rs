@@ -6,7 +6,7 @@ use harw_types::{ApprovalActor, TenantId, WorkspaceId};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, TransactionBehavior};
 
-fn fresh_claim() -> Result<JobClaim, Error> {
+pub(super) fn fresh_claim() -> Result<JobClaim, Error> {
     let now = Timestamp::now();
     let mut job = Job::new(
         WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -30,7 +30,7 @@ fn fresh_claim() -> Result<JobClaim, Error> {
     Ok(claim)
 }
 
-fn assignment<'a>(stage: &'a Stage<'a>, claim: &'a JobClaim) -> Assignment<'a> {
+pub(super) fn assignment<'a>(stage: &'a Stage<'a>, claim: &'a JobClaim) -> Assignment<'a> {
     Assignment {
         stage, claim, binding: [1; 32], recipient: [2; 32],
         account: [3; 32], route: [4; 32], model: [5; 32],
@@ -64,7 +64,7 @@ fn setup_with_limits(
     Ok((db, key, assigned))
 }
 
-fn ledger(key: &dyn DekWrapper) -> Ledger<'_> {
+pub(super) fn ledger(key: &dyn DekWrapper) -> Ledger<'_> {
     Ledger { domain: Domain { owner: 1, incarnation: [42; 32], generation: 2 }, key }
 }
 
@@ -334,5 +334,42 @@ fn shared_capacity_snapshot_allows_two_jobs_but_never_a_third() -> Result<(), Er
         assert!(matches!(&book.rows[book.position(a)?].state, Status::Reserved));
     }
     assert!(matches!(&book.rows[book.position(&jobs[2])?].state, Status::Available));
+    Ok(())
+}
+
+#[test]
+fn only_a_durable_owner_transition_can_advance_the_checkpoint() -> Result<(), Error> {
+    let (admission, plan, scope) = inputs();
+    let stage = fixture(&admission, &plan, &scope, false);
+    let claim = fresh_claim()?;
+    let a = assignment(&stage, &claim);
+    let (mut memory, key, head) = setup(&a)?;
+    let ledger = ledger(&key);
+    let reserve = || Write::Change { allocation_revision: head.revision, change: Change::Reserve };
+    assert!(ledger.commit(&mut memory, head, &a, reserve(), || Ok(1)).is_err());
+    let root = tempfile::tempdir().map_err(|_| Error::Invalid)?;
+    let path = root.path().join("book.db");
+    memory.execute("VACUUM INTO ?1", [path.to_str().ok_or(Error::Invalid)?])
+        .map_err(|_| Error::Invalid)?;
+    let mut db = Connection::open(&path).map_err(|_| Error::Invalid)?;
+    db.execute_batch("PRAGMA synchronous=FULL; BEGIN").map_err(|_| Error::Invalid)?;
+    assert!(ledger.commit(&mut db, head, &a, reserve(), || Ok(1)).is_err());
+    db.execute_batch("ROLLBACK").map_err(|_| Error::Invalid)?;
+    let mut times = [1, 2, 1].into_iter();
+    assert!(ledger.commit(&mut db, head, &a, reserve(), || times.next().ok_or(Error::Denied)).is_err());
+    let proof = ledger.commit(&mut db, head, &a, reserve(), || Ok(2))?;
+    assert!(db.is_autocommit());
+    let next = proof.successor(ledger.domain, head)?;
+    assert_eq!(next.revision, head.revision + 1);
+    // SQL ahead of retained head: no retry, no stale read, no synthesized ACK.
+    assert!(ledger.commit(&mut db, head, &a, reserve(), || Ok(3)).is_err());
+    assert!(ledger.readback(&mut db, &a, |_| Ok(head), || Ok(3)).is_err());
+    let row = ledger.readback(&mut db, &a, |_| Ok(next), || Ok(3))?;
+    assert!(matches!(row.allocation, Allocation::Reserved));
+    let mut samples = [3, 3, 3].into_iter();
+    let unknown = Write::Change { allocation_revision: row.revision, change: Change::Unknown };
+    assert!(matches!(ledger.commit(&mut db, next, &a, unknown, || samples.next().ok_or(Error::Revoked)),
+        Err(Error::Unknown)));
+    assert!(ledger.readback(&mut db, &a, |_| Ok(next), || Ok(4)).is_err());
     Ok(())
 }

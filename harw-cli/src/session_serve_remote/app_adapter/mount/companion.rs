@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 /// Only the trusted reviewed installation owner can construct this. The
 /// callback reads its authenticated revocation snapshot without taking
 /// membership, job, listener or grant locks. Absence permanently retires it.
-pub(super) struct Enrollment {
+pub(in crate::session_serve_remote) struct Enrollment {
     association: Association,
     digest: [u8; 32],
     public: Vec<u8>,
@@ -19,7 +19,7 @@ pub(super) struct Enrollment {
 }
 
 impl Enrollment {
-    pub(super) fn pin(
+    pub(in crate::session_serve_remote) fn pin(
         association: Association, public: Vec<u8>,
         inspect: impl Fn() -> Option<Association> + Send + Sync + 'static,
     ) -> Result<Arc<Self>, HostError> {

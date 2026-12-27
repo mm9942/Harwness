@@ -723,6 +723,28 @@ impl WorkbenchContextSnapshot {
     }
 }
 
+/// Compare the precise session context while holding the same writer
+/// exclusion as pin and hypothesis edits. A revision is not authority.
+/// Only perform a bounded synchronous local commit in this callback.
+/// Never call a Workbench writer, prompt a user or run inference here.
+///
+/// # Errors
+/// Returns the validation, locking or snapshot error before running the effect.
+pub fn with_session_revision<T>(
+    store: &KnowledgeStore,
+    session: &str,
+    expected: ContentDigest,
+    effect: impl FnOnce() -> T,
+) -> KnowledgeResult<Option<T>> {
+    let scope = WorkbenchScope::Session(session.to_owned());
+    scope.validate()?;
+    let _guard = lock_scope(store, &scope)?;
+    if read_context_snapshot(store, &scope)?.revision() != expected {
+        return Ok(None);
+    }
+    Ok(Some(effect()))
+}
+
 /// Read the exact inputs used by automatic context. Each normal workbench
 /// write atomically replaces its file. Readers verify the combined revision
 /// again around assembly and immediately before dispatch.
@@ -1708,6 +1730,21 @@ mod tests {
             .join(name)
             .to_string_lossy()
             .into_owned()
+    }
+
+    #[test]
+    fn session_revision_excludes_writers_and_rejects_stale_effect() -> TestResult {
+        let store = temporary_store("session-effect")?;
+        let before = read_context_snapshot(&store, &session())?.revision();
+        let result = with_session_revision(&store, "s-1", before, || {
+            matches!(WORKBENCH_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        })?;
+        assert_eq!(result, Some(true));
+        add_hypothesis(&store, &session(), &author(), "changed", at(1)?)?;
+        let mut ran = false;
+        assert_eq!(with_session_revision(&store, "s-1", before, || ran = true)?, None);
+        assert!(!ran);
+        Ok(())
     }
 
     #[test]

@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 mod store;
+mod commit;
+pub mod managed;
+pub use commit::{CommittedAdvance, OwnerConnection, Write};
 mod result;
 #[cfg(test)]
 mod tests;

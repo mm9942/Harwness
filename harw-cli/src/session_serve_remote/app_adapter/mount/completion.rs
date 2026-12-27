@@ -1,6 +1,7 @@
 //! Trusted serve-worker entry for one already activated profile lane.
 //! Keep provider custody in the native owner. Never call a second dispatcher.
 use super::*;
+pub(in crate::session_serve_remote) mod checkpoint;
 use harw_app_adapter_worker::execution::{
     owner::{Domain, Head, Reopened},
     settlement::Commit,
@@ -31,7 +32,9 @@ impl Issuer {
         caller: &A::Caller,
         grant: &A::Grant,
         key: &dyn harw_secrets::DekWrapper,
-        open: impl FnOnce(&mut A, &JobClaim, &Commit) -> Result<(Reopened, F), ExecutionError>,
+        retained: &checkpoint::Checkpoint,
+        open: impl FnOnce(&mut A, &JobClaim, &Commit, &checkpoint::Checkpoint)
+            -> Result<(Reopened, F), ExecutionError>,
     ) -> Completion
     where
         A: Authority,
@@ -64,7 +67,11 @@ impl Issuer {
                 job.check_claim(&self.0.records, claim)
             })
         };
-        if check(Origin::Dispatch(member)).is_err() { return refuse(); }
+        if retained.verify_owner(stage.job.owner).is_err()
+            || check(Origin::Dispatch(member)).is_err()
+        {
+            return refuse();
+        }
         let committed = match self.execute_claim(member, binding, claim, stage, owner, caller, grant) {
             // execute_claim can fail directly only before the worker enters
             // the bridge. Afterwards Attempt classifies every error.
@@ -76,14 +83,21 @@ impl Issuer {
         // No job, membership or grant lock spans this owner journal read.
         // Settlement can finish after disconnect. No result goes to a port.
         if check(Origin::Settlement(member)).is_err() { return Completion::Reconcile; }
-        let Ok((row, current)) = open(owner, claim, &committed) else {
+        let Ok((row, current)) = open(owner, claim, &committed, retained) else {
             return Completion::Reconcile;
         };
         let published = row.deliver(
             *committed, stage, claim, binding, recipient, |output, domain, checkpoint| {
-                self.publish_settled(member, stage, admitted, output, key, owner.now(), || {
+                if retained.current(domain)? != checkpoint { return Err(ExecutionError::Stale); }
+                // Do not hold a read guard over encryption. Acquire it at the
+                // final owner check and retain it through the store write.
+                let mut hold = None;
+                let result = self.publish_settled(member, stage, admitted, output, key, owner.now(), || {
+                    hold = Some(retained.pin(domain, checkpoint)?);
                     current(domain, checkpoint).then(|| owner.now())
-                }).map_err(|_| ExecutionError::Unknown)
+                });
+                drop(hold);
+                result.map_err(|_| ExecutionError::Unknown)
             },
         );
         match published {

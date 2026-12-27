@@ -989,6 +989,41 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     completed + lane.reap()
 }
 
+/// A native registration, owned only by the ingress with the private store.
+/// The callback is the existing profile-admitted claim operation. The
+/// generic parameter keeps the private issuer inaccessible to this module.
+/// No ordinary job scan, background loop or implicit default provider.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+type ClaimPaired<I> = fn(
+    &I, &harw_session_host::membership::VerifiedUserMembership, &harw_job_runtime::WorkId,
+    [u8; 32], u64, &harw_job_runtime::RunnerId,
+) -> Result<Option<crate::session_serve_remote::app_adapter::worker::ManagedClaim>,
+    harw_session_host::HostError>;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) struct PairedWorker<I> {
+    claim: ClaimPaired<I>,
+    runner: harw_job_runtime::RunnerId,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl<I> PairedWorker<I> {
+    pub(crate) fn register(claim: ClaimPaired<I>) -> Result<Self, harw_session_host::HostError> {
+        let runner = harw_job_runtime::RunnerId::new("paired-worker")
+            .map_err(|_| harw_session_host::HostError::Revoked)?;
+        Ok(Self { claim, runner })
+    }
+
+    pub(crate) fn claim(
+        &self, issuer: &I, member: &harw_session_host::membership::VerifiedUserMembership,
+        job: &harw_job_runtime::WorkId, binding: [u8; 32], revision: u64,
+    ) -> Result<Option<crate::session_serve_remote::app_adapter::worker::ManagedClaim>,
+        harw_session_host::HostError>
+    {
+        (self.claim)(issuer, member, job, binding, revision, &self.runner)
+    }
+}
+
 /// Drive the exact Personal UIA lease already claimed by the local launcher.
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) async fn run_admitted_personal_cycle(
