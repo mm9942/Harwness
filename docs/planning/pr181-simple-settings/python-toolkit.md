@@ -1,9 +1,10 @@
 # S8 — Structured Python toolkit, Workbench IR and isolated job execution
 
-> **Status: PLANNED ONLY — do not implement or merge as part of this documentation change.**
+> **Status: the owner has released the build. #180 is merged; Q is reviewed, R is in progress.**
 > Owner discussion: 24 December 2026. Design baseline: merged PR #180, dev at
 > 60d06a42fc31d2f1d3f497e2be05458fea0bdb5f (source inspected; no build).
-> PR #181 is still based on 42b85317; rebase and recheck all anchors before implementation.
+> Section 2 was rechecked at ff84666646a435c1dfa7e832a13ab354bf30aade; its links keep the old
+> commit. Current lines and corrections: Task Q results in the companion plan.
 > Companion: [ordered implementation and acceptance plan](python-toolkit-implementation.md).
 
 ## 1. Intent and success criteria
