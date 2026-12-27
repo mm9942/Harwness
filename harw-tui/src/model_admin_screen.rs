@@ -466,7 +466,18 @@ impl ModelAdminScreen {
         OverlayOutcome::Fetch(command)
     }
 
+    fn form_in_flight(&self) -> bool {
+        matches!(
+            self.pending.as_ref(),
+            Some(Request::Preview { from_form: true, .. } | Request::Apply { from_form: true, .. })
+        )
+    }
+
     fn on_form_key(&mut self, key: KeyEvent) -> OverlayOutcome {
+        if key.code != KeyCode::Esc && self.form_in_flight() {
+            self.refuse_busy();
+            return OverlayOutcome::Stay;
+        }
         let Some(form) = &mut self.form else {
             return OverlayOutcome::Stay;
         };
@@ -715,6 +726,10 @@ impl OverlayView for ModelAdminScreen {
     }
 
     fn handle_paste(&mut self, text: &str) -> bool {
+        if self.form_in_flight() {
+            self.refuse_busy();
+            return true;
+        }
         if self.review.is_none()
             && self.ask_test.is_none()
             && self.report.is_none()
@@ -1099,6 +1114,58 @@ mod tests {
         let mut screen = loaded();
         screen.apply_data(&answer("preview", "favorite", "digest-1", 0));
         assert!(screen.review.is_none());
+        assert_eq!(screen.take_followup(), None);
+    }
+
+    fn submit_new_model(screen: &mut ModelAdminScreen) -> String {
+        press(screen, KeyCode::Char('n'));
+        assert!(screen.handle_paste("fresh-model"));
+        assert!(matches!(press(screen, KeyCode::Enter), OverlayOutcome::Fetch(_)));
+        let Some(Request::Preview { verb, .. }) = &screen.pending else {
+            panic!("expected a preview");
+        };
+        verb.clone()
+    }
+
+    #[test]
+    fn pending_form_never_accepts_edits_or_leaks_paste_to_chat() {
+        for success in [false, true] {
+            let mut screen = loaded();
+            let verb = submit_new_model(&mut screen);
+            for applying in [false, true] {
+                assert_eq!(press(&mut screen, KeyCode::Char('z')), OverlayOutcome::Stay);
+                assert!(screen.handle_paste("-late"));
+                let text = draw(&screen, 100, 32);
+                assert!(text.contains("fresh-model"));
+                assert!(!text.contains("fresh-modelz") && !text.contains("-late"));
+                if !applying {
+                    screen.apply_data(&answer("preview", &verb, "digest-1", 1));
+                    draw(&screen, 100, 32);
+                    assert!(matches!(
+                        press(&mut screen, KeyCode::Enter),
+                        OverlayOutcome::Fetch(_)
+                    ));
+                }
+            }
+            if success {
+                screen.apply_data(&answer("applied", &verb, "digest-1", 1));
+                assert!(screen.form.is_none());
+            } else {
+                screen.apply_error("save failed");
+                assert!(draw(&screen, 100, 32).contains("fresh-model"));
+            }
+            assert_eq!(screen.take_followup().as_deref(), Some(REFRESH_COMMAND));
+        }
+    }
+
+    #[test]
+    fn escape_abandons_a_pending_form_preview() {
+        let mut screen = loaded();
+        let verb = submit_new_model(&mut screen);
+        assert_eq!(press(&mut screen, KeyCode::Esc), OverlayOutcome::Stay);
+        screen.apply_data(&answer("preview", &verb, "digest-1", 1));
+        assert!(screen.form.is_none() && screen.review.is_none());
+        assert!(screen.pending.is_none());
         assert_eq!(screen.take_followup(), None);
     }
 
