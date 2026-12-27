@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -348,7 +347,7 @@ private fun UpdateDialog(context: Context, offer: UpdateInfo) {
     val permissionNeeded = stringResource(R.string.consent_update_permission_needed, installLabel)
     val installerMissing = stringResource(R.string.consent_update_installer_missing)
     val installBlocked = stringResource(R.string.consent_update_blocked)
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!busy) AppUpdates.snooze(context, offer) },
         title = { Text(stringResource(R.string.consent_update_title)) },
         text = {

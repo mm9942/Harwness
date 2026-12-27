@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -297,7 +296,7 @@ private fun PersonalUiaProvisioning(props: PersonalUiaSlotProps) {
     fun dismiss() {
         if (!window.writing) close()
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::dismiss,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_provisioning_title)) },

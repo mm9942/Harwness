@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -99,7 +98,7 @@ private fun DeviceApprovalDialog(current: DeviceApproval) {
         ready = true
     }
     val lines = remember(current) { deviceApprovalLines(current.argv) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { current.answer.complete(false) },
         properties = DialogProperties(dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.consent_device_title)) },

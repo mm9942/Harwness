@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -761,7 +760,7 @@ private fun DefaultTerms(
     var chosen by remember(role) { mutableStateOf(present) }
     val title = stringResource(R.string.device_access_default_title)
     val label = stringResource(role.workspaceLabel()) + ": " + accessTerm(chosen)
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { editing = null },
         title = { Text(title) },
         text = {
@@ -813,7 +812,7 @@ private fun OwnAccess(model: AccessRequestsModel, page: MobileDeviceAccessPage) 
     for (request in page.requests) RequestCard(request) { model.open(request.id) }
 
     val option = chosen ?: return
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { chosen = null },
         title = { Text(askText(option)) },
         text = {

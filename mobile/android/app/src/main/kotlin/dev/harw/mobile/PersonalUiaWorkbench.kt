@@ -11,7 +11,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -347,7 +346,7 @@ internal fun PersonalUiaWorkbench(
             else -> close()
         }
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::dismiss,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_notes_entry)) },

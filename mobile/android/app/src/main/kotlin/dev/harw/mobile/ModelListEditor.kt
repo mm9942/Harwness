@@ -11,7 +11,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -107,7 +106,7 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
     val windowChanged = windowLoaded && contextWindow != loadedWindow?.toString().orEmpty()
     val windowInvalid = windowChanged && window == ContextWindowInput.Invalid
 
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!saving) onDone(false) },
         title = { Text(stringResource(R.string.models_screen_dialog_title, route.id)) },
         text = {

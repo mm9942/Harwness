@@ -23,7 +23,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -431,6 +430,7 @@ internal fun TemporaryChatScreen(
             onDismissRequest = { modelsOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             LocalModelSheet(
                 onChanged = {},
                 canChange = { !visit.locked },
@@ -445,7 +445,7 @@ internal fun TemporaryChatScreen(
         }
     }
     if (leaving || restarting) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { leaving = false; restarting = false },
             title = { Text(stringResource(R.string.temporary_chat_end_title)) },
             text = { Text(stringResource(R.string.temporary_chat_end_detail)) },
@@ -668,7 +668,7 @@ private fun TemporaryChatComposer(visit: TemporaryChatVisit, onStartLocalHost: (
 @Composable
 private fun TemporaryMemoryDialog(question: TemporaryMemoryAsk, onAnswer: (Boolean) -> Unit) {
     val destination = question.destination
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { onAnswer(false) },
         title = { Text(stringResource(R.string.temporary_chat_memory_title)) },
         text = {

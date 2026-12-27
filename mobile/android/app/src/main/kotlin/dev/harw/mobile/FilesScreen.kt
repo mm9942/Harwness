@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -291,7 +290,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
 
     editor?.let { file ->
         val canSave = file.writable && editText.toByteArray(Charsets.UTF_8).size <= PREVIEW_MAX_BYTES.toInt()
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { editor = null },
             title = { Text(file.name) },
             text = {
@@ -341,7 +340,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
     if (newFileDialog) {
         val trimmed = newFileName.trim()
         val valid = trimmed.isNotEmpty() && '/' !in trimmed && trimmed != "." && trimmed != ".."
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { newFileDialog = false },
             title = { Text(stringResource(R.string.tools_screen_files_new_text)) },
             text = {
@@ -366,7 +365,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
         )
     }
     pendingRemove?.let { target ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { pendingRemove = null },
             title = { Text(stringResource(R.string.tools_screen_files_remove_access_title)) },
             text = { Text(stringResource(R.string.tools_screen_files_remove_access_body, target.label)) },

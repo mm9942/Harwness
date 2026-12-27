@@ -15,7 +15,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Bookmarks
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -645,7 +644,7 @@ private fun MemoryProfilePane(props: PersonalUiaSlotProps) {
         // The unsent choice belongs to the page and ends with it.
         changed = {},
     )
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::dismiss,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_memory_profile_title)) },
@@ -771,7 +770,7 @@ internal fun LocalMemoryProfileDialog(
     onDismiss: () -> Unit,
     @StringRes problem: Int? = null,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.uia_memory_profile_local_title)) },
         text = {

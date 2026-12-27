@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
@@ -72,7 +71,7 @@ internal fun HybridVisionDialog(
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.vision_dialog_hybrid_title)) },
         text = {

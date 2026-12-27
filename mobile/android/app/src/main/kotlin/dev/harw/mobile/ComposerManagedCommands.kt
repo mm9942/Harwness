@@ -137,7 +137,7 @@ internal fun ComposerManagedCommandSheet(
     val busy = state.manage.running != null || state.manage.stepUp != null
 
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         HarwHeader(title = chosen?.read?.line ?: contextRead?.line ?: stringResource(R.string.chat_slash_title), onBack = onClose) {}

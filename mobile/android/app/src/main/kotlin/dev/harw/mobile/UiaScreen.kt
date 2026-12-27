@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -407,7 +406,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
 
     preview?.let { request ->
         val creating = request.id == null
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { preview = null },
             title = { Text(stringResource(R.string.uia_edit_preview_title)) },
             text = {
@@ -505,7 +504,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     pendingDelete?.let { profile ->
         val ordinal = ordinals.getOrNull(profiles.indexOfFirst { it.id == profile.id })
         val displayName = personalUiaChoiceLabel(profile.displayName(unnamed), ordinal)
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.uia_edit_delete_title)) },
             text = { Text(stringResource(R.string.uia_edit_delete_text, displayName)) },

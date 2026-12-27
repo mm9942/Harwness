@@ -41,7 +41,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -150,7 +149,7 @@ internal fun QrScanDialog(onDismiss: () -> Unit, onImport: (ScannedProfile) -> U
     var scanned by remember { mutableStateOf<ScannedProfile?>(null) }
     var lastRejection by remember { mutableStateOf<String?>(null) }
     val phase = if (scanned == null) ScanPhase.Scan else ScanPhase.Confirm
-    Dialog(
+    HarwDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {

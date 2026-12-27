@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -498,6 +497,7 @@ internal fun NewChatScreen(
                 onDismissRequest = { modelsOpen = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             ) {
+                HarwDialogGestureBar()
                 if (draft.local) {
                     LocalModelSheet(
                         onChanged = {},
@@ -763,7 +763,7 @@ internal fun NewProjectDialog(
     var name by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.directory_new_project)) },
         text = {

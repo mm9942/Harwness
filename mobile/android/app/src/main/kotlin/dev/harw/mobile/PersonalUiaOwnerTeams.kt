@@ -9,7 +9,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -694,7 +693,7 @@ internal fun PersonalUiaOwnerTeams(
     )
     // Compose dialogs install their own saveable registry. No entry of this form is ever saved.
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             properties = teamsDialog,
             onDismissRequest = ::dismiss,
             title = { Text(stringResource(R.string.uia_teams_title)) },

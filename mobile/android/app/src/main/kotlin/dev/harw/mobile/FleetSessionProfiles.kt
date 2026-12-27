@@ -3,7 +3,6 @@ package dev.harw.mobile
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -164,7 +163,7 @@ internal fun FleetSessionProfiles(
                 onDismiss = { forget = null }, privateStatusHub = true, onConfirm = remove,
             )
         } else {
-            AlertDialog(
+            HarwAlertDialog(
                 onDismissRequest = { forget = null },
                 title = { Text(stringResource(R.string.work_panel_profile_forget_title)) },
                 text = { Text(listOfNotNull(message, hubLabel(request.row, profile)).joinToString("\n")) },

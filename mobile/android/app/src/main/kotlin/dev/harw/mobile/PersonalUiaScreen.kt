@@ -18,6 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +40,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -45,6 +48,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -438,11 +442,15 @@ internal fun PersonalUiaScreen(
             workUnlocked, onProtectHistory, onOpenSession,
         )
     } else null
+    var privateToolsExpanded by remember(selected) { mutableStateOf(returning) }
+    LaunchedEffect(returning) {
+        if (returning) privateToolsExpanded = true
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(selected, conversation) { scroll.scrollTo(0) }
     // Stay at the newest message until the owner scrolls away.
-    LaunchedEffect(conversation.history, conversation.send != null) {
-        if (conversation.history == null && conversation.send == null) return@LaunchedEffect
+    LaunchedEffect(conversation.history, conversation.send != null, privateToolsExpanded) {
+        if (privateToolsExpanded || (conversation.history == null && conversation.send == null)) return@LaunchedEffect
         var placed = scroll.value
         snapshotFlow { scroll.maxValue }.collect { end ->
             if (scroll.value == minOf(placed, end)) {
@@ -467,6 +475,139 @@ internal fun PersonalUiaScreen(
                 })
             },
         )
+    }
+    @Composable
+    fun DirectoryControls() {
+        if (personalUiaDirectoryVisible(selected != null, showWork, workOwner != null)) {
+            CloudPersonalUiaDirectory(
+                connection = connection,
+                source = source,
+                enabled = state.selectionIdle() && recovery.allowsSelection && receipts.isEmpty(),
+                opening = requests.read != null,
+                autoOpen = cloudUiaAutoOpen(
+                    autoOpened = selection.autoOpened,
+                    alertPending = alert != null,
+                    returning = returning,
+                    documentPicked = documentPicker.ticket?.uri != null || PersonalUiaFileDrafts.returning,
+                    receiptPending = receipts.isNotEmpty(),
+                ) && workUnlocked(),
+                onAutoOpen = { selection.autoOpened = true },
+                onOpen = { expected, choice ->
+                    if (state.selectionIdle() && recovery.allowsSelection && connection.personalUiaReceipts.value.isEmpty()) {
+                        selection.autoOpened = true
+                        selection.receiptNotice = null
+                        requests.read = PersonalUiaRead(expected, instanceId = choice.instanceId) {
+                            connection.openPersonalUiaVisit(expected, choice)
+                        }
+                    }
+                },
+                onOpenSettings = onOpenSettings,
+            )
+        } else {
+            // Leaving the page retires the visit.
+            TextButton(enabled = state.conversationIdle(), onClick = {
+                if (state.conversationIdle()) onOpenSettings()
+            }) { Text(stringResource(R.string.assistant_settings_open_cloud)) }
+        }
+    }
+    @Composable
+    fun InboxAndSettings() {
+        if (source != null && selected != null && presentation != null && workOwner != null) {
+            PersonalUiaInbox(
+                connection, source, workOwner, selected, presentation.displayName,
+                // The inbox belongs to the main conversation.
+                page = conversation.history.takeIf { threads.current == null },
+                loadingPage = selection.alert != null || !conversation.opened ||
+                    conversation.historyRead != null || conversation.send != null,
+                idle = state::conversationIdle,
+                currentVisit = { selection.access === selected && workUnlocked() },
+                onRetire = { notice ->
+                    retirePersonalUiaVisit(connection, state, selected, workOwner, notice)
+                },
+            )
+            PersonalUiaModelSettings(
+                connection, source, workOwner, selected, presentation.displayName,
+                idle = state::conversationIdle,
+                currentVisit = { selection.access === selected && workUnlocked() },
+                canChange = {
+                    connection.personalUiaReceipts.value.isEmpty() &&
+                        conversation.history?.permit?.draft.isNullOrEmpty() &&
+                        conversation.retainedDraft == null && conversation.cycle?.busy != true
+                },
+                onProtect = onProtectHistory,
+                onRetire = { notice ->
+                    retirePersonalUiaVisit(connection, state, selected, workOwner, notice)
+                },
+                onAskSetup = if (threads.current == null) ({ conversation.history?.permit?.askSetup() == true }) else null,
+            )
+            slots?.Content()
+        }
+    }
+    @Composable
+    fun WorkControls() {
+        // A picker can return after the visit retired. Only a live visit can check the persona.
+        if (source != null && workOwner != null && (presentation != null || showWork)) {
+            if (workOwner.cycleDocument != null && conversation.cycle?.selected !== workOwner.activity) {
+                Text(stringResource(R.string.personal_uia_cycle_saved))
+            }
+            TextButton(enabled = state.conversationIdle(), onClick = {
+                if (state.conversationIdle()) showWork = !showWork
+            }) {
+                val label = if (presentation != null) R.string.personal_uia_directory_details
+                else R.string.personal_uia_directory_work
+                Text(stringResource(label))
+            }
+            if (showWork) {
+                if (selected != null && workUnlocked() &&
+                    presentation?.availability == MobilePersonalUiaAvailability.AVAILABLE
+                ) {
+                    PersonalUiaPersonaAction(
+                        connection, source, workOwner, selected, state::conversationIdle,
+                        currentVisit = {
+                            showWork && selection.access === selected && requests.read == null && workUnlocked()
+                        },
+                        onProtect = onProtectHistory,
+                    )
+                }
+                val cycle = conversation.cycle
+                if (selected != null && cycle != null && outstanding == null && cycle.owns(workOwner.completedReceipt)) {
+                    PersonalUiaCycleAction(
+                        connection, source, workOwner, selected, cycle, state::conversationIdle,
+                        currentVisit = { selection.access === selected && conversation.cycle === cycle },
+                        onProtect = onProtectHistory,
+                    )
+                }
+                PersonalUiaWorkExport(
+                    connection, source, workOwner, state.conversationIdle() && receipts.isEmpty() && jobFile == null,
+                    workExport, chooseWorkFile, workUnlocked,
+                )
+                PersonalUiaActivityPanel(
+                    connection, source, workOwner,
+                    enabled = state.conversationIdle() && export == null,
+                    picker = jobImport,
+                    chooseFile = chooseJobFile,
+                    unlocked = workUnlocked,
+                    onProtectActivity = onProtectHistory,
+                )
+            }
+        }
+    }
+    @Composable
+    fun ThreadControls() {
+        if (selected != null && workOwner != null) {
+            PersonalUiaThreadsPanel(
+                selected, workOwner, threads, requests.threads,
+                idle = state::conversationIdle,
+                current = {
+                    selection.access === selected && workUnlocked() &&
+                        lifecycle.currentState == Lifecycle.State.RESUMED && selected.presentation() != null
+                },
+                canSwitch = state::conversationIdle,
+                onProtect = onProtectHistory,
+                onRetire = { notice -> retirePersonalUiaVisit(connection, state, selected, workOwner, notice) },
+                onOpen = ::openThread,
+            )
+        }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(
@@ -531,149 +672,58 @@ internal fun PersonalUiaScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ServerVisibilityNote()
+            val toolsAvailable = presentation != null && selected != null && workOwner != null && source != null
             if (presentation != null || requests.read != null || selection.unavailable || selection.unavailableHistory != null) {
-                Text(
-                    stringResource(personalUiaScreenStatus(
-                        presentation?.availability, requests.read != null, selection.unavailable,
-                        selection.unavailableHistory, source != null,
-                    )),
-                    style = MaterialTheme.typography.bodyMedium,
+                val status = personalUiaScreenStatus(
+                    presentation?.availability, requests.read != null, selection.unavailable,
+                    selection.unavailableHistory, source != null,
                 )
+                if (status != R.string.personal_uia_presentation_available || !toolsAvailable) {
+                    Text(stringResource(status), style = MaterialTheme.typography.labelMedium)
+                }
+                selection.unavailableHistory?.takeIf { it != status }?.let {
+                    Text(stringResource(it), style = MaterialTheme.typography.bodySmall)
+                }
             }
             PendingPersonalDocument(documentPicker)
-            if (personalUiaDirectoryVisible(selected != null, showWork, workOwner != null)) {
-                CloudPersonalUiaDirectory(
-                    connection = connection,
-                    source = source,
-                    enabled = state.selectionIdle() && recovery.allowsSelection && receipts.isEmpty(),
-                    opening = requests.read != null,
-                    autoOpen = cloudUiaAutoOpen(
-                        autoOpened = selection.autoOpened,
-                        alertPending = alert != null,
-                        returning = returning,
-                        documentPicked = documentPicker.ticket?.uri != null || PersonalUiaFileDrafts.returning,
-                        receiptPending = receipts.isNotEmpty(),
-                    ) && workUnlocked(),
-                    onAutoOpen = { selection.autoOpened = true },
-                    onOpen = { expected, choice ->
-                        if (state.selectionIdle() && recovery.allowsSelection && connection.personalUiaReceipts.value.isEmpty()) {
-                            selection.autoOpened = true
-                            selection.receiptNotice = null
-                            requests.read = PersonalUiaRead(expected, instanceId = choice.instanceId) {
-                                connection.openPersonalUiaVisit(expected, choice)
-                            }
-                        }
-                    },
-                    onOpenSettings = onOpenSettings,
-                )
-            } else {
-                // Leaving the page retires the visit.
-                TextButton(enabled = state.conversationIdle(), onClick = {
-                    if (state.conversationIdle()) onOpenSettings()
-                }) { Text(stringResource(R.string.assistant_settings_open_cloud)) }
-            }
+            if (!toolsAvailable) DirectoryControls()
             if (presentation == null) VisitControls()
             // Without a connection only the saved copy can be read.
             if (source == null) PersonalUiaOfflineCopyPanel(connection, workUnlocked, onProtectHistory)
             selection.settingsNotice?.let { Text(stringResource(it)) }
-            if (source != null && selected != null && presentation != null && workOwner != null) {
-                PersonalUiaInbox(
-                    connection, source, workOwner, selected, presentation.displayName,
-                    // The inbox belongs to the main conversation.
-                    page = conversation.history.takeIf { threads.current == null },
-                    loadingPage = selection.alert != null || !conversation.opened ||
-                        conversation.historyRead != null || conversation.send != null,
-                    idle = state::conversationIdle,
-                    currentVisit = { selection.access === selected && workUnlocked() },
-                    onRetire = { notice ->
-                        retirePersonalUiaVisit(connection, state, selected, workOwner, notice)
-                    },
-                )
-                PersonalUiaModelSettings(
-                    connection, source, workOwner, selected, presentation.displayName,
-                    idle = state::conversationIdle,
-                    currentVisit = { selection.access === selected && workUnlocked() },
-                    canChange = {
-                        connection.personalUiaReceipts.value.isEmpty() &&
-                            conversation.history?.permit?.draft.isNullOrEmpty() &&
-                            conversation.retainedDraft == null && conversation.cycle?.busy != true
-                    },
-                    onProtect = onProtectHistory,
-                    onRetire = { notice ->
-                        retirePersonalUiaVisit(connection, state, selected, workOwner, notice)
-                    },
-                    onAskSetup = if (threads.current == null) ({ conversation.history?.permit?.askSetup() == true }) else null,
-                )
-                slots?.Content()
-            }
-            // A picker can return after the visit retired. Only a live visit can check the persona.
-            if (source != null && workOwner != null && (presentation != null || showWork)) {
-                if (workOwner.cycleDocument != null && conversation.cycle?.selected !== workOwner.activity) {
-                    Text(stringResource(R.string.personal_uia_cycle_saved))
-                }
-                TextButton(enabled = state.conversationIdle(), onClick = {
-                    if (state.conversationIdle()) showWork = !showWork
-                }) {
-                    val label = if (presentation != null) R.string.personal_uia_directory_details
-                    else R.string.personal_uia_directory_work
-                    Text(stringResource(label))
-                }
-                if (showWork) {
-                    if (selected != null && workUnlocked() &&
-                        presentation?.availability == MobilePersonalUiaAvailability.AVAILABLE
-                    ) {
-                        PersonalUiaPersonaAction(
-                            connection, source, workOwner, selected, state::conversationIdle,
-                            currentVisit = {
-                                showWork && selection.access === selected && requests.read == null && workUnlocked()
-                            },
-                            onProtect = onProtectHistory,
+            if (toolsAvailable) {
+                PersonalUiaConversationTools(privateToolsExpanded, { privateToolsExpanded = !privateToolsExpanded }) {
+                    if (presentation?.availability == MobilePersonalUiaAvailability.AVAILABLE) {
+                        Text(
+                            stringResource(R.string.personal_uia_presentation_available),
+                            style = MaterialTheme.typography.labelMedium,
                         )
                     }
-                    val cycle = conversation.cycle
-                    if (selected != null && cycle != null && outstanding == null && cycle.owns(workOwner.completedReceipt)) {
-                        PersonalUiaCycleAction(
-                            connection, source, workOwner, selected, cycle, state::conversationIdle,
-                            currentVisit = { selection.access === selected && conversation.cycle === cycle },
-                            onProtect = onProtectHistory,
-                        )
+                    DirectoryControls()
+                    InboxAndSettings()
+                    WorkControls()
+                    ThreadControls()
+                    if (threads.current != null && !isPersonalUiaProjectThread(threads.current?.id)) {
+                        PersonalUiaThreadNote()
                     }
-                    PersonalUiaWorkExport(
-                        connection, source, workOwner, state.conversationIdle() && receipts.isEmpty() && jobFile == null,
-                        workExport, chooseWorkFile, workUnlocked,
-                    )
-                    PersonalUiaActivityPanel(
-                        connection, source, workOwner,
-                        enabled = state.conversationIdle() && export == null,
-                        picker = jobImport,
-                        chooseFile = chooseJobFile,
-                        unlocked = workUnlocked,
-                        onProtectActivity = onProtectHistory,
-                    )
+                }
+            } else {
+                WorkControls()
+                if (presentation != null) {
+                    ThreadControls()
+                    if (threads.current != null && !isPersonalUiaProjectThread(threads.current?.id)) {
+                        PersonalUiaThreadNote()
+                    }
                 }
             }
             if (privateChatAvailable) {
                 PersonalUiaPrivateChatButton(viewingLocal, enabled = state.conversationIdle(), onOpenPrivate)
             }
             if (presentation != null) {
-                if (selected != null && workOwner != null) {
-                    PersonalUiaThreadsPanel(
-                        selected, workOwner, threads, requests.threads,
-                        idle = state::conversationIdle,
-                        current = {
-                            selection.access === selected && workUnlocked() &&
-                                lifecycle.currentState == Lifecycle.State.RESUMED && selected.presentation() != null
-                        },
-                        canSwitch = state::conversationIdle,
-                        onProtect = onProtectHistory,
-                        onRetire = { notice -> retirePersonalUiaVisit(connection, state, selected, workOwner, notice) },
-                        onOpen = ::openThread,
-                    )
-                }
                 threads.notice?.let { Text(stringResource(it)) }
                 if (isPersonalUiaProjectThread(threads.current?.id)) {
                     Text(stringResource(R.string.uia_projects_limits), style = MaterialTheme.typography.bodySmall)
-                } else if (threads.current != null) PersonalUiaThreadNote()
+                }
                 PersonalUiaConversationControls(
                     connection, source, lifecycle, state, presentation.displayName, outstanding, onProtectHistory,
                     documentPicker, chooseDocument, workUnlocked, slots,
@@ -686,6 +736,36 @@ internal fun PersonalUiaScreen(
             PersonalUiaWritingArea(
                 connection, source, lifecycle, state, selected, outstanding, onProtectHistory, filePickers, workUnlocked,
             )
+        }
+    }
+}
+
+/** Keep inbox reads and in-flight owner actions attached to the visit when the tools are folded. */
+@Composable
+internal fun PersonalUiaConversationTools(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val state = stringResource(
+        if (expanded) R.string.conversation_tools_expanded else R.string.conversation_tools_collapsed,
+    )
+    Column {
+        TextButton(onClick = onToggle, modifier = Modifier.semantics { stateDescription = state }) {
+            Text(stringResource(R.string.conversation_optional_tools))
+            Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
+        }
+        Layout(content = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { content() }
+        }) { nodes, constraints ->
+            if (expanded) {
+                val panel = nodes.single().measure(constraints)
+                layout(panel.width, panel.height) { panel.placeRelative(0, 0) }
+            } else {
+                // Unplaced controls have no focus or hit targets. Disposing them
+                // here would cancel reviews and clear the inbox's live witness.
+                layout(constraints.minWidth, constraints.minHeight) {}
+            }
         }
     }
 }
@@ -839,7 +919,7 @@ private fun LocalPersonalUiaScreen(
             AssistantModeBadge(AssistantMode.PrivateLocal)
         }
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             LocalPersonalUiaDirectory(localConnection, opening, onOpenUia, onNewWork, onCancel, onOpenSettings)

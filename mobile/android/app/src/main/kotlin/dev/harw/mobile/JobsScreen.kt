@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
@@ -51,7 +50,7 @@ internal fun JobsScreen(
     var pending by remember(sessionId) { mutableStateOf<Set<String>>(emptySet()) }
     var failure by remember(sessionId) { mutableStateOf<String?>(null) }
     confirming?.let { job ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { confirming = null },
             title = { Text(stringResource(R.string.session_work_job_cancel_title)) },
             text = { Text(stringResource(R.string.session_work_job_cancel_text, job.kind)) },

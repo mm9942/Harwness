@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -150,7 +149,7 @@ internal fun UiaValueRows(values: List<UiaFieldValue>) {
 /** Shows the exact file before the user chooses where to save it. */
 @Composable
 internal fun UiaExportDialog(export: UiaExport, busy: Boolean, onSave: () -> Unit, onClose: () -> Unit) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.uia_editor_export_title)) },
         text = {
@@ -189,7 +188,7 @@ internal fun UiaImportDialog(
     onClose: () -> Unit,
 ) {
     var name by rememberSaveable(preview.digest) { mutableStateOf(preview.setup.name) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.uia_editor_import_title)) },
         text = {

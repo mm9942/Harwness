@@ -11,7 +11,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -629,7 +628,7 @@ private fun PersonalUiaWatches(props: PersonalUiaSlotProps) {
     }
     val leaving = window.leaving
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = ::dismiss,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
             title = {

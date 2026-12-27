@@ -7,7 +7,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -191,7 +190,7 @@ internal fun PersonalUiaInbox(
     TextButton(enabled = request == null && idle(), onClick = {
         if (current() && idle() && request == null) confirming = true
     }) { Text(stringResource(R.string.uia_inbox_mark)) }
-    if (confirming) AlertDialog(
+    if (confirming) HarwAlertDialog(
         onDismissRequest = { confirming = false },
         title = { Text(stringResource(R.string.uia_inbox_mark)) },
         text = { Text(stringResource(R.string.uia_inbox_confirm, name, source.profile.serverNodeId)) },

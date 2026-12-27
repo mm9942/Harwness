@@ -19,7 +19,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material.icons.outlined.Sort
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
@@ -194,7 +193,7 @@ internal fun SessionHomeScreen(
         val renamed = projects[key]
         if (renamed != null) {
             var name by remember(key) { mutableStateOf(projectNames[key] ?: renamed.displayLabel()) }
-            AlertDialog(
+            HarwAlertDialog(
                 onDismissRequest = { renamedKey = null },
                 title = { Text(stringResource(R.string.unified_home_rename)) },
                 text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text(stringResource(R.string.unified_home_name)) }) },

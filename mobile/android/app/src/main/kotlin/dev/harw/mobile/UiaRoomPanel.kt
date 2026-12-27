@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,7 +23,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -102,6 +105,7 @@ internal fun UiaRoomPanel(
     onSaveFollowUp: (String, String) -> Boolean = { _, _ -> false },
     onRemoveFollowUp: (String) -> Unit = {},
     onResumeFollowUps: () -> Unit = {},
+    tools: PrivateRoomTools? = null,
 ) {
     val latestState by rememberUpdatedState(state)
     // No subtree widget or editable state can register a Bundle saver with Home/Activity.
@@ -186,6 +190,7 @@ internal fun UiaRoomPanel(
                         onRemoveFollowUp = onRemoveFollowUp,
                         onResumeFollowUps = onResumeFollowUps,
                         onCheckDelivery = onRetryOpen,
+                        tools = tools,
                     )
                 }
             }
@@ -273,6 +278,7 @@ private fun RoomConversation(
     onRemoveFollowUp: (String) -> Unit,
     onResumeFollowUps: () -> Unit,
     onCheckDelivery: () -> Unit,
+    tools: PrivateRoomTools?,
 ) {
     // Nested under a per-unlock key and no SaveableStateRegistry. Never save this
     // draft to Android state, preferences, clipboard, files, diagnostics, or a ViewModel.
@@ -283,6 +289,8 @@ private fun RoomConversation(
     val privateSubmission = remember { mutableStateOf<SubmittedRoomDraft?>(null) }
     var submitted by (submittedDraftState ?: privateSubmission)
     var photoPreview by remember { mutableStateOf<UiaRoomPhotoPreviewRequest?>(null) }
+    var toolsOpen by remember { mutableStateOf(false) }
+    BackHandler(enabled = toolsOpen) { toolsOpen = false }
     // Photos in a UIA room may have gone to a provider, so its marker names no place.
     val photoMarker = stringResource(
         if (answerer == null) R.string.private_library_assistant_photo_in_turn else R.string.local_uia_room_photo_marker,
@@ -293,7 +301,10 @@ private fun RoomConversation(
     val loadPhoto by rememberUpdatedState(loadRoomPhoto)
     DisposableEffect(lifecycle, state.snapshot.lease) {
         val observer = LifecycleEventObserver { _, _ ->
-            if (lifecycle.currentState != Lifecycle.State.RESUMED) photoPreview = null
+            if (lifecycle.currentState != Lifecycle.State.RESUMED) {
+                photoPreview = null
+                toolsOpen = false
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -499,6 +510,22 @@ private fun RoomConversation(
         // The running message brought its own photo. Another one is sent only by hand.
         val photoWaits = queueing && image != null && image !== submitted?.image
         ChatExtras(spacing = 8.dp) {
+            if (toolsOpen && tools != null) {
+                AssistantComposerTools(buildList {
+                    add(AssistantComposerTool(
+                        Icons.Outlined.Tune, stringResource(R.string.cloud_screen_model_title), value = tools.model,
+                        enabled = tools.modelEnabled,
+                    ) { toolsOpen = false; tools.onModel() })
+                    add(AssistantComposerTool(Icons.Outlined.PhotoLibrary, stringResource(R.string.local_uia_room_library)) {
+                        toolsOpen = false; tools.onLibrary()
+                    })
+                    tools.onWork?.let { onWork -> add(AssistantComposerTool(
+                        Icons.Outlined.Info, stringResource(
+                            if (tools.workOpen) R.string.local_uia_room_work_hide else R.string.local_uia_room_work_show,
+                        ),
+                    ) { toolsOpen = false; onWork() }) }
+                })
+            }
             when (val work = state.work) {
                 UiaRoomWork.Idle -> Unit
                 UiaRoomWork.Continuing -> Column(
@@ -633,13 +660,20 @@ private fun RoomConversation(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        if (tools != null) AssistantComposerModel(tools.model)
         ChatInput(
-            value = draft, onValueChange = { if (it.length <= 8 * 1024) draft = it },
+            value = draft, onValueChange = {
+                if (it.length <= 8 * 1024) {
+                    draft = it
+                    toolsOpen = false
+                }
+            },
             // Stays enabled at the end of a reply, so the keyboard does not close while typing.
             enabled = state.work !== UiaRoomWork.Continuing,
             hint = if (answerer == null) stringResource(R.string.local_uia_room_message_label)
                 else stringResource(R.string.local_uia_room_uia_message_label, answerer.name),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+            leading = if (tools != null) { { ChatToolsButton(toolsOpen) { toolsOpen = !toolsOpen } } } else null,
         ) {
             FilledIconButton(
                 onClick = {
@@ -696,7 +730,7 @@ private fun RoomPhotoDialog(
         image = preview
         loaded = true
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
         title = { Text(stringResource(R.string.private_library_assistant_open_photo)) },
@@ -729,7 +763,8 @@ private fun RoomBubble(
 ) {
     ChatTurn(fromUser, author) {
         if (photoMarker != null) Text(photoMarker, style = MaterialTheme.typography.labelMedium)
-        Text(text, style = MaterialTheme.typography.bodyLarge)
+        if (fromUser) Text(text, style = MaterialTheme.typography.bodyLarge)
+        else MarkdownText(text, confidential = true)
         if (onOpenPhoto != null) TextButton(onClick = onOpenPhoto) {
             Text(stringResource(R.string.private_library_assistant_open_photo))
         }

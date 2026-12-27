@@ -22,7 +22,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -242,7 +241,7 @@ internal fun PrivateLibraryScreen(
     if (!active || !hasWindow) {
         Column(Modifier.fillMaxSize()) {
             HarwHeader(title = stringResource(R.string.directory_library), onBack = onBack) {}
-            Text(stringResource(R.string.library_screen_locked), Modifier.padding(16.dp))
+            Text(stringResource(R.string.library_screen_locked), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
         }
         return
     }
@@ -412,7 +411,7 @@ private fun PrivateLibraryUnlocked(
         val chatRequest = PersonalUiaFileDrafts.request
         val current = snapshot
         if (current?.entries?.isEmpty() == true) {
-            Text(stringResource(R.string.library_screen_empty), Modifier.padding(16.dp))
+            Text(stringResource(R.string.library_screen_empty), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
         }
         if (current != null) {
             LazyColumn(Modifier.fillMaxWidth().padding(horizontal = pageInset)) {
@@ -531,7 +530,7 @@ private fun PrivateLibraryUnlocked(
     assistantPhoto?.let { selection ->
         val receiver = assistantImageReceiver
         if (receiver != null && vault != null) {
-            AlertDialog(
+            HarwAlertDialog(
                 onDismissRequest = { assistantPhoto = null },
                 properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
                 title = { Text(stringResource(R.string.private_library_assistant_attach_photo)) },
@@ -625,7 +624,7 @@ private fun PrivateLibraryUnlocked(
                 }
             }
         }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { chatShare = null },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
             title = { Text(stringResource(R.string.uia_attachments_private_title, selection.request.name)) },
@@ -679,7 +678,7 @@ private fun PrivateLibraryUnlocked(
         fun stillAllowed() =
             assistantDescription === selection && port.active.value &&
                 lifecycle.currentState == Lifecycle.State.RESUMED && snapshot?.revision == selection.revision
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { if (!busy) assistantDescription = null },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
             title = { Text(stringResource(R.string.private_library_assistant_picture_description)) },
@@ -768,7 +767,7 @@ private fun PrivateLibraryUnlocked(
     if (photo != null && gallery != null) {
         val revisionMatches = snapshot?.revision == photo.request.revision
         val imageName = stringResource(R.string.library_screen_default_image_name)
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { gallery.consume(photo) },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
             title = { Text(stringResource(R.string.library_screen_save_photo_title)) },
@@ -798,7 +797,7 @@ private fun PrivateLibraryUnlocked(
 
     caption?.let { request ->
         var model by remember(request) { mutableStateOf<LibraryCaptionModel?>(null) }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { caption = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
             title = { Text(stringResource(R.string.library_screen_model_title)) },
@@ -890,7 +889,7 @@ private fun PrivateLibraryUnlocked(
             )
         }
         val limit = if (change.rename) 160 else 4096
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { edit = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
             title = {
@@ -925,7 +924,7 @@ private fun PrivateLibraryUnlocked(
     }
 
     remove?.let { removal ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { remove = null },
             properties = DialogProperties(securePolicy = if (readScreenshotProtection(context)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
             title = { Text(stringResource(R.string.library_screen_remove_title)) },

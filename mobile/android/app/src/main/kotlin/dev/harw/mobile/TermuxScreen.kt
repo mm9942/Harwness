@@ -80,7 +80,7 @@ internal fun TermuxScreen(onBack: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = "Termux", onBack = onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(

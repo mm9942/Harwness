@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -412,7 +411,7 @@ internal fun FleetReviewDialog(
                 observed = observed + page
             }
         }
-        AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
+        HarwAlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (pages.size > 1) Text(stringResource(R.string.fleet_screen_review_page, (page + 1).toString(), pages.size.toString()))
                 if (privateStatusHub) {

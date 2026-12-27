@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -300,7 +299,7 @@ private fun DeviceMemoryEditDialog(
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         // A tap outside must not lose typed text.
         onDismissRequest = { if (!edit.busy && edit.text == base?.text.orEmpty()) onDismiss() },
         title = {
@@ -373,7 +372,7 @@ private fun DeviceMemoryForgetDialog(row: MobileDeviceMemoryRow, onForgotten: ()
     val mutation = remember(row.space, row.id, row.revision) { UUID.randomUUID().toString() }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<Int?>(null) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.device_memory_forget_title)) },
         text = {

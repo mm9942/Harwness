@@ -19,7 +19,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -247,7 +246,7 @@ internal fun ProjectsScreen(
     }
     renaming?.let { project ->
         var text by remember(project.projectKey) { mutableStateOf(names[project.projectKey] ?: project.displayLabel()) }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { renaming = null },
             title = { Text(stringResource(R.string.directory_rename_project)) },
             text = {

@@ -41,12 +41,16 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -55,6 +59,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -233,6 +238,52 @@ class ChatLayoutTest {
     }
 
     @Test
+    @Config(qualifiers = "en-w412dp-h1500dp-mdpi")
+    fun broadLocalReviewStartsWithNoExternalDisclosureAndLetsTheOwnerCancelBetweenPages() {
+        val excerpts = listOf("I prefer to take the train.", "I speak German and Spanish.")
+        val preview = LocalMemoryPreview(
+            LocalReviewModel("example/test", false, "approved"),
+            MobileTemporaryChatDestination(false, "example/test", "example", "test",
+                "https://example.test", "binding", null),
+            LocalMemoryBatch(excerpts, scanned = 2L, skipped = 0L, existing = 0, limited = false, broader = true),
+            pageEnds = listOf(1, 2),
+        )
+        val book = LocalUiaBookResult.Book(2L, emptyList())
+        val application = RuntimeEnvironment.getApplication()
+        val starts = mutableListOf<Set<Int>>()
+        var closed = false
+        render {
+            var running by remember { mutableStateOf(false) }
+            LocalMemoryReviewContent(
+                "Ari", book, preview, result = null,
+                busy = if (running) R.string.local_review_selecting else null, issue = null,
+                onConfirm = { starts += it; running = true },
+                onSave = { error("A review cannot save suggestions automatically") },
+                onClose = { closed = true },
+                progress = if (running) 1 to 2 else null,
+            )
+        }
+        fun disclosure(selected: Int, pages: Int) {
+            ui.onNodeWithText(application.getString(R.string.local_broad_external, selected, pages)).assertIsDisplayed()
+        }
+        ui.onNodeWithText("https://example.test", substring = true).assertIsDisplayed()
+        disclosure(0, 0)
+        text(R.string.local_review_send).assertIsNotEnabled()
+        ui.onNodeWithText(excerpts.last()).performClick()
+        disclosure(1, 1)
+        text(R.string.local_broad_clear).performClick()
+        disclosure(0, 0)
+        excerpts.forEach { ui.onNodeWithText(it).performClick() }
+        disclosure(2, 2)
+        assertTrue(starts.isEmpty())
+        text(R.string.local_review_send).performClick()
+        assertEquals(listOf(setOf(0, 1)), starts)
+        ui.onNodeWithText(application.getString(R.string.local_broad_progress, 1, 2)).assertIsDisplayed()
+        text(R.string.common_cancel).performClick()
+        assertTrue(closed)
+    }
+
+    @Test
     fun unconfirmedMemorySaveKeepsTheSelectionVisibleAndDisablesResubmission() {
         val excerpts = listOf("I prefer to take the train.")
         val preview = LocalMemoryPreview(
@@ -352,7 +403,13 @@ class ChatLayoutTest {
         assertTrue(title.height < 40f && title.width > 90f)
         capture("session")
         // The text stays editable without stealing the main draft.
-        ui.onAllNodesWithContentDescription(label(R.string.live_chat_edit))[0].performClick()
+        ui.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions) and
+                hasAnyDescendant(hasText("Can we do a short ride before lunch?")),
+        ).performSemanticsAction(SemanticsActions.CustomActions) { actions ->
+            assertTrue(actions.single { it.label == label(R.string.conversation_message_actions) }.action())
+        }
+        ui.onNodeWithText(label(R.string.live_chat_edit)).performClick()
         ui.onNode(hasContentDescription(label(R.string.live_chat_edit)) and hasSetTextAction()).performTextInput("Plan! ")
         ui.onAllNodesWithContentDescription(label(R.string.personal_uia_submit_send))[0].performClick()
         assertTrue(edited.contains("Plan!"))

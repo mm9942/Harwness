@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="conversation_optional_tools">Outils de conversation</string>
+    <string name="conversation_tools_expanded">Développé</string>
+    <string name="conversation_tools_collapsed">Replié</string>
+    <string name="conversation_message_actions">Actions du message</string>
+</resources>

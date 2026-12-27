@@ -33,7 +33,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1202,7 +1201,7 @@ internal fun LocalUiaDevScreen(
                         onClick = { confirmRestart = true },
                         modifier = Modifier.padding(horizontal = pageInset),
                     ) { Text(stringResource(R.string.local_pin_restart)) }
-                    if (confirmRestart) AlertDialog(
+                    if (confirmRestart) HarwAlertDialog(
                         onDismissRequest = { confirmRestart = false },
                         title = { Text(stringResource(R.string.local_pin_restart)) },
                         text = { Text(stringResource(R.string.local_pin_restart_confirm_detail)) },
@@ -1431,11 +1430,12 @@ internal fun LocalUiaDevScreen(
                     onLibrary = { libraryOpen = true },
                     workOpen = workAreaOpen,
                     onWork = if (uia == null) null else ({ workAreaOpen = !workAreaOpen }),
+                    inComposer = openRoom != null,
                 )
                 if (uia == null && modelSaveFailed && !choosingModel) {
                     Text(stringResource(R.string.local_uia_room_model_save_failed), color = MaterialTheme.colorScheme.error)
                 }
-                if (uia == null || openRoom == null || book == null) PrivateRoomToolbar(roomTools)
+                if (openRoom == null) PrivateRoomToolbar(roomTools)
                 if (uia != null) {
                     if (setup?.missing == true) {
                         Text(stringResource(R.string.local_uia_room_missing_notice), Modifier.padding(horizontal = pageInset))
@@ -1465,7 +1465,7 @@ internal fun LocalUiaDevScreen(
                             choosingUiaModel = false
                             setupVersion += 1
                         }
-                        AlertDialog(
+                        HarwAlertDialog(
                             onDismissRequest = closeChoice,
                             title = { Text(stringResource(R.string.local_uia_room_model_title, answerer?.name.orEmpty())) },
                             text = {
@@ -1482,7 +1482,7 @@ internal fun LocalUiaDevScreen(
                         )
                     }
                     photoQuestion?.let { question ->
-                        AlertDialog(
+                        HarwAlertDialog(
                             onDismissRequest = { photoQuestion = null },
                             title = { Text(stringResource(R.string.local_uia_room_photo_send_title)) },
                             text = {
@@ -1531,7 +1531,7 @@ internal fun LocalUiaDevScreen(
                         }
                     }
                     val installed = catalog?.getOrNull().orEmpty()
-                    AlertDialog(
+                    HarwAlertDialog(
                         onDismissRequest = { if (!modelSaving) choosingModel = false },
                         title = { Text(stringResource(R.string.local_uia_room_local_model_title)) },
                         text = {
@@ -1576,6 +1576,7 @@ internal fun LocalUiaDevScreen(
                 }
                 UiaRoomPanel(
                     roomState ?: UiaRoomState.Locked,
+                    tools = roomTools,
                     onRequestUnlock = session::requestReauth,
                     onRetryOpen = { if (session.allowsLocalAction()) showing.chat.reload() },
                     onSubmit = { request -> submitRoom(request) },
@@ -1705,10 +1706,16 @@ internal class PrivateRoomTools(
     val onLibrary: () -> Unit,
     val workOpen: Boolean,
     val onWork: (() -> Unit)?,
+    val inComposer: Boolean = false,
 )
 
 @Composable
 internal fun PrivateRoomToolbar(tools: PrivateRoomTools, book: @Composable RowScope.() -> Unit = {}) {
+    // Memory/notes remain owned by the book; model, Library and work are beside the composer.
+    if (tools.inComposer) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = pageInset), horizontalArrangement = Arrangement.End) { book() }
+        return
+    }
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset),
         shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow,

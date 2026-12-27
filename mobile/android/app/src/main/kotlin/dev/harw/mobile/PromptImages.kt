@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.mutableFloatStateOf
@@ -263,7 +262,7 @@ internal fun ImageViewerDialog(load: suspend () -> ImageViewerLoad, onClose: () 
         scale = target
     }
 
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    HarwDialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().clipToBounds().background(Color.Black.copy(alpha = 0.94f))) {
             when (val snapshot = result) {
                 ImageViewerLoad.Loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))

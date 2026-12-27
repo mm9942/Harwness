@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -77,7 +76,7 @@ internal fun DiagnosticsPanel(connection: HarwConnection, local: Boolean, onClos
     }
 
     LaunchedEffect(connection, local) { apply(DiagnosticCommand.Refresh) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         title = {
             Text(stringResource(if (local) R.string.harw_diagnostics_title_local else R.string.harw_diagnostics_title_cloud))

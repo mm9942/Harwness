@@ -25,6 +25,9 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +68,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
@@ -100,17 +102,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -342,6 +346,7 @@ internal fun SessionConversation(
             onDismissRequest = closeRead,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             ComposerManagedCommandSheet(requestedRead, connection, state, sessionId, generation, currentSession, closeRead) {
                 if (currentSession() && window.draft(fileSlot).text == requestedRead.draft) window.edit(fileSlot, "")
             }
@@ -351,6 +356,7 @@ internal fun SessionConversation(
             onDismissRequest = { commandsOpen = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             CommandsScreen(
                 state = state,
                 connection = connection,
@@ -362,7 +368,7 @@ internal fun SessionConversation(
         }
     }
     if (approvalListOpen && approvals.isNotEmpty()) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { approvalListOpen = false },
             title = { Text(stringResource(R.string.chat_requests_pending_count, approvals.size)) },
             text = {
@@ -553,7 +559,8 @@ internal fun SessionConversation(
             onDismissRequest = { archiveSheet = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 740.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
+            HarwDialogGestureBar()
+            Column(Modifier.fillMaxWidth().heightIn(max = 740.dp).padding(horizontal = pageInset, vertical = 8.dp)) {
                 if (!archiveState.matches(attached)) {
                     Text(stringResource(R.string.live_chat_archive_off))
                 } else {
@@ -976,7 +983,7 @@ internal fun SessionConversation(
                 }
             }
             if (forgetRewrite) {
-                AlertDialog(
+                HarwAlertDialog(
                     onDismissRequest = { forgetRewrite = false },
                     title = { Text(stringResource(R.string.chat_rewrite_forget)) },
                     text = { Text(stringResource(R.string.chat_rewrite_forget_explanation)) },
@@ -1286,7 +1293,7 @@ internal fun SessionConversation(
             ChatWaitNotice(
                 // A compaction can wait as well, and then no reply is running.
                 snapshot?.rateLimitUntilMillis?.takeIf { active && !stopping },
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 2.dp),
             )
             val head = snapshot?.head
             // Tippen und Bilder anhaengen gehen immer (ausser echt nur lesend); nur Senden wartet.
@@ -2135,8 +2142,30 @@ internal fun MessageBlock(
 
     var editing by remember(text) { mutableStateOf(false) }
     var draftText by remember(text) { mutableStateOf(text) }
+    val canFork = onFork != null
+    val canRegenerate = onRegenerate != null
+    val canEdit = onEdit != null
+    var showActions by remember(text, oldVersion, canFork, canRegenerate, canEdit) { mutableStateOf(false) }
+    val canOpenActions = !editing && (canFork || canRegenerate || canEdit)
+    val actionsLabel = stringResource(R.string.conversation_message_actions)
+    val actionModifier = if (canOpenActions) {
+        Modifier.semantics {
+            customActions = listOf(CustomAccessibilityAction(actionsLabel) {
+                showActions = true
+                true
+            })
+        }.pointerInput(text, oldVersion, canFork, canRegenerate, canEdit) {
+            awaitEachGesture {
+                val down = awaitFirstDown()
+                // A tap still belongs to the text, link or attachment beneath it.
+                val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                held.consume()
+                showActions = true
+            }
+        }
+    } else Modifier
     Column(Modifier.fillMaxWidth()) {
-        ChatTurn(user, label) {
+        ChatTurn(user, label, actionModifier) {
             if (imageCount > 0) mediaStrip?.invoke()
             fileStrip?.invoke()
             if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
@@ -2163,7 +2192,7 @@ internal fun MessageBlock(
                     onClick = { editing = false; onEdit(draftText.trim()) },
                 ) { Icon(Icons.AutoMirrored.Outlined.Send, stringResource(R.string.personal_uia_submit_send)) }
             }
-        } else if (footer != null || onFork != null || onRegenerate != null || onEdit != null || nav != null) {
+        } else if (footer != null || nav != null) {
             androidx.compose.runtime.CompositionLocalProvider(
                 androidx.compose.material3.LocalContentColor provides colors.onSurfaceVariant,
             ) {
@@ -2181,16 +2210,47 @@ internal fun MessageBlock(
                         }
                     }
                     footer?.invoke()
-                    if (onFork != null) IconButton(onClick = onFork) {
-                        Icon(Icons.Outlined.CallSplit, stringResource(R.string.live_chat_fork), Modifier.size(20.dp))
-                    }
-                    if (onRegenerate != null) IconButton(onClick = onRegenerate) {
-                        Icon(Icons.Outlined.Refresh, stringResource(R.string.live_chat_regenerate), Modifier.size(20.dp))
-                    }
-                    if (onEdit != null) IconButton(onClick = { editing = true }) {
-                        Icon(Icons.Outlined.Edit, stringResource(R.string.live_chat_edit), Modifier.size(20.dp))
-                    }
                 }
+            }
+        }
+    }
+    if (showActions && canOpenActions) {
+        ConversationMessageActions(
+            onDismiss = { showActions = false },
+            onFork = onFork,
+            onRegenerate = onRegenerate,
+            onEdit = if (canEdit) ({ editing = true }) else null,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConversationMessageActions(
+    onDismiss: () -> Unit,
+    onFork: (() -> Unit)?,
+    onRegenerate: (() -> Unit)?,
+    onEdit: (() -> Unit)?,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        HarwDialogGestureBar()
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+            Text(
+                stringResource(R.string.conversation_message_actions),
+                Modifier.padding(horizontal = pageInset, vertical = 6.dp),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (onFork != null) ChatChoice(Icons.Outlined.CallSplit, stringResource(R.string.live_chat_fork)) {
+                onDismiss()
+                onFork()
+            }
+            if (onRegenerate != null) ChatChoice(Icons.Outlined.Refresh, stringResource(R.string.live_chat_regenerate)) {
+                onDismiss()
+                onRegenerate()
+            }
+            if (onEdit != null) ChatChoice(Icons.Outlined.Edit, stringResource(R.string.live_chat_edit)) {
+                onDismiss()
+                onEdit()
             }
         }
     }
@@ -2357,7 +2417,7 @@ internal fun PromptComposer(
     val slashCommand = parseChatSlashCommand(draft.text)
     var slashNotice by remember { mutableStateOf<Int?>(null) }
     slashNotice?.let { message ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { slashNotice = null },
             title = { Text(stringResource(R.string.chat_slash_title)) },
             text = { Text(stringResource(message)) },
@@ -2444,7 +2504,7 @@ internal fun PromptComposer(
     }
     val chooseLibrary = onChooseCloudLibrary
     if (chooseImageSource && chooseLibrary != null && galleryAllowed) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { chooseImageSource = false },
             title = { Text(stringResource(R.string.chat_attachment_source_title)) },
             text = {
@@ -2637,7 +2697,7 @@ private fun FollowUpList(
     editing?.let { item ->
         var text by remember(item.id) { mutableStateOf(item.text) }
         var late by remember(item.id) { mutableStateOf(false) }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { editing = null },
             title = { Text(stringResource(R.string.follow_up_edit)) },
             text = {
@@ -2913,7 +2973,7 @@ private fun QuestionScreen(
     val review = remember(approval, draft) { ApprovalReview<List<BoundQuestionAnswer>>() }
     val skipReview = remember(approval, draft) { ApprovalReview<ApprovalDecision>() }
 
-    Dialog(
+    HarwDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
@@ -3068,7 +3128,7 @@ private fun ApprovalScreen(
         }
         decision to reason
     }
-    Dialog(
+    HarwDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
@@ -3358,6 +3418,7 @@ internal fun LocalModelChip(hasImages: Boolean = false) {
             onDismissRequest = { open = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             LocalModelSheet(onChanged = { refresh++ })
         }
     }

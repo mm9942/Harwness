@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
@@ -51,7 +53,10 @@ internal fun readTerminalVolumeAction(context: Context, key: Int): TerminalVolum
 internal fun TerminalSettingsScreen(onBack: () -> Unit) {
     Column {
         HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Text(stringResource(R.string.terminal_volume_settings))
             TerminalVolumeSetting(R.string.terminal_volume_up, KeyEvent.KEYCODE_VOLUME_UP)
             TerminalVolumeSetting(R.string.terminal_volume_down, KeyEvent.KEYCODE_VOLUME_DOWN)

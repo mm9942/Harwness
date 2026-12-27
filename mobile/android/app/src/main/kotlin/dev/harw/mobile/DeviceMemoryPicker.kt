@@ -20,7 +20,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -859,10 +858,11 @@ private fun DeviceMemorySheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
+        HarwDialogGestureBar()
         Column(
             // The open server group can need more height than the screen has.
             Modifier.fillMaxWidth().then(if (serverOpen) Modifier.verticalScroll(scroll) else Modifier)
-                .padding(horizontal = 16.dp).navigationBarsPadding(),
+                .padding(horizontal = pageInset).navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(stringResource(R.string.device_memory_pick_title), style = MaterialTheme.typography.titleMedium)
@@ -960,7 +960,7 @@ internal fun DeviceMemoryApprovalHost(memory: DeviceMemoryTurns) {
     }
     if (question == null || shown !== question) return
     val destination = question.destination
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { question.answer.complete(false) },
         title = { Text(stringResource(R.string.device_memory_approve_title)) },
         text = {

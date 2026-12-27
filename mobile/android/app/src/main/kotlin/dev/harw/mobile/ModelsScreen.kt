@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.LinearProgressIndicator
@@ -595,7 +594,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.models_screen_delete_model_title)) },
             text = { Text(stringResource(R.string.models_screen_delete_model_text, target.label)) },
@@ -618,7 +617,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
     }
 
     pendingDeleteVision?.let { target ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { pendingDeleteVision = null },
             title = { Text(stringResource(R.string.models_screen_delete_vision_title)) },
             text = { Text(stringResource(R.string.models_screen_delete_vision_text, target.label)) },
@@ -685,7 +684,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             if (importing) {
                 item {
                     Card(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             val progress = importProgress
                             Text(
                                 progress?.let { importPhaseText(it.phase) }
@@ -713,7 +712,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
                 val state = local?.state ?: ModelFileState.MISSING
                 val current = downloads
                 Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(model.label, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                             if (model.recommended) {
@@ -818,7 +817,7 @@ internal fun ModelsScreen(manager: ModelManager, onBack: () -> Unit) {
             }
             items(ownModels, key = { "own:" + it.id }) { local ->
                 Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(local.label, style = MaterialTheme.typography.titleMedium)
                         Text(gb(local.sizeBytes.toLong()), style = MaterialTheme.typography.bodyMedium)
                         Text(stringResource(R.string.models_screen_own_model), style = MaterialTheme.typography.bodyMedium)

@@ -25,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.EventNote
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -67,7 +66,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import java.time.Instant
@@ -581,7 +579,7 @@ private fun BookDialog(
             else -> onClose()
         }
     }
-    Dialog(
+    HarwDialog(
         onDismissRequest = ::back,
         properties = DialogProperties(
             usePlatformDefaultWidth = false, decorFitsSystemWindows = false, securePolicy = SecureFlagPolicy.SecureOn,
@@ -675,7 +673,7 @@ private fun BookDialog(
             }
         }
     }
-    if (discarding) AlertDialog(
+    if (discarding) HarwAlertDialog(
         onDismissRequest = { discarding = false },
         text = { Text(stringResource(R.string.local_uia_book_discard_question)) },
         confirmButton = {
@@ -689,7 +687,7 @@ private fun BookDialog(
         },
     )
     deleting?.let { entry ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(stringResource(R.string.local_uia_book_delete_question)) },
             text = { Text(entry.text, maxLines = 3, overflow = TextOverflow.Ellipsis) },
@@ -940,7 +938,7 @@ private fun ReminderPicker(initial: Long?, onPicked: (Long) -> Unit, onClose: ()
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.common_cancel)) } },
     ) {
         CompositionLocalProvider(LocalSaveableStateRegistry provides null) { DatePicker(state = date) }
-    } else AlertDialog(
+    } else HarwAlertDialog(
         onDismissRequest = onClose,
         confirmButton = {
             TextButton(onClick = {

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.automirrored.outlined.WrapText
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1546,7 +1545,7 @@ internal fun CloudFileEditorPane(editor: CloudFileEditor, onBack: () -> Unit) {
             }
         }
     }
-    if (discard) AlertDialog(
+    if (discard) HarwAlertDialog(
         onDismissRequest = { discard = false },
         title = { Text(stringResource(R.string.cloud_edit_discard_title)) },
         text = {
@@ -1572,7 +1571,7 @@ internal fun CloudNameDialog(
 ) {
     var name by remember(proposed) { mutableStateOf(proposed) }
     val usable = cloudRemoteName(name) != null
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(title)) },
         text = {
@@ -1594,13 +1593,13 @@ internal fun CloudNameDialog(
 @Composable
 private fun CloudEditorWait(text: Int) {
     LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
-    Text(stringResource(text), Modifier.padding(16.dp))
+    Text(stringResource(text), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
 }
 
 @Composable
 private fun CloudEditorMessage(text: String, actions: @Composable () -> Unit) {
     Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(text)

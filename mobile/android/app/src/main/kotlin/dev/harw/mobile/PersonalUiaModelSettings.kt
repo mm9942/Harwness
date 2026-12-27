@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -409,7 +408,7 @@ internal fun CloudUiaModelSettings(
         state.clear()
         if (retired) onChanged()
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::dismiss,
         title = { Text(choice.displayName) },
         text = {

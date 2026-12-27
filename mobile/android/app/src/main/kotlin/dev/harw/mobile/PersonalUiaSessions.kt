@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,6 +27,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -833,7 +837,7 @@ private fun SessionsDialog(props: PersonalUiaSlotProps, run: SessionsRun, window
     val reviewed = review?.result as? SessionsResult.Review
     val enabled = props.idle() && window.running == null
     val last = sentSessionOf(props.access)
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!window.writing) run.close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(reviewed?.operation?.sessionReview() ?: R.string.uia_sessions_title)) },
@@ -963,13 +967,15 @@ private fun SessionsChat(
 
 /** The text of a chat is not trusted, so it stays plain: no Markdown and no links. */
 @Composable
-private fun SessionsMessage(message: MobileAssistantSessionMessage) {
+internal fun SessionsMessage(message: MobileAssistantSessionMessage) {
     val label = if (message.fromUser) userMessageLabel(message.text, stringResource(R.string.personal_uia_history_you))
         else stringResource(R.string.uia_sessions_reply)
     val time = message.at?.let { personalUiaTimestamp(it) } ?: stringResource(R.string.uia_sessions_time_unknown)
-    Text("$label · $time", style = MaterialTheme.typography.labelMedium)
-    Text(if (message.fromUser) userMessageText(message.text) else message.text)
-    if (message.truncated) Text(stringResource(R.string.uia_sessions_truncated), style = MaterialTheme.typography.bodySmall)
+    ChatTurn(message.fromUser, label) {
+        Text(time, style = MaterialTheme.typography.labelSmall)
+        Text(if (message.fromUser) userMessageText(message.text) else message.text, style = MaterialTheme.typography.bodyLarge)
+        if (message.truncated) Text(stringResource(R.string.uia_sessions_truncated), style = MaterialTheme.typography.bodySmall)
+    }
 }
 
 /** Only what is permitted and possible right now has a field or a button. */
@@ -978,21 +984,36 @@ private fun SessionsActions(
     row: MobileAssistantSessionRow, window: SessionsWindow, enabled: Boolean, onPreview: (SessionsChange) -> Unit,
 ) {
     if (row.canInstruct) {
-        val text = window.text
-        val valid = validSessionInstruction(text)
-        OutlinedTextField(
-            value = text, onValueChange = { window.text = it }, minLines = 2, maxLines = 8,
-            label = { Text(stringResource(R.string.uia_sessions_instruction)) },
-            isError = text.isNotEmpty() && !valid, modifier = Modifier.fillMaxWidth(),
-        )
-        if (text.isNotEmpty() && !valid) Text(stringResource(R.string.uia_sessions_instruction_invalid))
-        OutlinedButton(enabled = enabled && valid, onClick = { onPreview(SessionsChange.Instruct(text)) }) {
-            Text(stringResource(R.string.uia_sessions_review))
+        SessionsInstructionInput(window.text, enabled, { window.text = it }) { text ->
+            onPreview(SessionsChange.Instruct(text))
         }
     }
     if (row.canStop) OutlinedButton(enabled = enabled, onClick = { onPreview(SessionsChange.Stop) }) {
         Text(stringResource(R.string.uia_sessions_stop))
     }
+}
+
+/** This action opens review; the instruction is not sent by the arrow. */
+@Composable
+internal fun SessionsInstructionInput(
+    text: String, enabled: Boolean, onTextChange: (String) -> Unit, onReview: (String) -> Unit,
+) {
+    val valid = validSessionInstruction(text)
+    val invalid = text.isNotEmpty() && !valid
+    val invalidMessage = stringResource(R.string.uia_sessions_instruction_invalid)
+    ChatInput(
+        value = text, onValueChange = onTextChange, hint = stringResource(R.string.uia_sessions_instruction),
+        maxLines = 8, modifier = Modifier.semantics { if (invalid) error(invalidMessage) },
+    ) {
+        FilledIconButton(enabled = enabled && valid, onClick = { onReview(text) }) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowForward, stringResource(R.string.uia_sessions_review))
+        }
+    }
+    if (invalid) Text(invalidMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    else Text(
+        stringResource(R.string.uia_sessions_review), style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable

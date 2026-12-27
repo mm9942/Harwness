@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -979,7 +978,7 @@ private fun PersonaDialog(
     val enabled = !running && props.idle()
     val form = window.form
     val scroll = remember(window, place) { ScrollState(0) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { editor.back(window) },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = {

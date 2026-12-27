@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -116,7 +115,7 @@ private fun PersonalUiaCycleDialog(
     val formatter = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.LONG)
         .withLocale(LocalConfiguration.current.locales[0]).withZone(ZoneId.systemDefault())
     fun time(value: String) = formatter.format(Instant.parse(value))
-    AlertDialog(
+    HarwAlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.personal_uia_cycle_title)) },

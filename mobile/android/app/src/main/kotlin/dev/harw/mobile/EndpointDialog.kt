@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -53,7 +52,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -414,7 +412,7 @@ private fun rememberEndpointFileSaver(receive: (Uri?) -> Unit): ActivityResultLa
 private fun EndpointFileReview(
     ticket: EndpointFileTicket?, @StringRes notice: Int?, enabled: Boolean, onSave: () -> Unit, onDiscard: () -> Unit,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = onDiscard,
         title = { Text(stringResource(R.string.endpoint_file_title)) },
@@ -780,7 +778,7 @@ internal fun EndpointDialog(
     fun close() {
         if (comparing == null || leaving != null) onClose() else leaving = onClose
     }
-    AlertDialog(
+    HarwAlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.endpoint_title)) },
@@ -1188,7 +1186,7 @@ private fun EndpointStandingOffer(
                 if (auth === session) auth = null
             }
         }
-        Dialog(
+        HarwDialog(
             onDismissRequest = ::cancel,
             properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn),
         ) {
@@ -1746,7 +1744,7 @@ private fun EndpointReader(
             stringResource(event.stage.endpointLabel),
         ), style = MaterialTheme.typography.bodySmall)
     }
-    if (confirm) AlertDialog(
+    if (confirm) HarwAlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text(stringResource(R.string.endpoint_start_capture)) },
         text = {
@@ -1817,7 +1815,7 @@ private fun EndpointCompareOffer(
         Text(stringResource(R.string.harw_diagnostics_compare_open))
     }
     val shown = seconds ?: return
-    AlertDialog(
+    HarwAlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         onDismissRequest = { seconds = null },
         title = { Text(stringResource(R.string.harw_diagnostics_compare_open)) },
@@ -2182,7 +2180,7 @@ private fun EndpointRecovery(
         }
     }
     asked?.let { (askedGeneration, askedTurn) ->
-        AlertDialog(
+        HarwAlertDialog(
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             onDismissRequest = { asked = null },
             text = { Text(stringResource(R.string.endpoint_recovery_stop_confirm)) },

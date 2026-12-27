@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -195,7 +194,7 @@ internal fun PinBiometricsSettings(
         }
     }
     if (resetConfirm && profile != null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { resetConfirm = false },
             title = { Text(stringResource(R.string.pin_vault_reset)) },
             text = { Text(stringResource(R.string.pin_vault_reset_detail)) },

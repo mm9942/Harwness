@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -409,7 +408,7 @@ internal fun StoredRoomApproval(
 private fun RoomProviderConfirmation(
     choice: UiaModelChoice, usable: Boolean, onClose: () -> Unit, onConfirm: () -> Unit,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.local_uia_room_provider_confirm_title)) },
         text = {

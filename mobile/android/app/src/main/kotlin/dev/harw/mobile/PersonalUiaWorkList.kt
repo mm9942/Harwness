@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -275,7 +274,7 @@ private fun PersonalUiaWorkActivity(props: PersonalUiaSlotProps) {
         window.status = null
         if (window.page?.live() != true) load(window)
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (window.detail != null) back() else close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_work_list_title)) },

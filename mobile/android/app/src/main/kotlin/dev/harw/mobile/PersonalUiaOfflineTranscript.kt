@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -500,24 +499,19 @@ private fun OfflineCopyMessages(name: String, conversation: MobilePersonalUiaTra
 }
 
 @Composable
-private fun OfflineCopyMessage(name: String, message: MobilePersonalUiaTranscriptMessage) {
-    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            val label = when (message.role) {
-                MobilePersonalUiaMessageRole.USER -> stringResource(R.string.personal_uia_history_you)
-                MobilePersonalUiaMessageRole.ASSISTANT -> name
-            }
-            Text(label, style = MaterialTheme.typography.labelLarge)
-            message.recordedAt?.let {
-                Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
-            }
-            if (message.assistantInitiated) {
-                Text(stringResource(R.string.personal_uia_history_outreach), style = MaterialTheme.typography.labelSmall)
-            }
-            PersonalUiaMessageText(message.role, message.text)
-            if (message.truncated) {
-                Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
-            }
+internal fun OfflineCopyMessage(name: String, message: MobilePersonalUiaTranscriptMessage) {
+    val user = message.role == MobilePersonalUiaMessageRole.USER
+    val label = if (user) stringResource(R.string.personal_uia_history_you) else name
+    ChatTurn(user, label) {
+        message.recordedAt?.let {
+            Text(personalUiaTimestamp(it), style = MaterialTheme.typography.labelSmall)
+        }
+        if (message.assistantInitiated) {
+            Text(stringResource(R.string.personal_uia_history_outreach), style = MaterialTheme.typography.labelSmall)
+        }
+        PersonalUiaMessageText(message.role, message.text)
+        if (message.truncated) {
+            Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
         }
     }
 }

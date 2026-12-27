@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -132,7 +131,7 @@ internal fun LocalVisionDialog(
     }
 
     val displayIds = startedIds ?: refs.map { it.id }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.library_screen_vision_title)) },
         text = {

@@ -4,7 +4,6 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -26,7 +25,7 @@ internal fun PersonalUiaPartDialog(
     onClose: () -> Unit,
 ) {
     val section = row.section
-    AlertDialog(
+    HarwAlertDialog(
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.personal_uia_history_continuation, role)) },

@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -53,7 +52,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
@@ -815,7 +813,7 @@ internal fun OnionRecoveryActions(state: WorkspaceState, profile: ServerProfile)
 @Composable
 private fun RecoveryEndpointDialog(review: RecoveryEndpointReview, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     val endpoint = review.endpoint
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.harw_onion_recovery_service_review)) },
         text = {
@@ -894,20 +892,20 @@ private fun OnionRecoveryScanner(onDone: (ByteArray) -> Unit, onDismiss: () -> U
         message = R.string.harw_onion_recovery_scan_foreign
     }
 
-    Dialog(
+    HarwDialog(
         onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn),
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column {
                 HarwHeader(stringResource(R.string.harw_onion_recovery_scan_title), onBack = close) {}
-                Text(stringResource(message), Modifier.padding(16.dp))
+                Text(stringResource(message), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
                 progress?.let {
                     Text(
                         stringResource(
                             R.string.harw_onion_recovery_scan_progress, it.received.toString(), it.total.toString(),
                         ),
-                        Modifier.padding(horizontal = 16.dp),
+                        Modifier.padding(horizontal = pageInset),
                         style = MaterialTheme.typography.titleMedium,
                     )
                 }

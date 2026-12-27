@@ -10,7 +10,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -54,7 +53,7 @@ internal fun HarwLanguageSetting() {
     }
 
     val selected = pending ?: return
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { pending = null },
         title = { Text(stringResource(R.string.harw_ui_language)) },
         text = {

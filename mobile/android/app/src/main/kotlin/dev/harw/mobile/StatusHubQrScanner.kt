@@ -30,7 +30,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
@@ -64,14 +63,14 @@ internal fun StatusHubQrScanner(onDecoded: (String) -> Unit, onDismiss: () -> Un
         if (!allowed) permission.launch(Manifest.permission.CAMERA)
     }
 
-    Dialog(
+    HarwDialog(
         onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn),
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column {
                 HarwHeader(stringResource(R.string.status_hub_scan_title), onBack = close) {}
-                Text(stringResource(message), Modifier.padding(16.dp))
+                Text(stringResource(message), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
                 if (allowed) StatusHubCamera(
                     Modifier.fillMaxWidth().weight(1f),
                     onIssue = { message = it },

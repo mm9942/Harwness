@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
@@ -39,7 +38,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -976,7 +974,7 @@ internal fun ProjectMemoryHost(
     val openAssistant by rememberUpdatedState(onOpenAssistantProject)
     LaunchedEffect(model, connection, visit, model.busy) { model.follow(connection, visit) }
     model.closed?.let { why ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = model::close,
             title = { Text(stringResource(R.string.project_memory_title)) },
             text = {
@@ -1005,7 +1003,7 @@ internal fun ProjectMemoryHost(
         model.close()
         onOpenProject(key)
     }
-    Dialog(
+    HarwDialog(
         onDismissRequest = model::back,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
     ) {

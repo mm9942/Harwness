@@ -151,7 +151,7 @@ internal fun VisionDescriptionSettings(
     val prefs = remember(context) { context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE) }
     val mode = rememberVisionDescriptionMode(context)
     var showOptionalApiSetup by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Text(stringResource(R.string.harw_vision_settings_default_title), style = MaterialTheme.typography.bodyLarge)
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             for ((index, option) in VisionDescriptionMode.entries.withIndex()) {

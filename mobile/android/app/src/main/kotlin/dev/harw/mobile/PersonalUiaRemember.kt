@@ -12,7 +12,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -678,7 +677,7 @@ private fun RememberDialog(props: PersonalUiaSlotProps, session: RememberSession
     val place = if (view != null && form != null) form.place(view) else null
     // Nothing else can be decided while an outcome is unknown.
     val editing = form != null && unknown == null && window.running == null
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!window.writing) session.close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(if (form == null) R.string.uia_remember_list else R.string.uia_remember_title)) },
@@ -1074,7 +1073,7 @@ private fun LocalRememberDialog(sessionId: String, messageId: String, text: Stri
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!busy) onClose() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_remember_title)) },

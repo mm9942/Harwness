@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -432,7 +431,7 @@ private fun JobDetailView(
     confirm?.let { choice ->
         val retry = choice.retry
         val changed = error != null || !choice.current(detail)
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { confirm = null },
             title = {
                 Text(stringResource(if (retry) R.string.overview_retry_title else R.string.overview_cancel_title))
@@ -649,7 +648,7 @@ internal fun AgentsOverviewScreen(
 
     confirming?.takeIf { visit != null }?.let { agent ->
         val changed = loadError != null || data?.running?.singleOrNull(agent::sameRunningAgent) == null
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { confirming = null },
             title = { Text(stringResource(R.string.overview_stop_title)) },
             text = {

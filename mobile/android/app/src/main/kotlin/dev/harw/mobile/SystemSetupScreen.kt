@@ -440,7 +440,7 @@ internal fun SystemSetupScreen(
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.system_setup_title), onBack = onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.system_setup_intro), style = MaterialTheme.typography.bodyMedium)

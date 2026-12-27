@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -866,7 +865,7 @@ private fun LearningDialog(props: PersonalUiaSlotProps, control: LearningControl
     val running = window.running != null
     val enabled = !running && props.idle()
     val scroll = remember(window, place) { ScrollState(0) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { control.back(window) },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = {

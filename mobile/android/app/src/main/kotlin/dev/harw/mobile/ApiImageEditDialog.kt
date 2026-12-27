@@ -22,7 +22,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -340,7 +339,7 @@ internal fun ApiImageEditDialog(
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         properties = dialogProperties,
         title = { Text(stringResource(R.string.vision_dialog_edit_title)) },
@@ -497,7 +496,7 @@ internal fun ApiImageEditDialog(
             }
         },
     )
-    if (confirmLibrarySave && destination != null) AlertDialog(
+    if (confirmLibrarySave && destination != null) HarwAlertDialog(
         onDismissRequest = { confirmLibrarySave = false },
         properties = dialogProperties,
         title = { Text(when (destination) {

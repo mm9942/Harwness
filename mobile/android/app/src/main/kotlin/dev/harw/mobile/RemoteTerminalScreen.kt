@@ -53,7 +53,6 @@ import androidx.compose.material.icons.outlined.KeyboardHide
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -180,7 +179,7 @@ internal fun RemoteTerminalScreen(
                     HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
                     TerminalTabRow(
                         visit, current,
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
                     )
                     TerminalSources(visit, current, openingGrid, Modifier.weight(1f))
                 }
@@ -200,7 +199,7 @@ internal fun RemoteTerminalScreen(
         }
     }
     visit.ending?.let { choice ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { if (current()) visit.dismissEnd() },
             title = { Text(stringResource(R.string.shell_end_confirm)) },
             text = { TerminalReceipt(choice.status) },
@@ -210,7 +209,7 @@ internal fun RemoteTerminalScreen(
     }
     // A dialog takes the window focus, which can remove the tab row. So these belong here and not to a tab control.
     visit.endingTab?.let { ending ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { if (current()) visit.dismissTabEnd() },
             title = { Text(stringResource(R.string.shell_end_confirm)) },
             text = { TerminalReceipt(ending.status) },
@@ -258,6 +257,7 @@ private fun TerminalTabMenu(
         onDismissRequest = close,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
+        HarwDialogGestureBar()
         TerminalTabMenuBody(
             title = terminalTabLabel(tab),
             target = tab.receiptTarget,
@@ -300,7 +300,7 @@ private fun TerminalTabMenu(
 @Composable
 private fun TerminalLaunchDialog(visit: RemoteTerminalVisit, current: () -> Boolean, launch: RemoteTerminalVisit.Launch) {
     val failure = launch.failure
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (current()) visit.dismissLaunch(launch) },
         title = { Text(stringResource(R.string.terminal_tab_new)) },
         text = {
@@ -374,7 +374,7 @@ private fun TerminalOpenDialog(visit: RemoteTerminalVisit, current: () -> Boolea
             if (current() && currentViewport == viewport) visit.updateOpenViewport(plan, viewport)
         }
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (current()) visit.dismissOpen(plan) },
         title = { Text(stringResource(R.string.shell_open_confirm)) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1132,7 +1132,7 @@ private fun TerminalEndPanel(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.verticalScroll(rememberScrollState()).padding(cardInset),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(

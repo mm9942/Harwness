@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -180,7 +179,7 @@ private fun PersonalUiaCapabilities(props: PersonalUiaSlotProps) {
         }
     }
     val page = window.page?.takeIf { it.live() }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = { Text(stringResource(R.string.uia_capabilities_title)) },

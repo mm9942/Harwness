@@ -14,7 +14,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Modifier
@@ -78,7 +77,7 @@ internal fun ChatTitleFallbackButton(offer: ChatTitleFallbackOffer, modifier: Mo
     var open by remember(offer.label) { mutableStateOf(false) }
     TextButton(onClick = { open = true }, modifier = modifier) { Text(stringResource(R.string.work_panel_title_fallback_button)) }
     if (open) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { open = false },
             title = { Text(stringResource(R.string.work_panel_title_fallback_title)) },
             text = { Text(stringResource(R.string.work_panel_title_fallback_text, offer.label)) },

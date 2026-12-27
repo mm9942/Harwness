@@ -418,6 +418,7 @@ internal fun CloudFilesScreen(
         CloudPrompt.Add -> ModalBottomSheet(
             onDismissRequest = { prompt = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             CloudSheetRow(R.string.cloud_edit_new_file) { prompt = CloudPrompt.NewFile }
             CloudSheetRow(R.string.cloud_edit_new_folder) { prompt = CloudPrompt.NewFolder }
             CloudSheetRow(R.string.cloud_edit_upload_files) { upload(false) }
@@ -427,6 +428,7 @@ internal fun CloudFilesScreen(
         is CloudPrompt.Actions -> ModalBottomSheet(
             onDismissRequest = { prompt = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
+            HarwDialogGestureBar()
             val export = browser.folder?.export
             val single = shown.entries.singleOrNull()
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -513,7 +515,7 @@ private fun CloudTerminalButton(browser: CloudFileBrowser, terminal: CloudFolder
         )
     }
     explained?.let { shown ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { explained = null }, title = { Text(stringResource(R.string.cloud_terminal_title)) },
             text = { Text(stringResource(shown.message)) },
             confirmButton = { TextButton(onClick = { explained = null }) { Text(stringResource(R.string.cloud_edit_close)) } },
@@ -533,7 +535,7 @@ private fun CloudSheetRow(text: Int, onClick: () -> Unit) {
 private fun CloudConfirm(
     title: Int, body: String, action: Int, onDismiss: () -> Unit, dismiss: Int = R.string.cloud_files_cancel, onConfirm: () -> Unit,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss, title = { Text(stringResource(title)) },
         text = { Text(body, Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(action)) } },
@@ -599,7 +601,7 @@ private fun CloudAllowDialog(browser: CloudFileBrowser, asked: CloudWritingQuest
     DisposableEffect(asked) {
         onDispose { if (confirming.value) authorization.cancel() }
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = browser::dismissWriting, title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -631,7 +633,7 @@ private fun CloudAllowDialog(browser: CloudFileBrowser, asked: CloudWritingQuest
 private fun CloudAllowHelp(browser: CloudFileBrowser, help: CloudWritingHelp) {
     val context = LocalContext.current
     val command = cloudAllowCommand(help.export, help.device)
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = browser::dismissWriting, title = { Text(stringResource(R.string.cloud_edit_how_to_allow)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -817,8 +819,11 @@ private fun CloudFolderList(
                     )
                 }
                 if (listing.entries.isEmpty() && listing.nextCursor == null) {
-                    if (listing.concealed) item(key = "empty") { Text(stringResource(R.string.cloud_edit_only_hidden), Modifier.padding(16.dp)) }
-                    else if (!listing.leftOut) item(key = "empty") { Text(stringResource(R.string.cloud_files_empty_folder), Modifier.padding(16.dp)) }
+                    if (listing.concealed) item(key = "empty") {
+                        Text(stringResource(R.string.cloud_edit_only_hidden), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                    } else if (!listing.leftOut) item(key = "empty") {
+                        Text(stringResource(R.string.cloud_files_empty_folder), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                    }
                 }
                 items(listing.entries, key = { "entry:${it.reference}" }) { entry ->
                     CloudEntryRow(
@@ -842,7 +847,7 @@ private fun CloudFolderList(
             }
         }
         if (adding) ExtendedFloatingActionButton(
-            onClick = { if (!browser.busy) onAdd() }, modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+            onClick = { if (!browser.busy) onAdd() }, modifier = Modifier.align(Alignment.BottomEnd).padding(horizontal = pageInset, vertical = 16.dp),
             icon = { Icon(Icons.Outlined.Add, null) }, text = { Text(stringResource(R.string.cloud_edit_add)) },
         )
     }
@@ -919,7 +924,7 @@ private fun CloudSearchList(
                 Text(stringResource(R.string.cloud_edit_left_out), Modifier.padding(horizontal = pageInset, vertical = 4.dp))
             }
             if (found.matches.isEmpty()) item(key = "none") {
-                Text(stringResource(R.string.cloud_edit_search_none), Modifier.padding(16.dp))
+                Text(stringResource(R.string.cloud_edit_search_none), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
             }
             items(found.matches, key = { "match:${it.path}" }) { match ->
                 val entry = match.entry()
@@ -965,7 +970,7 @@ private fun CloudTrashList(browser: CloudFileBrowser, pane: CloudPane.Trash, mod
             return@LazyColumn
         }
         if (entries.isEmpty() && pane.next == null) item(key = "empty") {
-            Text(stringResource(R.string.cloud_edit_trash_empty), Modifier.padding(16.dp))
+            Text(stringResource(R.string.cloud_edit_trash_empty), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
         }
         items(entries, key = { "trash:${it.trashId}" }) { entry ->
             Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp)) {
@@ -1004,7 +1009,9 @@ private fun CloudFolderPicker(browser: CloudFileBrowser, pane: CloudPane.Pick, m
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             if (at == null) {
                 val targets = browser.copyTargets
-                if (targets.isEmpty()) item(key = "none") { Text(stringResource(R.string.cloud_edit_pick_none), Modifier.padding(16.dp)) }
+                if (targets.isEmpty()) item(key = "none") {
+                    Text(stringResource(R.string.cloud_edit_pick_none), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+                }
                 for (row in targets) items(row.exports, key = { "${row.source.id}/${it.id}" }) { export ->
                     CloudPickRow(cloudDisplayName(export.label), cloudDisplayName(row.source.label), !browser.busy) { browser.pick(row.source, export) }
                 }
@@ -1026,7 +1033,7 @@ private fun CloudFolderPicker(browser: CloudFileBrowser, pane: CloudPane.Pick, m
                 CloudPickRow(cloudDisplayName(entry.label), null, !browser.busy) { browser.pick(entry) }
             }
             if (pane.folders.isEmpty() && listing.nextCursor == null) item(key = "no-folders") {
-                Text(stringResource(R.string.cloud_edit_pick_no_folders), Modifier.padding(16.dp))
+                Text(stringResource(R.string.cloud_edit_pick_no_folders), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
             }
             if (listing.nextCursor != null) item(key = "next") { CloudNextPage(browser.busy, browser::pickMore) }
         }
@@ -1131,10 +1138,14 @@ private fun CloudTransferList(browser: CloudFileBrowser, status: CloudTransferSt
             }
         }
         if (!status.loaded) {
-            item(key = "unknown") { Text(stringResource(R.string.cloud_edit_transfers_unknown), Modifier.padding(16.dp)) }
+            item(key = "unknown") {
+                Text(stringResource(R.string.cloud_edit_transfers_unknown), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+            }
             return@LazyColumn
         }
-        if (status.transfers.isEmpty()) item(key = "empty") { Text(stringResource(R.string.cloud_edit_transfers_none), Modifier.padding(16.dp)) }
+        if (status.transfers.isEmpty()) item(key = "empty") {
+            Text(stringResource(R.string.cloud_edit_transfers_none), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
+        }
         if (status.transfers.any { it.ended() }) item(key = "clear") {
             TextButton(onClick = { browser.control { it.clearFinished() } }, modifier = Modifier.padding(horizontal = 8.dp)) {
                 Text(stringResource(R.string.cloud_edit_remove_finished))
@@ -1253,7 +1264,7 @@ private fun CloudFilesCatalog(browser: CloudFileBrowser, modifier: Modifier) {
     val device = browser.device
     var forget by remember { mutableStateOf<CloudFileSource?>(null) }
     forget?.let { source ->
-        AlertDialog(onDismissRequest = { forget = null }, title = { Text(stringResource(R.string.cloud_files_forget, cloudDisplayName(source.label))) },
+        HarwAlertDialog(onDismissRequest = { forget = null }, title = { Text(stringResource(R.string.cloud_files_forget, cloudDisplayName(source.label))) },
             confirmButton = { TextButton(onClick = { forget = null; browser.forget(source) }) { Text(stringResource(R.string.cloud_files_remove)) } },
             dismissButton = { TextButton(onClick = { forget = null }) { Text(stringResource(R.string.cloud_files_cancel)) } })
     }

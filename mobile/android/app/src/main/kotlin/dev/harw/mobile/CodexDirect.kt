@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -279,7 +278,7 @@ internal fun CodexDirectCard(providers: ProviderStore, onOpenConnection: () -> U
     }
 
     if (confirmSignOut) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { confirmSignOut = false },
             title = { Text(stringResource(R.string.provider_screen_codex_sign_out_title)) },
             text = { Text(stringResource(R.string.provider_screen_codex_sign_out_body)) },

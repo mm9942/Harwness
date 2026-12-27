@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -66,7 +65,7 @@ internal object MemoryTransferDesk {
 @Composable
 internal fun MemoryToServerDialog(row: MobileDeviceMemoryRow, onDismiss: () -> Unit) {
     val personal = row.space == MobileDeviceMemorySpace.PERSONAL
-    AlertDialog(
+    HarwAlertDialog(
         properties = transferDialog,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.device_memory_transfer_to_server)) },
@@ -296,7 +295,7 @@ internal fun MemoryToPhoneDialog(
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         properties = transferDialog,
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.device_memory_transfer_phone_question)) },

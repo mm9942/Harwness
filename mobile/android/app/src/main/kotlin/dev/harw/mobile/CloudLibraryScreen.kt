@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -204,7 +203,7 @@ private fun CloudLibraryAttached(
         }
         issue?.let { Text(stringResource(it), Modifier.padding(horizontal = pageInset)) }
         snapshot?.let { data ->
-            if (data.assets.isEmpty()) Text(stringResource(R.string.cloud_screen_library_empty), Modifier.padding(16.dp))
+            if (data.assets.isEmpty()) Text(stringResource(R.string.cloud_screen_library_empty), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
             LazyColumn(Modifier.fillMaxWidth(), contentPadding = pageListPadding()) {
                 items(data.assets) { asset ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
@@ -315,7 +314,7 @@ private fun CloudLibraryAttached(
     photo?.let { selected ->
         val defaultName = stringResource(R.string.cloud_screen_image_default_name)
         var name by remember(selected) { mutableStateOf(defaultName) }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { onConsumePhoto(selected) },
             properties = CloudSecureDialog,
             title = { Text(stringResource(R.string.cloud_screen_upload_title, server)) },
@@ -361,7 +360,7 @@ private fun CloudLibraryAttached(
             CloudLibraryChange.Describe -> R.string.cloud_screen_edit_description_title
             CloudLibraryChange.Remove -> R.string.cloud_screen_remove_title
         })
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { edit = null },
             properties = CloudSecureDialog,
             title = { Text(title) },
@@ -431,7 +430,7 @@ private fun CloudLibraryAttached(
     }
     captionResult?.let { result ->
         val generated = remember(result) { result.caption.text() }
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { if (!busy) captionResult = null },
             properties = CloudSecureDialog,
             title = { Text(stringResource(R.string.cloud_screen_caption_save_title, result.asset.name)) },
@@ -460,7 +459,7 @@ private fun CloudLibraryAttached(
     }
 
     preview?.let { shown ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { preview = null },
             properties = CloudSecureDialog,
             title = { Text(shown.label) },
@@ -489,7 +488,7 @@ private fun CloudLibraryCaptionChoiceDialog(
     val apiChoices = request.api?.choices.orEmpty()
     val apiStore = request.api?.store
     DisposableEffect(apiStore) { onDispose { apiStore?.destroy() } }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         properties = CloudSecureDialog,
         title = { Text(stringResource(R.string.cloud_screen_caption_title, request.asset.name)) },

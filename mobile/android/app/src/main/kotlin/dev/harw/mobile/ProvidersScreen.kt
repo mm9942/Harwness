@@ -14,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -217,7 +216,7 @@ internal fun ProvidersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(scroll)
-                .padding(16.dp),
+                .padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -522,7 +521,7 @@ internal fun ProvidersScreen(
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.provider_screen_delete_title)) },
             text = { Text(stringResource(R.string.provider_screen_delete_body, target.id)) },

@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -203,7 +202,7 @@ internal fun PersonalUiaManagement(
     val pause = (if (work) control?.workPaused else control?.paused)?.not()
     val review = control?.review
     val writing = control != null && pending.running != null
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!writing) close() },
         title = { Text(name) },
         text = {

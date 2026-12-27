@@ -16,7 +16,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -577,7 +576,7 @@ internal fun PersonalUiaProjectsBar(
         if (window.phase != ProjectsPhase.Starting) close()
     }
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = ::dismiss,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
             title = { Text(stringResource(R.string.uia_projects_title)) },

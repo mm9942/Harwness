@@ -13,7 +13,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -100,6 +101,8 @@ internal fun CloudSharedAssistantScreen(
     var edit by remember(owner) { mutableStateOf<AssistantFollowUpEdit?>(null) }
     var snapshot by remember(owner) { mutableStateOf<MobileCloudAssistantSharedSnapshot?>(null) }
     var page by remember(owner) { mutableStateOf(SharedPage.Status) }
+    var toolsOpen by remember(owner) { mutableStateOf(false) }
+    BackHandler(enabled = toolsOpen && page == SharedPage.Conversation && canReadSharedHistory(snapshot?.status)) { toolsOpen = false }
     var draft by remember(owner) { mutableStateOf("") }
     var notice by remember(owner) { mutableStateOf<Int?>(null) }
     var confirmation by remember(owner) { mutableStateOf<CloudSharedAssistantAction?>(null) }
@@ -277,11 +280,13 @@ internal fun CloudSharedAssistantScreen(
     Column(Modifier.fillMaxSize().imePadding()) {
         HarwHeader(stringResource(R.string.cloud_shared_assistant_title), onBack) {
             AssistantModeBadge(AssistantMode.Shared)
-            TextButton(enabled = idle, onClick = { enqueue(CloudSharedAssistantAction.Status) }) {
+            if (page != SharedPage.Conversation || !canRead) TextButton(
+                enabled = idle, onClick = { enqueue(CloudSharedAssistantAction.Status) },
+            ) {
                 Text(stringResource(R.string.cloud_shared_assistant_refresh))
             }
         }
-        if (canRead) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        if (canRead && page != SharedPage.Conversation) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             TextButton(
                 enabled = page != SharedPage.Status,
                 onClick = { page = SharedPage.Status },
@@ -306,7 +311,7 @@ internal fun CloudSharedAssistantScreen(
                             Text(turn.text, style = MaterialTheme.typography.bodyLarge)
                         }
                         ChatTurn(false, stringResource(R.string.cloud_shared_assistant_answer)) {
-                            Text(turn.answer, style = MaterialTheme.typography.bodyLarge)
+                            MarkdownText(turn.answer, confidential = true)
                         }
                     }
                 }
@@ -379,6 +384,16 @@ internal fun CloudSharedAssistantScreen(
         ChatExtras(Modifier.padding(horizontal = pageInset)) waiting@{
             if (followUps.clearFailed) AssistantQueueWarning(followUps)
             if (!canRead) return@waiting
+            if (toolsOpen && page == SharedPage.Conversation) {
+                AssistantComposerTools(listOf(
+                    AssistantComposerTool(Icons.Outlined.Info, stringResource(R.string.cloud_shared_assistant_status_tab)) {
+                        toolsOpen = false; page = SharedPage.Status
+                    },
+                    AssistantComposerTool(
+                        Icons.Outlined.Refresh, stringResource(R.string.cloud_shared_assistant_refresh), enabled = idle,
+                    ) { toolsOpen = false; enqueue(CloudSharedAssistantAction.Status) },
+                ))
+            }
             if (!followUps.clearFailed) AssistantQueueWarning(followUps) { canReadSharedHistory(snapshot?.status) }
             val writing = page == SharedPage.Conversation
             AssistantStoppedNotice(
@@ -422,8 +437,14 @@ internal fun CloudSharedAssistantScreen(
                 ChatInput(
                     value = draft,
                     readOnly = followUps.adding,
-                    onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes) draft = it },
+                    onValueChange = {
+                        if (it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes) {
+                            draft = it
+                            toolsOpen = false
+                        }
+                    },
                     hint = stringResource(R.string.cloud_shared_assistant_prompt),
+                    leading = { ChatToolsButton(toolsOpen) { toolsOpen = !toolsOpen } },
                 ) {
                     FilledIconButton(
                         enabled = draft.isNotBlank() && followUps.canAdd,
@@ -499,7 +520,7 @@ private fun SharedVerifyDeviceDialog(
 ) {
     var entered by remember(device) { mutableStateOf("") }
     val verified = canonicalCloudSharedFingerprint(entered)?.takeIf { it == device.keyFingerprintHex }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.cloud_shared_assistant_verify)) },
         text = {
@@ -539,7 +560,7 @@ private fun SharedConfirmation(action: CloudSharedAssistantAction, onDismiss: ()
         }
         else -> return
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(title)) },
         text = {

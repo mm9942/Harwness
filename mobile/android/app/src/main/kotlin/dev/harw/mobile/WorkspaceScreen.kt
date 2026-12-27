@@ -24,7 +24,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -434,7 +433,7 @@ internal fun DirectoryEmpty(message: String) {
 @Composable
 private fun NewSessionDialog(enabled: Boolean, onDismiss: () -> Unit, onCreate: (String?) -> Unit) {
     var title by rememberSaveable { mutableStateOf("") }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.directory_new_session)) },
         text = {
@@ -726,7 +725,7 @@ private fun ProjectSessionRow(row: MobileSessionRow, selected: Boolean, onClick:
 @Composable
 private fun RenameDialog(initial: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var title by rememberSaveable { mutableStateOf(initial) }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.workspace_rename)) },
         text = { OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text(stringResource(R.string.workspace_title_field)) }, modifier = Modifier.fillMaxWidth(), singleLine = true) },
@@ -737,7 +736,7 @@ private fun RenameDialog(initial: String, onDismiss: () -> Unit, onConfirm: (Str
 
 @Composable
 private fun AssignDialog(projects: List<MobileProject>, onDismiss: () -> Unit, onPick: (String) -> Unit) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.workspace_assign_project)) },
         text = {

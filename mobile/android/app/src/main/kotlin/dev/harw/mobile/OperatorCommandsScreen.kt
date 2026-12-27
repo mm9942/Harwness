@@ -13,7 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -540,7 +539,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
     Column {
         HarwHeader(title = stringResource(R.string.operator_commands_title), onBack = onBack) {}
         Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
@@ -637,7 +636,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
         }
     }
     visit.runApproval?.let { approval ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = visit::clearRunApproval,
             title = { Text(when (val request = approval.request) {
                 is OperatorCommandsVisit.RunRequest.Fixed -> stringResource(R.string.fleet_screen_run_title, request.profile.id)
@@ -655,7 +654,7 @@ internal fun OperatorCommandsScreen(visit: OperatorCommandsVisit, onBack: () -> 
         )
     }
     visit.cancelApproval?.let { approval ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = visit::clearCancelApproval,
             title = { Text(stringResource(R.string.fleet_screen_cancel_title)) },
             text = { Text("${approval.receipt.profile} · ${approval.receipt.id.take(16)}\n${approval.pin.serverNodeId}") },

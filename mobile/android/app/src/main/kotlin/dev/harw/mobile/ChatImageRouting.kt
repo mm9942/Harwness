@@ -3,7 +3,6 @@ package dev.harw.mobile
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -212,7 +211,7 @@ internal fun ChatImageWarningDialog(
     onSendAnyway: (() -> Unit)?,
     onCancel: () -> Unit,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.chat_image_send_warning_title)) },
         text = {

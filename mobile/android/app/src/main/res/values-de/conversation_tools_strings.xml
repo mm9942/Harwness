@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="conversation_optional_tools">Chat-Werkzeuge</string>
+    <string name="conversation_tools_expanded">Ausgeklappt</string>
+    <string name="conversation_tools_collapsed">Eingeklappt</string>
+    <string name="conversation_message_actions">Nachrichtenaktionen</string>
+</resources>

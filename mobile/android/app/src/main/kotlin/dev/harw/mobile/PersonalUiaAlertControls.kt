@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -105,7 +104,7 @@ internal fun PersonalUiaAlertControls(
     TextButton(enabled = !saving, onClick = { if (fresh()) confirming = true }) {
         Text(stringResource(R.string.uia_alert_enable))
     }
-    if (confirming) AlertDialog(
+    if (confirming) HarwAlertDialog(
         onDismissRequest = { confirming = false },
         title = { Text(stringResource(R.string.uia_alert_enable)) },
         text = { Text(stringResource(R.string.uia_alert_confirm, name, source.profile.serverNodeId)) },

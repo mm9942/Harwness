@@ -10,7 +10,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -432,7 +431,7 @@ internal fun StartAgentDialog(
             }
         }
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = {
             when {
                 running -> Unit
@@ -733,7 +732,7 @@ private fun HandOffForm(
         if (failed != null) handOff.clearOutcome()
         onDismiss()
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.agent_start_hand_off)) },
         text = {
@@ -845,7 +844,7 @@ private fun HandOffResult(
         if (submitted) handOff.clearOutcome()
         onDismiss()
     }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.agent_start_hand_off)) },
         text = {

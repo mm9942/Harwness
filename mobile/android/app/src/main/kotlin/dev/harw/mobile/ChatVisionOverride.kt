@@ -2,7 +2,6 @@ package dev.harw.mobile
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,7 +71,7 @@ internal fun ChatVisionOverrideDialog(
     onSelect: (VisionDescriptionMode?) -> Unit,
     onClose: () -> Unit,
 ) {
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = onClose,
         title = { Text(stringResource(R.string.work_panel_vision_title)) },
         text = {

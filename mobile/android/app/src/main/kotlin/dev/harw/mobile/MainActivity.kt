@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -49,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -801,7 +799,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         val sections = rememberDodSectionState(route)
         DisposableEffect(route.visit) { onDispose { dodAuthorization.cancel() } }
         fun close() { if (window.dodRoute == route) window.dodRoute = null }
-        Dialog(
+        HarwDialog(
             onDismissRequest = ::close,
             properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
         ) {
@@ -1289,7 +1287,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 )
             }
             legacyLocalWorkHandoff?.let { handoff ->
-                AlertDialog(
+                HarwAlertDialog(
                     onDismissRequest = {
                         if (legacyLocalWorkHandoff === handoff) legacyLocalWorkHandoff = null
                     },
@@ -1656,7 +1654,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         val closedStepUpError = manageState.manage.stepUpError
         if (manageState.manage.stepUp == null && closedStepUpError != null) {
-            AlertDialog(
+            HarwAlertDialog(
                 onDismissRequest = { manageConnection.clearStepUpError() },
                 title = { Text(stringResource(R.string.live_change_confirm)) },
                 text = { Text(closedStepUpError) },
@@ -1787,7 +1785,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     }
                 }
                 review?.let { request ->
-                    AlertDialog(
+                    HarwAlertDialog(
                         onDismissRequest = { review = null },
                         title = { Text(stringResource(R.string.personal_uia_draft_title)) },
                         text = { Text(stringResource(R.string.personal_uia_draft_detail)) },

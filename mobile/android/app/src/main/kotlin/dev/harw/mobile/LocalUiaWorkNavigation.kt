@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -152,7 +151,7 @@ internal fun LocalUiaWorkCard(
         else -> Unit
     }
     if (navigation.confirming) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { navigation.confirming = false },
             title = { Text(stringResource(R.string.chat_screen_work_confirm_title)) },
             text = {

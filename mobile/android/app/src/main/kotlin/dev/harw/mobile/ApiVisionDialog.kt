@@ -19,7 +19,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -178,7 +177,7 @@ internal fun ApiVisionDialog(
         }
     }
 
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::close,
         title = { Text(stringResource(R.string.vision_dialog_api_title)) },
         text = {

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -88,7 +87,7 @@ internal fun LocalBackupSettings(localDisconnected: Boolean, disconnectLocal: ()
 
     val selected = request ?: return
     val operation = if (selected.restore) R.string.local_backup_restore else R.string.local_backup_export
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = ::dismiss,
         title = { Text(stringResource(operation)) },
         text = {

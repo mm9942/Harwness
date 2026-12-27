@@ -25,7 +25,6 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.AccountCircle
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,7 +55,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -122,7 +120,7 @@ internal fun ConnectionScreen(
     val routeProfile = state.profile
     val requestedRoute = routeConsent
     if (requestedRoute != null && routeProfile != null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { routeConsent = null },
             title = { Text(stringResource(R.string.harw_route_consent_title)) },
             text = {
@@ -149,7 +147,7 @@ internal fun ConnectionScreen(
     var adminUrl by rememberSaveable(adminUrlSuggestion) { mutableStateOf(adminUrlSuggestion) }
     if (adminDialog) {
         val valid = normalizeAdminUrl(adminUrl) != null
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { adminDialog = false },
             title = { Text(stringResource(R.string.connection_setup_admin_title)) },
             text = {
@@ -189,7 +187,7 @@ internal fun ConnectionScreen(
         )
     }
     if (confirmForget) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { confirmForget = false },
             title = { Text(stringResource(R.string.connection_setup_forget_title)) },
             text = { Text(stringResource(R.string.connection_setup_forget_body)) },
@@ -471,7 +469,7 @@ internal fun ConnectionScreen(
 
 @Composable
 internal fun EnrollmentQrDialog(bitmap: android.graphics.Bitmap, onClose: () -> Unit) {
-    Dialog(onDismissRequest = onClose) {
+    HarwDialog(onDismissRequest = onClose) {
         Surface(shape = RoundedCornerShape(23.dp)) {
             BoxWithConstraints(Modifier.fillMaxWidth().padding(14.dp)) {
                 val imageSize = minOf(maxWidth, maxHeight - 96.dp).coerceAtLeast(72.dp)
@@ -512,7 +510,7 @@ private fun ChatgptAccountCard(
     LaunchedEffect(target) { if (target != null) onCheck() }
 
     consent?.let { selected ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { consent = null },
             title = { Text(stringResource(R.string.connection_setup_chatgpt_consent_title, serverProfileLabel(selected.label))) },
             text = {
@@ -532,7 +530,7 @@ private fun ChatgptAccountCard(
         )
     }
     unlink?.let { selected ->
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { unlink = null },
             title = { Text(stringResource(R.string.connection_setup_chatgpt_unlink_title, serverProfileLabel(selected.label))) },
             text = { Text(stringResource(R.string.connection_setup_chatgpt_unlink_body)) },
@@ -549,7 +547,7 @@ private fun ChatgptAccountCard(
         )
     }
     if (account.showPlanNotice) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = onDismissNotice,
             title = { Text(stringResource(R.string.connection_setup_chatgpt_plan_title)) },
             text = {

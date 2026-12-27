@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -84,7 +83,7 @@ internal fun CloudLibraryChatPicker(
     }
     val protection = readScreenshotProtection(LocalContext.current)
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = onClose,
             properties = DialogProperties(securePolicy = if (protection) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
             title = { Text(stringResource(R.string.chat_attachment_library)) },

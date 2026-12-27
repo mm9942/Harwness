@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -266,7 +265,7 @@ internal fun AssistantSessionPicker(
     val row = selection?.takeIf { manageable && !running }
     if (row != null) {
         val edit = renameDraft
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { selection = null; renameDraft = null },
             title = {
                 Text(stringResource(
@@ -333,7 +332,7 @@ private fun AssistantProjectDialog(
     var picked by remember(owner) { mutableStateOf<AssistantProjectChoice?>(null) }
     val destination = picked
     if (destination == null) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.cloud_screen_project_pick_title)) },
             text = {
@@ -352,7 +351,7 @@ private fun AssistantProjectDialog(
             confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
         )
     } else {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.cloud_screen_assign_title)) },
             text = {

@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -229,7 +228,7 @@ internal fun ContactDialog(
     val canChange = enabled && page?.reply?.review != null && props.canChange()
     // Only before the first request, so an unclear answer never offers it again.
     val question = ask?.takeIf { page == null && window.running == null && window.status == null }
-    AlertDialog(
+    HarwAlertDialog(
         onDismissRequest = { if (!window.writing) session.close() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false),
         title = {

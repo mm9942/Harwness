@@ -335,6 +335,7 @@ internal fun LocalAssistantSettingsScreen(
                     onDismissRequest = { modelFor = null },
                     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 ) {
+                    HarwDialogGestureBar()
                     LocalModelSheet(
                         onChanged = {},
                         canChange = { !busy },
