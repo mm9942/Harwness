@@ -457,5 +457,9 @@ pub use uia::{
 
 uniffi::setup_scaffolding!();
 
+// Keep the component and its registration state in this owner library.
+#[cfg(feature = "paired-app-owner")]
+harw_app_paired_ffi::uniffi_reexport_scaffolding!();
+
 #[cfg(test)]
 mod tests;

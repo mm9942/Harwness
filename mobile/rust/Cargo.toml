@@ -23,6 +23,7 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
+paired-app-owner = ["onion", "dep:harw-app-paired-ffi", "harw-app-paired-ffi/companion"]
 # Embedded Tor (arti) onion dialer; the Android build uses the default features.
 default = ["onion", "fleet-hub-custody"]
 onion = ["harw-onion/client", "harw-onion/stream-retirement", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:harw-fsutil", "dep:vt100"]
@@ -62,6 +63,7 @@ local-host = [
 local-llama = ["local-host", "harw-llama/engine"]
 
 [dependencies]
+harw-app-paired-ffi = { path = "../../harw-app-adapter/paired-ffi", optional = true }
 argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"], optional = true }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23.1"
