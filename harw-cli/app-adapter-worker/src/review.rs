@@ -5,6 +5,43 @@ use harw_app_adapter::private_job::{Access, Digest, Purpose, Role};
 use harw_translation_memory::{Error, Result};
 
 impl Stage<'_> {
+    /// The authenticated owner freezes this digest when the user reviews one
+    /// assertion. An approval for the stage alone cannot authorize a fact.
+    /// The slot's source hash plus its absolute subrange identifies the quote.
+    pub fn fact_commitment(
+        &self,
+        receipt: &harw_app_adapter::private_job::PieceReceipt,
+        slot: &harw_translation_memory::review::SourceSlot,
+        review: &harw_translation_memory::Review,
+        decision: &harw_translation_memory::Decision,
+    ) -> Result<Digest> {
+        let page = self.page.ok_or(Error::Denied)?;
+        crate::delivery::check_receipt(self.admission, receipt)?;
+        let piece = self.admission.request.piece_ref;
+        if !self.grant.opted_in || !page.projection().slot_ids.contains(&slot.id)
+            || slot.source_hash == [0; 32] || decision.piece != piece
+            || decision.subject != self.grant.subject || decision.sense != self.grant.sense
+            || slot.span.0 < piece.utf8_range.0 || slot.span.1 > piece.utf8_range.1
+            || decision.span.0 < slot.span.0 || decision.span.1 > slot.span.1
+            || decision.span.0 >= decision.span.1
+        {
+            return Err(Error::Denied);
+        }
+        let mode = match review {
+            harw_translation_memory::Review::Confirm => 1_u8,
+            harw_translation_memory::Review::UserCorrection => 2,
+        };
+        let assertion = (
+            self.review_commitment()?, receipt.claim_epoch, receipt.result_digest, receipt.usage,
+            slot, mode, decision.subject, decision.sense, &decision.fact, decision.span,
+            decision.expires_at, decision.locked,
+        );
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(&assertion).map_err(|_| Error::Invalid)?,
+        );
+        Ok(blake3::derive_key("harwness.app-adapter.reviewed-fact.v1", &bytes))
+    }
+
     /// Bind the reviewed values independently of the later store lease.
     /// The coordinator checks the actual job ID, epoch and token separately.
     pub fn review_commitment(&self) -> Result<Digest> {
@@ -237,6 +274,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn equal_literals_cannot_exchange_approved_memory_facts() -> Result<()> {
+        use crate::page::{LivePage, ReviewedPage};
+        use harw_app_adapter::{Dialect, Snapshot, SourceRef, TextSlot};
+        use harw_app_adapter::private_job::{Charge, PieceReceipt, State};
+        use harw_protocol::app_adapter::page::{PageProjection, source_digest};
+        use harw_translation_memory::{Decision, Fact, Review, review::SourceSlot};
+        let (a, plan, scope) = inputs();
+        let r = &a.request;
+        let snapshot = Snapshot {
+            source: SourceRef { dialect: Dialect::Browser, document: 7, revision: 4 },
+            slots: vec![
+                TextSlot { id: 77, text: "Test".into() },
+                TextSlot { id: 18, text: "Test".into() },
+            ],
+        };
+        let projection = PageProjection {
+            document: 7, revision: 4, slot_ids: vec![77, 18],
+            originals: source_digest(7, 4, [(77, "Test"), (18, "Test")]).ok_or(Error::Invalid)?,
+            manifest: r.job_ref.manifest, source_hash: r.piece_ref.source_hash,
+            protected_group: r.piece_ref.protected_group_digest, input: r.input_digest,
+            projection: a.projection, route: r.budget_reservation.resolution,
+        };
+        let page = ReviewedPage::capture(&snapshot, &a, &projection)?;
+        let live = LivePage { snapshot: &snapshot, projection: &projection, reader: None };
+        let first = SourceSlot { id: 77, span: (0, 4), source_hash: [21; 32] };
+        let second = SourceSlot { id: 18, span: (4, 8), ..first };
+        page.check_memory_source(&live, &[first, second], "TestTest")?;
+        let swapped = [SourceSlot { id: 18, ..first }, SourceSlot { id: 77, ..second }];
+        assert!(page.check_memory_source(&live, &swapped, "TestTest").is_err());
+        assert!(page.check_memory_source(&live, &[first, second], "TestRest").is_err());
+        let mut stage = fixture(&a, &plan, &scope, true);
+        stage.page = Some(&page);
+        let mut receipt = PieceReceipt {
+            job_ref: r.job_ref, piece_ref: r.piece_ref, operation_id: r.operation_id,
+            attempt_id: r.budget_reservation.attempt, claim_epoch: r.claim_epoch,
+            dependency_digest: r.dependency_stamps,
+            execution_digest: r.budget_reservation.resolution,
+            projection_digest: a.projection, result_digest: [20; 32],
+            usage: Some(1), charge_state: Charge::Reported, state: State::Committed,
+        };
+        let mut decision = Decision {
+            subject: 1, sense: 1, piece: r.piece_ref, span: (0, 4),
+            fact: Fact::Alias { name: "Test".into() }, expires_at: 40, locked: false,
+        };
+        let original = stage.fact_commitment(&receipt, &first, &Review::Confirm, &decision)?;
+        assert_ne!(original, stage.fact_commitment(&receipt, &first, &Review::UserCorrection, &decision)?);
+        assert!(stage.fact_commitment(&receipt, &second, &Review::Confirm, &decision).is_err());
+        decision.span = (4, 8);
+        assert_ne!(original, stage.fact_commitment(&receipt, &second, &Review::Confirm, &decision)?);
+        decision.span = (0, 4);
+        decision.locked = true;
+        assert_ne!(original, stage.fact_commitment(&receipt, &first, &Review::Confirm, &decision)?);
+        decision.locked = false;
+        receipt.result_digest = [22; 32];
+        assert_ne!(original, stage.fact_commitment(&receipt, &first, &Review::Confirm, &decision)?);
+        Ok(())
+    }
+
     fn check_settlement_guards(admission: &Admission) -> Result<()> {
         use crate::delivery::check_receipt;
         use harw_app_adapter::private_job::{Charge, PieceReceipt, State};
@@ -339,6 +435,20 @@ mod tests {
         assert!(ReviewedPage::capture_reader(&snapshot, a, &approved, scope).is_err());
         let capture = ReviewedPage::capture_reader(&snapshot, a, &reader, scope)?;
         capture.check_scope(a, memory)?;
+        {
+            use crate::page::LivePage;
+            use harw_translation_memory::review::SourceSlot;
+            let mut live = LivePage { snapshot: &snapshot, projection: &reader, reader: Some(piece) };
+            let slots = [
+                SourceSlot { id: 77, span: (0, 3), source_hash: [21; 32] },
+                SourceSlot { id: 18, span: (3, 6), source_hash: [21; 32] },
+            ];
+            capture.check_memory_source(&live, &slots, "YesYes")?;
+            live.reader = Some(ReaderPiece { spine_occurrence: 2, ..piece });
+            assert!(capture.check_memory_source(&live, &slots, "YesYes").is_err());
+            live.reader = None;
+            assert!(capture.check_memory_source(&live, &slots, "YesYes").is_err());
+        }
         let mut changed = memory.clone();
         changed.work += 1;
         assert!(capture.check_scope(a, &changed).is_err());

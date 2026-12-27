@@ -5,6 +5,14 @@ use harw_app_adapter_host::{Admission, VerifiedOutput};
 use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection, ReaderPiece};
 use harw_translation_memory::{Error, Result};
 
+/// Fresh compiler state supplied by the trusted owner on the current visit.
+/// Never populate this from the settled batch or a caller-supplied manifest.
+pub struct LivePage<'a> {
+    pub snapshot: &'a Snapshot,
+    pub projection: &'a PageProjection,
+    pub reader: Option<ReaderPiece>,
+}
+
 #[derive(PartialEq, Eq)]
 pub struct ReviewedPage(PageProjection, Option<ReaderPiece>);
 
@@ -88,6 +96,38 @@ impl ReviewedPage {
             || p.input != r.input_digest || p.projection != admission.projection
             || p.route != r.budget_reservation.resolution
         {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Tie the memory owner's absolute source ranges to the native projection.
+    /// Memory independently verifies contiguous coverage and SHA-256 hashes
+    /// of the original piece and each slot in the same transaction.
+    pub(super) fn check_memory_source(
+        &self, current: &LivePage<'_>, slots: &[harw_translation_memory::review::SourceSlot],
+        original_run: &str,
+    ) -> Result<()> {
+        let snapshot = current.snapshot;
+        let source = snapshot.source;
+        if current.projection != &self.0 || current.reader != self.1
+            || slots.len() != self.0.slot_ids.len() || snapshot.slots.len() != slots.len()
+        {
+            return Err(Error::Stale);
+        }
+        let values = snapshot.slots.iter().map(|s| (s.id, s.text.as_str()));
+        let matches = match (source.dialect, self.1) {
+            (Dialect::Browser, None) =>
+                self.0.matches_source(source.document, source.revision, values),
+            (Dialect::Reader, Some(piece)) =>
+                self.0.matches_reader_source(&piece, source.document, source.revision, values),
+            _ => false,
+        };
+        if !matches || !slots.iter().zip(&snapshot.slots).all(|(slot, captured)| {
+            let (start, end) = slot.span;
+            slot.id == captured.id
+                && original_run.get(start as usize..end as usize) == Some(captured.text.as_str())
+        }) {
             return Err(Error::Stale);
         }
         Ok(())

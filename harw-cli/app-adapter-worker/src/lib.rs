@@ -23,7 +23,8 @@ use zeroize::Zeroizing;
 
 /// One assertion from the owner's authenticated review journal. The frozen
 /// commitment must come from that assertion's own review, never from the
-/// live stage or a sibling assertion.
+/// live stage or a sibling assertion. Use Stage::fact_commitment when
+/// the owner approves the exact assertion after settlement.
 pub struct ReviewedFact<'a> {
     pub stage: &'a Stage<'a>,
     pub approved_commitment: Digest,
@@ -120,7 +121,9 @@ impl Stage<'_> {
 
     /// One settled piece, one owner transaction. The owner supplies the
     /// approval manifest and independently opens the settled receipt and
-    /// current source. A failed receipt or head CAS rolls everything back.
+    /// current source. Only a live, reviewed projection can write page facts.
+    /// The owner rechecks visit and grant in publish before committing the
+    /// receipt and head. A failed receipt or head CAS rolls everything back.
     pub fn confirm_reviewed(
         &self,
         mut tx: Transaction<'_>,
@@ -128,6 +131,7 @@ impl Stage<'_> {
         now: u64,
         approval: &Approval<'_>,
         settled: &Settlement<'_>,
+        current: &page::LivePage<'_>,
         facts: Vec<ReviewedFact<'_>>,
         publish: impl FnOnce(&Transaction<'_>, &Admission, Head, Head) -> Result<()>,
     ) -> Result<Head> {
@@ -144,6 +148,11 @@ impl Stage<'_> {
         {
             return Err(Error::Denied);
         }
+        let page = self.page.ok_or(Error::Denied)?;
+        if approval.slots.len() > 64 || approval.slots != settled.live_slots {
+            return Err(Error::Stale);
+        }
+        page.check_memory_source(current, approval.slots, settled.original_run)?;
         delivery::check_receipt(self.admission, settled.receipt)?;
         let mut entries = Vec::with_capacity(facts.len());
         for fact in facts {
@@ -154,10 +163,18 @@ impl Stage<'_> {
             {
                 return Err(Error::Denied);
             }
+            let slot = approval.slots.iter().find(|slot| slot.id == fact.slot_id)
+                .ok_or(Error::Denied)?;
+            let live_commitment = stage.fact_commitment(
+                settled.receipt, slot, &fact.review, &fact.decision,
+            )?;
+            if live_commitment != fact.approved_commitment {
+                return Err(Error::Denied);
+            }
             entries.push(Confirmed {
                 grant: &stage.grant,
                 approved_commitment: fact.approved_commitment,
-                live_commitment: stage.review_commitment()?,
+                live_commitment,
                 slot_id: fact.slot_id,
                 review: fact.review,
                 decision: fact.decision,
