@@ -2,6 +2,8 @@
 //! and accept the frame through its regular live/replay cursor tracker.
 //! No projection is an authorization, a new frame kind or a command.
 
+pub mod cycle_card;
+
 use harw_types::SessionId;
 
 use crate::{Cursor, FrameEnvelope, SessionFrame, TurnEvent};
