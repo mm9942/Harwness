@@ -945,6 +945,7 @@ impl RuntimeServices {
     /// | [`Principal`] | ✓ | ✓ | ✓ | ✓ |
     /// | [`ProviderLoadRegistry`] | ✓ | ✓ | ✓ | ✓ |
     /// | `SharedProviderConnectionCheck` (`/provider test`) | ✓ | ✓ | ✓ | ✓ |
+    /// | `SharedModelTestBackend` (falls Home gebunden; Dienst für `model_admin::test_model`, kostet Geld) | ✓ | — | — | — |
     /// | `Arc<`[`harw_home::ResolvedHomeContext`]`>` (falls gebunden; Root-Space der Operator-Kommandos) | ✓ | ✓ | ✓ | ✓ |
     /// | `Arc<dyn Memory>` (falls vorhanden) | ✓ | ✓ | ✓ | ✓ |
     /// | `Arc<JobStore>` (falls vorhanden) | ✓ | ✓ | ✓ | ✓ |
@@ -1073,6 +1074,20 @@ impl RuntimeServices {
             harw_ops::provider::DiscoveryConnectionCheck::new(self.connection_check_home(), None),
         );
         insert_service(&mut map, &mut names, connection_check);
+
+        // Dienst für `model_admin::test_model` (eine bezahlte Anfrage, in der
+        // CLI `harw model test`): nur die getippte Slash-Eingabe, nie
+        // Modell-Werkzeug, Web oder Job. `/models manage test-model` legt nur
+        // das Testmodell fest und sendet nichts. Wie beim Verbindungstest gibt
+        // es hier keinen Secret-Resolver: `secrets:`-Schlüssel bleiben
+        // unaufgelöst, gesendet wird dann nichts.
+        if surface == ServiceSurface::Slash
+            && let Some(home) = self.connection_check_home()
+        {
+            let model_test: harw_ops::model_admin::SharedModelTestBackend =
+                Arc::new(harw_ops::model_admin::ExactModelTest::new(home, None));
+            insert_service(&mut map, &mut names, model_test);
+        }
 
         if let Some(memory) = &self.parts.memory {
             insert_service(&mut map, &mut names, Arc::clone(memory));
@@ -2442,6 +2457,38 @@ mod tests {
                     .get::<Arc<harw_home::ResolvedHomeContext>>()
                     .is_none(),
                 "{} darf ohne Bindung keinen Home-Kontext tragen",
+                surface.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    /// Der Modelltest kostet Geld: nur die Slash-Fläche trägt ihn, und nur
+    /// mit gebundenem Home.
+    #[test]
+    fn model_test_backend_reaches_the_slash_surface_only() -> TestResult {
+        use harw_ops::model_admin::SharedModelTestBackend;
+
+        let home = tempfile::tempdir()?;
+        let context = test_home_context(home.path())?;
+        let unbound = RuntimeServices::new(full_parts());
+        let bound = RuntimeServices::new(full_parts()).with_home_context(context);
+        for surface in ServiceSurface::ALL {
+            assert_eq!(
+                bound
+                    .service_map(surface)
+                    .get::<SharedModelTestBackend>()
+                    .is_some(),
+                surface == ServiceSurface::Slash,
+                "{}",
+                surface.as_str()
+            );
+            assert!(
+                unbound
+                    .service_map(surface)
+                    .get::<SharedModelTestBackend>()
+                    .is_none(),
+                "{}: ohne Home kein Modelltest",
                 surface.as_str()
             );
         }

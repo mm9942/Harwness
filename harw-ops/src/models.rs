@@ -36,6 +36,10 @@
 //! (`--name`, `--alias`, `--label`, Namen von Zusammenstellungen) kommt
 //! prozentkodiert (`%XX`).
 //!
+//! `manage test <anbieter>[/<modell>]` ändert nichts, sondern schickt genau
+//! eine kurze Anfrage, die Geld kosten kann. Das geht nur in der Sitzung am
+//! Rechner, nicht aus der Ferne.
+//!
 //! Änderungen an Kind-Rollen (Orchestrator, Sub-Orchestrator, Worker,
 //! Explorer, Recherche, Gedächtnis) gelten in einer TUI-Sitzung sofort für
 //! **neu gestartete** Agenten (Live-Modellwechsel über
@@ -962,7 +966,10 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
         }
         "manage" => {
             let config = crate::provider::resolved_config(ctx)?;
-            handle_manage(ctx, &config, args.rest.as_deref())
+            match test_request(args.rest.as_deref()) {
+                Some(target) => handle_model_test(ctx, target).await,
+                None => handle_manage(ctx, &config, args.rest.as_deref()),
+            }
         }
         // Delegiert an den URL-Guard von manage-guard (Vertrag O-1); bis dahin
         // nicht verfügbar.
@@ -1931,7 +1938,7 @@ fn handle_add(
 // ── manage ───────────────────────────────────────────────────────────────────
 
 const MANAGE_USAGE: &str = "Aufruf: /models manage [add|edit|remove|show|hide|seen|rule|favorite|\
-    move|test-model|preset …] [--confirm <prüfsumme>]";
+    move|test-model|preset …] [--confirm <prüfsumme>] | test <provider>[/<modell>]";
 const VALUES_USAGE: &str = "Aufruf: /models manage add|edit <provider>/<modell> [--name T] \
     [--alias T]… [--context N] [--max-output N] [--image|--tools|--reasoning yes|no|auto] \
     [--effort <stufe>|auto] (auto nur bei edit)";
@@ -1945,6 +1952,8 @@ const RULE_USAGE: &str = "Aufruf: /models manage rule <provider> all | only <id>
 const FAVORITE_USAGE: &str = "Aufruf: /models manage favorite <provider>/<modell> [on|off]";
 const MOVE_USAGE: &str = "Aufruf: /models manage move <provider>/<modell> <platz ab 1>";
 const TEST_MODEL_USAGE: &str = "Aufruf: /models manage test-model <provider>/<modell>";
+const TEST_USAGE: &str =
+    "Aufruf: /models manage test <provider>[/<modell>] (eine kurze Anfrage, kann Geld kosten)";
 const PRESET_USAGE: &str =
     "Aufruf: /models manage preset save <name> [--label T] | use <name> | delete <name>";
 
@@ -2313,7 +2322,44 @@ fn manage_overview(view: &model_admin::ModelsView) -> String {
         "Ändern: /models manage add|edit|remove|show|hide|seen|rule|favorite|move|test-model|preset"
             .to_owned(),
     );
+    lines.push(
+        "Ausprobieren (kann Geld kosten): /models manage test <provider>[/<modell>]".to_owned(),
+    );
     lines.join("\n")
+}
+
+/// Der Rest hinter `/models manage test`; `None` bei jeder anderen Eingabe.
+fn test_request(rest: Option<&str>) -> Option<&str> {
+    let rest = rest?.trim();
+    let (word, target) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (word == "test").then(|| target.trim())
+}
+
+/// `/models manage test <anbieter>[/<modell>]`: genau eine kurze Anfrage.
+/// Speichert nichts.
+async fn handle_model_test(ctx: &OpContext, target: &str) -> Result<OpOutput, OpError> {
+    if target.is_empty() || target.contains(char::is_whitespace) {
+        return Err(usage_error(TEST_USAGE));
+    }
+    let target = match target.split_once('/') {
+        Some((provider, id)) if !provider.is_empty() && !id.is_empty() => {
+            harw_config::ModelRef::new(provider, id)
+        }
+        Some(_) => return Err(usage_error(TEST_USAGE)),
+        None => model_admin::test_target(ctx, target)?.ok_or_else(|| {
+            OpError::InvalidArguments(format!(
+                "Für '{target}' ist kein Testmodell gesetzt; nichts gesendet. {TEST_USAGE}"
+            ))
+        })?,
+    };
+    let result = model_admin::test_model(ctx, &target).await?;
+    let mut data = result.to_json();
+    data["action"] = json!("manage");
+    data["change"] = json!("test");
+    Ok(OpOutput {
+        text: result.to_text(),
+        data: Some(data),
+    })
 }
 
 /// Führt `manage` aus. Ohne `--confirm <prüfsumme>` entsteht nur die Vorschau;
@@ -2370,7 +2416,7 @@ fn handle_manage(
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsArgs, ModelsOperation, resolve_target};
+    use super::{ModelsArgs, ModelsOperation, manage_request, resolve_target, test_request};
     use crate::config_util::{
         RecordedSelectionPersistCall, RecordingSelectionPersistence, SelectionPersistence,
     };
@@ -2432,6 +2478,48 @@ mod tests {
             prompt_caching: None,
             default_reasoning_effort: None,
         }
+    }
+
+    /// Der Test ist keine Änderung. Der Fernweg liest nur Änderungen und
+    /// lehnt ihn deshalb ab.
+    #[test]
+    fn a_model_test_is_not_a_change() {
+        assert_eq!(test_request(Some("test a/m")), Some("a/m"));
+        assert_eq!(test_request(Some("test")), Some(""));
+        for other in [
+            None,
+            Some(""),
+            Some("test-model a/m"),
+            Some("preset use test"),
+        ] {
+            assert_eq!(test_request(other), None, "{other:?}");
+        }
+        assert!(manage_request(&test_config(), Some("test provider-a/model-a")).is_err());
+    }
+
+    /// Ohne Testdienst wird nichts gesendet, und falsche Ziele fallen vorher.
+    #[tokio::test]
+    async fn a_model_test_needs_a_target_and_a_service() -> TestResult {
+        let fixture = fixture(test_config(), None)?;
+        for tokens in [
+            &["manage", "test"][..],
+            &["manage", "test", "a", "m"],
+            &["manage", "test", "/m"],
+            &["manage", "test", "a/"],
+        ] {
+            assert!(
+                matches!(
+                    run(&fixture, tokens).await,
+                    Err(OpError::InvalidArguments(_))
+                ),
+                "{tokens:?}"
+            );
+        }
+        assert!(matches!(
+            run(&fixture, &["manage", "test", "provider-a/model-a"]).await,
+            Err(OpError::NotAvailable(_))
+        ));
+        Ok(())
     }
 
     /// Zwei aktivierte Provider (`provider-a`, `openrouter`), ein

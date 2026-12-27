@@ -55,6 +55,8 @@ pub struct ModelTestReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelTestFailure {
     Auth,
+    /// Der hinterlegte Zugang ließ sich nicht lesen; nichts gesendet.
+    Credential,
     Quota,
     RateLimited {
         secs: u64,
@@ -74,6 +76,7 @@ impl ModelTestFailure {
     pub fn key(self) -> &'static str {
         match self {
             Self::Auth => "auth",
+            Self::Credential => "credential",
             Self::Quota => "quota",
             Self::RateLimited { .. } => "rate_limited",
             Self::Timeout => "timeout",
@@ -87,6 +90,9 @@ impl ModelTestFailure {
     fn text(self) -> String {
         match self {
             Self::Auth => "Anmeldung fehlgeschlagen".to_owned(),
+            Self::Credential => "Der hinterlegte Zugang ist hier nicht lesbar; nichts gesendet. \
+                 Im Terminal: harw model test"
+                .to_owned(),
             Self::Quota => "Kontingent erschöpft".to_owned(),
             Self::RateLimited { secs } => {
                 format!("Zu viele Anfragen; frühestens in {secs} s erneut")
@@ -182,7 +188,7 @@ fn build_failure(error: &HttpProviderError) -> ModelTestFailure {
     match error {
         HttpProviderError::UnresolvedCredential { .. }
         | HttpProviderError::UnsupportedCredentialReference { .. }
-        | HttpProviderError::MissingEnv { .. } => ModelTestFailure::Auth,
+        | HttpProviderError::MissingEnv { .. } => ModelTestFailure::Credential,
         _ => ModelTestFailure::Failed,
     }
 }
