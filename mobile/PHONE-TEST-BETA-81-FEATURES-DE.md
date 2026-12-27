@@ -501,6 +501,17 @@ können dort ebenfalls geschrieben haben.
     zurückkehren. Die Warteliste eines anderen Chats muss erhalten bleiben.
     Kann das Handy die Löschung nicht bestätigen, bietet es die Löschung
     erneut an, ohne den privaten Text anzuzeigen.
+15. Öffne den allgemeinen oder geteilten Cloud-Assistenten, während der
+    Server nicht erreichbar ist. Bis zur Bestätigung des Zugriffs erklärt
+    ein kurzer Hinweis, warum die Texte gerade ausgeblendet sind. Er darf
+    weder den Inhalt noch die Anzahl der Nachrichten verraten. Stelle die
+    Verbindung wieder her und aktualisiere den Status.
+16. Falls **Als neue Nachricht verwenden** scheitert und sich der Text
+    auch nicht zurück in die Warteliste schreiben lässt, bleib im Chat.
+    Wähle **Nachricht kopieren** und sichere den Text an einem privaten Ort.
+    Das Neuladen der Liste muss die Kopie erhalten, bis der ursprüngliche
+    Text dort wieder erscheint oder du **Kopie verwerfen** wählst. Die
+    Kopie geht beim Verlassen des Chats oder beim Verlust des Zugriffs verloren.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

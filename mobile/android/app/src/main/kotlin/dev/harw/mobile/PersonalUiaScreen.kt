@@ -1905,7 +1905,11 @@ private fun PersonalUiaWritingArea(
     ) {
         PersonalUiaFollowUps(connection, source, lifecycle, state, writing, permit, outstanding, onProtectHistory, ::reopen)
         if (writing == PersonalUiaWriting.Hidden) return@Column
-        AssistantQueueWarning(followUps)
+        if (followUps.storageWarning != null || followUps.recovery != null) ChatExtras {
+            AssistantQueueWarning(followUps) {
+                state.selection.access === selected && state.conversation === conversation && state.writable() && unlocked()
+            }
+        }
         if (writing == PersonalUiaWriting.Queue) {
             val send = conversation.send
             PersonalUiaFollowUpComposer(

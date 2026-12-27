@@ -18,19 +18,45 @@ class CloudAssistantFollowUpTest {
         var clears = 0
         var gate: CompletableDeferred<Unit>? = null
         var afterReplace = false
+        var unconfirmNext = false
+        private var knownRevision = false
+        private var unconfirmed = false
+        val undoAttempts = mutableListOf<Boolean>()
         var refuseClear = false
         var refusePurge = false
 
         override suspend fun purgeQueue(): Boolean {
+            knownRevision = false
+            unconfirmed = false
             if (refusePurge) return false
             clear()
+            knownRevision = true
             return true
         }
 
+        override suspend fun readQueue(): FollowUpLoad {
+            knownRevision = true
+            unconfirmed = false
+            return super<AssistantFollowUpStorage>.readQueue()
+        }
+
         override suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean): QueueWrite {
-            if (refuseClear && queue.items.isEmpty()) return QueueWrite.Rejected
+            undoAttempts += undoUnconfirmed
+            // Like QueueWindow, a replacement with an unknown durability result
+            // invalidates normal writes. Only its explicit undo may use that revision.
+            val allowed = if (undoUnconfirmed) unconfirmed else knownRevision
+            unconfirmed = false
+            if (!allowed || (refuseClear && queue.items.isEmpty())) return QueueWrite.Rejected
             val result = super<AssistantFollowUpStorage>.writeQueue(queue, undoUnconfirmed)
-            return if (afterReplace && result == QueueWrite.Saved) QueueWrite.Unconfirmed else result
+            if (result != QueueWrite.Saved) return result
+            if (afterReplace || unconfirmNext) {
+                unconfirmNext = false
+                knownRevision = false
+                unconfirmed = true
+                return QueueWrite.Unconfirmed
+            }
+            knownRevision = true
+            return QueueWrite.Saved
         }
 
         override suspend fun load(): FollowUpQueue? = queue
@@ -158,6 +184,58 @@ class CloudAssistantFollowUpTest {
         assertTrue(list.canMove)
     }
 
+    @Test fun refusedEditorUndoesAnUnconfirmedReplacementUsingItsOwnRevision() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val original = list.items
+        disk.undoAttempts.clear()
+        disk.unconfirmNext = true
+        var attempts = 0
+
+        list.moveToDraft(original.first()) {
+            attempts++
+            false // The owner typed into the editor while the file was being replaced.
+        }
+
+        assertEquals(1, attempts)
+        assertEquals(listOf(false, true), disk.undoAttempts)
+        assertEquals(original, list.items)
+        assertEquals(original, disk.queue?.items)
+        assertNull(list.storageWarning)
+        assertTrue(list.canMove)
+        assertEquals("one", list.next()?.text)
+    }
+
+    @Test fun cancelledCallerUndoesAnUnconfirmedReplacementWithoutCallingTheEditor() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val original = list.items
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        disk.undoAttempts.clear()
+        disk.unconfirmNext = true
+        var used = false
+        val moving = async(start = CoroutineStart.UNDISPATCHED) {
+            list.moveToDraft(original.first()) { used = true; true }
+        }
+        try {
+            assertFalse(list.canMove)
+            moving.cancel()
+        } finally {
+            gate.complete(Unit)
+        }
+        moving.join()
+
+        assertFalse(used)
+        assertTrue(moving.isCancelled)
+        assertEquals(listOf(false, true), disk.undoAttempts)
+        assertEquals(original, list.items)
+        assertEquals(original, disk.queue?.items)
+        assertNull(list.storageWarning)
+        assertTrue(list.canMove)
+        assertEquals("one", list.next()?.text)
+    }
+
     @Test fun anUnconfirmedRemovalKeepsOneCopyAndHoldsTheNextMessage() = runBlocking {
         val disk = Disk()
         val list = followUps(disk, "one", "two")
@@ -172,6 +250,77 @@ class CloudAssistantFollowUpTest {
         list.reload()
         assertEquals("two", list.items.single().text)
         assertNull(list.next())
+    }
+
+    @Test fun aFailedRestoreKeepsTheExactTextOutsideTheReloadedListUntilDismissed() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "original", "later")
+        val original = list.items.first()
+        list.moveToDraft(original) {
+            disk.works = false
+            false
+        }
+        assertTrue(list.recovery === original)
+        assertNull(list.next())
+        assertEquals("later", disk.queue?.items?.single()?.text)
+        assertFalse(list.copyRecovery(original) { false })
+        disk.works = true
+        // Even a new item with the same ID is not a copy of the old text.
+        disk.queue = FollowUpQueue(listOf(original.copy(text = "another window")))
+        list.reload()
+        assertNull(list.next())
+        assertEquals("another window", list.items.single().text)
+        assertTrue(list.canAdd)
+        assertFalse(list.canMove)
+        list.moveToDraft(list.items.single()) { error("must not replace the only recovery copy") }
+        val clipboard = mutableListOf<String>()
+        assertFalse(list.copyRecovery(original.copy(), clipboard::add))
+        list.dismissRecovery(original.copy())
+        assertTrue(list.copyRecovery(original, clipboard::add))
+        assertEquals(listOf("original"), clipboard)
+        assertEquals("another window", disk.queue?.items?.single()?.text)
+        list.dismissRecovery(original)
+        assertTrue(list.canMove)
+        assertNull(list.recovery)
+        assertFalse(list.copyRecovery(original, clipboard::add))
+    }
+
+    @Test fun aConfirmedReadOfTheOriginalReleasesTheRecoveryCopy() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val original = list.items.first()
+        disk.afterReplace = true
+        list.moveToDraft(original) { false }
+        assertEquals(R.string.assistant_follow_up_queue_unconfirmed, list.storageWarning)
+        assertTrue(list.recovery === original)
+        list.reload()
+        assertEquals(listOf("one", "two"), list.items.map { it.text })
+        assertNull(list.recovery)
+        assertFalse(list.copyRecovery(original) { error("old recovery action") })
+        assertNull(list.next())
+    }
+
+    @Test fun hidingOrLosingAccessDropsAnUnsavedCopyEvenWhenPurgeFails() = runBlocking {
+        for (revoke in listOf(false, true)) {
+            val disk = Disk()
+            val list = followUps(disk, "private")
+            val message = list.items.single()
+            disk.unconfirmNext = true
+            disk.works = false
+            // Removing the final message is a delete. The following rewrite fails.
+            list.moveToDraft(message) { false }
+            assertTrue(list.recovery === message)
+            if (revoke) {
+                disk.refusePurge = true
+                list.clear()
+                assertTrue(list.clearFailed)
+            } else {
+                list.hide()
+            }
+            assertTrue(list.items.isEmpty())
+            assertNull(list.recovery)
+            assertFalse(list.copyRecovery(message) { error("a stale tap must never copy private text") })
+        }
     }
 
     @Test fun hidingWhileMovingNeverRefillsAPrivateComposer() = runBlocking {

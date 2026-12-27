@@ -32,9 +32,14 @@ const INSPECT: Fact = Fact::Profile {
     action: ProfileAction::Inspect,
 };
 
-fn target_scope(action: &Fact) -> Scope<'_> {
-    match action {
-        // Every change of the last nine also names an exact revision or
+fn target_scope(action: &Fact) -> Option<Scope<'_>> {
+    Some(match action {
+        // The general memory view has no destination confirmation or single-use
+        // proof dialog. Never send these actions on an ordinary memory review.
+        Fact::PreviewRescan { .. } | Fact::Rescan { .. } | Fact::RescanStatus { .. } => {
+            return None;
+        }
+        // Every change of the last six also names an exact revision or
         // preview proof.
         Fact::Overview
         | Fact::Search { .. }
@@ -43,10 +48,7 @@ fn target_scope(action: &Fact) -> Scope<'_> {
         | Fact::Rights { .. }
         | Fact::Settings { .. }
         | Fact::Candidates { .. }
-        | Fact::Release { .. }
-        | Fact::PreviewRescan { .. }
-        | Fact::Rescan { .. }
-        | Fact::RescanStatus { .. } => Scope::Memory,
+        | Fact::Release { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..
@@ -69,7 +71,7 @@ fn target_scope(action: &Fact) -> Scope<'_> {
             expected,
             right,
         } => Scope::MemoryRight(space, fact, *expected, *right),
-    }
+    })
 }
 
 /// The choice of a profile change. None inside follows the device.
@@ -216,7 +218,8 @@ impl Chat {
         token: Option<&str>,
         approval: Approval<'_>,
     ) -> Result<Report, String> {
-        let access = self.review_authority(token, target_scope(&action))?;
+        let scope = target_scope(&action).ok_or_else(|| self.invalid_review())?;
+        let access = self.review_authority(token, scope)?;
         self.memory_visit(action, access, token, approval).await
     }
 
@@ -1029,6 +1032,27 @@ mod tests {
             sharing: NonZeroU64::MIN,
             until: now + std::time::Duration::from_secs(60),
         }
+    }
+
+    #[test]
+    fn a_general_memory_review_cannot_authorize_a_rescan() {
+        let proof = harw_types::ContentDigest::of(b"review");
+        for action in [
+            Fact::PreviewRescan {
+                space: "private".into(),
+                expected: 4,
+            },
+            Fact::Rescan {
+                space: "private".into(),
+                expected: 4,
+                proof,
+            },
+            Fact::RescanStatus { proof },
+        ] {
+            assert!(target_scope(&action).is_none());
+        }
+        assert!(matches!(target_scope(&Fact::Overview), Some(Scope::Memory)));
+        assert!(matches!(target_scope(&INSPECT), Some(Scope::Memory)));
     }
 
     #[test]

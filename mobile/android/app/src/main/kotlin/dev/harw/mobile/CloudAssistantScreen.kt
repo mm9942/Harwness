@@ -224,6 +224,10 @@ internal class AssistantFollowUps(
         private set
     var storageWarning by mutableStateOf<Int?>(null)
         private set
+    // If handing off to the editor AND restoring the file both fail, a reload
+    // can remove the last copy. Keep it apart from anything that can be sent.
+    var recovery by mutableStateOf<FollowUp?>(null)
+        private set
     private var reloading by mutableStateOf(false)
     val canReload get() = storage != null && loaded && !clearing && !clearFailed && !adding && !moving && !hidden && !reloading &&
         storageWarning != null && queue.items.none { it.state == FollowUpState.Sending }
@@ -234,8 +238,9 @@ internal class AssistantFollowUps(
         private set
     val durable: Boolean get() = storage != null
     val full: Boolean get() = queue.items.size >= MaxFollowUps
-    val canMove: Boolean get() = loaded && !clearing && !clearFailed && !hidden && !adding && !moving && !reloading && storageWarning == null
-    val canAdd: Boolean get() = canMove && !full
+    private val canChange: Boolean get() = loaded && !clearing && !clearFailed && !hidden && !adding && !moving && !reloading && storageWarning == null
+    val canMove: Boolean get() = canChange && recovery == null
+    val canAdd: Boolean get() = canChange && !full
     val unresolved: Boolean get() = queue.items.any { it.state == FollowUpState.Uncertain }
 
     fun item(id: String): FollowUp? = queue.items.firstOrNull { it.id == id }
@@ -296,8 +301,24 @@ internal class AssistantFollowUps(
             if (restored.items.none { it.id == old.id && it.text == old.text }) forget(old.id)
         }
         queue = restored
+        forgetRestoredCopy(restored)
         queue.items.filter { it.state == FollowUpState.Uncertain }.forEach { delivered += it.id }
         storageWarning = null
+    }
+
+    private fun forgetRestoredCopy(saved: FollowUpQueue) {
+        val copy = recovery ?: return
+        if (saved.items.any { it.id == copy.id && it.text == copy.text }) recovery = null
+    }
+
+    /** The copy belongs to this visit only. Stale taps cannot read or dismiss a later message. */
+    fun copyRecovery(displayed: FollowUp, copy: (String) -> Boolean): Boolean {
+        if (hidden || recovery !== displayed) return false
+        return copy(displayed.text)
+    }
+
+    fun dismissRecovery(displayed: FollowUp) {
+        if (recovery === displayed) recovery = null
     }
 
     suspend fun add(text: String, choice: AssistantSendChoice = AssistantSendChoice(null, emptyList())): Boolean {
@@ -374,7 +395,10 @@ internal class AssistantFollowUps(
                     } else {
                         // The owner typed meanwhile, changed chats or closed this screen.
                         // Keep the original in its place. Never overwrite another writer.
-                        persist(queue, undoUnconfirmed = result == QueueWrite.Unconfirmed)
+                        val restored = persist(queue, undoUnconfirmed = result == QueueWrite.Unconfirmed)
+                        if (restored != QueueWrite.Saved && !hidden && visit === cleared && item(displayed.id) === displayed) {
+                            recovery = displayed
+                        }
                     }
                 }
             }
@@ -391,7 +415,7 @@ internal class AssistantFollowUps(
     }
 
     fun canResumeCloud(displayed: List<FollowUp>, choice: AssistantSendChoice?): Boolean =
-        canMove && displayed == items &&
+        canChange && displayed == items &&
             displayed.any { it.state == FollowUpState.Paused } &&
             (choice != null || displayed.none { it.state == FollowUpState.Paused && it.id !in choices })
 
@@ -507,6 +531,7 @@ internal class AssistantFollowUps(
         queue.items.forEach { forget(it.id) }
         queue = FollowUpQueue()
         stoppedText = null
+        recovery = null
         try {
             withContext(NonCancellable) {
                 saving.withLock {
@@ -523,6 +548,7 @@ internal class AssistantFollowUps(
     fun hide() {
         hidden = true
         stoppedText = null
+        recovery = null
         reasons = emptyMap()
     }
 
@@ -557,6 +583,7 @@ internal class AssistantFollowUps(
         val result = storage.writeQueue(current.copy(items = current.items.map {
             if (it.id in delivered && it.state != FollowUpState.Sending) it.copy(state = FollowUpState.Uncertain) else it
         }), undoUnconfirmed)
+        if (result == QueueWrite.Saved) forgetRestoredCopy(current)
         storageWarning = when (result) {
             QueueWrite.Saved -> null
             QueueWrite.Rejected -> R.string.assistant_follow_up_queue_changed
@@ -711,10 +738,11 @@ internal class AssistantFollowUpEdit(val id: String, text: String) {
 }
 
 @Composable
-internal fun AssistantQueueWarning(followUps: AssistantFollowUps) {
+internal fun AssistantQueueWarning(followUps: AssistantFollowUps, canCopy: () -> Boolean = { false }) {
+    followUps.recovery?.let { AssistantMessageRecovery(followUps, it, canCopy) }
     val message = followUps.storageWarning ?: return
     val scope = rememberCoroutineScope()
-    Text(
+    if (followUps.recovery == null) Text(
         stringResource(message),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -1359,7 +1387,10 @@ internal fun CloudAssistantScreen(
                         }
                     }
                 }
-                null -> if (idle) item { Text(stringResource(R.string.cloud_screen_status_unconfirmed)) }
+                null -> if (idle) item {
+                    Text(stringResource(R.string.cloud_screen_status_unconfirmed))
+                    if (!followUps.clearFailed) AssistantQueueAccessNote()
+                }
             }
         }
         ChatExtras(Modifier.padding(horizontal = pageInset)) {
@@ -1369,6 +1400,9 @@ internal fun CloudAssistantScreen(
             }
             // Encrypted queues can finish loading before this visit's first status reply.
             if (result?.status != MobileCloudAssistantStatus.READY) return@ChatExtras
+            if (!followUps.clearFailed) AssistantQueueWarning(followUps) {
+                snapshot?.status == MobileCloudAssistantStatus.READY
+            }
             AssistantStoppedNotice(
                 followUps.stoppedText, canUse = draft.isBlank(),
                 onUse = { text -> draft = text; followUps.closeStopped() },
@@ -1426,7 +1460,6 @@ internal fun CloudAssistantScreen(
                     stringResource(R.string.cloud_assistant_recall_count, selectedRecall.size, AssistantRecallTurns),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (!followUps.clearFailed) AssistantQueueWarning(followUps)
                 ChatInput(
                     value = draft,
                     readOnly = followUps.adding,
