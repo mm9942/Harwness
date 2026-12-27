@@ -472,13 +472,16 @@ pub(crate) struct HistorySegment {
 /// Wrapped-row geometry of the virtual cell list, for the identity anchor.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentGeometry {
-    /// (`CellId` of canonical segments, first row, rows) in display order.
-    rows: Vec<(Option<CellId>, usize, usize)>,
+    /// Canonical starts in display order. Virtual rows contribute to the
+    /// offsets but never own an anchor.
+    rows: Vec<(CellId, usize)>,
 }
 
 impl SegmentGeometry {
-    pub(super) fn record(&mut self, cell: Option<CellId>, start: usize, height: usize) {
-        self.rows.push((cell, start, height));
+    pub(super) fn record(&mut self, cell: Option<CellId>, start: usize) {
+        if let Some(cell) = cell {
+            self.rows.push((cell, start));
+        }
     }
 
     #[cfg(test)]
@@ -493,7 +496,7 @@ impl SegmentGeometry {
                 SegmentId::Cell(cell) => Some(cell),
                 _ => None,
             };
-            geometry.record(cell, start, height);
+            geometry.record(cell, start);
             start = start.saturating_add(height);
         }
         geometry
@@ -504,24 +507,22 @@ impl SegmentGeometry {
     /// cell (live cells, `+N`) is anchored to the preceding canonical cell
     /// with a line past its end, and must resolve to exactly that row again.
     pub(crate) fn resolve(&self, anchor: CellAnchor) -> Option<usize> {
-        self.rows
-            .iter()
-            .find(|(cell, _, _)| *cell == Some(anchor.cell))
-            .map(|(_, start, _)| start.saturating_add(anchor.line))
+        let index = self
+            .rows
+            .binary_search_by_key(&anchor.cell, |(cell, _)| *cell)
+            .ok()?;
+        let &(_, start) = self.rows.get(index)?;
+        Some(start.saturating_add(anchor.line))
     }
 
     /// Anchor of `top`: the last canonical cell starting at or before it.
     pub(crate) fn locate(&self, top: usize) -> Option<CellAnchor> {
-        self.rows
-            .iter()
-            .rev()
-            .find_map(|(cell, start, _)| match cell {
-                Some(cell) if *start <= top => Some(CellAnchor {
-                    cell: *cell,
-                    line: top - start,
-                }),
-                _ => None,
-            })
+        let next = self.rows.partition_point(|(_, start)| *start <= top);
+        let &(cell, start) = self.rows.get(next.checked_sub(1)?)?;
+        Some(CellAnchor {
+            cell,
+            line: top - start,
+        })
     }
 }
 
@@ -624,6 +625,57 @@ fn live_cell_lines(
         lines.extend(body);
     }
     lines
+}
+
+const PREVIEW_LINES: usize = 32;
+const PREVIEW_BYTES: usize = 8192;
+
+/// Stream literal rows to the current frame. Keep each logical line intact
+/// for native wrapping, even when one line alone exceeds the batch target.
+fn emit_answer(text: &str, theme: style::Theme, emit: &mut impl FnMut(Piece)) {
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut first = true;
+    let mut flush = |lines: &mut Vec<Line<'static>>| {
+        emit(Piece::Ready(HistorySegment {
+            id: SegmentId::Answer,
+            lines: std::mem::take(lines),
+        }));
+    };
+    {
+        let mut push = |line: &str| {
+            let prefix = if first { "● " } else { "  " };
+            first = false;
+            let size = prefix.len().saturating_add(line.len());
+            if !lines.is_empty()
+                && (lines.len() >= PREVIEW_LINES || bytes.saturating_add(size) > PREVIEW_BYTES)
+            {
+                flush(&mut lines);
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(size);
+            lines.push(Line::styled(
+                format!("{prefix}{line}"),
+                style::assistant_style(theme),
+            ));
+        };
+        if text.contains(['\x1b', '\r']) {
+            // OSC payloads can span lines and CRLF is a single break.
+            // Preserve the sanitizer's whole-snapshot interpretation.
+            for line in crate::sanitize::sanitize_display(text).lines() {
+                push(line);
+            }
+        } else {
+            for line in text.lines() {
+                push(&sanitize_inline(line));
+            }
+        }
+    }
+    if !lines.is_empty() {
+        flush(&mut lines);
+    }
+    lines.push(Line::styled("  ▍", style::dim_style(theme)));
+    flush(&mut lines);
 }
 
 impl ChatApp {
@@ -853,21 +905,7 @@ impl ChatApp {
                             self.conversation.reasoning_mode,
                         ),
                     ),
-                    Node::Answer(text) => {
-                        // Sanitize before splitting so a complete multi-line
-                        // OSC sequence cannot expose its payload across rows.
-                        let safe = crate::sanitize::sanitize_display(text);
-                        let mut lines: Vec<_> = safe
-                            .lines()
-                            .enumerate()
-                            .map(|(index, line)| {
-                                let prefix = if index == 0 { "● " } else { "  " };
-                                Line::styled(format!("{prefix}{line}"), style::assistant_style(theme))
-                            })
-                            .collect();
-                        lines.push(Line::styled("  ▍", dim));
-                        (SegmentId::Answer, lines)
-                    }
+                    Node::Answer(text) => return emit_answer(text, theme, &mut emit),
                 };
                 emit(Piece::Ready(HistorySegment { id, lines }));
             },
@@ -1482,6 +1520,37 @@ mod tests {
         let ids: Vec<&str> = later.live.iter().map(|slot| slot.run_id.as_str()).collect();
         assert_eq!(ids, ["running"]);
         Ok(())
+    }
+
+    #[test]
+    fn runtime_projection_batches_preserve_literal_rows_and_one_cursor() {
+        for text in [
+            "α\t界 e\u{301}\n\n".repeat(PREVIEW_LINES * 3),
+            "界".repeat(PREVIEW_BYTES) + "\nend",
+            "x\n".repeat(PREVIEW_LINES - 1) + "\x1b]52;c;never\nshown\x07\r\nok",
+        ] {
+            let mut actual = Vec::new();
+            emit_answer(&text, style::Theme::Dark, &mut |piece| {
+                if let Piece::Ready(segment) = piece {
+                    assert_eq!(segment.id, SegmentId::Answer);
+                    assert!(segment.lines.len() <= PREVIEW_LINES);
+                    let batch: Vec<_> = segment.lines.iter().map(line_text).collect();
+                    let bytes: usize = batch.iter().map(String::len).sum();
+                    assert!(batch.len() == 1 || bytes <= PREVIEW_BYTES);
+                    actual.extend(batch);
+                }
+            });
+            let mut expected: Vec<_> = crate::sanitize::sanitize_display(&text)
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    let prefix = if index == 0 { "● " } else { "  " };
+                    format!("{prefix}{line}")
+                })
+                .collect();
+            expected.push("  ▍".to_owned());
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
