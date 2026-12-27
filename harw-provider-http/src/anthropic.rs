@@ -574,12 +574,21 @@ fn supports_deferred_tools(model: &str, endpoint: &str) -> bool {
 /// Nachgeladene Tools eines Requests, ermittelt von [`load_discovered_tools`].
 #[derive(Default)]
 struct Discovery {
-    /// Je Discovery-Ergebnis mit mindestens einer nachgeladenen Definition.
+    /// Je Discovery-Ergebnis, das mindestens ein zurückgestelltes Tool nennt.
     /// Schlüssel ist der Index in `history.to_model_messages()`, weil Call-IDs
     /// anderer Provider mehrfach vorkommen können.
     results: BTreeMap<usize, DiscoveredTools>,
     /// Interne Namen aller Tools, die `defer_loading` tragen.
     deferred: BTreeSet<String>,
+}
+
+/// Gekürzter Text eines Discovery-Ergebnisses.
+struct ShortenedResult<'a> {
+    /// Index in `history.to_model_messages()`.
+    index: usize,
+    text: String,
+    /// Bei `tool.describe` der erfragte Name.
+    described: Option<&'a str>,
 }
 
 /// Was ein erfolgreiches Discovery-Ergebnis nachlädt.
@@ -605,8 +614,10 @@ struct DiscoveredTools {
 ///
 /// Danach enthält `request.tools` die übrigen angebotenen Tools, dahinter die
 /// nachgeladenen in Verlaufsreihenfolge und zuletzt zurückgehaltene. Letztere
-/// nennt nur ein gekürztes Ergebnis, oder ihre Definition ist zu groß: Sie
-/// bleiben ohne Referenz aus dem Präfix heraus, statt es zu ändern.
+/// nennt nur ein gekürztes Ergebnis, oder ihre Definition ist zu groß. Auch sie
+/// brauchen eine Referenz, denn ein Tool mit `defer_loading` ohne Referenz
+/// sieht das Modell nicht. Sie gilt nur, solange harw-core das Tool anbietet;
+/// danach wird aus dem Ergebnis wieder Text, und der Cache gilt nur bis dort.
 ///
 /// Ohne beide Discovery-Tools bleibt der Request unverändert: Nur dann hält
 /// harw-core Tools zurück. Sonst standen alle von Anfang an im Präfix. Damit
@@ -625,10 +636,11 @@ fn load_discovered_tools(request: &mut ModelRequest) -> Discovery {
     let history = request.history.to_model_messages();
     let mut calls: BTreeMap<&str, (&str, &Value)> = BTreeMap::new();
     let mut complete: Vec<(usize, DiscoveryResult)> = Vec::new();
-    // Text gekürzter Ergebnisse, bei `tool.describe` mit dem erfragten Namen.
-    let mut shortened: Vec<(String, Option<&str>)> = Vec::new();
+    let mut shortened: Vec<ShortenedResult<'_>> = Vec::new();
+    let mut last_user: Option<usize> = None;
     for (index, message) in history.iter().enumerate() {
         match message {
+            harw_core::ModelMessage::User { .. } => last_user = Some(index),
             harw_core::ModelMessage::ToolCall {
                 call_id,
                 name,
@@ -658,7 +670,11 @@ fn load_discovered_tools(request: &mut ModelRequest) -> Discovery {
                             .get("name")
                             .and_then(Value::as_str)
                             .filter(|_| !is_discover);
-                        shortened.push((text, described));
+                        shortened.push(ShortenedResult {
+                            index,
+                            text,
+                            described,
+                        });
                     }
                 }
             }
@@ -734,15 +750,6 @@ fn load_discovered_tools(request: &mut ModelRequest) -> Discovery {
         loaded.push(definition);
     }
 
-    let results: BTreeMap<usize, DiscoveredTools> = complete
-        .iter()
-        .filter_map(|(index, result)| {
-            result
-                .loaded_tools(&loaded_names)
-                .map(|tools| (*index, tools))
-        })
-        .collect();
-
     let mut remaining: Vec<ToolSpec> = Vec::new();
     let mut withheld: Vec<ToolSpec> = Vec::new();
     for spec in std::mem::take(&mut request.tools) {
@@ -751,22 +758,68 @@ fn load_discovered_tools(request: &mut ModelRequest) -> Discovery {
             continue;
         }
         if is_loadable_name(name)
-            && (oversized.contains(name)
-                || shortened
-                    .iter()
-                    .any(|(text, described)| mentions_tool(text, *described, name)))
+            && (oversized.contains(name) || shortened.iter().any(|result| result.mentions(name)))
         {
             withheld.push(spec);
         } else {
             remaining.push(spec);
         }
     }
+
     let mut deferred = loaded_names;
-    deferred.extend(withheld.iter().map(|spec| spec.name().to_owned()));
+    // Eine zu große Definition stammt aus einem vollständigen Ergebnis.
+    deferred.extend(
+        withheld
+            .iter()
+            .map(|spec| spec.name())
+            .filter(|name| oversized.contains(*name))
+            .map(str::to_owned),
+    );
+    let mut results: BTreeMap<usize, DiscoveredTools> = complete
+        .iter()
+        .filter_map(|(index, result)| result.loaded_tools(&deferred).map(|tools| (*index, tools)))
+        .collect();
+    for spec in &withheld {
+        let name = spec.name();
+        if !deferred.insert(name.to_owned()) {
+            continue;
+        }
+        for result in referencing_results(&shortened, last_user, name) {
+            results
+                .entry(result.index)
+                .or_insert_with(|| DiscoveredTools {
+                    names: Vec::new(),
+                    text: Some(result.text.clone()),
+                })
+                .names
+                .push(name.to_owned());
+        }
+    }
     remaining.extend(loaded);
     remaining.extend(withheld);
     request.tools = remaining;
     Discovery { results, deferred }
+}
+
+/// Die gekürzten Ergebnisse, die auf das angebotene Tool `name` verweisen.
+///
+/// # Description
+/// harw-core bietet ein Tool bis zur nächsten Nutzernachricht an. Daher zählen
+/// alle Ergebnisse danach, die es nennen: Ein weiterer Fund ändert so die
+/// früheren nicht. Gibt es keines, zählt das neueste davor.
+fn referencing_results<'r, 'a>(
+    shortened: &'r [ShortenedResult<'a>],
+    last_user: Option<usize>,
+    name: &str,
+) -> Vec<&'r ShortenedResult<'a>> {
+    let mentioning: Vec<&ShortenedResult<'a>> = shortened
+        .iter()
+        .filter(|result| result.mentions(name))
+        .collect();
+    let first = mentioning
+        .partition_point(|result| last_user.is_some_and(|user| result.index < user))
+        .min(mentioning.len().saturating_sub(1));
+    mentioning.get(first..).unwrap_or_default().to_vec()
 }
 
 /// Ein vollständiges Ergebnis von `tool.discover` oder `tool.describe`.
@@ -935,20 +988,24 @@ fn canonical_definition(spec: &ToolSpec) -> Option<ToolSpec> {
 }
 
 /// `true` für einen gültigen Namen, der nicht ohnehin von Anfang an im Präfix
-/// steht (residente Tools und erzeugte Handoffs).
+/// steht (residente Tools und die Tools zur Übergabe an Agenten).
 fn is_loadable_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
         && !RESIDENT_TOOL_NAMES.contains(&name)
         && !name.starts_with(harw_core::turn_loop::HANDOFF_PREFIX)
+        && name != harw_core::turn_loop::AGENTS_DELEGATE_TOOL
+        && name != harw_core::turn_loop::AGENTS_CATALOG_TOOL
 }
 
-/// `true`, wenn ein gekürztes Ergebnis `name` als JSON-String enthält oder die
-/// Beschreibung genau dieses Tools war.
-fn mentions_tool(text: &str, described: Option<&str>, name: &str) -> bool {
-    described == Some(name)
-        || serde_json::to_string(name).is_ok_and(|literal| text.contains(&literal))
+impl ShortenedResult<'_> {
+    /// `true`, wenn das Ergebnis `name` als JSON-String enthält oder die
+    /// Beschreibung genau dieses Tools war.
+    fn mentions(&self, name: &str) -> bool {
+        self.described == Some(name)
+            || serde_json::to_string(name).is_ok_and(|literal| self.text.contains(&literal))
+    }
 }
 
 /// Hängt zurückgestellte Discovery-Texte hinter die `tool_result`-Blöcke der
@@ -4905,7 +4962,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shortened_result_keeps_its_offered_tool_out_of_the_prefix() -> TestResult {
+    fn a_shortened_result_still_references_its_offered_tool() -> TestResult {
         let mut history = user_history();
         let start = deferring_body(&discovery_request(&history, &[]));
         history.push_tool_call(
@@ -4923,7 +4980,13 @@ mod tests {
         let discovered = deferring_body(&discovery_request(&history, &["fs.read"]));
         assert_prefix_kept(&start, &discovered)?;
         assert_eq!(deferred_names(&discovered)?, ["fs_read"]);
-        assert!(reference_names(&discovered)?.is_empty());
+        assert_eq!(reference_names(&discovered)?, ["fs_read"]);
+        let shortened = &body_messages(&discovered)?[2]["content"][1]["text"];
+        assert!(
+            shortened
+                .as_str()
+                .is_some_and(|text| text.contains("gekürzt"))
+        );
 
         history.push_tool_call(
             ToolCallId::from_str("c2".to_owned()),
@@ -4938,7 +5001,126 @@ mod tests {
         let described = deferring_body(&discovery_request(&history, &["fs.read", "shell.exec"]));
         assert_prefix_kept(&discovered, &described)?;
         assert_eq!(deferred_names(&described)?, ["fs_read", "shell_exec"]);
-        assert!(reference_names(&described)?.is_empty());
+        assert_eq!(reference_names(&described)?, ["fs_read", "shell_exec"]);
+
+        // Without an offer there is no definition left to refer to.
+        push_user_turn(&mut history);
+        let expired = discovery_request(&history, &[]);
+        assert_eq!(deferring_body(&expired), public_body(&expired));
+        Ok(())
+    }
+
+    fn push_shortened(history: &mut harw_core::ConversationHistory, id: &str, name: &str) {
+        push_call(history, id, TOOL_DISCOVER_NAME);
+        push_text_result(
+            history,
+            id,
+            format!(
+                "{{\"tools\":[\"{name}\"],\"x\":\"He[Tool-Ergebnis gekürzt: 9 Bytes ausgelassen]"
+            ),
+        );
+    }
+
+    #[test]
+    fn every_deferred_tool_has_a_reference() -> TestResult {
+        let mut twice = user_history();
+        push_shortened(&mut twice, "c1", "fs.read");
+        let once = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        push_shortened(&mut twice, "c2", "fs.read");
+        let again = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_prefix_kept(&once, &again)?;
+        assert_eq!(reference_names(&again)?, ["fs_read", "fs_read"]);
+
+        // Found again after a new message: the older result stays as it is.
+        push_user_turn(&mut twice);
+        let expired = deferring_body(&discovery_request(&twice, &[]));
+        push_shortened(&mut twice, "c3", "fs.read");
+        let found = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_prefix_kept(&expired, &found)?;
+        assert_eq!(reference_names(&found)?, ["fs_read"]);
+
+        // Still offered although only an older result names it.
+        push_user_turn(&mut twice);
+        let kept = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_eq!(deferred_names(&kept)?, ["fs_read"]);
+        assert_eq!(reference_names(&kept)?, ["fs_read"]);
+
+        let large = ToolSpec::Function(FunctionToolSpec {
+            name: ToolName::new("fs.large"),
+            description: "x".repeat(MAX_LOADED_DEFINITION_BYTES),
+            parameters: JsonSchema {
+                schema_type: Some(JsonSchemaType::Object),
+                ..Default::default()
+            },
+            strict: false,
+        });
+        let mut history = user_history();
+        push_call(&mut history, "c1", TOOL_DESCRIBE_NAME);
+        push_text_result(
+            &mut history,
+            "c1",
+            serde_json::to_string(&large).map_err(ctx("serialize definition"))?,
+        );
+        let mut request = discovery_request(&history, &[]);
+        request.tools.push(large);
+        let body = deferring_body(&request);
+        assert_eq!(deferred_names(&body)?, ["fs_large"]);
+        assert_eq!(reference_names(&body)?, ["fs_large"]);
+        Ok(())
+    }
+
+    #[test]
+    fn handing_over_to_agents_is_never_deferred() -> TestResult {
+        let agents = [
+            harw_core::turn_loop::AGENTS_CATALOG_TOOL,
+            harw_core::turn_loop::AGENTS_DELEGATE_TOOL,
+        ];
+        let start = deferring_body(&discovery_request(&user_history(), &agents));
+        for name in agents {
+            let mut history = user_history();
+            push_shortened(&mut history, "c1", name);
+            let body = deferring_body(&discovery_request(&history, &agents));
+            assert_prefix_kept(&start, &body)?;
+            assert!(deferred_names(&body)?.is_empty(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_found_twice_is_defined_once() -> TestResult {
+        let mut history = user_history();
+        for id in ["c1", "c2"] {
+            push_discovery(
+                &mut history,
+                id,
+                TOOL_DISCOVER_NAME,
+                &serde_json::json!({
+                    "tools": ["fs.read"], "next_cursor": null,
+                    "described_tools": [{
+                        "type": "function", "name": "fs.read", "description": "Reads a file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }],
+                }),
+            );
+        }
+        let body = deferring_body(&discovery_request(&history, &[]));
+        assert_eq!(reference_names(&body)?, ["fs_read", "fs_read"]);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        let tool = body_tools(&body)?
+            .last()
+            .ok_or(TestError::Missing("deferred tool"))?;
+        assert_eq!(
+            tool["input_schema"],
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            })
+        );
         Ok(())
     }
 
@@ -5021,7 +5203,7 @@ mod tests {
             let offered = deferring_body(&discovery_request(&history, &["fs.read"]));
             assert_prefix_kept(&start, &offered)?;
             assert_eq!(deferred_names(&offered)?, ["fs_read"], "{tool}");
-            assert!(reference_names(&offered)?.is_empty(), "{tool}");
+            assert_eq!(reference_names(&offered)?, ["fs_read"], "{tool}");
         }
         Ok(())
     }
