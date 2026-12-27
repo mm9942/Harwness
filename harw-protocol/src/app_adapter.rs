@@ -3,6 +3,7 @@
 use harw_types::WorkId;
 use serde::{Deserialize, Serialize};
 
+pub mod companion;
 pub mod page;
 
 pub const METHOD: &str = "app_adapter.job.v1";

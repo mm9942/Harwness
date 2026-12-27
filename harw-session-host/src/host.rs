@@ -3233,6 +3233,33 @@ impl HostConnection {
         Ok(member)
     }
 
+    async fn app_call<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&dyn AppJobService, &AppJobVisit) -> Result<T, HostError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
+        let visit = self.app_job_visit().await?;
+        let host = SessionHost { inner: Arc::clone(&self.host) };
+        let bound = visit.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
+            host.with_live_owner_epoch(epoch, || {
+                host.with_current_human(&bound.identity, || {
+                    if !bound.current() {
+                        return Err(HostError::Revoked);
+                    }
+                    call(service.as_ref(), &bound)
+                }).ok_or(HostError::Revoked)?
+            }).ok_or(HostError::Revoked)?
+        }).await.map_err(|_| HostError::Revoked)??;
+        if self.authenticated_membership().await?.as_ref() != Some(visit.member())
+            || !visit.current()
+        {
+            return Err(PortError::Revoked);
+        }
+        Ok(reply)
+    }
+
     /// Capture this negotiated remote owner connection for local review.
     /// No application right is issued by this lookup.
     ///
@@ -8012,33 +8039,18 @@ impl SessionPort for HostConnection {
         })
     }
 
+    fn app_adapter_companion(
+        &self,
+        call: harw_protocol::app_adapter::companion::Call,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::companion::Response> {
+        Box::pin(self.app_call(move |service, visit| service.companion(visit, call)))
+    }
+
     fn app_adapter_job(
         &self,
         request: harw_protocol::app_adapter::Request,
     ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
-        Box::pin(async move {
-            let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
-            let visit = self.app_job_visit().await?;
-            let host = SessionHost { inner: Arc::clone(&self.host) };
-            let bound = visit.clone();
-            let reply = tokio::task::spawn_blocking(move || {
-                let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
-                host.with_live_owner_epoch(epoch, || {
-                    host.with_current_human(&bound.identity, || {
-                        if !bound.current() {
-                            return Err(HostError::Revoked);
-                        }
-                        service.request(&bound, request)
-                    }).ok_or(HostError::Revoked)?
-                }).ok_or(HostError::Revoked)?
-            }).await.map_err(|_| HostError::Revoked)??;
-            if self.authenticated_membership().await?.as_ref() != Some(visit.member())
-                || !visit.current()
-            {
-                return Err(PortError::Revoked);
-            }
-            Ok(reply)
-        })
+        Box::pin(self.app_call(move |service, visit| service.request(visit, request)))
     }
 
     fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
@@ -8944,6 +8956,18 @@ impl AppJobVisit {
 /// Independently authorized application jobs. Implementations must validate
 /// the live application grant at the effect, not just the device membership.
 pub trait AppJobService: Send + Sync {
+    /// Verify attribution independently of membership on this exact visit.
+    ///
+    /// # Errors
+    /// Services without an enrolled companion verifier always reject.
+    fn companion(
+        &self,
+        _visit: &AppJobVisit,
+        _call: harw_protocol::app_adapter::companion::Call,
+    ) -> Result<harw_protocol::app_adapter::companion::Response, HostError> {
+        Err(HostError::Revoked)
+    }
+
     /// One bounded store operation. Do not re-enter the host or wait for a worker.
     ///
     /// # Errors

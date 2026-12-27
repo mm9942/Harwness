@@ -35,6 +35,7 @@ pub(super) struct ApprovedJob {
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Remote(&'a AppJobVisit),
+    Companion(&'a AppJobVisit),
     Dispatch(&'a VerifiedUserMembership),
     Settlement(&'a VerifiedUserMembership),
 }
@@ -43,6 +44,11 @@ pub(super) enum Origin<'a> {
 /// independently of membership. Hold its live grant through this short effect.
 /// Never run a model or wait for a worker while holding that guard.
 pub(super) trait GrantIndex {
+    fn attributed(
+        &self, visit: &AppJobVisit, call: &harw_protocol::app_adapter::companion::Call,
+        effect: impl FnOnce(&ApprovedJob) -> Result<Reply, HostError>,
+    ) -> Result<harw_protocol::app_adapter::companion::Response, HostError>;
+
     fn with_current<T>(
         &self,
         origin: Origin<'_>,
@@ -284,6 +290,22 @@ pub(super) struct Server<I> {
 }
 
 impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {
+    fn companion(
+        &self,
+        visit: &AppJobVisit,
+        call: harw_protocol::app_adapter::companion::Call,
+    ) -> Result<harw_protocol::app_adapter::companion::Response, HostError> {
+        self.index.attributed(visit, &call, |approved| {
+            if visit.member() != &approved.member || !visit.current() {
+                return Err(HostError::Revoked);
+            }
+            approved.check(Timestamp::now())?;
+            let response = approved.handle(&self.store, call.request())?;
+            approved.check(Timestamp::now())?;
+            Ok(response)
+        })
+    }
+
     fn request(
         &self,
         visit: &AppJobVisit,
