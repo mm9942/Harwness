@@ -62,6 +62,7 @@ pub use view::{ModelView, ModelsView, ProviderView, view};
 use draft::{Draft, Prepared};
 use state::State;
 use uses::Sources;
+pub(crate) use uses::with_stable_uses;
 
 /// Plant eine Änderung, ohne etwas zu schreiben.
 ///

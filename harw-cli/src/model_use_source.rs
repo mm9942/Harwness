@@ -1,8 +1,9 @@
 //! Modellverweise der persönlichen UIAs des gebundenen Profils, für „Benutzt
 //! von“ in `harw-ops`.
 //!
-//! Gelesen wird nur: Es entsteht weder ein Verzeichnis noch eine Datei oder
-//! Sperre. Ohne Speicher ist die Liste leer. Ein vorhandener, aber nicht
+//! Die Vorschau liest ohne Sperre. Beim Entfernen hält der Writer die
+//! Policy-Sperre und bei konfigurierten Instanzen die Katalogsperre.
+//! Ohne Speicher ist die Liste leer. Ein vorhandener, aber nicht
 //! vollständig lesbarer Speicher ist ein Fehler, damit nichts entfernt wird.
 //! Verweise ([`harw_config::ModelUse::PersonalUia`]) nennen nur die Instanz-ID.
 //! Die Agentendefinition einer UIA zählt `harw-ops` selbst auf.
@@ -24,6 +25,34 @@ struct PersonalUiaUses {
 }
 
 impl ModelUseSource for PersonalUiaUses {
+    fn with_stable_uses(
+        &self,
+        home: &harw_home::ResolvedHomeContext,
+        action: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        let remote = self.remote.as_ref().map_err(Clone::clone)?;
+        let bound = crate::session_serve_remote::remote_state_dir_for_profile(
+            &home.home,
+            &home.profile_name,
+        )
+        .map_err(|_| UNREADABLE.to_owned())?;
+        if remote != &bound {
+            return Err(UNREADABLE.to_owned());
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        {
+            store::with_stable_uses(remote, action).map_err(|_| UNREADABLE.to_owned())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        {
+            // A build without the catalog reader can only operate when
+            // none of the personal assistant stores exist.
+            read(remote)?;
+            action();
+            Ok(())
+        }
+    }
+
     fn uses(&self) -> Result<Vec<ExternalUse>, String> {
         read(self.remote.as_ref().map_err(Clone::clone)?)
     }
@@ -79,6 +108,46 @@ mod store {
         personal_uia_provision::{STORE, open_private},
         session_serve_remote::personal_uia::load_profile,
     };
+
+    // Provisioning uses the same directory policy lock. The catalog
+    // holds the exact roster records under its shared lock. The recount
+    // below includes the *entire* approved menu, so a chat selecting
+    // another allowed entry cannot introduce an uncounted model.
+    pub(super) fn with_stable_uses(
+        remote_dir: &Path,
+        action: &mut dyn FnMut(),
+    ) -> Result<(), HostError> {
+        let remote = match open_private(remote_dir) {
+            Ok(remote) => remote,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                action();
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let _policy = crate::personal_uia_provision::lock_current_remote(remote_dir, &remote)
+            .map_err(|_| HostError::Revoked)?;
+        let profile = load_profile(&remote)?;
+        if profile.entries().next().is_none() {
+            action();
+            return Ok(());
+        }
+        let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+        let catalog =
+            PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
+        let records = profile
+            .entries()
+            .map(|(key, _)| catalog.read(key)?.ok_or(HostError::Revoked))
+            .collect::<Result<Vec<_>, HostError>>()?;
+        let exact: Vec<_> = records.iter().collect();
+        catalog.with_exact_records(&exact, || {
+            if load_profile(&remote)? != profile {
+                return Err(HostError::Revoked);
+            }
+            action();
+            Ok(())
+        })
+    }
 
     pub(super) fn read(remote_dir: &Path) -> Result<Vec<ExternalUse>, HostError> {
         let remote = match open_private(remote_dir) {
@@ -298,6 +367,26 @@ mod tests {
         let remote = root.path().join("session-host").join("remote");
         assert!(read(&remote).map_err(ctx("missing store"))?.is_empty());
         assert!(!root.path().join("session-host").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_catalog_prevents_the_removal_callback() -> TestResult {
+        let (remote, _) = fixture()?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(remote.path().join("personal-uia/catalog/.catalog.lock"))
+            .map_err(ctx("catalog lock"))?;
+        let mut called = 0;
+        lock.try_lock().map_err(ctx("hold catalog writer"))?;
+        let refusal = super::store::with_stable_uses(remote.path(), &mut || called += 1);
+        assert!(refusal.is_err());
+        assert_eq!(called, 0);
+        drop(lock);
+        super::store::with_stable_uses(remote.path(), &mut || called += 1)
+            .map_err(ctx("stable roster"))?;
+        assert_eq!(called, 1);
         Ok(())
     }
 

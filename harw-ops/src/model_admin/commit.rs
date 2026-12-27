@@ -105,7 +105,32 @@ pub(super) fn apply_with(
         return Ok(output("unchanged", "Unverändert.", &first.plan, &[], &[]));
     }
 
-    let mut writers = lock(&first)?;
+    let writers = lock(&first)?;
+    if matches!(
+        &plan.change,
+        super::ModelChange::Remove { .. }
+            | super::ModelChange::Hide { .. }
+            | super::ModelChange::Scan { prune: true, .. }
+    ) {
+        let home = crate::config_util::bound_home(ctx)?;
+        let _base = ConfigWriter::open_locked(&home.home.join("config.toml"))
+            .map_err(|_| stale())?;
+        return super::with_stable_uses(
+            ctx.service::<super::SharedModelUseSource>(),
+            home,
+            || apply_locked(ctx, plan, commit, &first, writers),
+        );
+    }
+    apply_locked(ctx, plan, commit, &first, writers)
+}
+
+fn apply_locked(
+    ctx: &OpContext,
+    plan: &ChangePlan,
+    commit: &mut Committer<'_>,
+    first: &Prepared,
+    mut writers: BTreeMap<PathBuf, ConfigWriter>,
+) -> Result<OpOutput, OpError> {
     let current = prepare(ctx, &plan.change)?;
     if current.plan.digest != plan.digest
         || !current.plan.blocked_by.is_empty()

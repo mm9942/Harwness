@@ -1585,6 +1585,15 @@ pub(crate) mod admin_fixture {
     struct NoUses;
 
     impl ModelUseSource for NoUses {
+        fn with_stable_uses(
+            &self,
+            _: &harw_home::ResolvedHomeContext,
+            action: &mut dyn FnMut(),
+        ) -> Result<(), String> {
+            action();
+            Ok(())
+        }
+
         fn uses(&self) -> Result<Vec<ExternalUse>, String> {
             Ok(Vec::new())
         }
