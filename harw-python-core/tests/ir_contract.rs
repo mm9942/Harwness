@@ -1096,7 +1096,18 @@ fn rejects_invisible_characters_in_names() {
     // Visible Unicode is fine; it is compared byte for byte.
     assert_eq!(name_error::<ColumnName>("Größe – ☃"), None);
     assert_eq!(name_error::<FileRef>("Übersicht ☃.csv"), None);
-    for ch in ['\0', '\n', '\u{1b}', '\u{200b}', '\u{202e}', '\u{feff}'] {
+    assert_eq!(name_error::<FileRef>("two words.csv"), None);
+    for spaced in [" a.csv", "a.csv ", "in /a.csv", "in/\u{a0}a.csv"] {
+        assert_eq!(
+            name_error::<FileRef>(spaced),
+            malformed(IdKind::File),
+            "{spaced:?}"
+        );
+    }
+    for ch in [
+        '\0', '\n', '\u{1b}', '\u{200b}', '\u{202e}', '\u{feff}', '\u{034f}', '\u{115f}',
+        '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{180b}', '\u{180f}', '\u{3164}', '\u{ffa0}',
+    ] {
         let name = format!("sta{ch}tus");
         assert_eq!(
             name_error::<ColumnName>(&name),

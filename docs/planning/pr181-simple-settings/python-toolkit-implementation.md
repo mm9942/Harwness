@@ -408,6 +408,7 @@ editing. New files of a package are left out unless they are held.
 14. **U, before R's schema version 1 is used:** the output policy (target must be absent, or
     may replace a named version) is not part of `ResolvedBindings` or the plan digest. U
     either binds it next to the digest or R gets a field; a later field changes the digest.
+    **Decided:** it becomes part of the plan digest, so R gets the field. Not written yet.
 
 #### Commands, toolchain and baseline
 

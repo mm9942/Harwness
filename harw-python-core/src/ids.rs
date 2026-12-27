@@ -170,16 +170,37 @@ fn check_media_type(value: &str) -> InvalidIdResult<()> {
     )
 }
 
+/// Whether a name shows every character it contains.
+///
+/// `harw_untrusted_text` leaves marks and fillers alone because they occur in
+/// running text. In a name that a person approves they would make two different
+/// names look the same.
+fn is_visible(value: &str) -> bool {
+    harw_untrusted_text::is_clean(value)
+        && !value.contains(|c: char| {
+            matches!(
+                c,
+                '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'
+                    ..='\u{180f}' | '\u{3164}' | '\u{ffa0}'
+            )
+        })
+}
+
 fn check_column(value: &str) -> InvalidIdResult<()> {
     ensure(
         IdKind::Column,
-        !value.is_empty() && value.len() <= MAX_COLUMN && harw_untrusted_text::is_clean(value),
+        !value.is_empty() && value.len() <= MAX_COLUMN && is_visible(value),
     )
 }
 
 fn check_file(value: &str) -> InvalidIdResult<()> {
     let component = |part: &str| {
-        !part.is_empty() && part != "." && part != ".." && part.len() <= MAX_PATH_COMPONENT
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.len() <= MAX_PATH_COMPONENT
+            // `a.csv ` and `a.csv` look the same in a review.
+            && part.trim() == part
     };
     // `C:x` is a drive-relative path on Windows and has no use here.
     let drive = value.as_bytes().get(1) == Some(&b':');
@@ -188,7 +209,7 @@ fn check_file(value: &str) -> InvalidIdResult<()> {
         value.len() <= MAX_PATH
             && !drive
             && !value.contains('\\')
-            && harw_untrusted_text::is_clean(value)
+            && is_visible(value)
             && value.split('/').all(component),
     )
 }
@@ -287,9 +308,10 @@ string_id!(
     /// A workspace-relative path as the plan *requests* it.
     ///
     /// Components are separated by `/`. Absolute paths, `.`, `..`, empty
-    /// components, backslashes, drive prefixes and invisible characters are
-    /// refused. This says nothing about the real file: links, existence and
-    /// permission are checked by whoever resolves the request.
+    /// components, backslashes, drive prefixes, invisible characters and spaces
+    /// around a component are refused. This says nothing about the real file:
+    /// links, existence and permission are checked by whoever resolves the
+    /// request.
     FileRef,
     "check_file"
 );
