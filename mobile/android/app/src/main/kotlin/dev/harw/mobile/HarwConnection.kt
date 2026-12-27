@@ -5023,7 +5023,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             while (isActive && request == lifecycle && state.value.hasConnection) {
                 refreshSessions()
                 refreshProjects()
-                events.awaitSessions(3_000)
+                // Session events still wake this loop immediately. Avoid issuing full
+                // remote directory reads every three seconds when nothing has changed.
+                events.awaitSessions(15_000)
             }
         }
     }
