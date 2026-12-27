@@ -163,11 +163,12 @@ impl Stage<'_> {
         };
         let result = serde_json::json!({ "receipt": receipt, "envelope": envelope });
         Ok(SealedDelivery {
-            claim, binding: output.binding, window: self.publication_window(now), result,
+            claim, binding: output.binding, window: self.owner_window(now), result,
         })
     }
 
-    fn publication_window(&self, opened: u64) -> std::ops::Range<u64> {
+    // Use the same half-open owner time interval for dispatch and delivery.
+    pub(super) fn owner_window(&self, opened: u64) -> std::ops::Range<u64> {
         let last = self.admission.request.deadline
             .min(self.grant.expires_at)
             .min(self.grant.plan.expires_at);
@@ -298,10 +299,10 @@ mod tests {
         let (a, plan, scope) = crate::review::tests::inputs();
         let mut stage = crate::review::tests::fixture(&a, &plan, &scope, false);
         let start_tick = 1;
-        let window = stage.publication_window(start_tick);
+        let window = stage.owner_window(start_tick);
         assert_eq!(window.end, a.request.deadline);
         stage.grant.expires_at = a.request.deadline - 1;
-        let shorter = stage.publication_window(start_tick);
+        let shorter = stage.owner_window(start_tick);
         assert_eq!(shorter.end, stage.grant.expires_at);
         for (window, sample) in [
             (window.clone(), start_tick - 1),

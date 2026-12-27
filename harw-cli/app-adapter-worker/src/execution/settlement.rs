@@ -27,7 +27,10 @@ impl Attempt {
 
     pub(super) fn finish(self, result: Result<Outcome, Error>) -> Dispatch {
         match (self.entered, self.settled, result) {
-            (false, None, Err(_)) => Dispatch::Refused,
+            // A fresh Bridge reports AckUnknown even when our own guard
+            // refuses reserve before crossing into the owner. Only this
+            // attempt's entry flag can distinguish that local refusal.
+            (false, None, Err(_) | Ok(Outcome::AckUnknown)) => Dispatch::Refused,
             (true, Some((batch, actual, claim, admission)), Ok(Outcome::Committed(receipt))) => {
                 Dispatch::Committed(Box::new(Commit { batch, actual, receipt, claim, admission }))
             }
@@ -137,6 +140,7 @@ mod tests {
     #[test]
     fn the_same_refusal_is_ambiguous_after_entering_reserve() {
         assert!(matches!(Attempt::default().finish(Err(Error::Denied)), Dispatch::Refused));
+        assert!(matches!(Attempt::default().finish(Ok(Outcome::AckUnknown)), Dispatch::Refused));
         let entered = Attempt { entered: true, settled: None };
         assert!(matches!(entered.finish(Err(Error::Denied)), Dispatch::Reconcile));
         let ambiguous = Attempt { entered: true, settled: None };

@@ -240,6 +240,7 @@ pub(crate) mod tests {
 
         struct Owner<'a> {
             approved: &'a Admission,
+            tick: &'a Cell<u64>,
             reserved: &'a Cell<bool>,
             calls: &'a Cell<u8>,
             settlements: u8,
@@ -247,7 +248,7 @@ pub(crate) mod tests {
         impl Authority for Owner<'_> {
             type Caller = ();
             type Grant = ();
-            fn now(&self) -> u64 { 1 }
+            fn now(&self) -> u64 { self.tick.get() }
             fn bind(&mut self, _: &()) -> Call<(Principal, JobRef, Cost)> {
                 let a = self.approved;
                 Ok((a.principal.clone(), a.request.job_ref, a.ceiling))
@@ -281,11 +282,18 @@ pub(crate) mod tests {
         }
 
         let (admission, plan, scope) = inputs();
-        let stage = fixture(&admission, &plan, &scope, false);
-        for (lose_after_reserve, owner_current, change) in [
+        let mut stage = fixture(&admission, &plan, &scope, false);
+        stage.grant.expires_at = 30; // Before the request and plan deadlines.
+        let ordinary = [
             (true, true, 0), (false, false, 0), (false, true, 0),
             (false, true, 1), (false, true, 2), (false, true, 3), (false, true, 4), (false, true, 5), (false, true, 6),
-        ] {
+        ];
+        // Dispatch checks 2 and 4 are the final reserve and invoke guards.
+        // The host lease remains valid even when the owner clock changes.
+        let interrupted = [(2, 30), (4, 30), (4, 0)];
+        let cases = ordinary.into_iter().map(|case| (case, None))
+            .chain(interrupted.into_iter().map(|at| ((false, true, 0), Some(at))));
+        for ((lose_after_reserve, owner_current, change), interrupt) in cases {
             let now = Timestamp::now();
             let mut job = Job::new(
                 WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -308,14 +316,22 @@ pub(crate) mod tests {
             ).map_err(|_| Error::Invalid)?;
             let reserved = Cell::new(false);
             let calls = Cell::new(0);
+            let tick = Cell::new(1);
+            let mut dispatch_checks = 0;
             let mut owner = Owner {
-                approved: stage.admission, reserved: &reserved, calls: &calls, settlements: 0,
+                approved: stage.admission, tick: &tick, reserved: &reserved, calls: &calls, settlements: 0,
             };
             let mut settlement_checks = 0;
             let outcome = stage.execute_managed(&claim, &mut owner, &(), &(), |boundary| {
                 let connected = calls.get() == 0 && !(lose_after_reserve && reserved.get());
                 match boundary {
-                    Boundary::Dispatch if connected => Ok(Timestamp::MAX),
+                    Boundary::Dispatch if connected => {
+                        dispatch_checks += 1;
+                        if let Some((at, value)) = interrupt {
+                            if at == dispatch_checks { tick.set(value); }
+                        }
+                        Ok(Timestamp::MAX)
+                    }
                     Boundary::Settlement if owner_current && calls.get() == 1 => {
                         // Reauthorization after the provider, at settlement,
                         // and once more after the owner has committed.
@@ -328,6 +344,18 @@ pub(crate) mod tests {
                     _ => Err(AppError::Revoked),
                 }
             });
+            if let Some((at, _)) = interrupt {
+                assert_eq!(dispatch_checks, at);
+                assert_eq!(calls.get(), 0);
+                assert_eq!(owner.settlements, 0);
+                assert_eq!(reserved.get(), at == 4);
+                if reserved.get() {
+                    assert!(matches!(outcome, Dispatch::Reconcile));
+                } else {
+                    assert!(matches!(outcome, Dispatch::Refused));
+                }
+                continue;
+            }
             assert_eq!(calls.get(), u8::from(!lose_after_reserve));
             let committed = !lose_after_reserve && owner_current;
             assert_eq!(owner.settlements, u8::from(committed));
