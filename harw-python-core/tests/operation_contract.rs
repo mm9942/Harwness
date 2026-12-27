@@ -13,7 +13,8 @@ use harw_python_core::{
     EffectTemplate, ExecutionBounds, ExportCsv, Filter, GraphBounds, GroupSum, InputSpec,
     InvalidId, LoadCsv, NetworkScope, OperationCatalog, OperationContract, OperationDescriptor,
     OperationId, PlanDigest, PyError, ResolvedBindings, ResolvedEnv, ResolvedFile, ScalarType,
-    StepId, ValueType, decode_draft, freeze, may_overlap, schema_definitions, validate,
+    StepId, TargetState, ValueType, decode_draft, freeze, may_overlap, schema_definitions,
+    validate,
 };
 use serde_json::{Value, json};
 
@@ -176,6 +177,12 @@ fn digest(checked: CheckedDraft) -> TestResult<PlanDigest> {
             .requested_files()
             .iter()
             .map(|name| (name.clone(), file.clone()))
+            .collect(),
+        outputs: checked
+            .draft()
+            .outputs
+            .iter()
+            .map(|output| (output.target.clone(), TargetState::Absent))
             .collect(),
         network: NetworkScope::Denied,
     };

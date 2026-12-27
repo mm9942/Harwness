@@ -232,6 +232,11 @@ named_fields! {
         pub step: StepId,
         /// The requested path. It may not be an input file of the plan.
         pub target: FileRef,
+        /// Whether the draft asks to overwrite a file that already exists under
+        /// `target`. Missing means `false`. It is a request, not a permission;
+        /// [`freeze`](crate::freeze) holds it against the state the host saw.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub replace_existing: bool,
     }
 }
 

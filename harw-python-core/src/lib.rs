@@ -38,6 +38,14 @@
 //! [`ResolvedBindings`], run [`validate()`] and [`freeze`] again and compare with
 //! [`FrozenPlan::ensure_digest`]. A stored digest is never trusted by itself.
 //!
+//! # Output policy
+//! [`PlanOutput::replace_existing`] is what the draft asks for;
+//! [`ResolvedBindings::outputs`] holds the [`TargetState`] of every output path
+//! as the host saw it. Both are part of the digest. [`freeze`] refuses an
+//! existing target that the draft does not ask to replace. The state is a claim
+//! about an earlier moment: the host has to check it again directly before it
+//! publishes the file.
+//!
 //! # Wire contract, schema version 1
 //! All enums are tagged from the outside (`{"step": "table"}`), so exactly one
 //! variant is present. Structs are objects with named fields, never lists.
@@ -65,6 +73,7 @@
 //! (The example is shortened; the steps `summary` and its export are left out.)
 //!
 //! - `inputs`, `args` and `depends_on` may be omitted when empty.
+//! - `replace_existing` of an output may be omitted and then means `false`.
 //! - [`ValueRef`]: `literal`, `file`, `artifact`, `step` or `live`. Live object
 //!   references decode, but schema version 1 has no operation that may take
 //!   one, so [`validate()`] refuses them.
@@ -169,7 +178,7 @@ mod value;
 pub use builder::{Builder, Dataset, Empty, Exported, Grouped, PyPlan};
 pub use digest::{
     AdapterIdentity, EgressTarget, FrozenPlan, MAX_EGRESS_TARGETS, NetworkScope, ResolvedBindings,
-    ResolvedEnv, ResolvedFile, freeze,
+    ResolvedEnv, ResolvedFile, TargetState, freeze,
 };
 pub use expr::{Col, IntoLiteral, Predicate, Sum, col, sum};
 pub use ids::{
@@ -410,6 +419,24 @@ pub enum PyError {
     UnexpectedFile {
         /// The file.
         file: FileRef,
+    },
+    /// The state of an output path was not resolved.
+    #[msg("no state is bound for output `{target}`")]
+    MissingTargetState {
+        /// The output path.
+        target: FileRef,
+    },
+    /// A state is bound for a path the plan does not write.
+    #[msg("a state is bound for `{target}`, which the plan does not write")]
+    UnexpectedTargetState {
+        /// The path.
+        target: FileRef,
+    },
+    /// An output path exists and the draft does not ask to replace it.
+    #[msg("the output `{target}` exists and the plan does not ask to replace it")]
+    ReplaceNotRequested {
+        /// The output path.
+        target: FileRef,
     },
     /// Egress is bound without a target.
     #[msg("a network scope with egress needs at least one target")]

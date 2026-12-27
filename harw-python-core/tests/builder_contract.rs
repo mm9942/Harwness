@@ -12,10 +12,10 @@ use std::str::FromStr;
 use harw_digest::ContentDigest;
 use harw_python_core::{
     AdapterIdentity, ArgValue, Builder, Catalog, CheckedDraft, Dataset, EffectKind,
-    ExecutionBounds, ExportCsv, Exported, Expr, Filter, FiniteF64, GraphBounds, GroupSum, IdKind,
-    IntoLiteral, InvalidId, Literal, LoadCsv, NetworkScope, PlanDigest, Predicate, PyError, PyPlan,
-    PyPlanDraft, ResolvedBindings, ResolvedEnv, ResolvedFile, ResourceBounds, ValueRef, col,
-    decode_draft, freeze, sum, validate,
+    ExecutionBounds, ExportCsv, Exported, Expr, FileRef, Filter, FiniteF64, GraphBounds, GroupSum,
+    IdKind, IntoLiteral, InvalidId, Literal, LoadCsv, NetworkScope, PlanDigest, Predicate, PyError,
+    PyPlan, PyPlanDraft, ResolvedBindings, ResolvedEnv, ResolvedFile, ResourceBounds, TargetState,
+    ValueRef, col, decode_draft, freeze, sum, validate,
 };
 use serde_json::{Value, json};
 
@@ -121,6 +121,12 @@ fn digest(checked: CheckedDraft) -> TestResult<PlanDigest> {
         worker: ContentDigest::of(b"worker"),
         adapters,
         files: files.map(|name| (name.clone(), file.clone())).collect(),
+        outputs: checked
+            .draft()
+            .outputs
+            .iter()
+            .map(|output| (output.target.clone(), TargetState::Absent))
+            .collect(),
         network: NetworkScope::Denied,
     };
     Ok(freeze(checked, bindings)?.digest())
@@ -284,6 +290,28 @@ fn a_builder_plan_passes_the_first_party_catalog() -> TestResult {
             operation: id("dataset.filter@1")?,
         })
     );
+    Ok(())
+}
+
+#[test]
+fn only_the_replacing_export_asks_to_replace() -> TestResult {
+    let plan = |replace: bool| -> TestResult<PyPlanDraft> {
+        let data = orders()?;
+        let target: FileRef = id("summary.csv")?;
+        let exported = if replace {
+            data.export_csv_replacing(target)
+        } else {
+            data.export_csv(target)
+        };
+        Ok(exported.build()?)
+    };
+    let (keeping, replacing) = (plan(false)?, plan(true)?);
+    assert!(!keeping.outputs[0].replace_existing);
+    assert!(replacing.outputs[0].replace_existing);
+    // Nothing else differs.
+    let mut expected = keeping;
+    expected.outputs[0].replace_existing = true;
+    assert_eq!(replacing, expected);
     Ok(())
 }
 

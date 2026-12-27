@@ -51,6 +51,11 @@ named_fields! {
         /// The content of every requested file.
         #[serde(deserialize_with = "unique_map")]
         pub files: BTreeMap<FileRef, ResolvedFile>,
+        /// The state of every output path as the host saw it before approval.
+        /// Required: a host that does not know must not look like
+        /// [`TargetState::Absent`].
+        #[serde(deserialize_with = "unique_map")]
+        pub outputs: BTreeMap<FileRef, TargetState>,
         /// The network scope.
         pub network: NetworkScope,
     }
@@ -86,6 +91,54 @@ named_fields! {
         pub digest: ContentDigest,
         /// Size of the content.
         pub size_bytes: u64,
+    }
+}
+
+/// What the host saw under an output path before approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetState {
+    /// Nothing is there.
+    Absent,
+    /// A file with this content is there.
+    Existing(ResolvedFile),
+}
+
+/// One spelling per value: the derived decoder would also take
+/// `{"absent": null}`.
+impl<'de> Deserialize<'de> for TargetState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Object {
+            Existing(ResolvedFile),
+        }
+
+        struct State;
+
+        impl<'de> Visitor<'de> for State {
+            type Value = TargetState;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`absent` or an object with `existing`")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "absent" {
+                    Ok(TargetState::Absent)
+                } else {
+                    Err(E::unknown_variant(value, &["absent", "existing"]))
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
+                let Object::Existing(file) =
+                    Object::deserialize(MapAccessDeserializer::new(access))?;
+                Ok(TargetState::Existing(file))
+            }
+        }
+
+        deserializer.deserialize_any(State)
     }
 }
 
@@ -195,8 +248,15 @@ impl FrozenPlan {
 /// Binds a checked draft to resolved identities and computes the digest.
 ///
 /// The bindings must fit exactly: the requested environment, one adapter per
-/// used operation, content for every requested file, and nothing else. Egress
-/// needs at least one target and an operation that declares network use.
+/// used operation, content for every requested file, the state of every output
+/// path, and nothing else. An output whose target exists needs
+/// [`PlanOutput::replace_existing`]; an absent target is accepted either way.
+///
+/// The bound target state is a claim about an earlier moment. The host has to
+/// check the state again directly before it publishes the file, and must not
+/// publish if it differs.
+///
+/// Egress needs at least one target and an operation that declares network use.
 /// Denied network is always accepted, because it only takes away.
 ///
 /// # Errors
@@ -229,6 +289,35 @@ pub fn freeze(checked: CheckedDraft, bindings: ResolvedBindings) -> Result<Froze
     }
     if let Some(file) = bindings.files.keys().find(|file| !files.contains(*file)) {
         return Err(PyError::UnexpectedFile { file: file.clone() });
+    }
+    if let Some(output) = draft
+        .outputs
+        .iter()
+        .find(|output| !bindings.outputs.contains_key(&output.target))
+    {
+        return Err(PyError::MissingTargetState {
+            target: output.target.clone(),
+        });
+    }
+    if let Some(target) = bindings
+        .outputs
+        .keys()
+        .find(|target| !draft.outputs.iter().any(|o| o.target == **target))
+    {
+        return Err(PyError::UnexpectedTargetState {
+            target: target.clone(),
+        });
+    }
+    if let Some(output) = draft.outputs.iter().find(|output| {
+        !output.replace_existing
+            && matches!(
+                bindings.outputs.get(&output.target),
+                Some(TargetState::Existing(_))
+            )
+    }) {
+        return Err(PyError::ReplaceNotRequested {
+            target: output.target.clone(),
+        });
     }
     if let NetworkScope::Egress(targets) = &bindings.network {
         if targets.is_empty() {
@@ -327,9 +416,15 @@ impl Encoder {
         self.list(nodes.into_iter(), Self::node);
         let mut outputs: Vec<_> = outputs.iter().collect();
         outputs.sort_by(|a, b| a.target.cmp(&b.target));
-        self.list(outputs.into_iter(), |out, PlanOutput { step, target }| {
+        self.list(outputs.into_iter(), |out, output| {
+            let PlanOutput {
+                step,
+                target,
+                replace_existing,
+            } = output;
             out.text(step.as_str());
             out.text(target.as_str());
+            out.flag(*replace_existing);
         });
         self.resources(requested_bounds);
     }
@@ -558,6 +653,7 @@ impl Encoder {
             worker,
             adapters,
             files,
+            outputs,
             network,
         } = bindings;
         self.text(revision.as_str());
@@ -579,6 +675,17 @@ impl Encoder {
                 out.number(*size_bytes);
             },
         );
+        self.list(outputs.iter(), |out, (target, state)| {
+            out.text(target.as_str());
+            match state {
+                TargetState::Absent => out.tag(1),
+                TargetState::Existing(ResolvedFile { digest, size_bytes }) => {
+                    out.tag(2);
+                    out.digest(digest);
+                    out.number(*size_bytes);
+                }
+            }
+        });
         match network {
             NetworkScope::Denied => self.tag(1),
             NetworkScope::Egress(targets) => {

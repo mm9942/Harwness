@@ -16,8 +16,8 @@ use harw_python_core::{
     IdKind, InputSpec, InvalidId, Literal, LiveObjectId, MAX_EGRESS_TARGETS, MAX_EXPRESSION_DEPTH,
     MAX_FLOAT_TEXT, MediaType, NetworkScope, OperationCatalog, OperationContract, OperationId,
     OperationName, PlanArg, PlanId, PlanOutput, PyError, PyNode, PyPlanDraft, ResolvedBindings,
-    ResolvedEnv, ResolvedFile, ResourceBounds, ScalarType, SchemaVersion, StepId, ValueRef,
-    ValueType, assemble_catalog, decode_draft, freeze, validate,
+    ResolvedEnv, ResolvedFile, ResourceBounds, ScalarType, SchemaVersion, StepId, TargetState,
+    ValueRef, ValueType, assemble_catalog, decode_draft, freeze, validate,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,9 @@ const EXPORT: &str = "dataset.export_csv@1";
 const PROBE: &str = "dataset.probe@1";
 
 /// Digest of the baseline. If it changes, stored plans and reviews no longer
-/// match: that needs a new schema version, not a new literal.
-const GOLDEN_DIGEST: &str = "84bdcf80f0a1babb7ba5beed07db2a9fd6e231a1740629c2474327752d0af1d0";
+/// match: that needs a new schema version, not a new literal. The output policy
+/// was added to version 1 before any host used it.
+const GOLDEN_DIGEST: &str = "63125b0891e9d5e33916126cacb20bdd38fb257acab12f01437f3a3864817590";
 
 /// The baseline as a model would send it.
 const CSV_PLAN: &str = r#"{
@@ -113,6 +114,7 @@ fn output(step: &str, target: &str) -> TestResult<PlanOutput> {
     Ok(PlanOutput {
         step: id(step)?,
         target: id(target)?,
+        replace_existing: false,
     })
 }
 
@@ -314,6 +316,7 @@ impl Fixture {
                         size_bytes: 6,
                     },
                 )]),
+                outputs: BTreeMap::from([(id("summary.csv")?, TargetState::Absent)]),
                 network: NetworkScope::Denied,
             },
             draft,
@@ -366,7 +369,27 @@ impl Fixture {
     fn add_export(&mut self, step: &str, data: &str, target: &str) -> TestResult {
         let export = node(step, EXPORT, [("data", step_ref(data)?)], [])?;
         self.draft.nodes.push(export);
+        self.add_output(step, target)
+    }
+
+    /// Requests the artifact of `step` under `target`, which does not exist.
+    fn add_output(&mut self, step: &str, target: &str) -> TestResult {
         self.draft.outputs.push(output(step, target)?);
+        self.bindings
+            .outputs
+            .insert(id(target)?, TargetState::Absent);
+        Ok(())
+    }
+
+    /// Moves the first output, and its bound state, to `target`.
+    fn retarget(&mut self, target: &str) -> TestResult {
+        let first = self.draft.outputs.first_mut();
+        let first = first.ok_or_else(missing("output"))?;
+        let old = std::mem::replace(&mut first.target, id(target)?);
+        let state = self.bindings.outputs.remove(&old);
+        self.bindings
+            .outputs
+            .insert(id(target)?, state.ok_or_else(missing("state"))?);
         Ok(())
     }
 
@@ -630,6 +653,11 @@ fn rejects_repeated_and_unknown_json_keys_in_bindings() -> TestResult {
             "repeated key",
         ),
         (
+            r#"{"summary.csv":"#,
+            r#"{"summary.csv":"absent","summary.csv":"#.to_owned(),
+            "repeated key",
+        ),
+        (
             egress,
             format!(r#"{egress},{{"host":"data.example","port":443}}"#),
             "repeated entry",
@@ -711,19 +739,22 @@ const BOUNDS_FIELDS: [&str; 6] = [
     "max_parallel_steps",
 ];
 const ARTIFACT_FIELDS: [&str; 5] = ["id", "version", "digest", "media_type", "size_bytes"];
-const BINDINGS_FIELDS: [&str; 5] = ["env", "worker", "adapters", "files", "network"];
+const OUTPUT_FIELDS: [&str; 3] = ["step", "target", "replace_existing"];
+const BINDINGS_FIELDS: [&str; 6] = ["env", "worker", "adapters", "files", "outputs", "network"];
 
 #[test]
 fn plan_structs_decode_from_named_fields_only() -> TestResult {
     let mut fixture = Fixture::new()?;
     fixture.set_input("table", "source", ValueRef::Artifact(stored_artifact()?))?;
     fixture.node("paid")?.depends_on.insert(id("table")?);
+    // Written only when set.
+    fixture.draft.outputs[0].replace_existing = true;
     let accepted = places_that_take_a_list(
         &fixture.draft,
         &[
             ("", &DRAFT_FIELDS),
             ("/nodes/1", &NODE_FIELDS),
-            ("/outputs/0", &["step", "target"]),
+            ("/outputs/0", &OUTPUT_FIELDS),
             ("/requested_bounds", &BOUNDS_FIELDS),
             ("/nodes/0/inputs/source/artifact", &ARTIFACT_FIELDS),
             ("/nodes/1/args/predicate/expr/eq", &["left", "right"]),
@@ -774,6 +805,7 @@ fn a_direct_deserialize_call_takes_named_fields_only() -> TestResult {
     let mut fixture = Fixture::new()?;
     fixture.node("paid")?.depends_on.insert(id("table")?);
     let node = fixture.node("paid")?.clone();
+    fixture.draft.outputs[0].replace_existing = true;
     let (draft, bindings) = (&fixture.draft, &fixture.bindings);
     let file = bindings.files.values().next();
     let file = file.ok_or_else(missing("file"))?;
@@ -790,11 +822,7 @@ fn a_direct_deserialize_call_takes_named_fields_only() -> TestResult {
         ),
         (
             "PlanOutput",
-            refuses_a_list(
-                &draft.outputs[0],
-                &["step", "target"],
-                PlanOutput::deserialize,
-            )?,
+            refuses_a_list(&draft.outputs[0], &OUTPUT_FIELDS, PlanOutput::deserialize)?,
         ),
         (
             "ResourceBounds",
@@ -1978,7 +2006,7 @@ fn output_paths_that_differ_only_in_case_collide() -> TestResult {
 /// The refusal of a plan with these two output paths.
 fn two_outputs(first: &str, second: &str) -> TestResult<Option<PyError>> {
     refusal(|f| {
-        f.draft.outputs[0].target = id(first)?;
+        f.retarget(first)?;
         f.add_export("copy", "paid", second)
     })
 }
@@ -2332,6 +2360,119 @@ fn adapters_are_found_by_name_and_version() -> TestResult {
 // --------------------------------------------------------------- bindings
 
 #[test]
+fn a_missing_replace_existing_means_false() -> TestResult {
+    let draft = decode(CSV_PLAN.as_bytes())?;
+    assert!(!draft.outputs[0].replace_existing);
+    for replace in [false, true] {
+        let to = format!(r#""target": "summary.csv", "replace_existing": {replace}"#);
+        let draft = decode(edited(r#""target": "summary.csv""#, &to).as_bytes())?;
+        assert_eq!(draft.outputs[0].replace_existing, replace);
+        assert_eq!(decode(&serde_json::to_vec(&draft)?)?, draft);
+    }
+    assert_decode_error(
+        edited(
+            r#""target": "summary.csv""#,
+            r#""target": "summary.csv", "replace_existing": true, "replace_existing": true"#,
+        )
+        .as_bytes(),
+        "duplicate field `replace_existing`",
+    );
+    Ok(())
+}
+
+#[test]
+fn freeze_rejects_an_unresolved_or_unexpected_target_state() -> TestResult {
+    assert_eq!(
+        refusal(|f| {
+            f.bindings.outputs.clear();
+            Ok(())
+        })?,
+        Some(PyError::MissingTargetState {
+            target: id("summary.csv")?,
+        })
+    );
+    assert_eq!(
+        refusal(|f| {
+            f.bindings
+                .outputs
+                .insert(id("other.csv")?, TargetState::Absent);
+            Ok(())
+        })?,
+        Some(PyError::UnexpectedTargetState {
+            target: id("other.csv")?,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn freeze_replaces_an_existing_file_only_when_asked() -> TestResult {
+    let existing = || {
+        TargetState::Existing(ResolvedFile {
+            digest: ContentDigest::of(b"old"),
+            size_bytes: 3,
+        })
+    };
+    assert_eq!(
+        refusal(|f| {
+            f.bindings.outputs.insert(id("summary.csv")?, existing());
+            Ok(())
+        })?,
+        Some(PyError::ReplaceNotRequested {
+            target: id("summary.csv")?,
+        })
+    );
+    // Permission for one output does not cover another.
+    assert_eq!(
+        refusal(|f| {
+            f.draft.outputs[0].replace_existing = true;
+            f.add_export("copy", "paid", "copy.csv")?;
+            f.bindings.outputs.insert(id("copy.csv")?, existing());
+            Ok(())
+        })?,
+        Some(PyError::ReplaceNotRequested {
+            target: id("copy.csv")?,
+        })
+    );
+    for state in [TargetState::Absent, existing()] {
+        assert_eq!(
+            refusal(|f| {
+                f.draft.outputs[0].replace_existing = true;
+                f.bindings.outputs.insert(id("summary.csv")?, state);
+                Ok(())
+            })?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_target_state_has_one_spelling() -> TestResult {
+    let file = format!(
+        r#"{{"digest":"{}","size_bytes":3}}"#,
+        ContentDigest::of(b"old")
+    );
+    for json in [
+        r#""absent""#.to_owned(),
+        format!(r#"{{"existing":{file}}}"#),
+    ] {
+        let state: TargetState = serde_json::from_str(&json)?;
+        assert_eq!(serde_json::to_string(&state)?, json);
+    }
+    for json in [r#"{"absent":null}"#, r#""existing""#, "{}", "null"] {
+        assert!(serde_json::from_str::<TargetState>(json).is_err(), "{json}");
+    }
+    // A host that does not say is not a host that saw nothing.
+    let mut bindings = serde_json::to_value(Fixture::new()?.bindings)?;
+    let object = bindings.as_object_mut().ok_or_else(missing("object"))?;
+    object.remove("outputs").ok_or_else(missing("outputs"))?;
+    let decoded = serde_json::from_slice::<ResolvedBindings>(&serde_json::to_vec(&bindings)?);
+    assert!(matches!(&decoded, Err(e) if e.to_string().contains("missing field `outputs`")));
+    Ok(())
+}
+
+#[test]
 fn freeze_rejects_every_binding_that_does_not_fit() -> TestResult {
     assert_eq!(
         refusal(|f| {
@@ -2448,6 +2589,7 @@ fn reordering_lists_and_map_keys_keeps_the_digest() -> TestResult {
     let mut fixture = Fixture::new()?;
     fixture.set_arg("totals", "by", columns(&["customer", "region"])?)?;
     fixture.add_export("copy", "paid", "copy.csv")?;
+    fixture.draft.outputs[0].replace_existing = true;
     let digest = fixture.freeze()?.digest();
     fixture.draft.nodes.reverse();
     assert_eq!(fixture.freeze()?.digest(), digest);
@@ -2541,10 +2683,11 @@ fn draft_changes(digests: &mut Digests) -> TestResult {
         ];
         Ok(())
     })?;
-    digests.add("output.target", |f| {
-        f.draft.outputs[0].target = id("result.csv")?;
+    digests.add("output.replace_existing", |f| {
+        f.draft.outputs[0].replace_existing = true;
         Ok(())
     })?;
+    digests.add("output.target", |f| f.retarget("result.csv"))?;
     for (what, raise) in RESOURCES {
         digests.add(what, |f| {
             raise(&mut f.draft.requested_bounds);
@@ -2736,7 +2879,7 @@ fn contract_changes(digests: &mut Digests) -> TestResult {
             contract.effects.push(EffectKind::WriteArtifact);
             if artifact {
                 contract.output = ValueType::Artifact;
-                f.draft.outputs.push(output("probe", "probe.bin")?);
+                f.add_output("probe", "probe.bin")?;
             }
             Ok(())
         })?;
@@ -2805,6 +2948,37 @@ fn binding_changes(digests: &mut Digests) -> TestResult {
         f.bindings.files.insert(id("in/orders.csv")?, content);
         f.set_input("table", "source", ValueRef::File(id("in/orders.csv")?))
     })?;
+    // Each against the same draft, which asks to replace: `Absent` first.
+    let old = ResolvedFile {
+        digest: ContentDigest::of(b"old"),
+        size_bytes: 3,
+    };
+    for (what, state) in [
+        ("target absent", TargetState::Absent),
+        ("target existing", TargetState::Existing(old.clone())),
+        (
+            "target content digest",
+            TargetState::Existing(ResolvedFile {
+                digest: other,
+                ..old.clone()
+            }),
+        ),
+        (
+            "target size",
+            TargetState::Existing(ResolvedFile {
+                size_bytes: 4,
+                ..old.clone()
+            }),
+        ),
+    ] {
+        digests.add(what, |f| {
+            // A second export, or `Absent` would repeat `output.replace_existing`.
+            f.draft.outputs[0].replace_existing = true;
+            f.add_export("kept", "paid", "kept.csv")?;
+            f.bindings.outputs.insert(id("summary.csv")?, state);
+            Ok(())
+        })?;
+    }
     // `contract effect Network` above is the same plan with denied network.
     for targets in [
         vec![target("a.example", 443)?],

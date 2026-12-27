@@ -123,11 +123,26 @@ impl Builder<Dataset> {
         })
     }
 
-    /// Exports the dataset as CSV and requests it as output under `target`.
+    /// Exports the dataset as CSV and requests it as output under `target`,
+    /// which must not exist yet.
     pub fn export_csv(self, target: FileRef) -> Builder<Exported> {
+        self.export(target, false)
+    }
+
+    /// Like [`export_csv`](Self::export_csv), but the plan asks to overwrite a
+    /// file that already exists under `target`.
+    pub fn export_csv_replacing(self, target: FileRef) -> Builder<Exported> {
+        self.export(target, true)
+    }
+
+    fn export(self, target: FileRef, replace_existing: bool) -> Builder<Exported> {
         self.then(|draft, state| {
             let step = push(draft, "export_csv", |id| ExportCsv::node(id, state.last))?;
-            draft.outputs.push(PlanOutput { step, target });
+            draft.outputs.push(PlanOutput {
+                step,
+                target,
+                replace_existing,
+            });
             Ok(Exported(()))
         })
     }
