@@ -1089,7 +1089,7 @@ pub const HINT_TABLE: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "models",
-        usage: "/models [show|set <role> <target>|reset <role>|pick <role>|worker [<role|all> <uia|target>]]",
+        usage: "/models [show|set <role> <target>|reset <role>|pick <role>|worker [<role|all> <uia|target>]|add <provider>/<id>|remove <provider>/<id>|manage [<change>]]",
         usage_key: None,
         hints: MODELS,
     },
@@ -2333,6 +2333,36 @@ mod tests {
         }
         assert!(!is_profile_uia_pair(&"p".repeat(257), "m"));
         assert!(!is_profile_uia_pair("p", &"m".repeat(257)));
+    }
+
+    #[test]
+    fn model_list_changes_are_named_locally_and_stay_disabled_from_remote() -> TestResult {
+        let usage = help_for("models")
+            .ok_or(TestError::Missing("/models help"))?
+            .usage;
+        for part in [
+            "|add <provider>/<id>|",
+            "|remove <provider>/<id>|",
+            "|manage [<change>]]",
+        ] {
+            assert!(usage.contains(part), "{part}");
+        }
+        let all = adapters();
+        for line in [
+            "/models add p/m",
+            "/models remove p/m",
+            "/models manage remove p/m",
+            "/models manage favorite p/m",
+        ] {
+            assert_eq!(
+                resolve_remote(&all, line, &FULL).err(),
+                Some(RemoteRefusal::SliceDisabled {
+                    slice: RemoteSlice::Global
+                }),
+                "{line}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

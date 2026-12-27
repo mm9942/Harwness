@@ -1590,6 +1590,10 @@ mod tests {
                 reasoning: true,
                 input_types: vec!["text".to_owned()],
                 lifecycle: "active".to_owned(),
+                hidden: None,
+                new: None,
+                favorite: None,
+                used_by: None,
             }],
             roles: vec![CatalogRole {
                 role: "uia".to_owned(),
