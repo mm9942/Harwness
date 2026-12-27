@@ -1,0 +1,15 @@
+<resources>
+    <string name="dod_chat_title">Assistant DoD</string>
+    <string name="dod_chat_ask">Demander à l’assistant DoD</string>
+    <string name="dod_chat_ask_question">Suggérer une réponse</string>
+    <string name="dod_chat_choose">Choisir un modèle</string>
+    <string name="dod_chat_end">Fermer et effacer la discussion</string>
+    <string name="dod_chat_description">Je peux expliquer les questions en attente et suggérer une réponse. Vous la choisissez et la confirmez. Fermer efface cette discussion du téléphone.</string>
+    <string name="dod_chat_suggest_response">Que recommandez-vous et pourquoi ?</string>
+    <string name="dod_chat_suggest_delayed">Que peut-il manquer et que vérifier ?</string>
+    <string name="dod_chat_suggest_inbox">Comment traiter les questions en attente ?</string>
+    <string name="dod_chat_hint">Question sur DoD</string>
+    <string name="dod_chat_external">Utiliser ce fournisseur pour cette discussion ?</string>
+    <string name="dod_chat_external_detail">Le fournisseur reçoit vos messages, l’historique, ces indications et les options de réponse. Harw n’ajoute ni rapports bruts ni identifiants. Évitez les détails privés dans vos questions.</string>
+    <string name="dod_inbox_clear_search">Effacer la recherche</string>
+</resources>

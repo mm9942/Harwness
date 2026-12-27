@@ -43,6 +43,7 @@ use crate::{
     SessionCursor, SessionSnapshot, SubmitOutcome, SubmitReceipt,
 };
 
+pub(crate) mod app_owner_visit;
 pub(crate) mod archive;
 pub(crate) mod auto_title;
 pub(crate) mod chat_files;
@@ -194,6 +195,8 @@ impl MobileCore {
 
 #[derive(Default)]
 struct Shared {
+    #[cfg(feature = "paired-app-owner")]
+    app_owner_pin: Mutex<Weak<app_owner_visit::MobileAppOwnerVisit>>,
     state: Mutex<CoreState>,
     diagnostics: DiagnosticLog,
     dialer: Dialer,

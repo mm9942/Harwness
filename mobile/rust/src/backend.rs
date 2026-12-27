@@ -24,6 +24,8 @@ pub(crate) struct Backend {
     managed_rollover: bool,
     #[cfg(feature = "local-host")]
     pub(crate) hybrid_model: Option<Arc<crate::local::SwitchingModel>>,
+    #[cfg(feature = "local-host")]
+    pub(crate) local_home: Option<crate::home::AppHome>,
     _guard: Option<Box<dyn Any + Send + Sync>>,
 }
 
@@ -40,6 +42,8 @@ impl Backend {
             managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: None,
         }
     }
@@ -56,6 +60,8 @@ impl Backend {
             managed_rollover: true,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: None,
         }
     }
@@ -76,12 +82,21 @@ impl Backend {
             managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
+            #[cfg(feature = "local-host")]
+            local_home: None,
             _guard: Some(guard),
         }
     }
 
     pub(crate) fn port(&self) -> &dyn SessionPort {
         self.port.as_ref()
+    }
+
+    // Crate-private. The application owner also checks the active Link by
+    // pointer, profile/policy epochs, installation and authenticated server.
+    #[cfg(feature = "paired-app-owner")]
+    pub(crate) fn app_owner_port(&self) -> Option<Arc<RemotePort>> {
+        self.remote.as_ref().filter(|port| port.uses_isolated_domains()).cloned()
     }
 
     /// Only authenticated Onion visits opt into separate application ports.

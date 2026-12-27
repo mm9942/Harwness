@@ -43,6 +43,11 @@
 //!   agent the user chose replaces the default definition, not the rights.
 //! - A chat names itself after its first completed turn when the factory knows
 //!   the host's records ([`GatewayCoreFactory::with_title_records`]).
+//! - Commands of hosted sessions run only through the process-wide command
+//!   port. This module does not install it: that belongs to the process entry,
+//!   once, before the first ingress starts (`crate::chat::install_command_port`,
+//!   trusted `[jobs]` options). Without a port every command is refused. The
+//!   port grants nothing: tier, sandbox and approval decide as before.
 //! - The driver runs synchronous factory assembly on a blocking worker and
 //!   rechecks execution admission after hydrating the durable transcript.
 //! - The node transport listener is composed in `session_serve_remote`.
@@ -1208,5 +1213,284 @@ mod tests {
         drop((first, second));
         ingress.shutdown().await;
         Ok(())
+    }
+
+    /// `shell.exec` of a hosted session over a real socket: approval, command
+    /// port and sandbox. Linux only, like the Bubblewrap backends.
+    #[cfg(target_os = "linux")]
+    mod hosted_commands {
+        use super::*;
+        use std::time::Duration;
+
+        use harw_command::{
+            CommandRequest, CommandSandbox, JobCommandPort, ResourceRequest, SandboxProfileName,
+            SandboxRequirement, WorkspaceSandbox,
+        };
+        use harw_config::harness_config::JobsToml;
+        use harw_core::model::StopReason;
+        use harw_core::{ModelFuture, ModelRequest, ModelResponse};
+        use harw_protocol::session_wire::{
+            ApprovalRespondParams, AttachParams, CreateParams, RespondResult, SubmitParams,
+            SubmitResult,
+        };
+        use harw_protocol::{
+            FrameSource, SessionEvent, SessionFrame, ToolCallResult, TurnEvent, TurnItem,
+        };
+        use harw_tools::{ToolCall, ToolName};
+        use harw_types::ReviewDecision;
+
+        /// Asks once for `command`, then ends the turn.
+        struct RunCommand {
+            command: String,
+        }
+
+        impl ModelProvider for RunCommand {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                let asked = request
+                    .history
+                    .items()
+                    .iter()
+                    .any(|item| matches!(item, TurnItem::ToolCall(_)));
+                let response = if asked {
+                    ModelResponse::text("done")
+                } else {
+                    ModelResponse {
+                        tool_calls: vec![ToolCall {
+                            id: Default::default(),
+                            name: ToolName::new("shell.exec"),
+                            arguments: serde_json::json!({"command": self.command}),
+                        }],
+                        stop: StopReason::ToolUse,
+                        ..Default::default()
+                    }
+                };
+                Box::pin(async move { Ok(response) })
+            }
+        }
+
+        /// What one hosted turn left behind.
+        struct Hosted {
+            results: Vec<ToolCallResult>,
+            /// Content of `ran.txt`; `None` = the command never ran.
+            ran: Option<String>,
+            approvals: usize,
+        }
+
+        /// The gateway's installer, with a home that outlives the test: the
+        /// port is global in this test binary.
+        fn install_test_port() -> TestResult {
+            let home = std::env::temp_dir()
+                .join(format!("harw-cli-hosted-commands-{}", std::process::id()));
+            std::fs::create_dir_all(&home)?;
+            let jobs = JobsToml::default();
+            crate::chat::install_command_port(&home, &jobs);
+            assert!(harw_command::installed().is_some());
+            // The first installer wins, and another test may have installed a
+            // port whose store went away with its temporary home.
+            let port = JobCommandPort::host_with(
+                &harw_runtime::job_wiring::command_jobs_dir(&home),
+                &harw_runtime::job_wiring::host_port_options(&jobs),
+            )?;
+            harw_command::replace(Arc::new(port));
+            Ok(())
+        }
+
+        /// Whether this machine runs a sandboxed command at all, asked of the
+        /// port directly: a broken session path must not count as a skip.
+        async fn sandbox_available() -> TestResult<bool> {
+            let port = harw_command::installed().ok_or("no command port")?;
+            if !port
+                .workspace_backend(SandboxProfileName::NoNetwork)
+                .is_some_and(harw_command::BackendKind::uses_bwrap)
+            {
+                eprintln!("skipped: no Bubblewrap backend on this machine");
+                return Ok(false);
+            }
+            let temp = tempfile::tempdir()?;
+            let dir = std::fs::canonicalize(temp.path())?;
+            let mut request = CommandRequest::new("/bin/true", &dir, Duration::from_secs(20));
+            request.sandbox = CommandSandbox::Workspace(Box::new(WorkspaceSandbox::new(
+                &dir,
+                SandboxProfileName::NoNetwork,
+                SandboxRequirement::BestEffort,
+            )));
+            // The process limits of `shell.exec`: uid 0 without a job cgroup
+            // cannot enforce them, and the runtime then refuses the command.
+            request.limits = ResourceRequest {
+                process_count_max: Some(4096),
+                pids_max: Some(4096),
+                require_rlimits: true,
+                ..Default::default()
+            };
+            let outcome = port
+                .run(request, harw_types::cancel::CancelToken::new())
+                .await;
+            if !outcome.is_success() {
+                eprintln!("skipped: the sandbox does not run here: {:?}", outcome.end);
+            }
+            Ok(outcome.is_success())
+        }
+
+        /// Reads one turn to its end and approves whatever it asks for.
+        async fn approve_turn(
+            port: &RemotePort,
+            frames: &mut dyn FrameSource,
+        ) -> TestResult<(Vec<ToolCallResult>, usize)> {
+            let mut results = Vec::new();
+            let mut approvals = 0;
+            while let Some(frame) = frames.next().await? {
+                match frame.frame {
+                    SessionFrame::ApprovalRequested(request) => {
+                        approvals += 1;
+                        let answer = port
+                            .respond(ApprovalRespondParams {
+                                request_id: request.id,
+                                decision: ReviewDecision::Approved,
+                                reason: None,
+                            })
+                            .await?;
+                        assert_eq!(answer, RespondResult::Resolved);
+                    }
+                    SessionFrame::Turn(TurnEvent::ToolCallCompleted { result, .. }) => {
+                        results.push(result);
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                        return Ok((results, approvals));
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnFailed { reason, .. })
+                    | SessionFrame::Session(SessionEvent::SessionError {
+                        message: reason, ..
+                    })
+                    | SessionFrame::Session(SessionEvent::SessionFailed { reason, .. }) => {
+                        return Err(reason.into());
+                    }
+                    _ => {}
+                }
+            }
+            Err("the stream ended before the turn".into())
+        }
+
+        /// Hosts one session for a connection of `tier` whose model asks for
+        /// one command.
+        async fn hosted_command(tier: PermissionTier) -> TestResult<Hosted> {
+            let temp = tempfile::tempdir()?;
+            let root = std::fs::canonicalize(temp.path())?;
+            let (home, project) = (root.join("home"), root.join("project"));
+            std::fs::create_dir(&home)?;
+            std::fs::create_dir(&project)?;
+            write_fixture_uia(&home)?;
+            // Next to the workspace, so the sandbox must not show it.
+            let outside = root.join("outside.txt");
+            std::fs::write(&outside, "outside")?;
+            let model = RunCommand {
+                command: format!(
+                    "printf x >> ran.txt; if test -e '{}'; then printf leaked >> ran.txt; fi",
+                    outside.display()
+                ),
+            };
+
+            // Like `start`, whose socket always serves an operator.
+            let config = SessionServeConfig::for_profile(&home, &project, &home, None, None);
+            let sessions_root = config.state_dir.join(SESSIONS_DIR_NAME);
+            private_dir(&sessions_root)?;
+            private_dir(config.socket.parent().ok_or("no parent")?)?;
+            let factory = GatewayCoreFactory::new(
+                Arc::new(model),
+                &sessions_root,
+                home.clone(),
+                project.clone(),
+                own_uid(),
+            )
+            .with_tier(tier);
+            let driver = CoreTurnDriver::with_factory(
+                CoreDriverConfig::new(sessions_root.clone()),
+                Arc::new(factory),
+            )?;
+            let host_state_dir = config.state_dir.join(HOST_DIR_NAME);
+            let stores = harw_local_host::open_durable_stores(&sessions_root, &host_state_dir)?;
+            let services =
+                DaemonServices::new(Arc::new(driver), stores.transcripts, stores.approvals);
+            let mut uds = UdsConfig::new(&config.socket, own_uid());
+            uds.tier = tier;
+            let daemon = Daemon::start(HostConfig::new(host_state_dir), services, uds).await?;
+            let (shutdown, rx) = watch::channel(false);
+            let task = tokio::spawn(daemon.run(rx));
+
+            let turn = tokio::time::timeout(Duration::from_secs(60), async {
+                let options = ConnectOptions::new("hosted command");
+                let port = RemotePort::new(connect_unix(config.socket.clone(), options).await?);
+                let session = port.create(CreateParams::default()).await?.session_id;
+                let (ack, mut frames) = port
+                    .attach(AttachParams {
+                        session_id: session.clone(),
+                        from: None,
+                        profile: Default::default(),
+                        tail_items: 50,
+                    })
+                    .await?;
+                let submitted = port
+                    .submit(SubmitParams {
+                        session_id: session,
+                        text: "run it".to_owned(),
+                        expect_head: ack.head,
+                        client_msg_id: "m1".to_owned(),
+                        force: false,
+                        images: Vec::new(),
+                        files: Vec::new(),
+                        rewind_before: None,
+                    })
+                    .await?;
+                assert!(
+                    matches!(submitted, SubmitResult::Accepted { .. }),
+                    "{submitted:?}"
+                );
+                approve_turn(&port, frames.as_mut()).await
+            })
+            .await;
+            let _ = shutdown.send(true);
+            task.await??;
+            let (results, approvals) = turn??;
+
+            let ran = match std::fs::read_to_string(project.join("ran.txt")) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            Ok(Hosted {
+                results,
+                ran,
+                approvals,
+            })
+        }
+
+        #[tokio::test]
+        async fn a_permitted_command_runs_once_in_the_sandbox_and_an_unpermitted_one_is_refused()
+        -> TestResult {
+            install_test_port()?;
+
+            // The port is there and the request is approved if one is asked:
+            // neither replaces the missing right.
+            let operator = hosted_command(PermissionTier::Operator).await?;
+            assert!(!operator.results.is_empty(), "the call was never answered");
+            assert!(
+                !operator.results.iter().any(ToolCallResult::is_success),
+                "{:?}",
+                operator.results
+            );
+            assert_eq!(operator.ran, None);
+
+            if !sandbox_available().await? {
+                return Ok(());
+            }
+            let owner = hosted_command(PermissionTier::Owner).await?;
+            assert_eq!(owner.approvals, 1);
+            let [ToolCallResult::Success { value }] = owner.results.as_slice() else {
+                return Err(format!("unexpected results: {:?}", owner.results).into());
+            };
+            assert_eq!(value["exit_code"], 0, "{value}");
+            // Exactly once, and without a view of the file outside.
+            assert_eq!(owner.ran.as_deref(), Some("x"));
+            Ok(())
+        }
     }
 }

@@ -2288,10 +2288,13 @@ pub fn estimate_request_tokens(
 /// (Welle 3).
 ///
 /// # Description
-/// `min(configured.or(catalog).unwrap_or(16_384), window * 15 %)`, bei
-/// `thinking` zuzüglich `min(8_192, window * 5 %)` für Reasoning-Tokens.
-/// Das Ergebnis ist nie größer als `window / 2`, damit auch kleine Fenster
-/// Platz für den Prompt behalten.
+/// Basis ist die kleinere der beiden bekannten Ausgabegrenzen (ohne Angabe
+/// 16_384), höchstens 15 % des Fensters; bei `thinking` kommen
+/// `min(8_192, window * 5 %)` für Reasoning-Tokens dazu. Die Summe geht als
+/// `max_tokens` an den Provider, daher gelten beide Ausgabegrenzen auch für
+/// sie. Das Ergebnis ist nie größer als `window / 2`, damit auch kleine
+/// Fenster Platz für den Prompt behalten. Eine Grenze von `0` gilt als
+/// unbekannt.
 ///
 /// # Arguments
 /// - `window`: Kontextfenster des Modells in Tokens.
@@ -2305,8 +2308,12 @@ pub fn output_reserve_tokens(
     catalog_max_output: Option<u64>,
     thinking: bool,
 ) -> u64 {
-    let base = configured_max_output
-        .or(catalog_max_output)
+    let output_limit = configured_max_output
+        .into_iter()
+        .chain(catalog_max_output)
+        .filter(|limit| *limit > 0)
+        .min();
+    let base = output_limit
         .unwrap_or(DEFAULT_OUTPUT_RESERVE_TOKENS)
         .min(window.saturating_mul(15) / 100);
     let thinking_extra = if thinking {
@@ -2314,7 +2321,9 @@ pub fn output_reserve_tokens(
     } else {
         0
     };
-    base.saturating_add(thinking_extra).min(window / 2)
+    base.saturating_add(thinking_extra)
+        .min(window / 2)
+        .min(output_limit.unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -4200,6 +4209,25 @@ mod token_estimate_tests {
             estimate_request_tokens(&req, &TokenCalibration::with_bytes_per_token(5.0)) == 2,
             "kalibrierte Rate wird genutzt",
         )
+    }
+
+    #[test]
+    fn thinking_reserve_respects_output_limits() {
+        for (configured, catalog, expected) in [
+            (None, Some(128_000), 128_000),
+            (Some(4_096), None, 4_096),
+            (Some(4_096), Some(128_000), 4_096),
+            (Some(200_000), Some(128_000), 128_000),
+            // 0 heißt „unbekannt“, nicht „keine Ausgabe“.
+            (Some(0), Some(128_000), 128_000),
+            (None, None, 24_576),
+        ] {
+            assert_eq!(
+                output_reserve_tokens(1_000_000, configured, catalog, true),
+                expected,
+                "configured={configured:?}, catalog={catalog:?}"
+            );
+        }
     }
 
     #[test]

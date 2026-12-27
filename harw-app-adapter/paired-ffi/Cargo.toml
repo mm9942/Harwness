@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "harw-app-paired-ffi"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+harw-app-adapter = { path = ".." }
+harw-node-transport = { path = "../../harw-node-transport" }
+harw-session-remote = { path = "../../harw-session-remote" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+harw-protocol = { path = "../../harw-protocol" }
+harw-types = { path = "../../harw-types" }
+uniffi = { version = "=0.32.2", default-features = false }
+harw-job-store = { path = "../../harw-job-store" }
+harw-secrets = { path = "../../harw-secrets" }
+harwness-sdk = { path = "../../harwness-sdk", default-features = false, features = ["remote", "onion"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1"
+sha2 = "0.10"
+secrecy = "0.8"
+
+[features]
+node-enrollment = []
+# Requires the attributed session RPC on both sides.
+companion = ["dep:aws-lc-rs"]

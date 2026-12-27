@@ -131,7 +131,9 @@ review_connection!(
     ASSISTANT_MEMORY_SPACES_FEATURE,
     requires_spaces_v2,
     ASSISTANT_MEMORY_RELEASE_FEATURE,
-    requires_release
+    requires_release,
+    ASSISTANT_MEMORY_RESCAN_FEATURE,
+    requires_rescan
 );
 
 /// What the host of one memory visit acknowledged beyond the first version.
@@ -141,6 +143,8 @@ pub struct AssistantMemoryExtensions {
     pub spaces: bool,
     /// Use of one fact by a model on this device.
     pub release: bool,
+    /// Preview, confirm and check an explicit scan for waiting private candidates.
+    pub rescan: bool,
 }
 
 impl AssistantMemoryConnection {
@@ -167,6 +171,7 @@ impl AssistantMemoryConnection {
         AssistantMemoryExtensions {
             spaces: knows(harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE),
             release: knows(harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE),
+            rescan: knows(harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_FEATURE),
         }
     }
 }
@@ -360,7 +365,8 @@ mod tests {
     use harw_protocol::{
         channel::{
             ASSISTANT_MEMORY_FEATURE, ASSISTANT_MEMORY_RELEASE_FEATURE,
-            ASSISTANT_MEMORY_RELEASE_MINOR, ASSISTANT_MEMORY_SPACES_FEATURE,
+            ASSISTANT_MEMORY_RELEASE_MINOR, ASSISTANT_MEMORY_RESCAN_FEATURE,
+            ASSISTANT_MEMORY_RESCAN_MINOR, ASSISTANT_MEMORY_SPACES_FEATURE,
             ASSISTANT_MEMORY_SPACES_MINOR,
         },
         methods::{METHOD_ASSISTANT_MEMORY, METHOD_SESSION_HELLO},
@@ -452,7 +458,7 @@ mod tests {
             let hello: HelloParams = serde_json::from_value(req.params)?;
             // An old host sees its own single name. Only the minor differs.
             assert_eq!(hello.features, [ASSISTANT_MEMORY_FEATURE]);
-            assert_eq!(hello.wire_minor, ASSISTANT_MEMORY_RELEASE_MINOR);
+            assert_eq!(hello.wire_minor, ASSISTANT_MEMORY_RESCAN_MINOR);
             assert_eq!(hello.requested_caps, Some(SUBMIT_CAPS));
             server
                 .send(encode_response(&ok_response(req.id, json!(granted)))?)
@@ -501,7 +507,7 @@ mod tests {
             memory_ack(minor, &[extra, base]),
             memory_ack(minor, &[extra]),
             memory_ack(minor + 1, &[base, extra]),
-            memory_ack(minor + 2, &[base]),
+            memory_ack(ASSISTANT_MEMORY_RESCAN_MINOR + 1, &[base]),
             memory_ack(minor, &[base, extra, ASSISTANT_MEMORY_RELEASE_FEATURE]),
             memory_ack(0, &[base]),
         ] {
@@ -514,6 +520,29 @@ mod tests {
             &memory_ack(minor, &[base, extra]),
             &AssistantLearningConnection::connect_options()
         ));
+    }
+
+    #[test]
+    fn a_rescan_acknowledges_its_minor_and_all_four_names_in_order() {
+        let offered = AssistantMemoryConnection::connect_options();
+        let (base, spaces, release, rescan) = (
+            ASSISTANT_MEMORY_FEATURE,
+            ASSISTANT_MEMORY_SPACES_FEATURE,
+            ASSISTANT_MEMORY_RELEASE_FEATURE,
+            ASSISTANT_MEMORY_RESCAN_FEATURE,
+        );
+        let minor = ASSISTANT_MEMORY_RESCAN_MINOR;
+        let names = [base, spaces, release, rescan];
+        assert!(negotiated(&memory_ack(minor, &names), &offered));
+        for refused in [
+            memory_ack(ASSISTANT_MEMORY_RELEASE_MINOR, &names),
+            memory_ack(minor, &[base, spaces, rescan, release]),
+            memory_ack(minor, &[base, spaces, rescan]),
+            memory_ack(minor, &[base, release, rescan]),
+            memory_ack(minor, &[base, spaces, release]),
+        ] {
+            assert!(!negotiated(&refused, &offered));
+        }
     }
 
     #[tokio::test]
@@ -597,7 +626,8 @@ mod tests {
             connection.extensions(),
             AssistantMemoryExtensions {
                 spaces: true,
-                release: false
+                release: false,
+                rescan: false,
             }
         );
         let list = AssistantMemoryAction::Release {
@@ -613,6 +643,56 @@ mod tests {
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), drained).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rescan_is_never_sent_to_a_host_that_only_supports_release() -> TestResult {
+        let cancel = ConnectCancellation::new();
+        let limits = AssistantMemoryConnection::connect_options().limits;
+        let granted = memory_ack(
+            ASSISTANT_MEMORY_RELEASE_MINOR,
+            &[
+                ASSISTANT_MEMORY_FEATURE,
+                ASSISTANT_MEMORY_SPACES_FEATURE,
+                ASSISTANT_MEMORY_RELEASE_FEATURE,
+            ],
+        );
+        let proof = harw_types::ContentDigest::of(b"review");
+        for action in [
+            AssistantMemoryAction::PreviewRescan {
+                space: "ideas".into(),
+                expected: 4,
+            },
+            AssistantMemoryAction::Rescan {
+                space: "ideas".into(),
+                expected: 4,
+                proof,
+            },
+            AssistantMemoryAction::RescanStatus { proof },
+        ] {
+            let (mut server, connection) = memory_visit(&granted, &cancel).await?;
+            assert_eq!(
+                connection.extensions(),
+                AssistantMemoryExtensions {
+                    spaces: true,
+                    release: true,
+                    rescan: false,
+                }
+            );
+            let mut request = memory_request(action)?;
+            request.sharing_revision = Some(std::num::NonZeroU64::MIN);
+            assert!(matches!(
+                connection.memory(request, &cancel).await,
+                Err(PortError::Denied(_))
+            ));
+            let drained = async {
+                while let Some(Ok(frame)) = server.next().await {
+                    assert!(!matches!(decode(frame, &limits), Ok(Inbound::Request(_))));
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), drained).await?;
+        }
         Ok(())
     }
 
@@ -787,6 +867,7 @@ mod tests {
             if *kind == AssistantReview::Memory {
                 names.push(ASSISTANT_MEMORY_SPACES_FEATURE);
                 names.push(ASSISTANT_MEMORY_RELEASE_FEATURE);
+                names.push(ASSISTANT_MEMORY_RESCAN_FEATURE);
             }
             assert_eq!(offered.features, names);
             assert_eq!(offered.requested_caps, Some(SUBMIT_CAPS));

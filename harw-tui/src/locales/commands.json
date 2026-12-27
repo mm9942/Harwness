@@ -599,6 +599,18 @@
     "vi": "Mở thẻ Mô hình trong Cài đặt",
     "hi": "सेटिंग में मॉडल टैब खोलें"
   },
+  "commands.subcommand.models.manage": {
+    "en": "Manage models, presets and which ones are shown",
+    "de": "Modelle, Zusammenstellungen und Sichtbarkeit verwalten",
+    "es": "Gestionar modelos, preajustes y cuáles se muestran",
+    "fr": "Gérer les modèles, les préréglages et ceux qui sont affichés",
+    "pt": "Gerenciar modelos, predefinições e quais são exibidos",
+    "ja": "モデルとプリセット、表示するモデルを管理する",
+    "zh-CN": "管理模型、预设以及显示哪些模型",
+    "ko": "모델, 프리셋 및 표시할 모델 관리",
+    "vi": "Quản lý mô hình, cấu hình sẵn và mô hình nào được hiển thị",
+    "hi": "मॉडल, प्रीसेट और दिखाए जाने वाले मॉडल प्रबंधित करें"
+  },
   "commands.subcommand.models.session": {
     "en": "Open the active session model picker",
     "de": "Modellauswahl für die laufende Sitzung öffnen",

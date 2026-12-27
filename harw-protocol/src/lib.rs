@@ -7,11 +7,13 @@
 
 pub mod agent_tools;
 pub mod agent_tree;
+pub mod app_adapter;
 pub mod approvals;
 pub mod channel;
 pub mod cloud_files;
 pub mod cloud_files_v2;
 pub mod cloud_library;
+pub mod cycle_control;
 pub mod device_access;
 pub mod dod;
 pub mod e2ee;

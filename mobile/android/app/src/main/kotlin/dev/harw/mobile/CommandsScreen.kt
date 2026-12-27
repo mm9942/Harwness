@@ -159,18 +159,18 @@ internal fun CommandsScreen(
         HarwHeader(title = stringResource(R.string.live_chat_commands), onBack = onBack) {}
         val support = manage.support
         if (support != null && !support.manage) {
-            StatusMessage(stringResource(R.string.tools_screen_no_manage), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.tools_screen_no_manage), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
             return@Column
         }
         manage.card?.let { card ->
             CommandResultCard(
                 card = card,
                 onClose = connection::clearCommandCard,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = pageInset, vertical = 6.dp),
                 onOpenModels = onOpenModels,
             )
         }
-        manage.commandsError?.let { StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
+        manage.commandsError?.let { StatusMessage(it, Modifier.padding(horizontal = pageInset, vertical = 4.dp), error = true) }
 
         val chosen = selected?.let { name -> manage.commands.firstOrNull { it.name == name } }
         if (chosen != null) {
@@ -185,7 +185,7 @@ internal fun CommandsScreen(
         }
 
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -194,7 +194,10 @@ internal fun CommandsScreen(
         }
         if (expert) {
             val line = expertLine(expertText)
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = expertText,
                     onValueChange = { expertText = it.replace("\n", "").replace("\r", "") },
@@ -203,7 +206,7 @@ internal fun CommandsScreen(
                     isError = expertText.length > 1 && line == null,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                HarwActions {
                     Button(enabled = line != null && !running, onClick = { line?.let { connection.runCommand(sessionId, it) } }) {
                         Text(stringResource(R.string.tools_screen_run))
                     }
@@ -225,10 +228,10 @@ internal fun CommandsScreen(
             onValueChange = { query = it.replace("\n", "") },
             placeholder = { Text(stringResource(R.string.tools_screen_search_command)) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 6.dp),
         )
         if (!manage.commandsLoaded && manage.commandsError == null) {
-            StatusMessage(stringResource(R.string.tools_screen_commands_loading), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.tools_screen_commands_loading), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
             return@Column
         }
         val groups = remember(manage.commands, query) { groupCommands(filterCommands(manage.commands, query)) }
@@ -239,12 +242,12 @@ internal fun CommandsScreen(
                 } else {
                     stringResource(R.string.tools_screen_commands_no_match)
                 },
-                Modifier.padding(12.dp),
+                Modifier.padding(horizontal = pageInset, vertical = 12.dp),
             )
             return@Column
         }
         LazyColumn(
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            contentPadding = pageListPadding(top = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             groups.forEach { (label, members) ->
@@ -299,7 +302,7 @@ private fun CommandForm(
     val line = buildCommandLine(command.name, sub, args)
     val hint = command.subcommands.firstOrNull { it.name == sub }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("/${command.name}", style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Monospace)
@@ -338,7 +341,7 @@ private fun CommandForm(
             fontFamily = FontFamily.Monospace,
             color = if (line == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        HarwActions {
             Button(enabled = line != null && !running, onClick = { line?.let(onRun) }) { Text(stringResource(R.string.tools_screen_run)) }
             if (onInsert != null) {
                 OutlinedButton(enabled = line != null, onClick = { line?.let(onInsert) }) { Text(stringResource(R.string.tools_screen_insert)) }

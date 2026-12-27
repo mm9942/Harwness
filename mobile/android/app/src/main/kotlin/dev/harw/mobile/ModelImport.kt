@@ -335,6 +335,7 @@ internal class ModelImport(context: Context, private val store: ModelStore) {
                 discard(dir, staged)
                 return ImportResult.Failed(R.string.l10n_models_name_in_use)
             }
+            notifyRoomModelChange()
             onProgress(ImportProgress(ImportPhase.Replacing, 1, 1))
             return ImportResult.Imported(model, check, originalDeleted)
         } catch (e: CopyCancelled) {

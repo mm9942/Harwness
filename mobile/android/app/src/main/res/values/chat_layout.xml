@@ -1,0 +1,8 @@
+<resources>
+    <string name="settings_hide_gesture">Hide gesture bar</string>
+    <string name="settings_hide_gesture_note">In Harw only. Swipe up from the bottom to show it briefly.</string>
+    <string name="chat_tools_open">Open chat tools</string>
+    <string name="chat_tools_close">Close chat tools</string>
+    <string name="chat_project_auto">From first message</string>
+    <string name="chat_message_hint">Message Harw</string>
+</resources>

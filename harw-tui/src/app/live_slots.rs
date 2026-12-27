@@ -7,9 +7,8 @@
 //! the child stream glue) into a [`LiveSlotProjection`]: where in the tail of
 //! the chat up to [`MAX_INLINE_LIVE`] **virtual** live cells are inserted and
 //! how many further running runs collapse into one `+N weitere aktiv` row.
-//! [`ChatApp::history_segments`] then builds the virtual cell list the history
-//! renderer draws: the canonical cells, unchanged and in order, with the
-//! virtual cells inserted at the projected slot.
+//! [`ChatApp::visit_history`] compiles this snapshot into canonical cells,
+//! transient live agents and foreground previews in reading order.
 //!
 //! # Slot table (W01 §1, slots counted upward from the composer)
 //! - UIA idle: the lead live cell sits directly before the latest message
@@ -52,7 +51,10 @@ use std::time::Instant;
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+#[cfg(test)]
 use ratatui::widgets::{Paragraph, Wrap};
+
+use crate::presentation::runtime::{LiveSlot, Node, Snapshot};
 
 use super::live_order_glue::{self, ChildActivity};
 use super::{ChatApp, Role, ToolCellHandle};
@@ -136,19 +138,6 @@ fn tier_of(run: &RunSnapshot, now: Instant) -> ActivityTier {
         info_at: run.info_at,
     };
     live_order_glue::tier_of(&activity, now)
-}
-
-/// One virtual live cell of the projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LiveSlot {
-    /// Session id of the child run (the cell's UI-only identity).
-    pub(crate) run_id: String,
-    /// Role name of the run.
-    pub(crate) role: String,
-    /// The run is the pinned agent of the Agents / LIVE window.
-    pub(crate) pinned: bool,
-    /// The run is terminal (bounded final display).
-    pub(crate) terminal: bool,
 }
 
 /// Result of one projection: where the virtual cells go and what they show.
@@ -462,6 +451,15 @@ pub(crate) enum SegmentId {
     Live(String),
     /// The `+N weitere aktiv` row.
     More,
+    Reasoning,
+    Answer,
+}
+
+/// Immutable cells can be measured lazily. Everything else is a fresh
+/// projection, including redirects at the canonical home of a live run.
+pub(super) enum Piece {
+    Canonical(CellId),
+    Ready(HistorySegment),
 }
 
 /// One segment of the virtual cell list with its rendered lines.
@@ -474,31 +472,34 @@ pub(crate) struct HistorySegment {
 /// Wrapped-row geometry of the virtual cell list, for the identity anchor.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentGeometry {
-    /// (`CellId` of canonical segments, first row, rows) in display order.
-    rows: Vec<(Option<CellId>, usize, usize)>,
+    /// Canonical starts in display order. Virtual rows contribute to the
+    /// offsets but never own an anchor.
+    rows: Vec<(CellId, usize)>,
 }
 
 impl SegmentGeometry {
-    /// Measures `segments` wrapped at `width` (same wrapping as the history
-    /// paragraph, so the rows add up to its line count).
-    pub(crate) fn measure(segments: &[HistorySegment], width: u16) -> Self {
+    pub(super) fn record(&mut self, cell: Option<CellId>, start: usize) {
+        if let Some(cell) = cell {
+            self.rows.push((cell, start));
+        }
+    }
+
+    #[cfg(test)]
+    fn measure(segments: &[HistorySegment], width: u16) -> Self {
+        let mut geometry = Self::default();
         let mut start = 0usize;
-        let rows = segments
-            .iter()
-            .map(|segment| {
-                let height = Paragraph::new(segment.lines.clone())
-                    .wrap(Wrap { trim: false })
-                    .line_count(width);
-                let cell = match segment.id {
-                    SegmentId::Cell(cell) => Some(cell),
-                    SegmentId::Live(_) | SegmentId::More => None,
-                };
-                let entry = (cell, start, height);
-                start = start.saturating_add(height);
-                entry
-            })
-            .collect();
-        Self { rows }
+        for segment in segments {
+            let height = Paragraph::new(segment.lines.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width);
+            let cell = match segment.id {
+                SegmentId::Cell(cell) => Some(cell),
+                _ => None,
+            };
+            geometry.record(cell, start);
+            start = start.saturating_add(height);
+        }
+        geometry
     }
 
     /// Row of the anchor, `None` once the cell is gone. The line is not
@@ -506,24 +507,22 @@ impl SegmentGeometry {
     /// cell (live cells, `+N`) is anchored to the preceding canonical cell
     /// with a line past its end, and must resolve to exactly that row again.
     pub(crate) fn resolve(&self, anchor: CellAnchor) -> Option<usize> {
-        self.rows
-            .iter()
-            .find(|(cell, _, _)| *cell == Some(anchor.cell))
-            .map(|(_, start, _)| start.saturating_add(anchor.line))
+        let index = self
+            .rows
+            .binary_search_by_key(&anchor.cell, |(cell, _)| *cell)
+            .ok()?;
+        let &(_, start) = self.rows.get(index)?;
+        Some(start.saturating_add(anchor.line))
     }
 
     /// Anchor of `top`: the last canonical cell starting at or before it.
     pub(crate) fn locate(&self, top: usize) -> Option<CellAnchor> {
-        self.rows
-            .iter()
-            .rev()
-            .find_map(|(cell, start, _)| match cell {
-                Some(cell) if *start <= top => Some(CellAnchor {
-                    cell: *cell,
-                    line: top - start,
-                }),
-                _ => None,
-            })
+        let next = self.rows.partition_point(|(_, start)| *start <= top);
+        let &(cell, start) = self.rows.get(next.checked_sub(1)?)?;
+        Some(CellAnchor {
+            cell,
+            line: top - start,
+        })
     }
 }
 
@@ -626,6 +625,57 @@ fn live_cell_lines(
         lines.extend(body);
     }
     lines
+}
+
+const PREVIEW_LINES: usize = 32;
+const PREVIEW_BYTES: usize = 8192;
+
+/// Stream literal rows to the current frame. Keep each logical line intact
+/// for native wrapping, even when one line alone exceeds the batch target.
+fn emit_answer(text: &str, theme: style::Theme, emit: &mut impl FnMut(Piece)) {
+    let mut lines = Vec::new();
+    let mut bytes = 0usize;
+    let mut first = true;
+    let mut flush = |lines: &mut Vec<Line<'static>>| {
+        emit(Piece::Ready(HistorySegment {
+            id: SegmentId::Answer,
+            lines: std::mem::take(lines),
+        }));
+    };
+    {
+        let mut push = |line: &str| {
+            let prefix = if first { "● " } else { "  " };
+            first = false;
+            let size = prefix.len().saturating_add(line.len());
+            if !lines.is_empty()
+                && (lines.len() >= PREVIEW_LINES || bytes.saturating_add(size) > PREVIEW_BYTES)
+            {
+                flush(&mut lines);
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(size);
+            lines.push(Line::styled(
+                format!("{prefix}{line}"),
+                style::assistant_style(theme),
+            ));
+        };
+        if text.contains(['\x1b', '\r']) {
+            // OSC payloads can span lines and CRLF is a single break.
+            // Preserve the sanitizer's whole-snapshot interpretation.
+            for line in crate::sanitize::sanitize_display(text).lines() {
+                push(line);
+            }
+        } else {
+            for line in text.lines() {
+                push(&sanitize_inline(line));
+            }
+        }
+    }
+    if !lines.is_empty() {
+        flush(&mut lines);
+    }
+    lines.push(Line::styled("  ▍", style::dim_style(theme)));
+    flush(&mut lines);
 }
 
 impl ChatApp {
@@ -771,13 +821,14 @@ impl ChatApp {
     /// as a live cell renders a one-line pointer at its canonical home
     /// instead of the same block twice; the canonical cell itself is not
     /// touched.
-    pub(super) fn history_segments(
+    pub(super) fn visit_history(
         &self,
         projection: &LiveSlotProjection,
         width: u16,
         theme: style::Theme,
         history_rows: u16,
-    ) -> Vec<HistorySegment> {
+        mut emit: impl FnMut(Piece),
+    ) {
         let slots = self.monitoring.live_slots.try_borrow().ok();
         let block_of = |id: &str| {
             slots
@@ -799,62 +850,86 @@ impl ChatApp {
                 .collect()
         };
         let dim = style::dim_style(theme);
-        let insert_at = projection.insert_at.min(self.conversation.cells.len());
-        let mut virtual_cells: Vec<HistorySegment> = Vec::new();
-        if projection.more > 0 {
-            virtual_cells.push(HistorySegment {
-                id: SegmentId::More,
-                lines: vec![Line::styled(
-                    tr_args(
-                        "chrome.more_active",
-                        "◇ +{count} more active",
-                        &[("count", &projection.more.to_string())],
+        let snapshot = Snapshot {
+            cells: self.conversation.cells.len(),
+            insert_at: projection.insert_at,
+            ranked: &projection.live,
+            more: projection.more,
+            reasoning: &self.conversation.live_reasoning,
+            answer: &self.conversation.live_stream,
+        };
+        snapshot.compile(
+            |index| homes.contains(&index),
+            |node| {
+                let (id, lines) = match node {
+                    Node::Cell(index) => return emit(Piece::Canonical(CellId(index))),
+                    Node::Home { index, below } => {
+                        let arrow = if below {
+                            tr("chrome.live_below", "↓ live further below")
+                        } else {
+                            tr("chrome.live_above", "↑ live further above")
+                        };
+                        (
+                            SegmentId::Cell(CellId(index)),
+                            vec![Line::styled(format!("  │ {arrow}"), dim)],
+                        )
+                    }
+                    Node::More(count) => (
+                        SegmentId::More,
+                        vec![Line::styled(
+                            tr_args(
+                                "chrome.more_active",
+                                "◇ +{count} more active",
+                                &[("count", &count.to_string())],
+                            ),
+                            dim,
+                        )],
                     ),
-                    dim,
-                )],
-            });
-        }
-        // Der Lead steht dem Composer am nächsten, also zuletzt.
-        for slot in projection.live.iter().rev() {
-            let block = block_of(&slot.run_id).map(|run| &run.block);
-            virtual_cells.push(HistorySegment {
-                id: SegmentId::Live(slot.run_id.clone()),
-                lines: live_cell_lines(
-                    slot,
-                    block,
-                    self.monitoring.agent_monitor.agent(&slot.run_id),
-                    width,
-                    theme,
-                    slot_body_rows(slot, history_rows),
-                ),
-            });
-        }
-        let mut segments = Vec::with_capacity(self.conversation.cells.len() + virtual_cells.len());
-        let mut pending = Some(virtual_cells);
-        for (index, cell) in self.conversation.cells.iter().enumerate() {
-            if index == insert_at
-                && let Some(cells) = pending.take()
-            {
-                segments.extend(cells);
-            }
-            let lines = if homes.contains(&index) {
-                let arrow = if index < insert_at {
-                    tr("chrome.live_below", "↓ live further below")
-                } else {
-                    tr("chrome.live_above", "↑ live further above")
+                    Node::Agent(slot) => (
+                        SegmentId::Live(slot.run_id.clone()),
+                        live_cell_lines(
+                            slot,
+                            block_of(&slot.run_id).map(|run| &run.block),
+                            self.monitoring.agent_monitor.agent(&slot.run_id),
+                            width,
+                            theme,
+                            slot_body_rows(slot, history_rows),
+                        ),
+                    ),
+                    Node::Reasoning(text) => (
+                        SegmentId::Reasoning,
+                        super::live_reasoning_lines(
+                            text,
+                            width,
+                            theme,
+                            self.conversation.reasoning_mode,
+                        ),
+                    ),
+                    Node::Answer(text) => return emit_answer(text, theme, &mut emit),
                 };
-                vec![Line::styled(format!("  │ {arrow}"), dim)]
-            } else {
-                cell.display_lines(width, theme)
-            };
-            segments.push(HistorySegment {
-                id: SegmentId::Cell(CellId(index)),
-                lines,
+                emit(Piece::Ready(HistorySegment { id, lines }));
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn history_segments(
+        &self,
+        projection: &LiveSlotProjection,
+        width: u16,
+        theme: style::Theme,
+        history_rows: u16,
+    ) -> Vec<HistorySegment> {
+        let mut segments = Vec::new();
+        self.visit_history(projection, width, theme, history_rows, |piece| {
+            segments.push(match piece {
+                Piece::Canonical(id) => HistorySegment {
+                    id: SegmentId::Cell(id),
+                    lines: self.conversation.cells[id.0].display_lines(width, theme),
+                },
+                Piece::Ready(segment) => segment,
             });
-        }
-        if let Some(cells) = pending {
-            segments.extend(cells);
-        }
+        });
         segments
     }
 }
@@ -1444,6 +1519,171 @@ mod tests {
         let later = slots.project(at(epoch, 1000 + display + 1000)?, fg(2), &runs, None);
         let ids: Vec<&str> = later.live.iter().map(|slot| slot.run_id.as_str()).collect();
         assert_eq!(ids, ["running"]);
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_projection_batches_preserve_literal_rows_and_one_cursor() {
+        for text in [
+            "α\t界 e\u{301}\n\n".repeat(PREVIEW_LINES * 3),
+            "界".repeat(PREVIEW_BYTES) + "\nend",
+            "x\n".repeat(PREVIEW_LINES - 1) + "\x1b]52;c;never\nshown\x07\r\nok",
+        ] {
+            let mut actual = Vec::new();
+            emit_answer(&text, style::Theme::Dark, &mut |piece| {
+                if let Piece::Ready(segment) = piece {
+                    assert_eq!(segment.id, SegmentId::Answer);
+                    assert!(segment.lines.len() <= PREVIEW_LINES);
+                    let batch: Vec<_> = segment.lines.iter().map(line_text).collect();
+                    let bytes: usize = batch.iter().map(String::len).sum();
+                    assert!(batch.len() == 1 || bytes <= PREVIEW_BYTES);
+                    actual.extend(batch);
+                }
+            });
+            let mut expected: Vec<_> = crate::sanitize::sanitize_display(&text)
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    let prefix = if index == 0 { "● " } else { "  " };
+                    format!("{prefix}{line}")
+                })
+                .collect();
+            expected.push("  ▍".to_owned());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn runtime_projection_matches_native_rows_on_scroll_resize_and_agent_updates() -> TestResult {
+        use super::super::history_projection::paint;
+        use crate::test_support::ctx;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = bg_app()?;
+        app.push_line(Role::User, "e\u{301} 日本語");
+        for index in 0..12 {
+            app.push_line(Role::Assistant, format!("**row {index}**\n\n~~~rs\nfn ok() {{}}\n~~~"));
+        }
+        spawn(&mut app, "agent-x", "first-agent")?;
+        spawn(&mut app, "agent-y", "second-agent")?;
+        app.push_line(Role::Assistant, "after agents");
+        app.interaction.input.insert_str("draft preserved");
+        let saved = canonical(&app);
+        for (width, back) in [(40, 0), (40, 2), (17, 9), (76, 0)] {
+            let height = 20;
+            let theme = style::Theme::Dark;
+            let mut actual = Terminal::new(TestBackend::new(width, height)).map_err(ctx("terminal"))?;
+            let mut expected = Terminal::new(TestBackend::new(width, height)).map_err(ctx("terminal"))?;
+            app.viewport.scroll.jump_to_bottom();
+            let slots = app.live_slot_projection(Instant::now(), height);
+            let lines: Vec<_> = app.history_segments(&slots, width, theme, height)
+                .into_iter().flat_map(|segment| segment.lines).collect();
+            let widget = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let total = widget.line_count(width);
+            let visible = usize::from(height);
+            // Prime layout at the current width before simulating a key.
+            actual.draw(|frame| {
+                let area = frame.area();
+                paint(frame, area, &app, &slots, theme);
+            }).map_err(ctx("prime"))?;
+            app.viewport.scroll.scroll_up(back, total, visible);
+            let top = total.saturating_sub(visible).saturating_sub(back);
+            let y = u16::try_from(top).map_err(ctx("fixture offset"))?;
+            expected.draw(|frame| {
+                frame.render_widget(widget.scroll((y, 0)), frame.area());
+            }).map_err(ctx("flat history"))?;
+            for _ in 0..2 {
+                actual.draw(|frame| {
+                    let area = frame.area();
+                    paint(frame, area, &app, &slots, theme);
+                }).map_err(ctx("windowed history"))?;
+                assert_eq!(actual.backend().buffer(), expected.backend().buffer());
+            }
+        }
+        assert_eq!(app.interaction.input.text(), "draft preserved");
+        assert_eq!(saved, canonical(&app));
+        bus(&mut app, "agent-x", TurnEvent::AssistantDelta {
+            turn_id: TurnId::new(),
+            text: " changed-x".into(),
+        });
+        let text = render_rows(&app, 100, 48)?.join("\n");
+        assert!(text.contains("changed-x"));
+        assert!(text.contains("second-agent"));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_projection_repaints_child_progress_and_completion_in_place() -> TestResult {
+        let mut app = test_chat_app()?;
+        app.push_line(Role::Assistant, "stable-neighbor");
+        let mut state = TurnEventState::default();
+        let turn_id = TurnId::new();
+        let child = SessionId::from_str("worker-42");
+        let events = [
+            TurnEvent::ChildSpawned {
+                turn_id: turn_id.clone(),
+                child: child.clone(),
+                role: role_names::EXPLORER.into(),
+                question: Some("progress-check".into()),
+            },
+            TurnEvent::ChildProgress {
+                turn_id: turn_id.clone(),
+                child: child.clone(),
+                tool_calls: 7,
+                tokens: 4242,
+            },
+            TurnEvent::ChildCompleted {
+                turn_id,
+                child,
+                outcome: "completed".into(),
+                duration_ms: 512,
+            },
+        ];
+        let before = app.cells_len();
+        for (event, marker) in events.into_iter().zip(["progress-check", "4242", "512ms"]) {
+            assert!(handle_turn_event(&mut app, &mut state, event));
+            let rows = render_rows(&app, 120, 40)?.join("\n");
+            assert_eq!(app.cells_len(), before + 1);
+            assert_eq!(rows.matches("stable-neighbor").count(), 1);
+            assert!(rows.contains(marker), "missing {marker}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_projection_replaces_literal_stream_without_executing_or_duplicating_it() -> TestResult {
+        use super::super::ui_reducer::UiEvent;
+
+        let mut app = test_chat_app()?;
+        let mut state = TurnEventState::default();
+        let turn_id = TurnId::new();
+        let before = canonical(&app);
+        for delta in ["/run literal e", "\u{301} 日本語 \x1b]52;c;hidden", "\nsecret\x07 ready"] {
+            assert!(handle_turn_event(&mut app, &mut state, TurnEvent::AssistantDelta {
+                turn_id: turn_id.clone(),
+                text: delta.into(),
+            }));
+        }
+        let rows = render_rows(&app, 100, 30)?.join("\n");
+        assert!(rows.contains("/run literal e\u{301}"));
+        assert!(rows.contains("ready"));
+        assert!(!rows.contains("hidden") && !rows.contains("secret") && !rows.contains('\x1b'));
+        assert_eq!(before, canonical(&app));
+        assert!(handle_turn_event(&mut app, &mut state, TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::AssistantMessage(AssistantMessageItem {
+                id: ItemId::new(),
+                content: vec![ContentPart::Text { text: "committed-marker".into() }],
+                phase: Some(harw_types::MessagePhase::Commentary),
+            }),
+        }));
+        let rows = render_rows(&app, 100, 30)?.join("\n");
+        assert_eq!(rows.matches("committed-marker").count(), 1);
+        assert!(!rows.contains("/run literal"));
+        app.dispatch_ui(UiEvent::ClearTranscript);
+        app.push_line(Role::Assistant, "fresh-marker");
+        let rows = render_rows(&app, 100, 30)?.join("\n");
+        assert!(rows.contains("fresh-marker") && !rows.contains("committed-marker"));
         Ok(())
     }
 

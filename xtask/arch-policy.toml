@@ -119,6 +119,11 @@ layer = "F"
 # Netzwerk, Signier- und Daemon-Crates.
 [packages."harw-dod-dispatch"]
 layer = "F"
+# S8 package R: pure plan model for structured Python work (IR, validation,
+# canonical digest). The forbidden_crates entry below keeps interpreters, async
+# runtimes and network crates out of its closure.
+[packages."harw-python-core"]
+layer = "F"
 
 # --- C: compiler domain ----------------------------------------------------
 [packages."harw-agent-dsl"]
@@ -647,6 +652,13 @@ reason = "PL-97 §3.1 / S1: the read-only Harw-DoD client never links the Warden
 names = ["tokio", "async-std", "mio", "hyper", "reqwest", "tungstenite", "tokio-tungstenite", "harw-dod-warden", "harw-dod-warden-proto", "harw-warden", "harw-dod-escalate", "harw-dod-ladder", "harw-escalator", "harw-killer", "harw-sentinel", "harw-dod-sentinel", "harw-probe-bpf", "harw-probe-fs", "harw-probe-netlink", "harw-dod-client", "harw-node-transport"]
 packages = ["harw-dod-dispatch"]
 reason = "PL-100 WP2.1 / I8: the dispatch core is pure (no IO, clock, runtime or network) and never links signing code, the escalation ladder or a DoD daemon"
+
+# S8 package R: the plan model never links an interpreter, an async runtime or
+# a network stack. Workers and hosts depend on it, never the other way round.
+[[forbidden_crates]]
+names = ["pyo3", "pyo3-ffi", "pyo3-async-runtimes", "tokio", "async-std", "mio", "hyper", "reqwest", "tungstenite", "tokio-tungstenite"]
+packages = ["harw-python-core"]
+reason = "S8 package R: harw-python-core is a pure plan model without CPython, async runtime or network"
 
 # PL-100 WP 3.0 / Leitprinzip I8: Prozesse, die mit Modellen sprechen, linken
 # keinen Signier-Code (README §4, 3.0; THREAT-MODEL B16). Verboten sind

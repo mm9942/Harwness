@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "uniffi.harw_app_adapter"
+cdylib_name = "harw_app_adapter_ffi"
+android = true

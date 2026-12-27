@@ -352,6 +352,7 @@ async fn canonical_root(path: PathBuf) -> Result<PathBuf, HostError> {
 struct SlotState {
     record: HostedSessionRecord,
     arbiter: Arbiter,
+    chat: app_chat::Correlation,
     ring: LiveRing,
     /// Last turn that ended here; its late events never reopen it.
     ended_turn: Option<TurnId>,
@@ -414,6 +415,7 @@ impl SlotState {
         Self {
             record,
             arbiter: Arbiter::new(limits),
+            chat: app_chat::Correlation::default(),
             ring: LiveRing::default(),
             ended_turn: None,
             last_terminal: None,
@@ -499,6 +501,7 @@ struct HostInner {
     overview: std::sync::OnceLock<Arc<crate::overview::Overview>>,
     plan_status: std::sync::OnceLock<Arc<dyn plan_status::PlanStatusSource>>,
     device_access: std::sync::OnceLock<device_access::Installed>,
+    app_jobs: std::sync::OnceLock<Arc<dyn AppJobService>>,
     cloud_assistant: std::sync::OnceLock<Arc<crate::cloud_assistant::CloudAssistant>>,
     user_memberships: std::sync::OnceLock<Arc<dyn crate::membership::UserMembershipResolver>>,
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
@@ -634,6 +637,7 @@ impl SessionHost {
                 overview: std::sync::OnceLock::new(),
                 plan_status: std::sync::OnceLock::new(),
                 device_access: std::sync::OnceLock::new(),
+                app_jobs: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
                 user_memberships: std::sync::OnceLock::new(),
                 owner_process: std::sync::OnceLock::new(),
@@ -709,6 +713,15 @@ impl SessionHost {
         }
         authority.check_live()?;
         Ok(receipt)
+    }
+
+    /// Mount once on the paired listener only. No grant is implied by mounting.
+    ///
+    /// # Errors
+    /// Rejects replacing a live service.
+    pub fn install_app_jobs(&self, service: Arc<dyn AppJobService>) -> Result<(), HostError> {
+        self.inner.app_jobs.set(service)
+            .map_err(|_| HostError::Protocol("App jobs already configured".into()))
     }
 
     /// Install the separate Cloud Assistant for this server-side profile.
@@ -1028,6 +1041,8 @@ impl SessionHost {
             host: Arc::clone(&self.inner),
             identity,
             ordinary_presence,
+            app_visit: Arc::new(AtomicBool::new(false)),
+            app_closed: None,
             transport_admission: None,
             hello_observer: None,
             client_domain: None,
@@ -2351,6 +2366,8 @@ struct SlotSink {
     rewrite_receipt: Option<String>,
 }
 
+mod app_chat;
+pub use app_chat::{ChatEvidence, ChatObservation};
 mod work_audit;
 
 impl EventSink for SlotSink {
@@ -2533,6 +2550,8 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
                 let Some(input) = state.arbiter.next_input() else {
                     return;
                 };
+                let durable = state.durable_head;
+                state.chat.begin(&input, durable);
                 // Normally taken at submit already; a queue resumed after a
                 // restart takes it here (plan §3.5: no turn without lease).
                 match host.ensure_lease(&slot.id, &mut state) {
@@ -2584,6 +2603,10 @@ fn pump(host: Arc<HostInner>, slot: Arc<Slot>) {
                     .as_ref()
                     .map(|_| input.client_msg_id.clone()),
             });
+            let sink = match slot.lock() {
+                Ok(state) => state.chat.wrap(sink),
+                Err(_) => return,
+            };
             let outcome = host
                 .driver
                 .run_turn(input, cancel_rx, sink)
@@ -2618,7 +2641,8 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
     let Ok(mut state) = slot.lock() else {
         return false;
     };
-    if let Ok(head) = host.transcripts.head(&slot.id) {
+    let observed_head = host.transcripts.head(&slot.id).ok();
+    if let Some(head) = observed_head {
         state.durable_head = head;
     }
     state.cancel = None;
@@ -2632,6 +2656,19 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
         } else {
             outcome
         };
+    let generation = state.record.generation;
+    let live = !state.record.state.is_terminal() && (state.lease.is_some() || host.share().is_none());
+    if live {
+        let SlotState { chat, last_terminal, ring, .. } = &mut *state;
+        let terminal = match last_terminal.as_ref().map(|frame| &frame.frame) {
+            Some(SessionFrame::Turn(TurnEvent::TurnCompleted { turn_id, .. }))
+                if ring.is_finished() && ring.active_turn() == Some(turn_id) => Some(turn_id),
+            _ => None,
+        };
+        chat.finish(outcome, generation, observed_head, terminal);
+    } else {
+        state.chat = app_chat::Correlation::default();
+    }
     session_control::settle_stops(host, &mut state, outcome);
     match outcome {
         TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
@@ -2895,6 +2932,7 @@ fn resume_parked(
             return;
         }
         let Some(resume) = in_resume_epoch(&host, &slot, || {
+            let sink = slot.lock().ok()?.chat.wrap(sink);
             Some(host.driver.resume_after_approval(&slot.id, cancel_rx, sink))
         })
         .await
@@ -2954,6 +2992,9 @@ pub struct HostConnection {
     host: Arc<HostInner>,
     ordinary_presence: bool,
     identity: ClientIdentity,
+    // Retirement is shared by every visit captured on this transport.
+    app_visit: Arc<AtomicBool>,
+    app_closed: Option<tokio::sync::watch::Receiver<bool>>,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     hello_observer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     client_domain: Option<Arc<client_domains::Visit>>,
@@ -3049,6 +3090,7 @@ struct FilesSession {
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        self.app_visit.store(true, Ordering::Release);
         if !self.ordinary_presence {
             return;
         }
@@ -3128,7 +3170,20 @@ impl HostConnection {
     /// Existing accepted work continues under its domain owner's authority.
     #[doc(hidden)]
     pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = None;
         self.transport_admission = Some(current);
+    }
+
+    /// Bind only the exact authenticated client Onion session. Its live-table
+    /// sender disappears when the upgrade fails or the socket task exits,
+    /// even if a pending dispatch still owns the port.
+    #[doc(hidden)]
+    pub fn bind_app_job_carrier(&mut self, closed: tokio::sync::watch::Receiver<bool>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = Some(closed);
     }
 
     /// Report the features a client offered, once, after its hello succeeded.
@@ -3201,6 +3256,61 @@ impl HostConnection {
             return Err(HostError::Revoked);
         }
         Ok(member)
+    }
+
+    async fn app_call<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&dyn AppJobService, &AppJobVisit) -> Result<T, HostError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
+        let visit = self.app_job_visit().await?;
+        let host = SessionHost { inner: Arc::clone(&self.host) };
+        let bound = visit.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
+            host.with_live_owner_epoch(epoch, || {
+                host.with_current_human(&bound.identity, || {
+                    if !bound.current() {
+                        return Err(HostError::Revoked);
+                    }
+                    call(service.as_ref(), &bound)
+                }).ok_or(HostError::Revoked)?
+            }).ok_or(HostError::Revoked)?
+        }).await.map_err(|_| HostError::Revoked)??;
+        if self.authenticated_membership().await?.as_ref() != Some(visit.member())
+            || !visit.current()
+        {
+            return Err(PortError::Revoked);
+        }
+        Ok(reply)
+    }
+
+    /// Capture this negotiated remote owner connection for local review.
+    /// No application right is issued by this lookup.
+    ///
+    /// # Errors
+    /// Reject non-owner, unregistered, retired or unbound transports.
+    pub async fn app_job_visit(&self) -> Result<AppJobVisit, HostError> {
+        let admitted = self.transport_admission.as_ref().ok_or(HostError::Revoked)?;
+        if !self.ordinary_presence || self.identity.agent.is_some()
+            || self.identity.principal.kind() != harw_types::PrincipalKind::Human
+            || self.identity.principal.tier() != harw_types::PermissionTier::Owner
+        {
+            return Err(HostError::Revoked);
+        }
+        let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
+        let visit = AppJobVisit {
+            identity: self.identity.clone(),
+            member,
+            host: Arc::downgrade(&self.host),
+            connection: Arc::downgrade(&self.app_visit),
+            closed: self.app_closed.clone().ok_or(HostError::Revoked)?,
+            admitted: Arc::downgrade(admitted),
+        };
+        if !visit.current() {
+            return Err(HostError::Revoked);
+        }
+        Ok(visit)
     }
 
     fn cloud_assistant_owner(
@@ -5091,8 +5201,11 @@ impl HostConnection {
             },
             live: 0,
         };
+        let eligible = idle && !params.force && state.arbiter.depth() == 0
+            && state.durable_head == head.durable && !state.background_ready;
+        let pending = state.chat.take_request(self, &input, params.expect_head, head, eligible);
         let SlotState {
-            arbiter, record, ..
+            arbiter, record, chat, ..
         } = &mut *state;
         let result = arbiter.submit_reserved(
             input,
@@ -5107,6 +5220,9 @@ impl HostConnection {
                             input,
                             self.upload_binding(&input.session_id, record.generation)?,
                         )?;
+                    }
+                    if pending.strong_count() > 0 {
+                        chat.queued = pending;
                     }
                     return Ok(());
                 }
@@ -6038,6 +6154,8 @@ impl HostConnection {
             };
             let reader = crate::replay::StoreTranscripts::new(TranscriptStore::new(&source_root));
             let items = reader.displayed_fork_prefix(&source, &selection, &binding.thread)?;
+            // No own picture count: the verified prefix already bounds the number of
+            // references, and their bytes are bounded here.
             let mut seen = std::collections::HashSet::new();
             let mut media_bytes = 0u64;
             for item in &items {
@@ -6048,7 +6166,7 @@ impl HostConnection {
                             media_bytes = media_bytes.saturating_add(media.bytes());
                             let store = driver.archive_media_store()
                                 .ok_or_else(|| HostError::Denied("Displayed attachments are not available in this profile".into()))?;
-                            if seen.len() > 128 || media_bytes > 128 * 1024 * 1024
+                            if media_bytes > 128 * 1024 * 1024
                                 || media.bytes() > store.limits().max_bytes || !store.contains(media)
                             {
                                 return Err(HostError::Denied("An attachment in the displayed chat is missing or exceeds the fork limit; nothing was copied".into()));
@@ -7952,6 +8070,20 @@ impl SessionPort for HostConnection {
         })
     }
 
+    fn app_adapter_companion(
+        &self,
+        call: harw_protocol::app_adapter::companion::Call,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::companion::Response> {
+        Box::pin(self.app_call(move |service, visit| service.companion(visit, call)))
+    }
+
+    fn app_adapter_job(
+        &self,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
+        Box::pin(self.app_call(move |service, visit| service.request(visit, request)))
+    }
+
     fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
@@ -8801,6 +8933,81 @@ impl SessionHost {
             })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
+}
+
+/// Local evidence only. Neither a bearer grant nor proof of a companion's
+/// caller. A retained visit cannot keep the transport or host alive.
+#[derive(Clone)]
+pub struct AppJobVisit {
+    identity: ClientIdentity,
+    member: crate::membership::VerifiedUserMembership,
+    host: Weak<HostInner>,
+    connection: Weak<AtomicBool>,
+    closed: tokio::sync::watch::Receiver<bool>,
+    admitted: Weak<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl AppJobVisit {
+    /// Membership captured on this connection. Recheck the registry at use.
+    #[must_use]
+    pub fn member(&self) -> &crate::membership::VerifiedUserMembership {
+        &self.member
+    }
+
+    /// Compare host instances, independent of their numeric epoch.
+    #[must_use]
+    pub fn belongs_to(&self, host: &SessionHost) -> bool {
+        self.host.ptr_eq(&Arc::downgrade(&host.inner))
+    }
+
+    /// Identity comparison only. Also require current admission at the effect.
+    #[must_use]
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection) && self.member == other.member
+    }
+
+    /// Checks port lifetime and bound listener admission. Observing retirement
+    /// invalidates all visits on this binding, even if a listener later resumes.
+    #[must_use]
+    pub fn current(&self) -> bool {
+        let Some(retired) = self.connection.upgrade() else { return false; };
+        if retired.load(Ordering::Acquire) { return false; }
+        if !self.host.upgrade().is_some_and(|host| {
+            !host.is_draining() && !host.is_revoked(&self.identity)
+        }) || !self.admitted.upgrade().is_some_and(|current| current())
+            || self.closed.has_changed().is_err() || *self.closed.borrow()
+        {
+            retired.store(true, Ordering::Release);
+            return false;
+        }
+        !retired.load(Ordering::Acquire)
+    }
+}
+
+/// Independently authorized application jobs. Implementations must validate
+/// the live application grant at the effect, not just the device membership.
+pub trait AppJobService: Send + Sync {
+    /// Verify attribution independently of membership on this exact visit.
+    ///
+    /// # Errors
+    /// Services without an enrolled companion verifier always reject.
+    fn companion(
+        &self,
+        _visit: &AppJobVisit,
+        _call: harw_protocol::app_adapter::companion::Call,
+    ) -> Result<harw_protocol::app_adapter::companion::Response, HostError> {
+        Err(HostError::Revoked)
+    }
+
+    /// One bounded store operation. Do not re-enter the host or wait for a worker.
+    ///
+    /// # Errors
+    /// Reject missing, stale or mismatched app grants before any effect.
+    fn request(
+        &self,
+        visit: &AppJobVisit,
+        request: harw_protocol::app_adapter::Request,
+    ) -> Result<harw_protocol::app_adapter::Reply, HostError>;
 }
 
 #[cfg(test)]
@@ -10367,9 +10574,15 @@ mod share_tests {
         own: Mutex<Option<Option<u64>>>,
         /// Child agents run.
         running: AtomicBool,
+        /// Picture store. Unset, the driver offers none, like the default.
+        media: OnceLock<harw_media::MediaStore>,
     }
 
     impl TurnDriver for FolderDriver {
+        fn archive_media_store(&self) -> Option<&harw_media::MediaStore> {
+            self.media.get()
+        }
+
         fn own_head_since(&self, _: &SessionId, _: u64) -> Result<Option<u64>, HostError> {
             self.own
                 .lock()
@@ -10497,6 +10710,7 @@ mod share_tests {
                 forgotten: Mutex::new(Vec::new()),
                 own: Mutex::new(None),
                 running: AtomicBool::new(false),
+                media: OnceLock::new(),
             });
             let transcripts = Arc::new(MemoryTranscripts::new());
             let fx = share_fixture_over(
@@ -11060,6 +11274,119 @@ mod share_tests {
         let plain = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
         assert_eq!(t.fork(&plain).await?, NOTHING_TO_FORK);
         assert_eq!(t.built()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_displayed_fork_keeps_more_than_128_pictures_but_no_missing_one() -> TestResult {
+        use harw_protocol::MediaRef;
+        use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
+        use harw_protocol::session_wire::{
+            DisplayedForkRoleV1, DisplayedForkRowV1, DisplayedForkV1, displayed_fork_body_v1,
+        };
+        use harw_types::{ContentDigest, ItemId};
+
+        let t = Folders::open(Leg::Complete).await?;
+        t.bind_journal()?;
+        let store = harw_media::MediaStore::open_with(
+            t.fx.state.path().join("media"),
+            harw_media::MediaLimits::default(),
+        )?;
+        // Distinct one-pixel images, told apart by one palette byte.
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x44\x00\x3b".to_vec();
+        let mut stored = Vec::new();
+        for n in 0..150_u8 {
+            gif[13] = n;
+            stored.push(store.put(&gif)?);
+        }
+        let distinct: std::collections::HashSet<_> = stored.iter().collect();
+        assert_eq!(distinct.len(), 150);
+        let mut with_missing = stored.clone();
+        with_missing.push(MediaRef::new(
+            ContentDigest::of(b"missing"),
+            stored[0].format(),
+            1,
+            1,
+            1,
+        )?);
+        t.driver
+            .media
+            .set(store)
+            .map_err(|_| "media store already set")?;
+
+        for (pictures, accepted) in [(stored, true), (with_missing, false)] {
+            let id = t.fx.add_row(ThreadOrigin::Cli, None, "titel")?;
+            let item_id = ItemId::new();
+            let mut text = String::from("many pictures");
+            let mut content = vec![ContentPart::Text { text: text.clone() }];
+            for media in &pictures {
+                text.push_str("\n[image]");
+                content.push(ContentPart::Media {
+                    media: media.clone(),
+                    detail: None,
+                });
+            }
+            let item = TurnItem::UserMessage(UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
+                id: item_id.clone(),
+                content,
+            });
+            let record = TranscriptRecord::new(
+                id.clone(),
+                ThreadRef::from_str("root"),
+                0,
+                jiff::Timestamp::now(),
+                RecordKind::Item,
+                serde_json::to_value(&item)?,
+            );
+            // The fork reads the journal, the host takes its head from memory.
+            harw_session_store::TranscriptStore::new(t.root()).append(&record)?;
+            t.transcripts.append(record);
+
+            // The fork needs an open attachment.
+            let (ack, _frames) = t.caller.attach(attach(&id)).await?;
+            let body = displayed_fork_body_v1(&text, &pictures)?;
+            let fork = ForkFrom {
+                session_id: id,
+                before_item: item_id.as_str().to_owned(),
+                displayed: Some(DisplayedForkV1 {
+                    head: ack.head,
+                    rows: vec![DisplayedForkRowV1 {
+                        item_id: item_id.as_str().to_owned(),
+                        role: DisplayedForkRoleV1::User,
+                        body_digest: *ContentDigest::of(&body).as_bytes(),
+                    }],
+                    durable_receipt: true,
+                }),
+            };
+            match t.caller.prepare_displayed_fork(&fork).await {
+                Ok((items, folder, _)) => {
+                    assert!(accepted, "a fork with a missing picture was accepted");
+                    assert!(folder.is_none());
+                    let [TurnItem::UserMessage(message)] = items.as_slice() else {
+                        return Err("expected exactly one user message".into());
+                    };
+                    let kept: Vec<_> = message
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContentPart::Media { media, .. } => Some(media.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(kept, pictures);
+                }
+                Err(HostError::Denied(reason)) => {
+                    assert!(!accepted, "{reason}");
+                    assert!(
+                        reason.contains("missing or exceeds the fork limit"),
+                        "{reason}"
+                    );
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
         Ok(())
     }
 

@@ -56,7 +56,12 @@ enum Action {
 
 impl Authority {
     fn resolve(self, command: Command, now: Instant) -> Result<Action, Status> {
-        if now >= self.until {
+        if now >= self.until
+            || (matches!(
+                command,
+                Command::PreviewMemoryRescan | Command::RescanMemory | Command::MemoryRescanStatus
+            ) && self.sharing.is_none())
+        {
             return Err(Status::RefreshRequired);
         }
         match self.state {
@@ -293,8 +298,21 @@ impl MobilePersonalUiaVisit {
                 };
                 request.validate().map_err(|_| Status::Denied)?;
                 // Only this exact connection can say whether it knows shared memory.
-                let (reply, known) = self.exchange_memory(request, (writing, until)).await?;
-                (memory::project(reply, search, known)?, writing)
+                let rescanning = matches!(request.action, AssistantMemoryAction::Rescan { .. });
+                let (reply, known) = match self.exchange_memory(request, (writing, until)).await {
+                    Err(Status::Revoked | Status::Denied | Status::Busy) if rescanning => {
+                        return Err(Status::Unconfirmed);
+                    }
+                    reply => reply?,
+                };
+                let projection = memory::project(reply, search, known).map_err(|status| {
+                    if rescanning {
+                        Status::Unconfirmed
+                    } else {
+                        status
+                    }
+                })?;
+                (projection, writing)
             }
             Action::MemoryRights(page) => (
                 self.memory_rights(page, grant_revision, sharing_revision, until)

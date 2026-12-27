@@ -183,6 +183,7 @@ internal class ModelManager(private val store: ModelStore) {
         withContext(Dispatchers.IO) {
             ModelDirLock.mutex.withLock {
                 activateLocalModel(filesDir, store.modelsDir().path, modelId)
+                notifyRoomModelChange()
             }
         }
     }
@@ -193,6 +194,7 @@ internal class ModelManager(private val store: ModelStore) {
         withContext(Dispatchers.IO) {
             ModelDirLock.mutex.withLock {
                 deleteModel(store.modelsDir().path, modelId)
+                notifyRoomModelChange()
             }
         }
     }
@@ -247,7 +249,7 @@ internal class ModelManager(private val store: ModelStore) {
             }
         }
         return try {
-            DownloadResult.Done(finalizeModel(dir.path, model.id, progress))
+            DownloadResult.Done(finalizeModel(dir.path, model.id, progress)).also { notifyRoomModelChange() }
         } catch (e: MobileException) {
             val text = e.message ?: store.displayText(R.string.l10n_models_verification_failed)
             if (text.contains(CancelledText)) DownloadResult.Cancelled else DownloadResult.Failed(text)

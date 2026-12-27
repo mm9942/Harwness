@@ -7,6 +7,10 @@ use harw_protocol::session_wire::{RenameParams, SetProjectParams, features};
 
 #[cfg(feature = "onion")]
 pub use exposure::LocalSessionExposure;
+#[cfg(feature = "local-host")]
+mod memory;
+#[cfg(feature = "local-host")]
+pub(crate) use memory::review_sources_current;
 
 use super::{
     BackendKind, ConnectionPhase, CoreState, Link, MobileCore, MobileError, link_supports_projects,
@@ -18,20 +22,137 @@ use super::{
 #[derive(uniffi::Object)]
 pub struct LocalAssistantSessionAccess {
     link: Weak<Link>,
+    stop_review: std::sync::atomic::AtomicBool,
     #[cfg(feature = "onion")]
     shared: Weak<super::Shared>,
     #[cfg(feature = "onion")]
     runtime: Option<tokio::runtime::Handle>,
 }
 
+#[derive(Default, uniffi::Record)]
+pub struct MobileLocalMemoryPage {
+    pub scanned: u32,
+    pub skipped: u32,
+    pub suggestions: Vec<String>,
+    pub next_cursor: Option<String>,
+    pub limited: bool,
+    pub existing_keys: Vec<String>,
+    pub suppressed: bool,
+    /// Opaque version of the active profile, assignment and memory settings.
+    pub revision: Option<String>,
+    /// One source per ordinary chat excerpt. Never sent to a provider.
+    pub sources: Vec<MobileLocalReviewSource>,
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileLocalReviewSource {
+    pub session_id: String,
+    pub snapshot: String,
+}
+
+#[uniffi::export]
+impl LocalAssistantSessionAccess {
+    /// Each scan holds a separate access. Stop its blocking transcript reads
+    /// without shutting down the local host or affecting other visitors.
+    pub fn cancel_memory_review(&self) {
+        self.stop_review
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Finds suggestions in one already authorized local room segment.
+#[uniffi::export]
+pub fn local_memory_suggestions(
+    messages: Vec<String>,
+    saved: Vec<String>,
+) -> MobileLocalMemoryPage {
+    #[cfg(feature = "local-host")]
+    {
+        let mut review = harw_memory::chat_review::ChatReview::excluding(&saved);
+        for message in messages {
+            review.observe(&message);
+        }
+        MobileLocalMemoryPage {
+            scanned: 1,
+            limited: review.limited(),
+            existing_keys: review.existing().map(str::to_owned).collect(),
+            suppressed: review.suppressed(),
+            suggestions: review.finish(),
+            ..MobileLocalMemoryPage::default()
+        }
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        let _ = (messages, saved);
+        MobileLocalMemoryPage {
+            skipped: 1,
+            limited: true,
+            ..MobileLocalMemoryPage::default()
+        }
+    }
+}
+
+/// A bounded prompt containing only prefiltered owner wording.
+#[uniffi::export]
+pub fn memory_review_prompt(excerpts: Vec<String>) -> Option<String> {
+    #[cfg(feature = "local-host")]
+    {
+        harw_memory::chat_review::review_prompt(&excerpts)
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        let _ = excerpts;
+        None
+    }
+}
+
+/// A selection of the original excerpts. Generated text is never returned.
+#[uniffi::export]
+pub fn memory_review_selection(excerpts: Vec<String>, answer: String) -> Option<Vec<u32>> {
+    #[cfg(feature = "local-host")]
+    {
+        harw_memory::chat_review::review_selection(&excerpts, &answer)?
+            .into_iter()
+            .map(|index| u32::try_from(index).ok())
+            .collect()
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        let _ = (excerpts, answer);
+        None
+    }
+}
+
 #[uniffi::export]
 impl MobileCore {
+    /// Reads one bounded page of ordinary, on-device conversations.
+    pub fn local_assistant_memory_page(
+        &self,
+        access: Arc<LocalAssistantSessionAccess>,
+        cursor: Option<String>,
+        uia_id: String,
+        saved: Vec<String>,
+    ) -> Result<MobileLocalMemoryPage, MobileError> {
+        #[cfg(feature = "local-host")]
+        {
+            self.scan_local_memory_page(access, cursor, uia_id, saved)
+        }
+        #[cfg(not(feature = "local-host"))]
+        {
+            let _ = (access, cursor, uia_id, saved);
+            Err(MobileError::Session {
+                detail: crate::local::LOCAL_HOST_UNAVAILABLE.into(),
+            })
+        }
+    }
+
     pub fn local_assistant_session_access(&self) -> Option<Arc<LocalAssistantSessionAccess>> {
         let state = self.shared.state();
         let link = state.active().ok()?;
         is_local(&state, &link).then(|| {
             Arc::new(LocalAssistantSessionAccess {
                 link: Arc::downgrade(&link),
+                stop_review: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "onion")]
                 shared: Arc::downgrade(&self.shared),
                 #[cfg(feature = "onion")]

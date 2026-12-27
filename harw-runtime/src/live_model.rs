@@ -54,7 +54,7 @@
 //! serialisiert. Eine vergiftete Sperre gilt als „keine Live-Wahl"
 //! (Rückfall auf den Stand des Starts), nie als Panik.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -406,14 +406,23 @@ impl LiveModelRouting {
         Ok(())
     }
 
-    /// Konfiguration mit dem Default-Modell, das der Router tatsächlich
-    /// nutzt (Rückfall wie beim Start).
+    /// Konfiguration mit dem Vorgabe-Paar, das der Router tatsächlich nutzt
+    /// (Rückfall wie beim Start). Anbieter und Modell werden immer zusammen
+    /// gesetzt: das Rückfallmodell kann einem anderen Anbieter gehören als
+    /// `default_provider`.
     fn build_config(&self) -> std::borrow::Cow<'_, ResolvedConfig> {
-        if self.config.harness.default_model.is_some() {
+        let harness = &self.config.harness;
+        let Some((provider, model)) = crate::model::effective_default_route(&self.config) else {
+            return std::borrow::Cow::Borrowed(self.config.as_ref());
+        };
+        if harness.default_provider.as_deref() == Some(provider.as_str())
+            && harness.default_model.as_deref() == Some(model.as_str())
+        {
             return std::borrow::Cow::Borrowed(self.config.as_ref());
         }
         let mut config = (*self.config).clone();
-        config.harness.default_model = crate::model::effective_default_model_id(&config);
+        config.harness.default_provider = Some(provider);
+        config.harness.default_model = Some(model);
         std::borrow::Cow::Owned(config)
     }
 
@@ -522,7 +531,8 @@ impl LiveModelControl for LiveModelRouting {
 /// vergleicht aber exakt mit dem Anbieternamen. Darum wird das Ergebnis auf
 /// den kanonischen Namen normalisiert ([`canonical_provider_name`]) — sonst
 /// umginge ein abweichender Schlüssel die Prüfung eines abgeschalteten
-/// Modells.
+/// Modells. Das Ergebnis ist der Name für die Anzeige; den Suchschlüssel der
+/// Tabelle bildet daraus [`lifecycle_vendor_in`].
 fn lifecycle_provider_in(
     config: &ResolvedConfig,
     provider: Option<&str>,
@@ -538,21 +548,45 @@ fn lifecycle_provider_in(
 /// Provider und Modell-ID des Angebots, gegen das der Lebenszyklus geprüft
 /// wird; `None`, wenn kein Provider bekannt ist (nichts zu prüfen).
 ///
-/// Mit **genanntem** Provider wird die Modell-ID providergenau aufgelöst
-/// ([`resolve_model_id_for_provider`]); ohne genannten Provider bleibt es bei
-/// der globalen Auflösung ([`resolve_model_id`]) — dort stammt der Provider
-/// aus demselben Katalogeintrag.
+/// Die Modell-ID wird immer innerhalb dieses Providers aufgelöst
+/// ([`resolve_model_id_for_provider`]), auch wenn keiner genannt ist: so
+/// stammen Provider und ID aus demselben Katalogeintrag.
 fn lifecycle_offering(
     config: &ResolvedConfig,
     provider: Option<&str>,
     model: &str,
 ) -> Option<(String, String)> {
     let offering_provider = lifecycle_provider_in(config, provider, model)?;
-    let model_id = match provider {
-        Some(named) => resolve_model_id_for_provider(config, named, model),
-        None => resolve_model_id(config, model),
-    };
+    let model_id = resolve_model_id_for_provider(config, &offering_provider, model);
     Some((offering_provider, model_id))
+}
+
+/// Suchschlüssel der Lebenszyklus-Tabelle für den Provider `provider`
+/// ([`lifecycle::lifecycle_vendor`] mit seiner Basis-URL); ein nicht
+/// konfigurierter Name bleibt unverändert.
+///
+/// Nur zum Nachschlagen: angezeigt wird immer der konfigurierte Name.
+fn lifecycle_vendor_in<'a>(config: &ResolvedConfig, provider: &'a str) -> &'a str {
+    configured_provider(config, provider).map_or(provider, |entry| {
+        lifecycle::lifecycle_vendor(provider, &entry.base_url)
+    })
+}
+
+/// Der konfigurierte Provider zu `name`: zuerst als Schlüssel der
+/// Provider-Tabelle, sonst über das Feld `name` (bei mehreren der kleinste
+/// Schlüssel).
+fn configured_provider<'a>(
+    config: &'a ResolvedConfig,
+    name: &str,
+) -> Option<&'a harw_config::ProviderToml> {
+    config.providers.get(name).or_else(|| {
+        config
+            .providers
+            .iter()
+            .filter(|(_, provider)| provider.name == name)
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, provider)| provider)
+    })
 }
 
 /// Normalisiert einen Provider-Verweis (Schlüssel oder `name` eines
@@ -563,11 +597,7 @@ fn lifecycle_offering(
 /// öffentlich), damit Laufzeit und Operationen dieselben Providergrenzen
 /// ziehen.
 fn canonical_provider_name<'a>(config: &'a ResolvedConfig, name: &'a str) -> &'a str {
-    config
-        .providers
-        .iter()
-        .find(|(key, provider)| key.as_str() == name || provider.name == name)
-        .map_or(name, |(_, provider)| provider.name.as_str())
+    configured_provider(config, name).map_or(name, |provider| provider.name.as_str())
 }
 
 /// Gehört der Katalogeintrag `entry` zum Provider `provider` (Schlüssel oder
@@ -578,6 +608,33 @@ fn model_belongs_to(
     provider: &str,
 ) -> bool {
     canonical_provider_name(config, &entry.provider) == canonical_provider_name(config, provider)
+}
+
+/// Alle Katalogmodelle, je Anbieter und ID eines, nach Anbieter und ID
+/// sortiert. Anders als [`ResolvedConfig::models`] enthält die Liste auch
+/// Modelle, deren ID mehrere Anbieter führen.
+pub(crate) fn catalog_models(config: &ResolvedConfig) -> Vec<&harw_config::ModelToml> {
+    let providers: BTreeSet<&str> = config
+        .model_index
+        .keys()
+        .map(|target| target.provider.as_str())
+        .chain(config.models.values().map(|entry| entry.provider.as_str()))
+        .collect();
+    providers
+        .into_iter()
+        .flat_map(|provider| config.models_of(provider))
+        .collect()
+}
+
+/// Katalogmodelle des Anbieters `provider` (Schlüssel oder `name`).
+pub(crate) fn models_of_provider<'a>(
+    config: &'a ResolvedConfig,
+    provider: &str,
+) -> Vec<&'a harw_config::ModelToml> {
+    catalog_models(config)
+        .into_iter()
+        .filter(|entry| model_belongs_to(config, entry, provider))
+        .collect()
 }
 
 /// Löst eine Modellkennung (Katalog-Schlüssel, `id` oder Alias) **innerhalb
@@ -595,7 +652,11 @@ fn model_belongs_to(
 /// oder Alias eines Modells eines **anderen** Providers ist: sonst würde aus
 /// `provider-a/<kennung>` still das Modell von Provider B und der
 /// Lebenszyklus-Abgleich liefe gegen die falsche ID.
-fn resolve_model_id_for_provider(config: &ResolvedConfig, provider: &str, model: &str) -> String {
+pub(crate) fn resolve_model_id_for_provider(
+    config: &ResolvedConfig,
+    provider: &str,
+    model: &str,
+) -> String {
     if let Some(entry) = config
         .models
         .get(model)
@@ -603,11 +664,7 @@ fn resolve_model_id_for_provider(config: &ResolvedConfig, provider: &str, model:
     {
         return entry.id.clone();
     }
-    let own: Vec<&harw_config::ModelToml> = config
-        .models
-        .values()
-        .filter(|entry| model_belongs_to(config, entry, provider))
-        .collect();
+    let own = models_of_provider(config, provider);
     if own.iter().any(|entry| entry.id == model) {
         return model.to_owned();
     }
@@ -668,7 +725,21 @@ fn check_explicit_selection_at(
     let Some((provider, model_id)) = lifecycle_offering(config, provider, model) else {
         return Ok(None);
     };
-    lifecycle::enforce_explicit(&provider, &model_id, now)
+    // Der Anbieter-Schlüssel dient nur der Suche in der Tabelle; Fehler und
+    // Warnung nennen den Namen, unter dem der Provider konfiguriert ist.
+    let vendor = lifecycle_vendor_in(config, &provider);
+    match lifecycle::enforce_explicit(vendor, &model_id, now) {
+        Ok(Some(warning)) if vendor != provider => Ok(Some(warning.replacen(
+            &format!("{vendor}/{model_id}"),
+            &format!("{provider}/{model_id}"),
+            1,
+        ))),
+        Ok(warning) => Ok(warning),
+        Err(mut retired) => {
+            retired.provider = provider;
+            Err(retired)
+        }
+    }
 }
 
 /// Entscheidung über die Route einer aufgelösten Kind-Stelle.
@@ -729,7 +800,8 @@ fn internal_route_decision(
             else {
                 return keep;
             };
-            if lifecycle::implicitly_selectable_bundled(&provider, &model_id, now) {
+            let vendor = lifecycle_vendor_in(config, &provider);
+            if lifecycle::implicitly_selectable_bundled(vendor, &model_id, now) {
                 keep
             } else {
                 InternalRouteDecision::FallBack {
@@ -748,20 +820,34 @@ fn internal_route_decision(
 /// # Beschreibung
 /// Grundlage der Modellanzeige (`<provider>/<modell>`): angezeigt wird die
 /// Modell-ID, die tatsächlich angefragt wird, nie ein Alias. Die Auflösung ist
-/// global (ohne Providerbindung); die Lebenszyklus-Prüfung einer Wahl mit
-/// bekanntem Provider löst providergenau auf.
+/// global (ohne Providerbindung); die Lebenszyklus-Prüfung einer Wahl löst
+/// providergenau auf.
+///
+/// Steht ein Alias bei mehreren Providern für verschiedene Modelle, gilt der
+/// Provider aus [`catalog_provider_of`] (der Vorgabe-Provider, wenn er dazu
+/// gehört). Sonst bleibt der Alias unverändert: es wird nicht geraten.
 #[must_use]
 pub fn resolve_model_id(config: &ResolvedConfig, model: &str) -> String {
-    config
-        .models
-        .get(model)
-        .or_else(|| {
-            config
-                .models
-                .values()
-                .find(|entry| entry.id == model || entry.aliases.iter().any(|alias| alias == model))
-        })
-        .map_or_else(|| model.to_owned(), |entry| entry.id.clone())
+    if let Some(entry) = config.models.get(model) {
+        return entry.id.clone();
+    }
+    let catalog = catalog_models(config);
+    if catalog.iter().any(|entry| entry.id == model) {
+        return model.to_owned();
+    }
+    let ids: BTreeSet<&str> = catalog
+        .iter()
+        .filter(|entry| entry.aliases.iter().any(|alias| alias == model))
+        .map(|entry| entry.id.as_str())
+        .collect();
+    if ids.len() > 1 {
+        return catalog_provider_of(config, model).map_or_else(
+            || model.to_owned(),
+            |provider| resolve_model_id_for_provider(config, &provider, model),
+        );
+    }
+    ids.first()
+        .map_or_else(|| model.to_owned(), |id| (*id).to_owned())
 }
 
 /// Setzt ein neu gebautes Backend in den Router ein.
@@ -1930,5 +2016,121 @@ mod tests {
             ))
         );
         Ok(())
+    }
+
+    /// Provider `claude-api` mit der angegebenen Basis-URL.
+    fn claude_api_config(base_url: &str) -> ResolvedConfig {
+        let mut provider = loopback_provider("claude-api", None);
+        provider.base_url = base_url.to_owned();
+        let mut config = ResolvedConfig::default();
+        config.providers.insert("claude-api".to_owned(), provider);
+        config
+    }
+
+    /// Ein eigener Name auf dem offiziellen Host findet die Einträge von
+    /// Anthropic; gemeldet wird der konfigurierte Name. Ein fremder Host
+    /// bleibt unbekannt.
+    #[test]
+    fn renamed_official_provider_shows_the_deprecation_under_its_own_name() -> TestResult {
+        let now = utc(2026, 12, 26, 0)?;
+        let official = claude_api_config("https://api.anthropic.com/v1");
+        let warning = check_explicit_selection_at(
+            &official,
+            Some("claude-api"),
+            "claude-mythos-preview",
+            now,
+        )
+        .map_err(ctx("abgekündigtes Modell bleibt wählbar"))?
+        .ok_or(TestError::Missing("Abkündigungswarnung"))?;
+        assert!(
+            warning.contains("claude-api/claude-mythos-preview"),
+            "{warning}"
+        );
+        assert!(warning.contains("claude-mythos-5"), "{warning}");
+        assert!(!warning.contains("anthropic/"), "{warning}");
+
+        let retired = "claude-sonnet-4-5-20250929";
+        let error = refused_with(check_explicit_selection_at(
+            &official,
+            Some("claude-api"),
+            retired,
+            now,
+        ))?;
+        assert_eq!(error.provider, "claude-api");
+
+        let route = ResolvedInternalModel {
+            point: InternalModelPoint::Explorer,
+            provider: Some("claude-api".to_owned()),
+            model: Some(retired.to_owned()),
+            source: InternalModelSource::MainModel,
+        };
+        let reason = fall_back_reason(internal_route_decision(&official, &route, now))?;
+        assert!(reason.contains("claude-api"), "{reason}");
+
+        let proxy = claude_api_config("https://proxy.example/v1");
+        assert_eq!(
+            check_explicit_selection_at(&proxy, Some("claude-api"), retired, now)
+                .map_err(ctx("fremder Host ist unbekannt"))?,
+            None
+        );
+        Ok(())
+    }
+
+    /// Ein Alias bei zwei Providern folgt dem Vorgabe-Provider; ohne ihn
+    /// bleibt er stehen, statt einen Provider zu raten.
+    #[test]
+    fn shared_alias_follows_the_default_provider_or_stays_unresolved() {
+        let mut config = ResolvedConfig::default();
+        for (id, provider) in [("a-model", "a"), ("b-model", "b")] {
+            config
+                .models
+                .insert(id.to_owned(), model_toml(id, provider, &["shared"]));
+        }
+        assert_eq!(resolve_model_id(&config, "shared"), "shared");
+        for (provider, id) in [("a", "a-model"), ("b", "b-model")] {
+            config.harness.default_provider = Some(provider.to_owned());
+            assert_eq!(resolve_model_id(&config, "shared"), id);
+        }
+    }
+
+    /// `a/m` steht wegen `b/m` nicht in der alten Map, sein Alias gilt
+    /// trotzdem.
+    #[test]
+    fn alias_of_a_shadowed_model_resolves_for_its_provider() {
+        let mut config = ResolvedConfig::default();
+        let shadowed = model_toml("m", "a", &["kurz"]);
+        config.model_index.insert(
+            harw_config::ModelRef::new("a", "m"),
+            harw_config::ModelEntry {
+                effective: shadowed.clone(),
+                reported: shadowed,
+                own_fields: BTreeSet::new(),
+                file: None,
+            },
+        );
+        config
+            .models
+            .insert("m".to_owned(), model_toml("m", "b", &[]));
+        assert_eq!(resolve_model_id_for_provider(&config, "a", "kurz"), "m");
+        assert_eq!(resolve_model_id_for_provider(&config, "b", "kurz"), "kurz");
+        assert_eq!(resolve_model_id(&config, "kurz"), "m");
+    }
+
+    /// Der Rückfall setzt Anbieter und Modell zusammen.
+    #[test]
+    fn build_config_sets_provider_and_model_of_the_fallback() {
+        let mut config = ResolvedConfig::default();
+        config.harness.default_provider = Some("gone".to_owned());
+        config
+            .providers
+            .insert("local".to_owned(), loopback_provider("local", None));
+        config.models.insert(
+            "local-model".to_owned(),
+            model_toml("local-model", "local", &[]),
+        );
+        let routing = LiveModelRouting::new(Arc::new(config));
+        let built = routing.build_config();
+        assert_eq!(built.harness.default_provider.as_deref(), Some("local"));
+        assert_eq!(built.harness.default_model.as_deref(), Some("local-model"));
     }
 }

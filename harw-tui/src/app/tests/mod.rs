@@ -2362,7 +2362,8 @@ fn durable_history_hydrates_core_and_redacts_non_text_visible_content() -> TestR
         event_tx,
     );
     let mut app = test_chat_app()?;
-    install_loaded_history(&mut session, &mut app, history);
+    *session.history_mut() = history;
+    install_loaded_history(&session, &mut app);
 
     assert_eq!(session.history().len(), 6);
     let visible = app
@@ -2419,7 +2420,8 @@ fn resume_hydration_pairs_orphan_result_and_marks_open_call() -> TestResult {
     let mut app = test_chat_app()?;
     // Test prüft die kompakte Darstellung; Default ist seit B8 `Activity`.
     app.conversation.tool_verbosity = ToolVerbosity::Compact;
-    install_loaded_history(&mut session, &mut app, history);
+    *session.history_mut() = history;
+    install_loaded_history(&session, &mut app);
 
     let visible = app
         .conversation
@@ -2503,7 +2505,8 @@ fn resume_hydration_marks_failures_in_default_activity_view() -> TestResult {
         event_tx,
     );
     let mut app = test_chat_app()?.with_verbose_tools(false);
-    install_loaded_history(&mut session, &mut app, history);
+    *session.history_mut() = history;
+    install_loaded_history(&session, &mut app);
     let lines = app
         .conversation
         .cells
@@ -3536,7 +3539,8 @@ fn hydrated_tool_result_leaves_the_call_entry_without_a_duration() -> TestResult
         event_tx,
     );
     let mut app = test_chat_app()?;
-    install_loaded_history(&mut session, &mut app, history);
+    *session.history_mut() = history;
+    install_loaded_history(&session, &mut app);
 
     let call_entry = app
         .session_ui

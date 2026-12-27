@@ -583,7 +583,7 @@ fn test_models_add_and_delete_parse_targets_and_picker_mode() -> TestResult {
     assert!(matches!(
         cli.command,
         Some(Command::Model {
-            action: Some(ModelsAction::Add { target: None })
+            action: Some(ModelsAction::Add { target: None, .. })
         })
     ));
 
@@ -592,7 +592,7 @@ fn test_models_add_and_delete_parse_targets_and_picker_mode() -> TestResult {
     assert!(matches!(
         cli.command,
         Some(Command::Model {
-            action: Some(ModelsAction::Add { target: Some(target) })
+            action: Some(ModelsAction::Add { target: Some(target), .. })
         }) if target == "mistral/mistral-medium-2604"
     ));
 
@@ -601,7 +601,7 @@ fn test_models_add_and_delete_parse_targets_and_picker_mode() -> TestResult {
     assert!(matches!(
         cli.command,
         Some(Command::Model {
-            action: Some(ModelsAction::Remove { target })
+            action: Some(ModelsAction::Remove { target, .. })
         }) if target == "openrouter/meta-llama/x"
     ));
     Ok(())
@@ -1415,7 +1415,7 @@ fn test_model_catalog_refresh_and_remove_parse() -> TestResult {
     assert!(matches!(
         remove.command,
         Some(Command::Model {
-            action: Some(ModelsAction::Remove { target })
+            action: Some(ModelsAction::Remove { target, .. })
         }) if target == "openrouter/x"
     ));
 
@@ -1849,7 +1849,7 @@ fn test_legacy_models_delete_maps_to_model_remove() -> TestResult {
     assert!(matches!(
         cli.command,
         Some(Command::Model {
-            action: Some(ModelsAction::Remove { target })
+            action: Some(ModelsAction::Remove { target, .. })
         }) if target == "a/b"
     ));
     Ok(())
@@ -3035,7 +3035,12 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "Menü und Konfigurationsdialoge; älterer Befehl ohne JSON-Form",
     ),
     // Ältere Verwaltungsbefehle ohne JSON-Form (vor PL-97, nicht Teil von B5).
-    ("harw model", "älterer Befehl ohne JSON-Form"),
+    ("harw model scan", "älterer Befehl ohne JSON-Form"),
+    ("harw model internal", "älterer Befehl ohne JSON-Form"),
+    ("harw model roles", "älterer Befehl ohne JSON-Form"),
+    ("harw model image", "älterer Befehl ohne JSON-Form"),
+    ("harw model default", "älterer Befehl ohne JSON-Form"),
+    ("harw model catalog", "älterer Befehl ohne JSON-Form"),
     ("harw auth", "älterer Befehl; liest Geheimnisse interaktiv"),
     (
         "harw admin",

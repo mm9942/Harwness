@@ -152,6 +152,10 @@ class ChatImageRoutingTest {
         assertEquals(SentImageOutcome.Answered, outcome(old, prompt, notice, answer))
         assertEquals(SentImageOutcome.Waiting, outcome(old, prompt))
         assertEquals(SentImageOutcome.Waiting, outcome(old, prompt, timeout))
+        val olderImages = notice.copy(text = AnsweredImagesNotice)
+        assertEquals(SentImageOutcome.Waiting, outcome(old, prompt, olderImages))
+        assertEquals(SentImageOutcome.Answered, outcome(old, prompt, olderImages, answer))
+        assertEquals(SentImageOutcome.Rejected, outcome(old, prompt, olderImages, notice))
         assertEquals(SentImageOutcome.Waiting, outcome(old, prompt, notice.copy(text = "Quoted: $RejectedImagesNotice")))
         // An older refusal of the same words says nothing about this message.
         assertEquals(SentImageOutcome.Waiting, outcome(user("older"), notice, old, prompt))

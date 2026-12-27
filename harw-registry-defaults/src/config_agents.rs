@@ -46,8 +46,8 @@ use harw_agent_dsl::context_program::RawContextProgramDefinition;
 use harw_agent_dsl::diagnostics::{Severity, SourceFile};
 use harw_agent_dsl::layers::DefinitionLayer;
 use harw_agent_dsl::lower_v2::{
-    DEFAULT_INSTRUCTIONS_FILE, FsInstructionsLoader, InstructionsLoader, LowerSources,
-    diagnostic_for_error, lower_v2,
+    DEFAULT_INSTRUCTIONS_FILE, FsInstructionsLoader, IndexedSource, InstructionsLoader,
+    diagnostic_for_error, lower_indexed,
 };
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::raw::RawAgentDefinition;
@@ -71,7 +71,7 @@ use crate::profile::role_names;
 static BUILTIN_LAYERS: OnceLock<Vec<RawAgentDefinition>> = OnceLock::new();
 
 /// Cache für [`builtin_source_files`].
-static BUILTIN_SOURCE_FILES: OnceLock<Vec<(SourceFile, Option<String>)>> = OnceLock::new();
+static BUILTIN_SOURCE_FILES: OnceLock<Vec<IndexedSource>> = OnceLock::new();
 
 /// Sammelt rekursiv jede `.toml`-Datei unter `dir`.
 fn collect(dir: &'static Dir<'static>, out: &mut Vec<(&'static str, &'static str)>) {
@@ -164,7 +164,7 @@ fn builtin_definition_layers() -> &'static [RawAgentDefinition] {
 /// Der Pfad ist `builtin/<relativer Pfad>` — ein Etikett für Spannen in
 /// Diagnosen, kein Dateisystempfad. Alle Dateien liegen auf
 /// [`DefinitionLayer::BuiltIn`].
-fn builtin_source_files() -> &'static [(SourceFile, Option<String>)] {
+fn builtin_source_files() -> &'static [IndexedSource] {
     BUILTIN_SOURCE_FILES
         .get_or_init(|| {
             builtin_agent_sources()
@@ -175,8 +175,7 @@ fn builtin_source_files() -> &'static [(SourceFile, Option<String>)] {
                         format!("builtin/{path}"),
                         source,
                     );
-                    let id = file.declared_id();
-                    (file, id)
+                    IndexedSource::new(file)
                 })
                 .collect()
         })
@@ -679,7 +678,7 @@ fn parse_definition_sources(
 /// Quelldateien (#22 Welle 1B), dazu die Quellen selbst für die Herkunft.
 struct DefinitionStack<'a> {
     raw: Vec<(DefinitionLayer, RawAgentDefinition)>,
-    files: Vec<SourceFile>,
+    files: Vec<IndexedSource>,
     definitions: &'a BTreeMap<String, DiscoveredDefinitionLayers>,
     /// Die eigenen Kontextprogramme, jeweils mit ihrer Programm-ID.
     programs: Vec<(String, &'a ContextProgramSource)>,
@@ -696,11 +695,11 @@ impl<'a> DefinitionStack<'a> {
         let mut files = Vec::new();
         for definition in definition_layers.values().flatten() {
             raw.push((definition.layer, definition.raw.clone()));
-            files.push(SourceFile::new(
+            files.push(IndexedSource::new(SourceFile::new(
                 definition.layer,
                 definition.path.clone(),
                 definition.text.clone(),
-            ));
+            )));
         }
         let programs = programs
             .iter()
@@ -871,30 +870,27 @@ fn resolve_discovered_definition(
         .map(|builtin| (DefinitionLayer::BuiltIn, builtin.clone()))
         .collect::<Vec<_>>();
     resolver_layers.extend(stack.raw.iter().cloned());
-    let mut files: Vec<SourceFile> = builtin_source_files()
+    let files = builtin_source_files()
         .iter()
-        .filter(|(_, declared)| declared.as_deref() != Some(target_label.as_str()))
-        .map(|(file, _)| file.clone())
-        .collect();
-    files.extend(stack.files.iter().cloned());
+        .filter(|file| file.declared_id() != Some(target_label.as_str()))
+        .chain(stack.files.iter());
 
     let resolved_definition =
         resolve_definition(target_id, &resolver_layers, OffsetDateTime::now_utc()).map_err(
             |error| {
-                let diagnostic = diagnostic_for_error(&error, &files, target_id);
+                let originals: Vec<_> = files.clone().map(|file| file.file().clone()).collect();
+                let diagnostic = diagnostic_for_error(&error, &originals, target_id);
                 ConfigError::Invalid(format!(
                     "failed to resolve agent definition '{id}' from {paths}:\n{diagnostic}"
                 ))
             },
         )?;
-    let sources = LowerSources::new(&files)
-        .with_instructions(loader)
-        .with_context_programs(programs);
-    let ir = lower_v2(&resolved_definition, &sources).map_err(|diagnostics| {
-        ConfigError::Invalid(format!(
-            "failed to lower agent definition '{id}' from {paths}:\n{diagnostics}"
-        ))
-    })?;
+    let ir =
+        lower_indexed(&resolved_definition, files, loader, programs).map_err(|diagnostics| {
+            ConfigError::Invalid(format!(
+                "failed to lower agent definition '{id}' from {paths}:\n{diagnostics}"
+            ))
+        })?;
     for diagnostic in &ir.trace.diagnostics {
         if diagnostic.severity == Severity::Warning {
             tracing::warn!(
@@ -1048,12 +1044,12 @@ specialization = "{specialization}"
         assert!(
             files
                 .iter()
-                .any(|(_, id)| id.as_deref() == Some("harwness.agent.worker-base@1"))
+                .any(|file| file.declared_id() == Some("harwness.agent.worker-base@1"))
         );
         assert!(
             files
                 .iter()
-                .all(|(file, _)| file.label().starts_with("builtin/"))
+                .all(|file| file.file().label().starts_with("builtin/"))
         );
         let programs = builtin_context_program_sources();
         assert!(programs.iter().any(|(name, _)| *name == "explore"));
@@ -1070,6 +1066,44 @@ specialization = "{specialization}"
         assert!(agents.agent_irs.is_empty());
         assert!(agents.agent_definition_dirs.is_empty());
         assert!(agents.agent_definition_meta.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shadowed_builtin_does_not_supply_instructions_to_the_new_target() -> TestResult {
+        let base = test_directory("indexed-collision")?;
+        let id = "harwness.agent.explorer@1";
+        write_definition(
+            &base,
+            "local",
+            &worker_definition(id, "local", "admitted = []"),
+        )?;
+        let other = "user.agent.sibling@1";
+        write_definition(
+            &base,
+            "sibling",
+            &worker_definition(other, "sibling", "admitted = []"),
+        )?;
+        std::fs::write(base.join("agents/sibling/system.md"), "Only for sibling")
+            .map_err(ctx("system.md"))?;
+        let (_, agents) = discover(std::slice::from_ref(&base), "discover collision")?;
+        assert_eq!(
+            agents
+                .agent_definition_meta
+                .get(id)
+                .ok_or(TestError::Missing("local"))?
+                .instructions,
+            None
+        );
+        assert_eq!(
+            agents
+                .agent_definition_meta
+                .get(other)
+                .ok_or(TestError::Missing("sibling"))?
+                .instructions
+                .as_deref(),
+            Some("Only for sibling")
+        );
         Ok(())
     }
 

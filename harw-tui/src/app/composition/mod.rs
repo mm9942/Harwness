@@ -74,6 +74,7 @@ impl ChatApp {
 
         Self {
             conversation: ConversationUi {
+                projection: Default::default(),
                 cells: Vec::new(),
                 reasoning_mode: ReasoningDisplayMode::default(),
                 child_cells: HashMap::new(),

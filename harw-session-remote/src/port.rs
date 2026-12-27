@@ -238,6 +238,25 @@ fn session_ref(session: SessionId) -> SessionRef {
 }
 
 impl SessionPort for RemotePort {
+    fn app_adapter_companion(
+        &self,
+        call: harw_protocol::app_adapter::companion::Call,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::companion::Response> {
+        Box::pin(async move {
+            self.connection.call(harw_protocol::app_adapter::METHOD, &call, Effect::None).await
+        })
+    }
+
+    fn app_adapter_job(
+        &self,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
+        Box::pin(async move {
+            // One attempt on this connection. Never replay an uncertain submit.
+            self.connection.call(harw_protocol::app_adapter::METHOD, &request, Effect::None).await
+        })
+    }
+
     /// `session.hello` already ran when the connection was established (the
     /// host refuses a second one); this returns that acknowledgement. The
     /// label and caps of `params` were fixed at connect time through

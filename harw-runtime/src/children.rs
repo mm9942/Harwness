@@ -2053,9 +2053,9 @@ impl RuntimeChildRegistryFactory {
     /// `config.harness.default_provider`/`default_model`. In jedem Fall
     /// (Hauptmodell-Fallback wie regulär aufgelöste Stelle): die
     /// `default_reasoning_effort`-Felder der in
-    /// `config.providers`/`config.models` unter der so bestimmten ID
-    /// hinterlegten Einträge, je `None` bei fehlendem Eintrag oder fehlender
-    /// ID.
+    /// `config` unter dem so bestimmten Paar aus Provider und Modell-ID
+    /// hinterlegten Einträge ([`crate::assembly::route_model`]), je `None` bei
+    /// fehlendem Eintrag oder fehlender ID.
     fn reasoning_effort_defaults_for_point(
         &self,
         point: InternalModelPoint,
@@ -2077,7 +2077,7 @@ impl RuntimeChildRegistryFactory {
                 .and_then(|provider| provider.default_reasoning_effort);
             let model_default = model_id
                 .as_deref()
-                .and_then(|id| config.models.get(id))
+                .and_then(|id| crate::assembly::route_model(config, provider_id.as_deref(), id))
                 .and_then(|model| model.default_reasoning_effort);
             return (provider_default, model_default);
         }
@@ -2089,7 +2089,7 @@ impl RuntimeChildRegistryFactory {
         let model_default = resolved
             .model
             .as_deref()
-            .and_then(|id| config.models.get(id))
+            .and_then(|id| crate::assembly::route_model(config, resolved.provider.as_deref(), id))
             .and_then(|model| model.default_reasoning_effort);
         (provider_default, model_default)
     }
@@ -2129,6 +2129,73 @@ impl RuntimeChildRegistryFactory {
             provider_id,
             model_id,
         ))
+    }
+
+    /// Gibt dem Kind-Provider die Grenzen seines eigenen Anbieters mit, wenn
+    /// mehrere Anbieter die Modell-ID führen.
+    ///
+    /// # Description
+    /// Die Admission kennt nur die ID und rechnet dann mit dem kleinsten
+    /// Fenster. Liefert die Suche nach der ID schon den richtigen Eintrag,
+    /// bleibt der Provider unverändert. Ruft bewusst keine der
+    /// `pinned_*_for_request`-Methoden auf: sie führen über
+    /// `model_for_request` hierher zurück.
+    fn with_route_limits(
+        &self,
+        request: ChildModelRequest<'_>,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Arc<dyn ModelProvider> {
+        let limits = self.reasoning_effort_config.as_deref().and_then(|config| {
+            let model = provider
+                .pinned_model_id()
+                .or_else(|| self.main_model_for_request(request))?;
+            let provider_id = provider
+                .pinned_provider_id()
+                .or_else(|| self.main_provider_for_request(request))?;
+            crate::assembly::shared_model_limits(config, &provider_id, &model)
+        });
+        match limits {
+            Some(limits) => Arc::new(RouteLimitsProvider {
+                inner: provider,
+                limits,
+            }),
+            None => provider,
+        }
+    }
+}
+
+/// Kind-Provider mit den Grenzen seiner Route aus Anbieter und Modell
+/// ([`RuntimeChildRegistryFactory::with_route_limits`]). Alles andere, auch
+/// eigene Grenzen, kommt vom inneren Provider.
+struct RouteLimitsProvider {
+    inner: Arc<dyn ModelProvider>,
+    limits: harw_core::ActiveModelLimits,
+}
+
+impl ModelProvider for RouteLimitsProvider {
+    fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        self.inner.respond(request)
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.inner.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.inner.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.inner.pacing_wait()
+    }
+
+    fn active_model_limits(
+        &self,
+        session: &harw_types::SessionId,
+    ) -> Option<harw_core::ActiveModelLimits> {
+        self.inner
+            .active_model_limits(session)
+            .or(Some(self.limits))
     }
 }
 
@@ -2997,12 +3064,13 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         }
         // Runde 5, Teil G: UIA-Worker-Fabrik → eigene Wahl je Rolle.
         if let Some(routing) = &self.uia_worker_routing {
-            return Ok(routing.model_for_role(request.role));
+            return Ok(self.with_route_limits(request, routing.model_for_role(request.role)));
         }
-        match self.internal_point_for_request(request) {
-            Some(point) => Ok(self.pinned_model_for_point(request.role, point)),
-            None => Ok(self.main_model()),
-        }
+        let provider = match self.internal_point_for_request(request) {
+            Some(point) => self.pinned_model_for_point(request.role, point),
+            None => self.main_model(),
+        };
+        Ok(self.with_route_limits(request, provider))
     }
 
     /// Das Modell, das der Kind-Provider dieser Anfrage fest anspricht.
@@ -4237,6 +4305,109 @@ mod tests {
         .map_err(ctx("factory builds"))?
         .with_internal_models(internal_models)
         .with_reasoning_effort_config(Arc::new(config)))
+    }
+
+    /// Wie [`factory_with_worker_complex_effort_defaults`], aber alle Anbieter
+    /// aus `offers` führen `acme-model`. In der alten Map steht nur der letzte,
+    /// wie nach dem Laden. Die Stelle ist auf `pinned` festgelegt.
+    fn factory_with_shared_model(
+        pinned: &str,
+        offers: &[(&str, &str, u64, u64)],
+    ) -> TestResult<RuntimeChildRegistryFactory> {
+        let mut config = harw_config::ResolvedConfig::default();
+        for &(name, effort, window, max_tokens) in offers {
+            let mut provider = test_provider_toml(None)?;
+            provider.name = name.to_owned();
+            config.providers.insert(name.to_owned(), provider);
+            let mut model = test_model_toml(Some(effort))?;
+            model.provider = name.to_owned();
+            model.context_window = Some(window);
+            model.max_tokens = Some(max_tokens);
+            config.models.insert(model.id.clone(), model.clone());
+            config.model_index.insert(
+                harw_config::ModelRef::new(name, model.id.as_str()),
+                harw_config::ModelEntry {
+                    effective: model.clone(),
+                    reported: model,
+                    own_fields: BTreeSet::new(),
+                    file: None,
+                },
+            );
+        }
+        let chain = test_chain(&config);
+        let internal_models = HashMap::from([(
+            InternalModelPoint::WorkerComplex,
+            harw_config::ResolvedInternalModel {
+                point: InternalModelPoint::WorkerComplex,
+                provider: Some(pinned.to_owned()),
+                model: Some("acme-model".to_owned()),
+                source: harw_config::InternalModelSource::Explicit,
+            },
+        )]);
+        Ok(RuntimeChildRegistryFactory::new(
+            test_project(),
+            Arc::new(harw_core::EchoModelProvider::new("echo")),
+            chain,
+        )
+        .map_err(ctx("factory builds"))?
+        .with_internal_models(internal_models)
+        .with_reasoning_effort_config(Arc::new(config)))
+    }
+
+    #[test]
+    fn a_child_gets_effort_and_limits_of_its_own_provider() -> TestResult {
+        let acme = ("acme", "low", 32_000, 2_000);
+        let other = ("other", "high", 64_000, 1_000);
+        let request = ChildModelRequest {
+            role: role_names::EXECUTOR,
+            complexity: Some(harw_core::TaskComplexity::Complex),
+            parent_role: None,
+        };
+        let session = harw_types::SessionId::new();
+        for offers in [[acme, other], [other, acme]] {
+            for (name, _, window, max_tokens) in offers {
+                let factory = factory_with_shared_model(name, &offers)?;
+                let (_, effort) = factory
+                    .reasoning_effort_defaults_for_role_task(request.role, request.complexity);
+                let expected = if name == "acme" {
+                    harw_types::ReasoningEffort::Low
+                } else {
+                    harw_types::ReasoningEffort::High
+                };
+                assert_eq!(effort, Some(expected), "{name}");
+                let model = factory
+                    .model_for_request(request)
+                    .map_err(ctx("child model"))?;
+                assert_eq!(
+                    model.active_model_limits(&session),
+                    Some(harw_core::ActiveModelLimits {
+                        window_tokens: window,
+                        max_output_tokens: Some(max_tokens),
+                        thinking: false,
+                    }),
+                    "{name}"
+                );
+                assert_eq!(model.pinned_model_id().as_deref(), Some("acme-model"));
+                assert_eq!(model.pinned_provider_id().as_deref(), Some(name));
+            }
+        }
+
+        // Ein einziger Anbieter: die Suche nach der ID genügt.
+        let single = factory_with_shared_model("acme", &[acme])?
+            .model_for_request(request)
+            .map_err(ctx("child model"))?;
+        assert_eq!(single.active_model_limits(&session), None);
+
+        // Ein Anbieter ohne dieses Modell erbt keinen fremden Eintrag.
+        let factory = factory_with_shared_model("unknown", &[acme, other])?;
+        let (_, effort) =
+            factory.reasoning_effort_defaults_for_role_task(request.role, request.complexity);
+        assert_eq!(effort, None);
+        let model = factory
+            .model_for_request(request)
+            .map_err(ctx("child model"))?;
+        assert_eq!(model.active_model_limits(&session), None);
+        Ok(())
     }
 
     #[test]

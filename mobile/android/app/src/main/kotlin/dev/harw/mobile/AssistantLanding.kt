@@ -175,7 +175,7 @@ internal fun AssistantLandingScreen(
     Column(Modifier.fillMaxSize()) {
         HarwHeader(stringResource(R.string.personal_uia_title), onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(

@@ -69,6 +69,12 @@
 //! - Neuladen: ob ein Job einer früheren Sitzung noch lebt, prüft
 //!   `recovered_liveness` über `/proc` (nur Tests ersetzen die Prüfung,
 //!   `JobManager::with_liveness`).
+//! - Aufräumen: ganze Job-Verzeichnisse beendeter Jobs jenseits der Grenzen
+//!   aus [`JobManager::set_record_retention`] entfernt ein Hintergrundlauf
+//!   (beim Setzen und bei Starts, höchstens stündlich). Nur ein bewiesenes
+//!   Ende zählt (`record_end_proven`), nie ein laufender oder ungeklärter
+//!   Job; Symlinks werden nie verfolgt. Ohne gesetzte Grenzen wird nichts
+//!   gelöscht.
 //!
 //! # Nebenläufigkeit
 //! `Send + Sync`; interne `std::sync::Mutex` werden nie über ein `await`
@@ -130,6 +136,19 @@ const IDENTITY_REFRESH: Duration = Duration::from_secs(2);
 pub const DEFAULT_MAX_PIPED_LINE_BYTES: usize = 1024 * 1024;
 /// Vorgabe für [`JobManagerConfig::max_log_bytes`]: 64 MiB je Logdatei.
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// Mindestabstand zweier automatischer Aufräumläufe über die
+/// Job-Verzeichnisse.
+const RECORD_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+/// So lange nach seinem Ende entfernt keine Regel ein Job-Verzeichnis:
+/// Aufrufer fragen einen gerade beendeten Job noch ab oder stoppen ihn.
+const RECORD_GRACE: Duration = Duration::from_secs(3600);
+/// Zeitbudget eines Aufräumlaufs; geprüft vor jedem Entfernen.
+const RECORD_SWEEP_BUDGET: Duration = Duration::from_secs(10);
+/// Größte `meta.json`, die das Aufräumen liest.
+const MAX_RECORD_META_BYTES: u64 = 1024 * 1024;
+/// Namensanfang eines Job-Verzeichnisses, das gerade entfernt wird (oder
+/// dessen Entfernen unterbrochen wurde).
+const REMOVING_PREFIX: &str = ".removing-";
 
 /// Einstellungen der Job-Verwaltung.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +224,21 @@ impl JobManagerConfig {
             }
         }
     }
+}
+
+/// Grenzen für die Verzeichnisse beendeter Jobs
+/// ([`JobManager::set_record_retention`]); die Montage füllt sie aus
+/// `[retention.job_logs]`. `None` heißt: diese Grenze gilt nicht.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobRecordRetention {
+    /// Höchstalter seit dem Ende des Jobs.
+    pub max_age: Option<Duration>,
+    /// Höchstgröße aller beendeten Job-Verzeichnisse zusammen.
+    pub max_bytes: Option<u64>,
+    /// Höchstzahl beendeter Job-Verzeichnisse.
+    pub max_records: Option<u64>,
+    /// So viele der zuletzt beendeten bleiben unabhängig von jeder Grenze.
+    pub keep_newest: u64,
 }
 
 /// Wer eine Operation auslöst.
@@ -916,6 +950,20 @@ impl JobEntry {
         lock(&self.state).meta.state
     }
 
+    /// Ob diese Sitzung mit dem Job fertig ist: Endzustand, kein laufender
+    /// Stop, kein laufender Überwachungs-Task. `state` ist wieder frei,
+    /// bevor `monitor` genommen wird.
+    fn is_idle(&self) -> bool {
+        let settled = {
+            let state = lock(&self.state);
+            state.meta.state.is_terminal() && !state.stopping
+        };
+        settled
+            && lock(&self.monitor)
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+    }
+
     /// Schreibt `meta.json` nach bestem Bemühen; ein Fehler wird nur
     /// gewarnt (Fortschritt, Ende, Ablösen: der nächste Schreibzugriff holt
     /// es nach). Wo eine Wirkung vom Vermerk abhängt (`job.suspend`), gilt
@@ -1146,6 +1194,207 @@ fn read_meta(dir: &Path) -> Option<JobMeta> {
     serde_json::from_slice(&text).ok()
 }
 
+/// Wie [`read_meta`] für das Aufräumen: nur eine reguläre Datei (kein
+/// Symlink, keine FIFO) mit höchstens [`MAX_RECORD_META_BYTES`].
+fn read_record_meta(dir: &Path) -> Option<JobMeta> {
+    let path = dir.join(META_FILE);
+    let found = fs::symlink_metadata(&path).ok()?;
+    if !found.file_type().is_file() || found.len() > MAX_RECORD_META_BYTES {
+        return None;
+    }
+    let file = File::open(&path).ok()?;
+    let mut text = Vec::new();
+    // One byte more than allowed shows a file that grew after the check.
+    let mut capped = io::Read::take(file, MAX_RECORD_META_BYTES + 1);
+    io::Read::read_to_end(&mut capped, &mut text).ok()?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_RECORD_META_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&text).ok()
+}
+
+/// Ob `meta` ein Ende belegt, nach dem kein Prozess des Jobs mehr läuft.
+///
+/// # Description
+/// Der Endzustand allein genügt nicht: [`JobState::Unknown`] heißt
+/// ungeklärt, `job.stop` verzeichnet `Stopped` auch, wenn der Prozess das
+/// Warten nach SIGKILL überlebt, und [`Monitor::finish`] verzeichnet `Failed`
+/// ohne Code und Signal, wenn das Warten selbst scheiterte. Nötig ist einer
+/// dieser Belege:
+/// - Exit-Code oder Signal: die Überwachung hat das Ende eingesammelt;
+/// - eine PID, deren Prozess nachweislich fort ist ([`Liveness::Exited`];
+///   `Mismatch` und `Unverifiable` genügen nicht);
+/// - ein gescheiterter Start ohne PID ([`failed_before_start`]).
+fn record_end_proven(meta: &JobMeta, liveness: LivenessCheck) -> bool {
+    let ended = matches!(
+        meta.state,
+        JobState::Succeeded | JobState::Failed | JobState::Stopped
+    );
+    if !ended || meta.ended_at.is_none() || meta.suspended_at.is_some() {
+        return false;
+    }
+    meta.exit_code.is_some()
+        || meta.signal.is_some()
+        || failed_before_start(meta)
+        || (meta.pid.is_some() && liveness(meta) == Liveness::Exited)
+}
+
+/// Ob der Start scheiterte, bevor ein Prozess lief. Ein Kind-Agent
+/// ([`ManagedJobOrigin::AgentChild`]) startet mit Pipes; deren Übergabe kann
+/// auch nach dem Prozessstart scheitern, ohne dass eine PID vermerkt ist.
+/// Sein `launch_error` belegt deshalb kein Ende, ebenso wenig der eines Jobs
+/// unbekannter Herkunft.
+fn failed_before_start(meta: &JobMeta) -> bool {
+    meta.launch_error.is_some()
+        && meta.pid.is_none()
+        && matches!(
+            meta.resolved_origin(),
+            Some(ManagedJobOrigin::Tool { .. } | ManagedJobOrigin::Operator)
+        )
+}
+
+/// Alter eines Endes; ein Ende in der Zukunft zählt als eben erst.
+fn record_age(ended_at: Timestamp, now: Timestamp) -> Duration {
+    Duration::try_from(now.duration_since(ended_at)).unwrap_or(Duration::ZERO)
+}
+
+/// Endzeitpunkt des Jobs `id`, wenn sein Verzeichnis `dir` entfernt werden
+/// darf: lesbare `meta.json` bekannter Version zu genau dieser Kennung, ein
+/// bewiesenes Ende und mindestens [`RECORD_GRACE`] danach; sonst `None`.
+fn removable_since(
+    dir: &Path,
+    id: &JobId,
+    liveness: LivenessCheck,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    let meta = read_record_meta(dir)?;
+    if meta.version > META_VERSION || meta.job_id != *id || !record_end_proven(&meta, liveness) {
+        return None;
+    }
+    meta.ended_at
+        .filter(|ended_at| record_age(*ended_at, now) >= RECORD_GRACE)
+}
+
+/// Summe der Größen der direkten Einträge von `dir` (`lstat`).
+///
+/// # Errors
+/// Jeder Lesefehler: eine unbekannte Größe ist nie 0.
+fn record_bytes(dir: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    for child in fs::read_dir(dir)? {
+        let found = fs::symlink_metadata(child?.path())?;
+        total = total.saturating_add(found.len());
+    }
+    Ok(total)
+}
+
+/// Ob `path` selbst ein Verzeichnis ist (`lstat`: kein Symlink auf eines).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_dir())
+}
+
+/// Die Kennung, wenn `name` genau ihr Text ist (`JobId::parse` kürzt
+/// Leerraum am Rand).
+fn exact_job_id(name: &str) -> Option<JobId> {
+    JobId::parse(name).filter(|id| id.as_str() == name)
+}
+
+/// Das Verzeichnis eines nachweislich beendeten Jobs beim Aufräumen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordCandidate {
+    id: JobId,
+    ended_at: Timestamp,
+    bytes: u64,
+}
+
+/// Wählt aus, was `retention` überschreitet (älteste zuerst): erst nach
+/// Alter, dann nach Zahl, dann nach Größe, wie `harw_retention::sweep`. Die
+/// neuesten `keep_newest` nimmt keine Regel.
+fn select_records(
+    mut candidates: Vec<RecordCandidate>,
+    retention: JobRecordRetention,
+    now: Timestamp,
+) -> Vec<JobId> {
+    candidates.sort_by(|a, b| {
+        b.ended_at
+            .cmp(&a.ended_at)
+            .then_with(|| b.id.as_str().cmp(a.id.as_str()))
+    });
+    let protected = usize::try_from(retention.keep_newest).unwrap_or(usize::MAX);
+    let mut survivors = candidates.len();
+    let mut total = candidates
+        .iter()
+        .map(|candidate| candidate.bytes)
+        .fold(0u64, u64::saturating_add);
+    let max_records = retention
+        .max_records
+        .map_or(usize::MAX, |max| usize::try_from(max).unwrap_or(usize::MAX));
+    let mut selected = Vec::new();
+    // Oldest first: the aged ones form the head of this order, so one pass
+    // applies the three rules in their order.
+    for candidate in candidates.into_iter().skip(protected).rev() {
+        let aged = retention
+            .max_age
+            .is_some_and(|max_age| record_age(candidate.ended_at, now) > max_age);
+        let too_many = survivors > max_records;
+        let too_big = retention.max_bytes.is_some_and(|max| total > max);
+        if !(aged || too_many || too_big) {
+            break;
+        }
+        survivors = survivors.saturating_sub(1);
+        total = total.saturating_sub(candidate.bytes);
+        selected.push(candidate.id);
+    }
+    selected
+}
+
+/// Zähler eines Aufräumlaufs ([`JobManager::sweep_records`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RecordSweep {
+    /// Entfernte Verzeichnisse, auch Reste unterbrochener Läufe.
+    removed: usize,
+    /// Beendete Jobs, die bleiben (innerhalb der Grenzen oder Zeit um).
+    kept: usize,
+    /// Unberührte Einträge: laufend, ungeklärt, zu frisch oder fremd.
+    skipped: usize,
+    /// Gescheitertes Entfernen; der nächste Lauf versucht es erneut.
+    failed: usize,
+    /// Das Zeitbudget war vor dem Ende verbraucht.
+    timed_out: bool,
+}
+
+impl RecordSweep {
+    /// Verbucht das Löschen eines schon umbenannten Verzeichnisses.
+    fn count_deletion(&mut self, deleted: bool) {
+        if deleted {
+            self.removed += 1;
+        } else {
+            self.failed += 1;
+        }
+    }
+}
+
+/// Ergebnis der Übernahme eines Job-Verzeichnisses zum Löschen.
+enum RecordClaim {
+    /// Umbenannt nach `.removing-<id>`; gehört jetzt diesem Lauf.
+    Claimed(PathBuf),
+    /// Schon fort (ein anderer harw-Prozess war schneller).
+    Gone,
+    /// Seit der Auswahl nicht mehr entfernbar.
+    Busy,
+    /// Umbenennen scheiterte.
+    Failed,
+}
+
+/// Löscht ein Verzeichnis, ohne Symlinks darin zu folgen (`std`); ein schon
+/// fehlendes gilt als gelöscht.
+fn delete_record(dir: &Path) -> bool {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => true,
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 // Warnung beim Neuladen, wenn die Identität eines nicht beendeten Jobs einer
 // früheren Sitzung mit vermerkter PID nicht passt (PID wiederverwendet, keine
 // Startzeit): sie geht an den Besitzer. Eine nicht prüfbare Identität mit PID
@@ -1324,6 +1573,11 @@ pub struct JobManager {
     // `finalize_detached`, Stop)? Im Betrieb `recovered_liveness`; nur Tests
     // setzen eine andere (`with_liveness`).
     liveness: LivenessCheck,
+    // Grenzen für Verzeichnisse beendeter Jobs (`set_record_retention`);
+    // `None`: es wird nichts entfernt.
+    record_retention: Mutex<Option<JobRecordRetention>>,
+    // Beginn des letzten automatischen Aufräumlaufs dieser Sitzung.
+    last_record_sweep: Mutex<Option<Instant>>,
 }
 
 /// Releases admission on every early return, including cancellation while
@@ -1418,6 +1672,8 @@ impl JobManager {
             suspend_ops: Mutex::new(()),
             dir_sync: Mutex::new(dir_sync),
             liveness,
+            record_retention: Mutex::new(None),
+            last_record_sweep: Mutex::new(None),
         });
         manager.reload(&jobs_dir);
         manager.spawn_detached_watch();
@@ -1466,8 +1722,9 @@ impl JobManager {
     /// bewiesen) oder [`JobState::Unknown`]. Passt die Identität nicht (PID
     /// wiederverwendet, keine Startzeit), geht zusätzlich eine
     /// [`JobEvent::Warning`] an den Besitzer; der Prozess wird nie
-    /// signalisiert. Temporäre Dateien (`meta.json.tmp`) und Verzeichnisse
-    /// ohne lesbare `meta.json` werden übergangen.
+    /// signalisiert. Temporäre Dateien (`meta.json.tmp`), Verzeichnisse
+    /// ohne lesbare `meta.json` und Reste eines unterbrochenen Aufräumens
+    /// (`.removing-…`) werden übergangen.
     fn reload(&self, jobs_dir: &Path) {
         let Ok(entries) = fs::read_dir(jobs_dir) else {
             return;
@@ -1475,6 +1732,13 @@ impl JobManager {
         let mut loaded = 0usize;
         let mut warnings = Vec::new();
         for dir_entry in entries.flatten() {
+            if dir_entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(REMOVING_PREFIX))
+            {
+                continue;
+            }
             let dir = dir_entry.path();
             let Some(meta) = self.reload_entry(&dir, &mut warnings) else {
                 continue;
@@ -1532,6 +1796,174 @@ impl JobManager {
             if let Err(err) = write_meta(dir, meta) {
                 warn!(job_id = %meta.job_id, error = %err, "job meta.json not updated");
             }
+        }
+    }
+
+    /// Setzt die Grenzen für die Verzeichnisse beendeter Jobs
+    /// (`[retention.job_logs]`, `max_files` als Zahl der Verzeichnisse) und
+    /// räumt im Hintergrund auf; danach höchstens stündlich bei Starts.
+    ///
+    /// # Description
+    /// Entfernt werden nur ganze Verzeichnisse von Jobs, deren Ende bewiesen
+    /// ist und mindestens eine Stunde zurückliegt. Ohne diesen Aufruf und mit
+    /// `None` (Aufbewahrung abgeschaltet) beginnt kein Lauf. Außerhalb einer
+    /// Tokio-Runtime räumt erst der nächste Start auf.
+    pub fn set_record_retention(self: &Arc<Self>, retention: Option<JobRecordRetention>) {
+        *lock(&self.record_retention) = retention;
+        self.sweep_records_if_due();
+    }
+
+    /// Stößt einen fälligen Aufräumlauf an, ohne auf ihn zu warten; ein Start
+    /// hängt nie von ihm ab.
+    fn sweep_records_if_due(self: &Arc<Self>) {
+        let Some(retention) = *lock(&self.record_retention) else {
+            return;
+        };
+        // Before the interval is consumed: without a runtime nothing runs.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut last = lock(&self.last_record_sweep);
+            if last.is_some_and(|at| at.elapsed() < RECORD_SWEEP_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let manager = Arc::clone(self);
+        drop(runtime.spawn_blocking(move || manager.sweep_records(retention, Timestamp::now())));
+    }
+
+    /// Entfernt die Verzeichnisse beendeter Jobs jenseits von `retention`.
+    ///
+    /// # Description
+    /// Es entscheidet die `meta.json` auf der Platte zusammen mit dem eigenen
+    /// Eintrag im Speicher. Mehrere harw-Prozesse können sich das
+    /// Verzeichnis teilen: übernommen wird per `rename`, wer zu spät kommt,
+    /// findet nichts mehr vor. Symlinks und fremde Einträge bleiben
+    /// unberührt. Ins Log gehen nur Zahlen.
+    ///
+    /// # Concurrency
+    /// Blockierend (Dateisystem, `/proc`); nie auf einem async-Thread. Die
+    /// Sperre `jobs` wird nur je Übernahme gehalten, nie beim Löschen.
+    fn sweep_records(&self, retention: JobRecordRetention, now: Timestamp) -> RecordSweep {
+        let begun = Instant::now();
+        let mut sweep = RecordSweep::default();
+        let jobs_dir = self.config.jobs_dir();
+        if !is_real_dir(&jobs_dir) {
+            return sweep;
+        }
+        let Ok(entries) = fs::read_dir(&jobs_dir) else {
+            return sweep;
+        };
+        let mut leftovers = Vec::new();
+        let mut candidates = Vec::new();
+        for dir_entry in entries.flatten() {
+            let dir = dir_entry.path();
+            let name = dir_entry.file_name();
+            let Some(name) = name.to_str().filter(|_| is_real_dir(&dir)) else {
+                sweep.skipped += 1;
+                continue;
+            };
+            if name
+                .strip_prefix(REMOVING_PREFIX)
+                .and_then(exact_job_id)
+                .is_some()
+            {
+                leftovers.push(dir);
+            } else if let Some(candidate) = self.record_candidate(&dir, name, now) {
+                candidates.push(candidate);
+            } else {
+                sweep.skipped += 1;
+            }
+        }
+        for dir in leftovers {
+            if begun.elapsed() >= RECORD_SWEEP_BUDGET {
+                sweep.timed_out = true;
+                break;
+            }
+            sweep.count_deletion(delete_record(&dir));
+        }
+        sweep.kept = candidates.len();
+        for id in select_records(candidates, retention, now) {
+            if begun.elapsed() >= RECORD_SWEEP_BUDGET {
+                sweep.timed_out = true;
+                break;
+            }
+            sweep.kept = sweep.kept.saturating_sub(1);
+            match self.claim_record(&jobs_dir, &id, now) {
+                RecordClaim::Claimed(dir) => sweep.count_deletion(delete_record(&dir)),
+                RecordClaim::Gone => {}
+                RecordClaim::Busy => sweep.skipped += 1,
+                RecordClaim::Failed => sweep.failed += 1,
+            }
+        }
+        let RecordSweep {
+            removed,
+            kept,
+            skipped,
+            failed,
+            timed_out,
+        } = sweep;
+        if failed > 0 {
+            warn!(
+                removed,
+                kept, skipped, failed, timed_out, "job records not all removed"
+            );
+        } else if removed > 0 {
+            info!(
+                removed,
+                kept, skipped, timed_out, "finished job records removed"
+            );
+        }
+        sweep
+    }
+
+    /// Der Eintrag `name` als Kandidat zum Entfernen; `None`: kein
+    /// Job-Verzeichnis, Ende nicht bewiesen, zu frisch oder Größe unbekannt.
+    fn record_candidate(&self, dir: &Path, name: &str, now: Timestamp) -> Option<RecordCandidate> {
+        let id = exact_job_id(name)?;
+        let ended_at = removable_since(dir, &id, self.liveness, now)?;
+        let bytes = record_bytes(dir).ok()?;
+        Some(RecordCandidate {
+            id,
+            ended_at,
+            bytes,
+        })
+    }
+
+    /// Prüft den Job unter der Sperre `jobs` erneut und benennt sein
+    /// Verzeichnis um. Für Leser ist das Entfernen damit unteilbar: ein
+    /// Absturz hinterlässt nie ein halb gelöschtes Verzeichnis ohne
+    /// `meta.json` unter dem Namen des Jobs.
+    fn claim_record(&self, jobs_dir: &Path, id: &JobId, now: Timestamp) -> RecordClaim {
+        let dir = jobs_dir.join(id.as_str());
+        let removing = jobs_dir.join(format!("{REMOVING_PREFIX}{id}"));
+        let mut jobs = lock(&self.jobs);
+        if jobs.get(id).is_some_and(|entry| !entry.is_idle()) {
+            return RecordClaim::Busy;
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(found) if found.file_type().is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                jobs.remove(id);
+                return RecordClaim::Gone;
+            }
+            Ok(_) | Err(_) => return RecordClaim::Busy,
+        }
+        if removable_since(&dir, id, self.liveness, now).is_none() {
+            return RecordClaim::Busy;
+        }
+        match fs::rename(&dir, &removing) {
+            Ok(()) => {
+                jobs.remove(id);
+                RecordClaim::Claimed(removing)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                jobs.remove(id);
+                RecordClaim::Gone
+            }
+            Err(_) => RecordClaim::Failed,
         }
     }
 
@@ -1808,6 +2240,7 @@ impl JobManager {
         origin: JobOrigin,
     ) -> Result<JobStatus, JobError> {
         let slot = self.reserve_slot()?;
+        self.sweep_records_if_due();
         let managed_origin = origin.managed();
         let (id, dir) = self.allocate()?;
         // The runtime appends the process output to these files (they outlive
@@ -2018,6 +2451,7 @@ impl JobManager {
         origin: JobOrigin,
     ) -> Result<PipedJob, JobError> {
         let slot = self.reserve_slot()?;
+        self.sweep_records_if_due();
         let managed_origin = origin.managed();
         let (id, dir) = self.allocate()?;
         let stdout_log_path = dir.join(STDOUT_LOG);
@@ -4768,6 +5202,405 @@ mod reload_tests {
         assert!(reloaded.list(Caller::Operator).is_empty());
         let on_disk = read_meta(&dir).ok_or(TestError::Missing("meta.json"))?;
         assert_eq!(on_disk.state, JobState::Running);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod record_retention_tests {
+    //! Aufräumen beendeter Job-Verzeichnisse (`JobManager::sweep_records`)
+    //! an echten Verzeichnissen: alte beendete gehen; laufende, ungeklärte,
+    //! frische und fremde bleiben.
+
+    use super::{
+        Caller, JobManager, JobRecordRetention, REMOVING_PREFIX, RecordSweep, lock, write_meta,
+    };
+    use crate::model::{JobId, JobMeta, JobState, META_FILE, META_VERSION, ManagedJobOrigin};
+    use crate::procfs::Liveness;
+    use crate::test_support::{
+        Env, TestError, TestResult, ctx, eventually, request, stub_job_meta,
+    };
+    use jiff::Timestamp;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MINUTE: i64 = 60;
+    const DAY: i64 = 86_400;
+
+    fn exited(_meta: &JobMeta) -> Liveness {
+        Liveness::Exited
+    }
+
+    fn alive(_meta: &JobMeta) -> Liveness {
+        Liveness::Alive
+    }
+
+    fn unverifiable(_meta: &JobMeta) -> Liveness {
+        Liveness::Unverifiable("no access to /proc".to_owned())
+    }
+
+    fn mismatch(_meta: &JobMeta) -> Liveness {
+        Liveness::Mismatch("start time differs".to_owned())
+    }
+
+    /// Only the age limit (14 days), nothing exempt.
+    fn by_age() -> JobRecordRetention {
+        JobRecordRetention {
+            max_age: Some(Duration::from_secs(14 * 86_400)),
+            max_bytes: None,
+            max_records: None,
+            keep_newest: 0,
+        }
+    }
+
+    /// Only a count limit.
+    fn by_count(max_records: u64, keep_newest: u64) -> JobRecordRetention {
+        JobRecordRetention {
+            max_age: None,
+            max_bytes: None,
+            max_records: Some(max_records),
+            keep_newest,
+        }
+    }
+
+    /// A job in `state` that ended `secs` ago, without any proof of its end.
+    fn ended(id: &str, state: JobState, secs: i64) -> TestResult<JobMeta> {
+        let mut meta = stub_job_meta(id, state, "old-session", &[], None)?;
+        let at = Timestamp::from_second(Timestamp::now().as_second() - secs)
+            .map_err(ctx("end timestamp"))?;
+        meta.ended_at = Some(at);
+        Ok(meta)
+    }
+
+    /// A job whose exit the monitor collected `secs` ago.
+    fn succeeded(id: &str, secs: i64) -> TestResult<JobMeta> {
+        let mut meta = ended(id, JobState::Succeeded, secs)?;
+        meta.exit_code = Some(0);
+        Ok(meta)
+    }
+
+    fn jobs_dir(env: &Env) -> PathBuf {
+        env.state_dir().join("jobs")
+    }
+
+    /// Creates `dir` as a complete record: logs, milestones, `meta.json`.
+    fn write_record(dir: &Path, meta: &JobMeta) -> TestResult {
+        fs::create_dir_all(dir).map_err(ctx("create record dir"))?;
+        for name in ["stdout.log", "stderr.log", "broker-ready", "broker-handoff"] {
+            fs::write(dir.join(name), b"line\n").map_err(ctx("write record file"))?;
+        }
+        write_meta(dir, meta).map_err(ctx("write record meta"))
+    }
+
+    /// Puts the record of `meta` into the jobs directory of `env`.
+    fn put(env: &Env, meta: &JobMeta) -> TestResult<PathBuf> {
+        let dir = jobs_dir(env).join(meta.job_id.as_str());
+        write_record(&dir, meta)?;
+        Ok(dir)
+    }
+
+    fn manager_with(env: &Env, liveness: fn(&JobMeta) -> Liveness) -> TestResult<Arc<JobManager>> {
+        JobManager::with_liveness(
+            env.manager.config().clone(),
+            Arc::new(crate::NoopNotifier),
+            liveness,
+        )
+        .map_err(ctx("manager with liveness"))
+    }
+
+    fn sweep(manager: &JobManager, retention: JobRecordRetention) -> RecordSweep {
+        manager.sweep_records(retention, Timestamp::now())
+    }
+
+    #[test]
+    fn old_finished_records_go_from_disk_and_register() -> TestResult {
+        let env = Env::new()?;
+        let done = put(&env, &succeeded("job-done", 30 * DAY)?)?;
+        let mut failed_start = ended("job-failed-start", JobState::Failed, 30 * DAY)?;
+        failed_start.launch_error = Some("no such program".to_owned());
+        failed_start.origin = Some(ManagedJobOrigin::Operator);
+        let failed_start = put(&env, &failed_start)?;
+        let recent = put(&env, &succeeded("job-recent", 2 * DAY)?)?;
+
+        let manager = manager_with(&env, exited)?;
+        assert_eq!(manager.list(Caller::Operator).len(), 3);
+        let result = sweep(&manager, by_age());
+        assert_eq!((result.removed, result.kept, result.failed), (2, 1, 0));
+        assert!(!result.timed_out);
+        assert!(!done.exists());
+        assert!(!failed_start.exists());
+        assert!(recent.join(META_FILE).exists());
+        let left: Vec<String> = manager
+            .list(Caller::Operator)
+            .into_iter()
+            .map(|status| status.meta.job_id.to_string())
+            .collect();
+        assert_eq!(left, ["job-recent"]);
+        assert_eq!(
+            fs::read_dir(jobs_dir(&env)).map_err(ctx("list"))?.count(),
+            1,
+            "no renamed leftover"
+        );
+        Ok(())
+    }
+
+    /// Whatever does not prove its end stays, however old it is.
+    #[test]
+    fn running_and_unclear_records_stay() -> TestResult {
+        let env = Env::new()?;
+        let manager = manager_with(&env, exited)?;
+        let mut kept = Vec::new();
+        for (id, state) in [
+            ("job-queued", JobState::Queued),
+            ("job-running", JobState::Running),
+            ("job-suspended", JobState::Suspended),
+            ("job-detached", JobState::Detached),
+            ("job-unknown", JobState::Unknown),
+        ] {
+            // Even with an exit code: the state alone rules it out.
+            let mut meta = ended(id, state, 30 * DAY)?;
+            meta.exit_code = Some(0);
+            kept.push(put(&env, &meta)?);
+        }
+        // Waiting itself failed: neither code nor signal nor PID.
+        kept.push(put(
+            &env,
+            &ended("job-wait-failed", JobState::Failed, 30 * DAY)?,
+        )?);
+        // No end time, and a suspension that never closed.
+        let mut endless = succeeded("job-endless", 30 * DAY)?;
+        endless.ended_at = None;
+        kept.push(put(&env, &endless)?);
+        let mut held = succeeded("job-held", 30 * DAY)?;
+        held.suspended_at = held.ended_at;
+        kept.push(put(&env, &held)?);
+        // A child agent's failed pipe hand-over can follow its process
+        // start; an unknown origin proves as little.
+        let mut child = ended("job-child-start", JobState::Failed, 30 * DAY)?;
+        child.launch_error = Some("no stdio pipes".to_owned());
+        child.origin = Some(ManagedJobOrigin::AgentChild {
+            child_session_id: "child".to_owned(),
+        });
+        kept.push(put(&env, &child)?);
+        let mut unknown_origin = ended("job-origin-unknown", JobState::Failed, 30 * DAY)?;
+        unknown_origin.launch_error = Some("no stdio pipes".to_owned());
+        kept.push(put(&env, &unknown_origin)?);
+        // Unreadable, foreign or newer records.
+        let missing = put(&env, &succeeded("job-no-meta", 30 * DAY)?)?;
+        fs::remove_file(missing.join(META_FILE)).map_err(ctx("remove meta"))?;
+        kept.push(missing);
+        let corrupt = put(&env, &succeeded("job-corrupt", 30 * DAY)?)?;
+        fs::write(corrupt.join(META_FILE), b"{").map_err(ctx("corrupt meta"))?;
+        kept.push(corrupt);
+        let foreign = jobs_dir(&env).join("job-elsewhere");
+        write_record(&foreign, &succeeded("job-other", 30 * DAY)?)?;
+        kept.push(foreign);
+        let mut newer = succeeded("job-newer", 30 * DAY)?;
+        newer.version = META_VERSION + 1;
+        kept.push(put(&env, &newer)?);
+
+        let mut limits = by_age();
+        limits.max_records = Some(0);
+        limits.max_bytes = Some(0);
+        let result = sweep(&manager, limits);
+        assert_eq!((result.removed, result.failed), (0, 0));
+        assert_eq!(result.skipped, kept.len());
+        for dir in &kept {
+            assert!(dir.join("stdout.log").exists(), "{}", dir.display());
+        }
+        Ok(())
+    }
+
+    /// `Stopped` without an exit status counts only once the process is
+    /// provably gone.
+    #[test]
+    fn stopped_record_needs_an_exited_process() -> TestResult {
+        let env = Env::new()?;
+        let mut meta = ended("job-stopped", JobState::Stopped, 30 * DAY)?;
+        meta.pid = Some(4242);
+        let dir = put(&env, &meta)?;
+        for liveness in [alive, unverifiable, mismatch] {
+            let manager = manager_with(&env, liveness)?;
+            assert_eq!(sweep(&manager, by_age()).removed, 0);
+            assert!(dir.join(META_FILE).exists());
+        }
+        let manager = manager_with(&env, exited)?;
+        assert_eq!(sweep(&manager, by_age()).removed, 1);
+        assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn count_limit_removes_the_oldest_and_keeps_the_newest() -> TestResult {
+        let env = Env::new()?;
+        let oldest = put(&env, &succeeded("job-a", 4 * DAY)?)?;
+        let older = put(&env, &succeeded("job-b", 3 * DAY)?)?;
+        let newer = put(&env, &succeeded("job-c", 2 * DAY)?)?;
+        assert_eq!(sweep(&env.manager, by_count(2, 0)).removed, 1);
+        assert!(!oldest.exists());
+        assert!(older.exists() && newer.exists());
+        assert_eq!(sweep(&env.manager, by_count(0, 1)).removed, 1);
+        assert!(!older.exists());
+        assert!(newer.exists(), "keep_newest is exempt from every rule");
+        Ok(())
+    }
+
+    #[test]
+    fn just_ended_records_stay_under_every_limit() -> TestResult {
+        let env = Env::new()?;
+        let first = put(&env, &succeeded("job-first", 5 * MINUTE)?)?;
+        let second = put(&env, &succeeded("job-second", 4 * MINUTE)?)?;
+        // An end in the future counts as just now.
+        let future = put(&env, &succeeded("job-future", -DAY)?)?;
+        let mut limits = by_count(1, 0);
+        limits.max_age = Some(Duration::ZERO);
+        limits.max_bytes = Some(0);
+        assert_eq!(sweep(&env.manager, limits).removed, 0);
+        assert!(first.exists() && second.exists() && future.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn byte_limit_removes_the_oldest() -> TestResult {
+        let env = Env::new()?;
+        let older = put(&env, &succeeded("job-older", 3 * DAY)?)?;
+        let newer = put(&env, &succeeded("job-newer", 2 * DAY)?)?;
+        for dir in [&older, &newer] {
+            fs::write(dir.join("stdout.log"), vec![b'x'; 100_000]).map_err(ctx("big log"))?;
+        }
+        let limits = JobRecordRetention {
+            max_age: None,
+            max_bytes: Some(150_000),
+            max_records: None,
+            keep_newest: 0,
+        };
+        assert_eq!(sweep(&env.manager, limits).removed, 1);
+        assert!(!older.exists());
+        assert!(newer.exists());
+        Ok(())
+    }
+
+    /// Links are neither removed nor followed, inside a record or beside it.
+    #[test]
+    fn symlinks_are_never_followed() -> TestResult {
+        let env = Env::new()?;
+        let outside = env.dir.path().join("outside");
+        let linked = outside.join("job-linked");
+        write_record(&linked, &succeeded("job-linked", 30 * DAY)?)?;
+        let link = jobs_dir(&env).join("job-linked");
+        symlink(&linked, &link).map_err(ctx("link to record"))?;
+
+        let kept_dir = outside.join("kept");
+        fs::create_dir_all(&kept_dir).map_err(ctx("outside dir"))?;
+        let kept_file = kept_dir.join("file");
+        fs::write(&kept_file, b"keep").map_err(ctx("outside file"))?;
+        let record = put(&env, &succeeded("job-with-links", 30 * DAY)?)?;
+        symlink(&kept_dir, record.join("dir-link")).map_err(ctx("dir link"))?;
+        symlink(&kept_file, record.join("file-link")).map_err(ctx("file link"))?;
+
+        assert_eq!(sweep(&env.manager, by_age()).removed, 1);
+        assert!(!record.exists());
+        assert_eq!(fs::read(&kept_file).map_err(ctx("outside file"))?, b"keep");
+        assert!(fs::symlink_metadata(&link).is_ok(), "the link itself stays");
+        assert!(linked.join(META_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_jobs_directory_is_left_alone() -> TestResult {
+        let env = Env::new()?;
+        put(&env, &succeeded("job-old", 30 * DAY)?)?;
+        let moved = env.dir.path().join("moved-jobs");
+        fs::rename(jobs_dir(&env), &moved).map_err(ctx("move jobs dir"))?;
+        symlink(&moved, jobs_dir(&env)).map_err(ctx("link jobs dir"))?;
+        assert_eq!(sweep(&env.manager, by_age()), RecordSweep::default());
+        assert!(moved.join("job-old").join(META_FILE).exists());
+        Ok(())
+    }
+
+    /// The own live entry wins over a `meta.json` that claims an old end.
+    #[test]
+    fn live_entry_protects_its_record() -> TestResult {
+        let env = Env::new()?;
+        let running = stub_job_meta("job-live", JobState::Running, "session", &[], None)?;
+        env.manager
+            .insert_test_job(running, true)
+            .map_err(ctx("insert live job"))?;
+        let dir = put(&env, &succeeded("job-live", 30 * DAY)?)?;
+        let result = sweep(&env.manager, by_age());
+        assert_eq!((result.removed, result.skipped), (0, 1));
+        assert!(dir.join(META_FILE).exists());
+        assert_eq!(env.manager.list(Caller::Operator).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_removals_are_finished() -> TestResult {
+        let env = Env::new()?;
+        let old = succeeded("job-x", 30 * DAY)?;
+        let leftover = jobs_dir(&env).join(format!("{REMOVING_PREFIX}job-x"));
+        let invalid = jobs_dir(&env).join(format!("{REMOVING_PREFIX}not a job"));
+        let hidden = jobs_dir(&env).join(".cache");
+        for dir in [&leftover, &invalid, &hidden] {
+            write_record(dir, &old)?;
+        }
+        // A reload does not bring a leftover back as a job.
+        let manager = manager_with(&env, exited)?;
+        assert!(manager.list(Caller::Operator).is_empty());
+        assert_eq!(sweep(&manager, by_age()).removed, 1);
+        assert!(!leftover.exists());
+        assert!(invalid.exists() && hidden.exists());
+        Ok(())
+    }
+
+    /// Without configured limits nothing is removed; with them a start
+    /// triggers the sweep.
+    #[tokio::test]
+    async fn starts_sweep_only_with_configured_limits() -> TestResult {
+        let env = Env::new()?;
+        let old = put(&env, &succeeded("job-old", 30 * DAY)?)?;
+        let prepared = env.prepare("true").await?;
+        env.manager
+            .start(request("first", "agent-a", &[]), prepared)
+            .await
+            .map_err(ctx("start without limits"))?;
+        env.manager.set_record_retention(None);
+        assert!(
+            lock(&env.manager.last_record_sweep).is_none(),
+            "no sweep was started"
+        );
+        assert!(old.join(META_FILE).exists());
+
+        // Set directly, so that only the next start can trigger the sweep.
+        *lock(&env.manager.record_retention) = Some(by_age());
+        let prepared = env.prepare("true").await?;
+        let started = env
+            .manager
+            .start(request("second", "agent-a", &[]), prepared)
+            .await
+            .map_err(ctx("start with limits"))?;
+        assert!(eventually(Duration::from_secs(10), || !old.exists()).await);
+        assert!(started.log_dir.exists(), "the new job stays");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setting_the_limits_sweeps_at_once() -> TestResult {
+        let env = Env::new()?;
+        put(&env, &succeeded("job-old", 30 * DAY)?)?;
+        let manager = manager_with(&env, exited)?;
+        let id = JobId::parse("job-old").ok_or(TestError::Missing("job id"))?;
+        assert!(manager.status(&id, Caller::Operator).is_ok());
+        manager.set_record_retention(Some(by_age()));
+        assert!(
+            eventually(Duration::from_secs(10), || manager
+                .status(&id, Caller::Operator)
+                .is_err())
+            .await
+        );
         Ok(())
     }
 }

@@ -1486,7 +1486,7 @@ internal fun CloudFileEditorPane(editor: CloudFileEditor, onBack: () -> Unit) {
                 }
             }
         }
-        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.padding(horizontal = pageInset), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 cloudDisplayName(editor.source.label), style = MaterialTheme.typography.labelMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -1513,7 +1513,7 @@ internal fun CloudFileEditorPane(editor: CloudFileEditor, onBack: () -> Unit) {
             }
             is CloudEditorState.Review -> {
                 Text(
-                    stringResource(R.string.cloud_edit_review), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    stringResource(R.string.cloud_edit_review), Modifier.padding(horizontal = pageInset, vertical = 8.dp),
                     style = MaterialTheme.typography.titleMedium,
                 )
                 CloudEditorChanges(state.preview, Modifier.weight(1f))
@@ -1524,7 +1524,7 @@ internal fun CloudFileEditorPane(editor: CloudFileEditor, onBack: () -> Unit) {
             }
             is CloudEditorState.Saving -> {
                 CloudEditorWait(R.string.cloud_edit_saving)
-                state.transfer?.let { CloudTransferLines(it, Modifier.padding(horizontal = 16.dp)) }
+                state.transfer?.let { CloudTransferLines(it, Modifier.padding(horizontal = pageInset)) }
                 if (state.transfer != null) CloudEditorButtons {
                     TextButton(onClick = editor::stopUpload) { Text(stringResource(R.string.cloud_transfer_cancel)) }
                 }
@@ -1611,7 +1611,7 @@ private fun CloudEditorMessage(text: String, actions: @Composable () -> Unit) {
 @Composable
 private fun CloudEditorButtons(content: @Composable () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically,
     ) { content() }
 }
@@ -1622,15 +1622,15 @@ private fun CloudEditorConflict(
 ) {
     val rebase = state.rebase
     Column(modifier.fillMaxWidth()) {
-        Text(stringResource(R.string.cloud_edit_conflict), Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        Text(stringResource(R.string.cloud_edit_conflict), Modifier.padding(horizontal = pageInset, vertical = 8.dp))
         if (state.theirs == null) {
-            Text(stringResource(R.string.cloud_edit_conflict_no_text), Modifier.padding(horizontal = 16.dp))
+            Text(stringResource(R.string.cloud_edit_conflict_no_text), Modifier.padding(horizontal = pageInset))
         }
         if (rebase is MobileTextRebase.Conflicts) {
             val count = rebase.count.coerceAtMost(Int.MAX_VALUE.toULong()).toInt()
             Text(
                 pluralStringResource(R.plurals.cloud_edit_conflict_places, count, count, rebase.firstLine.toLong()),
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                Modifier.padding(horizontal = pageInset, vertical = 4.dp),
             )
         }
         var mine by remember(state) { mutableStateOf(false) }
@@ -1641,7 +1641,7 @@ private fun CloudEditorConflict(
             }
         }
         if (shown != null) CloudEditorChanges(shown, Modifier.weight(1f)) else Spacer(Modifier.weight(1f))
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (rebase is MobileTextRebase.Merged) Button(onClick = editor::applyToNew, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.cloud_edit_apply_to_new))
             }
@@ -1663,12 +1663,12 @@ private fun CloudEditorChanges(preview: MobileTextPreview, modifier: Modifier) {
     Column(modifier.fillMaxWidth()) {
         Text(
             stringResource(R.string.cloud_edit_change_counts, preview.added.toLong(), preview.removed.toLong()),
-            Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.labelLarge,
+            Modifier.padding(horizontal = pageInset, vertical = 4.dp), style = MaterialTheme.typography.labelLarge,
         )
         if (preview.shortened) {
-            Text(stringResource(R.string.cloud_edit_change_shortened), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+            Text(stringResource(R.string.cloud_edit_change_shortened), Modifier.padding(horizontal = pageInset), style = MaterialTheme.typography.bodySmall)
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = pageInset)) {
             items(lines) { line ->
                 Text(
                     line, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
@@ -1692,7 +1692,7 @@ private fun CloudEditorText(editor: CloudFileEditor, wrap: Boolean, modifier: Mo
         val at = blocks.indexOfFirst { it.id == cursor?.block }
         if (at >= 0 && list.layoutInfo.visibleItemsInfo.none { it.index == at }) list.scrollToItem(at)
     }
-    LazyColumn(modifier.fillMaxWidth().padding(horizontal = 16.dp), state = list) {
+    LazyColumn(modifier.fillMaxWidth().padding(horizontal = pageInset), state = list) {
         itemsIndexed(blocks, key = { _, block -> block.id }) { index, block ->
             CloudEditorBlock(editor, index, block, wrap)
         }

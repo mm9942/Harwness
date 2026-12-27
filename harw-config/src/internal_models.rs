@@ -28,7 +28,10 @@
 //!     (Provider `"openrouter"`, Modell aus [`InternalModelPoint::openrouter_default_model`]);
 //! (e) sonst `MainModel` mit `provider`/`model` beide `None`.
 
+use std::collections::BTreeSet;
+
 use crate::serde_defaults::default_true;
+use crate::uia_worker_models::exact_catalog_entries;
 use serde::{Deserialize, Serialize};
 
 /// Interne Stelle, an der die Harness ein eigenes (Hilfs-)Modell einsetzen
@@ -454,10 +457,11 @@ const FAST_MODEL_HINTS: &[&str] = &[
 /// # Beschreibung
 /// Vorgabe für [`InternalModelPoint::AutoClassifier`], wenn keine explizite
 /// Wahl vorliegt. Der aktive Provider ist `default_provider`, sonst der
-/// Provider des `default_model`-Eintrags in `[models]`.
+/// Provider des `default_model`-Eintrags im Katalog, sofern nur einer die
+/// Kennung anbietet.
 /// - Provider mit `api = "anthropic-messages"` (oder Name `anthropic`) →
 ///   [`ANTHROPIC_FAST_MODEL`].
-/// - Sonst das erste bekannte Modell dieses Providers (aus `[models]` und
+/// - Sonst das erste bekannte Modell dieses Providers (aus dem Katalog und
 ///   der Modellliste des Providers), dessen Id einen der Hinweise aus
 ///   `FAST_MODEL_HINTS` trägt (in deren Reihenfolge), sonst das mit dem
 ///   kleinsten bekannten `max_tokens`/`context_window`.
@@ -479,10 +483,13 @@ pub fn fast_model_for_active_provider(
         .clone()
         .filter(|name| !name.trim().is_empty())
         .or_else(|| {
-            default_model
-                .as_deref()
-                .and_then(|model| config.models.get(model))
-                .map(|entry| entry.provider.clone())
+            let owners: BTreeSet<&str> = exact_catalog_entries(config, default_model.as_deref()?)
+                .into_iter()
+                .map(|entry| entry.provider.as_str())
+                .collect();
+            let mut owners = owners.into_iter();
+            let only = owners.next()?;
+            owners.next().is_none().then(|| only.to_owned())
         })?;
     let provider = config.providers.get(&provider_name);
     let is_anthropic = provider_name.eq_ignore_ascii_case("anthropic")
@@ -492,9 +499,8 @@ pub fn fast_model_for_active_provider(
     }
 
     let mut candidates: Vec<(String, Option<u64>)> = config
-        .models
-        .values()
-        .filter(|entry| entry.provider == provider_name)
+        .models_of(&provider_name)
+        .into_iter()
         .map(|entry| (entry.id.clone(), entry.max_tokens.or(entry.context_window)))
         .collect();
     if let Some(entry) = provider {
@@ -527,6 +533,9 @@ mod tests {
     use crate::ResolvedConfig;
     use crate::auth_toml::SecretRef;
     use crate::harness_config::HarnessConfig;
+    use crate::model_index::ModelEntry;
+    use crate::model_prefs::ModelRef;
+    use crate::model_toml::ModelToml;
     use crate::provider_toml::ProviderToml;
     use crate::test_support::{TestResult, ctx};
     use std::collections::HashMap;
@@ -863,6 +872,46 @@ mod tests {
                 Some(OPENROUTER_PROVIDER.to_owned()),
                 "vendor/gpt-mini".to_owned()
             ))
+        );
+        Ok(())
+    }
+
+    /// Bieten zwei Provider dieselbe Kennung an, steht in der alten Map nur
+    /// einer. Das schnelle Modell kommt trotzdem vom aktiven Provider.
+    #[test]
+    fn test_fast_model_uses_the_active_providers_own_models() -> TestResult {
+        let model = |provider: &str, id: &str| -> TestResult<ModelToml> {
+            toml::from_str(&format!("id = \"{id}\"\nprovider = \"{provider}\"\n"))
+                .map_err(ctx("model toml"))
+        };
+        let mut config = ResolvedConfig::default();
+        for provider in ["a", "b"] {
+            let entry = model(provider, "gpt-mini")?;
+            config.model_index.insert(
+                ModelRef::new(provider, "gpt-mini"),
+                ModelEntry {
+                    effective: entry.clone(),
+                    reported: entry.clone(),
+                    own_fields: BTreeSet::new(),
+                    file: None,
+                },
+            );
+            config.models.insert("gpt-mini".to_owned(), entry);
+        }
+        config.harness.default_provider = Some("a".to_owned());
+        assert_eq!(
+            fast_model_for_active_provider(&config),
+            Some((Some("a".to_owned()), "gpt-mini".to_owned()))
+        );
+
+        // Ohne `default_provider` ist der Anbieter des Modells nicht eindeutig.
+        config.harness.default_provider = None;
+        config.harness.default_model = Some("gpt-mini".to_owned());
+        assert_eq!(fast_model_for_active_provider(&config), None);
+        config.model_index.remove(&ModelRef::new("a", "gpt-mini"));
+        assert_eq!(
+            fast_model_for_active_provider(&config),
+            Some((Some("b".to_owned()), "gpt-mini".to_owned()))
         );
         Ok(())
     }

@@ -318,20 +318,48 @@ fn sync_parent(dir: BorrowedFd<'_>) -> io::Result<()> {
     }
 }
 
+/// Ursache der Ablehnung durch [`ensure_not_shared_writable`].
+///
+/// Ohne Pfad: der Fehler erreicht viele Aufrufer und deren Protokolle.
+#[derive(Debug)]
+struct SharedWritableDirectory;
+
+impl std::fmt::Display for SharedWritableDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "write_atomic: Zielverzeichnis ist für alle beschreibbar und hat kein Sticky-Bit \
+             (Abhilfe: chmod o-w auf dieses Verzeichnis)",
+        )
+    }
+}
+
+impl std::error::Error for SharedWritableDirectory {}
+
+/// `true`, wenn `error` die Ablehnung aus [`ensure_not_shared_writable`] ist.
+///
+/// Aufrufer, die den Ordner kennen und nennen dürfen, unterscheiden sie so von
+/// anderen Rechtefehlern.
+#[must_use]
+pub fn is_shared_writable_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SharedWritableDirectory>())
+}
+
 /// Lehnt ein für alle beschreibbares Verzeichnis ohne Sticky-Bit ab.
 ///
 /// Dort könnte jedes Konto eine Tempdatei vor dem `rename` austauschen (siehe
 /// „Voraussetzung“ bei [`write_atomic`]).
 ///
 /// # Errors
-/// `PermissionDenied` ohne `errno` für ein solches Verzeichnis, sonst der
-/// `errno` von `fstat(2)`.
+/// `PermissionDenied` ohne `errno` für ein solches Verzeichnis (erkennbar mit
+/// [`is_shared_writable_refusal`]), sonst der `errno` von `fstat(2)`.
 pub fn ensure_not_shared_writable(dir: BorrowedFd<'_>) -> io::Result<()> {
     let mode = Mode::from_raw_mode(rustix::fs::fstat(dir)?.st_mode);
     if mode.contains(Mode::WOTH) && !mode.contains(Mode::SVTX) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "write_atomic: Zielverzeichnis ist für alle beschreibbar und hat kein Sticky-Bit",
+            SharedWritableDirectory,
         ));
     }
     Ok(())
@@ -504,8 +532,8 @@ pub fn stage_file_at(
     }
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mode = mode_from_bits(if wanted.is_some() { 0o600 } else { 0o666 });
-    let fd = retry_on_intr(|| rustix::fs::openat(dir, temp, flags, mode))
-        .map_err(io::Error::from)?;
+    let fd =
+        retry_on_intr(|| rustix::fs::openat(dir, temp, flags, mode)).map_err(io::Error::from)?;
     let mut file = File::from(fd);
     let staged = fill_staged(dir, temp, &mut file, wanted.as_ref(), write);
     if let Err(error) = staged {
@@ -820,6 +848,12 @@ mod tests {
         chmod(0o700)?;
 
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(is_shared_writable_refusal(&err), "{err:?}");
+        assert!(err.raw_os_error().is_none(), "{err:?}");
+        assert!(err.to_string().contains("chmod o-w"), "{err}");
+        assert!(!is_shared_writable_refusal(
+            &io::ErrorKind::PermissionDenied.into()
+        ));
         assert!(after_reject.is_empty(), "keine Tempreste: {after_reject:?}");
         sticky.map_err(ctx("Sticky-Bit erlaubt"))?;
         group.map_err(ctx("ohne o+w erlaubt"))?;

@@ -12,6 +12,10 @@ use crate::harness_config::HarnessConfig;
 use crate::infrastructure_toml::InfrastructureSection;
 use crate::mcp_toml::McpServerToml;
 use crate::merge::{LayerRole, ScopeDiagnostic, merge_layer_into};
+use crate::model_index::{ModelEntry, apply_own_values};
+use crate::model_prefs::{
+    BrokenModelPrefs, ModelPrefs, ModelRef, load_model_prefs, report_broken_model_prefs,
+};
 use crate::model_toml::ModelToml;
 use crate::network_toml::NetworkSection;
 use crate::plugin_toml::PluginToml;
@@ -34,9 +38,11 @@ use std::sync::{Mutex, PoisonError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDiagnostic {
     /// Wo die Referenz gefunden wurde, z. B. `"default_model"`,
-    /// `"uia_provider"`, `"provider 'x' models"` oder `"agent 'y' models"`.
+    /// `"uia_provider"`, `"provider 'x' models"`, `"agent 'y' models"` oder
+    /// `"model-prefs preset 'z'"`.
     pub site: String,
-    /// Die Art der referenzierten Sache: `"model"` oder `"provider"`.
+    /// Die Art der referenzierten Sache: `"model"`, `"provider"` oder
+    /// `"role key"` (unbekannter Schlüssel einer Zusammenstellung).
     pub kind: String,
     /// Die hängende Referenz selbst (nie geheim — Katalog-Bezeichner).
     pub reference: String,
@@ -49,6 +55,19 @@ impl ConfigDiagnostic {
             kind: kind.to_owned(),
             reference: reference.to_owned(),
         }
+    }
+
+    /// Name des Anbieters, wenn dieser Fund ein Eintrag seiner `models`-Liste
+    /// ohne Modelldatei ist, sonst `None`. Damit lassen sich viele solche
+    /// Funde zu einer Zeile je Anbieter zusammenfassen.
+    #[must_use]
+    pub fn provider_model_list(&self) -> Option<&str> {
+        if self.kind != "model" {
+            return None;
+        }
+        self.site
+            .strip_prefix("provider '")?
+            .strip_suffix("' models")
     }
 }
 
@@ -78,7 +97,26 @@ pub struct ResolvedConfig {
     /// `active_uia_definition` gegen die gesenkten Definitionen.
     pub agent_sources: AgentDefinitionSources,
     pub providers: HashMap<String, ProviderToml>,
+    /// Modelle nach ID, eigene Werte aus [`Self::model_prefs`] eingerechnet.
+    /// Bieten zwei Anbieter dieselbe ID an, steht hier nur der zuletzt
+    /// gelesene Eintrag; beide findet [`Self::find_model`].
     pub models: HashMap<String, ModelToml>,
+    /// Alle gelesenen Modelle nach Anbieter und ID (siehe
+    /// [`crate::model_index`]).
+    pub model_index: BTreeMap<ModelRef, ModelEntry>,
+    /// Alle gelesenen Dateien je Paar aus Anbieter und ID, in Lesereihenfolge:
+    /// Home vor Profil, innerhalb einer Ebene nach Dateiname. Die letzte ist
+    /// die wirksame und gleich [`ModelEntry::file`], die übrigen sind von ihr
+    /// verdeckt. Wer das Modell entfernt, muss alle berücksichtigen, sonst
+    /// kommt es aus einer verdeckten Datei zurück.
+    pub model_files: BTreeMap<ModelRef, Vec<PathBuf>>,
+    /// Eigene Festlegungen aus `model-prefs.toml` von Home und aktivem Profil,
+    /// das Profil überlagert Home. Ohne Datei die Vorgabe. Abgelehnte
+    /// Zusammenstellungen stehen in [`ModelPrefs::refused_presets`].
+    pub model_prefs: ModelPrefs,
+    /// Vorhandene, aber nicht lesbare `model-prefs.toml`. Ihr Inhalt gilt
+    /// nicht. Wer schreibt, muss einen hier genannten Pfad ablehnen.
+    pub model_prefs_broken: Vec<BrokenModelPrefs>,
     pub skills: HashMap<String, SkillToml>,
     pub plugins: HashMap<String, PluginToml>,
     pub mcps: HashMap<String, McpServerToml>,
@@ -242,7 +280,10 @@ impl ResolvedConfig {
     ///
     /// # Returns
     /// Eine [`ConfigDiagnostic`] je hängender Referenz, in deterministischer
-    /// Reihenfolge (sortierte Katalog-Schlüssel).
+    /// Reihenfolge (sortierte Katalog-Schlüssel). Die `models`-Liste eines
+    /// ausgeschalteten Anbieters zählt nicht: niemand benutzt sie. Am Ende
+    /// folgt je unbekanntem Schlüssel einer abgelehnten Zusammenstellung ein
+    /// Fund mit ihrem Namen und dem Schlüssel, nie mit dem Wert.
     #[must_use]
     pub fn compute_diagnostics(&self) -> Vec<ConfigDiagnostic> {
         let mut diagnostics = Vec::new();
@@ -278,7 +319,11 @@ impl ResolvedConfig {
         }
 
         for provider_name in sorted_keys(&self.providers) {
-            for model in &self.providers[provider_name].models {
+            let provider = &self.providers[provider_name];
+            if !provider.enabled {
+                continue;
+            }
+            for model in &provider.models {
                 if !self.models.contains_key(model) {
                     diagnostics.push(ConfigDiagnostic::new(
                         format!("provider '{provider_name}' models"),
@@ -309,6 +354,16 @@ impl ResolvedConfig {
                         model,
                     ));
                 }
+            }
+        }
+
+        for preset in &self.model_prefs.refused_presets {
+            for key in &preset.keys {
+                diagnostics.push(ConfigDiagnostic::new(
+                    format!("model-prefs preset '{}'", preset.name),
+                    "role key",
+                    key,
+                ));
             }
         }
 
@@ -673,8 +728,9 @@ pub fn discover_config(layers: &[PathBuf]) -> ConfigResult<ResolvedConfig> {
 /// | `[network]`, `[browser]`, `[dod]` | nur verengend (`merge_restricted_*`) |
 /// | `[dod.triage]`, `[dod.approve]`, `[dod.watch]` | nie, außer der Verengung `[dod.approve] tui_tty = false`; vor dem Parsen entfernt (ein ungültiger Wert dort bricht die Discovery nicht ab), jede Tabelle, die mehr als diese Verengung setzt, landet als `dod.<name>` in [`ResolvedConfig::scope_warnings`] |
 ///
-/// Nie übernommen werden insbesondere `providers/`, `models/`, `auth.toml`,
-/// `.env`, `mcps/`, `plugins/`, `skills/`, `agents/`, `channels/`,
+/// Nie übernommen werden insbesondere `providers/`, `models/`,
+/// `model-prefs.toml`, `auth.toml`, `.env`, `mcps/`, `plugins/`, `skills/`,
+/// `agents/`, `channels/`,
 /// `default_provider`/`default_model`, `active_agent_definition`,
 /// `policy_profile`, `config_version`, `mcp_listener.listen_addr`/`.path`,
 /// `[session]` außer `retention_days`, `[tui]`, `[logging]`, `[mode]`,
@@ -883,7 +939,45 @@ fn discover_config_inner(
         discover_flat_dir::<ProviderToml>(base, "providers", &mut resolved.providers)?;
 
         // models/*.toml
-        discover_flat_dir::<ModelToml>(base, "models", &mut resolved.models)?;
+        discover_flat_dir_with(base, "models", |path: &Path, item: ModelToml| {
+            let target = ModelRef::new(item.provider.as_str(), item.id.as_str());
+            // Die Home-Ebene kann zweimal gelesen werden (Start im
+            // Home-Verzeichnis): kein Pfad doppelt, der letzte ist wirksam.
+            let files = resolved.model_files.entry(target.clone()).or_default();
+            files.retain(|known| known.as_path() != path);
+            files.push(path.to_path_buf());
+            resolved.model_index.insert(
+                target,
+                ModelEntry {
+                    effective: item.clone(),
+                    reported: item.clone(),
+                    own_fields: BTreeSet::new(),
+                    file: Some(path.to_path_buf()),
+                },
+            );
+            resolved.models.insert(item.name().to_owned(), item);
+        })?;
+
+        // model-prefs.toml — nur Home-Ebene und aktives Profil. Eine schon
+        // gelesene Ebene (Start im Home-Verzeichnis: der Repo-Layer ist dann
+        // die Home-Ebene) zählt nicht erneut, sonst überlagerte Home das
+        // Profil. Eine defekte Datei hält das Laden nicht auf.
+        if is_dod_policy_layer(layers, base)
+            && !layers
+                .iter()
+                .take(layer_index)
+                .any(|earlier| earlier == base)
+        {
+            match load_model_prefs(base) {
+                Ok(Some(prefs)) => resolved.model_prefs.overlay(prefs),
+                Ok(None) => {}
+                Err(broken) => {
+                    let layer = if layer_index == 0 { "home" } else { "profile" };
+                    report_broken_model_prefs(&broken, layer);
+                    resolved.model_prefs_broken.push(broken);
+                }
+            }
+        }
 
         // skills/*/skill.toml
         discover_dir::<SkillToml>(base, "skills", "skill.toml", &mut resolved.skills)?;
@@ -913,6 +1007,8 @@ fn discover_config_inner(
     {
         apply_restricted_layer(repo, &mut resolved)?;
     }
+
+    apply_own_values(&mut resolved);
 
     compose_legacy_provider_registry(&mut resolved);
 
@@ -1139,7 +1235,9 @@ const DOD_HOME_ONLY_TABLES: [&str; 3] = ["triage", "approve", "dispatch"];
 ///
 /// Dieselbe Antwort entscheidet über die Herkunft von Agentendefinitionen und
 /// Kontextprogrammen (`owner_base` in [`crate::agent_sources`]): nur diese
-/// beiden Ebenen gehören der Nutzerin.
+/// beiden Ebenen gehören der Nutzerin. Aus demselben Grund wird
+/// `model-prefs.toml` ([`crate::model_prefs`]) nur hier gelesen; die Datei
+/// eines Repositorys gehört nicht zum Freigabe-Digest.
 ///
 /// Die Home-Ebene ist `layers[0]` (`harw_home::LayerReport::layers`,
 /// [`default_config_layers`]). Die Position ist ein Vertrag mit dem
@@ -1747,6 +1845,18 @@ fn discover_flat_dir<T: serde::de::DeserializeOwned + HasName>(
     subdir: &str,
     target: &mut HashMap<String, T>,
 ) -> ConfigResult<()> {
+    discover_flat_dir_with(base, subdir, |_, item: T| {
+        target.insert(item.name().to_owned(), item);
+    })
+}
+
+/// Liest `<base>/<subdir>/*.toml` nach Dateinamen sortiert und übergibt jede
+/// Datei mit ihrem Pfad an `visit`.
+fn discover_flat_dir_with<T: serde::de::DeserializeOwned>(
+    base: &Path,
+    subdir: &str,
+    mut visit: impl FnMut(&Path, T),
+) -> ConfigResult<()> {
     let dir = base.join(subdir);
     if !dir.exists() {
         return Ok(());
@@ -1763,7 +1873,7 @@ fn discover_flat_dir<T: serde::de::DeserializeOwned + HasName>(
         let content = read_file(&path)?;
         let item: T = toml::from_str(&content)
             .map_err(|e| ConfigError::toml_parse(&path, &content, e.span(), e.message()))?;
-        target.insert(item.name().to_owned(), item);
+        visit(&path, item);
     }
     Ok(())
 }
@@ -1797,6 +1907,7 @@ pub(crate) fn read_file(path: &Path) -> ConfigResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_prefs::{ModelField, ModelVisibility};
     use crate::test_support::{TestError, TestResult, ctx};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4010,6 +4121,517 @@ token_file = "/tmp/evil/auth.token"
 
         std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
         std::fs::remove_dir_all(repo).map_err(ctx("Repo-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    /// Eigene Werte für `a/m`, wie sie in Home oder Profil stehen können.
+    const OWN_VALUES_OF_A: &str = r#"version = 1
+
+[[model]]
+provider = "a"
+id = "m"
+aliases = ["mein"]
+context_window = 400
+image_input = false
+default_reasoning_effort = "high"
+"#;
+
+    /// `a/m` mit Kontext 1000 und einem gemeldeten Alias.
+    fn write_model_of_a(base: &Path) -> TestResult {
+        write_layer_file(
+            base,
+            "models/a.toml",
+            "id = \"m\"\nprovider = \"a\"\naliases = [\"gemeldet\"]\ncontext_window = 1000\n",
+        )
+    }
+
+    #[test]
+    fn two_providers_with_one_model_id_are_both_found() -> TestResult {
+        let home = test_directory("model-index-pairs")?;
+        write_model_of_a(&home)?;
+        write_layer_file(
+            &home,
+            "models/b.toml",
+            "id = \"m\"\nprovider = \"b\"\ncontext_window = 2000\n",
+        )?;
+
+        let config =
+            discover_config(std::slice::from_ref(&home)).map_err(ctx("Konfiguration entdecken"))?;
+
+        for (provider, window) in [("a", 1000), ("b", 2000)] {
+            let found = config
+                .find_model(&ModelRef::new(provider, "m"))
+                .ok_or(TestError::Missing("Modell je Anbieter"))?;
+            assert_eq!(found.provider, provider);
+            assert_eq!(found.context_window, Some(window));
+        }
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models["m"].provider, "b");
+        let of_a = config.models_of("a");
+        assert_eq!(of_a.len(), 1);
+        assert!(of_a.iter().all(|model| model.provider == "a"));
+        let entry = config
+            .model_index
+            .get(&ModelRef::new("a", "m"))
+            .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+        assert_eq!(entry.file, Some(home.join("models").join("a.toml")));
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn model_files_name_every_source_of_a_pair() -> TestResult {
+        let (home, profile) = home_and_profile("model-files")?;
+        write_model_of_a(&home)?;
+        write_layer_file(&home, "models/b.toml", "id = \"m\"\nprovider = \"b\"\n")?;
+        write_layer_file(&home, "models/z.toml", "id = \"m\"\nprovider = \"a\"\n")?;
+        write_model_of_a(&profile)?;
+        let home_a = home.join("models").join("a.toml");
+        let home_z = home.join("models").join("z.toml");
+        let profile_a = profile.join("models").join("a.toml");
+        let target = ModelRef::new("a", "m");
+
+        for (layers, expected) in [
+            (
+                vec![home.clone(), profile.clone()],
+                [&home_a, &home_z, &profile_a],
+            ),
+            // Start im Home-Verzeichnis: Home wird zuletzt erneut gelesen.
+            (
+                vec![home.clone(), profile.clone(), home.clone()],
+                [&profile_a, &home_a, &home_z],
+            ),
+        ] {
+            let config = discover_config(&layers).map_err(ctx("Konfiguration entdecken"))?;
+            let files = config
+                .model_files
+                .get(&target)
+                .ok_or(TestError::Missing("Dateien von a/m"))?;
+            assert_eq!(files.iter().collect::<Vec<_>>(), expected);
+            let entry = config
+                .model_index
+                .get(&target)
+                .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+            assert_eq!(files.last(), entry.file.as_ref());
+            assert_eq!(
+                config.model_files.get(&ModelRef::new("b", "m")),
+                Some(&vec![home.join("models").join("b.toml")])
+            );
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn own_name_tool_calling_and_reasoning_apply_profile_over_home() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-fields")?;
+        write_layer_file(
+            &home,
+            "models/a.toml",
+            "id = \"m\"\nprovider = \"a\"\nname = \"gemeldet\"\nreasoning = true\n\
+             [capabilities]\ntool_calling = true\n",
+        )?;
+        let write_own = |base: &Path, name: &str, flag: bool| {
+            write_layer_file(
+                base,
+                "model-prefs.toml",
+                &format!(
+                    "version = 1\n[[model]]\nprovider = \"a\"\nid = \"m\"\nname = \"{name}\"\n\
+                     tool_calling = {flag}\nreasoning = {flag}\n"
+                ),
+            )
+        };
+        let check = |expected: &str| -> TestResult {
+            let config = discover_config(&[home.clone(), profile.clone()])
+                .map_err(ctx("Konfiguration entdecken"))?;
+            let entry = config
+                .model_index
+                .get(&ModelRef::new("a", "m"))
+                .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+            for model in [&config.models["m"], &entry.effective] {
+                assert_eq!(model.name.as_deref(), Some(expected));
+                assert_eq!(model.capabilities.tool_calling, Some(false));
+                assert!(!model.reasoning);
+            }
+            assert_eq!(entry.reported.name.as_deref(), Some("gemeldet"));
+            assert_eq!(entry.reported.capabilities.tool_calling, Some(true));
+            assert!(entry.reported.reasoning);
+            assert_eq!(
+                entry.own_fields,
+                BTreeSet::from([
+                    ModelField::Name,
+                    ModelField::ToolCalling,
+                    ModelField::Reasoning,
+                ])
+            );
+            Ok(())
+        };
+
+        write_own(&home, "home", true)?;
+        write_own(&profile, "profil", false)?;
+        check("profil")?;
+
+        std::fs::remove_file(profile.join("model-prefs.toml"))
+            .map_err(ctx("Profil-Werte entfernen"))?;
+        write_own(&home, "home", false)?;
+        check("home")?;
+
+        std::fs::remove_dir_all(&home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_role_key_refuses_only_that_preset() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-refused")?;
+        write_model_of_a(&home)?;
+        let document = format!(
+            "{OWN_VALUES_OF_A}\n[[preset]]\nname = \"gut\"\n[preset.values]\n\
+             default_model = \"m\"\n\n[[preset]]\nname = \"neu\"\n[preset.values]\n\
+             \"internal_models.zukunft\" = {{ provider = \"geheim\", extra = \"geheim\" }}\n"
+        );
+        write_layer_file(&profile, "model-prefs.toml", &document)?;
+
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration entdecken"))?;
+
+        assert!(config.model_prefs_broken.is_empty());
+        assert_eq!(config.models["m"].context_window, Some(400));
+        assert!(config.model_prefs.preset("gut").is_some());
+        assert_eq!(config.model_prefs.preset("neu"), None);
+        let refused: Vec<(&str, &[String])> = config
+            .model_prefs
+            .refused_presets
+            .iter()
+            .map(|preset| (preset.name.as_str(), preset.keys.as_slice()))
+            .collect();
+        let key = "internal_models.zukunft";
+        assert_eq!(refused, [("neu", [key.to_owned()].as_slice())]);
+
+        let found: Vec<&ConfigDiagnostic> = config
+            .diagnostics
+            .iter()
+            .filter(|found| found.site.starts_with("model-prefs"))
+            .collect();
+        assert_eq!(
+            found,
+            [&ConfigDiagnostic::new(
+                "model-prefs preset 'neu'",
+                "role key",
+                key
+            )]
+        );
+        for diagnostic in &config.diagnostics {
+            assert!(!diagnostic.to_string().contains("geheim"), "{diagnostic}");
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn own_model_values_are_visible_through_the_old_map() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-own")?;
+        write_model_of_a(&profile)?;
+        write_layer_file(&profile, "model-prefs.toml", OWN_VALUES_OF_A)?;
+        let model_file = profile.join("models").join("a.toml");
+        let before = std::fs::read(&model_file).map_err(ctx("Modelldatei vorher lesen"))?;
+
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration entdecken"))?;
+
+        let seen = &config.models["m"];
+        assert_eq!(seen.aliases, ["mein"]);
+        assert_eq!(seen.context_window, Some(400));
+        assert_eq!(seen.capabilities.image_input, Some(false));
+        assert_eq!(
+            seen.default_reasoning_effort,
+            Some(harw_types::ReasoningEffort::High)
+        );
+        let entry = config
+            .model_index
+            .get(&ModelRef::new("a", "m"))
+            .ok_or(TestError::Missing("Indexeintrag a/m"))?;
+        assert_eq!(entry.effective.context_window, Some(400));
+        assert_eq!(entry.reported.aliases, ["gemeldet"]);
+        assert_eq!(entry.reported.context_window, Some(1000));
+        assert_eq!(entry.reported.capabilities.image_input, None);
+        assert_eq!(
+            entry.own_fields,
+            BTreeSet::from([
+                ModelField::Aliases,
+                ModelField::ContextWindow,
+                ModelField::ImageInput,
+                ModelField::DefaultReasoningEffort,
+            ])
+        );
+        let after = std::fs::read(&model_file).map_err(ctx("Modelldatei nachher lesen"))?;
+        assert_eq!(after, before);
+
+        // `b/m` verdeckt `a/m` in der alten Map und darf dessen Werte nicht
+        // bekommen.
+        write_layer_file(
+            &profile,
+            "models/b.toml",
+            "id = \"m\"\nprovider = \"b\"\ncontext_window = 2000\n",
+        )?;
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration mit zwei Anbietern entdecken"))?;
+        assert_eq!(config.models["m"].provider, "b");
+        assert_eq!(config.models["m"].context_window, Some(2000));
+        assert!(config.models["m"].aliases.is_empty());
+        assert_eq!(
+            config
+                .find_model(&ModelRef::new("a", "m"))
+                .and_then(|model| model.context_window),
+            Some(400)
+        );
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn own_values_without_a_model_file_create_no_model() -> TestResult {
+        let home = test_directory("model-prefs-leftover")?;
+        write_layer_file(&home, "model-prefs.toml", OWN_VALUES_OF_A)?;
+
+        let config =
+            discover_config(std::slice::from_ref(&home)).map_err(ctx("Konfiguration entdecken"))?;
+
+        assert!(config.models.is_empty());
+        assert!(config.model_index.is_empty());
+        let leftover = ModelRef::new("a", "m");
+        assert!(config.model_prefs.model(&leftover).is_some());
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_model_prefs_change_nothing() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-missing")?;
+        write_model_of_a(&home)?;
+
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration entdecken"))?;
+
+        assert_eq!(config.model_prefs, ModelPrefs::default());
+        assert!(config.model_prefs_broken.is_empty());
+        let content =
+            read_file(&home.join("models").join("a.toml")).map_err(ctx("Modelldatei lesen"))?;
+        let from_file: ModelToml = toml::from_str(&content).map_err(ctx("Modelldatei parsen"))?;
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(
+            format!("{:?}", config.models["m"]),
+            format!("{from_file:?}")
+        );
+        assert!(
+            config
+                .model_index
+                .values()
+                .all(|entry| entry.own_fields.is_empty())
+        );
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn broken_model_prefs_do_not_stop_loading() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-broken")?;
+        write_model_of_a(&home)?;
+        write_layer_file(&home, "model-prefs.toml", OWN_VALUES_OF_A)?;
+        let path = profile.join("model-prefs.toml");
+
+        for (document, line) in [
+            ("version = 1\n[[model]\nid = \"geheim\"\n", 2),
+            ("version = 2\n[[provider]]\nname = \"geheim\"\n", 1),
+            ("version = 1\nunbekannt = \"geheim\"\n", 2),
+            ("version = 1\n[[provider]]\nname = \"geheim/x\"\n", 2),
+        ] {
+            write_layer_file(&profile, "model-prefs.toml", document)?;
+            let config = discover_config(&[home.clone(), profile.clone()])
+                .map_err(ctx("Konfiguration trotz defekter Datei entdecken"))?;
+
+            assert_eq!(config.model_prefs_broken.len(), 1);
+            for broken in &config.model_prefs_broken {
+                assert_eq!(broken.path, path);
+                assert_eq!(broken.line, Some(line), "{document}");
+                assert!(!broken.reason.contains("geheim"), "{}", broken.reason);
+            }
+            // Die gültigen Werte der Home-Ebene gelten weiter.
+            assert_eq!(config.models["m"].context_window, Some(400));
+            let after = read_file(&path).map_err(ctx("defekte Datei lesen"))?;
+            assert_eq!(after, document);
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    /// Ein Verzeichnis oder ein Symlink ins Leere ist defekt, nicht fehlend:
+    /// sonst dürfte ein Schreiber die Stelle überschreiben.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_model_prefs_are_not_taken_for_missing() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-unreadable")?;
+        std::fs::create_dir(home.join("model-prefs.toml"))
+            .map_err(ctx("Verzeichnis statt Datei anlegen"))?;
+        std::os::unix::fs::symlink(home.join("fehlt"), profile.join("model-prefs.toml"))
+            .map_err(ctx("Symlink ins Leere anlegen"))?;
+
+        let config = discover_config(&[home.clone(), profile.clone()])
+            .map_err(ctx("Konfiguration entdecken"))?;
+
+        let paths: Vec<&Path> = config
+            .model_prefs_broken
+            .iter()
+            .map(|broken| broken.path.as_path())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                home.join("model-prefs.toml").as_path(),
+                profile.join("model-prefs.toml").as_path(),
+            ]
+        );
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn model_prefs_of_a_repository_are_ignored() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-repo-home")?;
+        let repo = test_directory("model-prefs-repo")?;
+        let settings = profile.join("projects").join("beispiel-0123456789ab");
+        write_model_of_a(&home)?;
+
+        for document in [OWN_VALUES_OF_A, "das ist kein TOML"] {
+            write_layer_file(&repo, "model-prefs.toml", document)?;
+            write_layer_file(&settings, "model-prefs.toml", document)?;
+
+            let trusted = discover_config(&[
+                home.clone(),
+                profile.clone(),
+                repo.clone(),
+                settings.clone(),
+            ])
+            .map_err(ctx("Vertraute Konfiguration entdecken"))?;
+            let restricted = discover_config_with_restricted(
+                &[home.clone(), profile.clone()],
+                Some(repo.as_path()),
+            )
+            .map_err(ctx("Eingeschränkte Konfiguration entdecken"))?;
+
+            for config in [trusted, restricted] {
+                assert_eq!(config.model_prefs, ModelPrefs::default());
+                assert!(config.model_prefs_broken.is_empty());
+                assert_eq!(config.models["m"].context_window, Some(1000));
+            }
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        std::fs::remove_dir_all(repo).map_err(ctx("Repo-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn profile_model_prefs_overlay_home_field_by_field() -> TestResult {
+        let (home, profile) = home_and_profile("model-prefs-overlay")?;
+        write_model_of_a(&home)?;
+        write_layer_file(
+            &home,
+            "model-prefs.toml",
+            r#"version = 1
+
+[[provider]]
+name = "a"
+visibility = "only"
+models = ["m"]
+favorites = ["m"]
+
+[[model]]
+provider = "a"
+id = "m"
+context_window = 400
+max_tokens = 50
+"#,
+        )?;
+        write_layer_file(
+            &profile,
+            "model-prefs.toml",
+            r#"version = 1
+
+[[provider]]
+name = "a"
+visibility = "all"
+
+[[model]]
+provider = "a"
+id = "m"
+context_window = 500
+"#,
+        )?;
+
+        // Der letzte Layer ist wieder Home, wie beim Start im
+        // Home-Verzeichnis: das Profil bleibt trotzdem stärker.
+        for layers in [
+            vec![home.clone(), profile.clone()],
+            vec![home.clone(), profile.clone(), home.clone()],
+        ] {
+            let config = discover_config(&layers).map_err(ctx("Konfiguration entdecken"))?;
+            assert_eq!(config.models["m"].context_window, Some(500));
+            assert_eq!(config.models["m"].max_tokens, Some(50));
+            let rule = config
+                .model_prefs
+                .provider("a")
+                .ok_or(TestError::Missing("Regel des Anbieters a"))?;
+            assert_eq!(rule.visibility, Some(ModelVisibility::All));
+            assert_eq!(rule.models, None);
+            assert_eq!(rule.favorites, Some(vec!["m".to_owned()]));
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_provider_does_not_report_missing_models() -> TestResult {
+        let home = test_directory("disabled-provider-models")?;
+        write_layer_file(&home, "config.toml", "default_model = \"model-1\"\n")?;
+        let models: Vec<String> = (0..100).map(|number| format!("model-{number}")).collect();
+
+        for (enabled, expected) in [(false, 0), (true, 100)] {
+            write_layer_file(
+                &home,
+                "providers/gateway.toml",
+                &format!(
+                    "name = \"gateway\"\napi = \"local\"\nbase_url = \"http://localhost\"\n\
+                     enabled = {enabled}\nmodels = {models:?}\n"
+                ),
+            )?;
+            let config = discover_config(std::slice::from_ref(&home))
+                .map_err(ctx("Konfiguration entdecken"))?;
+
+            let of_provider = config
+                .diagnostics
+                .iter()
+                .filter(|found| found.provider_model_list() == Some("gateway"))
+                .count();
+            assert_eq!(of_provider, expected);
+            // Das fehlende Rollenmodell bleibt eine eigene Meldung.
+            assert_eq!(config.diagnostics.len(), expected + 1);
+            assert!(config.diagnostics.contains(&ConfigDiagnostic::new(
+                "default_model",
+                "model",
+                "model-1"
+            )));
+        }
+
+        std::fs::remove_dir_all(home).map_err(ctx("Home-Verzeichnis entfernen"))?;
         Ok(())
     }
 }

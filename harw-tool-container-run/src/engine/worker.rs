@@ -155,6 +155,11 @@ impl ContainerWorkerBinding {
         let (owner_label, run, id) = owner.attempt();
         let process = LinuxProcess::open(pid.get()).ok()?;
         let observed = snapshot(pid.get()).ok()?;
+        // tokio deprecates the safe constructors (RUSTSEC-2026-0386) for an
+        // `inner` whose fd can change or close behind the reactor. This
+        // `OwnedFd` is owned by the `AsyncFd` for its whole lifetime, and the
+        // unsafe replacement is not allowed here.
+        #[allow(deprecated)]
         let readiness = AsyncFd::new(process.readiness_fd().ok()?).ok()?;
         let cgroup = observed.cgroup_v2_path?;
         let scope = format!("libpod-{}", id.as_str());

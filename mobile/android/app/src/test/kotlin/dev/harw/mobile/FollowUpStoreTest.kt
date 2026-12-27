@@ -54,6 +54,138 @@ class FollowUpStoreTest {
     private fun one(text: String = "One") = FollowUpQueue(listOf(FollowUp("a", text, state = FollowUpState.Paused)))
 
     @Test
+    fun assistantWindowsCannotReplaceOrClearEachOthersMessages() {
+        val target = key(cloud(session = CloudFollowUps))
+        val first = store().QueueWindow(target)
+        val second = store().QueueWindow(target)
+        assertEquals(QueueWrite.Rejected, second.save(one("never loaded")))
+        assertEquals(FollowUpLoad.Missing, first.load())
+        assertEquals(FollowUpLoad.Missing, second.load())
+        assertEquals(QueueWrite.Saved, first.save(one("first")))
+        assertEquals(QueueWrite.Rejected, second.save(one("stale")))
+        assertEquals(QueueWrite.Rejected, second.save(FollowUpQueue()))
+        assertEquals(FollowUpLoad.Found(one("first")), second.load())
+        assertEquals(QueueWrite.Saved, second.save(one("updated")))
+        assertEquals(QueueWrite.Rejected, first.save(FollowUpQueue()))
+        assertEquals(FollowUpLoad.Found(one("updated")), first.load())
+        assertEquals(QueueWrite.Saved, first.save(FollowUpQueue()))
+        assertEquals(QueueWrite.Rejected, second.save(one("resurrected")))
+        assertEquals(FollowUpLoad.Missing, store().load(target))
+    }
+
+    @Test
+    fun revokedAccessPurgesOnlyTheExactRoomAndFencesEvenAnEarlierEmptyWindow() {
+        val target = key(cloud(session = CloudFollowUps))
+        val other = key(cloud(session = SharedFollowUps))
+        val empty = store().QueueWindow(target)
+        val writer = store().QueueWindow(target)
+        assertEquals(FollowUpLoad.Missing, empty.load())
+        assertEquals(FollowUpLoad.Missing, writer.load())
+        assertEquals(QueueWrite.Saved, writer.save(one("saved elsewhere")))
+        store().save(other, one("other room"))
+        // The revocation arrived before this window's first load.
+        val revoked = FollowUpStore(root, { error("purge does not decrypt") }, {}, 1_000_000L).QueueWindow(target)
+        assertTrue(revoked.purge())
+        assertEquals(FollowUpLoad.Missing, store().load(target))
+        assertEquals(FollowUpLoad.Found(one("other room")), store().load(other))
+        assertEquals(QueueWrite.Rejected, writer.save(one("late")))
+        assertEquals(QueueWrite.Rejected, empty.save(one("late even from empty")))
+        assertEquals(FollowUpLoad.Missing, empty.load())
+        assertEquals(QueueWrite.Saved, empty.save(one("after access returned")))
+    }
+
+    @Test
+    fun purgeRemovesUnreadableAndPendingDataAndRetriesTheDirectorySync() {
+        val target = key(cloud(session = CloudFollowUps))
+        store().save(target, one())
+        val file = files().single()
+        file.writeText("damaged")
+        val pending = File(file.path + ".new").apply { writeText("partial") }
+        var syncs = 0
+        val disk = FollowUpStore(root, { error("no key") }, {
+            if (++syncs == 1) throw IOException("directory sync failed")
+        }, 1_000_000L)
+        val window = disk.QueueWindow(target)
+        assertEquals(FollowUpLoad.Unreadable, window.load())
+        assertFalse(window.purge())
+        assertFalse(file.exists())
+        assertFalse(pending.exists())
+        assertTrue(window.purge())
+        assertEquals(2, syncs)
+        assertEquals(FollowUpLoad.Missing, window.load())
+    }
+
+    @Test
+    fun identicalRestoredTextDoesNotAuthorizeAnOldWindowToStartDelivery() {
+        val target = key(cloud(session = SharedFollowUps))
+        val first = store().QueueWindow(target)
+        val second = store().QueueWindow(target)
+        store().save(target, one())
+        assertEquals(first.load(), second.load())
+        assertEquals(QueueWrite.Saved, first.save(one().resume()))
+        // Waiting and paused look the same after a restart. The underlying save changed.
+        assertEquals(FollowUpLoad.Found(one()), store().load(target))
+        val sending = FollowUpQueue(listOf(FollowUp("a", "One", state = FollowUpState.Sending)))
+        assertEquals(QueueWrite.Rejected, second.save(sending))
+        assertEquals(QueueWrite.Saved, first.save(sending))
+        assertEquals(FollowUpLoad.Found(sending.restored()), store().load(target))
+        assertEquals(QueueWrite.Rejected, second.save(FollowUpQueue()))
+    }
+
+    @Test
+    fun damagedWaitingMessagesAreNotAnEmptyQueue() {
+        val target = key(cloud(session = CloudFollowUps))
+        store().save(target, one())
+        files().single().writeText("damaged")
+        val window = store().QueueWindow(target)
+        assertEquals(FollowUpLoad.Unreadable, window.load())
+        assertEquals(QueueWrite.Rejected, window.save(one("replacement")))
+        assertEquals(QueueWrite.Rejected, window.save(FollowUpQueue()))
+        assertEquals("damaged", files().single().readText())
+    }
+
+    @Test
+    fun aDirectorySyncFailureAfterReplacementMustBeReadBackBeforeWritingAgain() {
+        val target = key(cloud(session = CloudFollowUps))
+        var fail = true
+        val disk = FollowUpStore(root, { ByteArray(32) { 7 } }, { directory ->
+            if (fail && directory.parentFile == root) throw IOException("directory sync failed")
+        }, 1_000_000L)
+        val window = disk.QueueWindow(target)
+        assertEquals(FollowUpLoad.Missing, window.load())
+        assertEquals(QueueWrite.Unconfirmed, window.save(one("saved once")))
+        fail = false
+        assertEquals(QueueWrite.Rejected, window.save(one("second attempt")))
+        assertEquals(FollowUpLoad.Found(one("saved once")), window.load())
+        fail = true
+        assertEquals(QueueWrite.Unconfirmed, window.save(FollowUpQueue()))
+        assertEquals(FollowUpLoad.Missing, window.load())
+    }
+
+    @Test
+    fun cancelledMoveMayUndoOnlyTheExactUnconfirmedReplacement() {
+        val target = key(cloud(session = CloudFollowUps))
+        var fail = false
+        val disk = FollowUpStore(root, { ByteArray(32) { 7 } }, { directory ->
+            if (fail && directory.parentFile == root) throw IOException("directory sync failed")
+        }, 1_000_000L)
+        val window = disk.QueueWindow(target)
+        assertEquals(FollowUpLoad.Missing, window.load())
+        assertEquals(QueueWrite.Saved, window.save(one("original")))
+        fail = true
+        assertEquals(QueueWrite.Unconfirmed, window.save(FollowUpQueue()))
+        fail = false
+        assertEquals(QueueWrite.Saved, window.save(one("original"), undoUnconfirmed = true))
+        fail = true
+        assertEquals(QueueWrite.Unconfirmed, window.save(one("newer")))
+        fail = false
+        // A later writer saved the same restored text, but resumed delivery.
+        disk.save(target, one("newer").resume())
+        assertEquals(QueueWrite.Rejected, window.save(one("original"), undoUnconfirmed = true))
+        assertEquals(FollowUpLoad.Found(one("newer")), window.load())
+    }
+
+    @Test
     fun aQueueReturnsPausedOrUncertain() {
         val long = "ü".repeat(40_000)
         val target = key(cloud())

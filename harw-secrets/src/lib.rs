@@ -58,7 +58,10 @@ pub use id::{KeyVersion, SecretId};
 pub use kek::{KekProvenance, derive_public_key, derive_secret_key, load_kek_material, load_seed};
 pub use policy::{AeadAlgo, CryptoPolicy, KemAlgo};
 pub use record::{SecretEnvelopeFormat, SecretMetadata, SecretRecord};
-pub use store::{KekMaterial, SecretStore, V3MigrationReport};
+pub use store::{
+    AuditHistoryBreak, AuditHistoryRepairPreview, HistoryFileState, KekMaterial, SecretStore,
+    V3MigrationReport,
+};
 pub use write_only::{
     KeyShape, SecretOwner, SecretPutRequest, StagedSecret, StagedSecretHandle, StagedSecretInfo,
     StagedSecrets, WriteOnlyError, WriteOnlySecretSink,

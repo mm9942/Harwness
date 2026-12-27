@@ -70,9 +70,10 @@ impl RuntimeImageInspector {
             .or_else(|| harw_config::catalog_provider_of(&self.config, &model))
             .ok_or_else(no_image_model)?;
         let provider = canonical_provider(&self.config, &provider);
-        let configured = self.config.models.values().find(|entry| {
-            entry.id == model && canonical_provider(&self.config, &entry.provider) == provider
-        });
+        // Exact pair of provider and ID: another provider may offer the same ID.
+        let configured = crate::live_model::models_of_provider(&self.config, &provider)
+            .into_iter()
+            .find(|entry| entry.id == model);
         let capable = configured
             .and_then(|entry| entry.capabilities.image_input)
             .or_else(|| {
@@ -403,6 +404,54 @@ mod tests {
         );
         assert!(
             matches!(inspector.route(), Err(OpError::NotAvailable(message)) if message.starts_with("no_image_model:"))
+        );
+        Ok(())
+    }
+
+    /// Two providers offer the ID `m`; only `a/m` accepts images, and the old
+    /// map holds just `b/m`.
+    #[test]
+    fn explicit_choice_uses_the_capabilities_of_its_own_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = ResolvedConfig::default();
+        for (provider, image_input) in [("a", true), ("b", false)] {
+            let model: harw_config::ModelToml = serde_json::from_value(serde_json::json!({
+                "id":"m", "provider":provider, "capabilities":{"image_input":image_input}
+            }))?;
+            config.model_index.insert(
+                harw_config::ModelRef::new(provider, "m"),
+                harw_config::ModelEntry {
+                    effective: model.clone(),
+                    reported: model.clone(),
+                    own_fields: std::collections::BTreeSet::new(),
+                    file: None,
+                },
+            );
+            // The last one read stays in the old map.
+            config.models.insert("m".to_owned(), model);
+        }
+        let route = |provider: &str| {
+            let mut config = config.clone();
+            config.harness.internal_models.image_understanding =
+                Some(harw_config::InternalModelChoice {
+                    provider: Some(provider.to_owned()),
+                    model: Some("m".to_owned()),
+                });
+            let config = Arc::new(config);
+            RuntimeImageInspector::new(
+                Arc::clone(&config),
+                Arc::new(LiveModelRouting::new(config)),
+                Arc::new(harw_core::EchoModelProvider::default()),
+                None,
+                None,
+                32,
+                32,
+            )
+            .route()
+        };
+        assert!(matches!(route("a"), Ok((provider, model)) if provider == "a" && model == "m"));
+        assert!(
+            matches!(route("b"), Err(OpError::NotAvailable(message)) if message.starts_with("no_image_model:"))
         );
         Ok(())
     }

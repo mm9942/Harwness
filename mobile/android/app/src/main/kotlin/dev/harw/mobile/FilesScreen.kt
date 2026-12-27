@@ -208,7 +208,7 @@ internal fun FilesScreen(onBack: () -> Unit) {
             },
         ) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             message?.let { StatusMessage(stringResource(it), error = true) }

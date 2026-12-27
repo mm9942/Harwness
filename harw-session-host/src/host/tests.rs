@@ -2984,6 +2984,204 @@ fn service_links_are_local_to_a_single_mount_and_never_derive_from_request_ids()
     Ok(())
 }
 
+/// Only names the folder in which chats are bound to isolated projects.
+struct RoutesOnly(std::path::PathBuf);
+
+impl crate::index::ProfileIndex for RoutesOnly {
+    fn sessions_root(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn projects(
+        &self,
+        _: &harw_protocol::session_wire::ProjectsParams,
+    ) -> Result<crate::index::ProjectPage, HostError> {
+        Ok(crate::index::ProjectPage {
+            projects: Vec::new(),
+            next_cursor: None,
+        })
+    }
+    fn page(
+        &self,
+        _: &harw_protocol::session_wire::PageParams,
+    ) -> Result<crate::index::ProfilePage, HostError> {
+        Ok(crate::index::ProfilePage {
+            rows: Vec::new(),
+            next_cursor: None,
+        })
+    }
+    fn row(&self, _: &SessionId) -> Result<Option<crate::index::ProfileRow>, HostError> {
+        Ok(None)
+    }
+    fn newest(&self, _: usize) -> Result<Vec<crate::index::ProfileRow>, HostError> {
+        Ok(Vec::new())
+    }
+    fn resolve_project(&self, _: &str) -> Result<Option<crate::index::ResolvedProject>, HostError> {
+        Ok(None)
+    }
+    fn workdir(&self, _: &SessionId) -> Result<Option<std::path::PathBuf>, HostError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn owner_activity_shows_each_device_only_its_own_ordinary_chats() -> TestResult {
+    use crate::index::{ProfileShare, ShareMode, ShareSettings};
+    use crate::membership::VerifiedUserMembership;
+    use harw_protocol::dod::{ApplicationEvent as Event, Snapshot};
+    use harw_types::{IngressSurface, NodeId, Principal, PrincipalKind};
+
+    fn member(user: &str, device: &str, node: &str, key: u8) -> TestResult<VerifiedUserMembership> {
+        Ok(VerifiedUserMembership {
+            user_id: user.into(),
+            tenant: TenantId::try_from_str("tenant-a")?,
+            device: DeviceId::try_from_str(device)?,
+            node: NodeId::try_from_str(node)?,
+            key_fingerprint: [key; 32],
+            issued_revision: 1,
+        })
+    }
+
+    /// Every device gets a connection id of its own.
+    fn identity(member: &VerifiedUserMembership) -> TestResult<ClientIdentity> {
+        let mut identity = dod_phone_identity()?;
+        identity.principal = Principal::trusted_ingress(
+            PrincipalKind::Human,
+            format!("device:{}", member.device.as_str()),
+            IngressSurface::Gateway,
+            PermissionTier::Owner,
+        );
+        identity.tenant = Some(member.tenant.clone());
+        identity.device = Some(member.device.clone());
+        identity.authenticated_node = Some(member.node.clone());
+        identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
+        Ok(identity)
+    }
+
+    let state = tempfile::tempdir()?;
+    let profile = tempfile::tempdir()?;
+    let tenant = TenantId::try_from_str("tenant-a")?;
+    let transcripts = Arc::new(MemoryTranscripts::new());
+    let approvals = Arc::new(MemoryApprovals::new());
+    let driver = FakeDriver::new(Arc::clone(&transcripts), Arc::clone(&approvals));
+    let host = SessionHost::open_with_profile(
+        HostConfig::new(state.path().to_path_buf()),
+        Arc::new(driver) as Arc<dyn TurnDriver>,
+        transcripts,
+        approvals,
+        crate::tool_host::ToolHost::disabled(),
+        ProfileShare {
+            settings: ShareSettings {
+                mode: ShareMode::Continue,
+                tenant: tenant.clone(),
+                legacy_rows: 10,
+                listener_tier: PermissionTier::Owner,
+            },
+            index: Arc::new(RoutesOnly(profile.path().to_path_buf())),
+        },
+    )?;
+    let local = Arc::new(
+        crate::dod_read::LocalDodService::new(
+            500,
+            Some(tenant),
+            Arc::new(|_, _| Err(PortError::Denied("unused".into()))),
+            None,
+        )
+        .with_workload_observations(Arc::new(|_: &Snapshot| Vec::new())),
+    );
+    host.bind_application_audit(&local);
+
+    let first = member("owner", "phone-a", "node-a", 0x12)?;
+    let second = member("owner", "phone-b", "node-b", 0x13)?;
+    let stranger = member("other-owner", "phone-c", "node-c", 0x14)?;
+    let first_id = identity(&first)?;
+    let second_id = identity(&second)?;
+    let stranger_id = identity(&stranger)?;
+    let first_phone = connect(&host, first_id.clone()).await?;
+    let second_phone = connect(&host, second_id.clone()).await?;
+    let stranger_phone = connect(&host, stranger_id.clone()).await?;
+    let open = first_phone
+        .create(CreateParams::default())
+        .await?
+        .session_id;
+    let isolated = first_phone
+        .create(CreateParams::default())
+        .await?
+        .session_id;
+    let second_chat = second_phone
+        .create(CreateParams::default())
+        .await?
+        .session_id;
+    let stranger_chat = stranger_phone
+        .create(CreateParams::default())
+        .await?
+        .session_id;
+
+    let newest = || -> TestResult<u64> {
+        let window = local
+            .application
+            .snapshot(host.epoch(), i64::MAX)
+            .ok_or("window")?;
+        Ok(window.rows.last().ok_or("row")?.sequence)
+    };
+    let audit = |identity: &ClientIdentity, session: &SessionId| {
+        host.application_audit(identity.tenant.as_ref())
+            .for_identity(identity)
+            .for_session(session)
+    };
+    let refused = |identity: &ClientIdentity, session: &SessionId| -> TestResult<u64> {
+        audit(identity, session).record(Event::ToolRefused);
+        newest()
+    };
+    let work = |identity: &ClientIdentity, session: &SessionId| -> TestResult<u64> {
+        audit(identity, session).record_work("work", None);
+        newest()
+    };
+    let shown = vec![refused(&first_id, &open)?, work(&first_id, &open)?];
+    let hidden = vec![refused(&first_id, &isolated)?, work(&first_id, &isolated)?];
+    let seconds = vec![
+        refused(&second_id, &second_chat)?,
+        work(&second_id, &second_chat)?,
+    ];
+    let strangers = vec![refused(&stranger_id, &stranger_chat)?];
+    // Acting in the chat of another device belongs into no window.
+    refused(&second_id, &open)?;
+    refused(&stranger_id, &open)?;
+
+    let mut view = Snapshot::no_assignments();
+    view.as_of_unix = i64::MAX;
+    let read = |member: &VerifiedUserMembership| -> TestResult<Vec<u64>> {
+        let window = host.owner_dod_activity(member, &view).ok_or("activity")?;
+        Ok(window.rows.iter().map(|row| row.sequence).collect())
+    };
+    // The chat is visible until it belongs to an isolated project.
+    assert_eq!(read(&first)?, [shown.clone(), hidden].concat());
+    let part = harw_session_store::PartId::parse(&"2".repeat(64))?;
+    harw_session_store::bind_session(profile.path(), &isolated, &part)?;
+
+    // Every device of an owner gets a window of its own. The devices do not
+    // see each other, not even with the same owner.
+    assert_eq!(read(&first)?, shown);
+    assert_eq!(read(&second)?, seconds);
+    assert_eq!(read(&stranger)?, strangers);
+
+    let window = host.owner_dod_activity(&first, &view).ok_or("activity")?;
+    let wire = serde_json::to_string(&window)?;
+    for value in [
+        "phone-a",
+        "phone-b",
+        "tenant-a",
+        "owner",
+        open.as_str(),
+        isolated.as_str(),
+    ] {
+        assert!(!wire.contains(value));
+    }
+    let mut foreign = first.clone();
+    foreign.tenant = TenantId::try_from_str("tenant-b")?;
+    assert!(host.owner_dod_activity(&foreign, &view).is_none());
+    Ok(())
+}
+
 fn dod_routing_receipt(digest: harw_types::ContentDigest) -> harw_protocol::dod::AnswerReceipt {
     use harw_protocol::dod;
     use harw_types::FindingId;
@@ -7056,5 +7254,90 @@ async fn a_driver_without_limits_refuses_a_change_but_shows_and_resets() -> Test
     let shown = owner.budget_show(&session)?;
     assert!(shown.ok && shown.text.contains("unbekannt"), "{shown:?}");
     assert!(owner.budget_reset(&session).await?.ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn app_job_visit_is_bound_to_the_exact_live_owner_transport() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+    use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+
+    struct Membership(VerifiedUserMembership);
+    impl UserMembershipResolver for Membership {
+        fn resolve_current(
+            &self, identity: &ClientIdentity,
+        ) -> Result<Option<VerifiedUserMembership>, HostError> {
+            Ok(self.0.matches(identity).then(|| self.0.clone()))
+        }
+    }
+
+    let fx = fixture()?;
+    let member = VerifiedUserMembership {
+        user_id: "owner".into(),
+        tenant: TenantId::try_from_str("visit-tenant")?,
+        device: DeviceId::try_from_str("visit-client")?,
+        node: NodeId::try_from_str("visit-node")?,
+        key_fingerprint: [5; 32],
+        issued_revision: 4,
+    };
+    fx.host.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    let identity = |id| {
+        let mut user = scoped(id, PermissionTier::Owner, &member.tenant);
+        user.principal = Principal::trusted_ingress(
+            PrincipalKind::Human, "device:visit-client", IngressSurface::Gateway,
+            PermissionTier::Owner,
+        );
+        user.zone = TrustZone::Remote;
+        user.strength = AuthStrength::MutualTls;
+        user.device = Some(member.device.clone());
+        user.authenticated_node = Some(member.node.clone());
+        user.authenticated_key_fingerprint = Some(member.key_fingerprint);
+        user
+    };
+    let mut first = connect(&fx.host, identity(41)).await?;
+    let mut second = connect(&fx.host, identity(42)).await?;
+    assert!(first.app_job_visit().await.is_err());
+    let online = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&online);
+    first.bind_transport_admission(Arc::new(move || flag.load(Ordering::Acquire)));
+    second.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (_sender, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let (close, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
+    let issued = first.app_job_visit().await?;
+    let repeated = first.app_job_visit().await?;
+    let parallel = second.app_job_visit().await?;
+    assert!(issued.belongs_to(&fx.host) && issued.current());
+    assert!(issued.same_connection(&repeated));
+    assert!(!issued.same_connection(&parallel));
+    assert!(issued.member() == parallel.member());
+    online.store(false, Ordering::Release);
+    assert!(!issued.current());
+    online.store(true, Ordering::Release);
+    assert!(!repeated.current() && first.app_job_visit().await.is_err());
+    first.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (socket, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let rebound = first.app_job_visit().await?;
+    assert!(rebound.current() && !issued.same_connection(&rebound));
+    drop(socket);
+    assert!(!rebound.current() && first.app_job_visit().await.is_err());
+    assert!(parallel.current());
+    close.send_replace(true);
+    assert!(!parallel.current());
+    let (_live, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let last = first.app_job_visit().await?;
+    drop(first);
+    assert!(!last.current());
+    let (_active, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
+    let revoked = second.app_job_visit().await?;
+    fx.host.revoke_connection(identity(42).connection);
+    assert!(!revoked.current());
     Ok(())
 }

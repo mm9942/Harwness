@@ -353,7 +353,7 @@ private fun PrivateLibraryUnlocked(
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.directory_library), onBack = onBack) {}
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Button(
@@ -390,23 +390,23 @@ private fun PrivateLibraryUnlocked(
             if (assistantImageReceiver != null) stringResource(R.string.private_library_assistant_photo_intro)
             else if (captionToAssistant) stringResource(R.string.private_library_assistant_text_only)
             else stringResource(R.string.library_screen_no_attachment),
-            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            Modifier.padding(horizontal = pageInset, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
         if (!imageEditSupported) Text(
             stringResource(R.string.library_screen_api_edit_unavailable),
-            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            Modifier.padding(horizontal = pageInset, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
         )
         if (busy) CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp))
-        issue?.let { Text(issueText(it), Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+        issue?.let { Text(issueText(it), Modifier.padding(horizontal = pageInset, vertical = 4.dp)) }
         sharedWith?.let {
             Text(
                 stringResource(
                     if (it.added) R.string.uia_attachments_private_added else R.string.uia_attachments_private_failed,
                     it.assistant,
                 ),
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                Modifier.padding(horizontal = pageInset, vertical = 4.dp),
             )
         }
         val chatRequest = PersonalUiaFileDrafts.request
@@ -415,7 +415,7 @@ private fun PrivateLibraryUnlocked(
             Text(stringResource(R.string.library_screen_empty), Modifier.padding(16.dp))
         }
         if (current != null) {
-            LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            LazyColumn(Modifier.fillMaxWidth().padding(horizontal = pageInset)) {
                 items(current.entries) { entry ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {

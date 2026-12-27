@@ -1,6 +1,6 @@
 # Owner host access for the gateway-mobile phone
 
-This procedure applies to `phone-efce17fa6e840442e9c895ba3a853990` in tenant `mobile` on the existing `gateway-mobile` Onion listener. The `owner-root` terminal opens an interactive Bash under UID 0 with `/root` as its starting directory. This is host-wide administration. The `owner-root` command profile advertises the exact `/usr/bin/id` argv and `/root` cwd. The phone must confirm the operation with a client that displays these details. Terminal and command grants are independent, and both require the current human Owner, exact enrolled device and node, full key pin, unexpired grant and named profile.
+This procedure applies to Owner phones in tenant `mobile` on the existing `gateway-mobile` Onion listener, shown here as `<phone-device-id>`. The `owner-root` terminal opens an interactive Bash under UID 0 with `/root` as its starting directory. This is host-wide administration. The `owner-root` command profile advertises the exact `/usr/bin/id` argv and `/root` cwd. The phone must confirm the operation with a client that displays these details. Terminal and command grants are independent, and both require the current human Owner, exact enrolled device and node, full key pin, unexpired grant and named profile.
 
 The two root launchers use separate sockets and journals. Their execution cgroups sit below a shared systemd custody service that stays up across routine launcher restarts. The custody service requests unrestricted memory and task counts for the Owner operations. Any higher-level host limits still apply. A local systemd drop-in on `harw-owner-execution-cgroups.service` is the place to set explicit limits for both Owner profiles. Drain active operations before changing or stopping the custody service. Keep the custody root and journals for unresolved operations in the current boot. Host profile cleanup only owns its recorded cgroup and launcher metadata. `/root` is outside cleanup, and completed host effects can survive cancellation or rollback.
 
@@ -31,26 +31,48 @@ If the matching Sentinel was verified and installed from an earlier source revis
 
 ## Prepare and install
 
-From the reviewed checkout, use explicit grant expiry and increasing revision values. The default prepare operation reads the live installed CLI's device-list JSON and the protected pin file, verifies the candidate digests and prints the files it would install. Directory identities and the DoD owner UID appear as `null` in the preview and resolve from the provisioned paths and account at install. The tool refuses malformed registry rows or malformed and duplicate-node pin rows because the gateway refuses those policies. It also refuses unknown, ambiguous, revoked or non-Owner phone identities, checks that the phone key is unique to its node, and uses the CLI's full `cloud_files_fingerprint`.
+From the reviewed checkout, use explicit grant expiry and increasing revision values. The default prepare operation reads the live installed CLI's device-list JSON and the protected pin file, verifies the candidate digests and prints the files it would install. Directory identities and the DoD owner UID appear as `null` in the preview and resolve from the provisioned paths and account at install. The tool refuses malformed registry rows or malformed and duplicate-node pin rows because the gateway refuses those policies. It also refuses unknown, ambiguous, revoked or non-Owner phone identities for every requested `--device`, checks that the phone key is unique to its node, and uses the CLI's full `cloud_files_fingerprint`.
 
 ```sh
 owner_manifest=/root/harw-verification/owner-profile-candidates/provenance.json
 owner_grant_revision=$(date -u +%s)
 owner_grant_expires=$(date -u -d '+30 days' +%s)
 python3 -B scripts/provision-owner-profile.py --prepare \
-  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID
 ```
 
 The provisioner and `scripts/verify-owner-host.py` read build inputs under `/root` by default. Use `--input-root /absolute/protected/tree` when the reviewed build is staged elsewhere. The manifest and all binary inputs must be inside that tree. Its directories and ancestors must be root-owned and protected from group or other writes. Symlinks in input paths are rejected. The verifier's `--evidence-dir` selects the separate location for test output.
 
 Set terminal limits with a repeatable `--terminal-limit NAME=VALUE` on both `--prepare` and `--apply`. Installed limits are kept on later runs, and `NAME=default` removes one. `harw-terminal/README.md` lists the names and bounds.
 
+`--device NAME` is required on `--prepare`, `--apply` and `--check-identity`, and repeatable. A name takes 1 to 256 characters from letters, digits, `.`, `_`, `:` and `-`. Give each name once, and at most 128 names. A grant policy that would exceed the gateway read limit is also refused. Every named device must pass the same identity and peer pin checks: an exact active mobile Owner, with device and node id both equal to `NAME` and its own key. A run without `--device` is refused. Name every device that should keep access on every run, on both `--prepare` and `--apply`.
+
+Each device gets its own terminal and command grants with the same revision and expiry. The gateway accepts one security-watch device, which holds both the read and the answer grant. The watch stays on the device that already has it, whatever the order of the names. Otherwise the first `--device` gets it. `--apply` prints the devices installed without it.
+
+```sh
+python3 -B scripts/provision-owner-profile.py --prepare \
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID --device SECOND_DEVICE_ID
+```
+
+The preview's `owner_devices` shows `dod_watch`, `stay`, `added`, `would_be_removed` and `without_dod_watch`. Installed grants count even when expired. `--apply` refuses to remove a granted device unless each one is named with `--confirm-remove NAME` (repeatable). Naming a device that stays or has no installed grant is refused. If the removed device held the security watch and no remaining one has it, the watch moves to the first `--device`. `--prepare` accepts the same option and marks those rows `confirmed`.
+
+```sh
+python3 -B scripts/provision-owner-profile.py --apply \
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID --confirm-remove SECOND_DEVICE_ID
+```
+
+A malformed installed grant file or `gateway.env` is refused rather than treated as empty. Neither option applies to `--rollback` or `--dod-handoff`. A removal, like any install, is followed by the steps in [Activate and verify](#activate-and-verify).
+
 Use the protected preview and the verified integrated client/server artifacts before the next step. Start with an inactive Owner profile or drain operations before updating an existing deployment. Provision the dedicated account with the checked-in definition and apply the reviewed installation.
 
 ```sh
 systemd-sysusers "$(pwd)/deploy/owner-profile/harw-dod-owner.sysusers.conf"
 python3 -B scripts/provision-owner-profile.py --apply \
-  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
+  --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires" \
+  --device PHONE_DEVICE_ID
 ```
 
 `--apply` re-checks live identity, creates protected state directories where needed, installs content-verified binaries under `/usr/local/lib/harw-owner-profile`, and replaces the known executable files whose bytes differ. It saves prior executables and touched configuration files under the printed rollback receipt. Existing read-grant configuration, journals, decision lock, registry, peer pins, keys and telemetry stay in place. The command installs files only. It also performs file rollback if publication fails after saving the receipt. Keep the receipt and its directory for service-level rollback.

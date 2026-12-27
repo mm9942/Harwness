@@ -76,19 +76,19 @@ internal fun JobsScreen(
         failure?.let {
             StatusMessage(
                 stringResource(R.string.session_work_job_cancel_failed, it),
-                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                Modifier.padding(horizontal = pageInset, vertical = 4.dp),
                 error = true,
             )
         }
         if (snapshot == null) {
-            StatusMessage(stringResource(R.string.session_work_disconnected), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.session_work_disconnected), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
         } else if (snapshot.jobs.isEmpty()) {
-            StatusMessage(stringResource(R.string.session_work_jobs_empty), Modifier.padding(12.dp))
+            StatusMessage(stringResource(R.string.session_work_jobs_empty), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
         } else {
             val rows = remember(snapshot.jobs) { jobRows(snapshot.jobs) }
             val now = System.currentTimeMillis()
             LazyColumn(
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+                contentPadding = pageListPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(rows, key = { it.workId }) { job ->
@@ -97,7 +97,7 @@ internal fun JobsScreen(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
                     ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(job.kind, style = MaterialTheme.typography.titleSmall)
                             Text(jobStateText(job.state), style = MaterialTheme.typography.bodyMedium)
                             job.summary?.let {

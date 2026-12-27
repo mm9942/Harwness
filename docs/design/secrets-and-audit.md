@@ -1,20 +1,23 @@
 # Secrets & Audit
 
-> Status: partially implemented · Last reviewed: 2026-09-24
+> Status: partially implemented · Last reviewed: 2026-12-26
 
 This document was originally written as a design draft before any code
 existed for `harw-secrets`, and much of it below still reads that way
 (design rationale, sketches, open questions). **Current state:**
-`harw-secrets` exists and implements the envelope (DEK/KEK), with
-ML-KEM-1024 as the default policy, rotation, KEK provenance, the
-hash-chained audit log, and ML-DSA checkpoints as designed below.
-`crypt_guard` is pinned to `=3.0.2` (not the `2.0.3`/`"2"` referenced in
+`harw-secrets` exists and implements the envelope (DEK/KEK), with the
+hybrid ML-KEM-1024/P-384 KEM and XChaCha20-Poly1305 as the default policy,
+rotation, KEK provenance, the hash-chained audit log, ML-DSA checkpoints, and
+an explicit owner repair of a damaged audit history (§4.2). `crypt_guard` is
+the workspace dependency `3.1.0` (not the `2.0.3`/`"2"` referenced in
 §2.1/§5.1 below — those sections are kept as historical design rationale,
-not the current pin). Still open: audit events are only emitted for
-`secret.create`, `secret.rotate`, `secret.delete`, `secret.migrate_v3` and
-`checkpoint.sign` (`secret.access` and the approval/channel/plugin events from §4.4 are not
-wired up yet), nothing signs checkpoints periodically yet (§4.2), and at-rest encryption of the session journal and knowledge
-artifacts (§1.b) is not implemented.
+not the current version). Still open: audit events are only emitted for
+`secret.create`, `secret.rotate`, `secret.delete`, `secret.migrate_v3`,
+`checkpoint.sign` and `audit.history_break` (`secret.access` and the
+approval/channel/plugin events from §4.4 are not wired up yet), nothing signs
+checkpoints periodically yet (§4.2), no CLI command calls the history repair
+yet, and at-rest encryption of the session journal and knowledge artifacts
+(§1.b) is not implemented.
 
 ## 0. Why one document
 
@@ -421,6 +424,74 @@ secrets stay readable, changes are refused. Two losses are not detected:
 checkpoints signed by older versions, which recorded no event, and a
 `checkpoints.log` replaced by a valid but shorter or empty one.
 
+#### Repairing a damaged history
+
+The history counts as damaged if `audit.log` or `checkpoints.log` cannot be
+parsed or has an unknown format version, if a hash chain is broken, if a
+checkpoint does not fit the log, if a recorded checkpoint file is missing, or
+if `audit.log` is missing although secrets or a `checkpoints.log` exist. An
+I/O error is not damage: the files could not be looked at. While the history is
+damaged, stored secrets stay readable and every change is refused with
+`SecretsError::AuditHistoryUnusable`. Restoring both files from a backup is the
+better way out, because it keeps the history. Without a backup the owner can
+give the history up and start a new chain.
+
+This operation exists in the crate only. **No CLI command is wired up yet**,
+and nothing runs it automatically: not opening, not a change, not signing, not
+the gateway and not `harw doctor`.
+
+1. `SecretStore::preview_audit_history_repair` changes nothing. It returns the
+   reason, length and SHA-256 of both files, the directory for the copies, the
+   number of secrets that stay, and a confirmation code. The code is bound to
+   the content of both files. The preview also warns if a file has a higher
+   format version than this build supports. The history may then be intact and
+   only written by a newer harw, so harw should be updated first. The warning
+   does not refuse the repair.
+2. `SecretStore::repair_audit_history(operator, confirmation)` takes the store
+   lock, checks everything again and compares the code. Then it writes in this
+   order:
+   1. Unchanged copies of the files that exist go to
+      `<root>/audit-set-aside/<code>/`. They are synced and read back.
+   2. `audit.log` is replaced atomically by a new chain. This is the only
+      commit point.
+   3. `checkpoints.log` is replaced by an empty one, but only if the directory
+      sync of step 2 succeeded.
+
+The first event of the new chain has the action `audit.history_break` and the
+named operator as its actor. Its subjects are:
+
+| Subject | Content |
+|---|---|
+| `audit.break_reason` | the fixed text that says why the history was unusable |
+| `audit.log` | `missing`, or `sha256:<hex>;bytes=<n>` of the old file |
+| `checkpoints.log` | the same for the old checkpoint file |
+| `audit.set_aside` | `audit-set-aside/<code>`, or `none` if both files were missing |
+
+`SecretStore::audit_history_break` and `persisted_audit_history_break` return
+this event. Only the first event of a log can be a break, and an unreadable
+subject is reported as unknown instead of hiding the break.
+
+After a failure or crash before the commit point both old files are still in
+place, the store is still unusable, and the same code works again; copies that
+already exist are reused. After a crash between the commit point and step 3 the
+old `checkpoints.log` is still there. Its digest is in the break event, so the
+loader treats exactly this file as "no checkpoints", and no second repair is
+needed. This has one limit: putting that old file back later hides newer
+checkpoints, just like a valid empty file. Of two processes that repair at the
+same time, one succeeds and the other finds an intact history.
+
+The repair is refused, without changing the history files, if the history is
+intact, if the code does not belong to the current files, if no operator is
+named, if a history file is not a regular file, or if the target directory
+already holds other content. The preview is also refused while an interrupted
+key rotation is pending; opening the store finishes it.
+
+What is not recovered: the old events are not carried over, so secrets that
+were created before the break have no `secret.create` event in the new chain.
+The old events exist only in the copies, as far as those are readable.
+`load_and_verify_persisted_chain(path)` can still examine a copied `audit.log`.
+The files under `secrets/` are never touched, and no KEK is needed.
+
 ### 4.3 Verification procedure (`harw doctor` integration)
 
 `harw doctor` gains an audit-integrity check that:
@@ -439,6 +510,12 @@ checkpoints signed by older versions, which recorded no event, and a
 4. Reports a clear pass/fail per check, not just an aggregate boolean —
    an operator investigating "is my history intact" needs to know *which*
    segment broke, not just that something did.
+
+`harw doctor` and the periodic gateway check judge the current chain only. A
+chain that was started by a repair (§4.2) verifies as intact. That an older
+history was given up is available through
+`SecretStore::persisted_audit_history_break`, which `harw doctor` does not show
+yet.
 
 ### 4.4 What gets audited
 
@@ -493,6 +570,8 @@ any intermediate shared-secret material inside the `seal`/`open` call; the
 `secrecy` wrapper covers the plaintext before and after that call.
 
 ### 5.3 Error enum sketch
+
+This is the original sketch. `harw-secrets/src/error.rs` is authoritative.
 
 ```rust
 // harw-secrets/src/error.rs

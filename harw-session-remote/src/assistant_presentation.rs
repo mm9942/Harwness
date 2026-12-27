@@ -408,25 +408,32 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             legacy_features = Some(&features[..1]);
             ClientCaps::OBSERVE
         }
-        [base, extra, release]
+        [base, extra, release, rescan]
             if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
                 && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE
-                && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE =>
+                && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE
+                && rescan == harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_FEATURE =>
         {
-            let minor = harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_MINOR;
-            let exact = match ack.features.len() {
-                0 | 1 => None,
-                2 => Some(harw_protocol::channel::ASSISTANT_MEMORY_SPACES_MINOR),
-                _ => Some(minor),
+            use harw_protocol::channel::{
+                ASSISTANT_MEMORY_RELEASE_MINOR, ASSISTANT_MEMORY_RESCAN_MINOR,
+                ASSISTANT_MEMORY_SPACES_MINOR,
             };
-            if !(1..=minor).contains(&ack.wire_minor)
-                || exact.is_some_and(|exact| exact != ack.wire_minor)
-            {
-                return false;
-            }
-            legacy_features = Some(&features[..1]);
-            without_observations = Some(&features[..2]);
-            crate::assistant_conversation::SUBMIT_CAPS
+
+            let minor = ack.wire_minor;
+            let count = acknowledged.len();
+            let version = match count {
+                1 => (1..=ASSISTANT_MEMORY_RESCAN_MINOR).contains(&minor),
+                2 => minor == ASSISTANT_MEMORY_SPACES_MINOR,
+                3 => minor == ASSISTANT_MEMORY_RELEASE_MINOR,
+                4 => minor == ASSISTANT_MEMORY_RESCAN_MINOR,
+                _ => false,
+            };
+            let required = crate::assistant_conversation::SUBMIT_CAPS;
+            return version
+                && acknowledged == &features[..count]
+                && ack.host_epoch != 0
+                && offered.requested_caps == Some(required)
+                && ack.granted == required;
         }
         [feature]
             if feature == harw_protocol::channel::ASSISTANT_SETTINGS_FEATURE

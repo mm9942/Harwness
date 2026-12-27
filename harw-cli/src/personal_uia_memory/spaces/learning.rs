@@ -18,7 +18,7 @@ use harw_protocol::uia::{
 };
 use harw_secrets::SecretRecord;
 use harw_session_host::{AssistantAdmission, uia_catalog::PersonalUiaCatalog};
-use harw_types::ItemId;
+use harw_types::{ItemId, SessionId};
 use jiff::SignedDuration;
 use std::{path::PathBuf, time::Duration};
 
@@ -43,6 +43,23 @@ const QUOTES: [char; 10] = ['"', '“', '”', '„', '«', '»', '\'', '‘', '
 const ATTEMPTS: usize = 4;
 const PAUSE: Duration = Duration::from_millis(250);
 
+/// Kept inside the sealed store only. The client can edit the proposed
+/// text, never the chat and exact message that authorized the proposal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewSource {
+    pub session: SessionId,
+    pub chat: ReviewChat,
+    pub message: ContentDigest,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ReviewChat {
+    Ordinary,
+    Assistant { thread: Option<AssistantThreadId> },
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Origin {
@@ -51,13 +68,16 @@ pub(super) enum Origin {
         role: AssistantHistoryRole,
     },
     LookBack,
+    ChatReview {
+        source: ReviewSource,
+    },
 }
 
 impl Origin {
     pub(super) fn item(&self) -> Option<&ItemId> {
         match self {
             Self::Message { item, .. } => Some(item),
-            Self::LookBack => None,
+            Self::LookBack | Self::ChatReview { .. } => None,
         }
     }
 }
@@ -134,6 +154,29 @@ pub(super) fn waits_until(start: Timestamp) -> Option<Timestamp> {
 
 fn waits(start: Timestamp, now: Timestamp) -> bool {
     waits_until(start).is_some_and(|end| now < end)
+}
+
+impl Candidate {
+    /// Early manual rescans used the same origin as scheduled findings but
+    /// published only a batch receipt. Never infer the missing source from
+    /// editable text. A genuine scheduled finding has its own noted receipt,
+    /// even after an edit. If that receipt was retired, ask for a fresh pass.
+    fn pending(
+        &self,
+        namespace: &Namespace,
+        receipts: &std::collections::BTreeMap<String, model::Receipt>,
+        now: Timestamp,
+    ) -> bool {
+        waits(self.created, now)
+            && (!matches!(self.origin, Origin::LookBack)
+                || receipts.iter().any(|(key, row)| {
+                    row.record_revision == Some(NonZeroU64::MIN)
+                        && row.confirmation == *key
+                        && noted(namespace, &self.identity, &self.id, row.revision).is_ok_and(
+                            |expected| expected == row.request && expected.to_string() == *key,
+                        )
+                }))
+    }
 }
 
 /// The same message gives the same candidate, whoever asks.
@@ -233,13 +276,16 @@ impl State {
 
     /// Whether a clean-up would remove a candidate or a saved row.
     pub(super) fn candidates_due(&self, now: Timestamp) -> bool {
-        self.candidates.values().any(|row| !waits(row.created, now))
+        self.candidates
+            .values()
+            .any(|row| !row.pending(&self.namespace, &self.receipts, now))
             || self.saved.values().any(|row| !waits(row.at, now))
     }
 
     /// The caller commits this together with its own change and one receipt.
     pub(super) fn expire_candidates(&mut self, now: Timestamp) {
-        self.candidates.retain(|_, row| waits(row.created, now));
+        self.candidates
+            .retain(|_, row| row.pending(&self.namespace, &self.receipts, now));
         self.saved.retain(|_, row| waits(row.at, now));
         self.prune_terms();
     }
@@ -402,9 +448,9 @@ impl State {
         id: &ContentDigest,
         now: Timestamp,
     ) -> Option<&Candidate> {
-        self.candidates
-            .get(&id.to_string())
-            .filter(|row| &row.identity == identity && waits(row.created, now))
+        self.candidates.get(&id.to_string()).filter(|row| {
+            &row.identity == identity && row.pending(&self.namespace, &self.receipts, now)
+        })
     }
 
     pub(super) fn saved_row(
@@ -1053,7 +1099,7 @@ fn found(
     recheck: impl FnOnce() -> Result<(), HostError>,
 ) -> Result<Kept, HostError> {
     let text = text.trim();
-    let mut draft = Draft {
+    let draft = Draft {
         fact: assistant_fact_name(text),
         text: text.to_owned(),
         sensitivity: Sensitivity::Unspecified,
@@ -1088,6 +1134,111 @@ fn found(
         sources,
         ContentDigest::of(text.as_bytes()),
     ))?;
+    let kept = hold_finding(context, &mut state, &target, id, draft, Origin::LookBack)?;
+    if kept != Kept::Waiting {
+        return Ok(kept);
+    }
+    let next = mutations::increment(state.revision)?;
+    let request = noted(&namespace, identity, &id, next)?;
+    state.settle_candidate(
+        request.to_string(),
+        request,
+        next,
+        NonZeroU64::MIN,
+        store.head(),
+    )?;
+    store.commit(&state, until, recheck)?;
+    Ok(Kept::Waiting)
+}
+
+/// A fresh scan may see the same statement in many conversations. Its
+/// identity stays fixed for the device and destination even if unrelated
+/// messages have arrived since the owner last decided about it. The caller
+/// commits all waiting suggestions together with one receipt of the evidence.
+pub(super) fn stage_review(
+    context: &Context<'_>,
+    state: &mut State,
+    target: &WriteTarget,
+    text: &str,
+    source: &ReviewSource,
+) -> Result<Kept, HostError> {
+    let Some(space) = target.space.as_ref() else {
+        return Ok(Kept::Closed);
+    };
+    if target.state != Standing::Ready
+        || target.learning == Learning::Off
+        || context.now >= target.until
+    {
+        return Ok(Kept::Closed);
+    }
+    let text = text.trim();
+    let draft = Draft {
+        fact: assistant_fact_name(text),
+        text: text.to_owned(),
+        sensitivity: Sensitivity::Unspecified,
+        valid_until: None,
+    };
+    if !screened(&draft) || looks_like_instruction(text) {
+        return Ok(Kept::Screened);
+    }
+    let Some(id) = review_id(context, state, space, text)? else {
+        return Ok(Kept::Duplicate);
+    };
+    hold_finding(
+        context,
+        state,
+        target,
+        id,
+        draft,
+        Origin::ChatReview {
+            source: source.clone(),
+        },
+    )
+}
+
+/// Check prior decisions before the shortlist cap and before sharing excerpts.
+/// The test never opens sealed facts, waiting candidates or dismissed text.
+pub(super) fn review_id(
+    context: &Context<'_>,
+    state: &State,
+    space: &str,
+    text: &str,
+) -> Result<Option<ContentDigest>, HostError> {
+    let value = ContentDigest::of(text.as_bytes());
+    let selected = state.online(space)?;
+    if selected.shared || selected.external.is_some() {
+        return Err(HostError::Revoked);
+    }
+    if selected
+        .records
+        .values()
+        .any(|r| r.value.as_ref().is_some_and(|v| v.digest == value))
+    {
+        return Ok(None);
+    }
+    // A cached confirmation for an expired, unproven v1 candidate must not
+    // match a newly reviewed example. Keep respecting prior owner decisions.
+    let key = |version: &str| digest(&(version, &state.namespace, &context.identity, space, value));
+    let seen = |id: &ContentDigest| -> Result<bool, HostError> {
+        Ok(state.settled(&context.identity, id)?
+            || state.waiting(&context.identity, id, context.now).is_some())
+    };
+    let id = key("uia-chat-review-candidate/v2")?;
+    if seen(&id)? || seen(&key("uia-chat-review-candidate/v1")?)? {
+        return Ok(None);
+    }
+    Ok(Some(id))
+}
+
+fn hold_finding(
+    context: &Context<'_>,
+    state: &mut State,
+    target: &WriteTarget,
+    id: ContentDigest,
+    mut draft: Draft,
+    origin: Origin,
+) -> Result<Kept, HostError> {
+    let identity = &context.identity;
     if state.settled(identity, &id)? || state.waiting(identity, &id, context.now).is_some() {
         return Ok(Kept::Duplicate);
     }
@@ -1102,26 +1253,16 @@ fn found(
     {
         draft.fact = name;
     }
-    let next = mutations::increment(state.revision)?;
     let notice = Notice {
         id,
-        origin: Origin::LookBack,
-        space: target.space,
+        origin,
+        space: target.space.clone(),
         selection: target.selection,
         reason: Reason::LookBack,
         created: context.now,
         revision: NonZeroU64::MIN,
     };
     state.hold(context, notice, &draft)?;
-    let request = noted(&namespace, identity, &id, next)?;
-    state.settle_candidate(
-        request.to_string(),
-        request,
-        next,
-        NonZeroU64::MIN,
-        store.head(),
-    )?;
-    store.commit(&state, until, recheck)?;
     Ok(Kept::Waiting)
 }
 

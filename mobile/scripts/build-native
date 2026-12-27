@@ -23,6 +23,12 @@ case "$local_uia" in
     1) features+=,vault-uia-chat ;;
     *) echo "HARW_LOCAL_UIA must be 0 or 1." >&2; exit 2 ;;
 esac
+paired_owner="${HARW_PAIRED_APP_OWNER:-0}"
+case "$paired_owner" in
+    0) ;;
+    1) features+=,paired-app-owner ;;
+    *) echo "HARW_PAIRED_APP_OWNER must be 0 or 1." >&2; exit 2 ;;
+esac
 cargo_network_flags=()
 if [[ "${MOBILE_OFFLINE:-0}" == 1 ]]; then
     cargo_network_flags+=(--offline)
@@ -75,18 +81,48 @@ if [[ "$local_uia" == 1 ]]; then
     bash "$mobile_root/scripts/verify-local-uia-bridge" "$library" "${readers[0]}"
     sha256sum -- "$library" | awk '{ print "harw-local-uia-v2 " $1 }' > "$staging/harw-local-uia"
 fi
+binding=uniffi/harw_mobile_ffi/harw_mobile_ffi.kt
+paired=uniffi/harw_app_paired_ffi/harw_app_paired_ffi.kt
+bindgen_flags=()
+paired_files=()
+if [[ "$paired_owner" == 1 ]]; then
+    for method in lookup_registered_app restore_registered_app; do
+        if ! awk -v symbol="uniffi_harw_app_paired_ffi_fn_func_$method" '
+            $4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $NF == symbol { found=1 }
+            END { exit !found }
+        ' <<< "$symbols"; then
+            echo "Missing paired owner export $method" >&2
+            exit 1
+        fi
+    done
+    # --metadata-no-deps only discovers the mobile manifest. Pin the
+    # second component explicitly when generating from this shared ELF.
+    cat > "$staging/owner.toml" <<'TOML'
+[crates.harw_app_paired_ffi.bindings.kotlin]
+package_name = "uniffi.harw_app_paired_ffi"
+cdylib_name = "harw_mobile_ffi"
+android = true
+TOML
+    bindgen_flags+=(--config "$staging/owner.toml")
+    paired_files+=("$staging/uniffi/$paired")
+fi
 cargo run --locked --jobs "$jobs" "${cargo_network_flags[@]}" --features bindgen \
     --bin uniffi-bindgen -- generate --library "$library" --language kotlin \
-    --out-dir "$staging/uniffi" --no-format --metadata-no-deps
+    --out-dir "$staging/uniffi" --no-format --metadata-no-deps "${bindgen_flags[@]}"
 
-install -D -m 644 -- "$library" "$generated/jniLibs/arm64-v8a/libharw_mobile_ffi.so"
-binding=uniffi/harw_mobile_ffi/harw_mobile_ffi.kt
 python3 -I "$mobile_root/scripts/apk-provenance.py" native "$mobile_root" \
-    "$library" "$staging/uniffi/$binding" "$features" "$staging/provenance.json" "$build_source"
+    "$library" "$staging/uniffi/$binding" "$features" "$staging/provenance.json" "$build_source" \
+    "${paired_files[@]}"
+install -D -m 644 -- "$library" "$generated/jniLibs/arm64-v8a/libharw_mobile_ffi.so"
 install -D -m 644 -- "$staging/uniffi/$binding" "$generated/uniffi/$binding"
-mv -f -- "$staging/provenance.json" "$generated/harw-native-provenance.json"
+if [[ "$paired_owner" == 1 ]]; then
+    install -D -m 644 -- "$staging/uniffi/$paired" "$generated/uniffi/$paired"
+else
+    rm -f -- "$generated/uniffi/$paired"
+fi
 if [[ "$local_uia" == 1 ]]; then
     mv -f -- "$staging/harw-local-uia" "$generated/harw-local-uia"
 else
     rm -f -- "$generated/harw-local-uia"
 fi
+mv -f -- "$staging/provenance.json" "$generated/harw-native-provenance.json"

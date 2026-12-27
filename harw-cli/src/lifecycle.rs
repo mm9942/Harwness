@@ -85,6 +85,7 @@ fn health_checks(home: &Path) -> Result<Vec<Box<dyn harw_install::DoctorCheck>>,
         Box::new(harw_install::doctor::ServiceManagerCheck),
         Box::new(harw_install::doctor::HomeExistsCheck::new(home)),
         Box::new(harw_install::doctor::HomePermsCheck::new(home)),
+        Box::new(harw_install::doctor::SharedWritableFoldersCheck::new(home)),
     ])
 }
 
@@ -2037,6 +2038,17 @@ mod tests {
         std::fs::write(home.path().join("config.toml"), "dod = 1\n")
             .map_err(ctx("write non-table dod"))?;
         assert!(!ensure_dod_defaults_for_install(home.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_checks_shared_writable_folders_once() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("create temporary HARW home"))?;
+        let checks = health_checks(home.path()).map_err(ctx("list doctor checks"))?;
+        assert_eq!(
+            checks.iter().filter(|c| c.id() == "home/shared-writable").count(),
+            1
+        );
         Ok(())
     }
 

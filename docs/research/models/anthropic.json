@@ -445,7 +445,7 @@
       "status": "deprecated",
       "retirement_date": "2026-08-05",
       "context_window_tokens": 200000,
-      "max_output_tokens": 32768,
+      "max_output_tokens": 32000,
       "capabilities": {
         "extended_thinking": true,
         "adaptive_thinking": false,

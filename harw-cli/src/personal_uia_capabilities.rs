@@ -601,9 +601,9 @@ fn endpoint_fingerprint(
         .get(route.provider.as_str())
         .filter(|provider| provider.enabled)
         .ok_or("WorkDriver personal provider is unavailable.")?;
+    let target = harw_config::ModelRef::new(route.provider.as_str(), route.model.as_str());
     if !config
-        .models
-        .get(route.model.as_str())
+        .find_model(&target)
         .is_some_and(|entry| {
             entry.provider == route.provider.as_str()
                 && entry.id == route.model.as_str()
@@ -1667,6 +1667,34 @@ mod tests {
             }))?,
         );
         let original = endpoint_fingerprint(&config, &route)?;
+        // The old ID-only map now names another provider. Only the reviewed
+        // pair in the index can satisfy this route.
+        let target = harw_config::ModelRef::new(route.provider.as_str(), route.model.as_str());
+        let model = config.models.remove(route.model.as_str()).ok_or("test model")?;
+        config.models.insert(
+            route.model.as_str().to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "id": route.model.as_str(), "provider": "other-provider",
+            }))?,
+        );
+        assert!(endpoint_fingerprint(&config, &route).is_err());
+        config.model_index.insert(
+            target.clone(),
+            harw_config::ModelEntry {
+                effective: model.clone(),
+                reported: model,
+                own_fields: Default::default(),
+                file: None,
+            },
+        );
+        assert_eq!(original, endpoint_fingerprint(&config, &route)?);
+        {
+            let entry = config.model_index.get_mut(&target).ok_or("test entry")?;
+            entry.effective.capabilities.tool_calling = Some(false);
+        }
+        assert!(endpoint_fingerprint(&config, &route).is_err());
+        let entry = config.model_index.get_mut(&target).ok_or("test entry")?;
+        entry.effective.capabilities.tool_calling = entry.reported.capabilities.tool_calling;
         let provider = config
             .providers
             .get_mut("fixture-provider")

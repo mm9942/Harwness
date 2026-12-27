@@ -29,6 +29,11 @@ impl AssistantPresentationClient {
     /// model of this device use one exact revision of one fact. Without the
     /// server's acknowledgement they are refused locally and never sent.
     ///
+    /// Preview the selected destination using `PreviewRescan` before confirming
+    /// it with `Rescan` and the returned proof. Use `RescanStatus` with that proof
+    /// to check a confirmed scan. These actions require `assistant.memory.rescan.v1`
+    /// and the current sharing revision. The scan stages candidates for review.
+    ///
     /// # Errors
     /// Refuses older peers, stale epochs, changed grants and foreign selections.
     /// Without the server's acknowledgement of the extension, `Shared` and

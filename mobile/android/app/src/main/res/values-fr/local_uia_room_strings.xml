@@ -111,7 +111,8 @@
     <string name="local_uia_room_model_current">Modèle choisi : %1$s</string>
     <string name="local_uia_room_model_active">Modèle actif sur cet appareil : %1$s</string>
     <string name="local_uia_room_model_none">Aucun modèle n’est choisi ni actif sur l’appareil. Choisissez-en un pour envoyer des messages.</string>
-    <string name="local_uia_room_model_outdated">Le modèle enregistré n’est pas confirmé pour cette conversation privée ou a changé. Choisissez-le à nouveau ou prenez-en un autre.</string>
+    <string name="local_uia_room_model_outdated">Vérifiez le modèle enregistré avant de l’utiliser dans cette conversation privée. Vous pouvez aussi en choisir un autre.</string>
+    <string name="local_uia_room_review_saved">Vérifier %1$s pour la conversation privée</string>
     <string name="local_uia_room_model_unreadable">Le choix du modèle est illisible. Rien n’est envoyé tant que ce n’est pas clair.</string>
     <string name="local_uia_room_model_scope">Ce modèle s’applique aussi aux conversations normales de cette UIA sur cet appareil, sauf à celles qui ont leur propre modèle.</string>
     <string name="local_uia_room_use_active_model">Utiliser le modèle actif sur cet appareil</string>

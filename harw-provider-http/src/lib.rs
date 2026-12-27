@@ -104,7 +104,10 @@ mod tool_call_ids;
 mod tool_names;
 pub mod url_guard;
 
-use error::{model_error_for_status, model_error_for_transport, retry_after_hint};
+use error::{
+    is_image_limit_code, is_image_limit_refusal, model_error_for_status, model_error_for_transport,
+    retry_after_hint,
+};
 use harw_core::envelope::render_tool_result;
 use harw_core::model::StopReason;
 use harw_core::{
@@ -902,11 +905,9 @@ fn build_named_provider(
             .map(String::as_str)
             .or_else(|| {
                 config
-                    .models
-                    .values()
-                    .filter(|model| model.provider == provider_name)
+                    .models_of(provider_name)
+                    .first()
                     .map(|model| model.id.as_str())
-                    .min()
             })
             .ok_or_else(|| HttpProviderError::MissingDefault {
                 what: format!("first configured model for provider '{provider_name}'"),
@@ -990,7 +991,7 @@ fn build_named_provider(
         );
         // Client-seitige RPM/TPM-Budgets (siehe [`budget`]): durchgesetzt im
         // Sendepfad von `anthropic.rs`, sichtbar im Load-Status.
-        let anthropic_budgets = budgets.configure_provider(provider_name, provider, config);
+        let anthropic_budgets = budgets.configure_provider(provider_name, provider, config)?;
         backend.configure_budgets(anthropic_budgets.clone());
         backend.configure_stream_policy(sse::StreamPolicy::from_config(
             provider_name,
@@ -1931,7 +1932,7 @@ pub struct OpenAiResponsesProvider {
     /// (siehe [`replay_bounds`]).
     strict_replay_models: BTreeSet<String>,
     /// Modell-ID → Prompt-Caching-Override (`ModelToml::prompt_caching`),
-    /// befüllt aus `config.models` beim Bau über [`Self::from_named_config`].
+    /// befüllt aus `ResolvedConfig::models_of` beim Bau über [`Self::from_named_config`].
     /// Leer, wenn der Provider über [`Self::new`]/[`Self::with_transport`]
     /// gebaut wurde — dann entscheidet [`cache_strategy::resolve_cache_strategy`]
     /// allein anhand von Provider-Name/Modell.
@@ -2157,7 +2158,7 @@ impl OpenAiResponsesProvider {
 
     /// Builds one OpenAI-compatible provider from its named configuration.
     ///
-    /// `config` liefert `config.models` zum Befüllen von `cache_overrides`
+    /// `config` liefert `ResolvedConfig::models_of` zum Befüllen von `cache_overrides`
     /// (jedes Modell dieses Providers mit gesetztem `prompt_caching`, unter
     /// seiner `id` **und** all seinen `aliases`) sowie `provider.rate_limit`
     /// zum Bau des [`rate_limiter::ProviderRateLimiter`]. `provider.max_concurrency`
@@ -2313,11 +2314,7 @@ impl OpenAiResponsesProvider {
         http_provider.provider_id = provider_name.to_owned();
         http_provider.headers = configured_headers(provider_name, &provider.headers, sources)?;
         http_provider.gateway_identity_headers = provider.gateway_identity_headers;
-        for model_entry in config
-            .models
-            .values()
-            .filter(|m| m.provider == provider_name)
-        {
+        for model_entry in config.models_of(provider_name) {
             if let Some(mode) = model_entry.prompt_caching {
                 http_provider
                     .cache_overrides
@@ -2335,7 +2332,7 @@ impl OpenAiResponsesProvider {
                 .as_ref()
                 .map(harw_config::RateLimitToml::header_pacer_config),
         ));
-        http_provider.budgets = budgets.configure_provider(provider_name, provider, config);
+        http_provider.budgets = budgets.configure_provider(provider_name, provider, config)?;
         http_provider.concurrency_limiter = Some(std::sync::Arc::new(
             DynamicConcurrencyLimiter::new(provider.max_concurrency),
         ));
@@ -2346,11 +2343,7 @@ impl OpenAiResponsesProvider {
         http_provider.stream_idle_timeout =
             Duration::from_secs(provider.effective_stream_idle_timeout_secs());
         http_provider.chat_compat = ChatCompat::from_provider(provider);
-        for configured in config
-            .models
-            .values()
-            .filter(|model| model.provider == provider_name)
-        {
+        for configured in config.models_of(provider_name) {
             if let Some(mode) = configured.capabilities.chat_reasoning_replay {
                 http_provider
                     .chat_reasoning_overrides
@@ -3465,7 +3458,8 @@ fn extract_responses_refusal(body: &Value) -> Option<String> {
 ///
 /// # Errors
 /// `RequestFailed` for malformed tool calls in a completed response;
-/// `EmptyResponse` bei leerer, vollständiger Antwort.
+/// `ImageLimit` for a failed response without text whose code reports too many
+/// or too large images; `EmptyResponse` bei leerer, vollständiger Antwort.
 fn interpret_responses(
     body: &Value,
     provider: &str,
@@ -3509,6 +3503,15 @@ fn interpret_responses(
         extract_openai_tool_calls(body, Transport::Responses)
             .map_err(|error| ModelError::RequestFailed(error.to_string()))?
     };
+    if status == "failed"
+        && text.is_none()
+        && refusal.is_none()
+        && let Some(code) = stop_code.filter(|code| is_image_limit_code(code))
+    {
+        return Err(ModelError::ImageLimit {
+            message: format!("provider response failed: {code}"),
+        });
+    }
     let stop = match stop_code {
         Some("max_output_tokens") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::ContentFilter,
@@ -3921,9 +3924,8 @@ impl ChatCompat {
 fn toolless_models(provider_name: &str, config: &harw_config::ResolvedConfig) -> BTreeSet<String> {
     let mut models = BTreeSet::new();
     for model in config
-        .models
-        .values()
-        .filter(|model| model.provider == provider_name)
+        .models_of(provider_name)
+        .into_iter()
         .filter(|model| model.capabilities.tool_calling == Some(false))
     {
         models.insert(model.id.clone());
@@ -3939,14 +3941,9 @@ pub(crate) fn strict_replay_models(
     config: &harw_config::ResolvedConfig,
 ) -> BTreeSet<String> {
     let mut models = BTreeSet::new();
-    for model in config
-        .models
-        .values()
-        .filter(|model| model.provider == provider_name)
-        .filter(|model| {
-            model.capabilities.reasoning_replay == Some(harw_config::ReasoningReplayPolicy::Strict)
-        })
-    {
+    for model in config.models_of(provider_name).into_iter().filter(|model| {
+        model.capabilities.reasoning_replay == Some(harw_config::ReasoningReplayPolicy::Strict)
+    }) {
         models.insert(model.id.clone());
         models.extend(model.aliases.iter().cloned());
     }
@@ -3958,9 +3955,8 @@ pub(crate) fn strict_replay_models(
 fn imageless_models(provider_name: &str, config: &harw_config::ResolvedConfig) -> BTreeSet<String> {
     let mut models = BTreeSet::new();
     for model in config
-        .models
-        .values()
-        .filter(|model| model.provider == provider_name)
+        .models_of(provider_name)
+        .into_iter()
         .filter(|model| model.capabilities.image_input == Some(false))
     {
         models.insert(model.id.clone());
@@ -4925,6 +4921,17 @@ impl OpenAiResponsesProvider {
                     hint,
                     diagnostic_body,
                 );
+                // The plan route keeps the provider's text private, but not the
+                // kind of the refusal.
+                let error = match error {
+                    ModelError::RequestFailed(message)
+                        if self.chatgpt_plan.is_some()
+                            && is_image_limit_refusal(status.as_u16(), &body) =>
+                    {
+                        ModelError::ImageLimit { message }
+                    }
+                    other => other,
+                };
                 tracing::debug!(
                     status = status.as_u16(),
                     retryable = error.is_retryable(),
@@ -5400,6 +5407,32 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
+
+    #[test]
+    fn a_failed_response_types_a_picture_limit_only_without_text() -> TestResult {
+        let failed = |output: Value| {
+            serde_json::json!({
+                "status": "failed",
+                "error": { "code": "image_too_large", "message": "private detail" },
+                "output": output,
+            })
+        };
+        assert!(matches!(
+            interpret_responses(&failed(serde_json::json!([])), "openai", "gpt-test"),
+            Err(ModelError::ImageLimit { message })
+                if message == "provider response failed: image_too_large"
+        ));
+        let partial = failed(serde_json::json!([{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "partial" }],
+        }]));
+        let (response, _) = interpret_responses(&partial, "openai", "gpt-test")
+            .map_err(ctx("visible text is kept"))?;
+        assert_eq!(response.message.as_deref(), Some("partial"));
+        assert_eq!(response.stop, StopReason::Other("image_too_large".into()));
+        Ok(())
+    }
 
     #[test]
     fn background_result_keeps_its_guard_and_position_across_http_wires() -> TestResult {
@@ -6737,6 +6770,107 @@ mod tests {
             request.get("model").and_then(Value::as_str),
             Some("a-model")
         );
+        server.join().map_err(join_thread_error)??;
+        Ok(())
+    }
+
+    /// Zwei Anbieter mit derselben Modell-ID. In der alten Map steht nur `b/m`;
+    /// die eigenen Werte gelten für das verdeckte `a/m`.
+    fn config_with_shadowed_model() -> TestResult<harw_config::ResolvedConfig> {
+        let home = tempfile::tempdir().map_err(ctx("temporary home"))?;
+        let models = home.path().join("models");
+        std::fs::create_dir(&models).map_err(ctx("create models directory"))?;
+        for (provider, context_window) in [("a", 1000), ("b", 2000)] {
+            std::fs::write(
+                models.join(format!("{provider}.toml")),
+                format!(
+                    "id = \"m\"\nprovider = \"{provider}\"\ncontext_window = {context_window}\n"
+                ),
+            )
+            .map_err(ctx("write model file"))?;
+        }
+        std::fs::write(
+            home.path().join("model-prefs.toml"),
+            r#"version = 1
+
+[[model]]
+provider = "a"
+id = "m"
+aliases = ["mein"]
+image_input = false
+"#,
+        )
+        .map_err(ctx("write model-prefs.toml"))?;
+        let config = harw_config::discover_config(&[home.path().to_path_buf()])
+            .map_err(ctx("discover config"))?;
+        assert_eq!(
+            config.models.get("m").map(|model| model.provider.as_str()),
+            Some("b"),
+            "a/m must be shadowed in the old map"
+        );
+        Ok(config)
+    }
+
+    #[tokio::test]
+    async fn own_image_and_alias_values_of_a_shadowed_model_reach_the_client() -> TestResult {
+        let config = config_with_shadowed_model()?;
+        let provider =
+            configured_provider("a", "http://127.0.0.1:9".to_owned(), vec!["m"], "TEST_KEY");
+        let env_layer = BTreeMap::from([("TEST_KEY".to_owned(), "test-key".to_owned())]);
+        let client = OpenAiResponsesProvider::from_named_config(
+            "a",
+            &provider,
+            &config,
+            "m",
+            test_sources(&env_layer, None, None),
+        )
+        .map_err(ctx("provider a builds"))?;
+        for name in ["m", "mein"] {
+            let media = harw_protocol::MediaRef::new(
+                harw_types::ContentDigest::of(b"shadowed-model"),
+                harw_protocol::ImageFormat::Png,
+                10,
+                40,
+                30,
+            )
+            .map_err(ctx("media reference"))?;
+            let mut request = request_with_ids(Some(name), None);
+            request.history.push_user_message("what is this?", [media]);
+            let Err(ModelError::RequestFailed(message)) = client.respond(request).await else {
+                return Err(TestError::Unexpected(format!(
+                    "the image for {name} must be refused before sending"
+                )));
+            };
+            assert!(message.contains("does not accept images"), "{message}");
+        }
+        assert!(imageless_models("b", &config).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_provider_whose_only_model_is_shadowed_keeps_its_default_model() -> TestResult {
+        let mut config = config_with_shadowed_model()?;
+        let (url, requests, server) = mock_chat_server(1)?;
+        config.harness.default_provider = Some("b".into());
+        config.harness.default_model = Some("m".into());
+        for name in ["a", "b"] {
+            config.providers.insert(
+                name.into(),
+                configured_provider(name, url.clone(), vec![], "TEST_KEY"),
+            );
+        }
+        config
+            .env_layer
+            .insert("TEST_KEY".into(), "test-key".into());
+        let router = build_provider(&config).map_err(ctx("both providers build"))?;
+        router
+            .respond(request_with_ids(None, Some("a")))
+            .await
+            .map_err(ctx("provider a responds"))?;
+        let request = requests
+            .recv()
+            .map_err(ctx("mock server observed one request"))?;
+        assert_eq!(request.get("model").and_then(Value::as_str), Some("m"));
         server.join().map_err(join_thread_error)??;
         Ok(())
     }

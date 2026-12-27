@@ -3,7 +3,6 @@ package dev.harw.mobile
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -186,11 +185,11 @@ internal fun AssistantSessionPicker(
             enabled = fresh && !running,
             label = { Text(stringResource(R.string.cloud_screen_filter_label)) },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
         )
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = pageListPadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {

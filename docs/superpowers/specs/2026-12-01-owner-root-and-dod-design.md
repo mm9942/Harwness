@@ -4,7 +4,7 @@ Status: design proposal, not implemented or activated. This is separate from the
 
 ## Requested outcome
 
-The operator identified their phone as `phone-efce17fa6e840442e9c895ba3a853990`, selected access to `/root`, and requested the necessary Owner DoD setup. The phone must use the connected server's Commands, interactive Shell and DoD owner views. Other devices, model tools and automatic approvals do not inherit this access.
+The operator identified their phone as `<phone-device-id>`, selected access to `/root`, and requested the necessary Owner DoD setup. The phone must use the connected server's Commands, interactive Shell and DoD owner views. Other devices, model tools and automatic approvals do not inherit this access.
 
 ## Verified baseline
 

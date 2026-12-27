@@ -1,0 +1,30 @@
+[package]
+name = "harw-app-adapter-worker"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+harw-app-adapter = { path = "../../harw-app-adapter" }
+harw-app-adapter-host = { path = "../../harw-app-adapter/host" }
+harw-translation-memory = { path = "../../harw-translation-memory" }
+harw-secrets = { path = "../../harw-secrets" }
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
+harw-job-core = { path = "../../harw-job-core" }
+harw-job-store = { path = "../../harw-job-store" }
+harw-protocol = { path = "../../harw-protocol" }
+secrecy = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+zeroize = "1"
+jiff.workspace = true
+
+[dev-dependencies]
+harw-types = { path = "../../harw-types" }
+tempfile.workspace = true

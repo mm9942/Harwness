@@ -1618,14 +1618,15 @@ where
     }
     // Memory hosts of v1 refuse a second name too. Offer the rest by minor.
     #[cfg(feature = "onion-files")]
-    if matches!(options.features.as_slice(), [base, extra, release]
+    if matches!(options.features.as_slice(), [base, extra, release, rescan]
         if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
             && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE
-            && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE)
+            && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE
+            && rescan == harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_FEATURE)
         && params.requested_caps == Some(crate::assistant_conversation::SUBMIT_CAPS)
     {
         params.features.truncate(1);
-        params.wire_minor = harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_MINOR;
+        params.wire_minor = harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_MINOR;
     }
     connection.hello = connection
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)

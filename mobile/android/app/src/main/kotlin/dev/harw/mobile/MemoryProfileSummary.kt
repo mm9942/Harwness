@@ -12,9 +12,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
@@ -869,18 +874,12 @@ internal fun LocalMemoryProfileBadge(sessionId: String, enabled: Boolean) {
     var open by remember(sessionId) { mutableStateOf(false) }
     var saving by remember(sessionId) { mutableStateOf(false) }
     var failed by remember(sessionId) { mutableStateOf(false) }
-    TextButton(
-        enabled = pin != LocalMemoryPin.Loading,
-        onClick = {
-            failed = false
-            open = true
-        },
-        modifier = Modifier.widthIn(max = 160.dp),
+    IconButton(
+        enabled = pin != LocalMemoryPin.Loading, onClick = { failed = false; open = true },
     ) {
-        Text(
-            if (profile == null) stringResource(R.string.uia_memory_profile_unchecked)
-            else localMemoryProfileLabel(profile),
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Icon(
+            if (profile == MobileLocalMemoryProfile.NO_MEMORY) Icons.Outlined.BookmarkBorder else Icons.Outlined.Bookmarks,
+            if (profile == null) stringResource(R.string.uia_memory_profile_unchecked) else localMemoryProfileLabel(profile),
         )
     }
     if (!open) return

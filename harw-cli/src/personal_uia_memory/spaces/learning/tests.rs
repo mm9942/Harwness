@@ -362,6 +362,14 @@ fn a_finding_of_the_look_back_always_waits() -> TestResult {
     assert_eq!((state.revision, records(&state)), (revision, 0));
     let row = only(&state)?;
     assert!(row.reason == Reason::LookBack && row.origin == Origin::LookBack);
+    // Scheduled findings have an individual receipt, unlike the first
+    // experimental batch format. Upgrading must keep these available.
+    assert!(
+        state
+            .waiting(&row.identity, &row.id, Timestamp::now())
+            .is_some()
+    );
+    assert!(!state.candidates_due(Timestamp::now()));
 
     f.change(
         "no-target",

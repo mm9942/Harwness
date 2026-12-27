@@ -391,7 +391,7 @@ internal fun CloudFilesScreen(
                 if (folder != null && terminal != null) CloudTerminalButton(browser, terminal, folder)
             }
         }
-        if (pane == CloudPane.Files) ServerVisibilityNote(Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        if (pane == CloudPane.Files) ServerVisibilityNote(Modifier.padding(horizontal = pageInset, vertical = 4.dp))
         if (pane != CloudPane.Transfers) CloudTransferHint(transfers, browser::openTransfers)
         if (pane == CloudPane.Files) CloudFilesTop(browser, folder, add) {
             prompt = CloudPrompt.Actions(browser.selectedEntries)
@@ -663,7 +663,7 @@ private fun CloudTransferHint(status: CloudTransferStatus, onOpen: () -> Unit) {
         else -> return
     }
     Text(
-        text, Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onOpen).heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+        text, Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onOpen).heightIn(min = 48.dp).padding(horizontal = pageInset, vertical = 12.dp),
         color = if (failed > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
         style = MaterialTheme.typography.bodyMedium,
     )
@@ -751,7 +751,7 @@ private fun CloudAccessLine(browser: CloudFileBrowser, access: CloudFileAccess) 
         CloudFileAccess.ReadOnly -> R.string.cloud_edit_access_read
         CloudFileAccess.MayAllow -> R.string.cloud_edit_access_may_allow
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset)) {
         Text(stringResource(text), style = MaterialTheme.typography.bodySmall)
         if (access == CloudFileAccess.MayAllow) TextButton(onClick = browser::requestWriting, enabled = !browser.busy) {
             Text(stringResource(R.string.cloud_edit_allow))
@@ -768,18 +768,18 @@ private fun CloudFilesMessages(browser: CloudFileBrowser) {
     if (browser.busy) {
         val progress = browser.progress
         val opening = browser.opening
-        if (opening != null) CloudTransferLines(opening, Modifier.padding(horizontal = 16.dp), browser.transferStatus.collectAsState().value.wait)
+        if (opening != null) CloudTransferLines(opening, Modifier.padding(horizontal = pageInset), browser.transferStatus.collectAsState().value.wait)
         else if (progress == null) LinearProgressIndicator(Modifier.fillMaxWidth()) else {
             LinearProgressIndicator(progress = { if (progress.second == 0L) 0f else progress.first.toFloat() / progress.second },
                 modifier = Modifier.fillMaxWidth())
             Text("${Formatter.formatFileSize(context, progress.first)} / ${Formatter.formatFileSize(context, progress.second)}",
-                Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+                Modifier.padding(horizontal = pageInset), style = MaterialTheme.typography.bodySmall)
         }
         if (browser.canStop) TextButton(onClick = browser::stop, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(stringResource(R.string.cloud_files_cancel))
         }
     }
-    browser.issue?.let { Text(stringResource(it.message), Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+    browser.issue?.let { Text(stringResource(it.message), Modifier.padding(horizontal = pageInset, vertical = 4.dp)) }
     val notices = browser.notices
     if (notices.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -812,7 +812,7 @@ private fun CloudFolderList(
             if (listing != null) {
                 if (listing.leftOut) item(key = "left-out") {
                     Text(
-                        stringResource(R.string.cloud_edit_left_out), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        stringResource(R.string.cloud_edit_left_out), Modifier.padding(horizontal = pageInset, vertical = 8.dp),
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -836,7 +836,7 @@ private fun CloudFolderList(
             }
             item(key = "copy-notice") {
                 Text(
-                    stringResource(R.string.cloud_files_copy_notice), Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    stringResource(R.string.cloud_files_copy_notice), Modifier.padding(horizontal = pageInset, vertical = 6.dp),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -893,16 +893,16 @@ private fun CloudSearchList(
     val search = { if (ready) browser.search(query, names, contents) }
     Column(modifier.fillMaxWidth()) {
         Text(
-            stringResource(R.string.cloud_edit_search_in, pane.folder.displayPath), Modifier.padding(horizontal = 16.dp),
+            stringResource(R.string.cloud_edit_search_in, pane.folder.displayPath), Modifier.padding(horizontal = pageInset),
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
         )
         OutlinedTextField(
             value = query, onValueChange = { query = it }, singleLine = true, label = { Text(stringResource(R.string.cloud_edit_search_words)) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { search() }),
         )
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+            Modifier.fillMaxWidth().padding(horizontal = pageInset), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             FilterChip(selected = names, onClick = { names = !names }, label = { Text(stringResource(R.string.cloud_edit_search_names)) })
@@ -913,10 +913,10 @@ private fun CloudSearchList(
         val found = pane.found ?: return@Column
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(vertical = 8.dp)) {
             if (!found.complete) item(key = "incomplete") {
-                Text(stringResource(R.string.cloud_edit_search_incomplete), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                Text(stringResource(R.string.cloud_edit_search_incomplete), Modifier.padding(horizontal = pageInset, vertical = 4.dp))
             }
             if (found.leftOut) item(key = "left-out") {
-                Text(stringResource(R.string.cloud_edit_left_out), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                Text(stringResource(R.string.cloud_edit_left_out), Modifier.padding(horizontal = pageInset, vertical = 4.dp))
             }
             if (found.matches.isEmpty()) item(key = "none") {
                 Text(stringResource(R.string.cloud_edit_search_none), Modifier.padding(16.dp))
@@ -946,7 +946,7 @@ private fun CloudTrashList(browser: CloudFileBrowser, pane: CloudPane.Trash, mod
     val context = LocalContext.current
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item(key = "about") {
-            Column(Modifier.padding(horizontal = 16.dp)) {
+            Column(Modifier.padding(horizontal = pageInset)) {
                 Text(cloudDisplayName(pane.export.label), style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(R.string.cloud_edit_trash_about), style = MaterialTheme.typography.bodySmall)
                 if (browser.canEmptyTrash(pane)) TextButton(
@@ -968,7 +968,7 @@ private fun CloudTrashList(browser: CloudFileBrowser, pane: CloudPane.Trash, mod
             Text(stringResource(R.string.cloud_edit_trash_empty), Modifier.padding(16.dp))
         }
         items(entries, key = { "trash:${it.trashId}" }) { entry ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(if (entry.directory) Icons.Outlined.Folder else Icons.Outlined.Description, null)
                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
@@ -999,7 +999,7 @@ private fun CloudFolderPicker(browser: CloudFileBrowser, pane: CloudPane.Pick, m
         Text(
             if (at == null) stringResource(R.string.cloud_edit_pick_device)
             else "${cloudDisplayName(at.source.label)} · ${cloudDisplayName(at.export.label)}\n${at.displayPath}",
-            Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.titleMedium,
+            Modifier.padding(horizontal = pageInset, vertical = 4.dp), style = MaterialTheme.typography.titleMedium,
         )
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             if (at == null) {
@@ -1032,10 +1032,10 @@ private fun CloudFolderPicker(browser: CloudFileBrowser, pane: CloudPane.Pick, m
         }
         if (at != null && pane.page != null) {
             val fits = browser.pickFits(pane)
-            if (!fits) Text(stringResource(R.string.cloud_edit_pick_unfit), Modifier.padding(horizontal = 16.dp))
+            if (!fits) Text(stringResource(R.string.cloud_edit_pick_unfit), Modifier.padding(horizontal = pageInset))
             Button(
                 onClick = browser::finishPick, enabled = fits && !browser.busy,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).heightIn(min = 48.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp).heightIn(min = 48.dp),
             ) { Text(stringResource(if (pane.copy) R.string.cloud_edit_copy_here else R.string.cloud_edit_move_here)) }
         }
     }
@@ -1044,7 +1044,7 @@ private fun CloudFolderPicker(browser: CloudFileBrowser, pane: CloudPane.Pick, m
 @Composable
 private fun CloudPickRow(name: String, detail: String?, enabled: Boolean, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick).heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick).heightIn(min = 52.dp).padding(horizontal = pageInset, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.Outlined.Folder, null)
@@ -1106,7 +1106,7 @@ private fun CloudTransferList(browser: CloudFileBrowser, status: CloudTransferSt
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item(key = "wifi") {
             Row(
-                Modifier.fillMaxWidth().clickable(role = Role.Switch) { browser.setWifiOnly(!wifiOnly) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                Modifier.fillMaxWidth().clickable(role = Role.Switch) { browser.setWifiOnly(!wifiOnly) }.padding(horizontal = pageInset, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -1117,7 +1117,7 @@ private fun CloudTransferList(browser: CloudFileBrowser, status: CloudTransferSt
             }
         }
         status.wait?.let { wait ->
-            item(key = "wait") { Text(stringResource(wait.text), Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+            item(key = "wait") { Text(stringResource(wait.text), Modifier.padding(horizontal = pageInset, vertical = 4.dp)) }
         }
         if (status.keyLost > 0 || status.mayExist > 0) item(key = "notices") {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1163,7 +1163,7 @@ private fun CloudTransferRow(browser: CloudFileBrowser, transfer: MobileTransfer
     var expanded by remember(transfer.id) { mutableStateOf(false) }
     val state = transfer.state
     val failed = state as? MobileTransferState.Failed
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
             transfer.name?.let(::cloudDisplayName) ?: stringResource(R.string.cloud_edit_transfer_locked),
             style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -1259,7 +1259,7 @@ private fun CloudFilesCatalog(browser: CloudFileBrowser, modifier: Modifier) {
     }
     val profiles = browser.tab == CloudFilesTab.Profiles
     val rows = if (profiles) browser.catalog else browser.devices.filter { device == null || it.source.id == device.id }
-    LazyColumn(modifier.fillMaxWidth().padding(horizontal = 16.dp), state = browser.catalogScroll) {
+    LazyColumn(modifier.fillMaxWidth().padding(horizontal = pageInset), state = browser.catalogScroll) {
         if (!profiles && device == null) cloudDrafts(browser)
         if (device != null) item { Text(cloudDisplayName(device.label), style = MaterialTheme.typography.titleMedium) }
         if (!browser.busy && rows.isEmpty()) item {
