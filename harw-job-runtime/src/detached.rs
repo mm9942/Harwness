@@ -8,6 +8,9 @@ use std::process::{Child, Command, Stdio};
 use crate::WorkId;
 use harw_types::ContentDigest;
 
+mod team;
+pub use team::{TeamEntry, TeamWorker};
+
 /// Starts the current executable in its private local WorkDriver entry point
 /// for one admitted job. The caller checks admission and the workspace binding
 /// before calling this function.
