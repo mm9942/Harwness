@@ -34,6 +34,7 @@ mod jobs;
 mod knowledge;
 mod lens;
 mod mcp;
+mod model_admin;
 mod models;
 mod node;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]
@@ -72,6 +73,7 @@ pub use jobs::*;
 pub use knowledge::*;
 pub use lens::*;
 pub use mcp::*;
+pub use model_admin::*;
 pub use models::*;
 pub use node::*;
 #[cfg(all(unix, feature = "onion-operator-command-client"))]

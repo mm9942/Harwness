@@ -1650,6 +1650,9 @@ fn apply_fetch_result_scoped(
                     },
                     Err(error) => view.apply_error(&error),
                 }
+                if let Some(command) = view.take_followup() {
+                    app.queue_overlay_fetch(command);
+                }
             }
         }
         FetchTarget::Workbench => match result {
@@ -2659,13 +2662,25 @@ fn route_assistant_command(app: &mut ChatApp, line: &str) -> bool {
     true
 }
 
+/// Queued commands wait while a view is open: the replayed Enter would
+/// otherwise reach that view and could confirm something there.
 fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
+    if matches!(app.session_ui.overlay, Some(Overlay::View(_))) {
+        return false;
+    }
     #[cfg(all(unix, feature = "onion-terminal"))]
     if let Some(workspace) = app.terminal_workspace.as_ref() {
         return workspace.borrow().accepts_chat(None) && !chat_modal_active(app);
     }
-    let _ = app;
     true
+}
+
+/// Offers pasted text to an open view; `true` when the view consumed it.
+fn paste_into_overlay(app: &mut ChatApp, text: &str) -> bool {
+    match app.session_ui.overlay.as_mut() {
+        Some(Overlay::View(view)) => view.handle_paste(text),
+        _ => false,
+    }
 }
 
 /// Applies the TTY owner's focus before chat scroll, prompts, or composer.
@@ -3054,8 +3069,10 @@ pub(crate) async fn run_loop(
                             // Große Pastes landen nur als kompakter
                             // Platzhalter im Composer (siehe
                             // `InputEditor::insert_paste`-Doku).
-                            app.interaction.input.insert_paste(&normalized);
-                            app.sync_popup();
+                            if !paste_into_overlay(app, &normalized) {
+                                app.interaction.input.insert_paste(&normalized);
+                                app.sync_popup();
+                            }
                             frame_req.schedule_frame();
                         }
                         TuiEvent::Resize(_, _) => {
@@ -6115,10 +6132,11 @@ fn handle_busy_event_scoped(app: &mut ChatApp, event: TuiEvent) -> BusyKeyOutcom
             // Große Pastes landen nur als kompakter Platzhalter im Composer
             // (siehe `InputEditor::insert_paste`-Doku) — derselbe Pfad wie
             // im Idle-Fall oben in `run_loop`.
-            app.interaction
-                .input
-                .insert_paste(&text.replace("\r\n", "\n").replace('\r', "\n"));
-            app.sync_popup();
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            if !paste_into_overlay(app, &normalized) {
+                app.interaction.input.insert_paste(&normalized);
+                app.sync_popup();
+            }
             BusyKeyOutcome::Redraw
         }
         // Runde 4 (Nutzerwunsch): Esc unterbricht den laufenden Turn wie ein

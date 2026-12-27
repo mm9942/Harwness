@@ -14,14 +14,31 @@
 //! | `/models image [show\|reset]` | Zeigt die Bildmodellwahl oder entfernt sie; ohne Wahl nur bildfähiges Hauptmodell, kein externer Standard |
 //! | `/models worker` | Wahl je UIA-Worker-Rolle („wie UIA“ oder Provider/Modell), Runde 5 Teil G |
 //! | `/models worker <rolle\|all> <uia\|ziel>` | Setzt die Wahl einer bzw. aller UIA-Worker-Rollen |
-//! | `/models add <provider>/<modell>` | Nimmt das Katalogmodell in `models` der Provider-Datei des Profils auf (sortiert, ohne Duplikate) |
-//! | `/models remove <provider>/<modell>` | Entfernt es wieder und löscht die zugehörige Modelldatei (nur reguläre Datei, kein Symlink) |
+//! | `/models add <provider>/<id>` | Nimmt das Modell über [`crate::model_admin`] auf (Modelldatei, Zulassungsliste) |
+//! | `/models remove <provider>/<id>` | Zeigt die Vorschau wie `manage remove`, mit jeder Verwendung und dem Befehl zum Anwenden |
+//! | `/models manage` | Übersicht der Modellverwaltung ([`crate::model_admin::view`]) |
+//! | `/models manage <änderung> …` | Vorschau; angewendet erst mit `--confirm <prüfsumme>` am Ende |
 //! | `/models scan [provider]` | Delegiert an den URL-Guard; bis dahin `NotAvailable` |
 //!
 //! `<ziel>` ist entweder eine bekannte Modell-ID (Schlüssel, `id` oder Alias
 //! aus `config.models`; der Provider wird aus dem Katalog übernommen) oder
 //! `provider/modell`, getrennt am **ersten** `/`, sofern das Präfix ein
 //! aktivierter Provider ist (z. B. `openrouter/nvidia/nemotron-…`).
+//! `add`, `remove` und `manage` verlangen dagegen Anbieter und genaue ID.
+//!
+//! Änderungen von `manage`: `add|edit <p/m> [--name T] [--alias T]…
+//! [--context N] [--max-output N] [--image|--tools|--reasoning yes|no|auto]
+//! [--effort <stufe>|auto]` (`auto` nur bei `edit`), `remove <p/m>
+//! [--replace <p/m>]`, `show <p/m>…`, `hide <p/m>… [--replace <p/m>]`, `seen
+//! <anbieter> [id…]`, `rule <anbieter> all|only <id>…|except <id>…`,
+//! `favorite <p/m> [on|off]`, `move <p/m> <platz>` (ab 1), `test-model <p/m>`,
+//! `preset save <name> [--label T]|use <name>|delete <name>`. Freier Text
+//! (`--name`, `--alias`, `--label`, Namen von Zusammenstellungen) kommt
+//! prozentkodiert (`%XX`).
+//!
+//! `manage test <anbieter>[/<modell>]` ändert nichts, sondern schickt genau
+//! eine kurze Anfrage, die Geld kosten kann. Das geht nur in der Sitzung am
+//! Rechner, nicht aus der Ferne.
 //!
 //! Änderungen an Kind-Rollen (Orchestrator, Sub-Orchestrator, Worker,
 //! Explorer, Recherche, Gedächtnis) gelten in einer TUI-Sitzung sofort für
@@ -40,7 +57,12 @@
 //!
 //! # Datenvertrag (`OpOutput::data`)
 //! `show` → `{"roles":[{"role","label","provider","model","source","effort"}],"live":{"provider","model"}}`;
-//! `set`/`reset` → `{"action","role","provider","model","persisted","note"}`.
+//! `set`/`reset` → `{"action","role","provider","model","persisted","note"}`;
+//! `add` → die Felder von [`crate::model_admin::apply`] plus
+//! `{"action","provider","model","persisted","note"}`; `remove` → die Vorschau
+//! von `manage`; `manage` → [`crate::model_admin::ModelsView::to_json`]
+//! plus `action`, die Vorschau `{"action","change","status","plan"}` oder die
+//! Felder von `apply` plus `action` und `change`.
 //!
 //! # Nebenläufigkeit
 //! Lokale Auswahl über [`crate::config_util::SelectionPersistence`] (bestes Bemühen).
@@ -65,12 +87,13 @@
 //!   laut Provider-Lebenszyklus abgeschaltetes Modell (`set`, `worker`).
 //! - [`OpError::Execution`]: Config-Discovery fehlgeschlagen.
 
-use harw_config::{ModelRole, ResolvedConfig, RoleModelRow};
+use crate::model_admin;
+use harw_config::{ModelField, ModelRef, ModelRole, ResolvedConfig, RoleModelRow};
 use harw_macros::operation;
 use harw_operations::operation::{RemoteEffect, RemotePolicy, RemoteVerb};
 use harw_operations::{FromRawArgs, OpContext, OpError, OpOutput, SharedSessionController};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Remote-Allowlist von `/models` (Plan 4.2). Lese-Formen zuerst; der erste
 /// Treffer gilt. `pick` (interaktiver Picker) und `--allow-insecure-lan`
@@ -91,6 +114,7 @@ pub const REMOTE: RemotePolicy = RemotePolicy {
         RemoteVerb::global(&["worker", "*"], RemoteEffect::NextSession),
         RemoteVerb::global(&["add", "*"], RemoteEffect::NextSession),
         RemoteVerb::global(&["remove", "*"], RemoteEffect::NextSession),
+        RemoteVerb::global(&["manage", "*"], RemoteEffect::NextSession),
         RemoteVerb::global(&["scan", "*"], RemoteEffect::NextSession),
     ],
     denied_tokens: &["--allow-insecure-lan", "pick"],
@@ -100,14 +124,19 @@ pub const REMOTE: RemotePolicy = RemotePolicy {
 pub(crate) const EFFECTIVE_NEXT_SESSION: &str =
     "Änderungen wirken ab der nächsten Sitzung (nur /model wechselt live).";
 
+/// Verweis unter der Rollenübersicht.
+const MANAGE_HINT: &str = "Modelle verwalten: /models manage";
+
 // ── Argumente ────────────────────────────────────────────────────────────────
 
 /// Argumente der `/models`-Operation.
 ///
 /// # Felder
-/// - `action`: `show` (Standard), `set` oder `reset` (Token 0).
-/// - `role`: Rollenschlüssel, z. B. `uia`, `worker-simple` (Token 1).
+/// - `action`: `show` (Standard) oder ein anderes Sub-Kommando (Token 0).
+/// - `role`: Rollenschlüssel, z. B. `uia`, `worker-simple` (Token 1); bei
+///   `add`/`remove` das Ziel `provider/id`.
 /// - `target`: Modell-ID/Alias oder `provider/modell` (Token 2, nur `set`).
+/// - `rest`: alles nach `action`, nur für `manage`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize, harw_macros::FromRawArgs)]
 pub struct ModelsArgs {
     /// Sub-Kommando; `None` wird als `show` behandelt.
@@ -126,6 +155,10 @@ pub struct ModelsArgs {
     #[serde(default)]
     #[raw(nth = 3)]
     pub effort: Option<String>,
+    /// Alle Tokens nach `action`; `manage` trennt sie an Leerraum.
+    #[serde(default)]
+    #[raw(join_from = 1)]
+    pub rest: Option<String>,
 }
 
 /// Parst ein optionales Effort-Argument gegen [`harw_types::ReasoningEffort`]
@@ -208,6 +241,34 @@ pub(crate) fn canonical_provider_name(config: &ResolvedConfig, name: &str) -> St
         .unwrap_or_else(|| name.to_owned())
 }
 
+/// Alle bekannten Modelle, sortiert nach (Anbieter, ID): die wirksamen
+/// Einträge des Index und jeder Eintrag der alten Map, dessen Paar dort fehlt.
+/// Die alte Map ist nach der bloßen ID geschlüsselt und kennt dieselbe ID nur
+/// bei einem Anbieter. Ihre Dubletten bleiben erhalten, weil jede eigene
+/// Aliase tragen kann.
+pub(crate) fn known_models(config: &ResolvedConfig) -> Vec<&harw_config::ModelToml> {
+    let mut entries: Vec<(&str, &harw_config::ModelToml)> = config
+        .model_index
+        .values()
+        .map(|entry| ("", &entry.effective))
+        .collect();
+    entries.extend(
+        config
+            .models
+            .iter()
+            .filter(|(_, model)| {
+                !config
+                    .model_index
+                    .contains_key(&ModelRef::new(model.provider.as_str(), model.id.as_str()))
+            })
+            .map(|(key, model)| (key.as_str(), model)),
+    );
+    entries.sort_by(|(left_key, left), (right_key, right)| {
+        (&left.provider, &left.id, left_key).cmp(&(&right.provider, &right.id, right_key))
+    });
+    entries.into_iter().map(|(_, model)| model).collect()
+}
+
 /// Gehört der Katalogeintrag `entry` zum kanonischen Provider `provider`?
 fn model_belongs_to(
     config: &ResolvedConfig,
@@ -253,9 +314,10 @@ fn canonical_model_id(
     {
         return Ok(entry.id.clone());
     }
-    let own: Vec<&harw_config::ModelToml> = config
-        .models
-        .values()
+    let known = known_models(config);
+    let own: Vec<&harw_config::ModelToml> = known
+        .iter()
+        .copied()
         .filter(|entry| model_belongs_to(config, entry, provider))
         .collect();
     if own.iter().any(|entry| entry.id == model) {
@@ -277,14 +339,13 @@ fn canonical_model_id(
         }
         (None, _) => {}
     }
-    let others: BTreeSet<String> = config
-        .models
+    let others: BTreeSet<String> = known
         .iter()
-        .filter(|(key, entry)| {
-            (key.as_str() == model || entry.aliases.iter().any(|alias| alias == model))
-                && !model_belongs_to(config, entry, provider)
-        })
-        .map(|(_, entry)| canonical_provider_name(config, &entry.provider))
+        .copied()
+        .filter(|entry| entry.aliases.iter().any(|alias| alias == model))
+        .chain(config.models.get(model))
+        .filter(|entry| !model_belongs_to(config, entry, provider))
+        .map(|entry| canonical_provider_name(config, &entry.provider))
         .collect();
     let Some(first) = others.first() else {
         return Ok(model.to_owned());
@@ -331,15 +392,11 @@ pub(crate) fn resolve_target(
     // Alle Katalogeinträge, auf die `target` als Schlüssel, `id` oder Alias
     // passt — als (Provider, Modell-ID)-Paare, sortiert und ohne Dubletten
     // (dasselbe Modell unter zwei Schlüsseln ist eindeutig).
-    let candidates: Vec<(String, String)> = config
-        .models
-        .iter()
-        .filter(|(key, entry)| {
-            key.as_str() == target
-                || entry.id == target
-                || entry.aliases.iter().any(|alias| alias == target)
-        })
-        .map(|(_, entry)| {
+    let candidates: Vec<(String, String)> = known_models(config)
+        .into_iter()
+        .filter(|entry| entry.id == target || entry.aliases.iter().any(|alias| alias == target))
+        .chain(config.models.get(target))
+        .map(|entry| {
             (
                 canonical_provider_name(config, &entry.provider),
                 entry.id.clone(),
@@ -404,9 +461,8 @@ fn resolve_role_target(
             return Err(invalid_pair());
         }
         let id = canonical_model_id(config, &provider.name, rest.trim())?;
-        if config
-            .models
-            .values()
+        if known_models(config)
+            .iter()
             .any(|entry| entry.id == id && model_belongs_to(config, entry, &provider.name))
         {
             return Ok((provider.name.clone(), id));
@@ -596,7 +652,7 @@ fn validate_image_target(
     provider: &str,
     model: &str,
 ) -> Result<(), OpError> {
-    let configured = config.models.values().find(|entry| {
+    let configured = known_models(config).into_iter().find(|entry| {
         entry.id == model && canonical_provider_name(config, &entry.provider) == provider
     });
     let image_input = configured
@@ -631,7 +687,7 @@ fn handle_set(
     // Persistenz: ein abgeschaltetes Modell wird abgelehnt und lässt Profil-
     // Config und laufende Montage unverändert, ein abgekündigtes wird mit
     // Warnung gespeichert.
-    let lifecycle_warning = crate::live_model::enforce_lifecycle(&provider, &model)?;
+    let lifecycle_warning = crate::live_model::enforce_lifecycle(config, &provider, &model)?;
     let persistence = crate::config_util::selection_persistence(ctx);
     // Live-Übernahme: nur eine Stelle, deren Provider jetzt erreichbar ist,
     // wird überhaupt gespeichert (sonst bliebe eine unbrauchbare Wahl stehen).
@@ -862,7 +918,10 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
             let live_model = snapshot
                 .as_ref()
                 .and_then(|snap| snap.active_model.as_deref());
-            Ok(render_show(&rows, live_provider, live_model))
+            let mut shown = render_show(&rows, live_provider, live_model);
+            shown.text.push('\n');
+            shown.text.push_str(MANAGE_HINT);
+            Ok(shown)
         }
         "set" => {
             let usage = "/models set <rolle> <modell|provider/modell> [effort]";
@@ -902,7 +961,15 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
         }
         "remove" => {
             let config = crate::provider::resolved_config(ctx)?;
-            handle_remove(ctx, &config, args.role.as_deref())
+            let target = args.role.as_deref().unwrap_or_default();
+            handle_manage(ctx, &config, Some(&format!("remove {target}")))
+        }
+        "manage" => {
+            let config = crate::provider::resolved_config(ctx)?;
+            match test_request(args.rest.as_deref()) {
+                Some(target) => handle_model_test(ctx, target).await,
+                None => handle_manage(ctx, &config, args.rest.as_deref()),
+            }
         }
         // Delegiert an den URL-Guard von manage-guard (Vertrag O-1); bis dahin
         // nicht verfügbar.
@@ -912,7 +979,8 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
         other => Err(OpError::InvalidArguments(format!(
             "Unbekanntes /models-Sub-Kommando: '{other}'. Gültig: show, image [show|reset|modell|provider/modell], \
              set <rolle> <modell|provider/modell>, reset <rolle>, \
-             worker [<rolle|all> <uia|modell|provider/modell>]."
+             worker [<rolle|all> <uia|modell|provider/modell>], add <provider>/<id>, \
+             remove <provider>/<id>, manage [<änderung>]."
         ))),
     }
 }
@@ -1005,6 +1073,21 @@ pub struct ModelView {
     pub input_types: Vec<String>,
     /// `"active" | "deprecated" | "retirement_window" | "retired" | "unknown"`.
     pub lifecycle: &'static str,
+    /// Von der Listenregel ausgeblendet; benutzte und aktive Modelle nie.
+    /// `None`: unbekannt, weil `model-prefs.toml` defekt ist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// Neu gefunden und noch nicht angesehen; `None` wie bei `hidden`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<bool>,
+    /// Favorit; `None` wie bei `hidden`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    /// Gespeicherte Verwendungen aus der Konfiguration. Agentendefinitionen
+    /// aus DSL-Dateien und persönliche UIAs fehlen hier; `/models manage`
+    /// nennt sie vollständig.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<Vec<String>>,
 }
 
 /// Eine Rolle mit aufgelöstem Modell.
@@ -1066,13 +1149,15 @@ fn auth_view(provider: &harw_config::ProviderToml) -> (AuthKind, Option<String>)
 }
 
 fn lifecycle_label(
+    config: &ResolvedConfig,
     entries: &[harw_model_catalog::lifecycle::LifecycleEntry],
     provider: &str,
     model: &str,
     now: harw_model_catalog::lifecycle::OffsetDateTime,
 ) -> &'static str {
     use harw_model_catalog::lifecycle::{LifecycleStatus, lookup};
-    match lookup(entries, provider, model).map(|entry| entry.lifecycle.status(now)) {
+    let vendor = crate::live_model::lifecycle_vendor(config, provider);
+    match lookup(entries, vendor, model).map(|entry| entry.lifecycle.status(now)) {
         Some(LifecycleStatus::Active) => "active",
         Some(LifecycleStatus::Deprecated) => "deprecated",
         Some(LifecycleStatus::RetirementWindow) => "retirement_window",
@@ -1144,15 +1229,67 @@ pub fn catalog_view(
         .collect();
     providers.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let entries = harw_model_catalog::lifecycle::bundled_lifecycles();
-    let mut models: Vec<ModelView> = config
-        .models
+    // Schlüssel der alten Map je Paar; bei Dubletten gewinnt der kleinste.
+    let mut keys: BTreeMap<ModelRef, &String> = BTreeMap::new();
+    for (key, entry) in &config.models {
+        let slot = keys
+            .entry(ModelRef::new(entry.provider.as_str(), entry.id.as_str()))
+            .or_insert(key);
+        if key < *slot {
+            *slot = key;
+        }
+    }
+    let mut rows: Vec<(String, &harw_config::ModelToml)> = config
+        .model_index
         .iter()
+        .map(|(target, entry)| {
+            let key = keys.get(target).map_or_else(
+                || format!("{}/{}", target.provider, target.id),
+                |key| (*key).clone(),
+            );
+            (key, &entry.effective)
+        })
+        .collect();
+    rows.extend(
+        config
+            .models
+            .iter()
+            .filter(|(_, entry)| {
+                !config
+                    .model_index
+                    .contains_key(&ModelRef::new(entry.provider.as_str(), entry.id.as_str()))
+            })
+            .map(|(key, entry)| (key.clone(), entry)),
+    );
+
+    let entries = harw_model_catalog::lifecycle::bundled_lifecycles();
+    let uses = harw_config::all_uses(config, &[]);
+    let prefs_known = config.model_prefs_broken.is_empty();
+    let mut models: Vec<ModelView> = rows
+        .into_iter()
         .map(|(key, entry)| {
             let provider = canonical_provider_name(config, &entry.provider);
-            let lifecycle = lifecycle_label(&entries, &provider, &entry.id, now);
+            let lifecycle = lifecycle_label(config, &entries, &provider, &entry.id, now);
+            let target = ModelRef::new(provider.as_str(), entry.id.as_str());
+            let used_by: BTreeSet<&str> = uses
+                .iter()
+                .filter(|usage| !usage.implied && usage.targets.contains(&target))
+                .map(|usage| usage.usage.name())
+                .collect();
+            let rules = config
+                .model_prefs
+                .provider(&provider)
+                .cloned()
+                .unwrap_or_default();
+            let listed = |list: &Option<Vec<String>>| {
+                list.as_ref().is_some_and(|list| list.contains(&entry.id))
+            };
+            let live =
+                live_provider == Some(provider.as_str()) && live_model == Some(entry.id.as_str());
+            let hidden = prefs_known
+                .then(|| !harw_config::is_visible(&rules, &entry.id, !used_by.is_empty(), live));
             ModelView {
-                key: key.clone(),
+                key,
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 provider,
@@ -1162,6 +1299,10 @@ pub fn catalog_view(
                 reasoning: entry.reasoning,
                 input_types: effective_input_types(config, entry),
                 lifecycle,
+                hidden,
+                new: prefs_known.then(|| listed(&rules.new)),
+                favorite: prefs_known.then(|| listed(&rules.favorites)),
+                used_by: Some(used_by.into_iter().map(str::to_owned).collect()),
             }
         })
         .collect();
@@ -1281,9 +1422,7 @@ fn profile_uia_destination(
         })
         .ok_or_else(unavailable_uia)?;
     let entry = config
-        .models
-        .get(model)
-        .filter(|entry| entry.id == model && entry.provider == provider)
+        .find_model(&ModelRef::new(provider, model))
         .ok_or_else(unavailable_uia)?;
     let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(selected)
         .map_err(|_| unavailable_uia())?;
@@ -1308,6 +1447,7 @@ fn profile_uia_destination(
     ))?;
     // Auch ein Wechsel ins Abschaltfenster kann denselben Warntext behalten.
     let status = lifecycle_label(
+        config,
         &harw_model_catalog::lifecycle::bundled_lifecycles(),
         provider,
         model,
@@ -1347,7 +1487,7 @@ fn profile_uia_plan(
 ) -> Result<ProfileUiaChange, OpError> {
     let config = profile_uia_config(home, document)?;
     let destination = profile_uia_destination(&config, provider, model)?;
-    let warning = crate::live_model::enforce_lifecycle(provider, model)?;
+    let warning = crate::live_model::enforce_lifecycle(&config, provider, model)?;
     let settings = &config.harness;
     let previous = match (
         settings.uia_provider.as_deref(),
@@ -1474,21 +1614,55 @@ pub fn apply_profile_uia_change(
     Ok(output)
 }
 
-// ── Scheibe 3: add / remove ──────────────────────────────────────────────────
+// ── Step-up-Planung ──────────────────────────────────────────────────────────
 
 /// Kanonischer Step-up-Text einer Änderung, Grundlage für Hash/Nonce.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelsChange {
-    /// `"set" | "reset" | "image" | "worker" | "add" | "remove"`.
+    /// `"set" | "reset" | "image" | "worker" | "add" | "remove" | "manage"`.
     pub action: &'static str,
-    /// `"models.{action} {ziel}: {alt} -> {neu}"`.
+    /// `"models.{action} {ziel}: {alt} -> {neu}"`; bei `add`, `remove` und
+    /// `manage` folgen Vorschau und Prüfsumme.
     pub canonical: String,
+    /// Prüfsumme der Vorschau aus [`crate::model_admin::plan`]; `None` ohne
+    /// eine solche.
+    pub digest: Option<String>,
 }
 
 fn change(action: &'static str, target: &str, old: &str, new: &str) -> ModelsChange {
     ModelsChange {
         action,
         canonical: format!("models.{action} {target}: {old} -> {new}"),
+        digest: None,
+    }
+}
+
+/// Lehnt eine blockierte Vorschau ab, wie es das Anwenden täte.
+fn refuse_blocked(plan: &model_admin::ChangePlan) -> Result<(), OpError> {
+    if plan.blocked_by.is_empty() {
+        return Ok(());
+    }
+    let reasons: Vec<String> = plan
+        .blocked_by
+        .iter()
+        .map(model_admin::Blocked::text)
+        .collect();
+    Err(OpError::InvalidArguments(format!(
+        "Nichts geändert. {}",
+        reasons.join("; ")
+    )))
+}
+
+/// Text für die Bestätigung: Kopfzeile, Vorschau, Prüfsumme. Ungekürzt.
+fn planned_change(
+    action: &'static str,
+    head: String,
+    plan: model_admin::ChangePlan,
+) -> ModelsChange {
+    ModelsChange {
+        action,
+        canonical: format!("{head}\n{}\nPrüfsumme: {}", plan.to_text(), plan.digest),
+        digest: Some(plan.digest),
     }
 }
 
@@ -1511,7 +1685,7 @@ fn check_set_target(
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
-    crate::live_model::enforce_lifecycle(&provider, &model)?;
+    crate::live_model::enforce_lifecycle(config, &provider, &model)?;
     Ok((provider, model))
 }
 
@@ -1521,7 +1695,8 @@ fn check_set_target(
 /// kanonischen Text, z. B. `"models.set uia: prov-a/m1 -> prov-b/m2"`,
 /// `"models.add prov-a/m3: absent -> present"`. Fehlender Altwert: `-`. Bei
 /// `reset` ist der Neuwert `default`; bei `worker` ist der Altwert `-` und der
-/// Neuwert das rohe Ziel.
+/// Neuwert das rohe Ziel. Bei `add`, `remove` und `manage` folgen auf die
+/// erste Zeile die Vorschau (Dateien, Verwendungen) und die Prüfsumme.
 ///
 /// # Fehler
 /// [`OpError::InvalidArguments`] für Nicht-Änderungen (`show`, unbekannte
@@ -1618,32 +1793,43 @@ pub fn plan_models_change(ctx: &OpContext, args: &[String]) -> Result<ModelsChan
                 })?;
             Ok(change("worker", role, "-", target))
         }
-        "add" => {
-            let edit = prepare_list_edit(ctx, &config, parsed.role.as_deref(), true)?;
-            let old = if edit.current.contains(&edit.model) {
-                "present"
+        "add" | "remove" => {
+            let (action, new) = if action == "add" {
+                ("add", "present")
             } else {
-                "absent"
+                ("remove", "absent")
             };
-            Ok(change(
-                "add",
-                &format!("{}/{}", edit.provider, edit.model),
-                old,
-                "present",
+            let (target, wanted) = list_change(&config, action, parsed.role.as_deref())?;
+            let listed = config.providers.values().any(|provider| {
+                provider.name == target.provider && provider.models.contains(&target.id)
+            });
+            let old = if listed { "present" } else { "absent" };
+            let plan = model_admin::plan(ctx, &wanted)?;
+            refuse_blocked(&plan)?;
+            Ok(planned_change(
+                action,
+                format!(
+                    "models.{action} {}/{}: {old} -> {new}",
+                    target.provider, target.id
+                ),
+                plan,
             ))
         }
-        "remove" => {
-            let edit = prepare_list_edit(ctx, &config, parsed.role.as_deref(), false)?;
-            let old = if edit.current.contains(&edit.model) {
-                "present"
-            } else {
-                "absent"
-            };
-            Ok(change(
-                "remove",
-                &format!("{}/{}", edit.provider, edit.model),
-                old,
-                "absent",
+        "manage" => {
+            let request = manage_request(&config, parsed.rest.as_deref())?.ok_or_else(|| {
+                OpError::InvalidArguments("/models manage ändert nichts".to_owned())
+            })?;
+            if request.confirm.is_some() {
+                return Err(OpError::InvalidArguments(
+                    "Hier bestätigt die Rückfrage; bitte ohne --confirm anfragen.".to_owned(),
+                ));
+            }
+            let plan = model_admin::plan(ctx, &request.change)?;
+            refuse_blocked(&plan)?;
+            Ok(planned_change(
+                "manage",
+                format!("models.manage {}", request.line),
+                plan,
             ))
         }
         other => Err(OpError::InvalidArguments(format!(
@@ -1652,27 +1838,15 @@ pub fn plan_models_change(ctx: &OpContext, args: &[String]) -> Result<ModelsChan
     }
 }
 
-/// Vorbereitete Änderung der Modellliste einer Provider-Datei.
-struct ListEdit {
-    /// Kanonischer Provider-Name.
-    provider: String,
-    /// Modell-Id.
-    model: String,
-    /// `<profil>/providers/<schlüssel>.toml`.
-    path: std::path::PathBuf,
-    /// Aktuelle Liste (Datei, sonst Config).
-    current: BTreeSet<String>,
-    /// Profilverzeichnis.
-    profile_dir: std::path::PathBuf,
-}
+// ── add / remove ─────────────────────────────────────────────────────────────
 
-fn io_error(context: &str, error: impl std::fmt::Display) -> OpError {
-    OpError::Execution(format!("{context}: {error}"))
-}
+const LIST_USAGE: &str = "Aufruf: /models add|remove <provider>/<modell>";
 
 /// Zerlegt `provider/modell` am ersten `/`.
-fn parse_list_target(target: Option<&str>) -> Result<(&str, &str), OpError> {
-    let usage = "Aufruf: /models add|remove <provider>/<modell>";
+fn parse_list_target<'a>(
+    target: Option<&'a str>,
+    usage: &str,
+) -> Result<(&'a str, &'a str), OpError> {
     let target = target
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1687,188 +1861,555 @@ fn parse_list_target(target: Option<&str>) -> Result<(&str, &str), OpError> {
     }
 }
 
-/// Provider-Schlüssel als sicherer Dateiname (kein Pfadtrenner, kein führender Punkt).
-fn is_safe_file_stem(stem: &str) -> bool {
-    !stem.is_empty()
-        && !stem.starts_with('.')
-        && stem
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-/// Liest die aktuelle `models`-Liste der Provider-Datei; fehlt der Schlüssel,
-/// gilt die aufgelöste Config (`fallback`).
-fn read_current_models(
-    path: &std::path::Path,
-    fallback: &[String],
-) -> Result<BTreeSet<String>, OpError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(OpError::InvalidArguments(
-                "Der Provider hat keine eigene Datei im Profil (providers/<name>.toml).".to_owned(),
-            ));
-        }
-        Err(error) => return Err(io_error("Provider-Datei lesen", error)),
-    };
-    let document = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|error| io_error("Provider-Datei lesen", error))?;
-    Ok(
-        match document.get("models").and_then(|item| item.as_array()) {
-            Some(array) => array
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect(),
-            None => fallback.iter().cloned().collect(),
-        },
-    )
-}
-
-/// Schreibt die sortierte Liste; andere Schlüssel der Datei bleiben erhalten.
-fn write_model_list(path: &std::path::Path, ids: &BTreeSet<String>) -> Result<(), OpError> {
-    let mut writer = harw_config::ConfigWriter::open_locked(path)
-        .map_err(|error| io_error("Provider-Datei öffnen", error))?;
-    let mut array = toml_edit::Array::new();
-    for id in ids {
-        array.push(id.as_str());
-    }
-    writer
-        .set_value("models", toml_edit::value(array))
-        .map_err(|error| io_error("Provider-Datei ändern", error))?;
-    writer
-        .save()
-        .map_err(|error| io_error("Provider-Datei speichern", error))
-}
-
-/// Prüft Ziel, Provider und (beim Hinzufügen) Katalog; ohne Schreiben.
-fn prepare_list_edit(
-    ctx: &OpContext,
-    config: &ResolvedConfig,
-    target: Option<&str>,
-    adding: bool,
-) -> Result<ListEdit, OpError> {
-    let (provider_name, model_id) = parse_list_target(target)?;
-    let (key, provider) = config
-        .providers
-        .iter()
-        .find(|(key, provider)| key.as_str() == provider_name || provider.name == provider_name)
-        .ok_or_else(|| {
-            OpError::InvalidArguments(format!(
-                "Provider '{provider_name}' ist nicht konfiguriert."
-            ))
-        })?;
-    if adding && !provider.enabled {
-        return Err(OpError::InvalidArguments(format!(
-            "Provider '{provider_name}' ist deaktiviert."
-        )));
-    }
-    let canonical = provider.name.clone();
-    if adding
-        && !config
-            .models
-            .values()
-            .any(|entry| entry.id == model_id && model_belongs_to(config, entry, &canonical))
+/// `provider/id` als genaues Paar, ohne Alias-Auflösung. Ein Ziel ohne `/`
+/// wird abgelehnt und nennt die Paare, die gemeint sein können.
+fn model_ref(config: &ResolvedConfig, raw: Option<&str>, usage: &str) -> Result<ModelRef, OpError> {
+    if let Some(bare) = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.contains('/'))
     {
-        return Err(OpError::InvalidArguments(format!(
-            "Modell '{model_id}' steht nicht im Katalog von '{provider_name}'."
-        )));
-    }
-    if !is_safe_file_stem(key) {
-        return Err(OpError::InvalidArguments(format!(
-            "Provider-Schlüssel '{key}' ist als Dateiname ungeeignet."
-        )));
-    }
-    let profile_dir = crate::config_util::bound_home(ctx)?.profile_dir.clone();
-    let path = profile_dir.join("providers").join(format!("{key}.toml"));
-    let current = read_current_models(&path, &provider.models)?;
-    Ok(ListEdit {
-        provider: canonical,
-        model: model_id.to_owned(),
-        path,
-        current,
-        profile_dir,
-    })
-}
-
-/// Dateiname einer Modelldatei: Bytes außerhalb `[A-Za-z0-9._-]` als `%XX`,
-/// Endung `.toml` (wie `harw models`).
-fn model_filename(id: &str) -> String {
-    use std::fmt::Write as _;
-    let mut name = String::new();
-    for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
-            name.push(char::from(byte));
-        } else {
-            let _ = write!(name, "%{byte:02X}");
+        let pairs: BTreeSet<String> = known_models(config)
+            .into_iter()
+            .filter(|entry| entry.id == bare || entry.aliases.iter().any(|alias| alias == bare))
+            .map(|entry| {
+                format!(
+                    "{}/{}",
+                    canonical_provider_name(config, &entry.provider),
+                    entry.id
+                )
+            })
+            .collect();
+        if !pairs.is_empty() {
+            let list = pairs.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(OpError::InvalidArguments(format!(
+                "Bitte Anbieter und Modell-ID angeben: '{bare}' passt auf {list}. {usage}"
+            )));
         }
     }
-    name.push_str(".toml");
-    name
+    let (provider, id) = parse_list_target(raw, usage)?;
+    Ok(ModelRef::new(canonical_provider_name(config, provider), id))
 }
 
-/// Führt `add <provider>/<modell>` aus.
+/// Die Änderung zu `add` bzw. `remove`, für Ausführung und Planung.
+fn list_change(
+    config: &ResolvedConfig,
+    action: &str,
+    raw: Option<&str>,
+) -> Result<(ModelRef, model_admin::ModelChange), OpError> {
+    let target = model_ref(config, raw, LIST_USAGE)?;
+    let change = if action == "add" {
+        model_admin::ModelChange::Add {
+            target: target.clone(),
+            values: model_admin::OwnValues::default(),
+        }
+    } else {
+        model_admin::ModelChange::Remove {
+            target: target.clone(),
+            replacement: None,
+        }
+    };
+    Ok((target, change))
+}
+
+/// Führt `add <provider>/<modell>` aus: planen und sofort anwenden.
 fn handle_add(
     ctx: &OpContext,
     config: &ResolvedConfig,
-    target: Option<&str>,
+    raw: Option<&str>,
 ) -> Result<OpOutput, OpError> {
-    let edit = prepare_list_edit(ctx, config, target, true)?;
-    let mut next = edit.current.clone();
-    next.insert(edit.model.clone());
-    write_model_list(&edit.path, &next)?;
+    let (target, change) = list_change(config, "add", raw)?;
+    let plan = model_admin::plan(ctx, &change)?;
+    let applied = model_admin::apply(ctx, &plan)?;
+    let mut data = applied.data.unwrap_or_else(|| json!({}));
+    data["action"] = json!("add");
+    data["provider"] = json!(target.provider);
+    data["model"] = json!(target.id);
+    data["persisted"] = json!(true);
+    data["note"] = json!(EFFECTIVE_NEXT_SESSION);
     Ok(OpOutput {
         text: format!(
-            "{}/{} hinzugefügt. {EFFECTIVE_NEXT_SESSION}",
-            edit.provider, edit.model
+            "{}/{} hinzugefügt. {EFFECTIVE_NEXT_SESSION}\n{}",
+            target.provider, target.id, applied.text
         ),
-        data: Some(json!({
-            "action": "add",
-            "provider": edit.provider,
-            "model": edit.model,
-            "persisted": true,
-            "note": EFFECTIVE_NEXT_SESSION,
-        })),
+        data: Some(data),
     })
 }
 
-/// Führt `remove <provider>/<modell>` aus; löscht die Modelldatei nur, wenn
-/// sie eine reguläre Datei und kein Symlink ist.
-fn handle_remove(
+// ── manage ───────────────────────────────────────────────────────────────────
+
+const MANAGE_USAGE: &str = "Aufruf: /models manage [add|edit|remove|show|hide|seen|rule|favorite|\
+    move|test-model|preset …] [--confirm <prüfsumme>] | test <provider>[/<modell>]";
+const VALUES_USAGE: &str = "Aufruf: /models manage add|edit <provider>/<modell> [--name T] \
+    [--alias T]… [--context N] [--max-output N] [--image|--tools|--reasoning yes|no|auto] \
+    [--effort <stufe>|auto] (auto nur bei edit)";
+const REMOVE_USAGE: &str =
+    "Aufruf: /models manage remove <provider>/<modell> [--replace <provider>/<modell>]";
+const SHOW_USAGE: &str = "Aufruf: /models manage show <provider>/<modell>… (ein Anbieter)";
+const HIDE_USAGE: &str = "Aufruf: /models manage hide <provider>/<modell>… (ein Anbieter) \
+    [--replace <provider>/<modell>]";
+const SEEN_USAGE: &str = "Aufruf: /models manage seen <provider> [id…]";
+const RULE_USAGE: &str = "Aufruf: /models manage rule <provider> all | only <id>… | except <id>…";
+const FAVORITE_USAGE: &str = "Aufruf: /models manage favorite <provider>/<modell> [on|off]";
+const MOVE_USAGE: &str = "Aufruf: /models manage move <provider>/<modell> <platz ab 1>";
+const TEST_MODEL_USAGE: &str = "Aufruf: /models manage test-model <provider>/<modell>";
+const TEST_USAGE: &str =
+    "Aufruf: /models manage test <provider>[/<modell>] (eine kurze Anfrage, kann Geld kosten)";
+const PRESET_USAGE: &str =
+    "Aufruf: /models manage preset save <name> [--label T] | use <name> | delete <name>";
+
+/// Eine gelesene Änderung von `/models manage`.
+#[derive(Debug)]
+struct ManageRequest {
+    change: model_admin::ModelChange,
+    /// Die Eingabe ohne `--confirm`, mit einfachen Leerzeichen.
+    line: String,
+    confirm: Option<String>,
+}
+
+fn usage_error(usage: &str) -> OpError {
+    OpError::InvalidArguments(usage.to_owned())
+}
+
+/// Dekodiert prozentkodierten freien Text streng. `+` bleibt `+`. Die Meldung
+/// nennt das Feld, nie den Wert.
+fn decode_text(field: &str, raw: &str) -> Result<String, OpError> {
+    let invalid = || {
+        OpError::InvalidArguments(format!(
+            "Ungültiger Text für {field}: erwartet wird prozentkodiertes UTF-8, nicht leer und \
+             ohne Steuerzeichen."
+        ))
+    };
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let mut digit = || {
+            bytes
+                .next()
+                .and_then(|byte| char::from(byte).to_digit(16))
+                .ok_or_else(invalid)
+        };
+        let high = digit()?;
+        let low = digit()?;
+        decoded.push(u8::try_from(high * 16 + low).map_err(|_| invalid())?);
+    }
+    let text = String::from_utf8(decoded).map_err(|_| invalid())?;
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    Ok(text)
+}
+
+/// Liest die Tokens nach `manage`; `None` ohne Sub-Kommando.
+fn manage_request(
+    config: &ResolvedConfig,
+    rest: Option<&str>,
+) -> Result<Option<ManageRequest>, OpError> {
+    let mut tokens: Vec<&str> = rest.unwrap_or_default().split_whitespace().collect();
+    let confirm = match tokens.iter().position(|token| *token == "--confirm") {
+        None => None,
+        // Nur als vorletztes Token, nach einem Sub-Kommando.
+        Some(index) if index > 0 && index + 2 == tokens.len() => {
+            let digest = tokens.pop().map(str::to_owned);
+            tokens.pop();
+            if digest.as_deref() == Some("--confirm") {
+                return Err(usage_error(MANAGE_USAGE));
+            }
+            digest
+        }
+        Some(_) => return Err(usage_error(MANAGE_USAGE)),
+    };
+    if tokens.contains(&"--confirm") {
+        return Err(usage_error(MANAGE_USAGE));
+    }
+    let Some((subcommand, arguments)) = tokens.split_first() else {
+        return Ok(None);
+    };
+    Ok(Some(ManageRequest {
+        change: manage_change(config, subcommand, arguments)?,
+        line: tokens.join(" "),
+        confirm,
+    }))
+}
+
+fn manage_change(
+    config: &ResolvedConfig,
+    subcommand: &str,
+    arguments: &[&str],
+) -> Result<model_admin::ModelChange, OpError> {
+    use model_admin::ModelChange;
+    Ok(match (subcommand, arguments) {
+        ("add" | "edit", [target, flags @ ..]) => {
+            let editing = subcommand == "edit";
+            let target = model_ref(config, Some(target), VALUES_USAGE)?;
+            let (values, reset) = parse_values(flags, editing)?;
+            if editing {
+                ModelChange::Edit {
+                    target,
+                    values,
+                    reset,
+                }
+            } else {
+                ModelChange::Add { target, values }
+            }
+        }
+        ("remove", [target]) => ModelChange::Remove {
+            target: model_ref(config, Some(target), REMOVE_USAGE)?,
+            replacement: None,
+        },
+        ("remove", [target, "--replace", replacement]) => ModelChange::Remove {
+            target: model_ref(config, Some(target), REMOVE_USAGE)?,
+            replacement: Some(model_ref(config, Some(replacement), REMOVE_USAGE)?),
+        },
+        ("show", _) => {
+            let (provider, models) = same_provider(config, arguments, SHOW_USAGE)?;
+            ModelChange::Show { provider, models }
+        }
+        ("hide", _) => {
+            let (targets, replacement) = match arguments {
+                [targets @ .., "--replace", replacement] => (
+                    targets,
+                    Some(model_ref(config, Some(replacement), HIDE_USAGE)?),
+                ),
+                targets => (targets, None),
+            };
+            let (provider, models) = same_provider(config, targets, HIDE_USAGE)?;
+            ModelChange::Hide {
+                provider,
+                models,
+                replacement,
+            }
+        }
+        ("seen", [provider, ids @ ..]) => ModelChange::MarkSeen {
+            provider: provider_name(config, provider, SEEN_USAGE)?,
+            models: literal_ids(ids, SEEN_USAGE)?,
+        },
+        ("rule", [provider, kind, ids @ ..]) => {
+            let rule = match (*kind, ids.is_empty()) {
+                ("all", true) => model_admin::VisibilityRule::All,
+                ("only", false) => model_admin::VisibilityRule::Only(literal_ids(ids, RULE_USAGE)?),
+                ("except", false) => {
+                    model_admin::VisibilityRule::Except(literal_ids(ids, RULE_USAGE)?)
+                }
+                _ => return Err(usage_error(RULE_USAGE)),
+            };
+            ModelChange::SetRule {
+                provider: provider_name(config, provider, RULE_USAGE)?,
+                rule,
+            }
+        }
+        ("favorite", [target, state @ ..]) => {
+            let on = match state {
+                [] | ["on"] => true,
+                ["off"] => false,
+                _ => return Err(usage_error(FAVORITE_USAGE)),
+            };
+            ModelChange::Favorite {
+                target: model_ref(config, Some(target), FAVORITE_USAGE)?,
+                on,
+            }
+        }
+        ("move", [target, place]) => ModelChange::Move {
+            target: model_ref(config, Some(target), MOVE_USAGE)?,
+            position: place
+                .parse::<usize>()
+                .ok()
+                .and_then(|place| place.checked_sub(1))
+                .ok_or_else(|| usage_error(MOVE_USAGE))?,
+        },
+        ("test-model", [target]) => ModelChange::SetTestModel {
+            target: model_ref(config, Some(target), TEST_MODEL_USAGE)?,
+        },
+        ("preset", ["save", name]) => ModelChange::SavePreset {
+            name: decode_text("name", name)?,
+            label: None,
+        },
+        ("preset", ["save", name, "--label", label]) => ModelChange::SavePreset {
+            name: decode_text("name", name)?,
+            label: Some(decode_text("--label", label)?),
+        },
+        ("preset", ["use", name]) => ModelChange::UsePreset {
+            name: decode_text("name", name)?,
+        },
+        ("preset", ["delete", name]) => ModelChange::DeletePreset {
+            name: decode_text("name", name)?,
+        },
+        ("add" | "edit", _) => return Err(usage_error(VALUES_USAGE)),
+        ("remove", _) => return Err(usage_error(REMOVE_USAGE)),
+        ("seen", _) => return Err(usage_error(SEEN_USAGE)),
+        ("rule", _) => return Err(usage_error(RULE_USAGE)),
+        ("favorite", _) => return Err(usage_error(FAVORITE_USAGE)),
+        ("move", _) => return Err(usage_error(MOVE_USAGE)),
+        ("test-model", _) => return Err(usage_error(TEST_MODEL_USAGE)),
+        ("preset", _) => return Err(usage_error(PRESET_USAGE)),
+        _ => return Err(usage_error(MANAGE_USAGE)),
+    })
+}
+
+fn provider_name(config: &ResolvedConfig, raw: &str, usage: &str) -> Result<String, OpError> {
+    if raw.starts_with("--") {
+        return Err(usage_error(usage));
+    }
+    Ok(canonical_provider_name(config, raw))
+}
+
+/// Modell-IDs werden wörtlich genommen.
+fn literal_ids(ids: &[&str], usage: &str) -> Result<Vec<String>, OpError> {
+    if ids.iter().any(|id| id.starts_with("--")) {
+        return Err(usage_error(usage));
+    }
+    Ok(ids.iter().map(|id| (*id).to_owned()).collect())
+}
+
+/// Mindestens ein `provider/modell`, alle beim selben Anbieter.
+fn same_provider(
+    config: &ResolvedConfig,
+    targets: &[&str],
+    usage: &str,
+) -> Result<(String, Vec<String>), OpError> {
+    let mut provider: Option<String> = None;
+    let mut models = Vec::with_capacity(targets.len());
+    for raw in targets {
+        if raw.starts_with("--") {
+            return Err(usage_error(usage));
+        }
+        let target = model_ref(config, Some(raw), usage)?;
+        if provider
+            .as_ref()
+            .is_some_and(|provider| *provider != target.provider)
+        {
+            return Err(usage_error(usage));
+        }
+        provider = Some(target.provider);
+        models.push(target.id);
+    }
+    let provider = provider.ok_or_else(|| usage_error(usage))?;
+    Ok((provider, models))
+}
+
+/// Die Flags von `add`/`edit`. `auto` (nur `edit`) nimmt den eigenen Wert
+/// zurück; geprüft wird vor dem Dekodieren.
+fn parse_values(
+    flags: &[&str],
+    editing: bool,
+) -> Result<(model_admin::OwnValues, BTreeSet<ModelField>), OpError> {
+    let mut values = model_admin::OwnValues::default();
+    let mut reset = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut tokens = flags.iter().copied();
+    while let Some(flag) = tokens.next() {
+        let field = match flag {
+            "--name" => ModelField::Name,
+            "--alias" => ModelField::Aliases,
+            "--context" => ModelField::ContextWindow,
+            "--max-output" => ModelField::MaxTokens,
+            "--image" => ModelField::ImageInput,
+            "--tools" => ModelField::ToolCalling,
+            "--reasoning" => ModelField::Reasoning,
+            "--effort" => ModelField::DefaultReasoningEffort,
+            _ => return Err(usage_error(VALUES_USAGE)),
+        };
+        let value = tokens
+            .next()
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| usage_error(VALUES_USAGE))?;
+        let repeated = !seen.insert(field);
+        // Nur `--alias` wiederholt sich, und `--alias auto` steht allein.
+        if repeated && (field != ModelField::Aliases || value == "auto" || reset.contains(&field)) {
+            return Err(usage_error(VALUES_USAGE));
+        }
+        if value == "auto" {
+            if !editing {
+                return Err(usage_error(VALUES_USAGE));
+            }
+            reset.insert(field);
+            continue;
+        }
+        let number = || {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| *number > 0)
+                .ok_or_else(|| usage_error(VALUES_USAGE))
+        };
+        let flag_value = || match value {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err(usage_error(VALUES_USAGE)),
+        };
+        match field {
+            ModelField::Name => values.name = Some(decode_text("--name", value)?),
+            ModelField::Aliases => values
+                .aliases
+                .get_or_insert_with(Vec::new)
+                .push(decode_text("--alias", value)?),
+            ModelField::ContextWindow => values.context_window = Some(number()?),
+            ModelField::MaxTokens => values.max_tokens = Some(number()?),
+            ModelField::ImageInput => values.image_input = Some(flag_value()?),
+            ModelField::ToolCalling => values.tool_calling = Some(flag_value()?),
+            ModelField::Reasoning => values.reasoning = Some(flag_value()?),
+            ModelField::DefaultReasoningEffort => {
+                use std::str::FromStr;
+                values.default_reasoning_effort = Some(
+                    harw_types::ReasoningEffort::from_str(value)
+                        .map_err(|_| usage_error(VALUES_USAGE))?,
+                );
+            }
+        }
+    }
+    Ok((values, reset))
+}
+
+/// Die Übersicht als Text. Unbekanntes fehlt oder heißt „unbekannt“.
+fn manage_overview(view: &model_admin::ModelsView) -> String {
+    let mut lines = Vec::new();
+    for provider in &view.providers {
+        let mut head = vec![provider.name.clone()];
+        if !provider.enabled {
+            head.push("ausgeschaltet".to_owned());
+        }
+        if !provider.logged_in {
+            head.push("nicht angemeldet".to_owned());
+        }
+        head.push(format!(
+            "{} von {} sichtbar",
+            provider.visible, provider.total
+        ));
+        head.push(format!("{} neu", provider.new));
+        lines.push(head.join(", "));
+        for model in &provider.models {
+            let mut line = format!("  {}/{}", model.target.provider, model.target.id);
+            if let Some(name) = &model.name {
+                line.push_str(&format!("  {name}"));
+            }
+            let mut notes = Vec::new();
+            if !model.visible() {
+                notes.push("ausgeblendet");
+            }
+            if model.new {
+                notes.push("neu");
+            }
+            if model.favorite {
+                notes.push("Favorit");
+            }
+            if model.test_model {
+                notes.push("Testmodell");
+            }
+            if !model.stored_uses.is_empty() {
+                notes.push("benutzt");
+            }
+            if !matches!(model.lifecycle, "active" | "unknown") {
+                notes.push(model.lifecycle);
+            }
+            if !notes.is_empty() {
+                line.push_str(&format!("  [{}]", notes.join(", ")));
+            }
+            lines.push(line);
+        }
+    }
+    if view.providers.is_empty() {
+        lines.push("Keine Anbieter konfiguriert.".to_owned());
+    }
+    lines.extend(
+        view.unreadable
+            .iter()
+            .map(|source| format!("Nicht lesbar oder nicht verfügbar: {source}")),
+    );
+    lines.push(
+        "Ändern: /models manage add|edit|remove|show|hide|seen|rule|favorite|move|test-model|preset"
+            .to_owned(),
+    );
+    lines.push(
+        "Ausprobieren (kann Geld kosten): /models manage test <provider>[/<modell>]".to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// Der Rest hinter `/models manage test`; `None` bei jeder anderen Eingabe.
+fn test_request(rest: Option<&str>) -> Option<&str> {
+    let rest = rest?.trim();
+    let (word, target) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (word == "test").then(|| target.trim())
+}
+
+/// `/models manage test <anbieter>[/<modell>]`: genau eine kurze Anfrage.
+/// Speichert nichts.
+async fn handle_model_test(ctx: &OpContext, target: &str) -> Result<OpOutput, OpError> {
+    if target.is_empty() || target.contains(char::is_whitespace) {
+        return Err(usage_error(TEST_USAGE));
+    }
+    let target = match target.split_once('/') {
+        Some((provider, id)) if !provider.is_empty() && !id.is_empty() => {
+            harw_config::ModelRef::new(provider, id)
+        }
+        Some(_) => return Err(usage_error(TEST_USAGE)),
+        None => model_admin::test_target(ctx, target)?.ok_or_else(|| {
+            OpError::InvalidArguments(format!(
+                "Für '{target}' ist kein Testmodell gesetzt; nichts gesendet. {TEST_USAGE}"
+            ))
+        })?,
+    };
+    let result = model_admin::test_model(ctx, &target).await?;
+    let mut data = result.to_json();
+    data["action"] = json!("manage");
+    data["change"] = json!("test");
+    Ok(OpOutput {
+        text: result.to_text(),
+        data: Some(data),
+    })
+}
+
+/// Führt `manage` aus. Ohne `--confirm <prüfsumme>` entsteht nur die Vorschau;
+/// mit ihr wird neu geplant und nur bei gleicher Prüfsumme angewendet.
+fn handle_manage(
     ctx: &OpContext,
     config: &ResolvedConfig,
-    target: Option<&str>,
+    rest: Option<&str>,
 ) -> Result<OpOutput, OpError> {
-    let edit = prepare_list_edit(ctx, config, target, false)?;
-    let mut next = edit.current.clone();
-    next.remove(&edit.model);
-    write_model_list(&edit.path, &next)?;
-    let model_path = edit
-        .profile_dir
-        .join("models")
-        .join(model_filename(&edit.model));
-    let mut file_removed = false;
-    if let Ok(metadata) = std::fs::symlink_metadata(&model_path)
-        && metadata.file_type().is_file()
-        && !metadata.file_type().is_symlink()
-    {
-        std::fs::remove_file(&model_path)
-            .map_err(|error| io_error("Modelldatei löschen", error))?;
-        file_removed = true;
+    let Some(request) = manage_request(config, rest)? else {
+        let view = model_admin::view(ctx, None, true)?;
+        let mut data = view.to_json();
+        data["action"] = json!("manage");
+        data["presets"] = model_admin::presets_view(ctx)?.to_json();
+        return Ok(OpOutput {
+            text: manage_overview(&view),
+            data: Some(data),
+        });
+    };
+    let subcommand = request.line.split(' ').next().unwrap_or_default();
+    let plan = model_admin::plan(ctx, &request.change)?;
+    let Some(confirm) = &request.confirm else {
+        let blocked = !plan.blocked_by.is_empty();
+        let mut text = format!("{}\nPrüfsumme: {}", plan.to_text(), plan.digest);
+        if !blocked {
+            text.push_str(&format!(
+                "\nAnwenden: /models manage {} --confirm {}",
+                request.line, plan.digest
+            ));
+        }
+        return Ok(OpOutput {
+            text,
+            data: Some(json!({
+                "action": "manage",
+                "change": subcommand,
+                "status": if blocked { "blocked" } else { "preview" },
+                "plan": plan.to_json(),
+            })),
+        });
+    };
+    if *confirm != plan.digest {
+        return Err(OpError::Execution(crate::settings::STALE_CHANGE.to_owned()));
     }
+    let applied = model_admin::apply(ctx, &plan)?;
+    let mut data = applied.data.unwrap_or_else(|| json!({}));
+    data["action"] = json!("manage");
+    data["change"] = json!(subcommand);
     Ok(OpOutput {
-        text: format!(
-            "{}/{} entfernt. {EFFECTIVE_NEXT_SESSION}",
-            edit.provider, edit.model
-        ),
-        data: Some(json!({
-            "action": "remove",
-            "provider": edit.provider,
-            "model": edit.model,
-            "persisted": true,
-            "model_file_removed": file_removed,
-            "note": EFFECTIVE_NEXT_SESSION,
-        })),
+        text: format!("{}\n{EFFECTIVE_NEXT_SESSION}", applied.text),
+        data: Some(data),
     })
 }
 
@@ -1876,7 +2417,7 @@ fn handle_remove(
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsArgs, ModelsOperation, resolve_target};
+    use super::{ModelsArgs, ModelsOperation, manage_request, resolve_target, test_request};
     use crate::config_util::{
         RecordedSelectionPersistCall, RecordingSelectionPersistence, SelectionPersistence,
     };
@@ -1940,6 +2481,48 @@ mod tests {
         }
     }
 
+    /// Der Test ist keine Änderung. Der Fernweg liest nur Änderungen und
+    /// lehnt ihn deshalb ab.
+    #[test]
+    fn a_model_test_is_not_a_change() {
+        assert_eq!(test_request(Some("test a/m")), Some("a/m"));
+        assert_eq!(test_request(Some("test")), Some(""));
+        for other in [
+            None,
+            Some(""),
+            Some("test-model a/m"),
+            Some("preset use test"),
+        ] {
+            assert_eq!(test_request(other), None, "{other:?}");
+        }
+        assert!(manage_request(&test_config(), Some("test provider-a/model-a")).is_err());
+    }
+
+    /// Ohne Testdienst wird nichts gesendet, und falsche Ziele fallen vorher.
+    #[tokio::test]
+    async fn a_model_test_needs_a_target_and_a_service() -> TestResult {
+        let fixture = fixture(test_config(), None)?;
+        for tokens in [
+            &["manage", "test"][..],
+            &["manage", "test", "a", "m"],
+            &["manage", "test", "/m"],
+            &["manage", "test", "a/"],
+        ] {
+            assert!(
+                matches!(
+                    run(&fixture, tokens).await,
+                    Err(OpError::InvalidArguments(_))
+                ),
+                "{tokens:?}"
+            );
+        }
+        assert!(matches!(
+            run(&fixture, &["manage", "test", "provider-a/model-a"]).await,
+            Err(OpError::NotAvailable(_))
+        ));
+        Ok(())
+    }
+
     /// Zwei aktivierte Provider (`provider-a`, `openrouter`), ein
     /// deaktivierter (`off`), zwei Katalogmodelle.
     fn test_config() -> ResolvedConfig {
@@ -1986,6 +2569,43 @@ mod tests {
             model("model-b-key-id", "provider-b", &[]),
         );
         config
+    }
+
+    /// [`test_config`], in dem `provider-a` und `openrouter` beide `m` führen;
+    /// die alte Map kennt nur einen davon.
+    fn shared_id_config() -> ResolvedConfig {
+        let mut config = test_config();
+        for name in ["provider-a", "openrouter"] {
+            let entry = model("m", name, &[]);
+            config.model_index.insert(
+                harw_config::ModelRef::new(name, "m"),
+                harw_config::ModelEntry {
+                    effective: entry.clone(),
+                    reported: entry.clone(),
+                    own_fields: std::collections::BTreeSet::new(),
+                    file: None,
+                },
+            );
+            config.models.insert("m".to_owned(), entry);
+        }
+        config
+    }
+
+    #[test]
+    fn resolve_target_lists_both_providers_of_a_shared_id() -> TestResult {
+        let config = shared_id_config();
+        assert!(matches!(
+            resolve_target(&config, "m"),
+            Err(OpError::InvalidArguments(message))
+                if message.contains("Mehrdeutig")
+                    && message.contains("openrouter/m, provider-a/m")
+        ));
+        for name in ["provider-a", "openrouter"] {
+            let resolved =
+                resolve_target(&config, &format!("{name}/m")).map_err(ctx("Paar auflösen"))?;
+            assert_eq!(resolved, (name.to_owned(), "m".to_owned()));
+        }
+        Ok(())
     }
 
     struct Fixture {
@@ -3212,15 +3832,16 @@ mod tests {
 #[cfg(test)]
 mod remote_tests {
     use super::{
-        AuthKind, REMOTE, ResolvedConfig, catalog_view, handle_add, handle_remove, model_filename,
-        plan_models_change, redact_base_url, render_show,
+        AuthKind, MANAGE_HINT, ModelRef, ModelView, REMOTE, ResolvedConfig, catalog_view,
+        decode_text, manage_request, model_admin, plan_models_change, redact_base_url, render_show,
     };
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_operations::context::ServiceMap;
     use harw_operations::operation::{RemoteCap, RemoteEffect, RemoteSlice};
-    use harw_operations::{OpContext, OpError};
+    use harw_operations::{OpContext, OpError, OpOutput};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -3472,6 +4093,15 @@ mod remote_tests {
                 .find_verb(&toks(&["add", "p/m"]))
                 .is_some_and(|v| v.stepup)
         );
+        // `manage` hat bewusst keine Lese-Form.
+        for tokens in [vec!["manage"], vec!["manage", "remove", "p/m"]] {
+            assert!(
+                REMOTE
+                    .find_verb(&toks(&tokens))
+                    .is_some_and(|v| v.stepup && v.slice == RemoteSlice::Global),
+                "{tokens:?}"
+            );
+        }
     }
 
     struct ListFixture {
@@ -3479,6 +4109,14 @@ mod remote_tests {
         config: Arc<ResolvedConfig>,
         profile: std::path::PathBuf,
         _dir: tempfile::TempDir,
+    }
+
+    struct NoUses;
+
+    impl model_admin::ModelUseSource for NoUses {
+        fn uses(&self) -> Result<Vec<harw_config::ExternalUse>, String> {
+            Ok(Vec::new())
+        }
     }
 
     fn list_fixture() -> TestResult<ListFixture> {
@@ -3490,7 +4128,7 @@ mod remote_tests {
         for (name, enabled) in [("p1", true), ("off", false)] {
             let mut entry = provider(json!({
                 "name": name,
-                "api": "x",
+                "api": "openai-chat",
                 "base_url": "https://api.example.test/v1",
                 "models": ["m1"],
                 "enabled": enabled,
@@ -3500,7 +4138,7 @@ mod remote_tests {
             std::fs::write(
                 profile.join("providers").join(format!("{name}.toml")),
                 format!(
-                    "name = \"{name}\"\napi = \"x\"\nbase_url = \"https://api.example.test/v1\"\nenabled = {enabled}\nmodels = [\"m1\"]\n"
+                    "name = \"{name}\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/v1\"\nauth = \"env:HARW_TEST_UNUSED\"\nenabled = {enabled}\nmodels = [\"m1\"]\n"
                 ),
             )
             .map_err(ctx("Provider-Datei"))?;
@@ -3512,6 +4150,7 @@ mod remote_tests {
         let mut services = ServiceMap::new();
         services.insert(Arc::clone(&home));
         services.insert(Arc::clone(&config));
+        services.insert::<model_admin::SharedModelUseSource>(Arc::new(NoUses));
         let ctx = crate::knowledge_test_support::op_context(services)?;
         Ok(ListFixture {
             ctx,
@@ -3534,69 +4173,601 @@ mod remote_tests {
             .collect())
     }
 
-    #[test]
-    fn add_then_remove_roundtrip() -> TestResult {
+    async fn run_models(
+        fx: &ListFixture,
+        tokens: &[&str],
+    ) -> Result<harw_operations::OpOutput, OpError> {
+        let args =
+            <super::ModelsArgs as harw_operations::FromRawArgs>::from_raw_args(&toks(tokens))?;
+        super::models(&fx.ctx, args).await
+    }
+
+    /// Alle Dateien des Profils mit Inhalt, ohne Sperrdateien.
+    fn snapshot(fx: &ListFixture) -> TestResult<BTreeMap<std::path::PathBuf, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        let mut open = vec![fx.profile.clone()];
+        while let Some(directory) = open.pop() {
+            for entry in std::fs::read_dir(&directory).map_err(ctx("Verzeichnis lesen"))? {
+                let path = entry.map_err(ctx("Eintrag"))?.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
+                    let bytes = std::fs::read(&path).map_err(ctx("Datei lesen"))?;
+                    files.insert(path, bytes);
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn write_model(fx: &ListFixture, file: &str, provider: &str, id: &str) -> TestResult {
+        std::fs::create_dir_all(fx.profile.join("models")).map_err(ctx("models dir"))?;
+        std::fs::write(
+            fx.profile.join("models").join(file),
+            format!("id = {id:?}\nprovider = {provider:?}\n"),
+        )
+        .map_err(ctx("Modelldatei"))
+    }
+
+    fn write_list(fx: &ListFixture, provider: &str, list: &str) -> TestResult {
+        let path = fx.profile.join(format!("providers/{provider}.toml"));
+        let text = std::fs::read_to_string(&path).map_err(ctx("lesen"))?;
+        std::fs::write(&path, text.replace("models = [\"m1\"]", list)).map_err(ctx("Liste"))
+    }
+
+    fn preview_digest(output: &harw_operations::OpOutput) -> TestResult<String> {
+        output
+            .data
+            .as_ref()
+            .and_then(|data| data["plan"]["digest"].as_str())
+            .map(str::to_owned)
+            .ok_or(TestError::Missing("plan.digest"))
+    }
+
+    /// `remove` zeigt nur die Vorschau; angewendet wird sie mit ihrer Prüfsumme.
+    async fn remove_confirmed(fx: &ListFixture, target: &str) -> Result<OpOutput, OpError> {
+        let before = snapshot(fx).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        let preview = run_models(fx, &["remove", target]).await?;
+        let after = snapshot(fx).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        assert_eq!(after, before);
+        let digest =
+            preview_digest(&preview).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        run_models(fx, &["manage", "remove", target, "--confirm", &digest]).await
+    }
+
+    #[tokio::test]
+    async fn add_then_remove_roundtrip() -> TestResult {
         let fx = list_fixture()?;
         let path = fx.profile.join("providers/p1.toml");
-        handle_add(&fx.ctx, &fx.config, Some("p1/m2")).map_err(ctx("add"))?;
+        run_models(&fx, &["add", "p1/m2"])
+            .await
+            .map_err(ctx("add"))?;
         assert_eq!(file_models(&path)?, ["m1", "m2"]);
+        let model_file = fx
+            .profile
+            .join("models")
+            .join(harw_config::model_file_name(&ModelRef::new("p1", "m2")));
+        assert!(model_file.exists());
         // Fremdschlüssel bleiben erhalten.
         let text = std::fs::read_to_string(&path).map_err(ctx("lesen"))?;
-        assert!(text.contains("api = \"x\""), "{text}");
+        assert!(text.contains("api = \"openai-chat\""), "{text}");
         assert!(text.contains("name = \"p1\""), "{text}");
         // Doppeltes Hinzufügen erzeugt kein Duplikat.
-        handle_add(&fx.ctx, &fx.config, Some("p1/m2")).map_err(ctx("add 2"))?;
+        run_models(&fx, &["add", "p1/m2"])
+            .await
+            .map_err(ctx("add 2"))?;
         assert_eq!(file_models(&path)?, ["m1", "m2"]);
 
-        std::fs::create_dir_all(fx.profile.join("models")).map_err(ctx("models dir"))?;
-        let model_file = fx.profile.join("models").join(model_filename("m2"));
-        std::fs::write(&model_file, "id = \"m2\"\n").map_err(ctx("Modelldatei"))?;
-        handle_remove(&fx.ctx, &fx.config, Some("p1/m2")).map_err(ctx("remove"))?;
+        remove_confirmed(&fx, "p1/m2")
+            .await
+            .map_err(ctx("remove"))?;
         assert_eq!(file_models(&path)?, ["m1"]);
         assert!(!model_file.exists());
         let text = std::fs::read_to_string(&path).map_err(ctx("lesen"))?;
-        assert!(text.contains("api = \"x\""), "{text}");
+        assert!(text.contains("api = \"openai-chat\""), "{text}");
         Ok(())
     }
 
-    #[test]
-    fn add_rejects_disabled_provider() -> TestResult {
+    #[tokio::test]
+    async fn add_rejects_disabled_provider() -> TestResult {
         let fx = list_fixture()?;
-        let error = handle_add(&fx.ctx, &fx.config, Some("off/m9"));
+        let error = run_models(&fx, &["add", "off/m9"]).await;
         assert!(matches!(error, Err(OpError::InvalidArguments(_))));
         assert_eq!(file_models(&fx.profile.join("providers/off.toml"))?, ["m1"]);
         Ok(())
     }
 
-    #[test]
-    fn add_rejects_unknown_model_and_bad_target() -> TestResult {
+    #[tokio::test]
+    async fn add_rejects_unknown_model_and_bad_target() -> TestResult {
         let fx = list_fixture()?;
-        for target in ["p1/unknown", "p1", "p1/", "/m1", "nope/m1"] {
+        for target in ["p1", "p1/", "/m1", "nope/m1"] {
             assert!(
                 matches!(
-                    handle_add(&fx.ctx, &fx.config, Some(target)),
+                    run_models(&fx, &["add", target]).await,
                     Err(OpError::InvalidArguments(_))
                 ),
                 "{target}"
             );
         }
-        assert_eq!(file_models(&fx.profile.join("providers/p1.toml"))?, ["m1"]);
+        let path = fx.profile.join("providers/p1.toml");
+        assert_eq!(file_models(&path)?, ["m1"]);
+        // Eine dem Katalog unbekannte ID bekommt eine neue Modelldatei.
+        run_models(&fx, &["add", "p1/unknown"])
+            .await
+            .map_err(ctx("add unknown"))?;
+        assert_eq!(file_models(&path)?, ["m1", "unknown"]);
         Ok(())
     }
 
     #[cfg(unix)]
-    #[test]
-    fn remove_keeps_symlinked_model_file() -> TestResult {
+    #[tokio::test]
+    async fn remove_keeps_symlinked_model_file() -> TestResult {
         let fx = list_fixture()?;
+        write_list(&fx, "p1", "models = [\"m1\", \"m2\"]")?;
         std::fs::create_dir_all(fx.profile.join("models")).map_err(ctx("models dir"))?;
         let real = fx.profile.join("real-model.toml");
-        std::fs::write(&real, "id = \"m1\"\n").map_err(ctx("real"))?;
-        let link = fx.profile.join("models").join(model_filename("m1"));
+        std::fs::write(&real, "id = \"m1\"\nprovider = \"p1\"\n").map_err(ctx("real"))?;
+        let link = fx.profile.join("models").join("m1.toml");
         std::os::unix::fs::symlink(&real, &link).map_err(ctx("symlink"))?;
-        handle_remove(&fx.ctx, &fx.config, Some("p1/m1")).map_err(ctx("remove"))?;
+        remove_confirmed(&fx, "p1/m1")
+            .await
+            .map_err(ctx("remove"))?;
         assert!(link.symlink_metadata().is_ok());
         assert!(real.exists());
-        assert!(file_models(&fx.profile.join("providers/p1.toml"))?.is_empty());
+        let path = fx.profile.join("providers/p1.toml");
+        assert_eq!(file_models(&path)?, ["m2"]);
+        // Der letzte Eintrag bleibt: eine leere Liste erlaubte alles.
+        let before = std::fs::read(&path).map_err(ctx("lesen"))?;
+        assert!(remove_confirmed(&fx, "p1/m2").await.is_err());
+        assert_eq!(std::fs::read(&path).map_err(ctx("lesen"))?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_used_model_is_not_removed() -> TestResult {
+        let fx = list_fixture()?;
+        write_list(&fx, "p1", "models = [\"m1\", \"m2\"]")?;
+        write_model(&fx, "m1.toml", "p1", "m1")?;
+        std::fs::write(
+            fx.profile.join("config.toml"),
+            "default_provider = \"p1\"\ndefault_model = \"m1\"\n",
+        )
+        .map_err(ctx("Profil"))?;
+        let before = snapshot(&fx)?;
+        let short = run_models(&fx, &["remove", "p1/m1"])
+            .await
+            .map_err(ctx("Kurzform"))?;
+        assert!(plan_models_change(&fx.ctx, &toks(&["remove", "p1/m1"])).is_err());
+        let preview = run_models(&fx, &["manage", "remove", "p1/m1"])
+            .await
+            .map_err(ctx("Vorschau"))?;
+        assert_eq!(short.text, preview.text);
+        assert!(preview.text.contains("Wird benutzt"), "{}", preview.text);
+        assert!(!preview.text.contains("Anwenden:"), "{}", preview.text);
+        let digest = preview_digest(&preview)?;
+        assert!(matches!(
+            run_models(&fx, &["manage", "remove", "p1/m1", "--confirm", &digest]).await,
+            Err(OpError::Execution(message)) if message.contains("Wird benutzt")
+        ));
+        assert_eq!(snapshot(&fx)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remove_touches_only_the_named_provider_of_a_shared_id() -> TestResult {
+        let fx = list_fixture()?;
+        std::fs::write(
+            fx.profile.join("providers/p2.toml"),
+            "name = \"p2\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/p2\"\nauth = \"env:HARW_TEST_UNUSED\"\nmodels = [\"m\", \"n\"]\n",
+        )
+        .map_err(ctx("p2"))?;
+        write_list(&fx, "p1", "models = [\"m\", \"n\"]")?;
+        write_model(&fx, "p1-m.toml", "p1", "m")?;
+        write_model(&fx, "p2-m.toml", "p2", "m")?;
+        let other = fx.profile.join("providers/p2.toml");
+        let other_before = std::fs::read(&other).map_err(ctx("p2"))?;
+        let other_model = fx.profile.join("models/p2-m.toml");
+        let model_before = std::fs::read(&other_model).map_err(ctx("p2-m"))?;
+
+        remove_confirmed(&fx, "p1/m").await.map_err(ctx("remove"))?;
+        assert_eq!(file_models(&fx.profile.join("providers/p1.toml"))?, ["n"]);
+        assert!(!fx.profile.join("models/p1-m.toml").exists());
+        assert_eq!(std::fs::read(&other).map_err(ctx("p2"))?, other_before);
+        assert_eq!(
+            std::fs::read(&other_model).map_err(ctx("p2-m"))?,
+            model_before
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manage_preview_writes_nothing_and_applies_only_the_confirmed_state() -> TestResult {
+        let fx = list_fixture()?;
+        write_model(&fx, "m1.toml", "p1", "m1")?;
+        let before = snapshot(&fx)?;
+        for tokens in [
+            vec!["manage", "add", "p1/m2", "--name", "Neu%20Zwei"],
+            vec!["manage", "favorite", "p1/m1"],
+            vec!["manage", "hide", "p1/m1"],
+        ] {
+            let preview = run_models(&fx, &tokens).await.map_err(ctx("Vorschau"))?;
+            let digest = preview_digest(&preview)?;
+            assert!(
+                preview.text.contains(&format!("--confirm {digest}")),
+                "{}",
+                preview.text
+            );
+            assert_eq!(snapshot(&fx)?, before, "{tokens:?}");
+        }
+        assert!(matches!(
+            run_models(&fx, &["manage", "favorite", "p1/m1", "--confirm", "falsch"]).await,
+            Err(OpError::Execution(message)) if message == crate::settings::STALE_CHANGE
+        ));
+        assert_eq!(snapshot(&fx)?, before);
+
+        let preview = run_models(&fx, &["manage", "favorite", "p1/m1"])
+            .await
+            .map_err(ctx("Vorschau"))?;
+        let digest = preview_digest(&preview)?;
+        let applied = run_models(&fx, &["manage", "favorite", "p1/m1", "--confirm", &digest])
+            .await
+            .map_err(ctx("Anwenden"))?;
+        let data = applied.data.ok_or(TestError::Missing("data"))?;
+        assert_eq!(data["action"], "manage");
+        assert_eq!(data["change"], "favorite");
+        assert_ne!(snapshot(&fx)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manage_refuses_a_file_changed_after_the_preview() -> TestResult {
+        let fx = list_fixture()?;
+        let preview = run_models(&fx, &["manage", "add", "p1/m2"])
+            .await
+            .map_err(ctx("Vorschau"))?;
+        let digest = preview_digest(&preview)?;
+        write_list(&fx, "p1", "models = [\"m1\", \"m3\"]")?;
+        let changed = snapshot(&fx)?;
+        assert!(matches!(
+            run_models(&fx, &["manage", "add", "p1/m2", "--confirm", &digest]).await,
+            Err(OpError::Execution(message)) if message == crate::settings::STALE_CHANGE
+        ));
+        assert_eq!(snapshot(&fx)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_text_is_strict() -> TestResult {
+        assert_eq!(decode_text("f", "%C3%A4").map_err(ctx("Umlaut"))?, "ä");
+        assert_eq!(decode_text("f", "%c3%a4").map_err(ctx("klein"))?, "ä");
+        assert_eq!(
+            decode_text("f", "a%20b+c").map_err(ctx("Leerzeichen"))?,
+            "a b+c"
+        );
+        for bad in ["%", "%2", "%GG", "%+1", "%ä", "%FF", "%0A", "%20", ""] {
+            assert!(
+                matches!(decode_text("f", bad), Err(OpError::InvalidArguments(_))),
+                "{bad:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manage_line_is_read_back_unchanged() -> TestResult {
+        use model_admin::{ModelChange, OwnValues, VisibilityRule};
+        let config = ResolvedConfig::default();
+        let target = ModelRef::new("p", "org/modell-ü%20");
+        let other = ModelRef::new("q", "org/modell-ü%20");
+        let ids = vec!["m1".to_owned(), "größe%".to_owned()];
+        let provider = "p".to_owned();
+        let values = OwnValues {
+            name: Some("auto".to_owned()),
+            aliases: Some(vec![
+                "--confirm".to_owned(),
+                " 100 % Ärger + mehr ".to_owned(),
+            ]),
+            context_window: Some(8),
+            max_tokens: Some(4),
+            image_input: Some(true),
+            tool_calling: Some(false),
+            reasoning: Some(true),
+            default_reasoning_effort: Some(harw_types::ReasoningEffort::Xhigh),
+        };
+        let changes = [
+            ModelChange::Add {
+                target: target.clone(),
+                values: values.clone(),
+            },
+            ModelChange::Add {
+                target: target.clone(),
+                values: OwnValues::default(),
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values,
+                reset: std::collections::BTreeSet::new(),
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values: OwnValues::default(),
+                reset: [
+                    harw_config::ModelField::Name,
+                    harw_config::ModelField::Aliases,
+                    harw_config::ModelField::DefaultReasoningEffort,
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ModelChange::Remove {
+                target: target.clone(),
+                replacement: None,
+            },
+            ModelChange::Remove {
+                target: target.clone(),
+                replacement: Some(other.clone()),
+            },
+            ModelChange::Show {
+                provider: provider.clone(),
+                models: ids.clone(),
+            },
+            ModelChange::Hide {
+                provider: provider.clone(),
+                models: ids.clone(),
+                replacement: None,
+            },
+            ModelChange::Hide {
+                provider: provider.clone(),
+                models: ids.clone(),
+                replacement: Some(other),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: Vec::new(),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: ids.clone(),
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::All,
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Only(ids.clone()),
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Except(ids),
+            },
+            ModelChange::Favorite {
+                target: target.clone(),
+                on: true,
+            },
+            ModelChange::Favorite {
+                target: target.clone(),
+                on: false,
+            },
+            ModelChange::Move {
+                target: target.clone(),
+                position: 0,
+            },
+            ModelChange::SetTestModel { target },
+            ModelChange::SavePreset {
+                name: "Büro 50% günstig".to_owned(),
+                label: None,
+            },
+            ModelChange::SavePreset {
+                name: "-n".to_owned(),
+                label: Some("--label".to_owned()),
+            },
+            ModelChange::UsePreset {
+                name: "zu Hause".to_owned(),
+            },
+            ModelChange::UsePreset {
+                name: "pick".to_owned(),
+            },
+            ModelChange::DeletePreset {
+                name: "%41".to_owned(),
+            },
+        ];
+        for change in changes {
+            let line = model_admin::manage_line(&change).ok_or(TestError::Missing("Zeile"))?;
+            let request = manage_request(&config, Some(&line))
+                .map_err(ctx("lesen"))?
+                .ok_or(TestError::Missing("Änderung"))?;
+            assert_eq!(request.change, change, "{line}");
+            assert_eq!(request.line, line);
+            assert!(request.confirm.is_none(), "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manage_line_refuses_what_the_grammar_cannot_say() {
+        use model_admin::{ModelChange, OwnValues, VisibilityRule};
+        let target = ModelRef::new("p", "m");
+        let provider = "p".to_owned();
+        let changes = [
+            ModelChange::SavePreset {
+                name: "n".to_owned(),
+                label: Some(String::new()),
+            },
+            ModelChange::UsePreset {
+                name: "a\nb".to_owned(),
+            },
+            // Die Eingabezeile des Terminals nähme die Anführungszeichen weg.
+            ModelChange::SetTestModel {
+                target: ModelRef::new("p", "a\"b\""),
+            },
+            ModelChange::SetTestModel {
+                target: ModelRef::new("p", "zwei teile"),
+            },
+            ModelChange::SetTestModel {
+                target: ModelRef::new("a/b", "m"),
+            },
+            ModelChange::Show {
+                provider: provider.clone(),
+                models: Vec::new(),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: vec!["--confirm".to_owned()],
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Only(Vec::new()),
+            },
+            ModelChange::SetRule {
+                provider,
+                rule: VisibilityRule::Except(Vec::new()),
+            },
+            ModelChange::Add {
+                target: target.clone(),
+                values: OwnValues {
+                    aliases: Some(Vec::new()),
+                    ..OwnValues::default()
+                },
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values: OwnValues {
+                    name: Some("n".to_owned()),
+                    ..OwnValues::default()
+                },
+                reset: [harw_config::ModelField::Name].into_iter().collect(),
+            },
+            ModelChange::Move {
+                target,
+                position: usize::MAX,
+            },
+        ];
+        for change in changes {
+            assert_eq!(model_admin::manage_line(&change), None, "{change:?}");
+        }
+    }
+
+    #[test]
+    fn manage_grammar_rejects_malformed_requests() -> TestResult {
+        let config = ResolvedConfig::default();
+        for line in [
+            "bogus",
+            "hide p/a q/b",
+            "rule p all x",
+            "rule p only",
+            "move p/m 0",
+            "add p/m --name a --name b",
+            "add p/m --context 0",
+            "add p/m --image auto",
+            "add p/m --name",
+            "edit p/m --alias a --alias auto",
+            "edit p/m --alias auto --alias a",
+            "favorite p/m maybe",
+            "favorite p/m --confirm --confirm",
+            "remove p/m extra",
+            "--confirm x",
+            "favorite p/m --confirm",
+        ] {
+            assert!(
+                matches!(
+                    manage_request(&config, Some(line)),
+                    Err(OpError::InvalidArguments(_))
+                ),
+                "{line}"
+            );
+        }
+        let literal = manage_request(&config, Some("edit p/m --name %61uto --context auto"))
+            .map_err(ctx("edit"))?
+            .ok_or(TestError::Missing("Änderung"))?;
+        assert!(matches!(
+            literal.change,
+            model_admin::ModelChange::Edit { values, reset, .. }
+                if values.name.as_deref() == Some("auto") && reset.len() == 1
+        ));
+        let moved = manage_request(&config, Some("move p/m 1"))
+            .map_err(ctx("move"))?
+            .ok_or(TestError::Missing("Änderung"))?;
+        assert!(matches!(
+            moved.change,
+            model_admin::ModelChange::Move { position: 0, .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_models_change_refuses_bare_and_confirmed_manage() -> TestResult {
+        let fx = list_fixture()?;
+        assert!(plan_models_change(&fx.ctx, &toks(&["manage"])).is_err());
+        assert!(
+            plan_models_change(
+                &fx.ctx,
+                &toks(&["manage", "favorite", "p1/m1", "--confirm", "x"])
+            )
+            .is_err()
+        );
+        let planned = plan_models_change(&fx.ctx, &toks(&["manage", "favorite", "p1/m1"]))
+            .map_err(ctx("manage"))?;
+        assert_eq!(planned.action, "manage");
+        assert!(
+            planned
+                .canonical
+                .starts_with("models.manage favorite p1/m1\n"),
+            "{}",
+            planned.canonical
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn show_names_manage_but_the_image_view_does_not() -> TestResult {
+        let fx = list_fixture()?;
+        for tokens in [vec![], vec!["show"], vec!["list"]] {
+            let shown = run_models(&fx, &tokens).await.map_err(ctx("show"))?;
+            assert!(shown.text.ends_with(MANAGE_HINT), "{}", shown.text);
+        }
+        let image = run_models(&fx, &["image", "show"])
+            .await
+            .map_err(ctx("image show"))?;
+        assert!(!image.text.contains(MANAGE_HINT), "{}", image.text);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_view_keeps_both_providers_of_a_shared_id() -> TestResult {
+        let mut config = ResolvedConfig::default();
+        for provider_name in ["A", "B"] {
+            let entry = model("m", provider_name)?;
+            config.model_index.insert(
+                ModelRef::new(provider_name, "m"),
+                harw_config::ModelEntry {
+                    effective: entry.clone(),
+                    reported: entry,
+                    own_fields: std::collections::BTreeSet::new(),
+                    file: None,
+                },
+            );
+        }
+        config.models.insert("m".to_owned(), model("m", "B")?);
+        let view = catalog_view(&config, None, None, now());
+        let rows: Vec<(&str, &str)> = view
+            .models
+            .iter()
+            .map(|model| (model.provider.as_str(), model.key.as_str()))
+            .collect();
+        assert_eq!(rows, [("A", "A/m"), ("B", "m")]);
+
+        let bare = ModelView {
+            hidden: None,
+            new: None,
+            favorite: None,
+            used_by: None,
+            ..view.models[0].clone()
+        };
+        let json = serde_json::to_value(&bare).map_err(ctx("serialisieren"))?;
+        for field in ["hidden", "new", "favorite", "used_by"] {
+            assert!(json.get(field).is_none(), "{field}");
+        }
         Ok(())
     }
 
@@ -3859,10 +5030,21 @@ allow_insecure_lan = true
         let fx = list_fixture()?;
         let add = plan_models_change(&fx.ctx, &toks(&["add", "p1/m2"])).map_err(ctx("add"))?;
         assert_eq!(add.action, "add");
-        assert_eq!(add.canonical, "models.add p1/m2: absent -> present");
+        assert_eq!(
+            add.canonical.lines().next(),
+            Some("models.add p1/m2: absent -> present")
+        );
+        let digest = add.digest.ok_or(TestError::Missing("digest"))?;
+        assert!(add.canonical.contains(&digest), "{}", add.canonical);
+        // Die injizierte Liste hat nur m1; das Entfernen braucht auf der Platte
+        // einen zweiten Eintrag.
+        write_list(&fx, "p1", "models = [\"m1\", \"m2\"]")?;
         let remove =
             plan_models_change(&fx.ctx, &toks(&["remove", "p1/m1"])).map_err(ctx("remove"))?;
-        assert_eq!(remove.canonical, "models.remove p1/m1: present -> absent");
+        assert_eq!(
+            remove.canonical.lines().next(),
+            Some("models.remove p1/m1: present -> absent")
+        );
         let set =
             plan_models_change(&fx.ctx, &toks(&["set", "uia", "p1/m1"])).map_err(ctx("set"))?;
         assert_eq!(set.action, "set");
@@ -3873,7 +5055,10 @@ allow_insecure_lan = true
         );
         assert!(set.canonical.ends_with(" -> p1/m1"), "{}", set.canonical);
         // Planen schreibt nichts.
-        assert_eq!(file_models(&fx.profile.join("providers/p1.toml"))?, ["m1"]);
+        assert_eq!(
+            file_models(&fx.profile.join("providers/p1.toml"))?,
+            ["m1", "m2"]
+        );
         // Lesende Formen sind keine Änderung.
         assert!(plan_models_change(&fx.ctx, &toks(&["show"])).is_err());
         Ok(())

@@ -103,7 +103,7 @@ pub(crate) struct RawExtensions {
 ///
 /// let harwness = Harwness::builder()
 ///     .cwd("/srv/project")
-///     .model("claude-sonnet-4-5")
+///     .model("claude-sonnet-5-6")
 ///     .approval_policy(ApprovalPolicy::Delegated)
 ///     .build()?;
 /// let mut session = harwness.session()?;

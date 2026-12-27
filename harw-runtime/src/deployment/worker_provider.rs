@@ -398,14 +398,8 @@ fn configured_export(
     {
         return None;
     }
-    let mut matches = config.models.iter().filter(|(alias, entry)| {
-        entry.provider == provider_id
-            && (alias.as_str() == selected
-                || entry.id == selected
-                || entry.aliases.iter().any(|a| a == selected))
-    });
-    let (_, model) = matches.next()?;
-    if matches.next().is_some() || model.reasoning {
+    let model = crate::assembly::sole_model_of(config, provider_id, selected)?;
+    if model.reasoning {
         return None;
     }
     let output_cap = u32::try_from(model.max_tokens.unwrap_or(4096).min(4096)).ok()?;
@@ -485,6 +479,103 @@ mod tests {
             history,
             Vec::new(),
         )
+    }
+
+    fn child_record(provider: &str, model: &str) -> harw_core::ChildRecord {
+        let now = jiff::Timestamp::now();
+        harw_core::ChildRecord {
+            child: harw_types::SessionId::new(),
+            parent: harw_types::SessionId::new(),
+            handoff_call_id: harw_types::ToolCallId::from_str("call"),
+            role: "executor".to_owned(),
+            parent_role: None,
+            depth: 1,
+            admitted_at: now,
+            lease_expires_at: now,
+            budget: harw_core::AgentBudget::default(),
+            allow_pause: false,
+            depth_ceiling: 3,
+            trace: None,
+            status: harw_core::child_controller::ChildStatus::Running,
+            task_complexity: None,
+            model: Some(model.to_owned()),
+            provider: Some(provider.to_owned()),
+            consumed: harw_core::child_controller::ChildUsage::default(),
+            charged_to_parent: harw_core::child_controller::ChildUsage::default(),
+            live: harw_core::child_controller::ChildLiveStats {
+                usage: TokenUsage::default(),
+                tool_calls: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn an_exported_worker_uses_the_model_of_its_own_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        // Both providers offer `m`, but only one entry survives in `models`.
+        let export = |survivor: &str,
+                      reasoning: bool,
+                      provider: &str,
+                      model: &str|
+         -> Result<_, Box<dyn std::error::Error>> {
+            let mut config = harw_config::ResolvedConfig::default();
+            config.env_layer.insert(
+                "HARW_TEST_WORKER_PAIR_TOKEN".to_owned(),
+                "fixture".to_owned(),
+            );
+            for (name, max_tokens) in [("a", 1000), ("b", 2000)] {
+                config.providers.insert(
+                    name.to_owned(),
+                    toml::from_str(&format!(
+                        "name = \"{name}\"\napi = \"openai-chat\"\n\
+                         base_url = \"https://{name}.example/v1\"\n\
+                         auth = \"env:HARW_TEST_WORKER_PAIR_TOKEN\"\n"
+                    ))?,
+                );
+                let entry: harw_config::ModelToml = toml::from_str(&format!(
+                    "id = \"m\"\nprovider = \"{name}\"\nmax_tokens = {max_tokens}\n\
+                     reasoning = {}\n",
+                    reasoning && name == "b"
+                ))?;
+                if name == survivor {
+                    config.models.insert("m".to_owned(), entry.clone());
+                }
+                config.model_index.insert(
+                    harw_config::ModelRef::new(name, "m"),
+                    harw_config::ModelEntry {
+                        effective: entry.clone(),
+                        reported: entry,
+                        own_fields: std::collections::BTreeSet::new(),
+                        file: None,
+                    },
+                );
+            }
+            Ok(configured_export(
+                &std::sync::Arc::new(config),
+                home.path(),
+                None,
+                &child_record(provider, model),
+                std::sync::Arc::new(|| true),
+            )
+            .map(|route| {
+                (
+                    route.provider_id.map(|id| id.as_str().to_owned()),
+                    route.model_id.map(|id| id.as_str().to_owned()),
+                    route.output_cap,
+                )
+            }))
+        };
+        let route = |provider: &str, cap| Some((Some(provider.to_owned()), Some("m".into()), cap));
+        for survivor in ["a", "b"] {
+            assert_eq!(export(survivor, false, "a", "m")?, route("a", 1000));
+            assert_eq!(export(survivor, false, "b", "m")?, route("b", 2000));
+            assert_eq!(export(survivor, false, "c", "m")?, None);
+            assert_eq!(export(survivor, false, "a", "unknown")?, None);
+            assert_eq!(export(survivor, true, "a", "m")?, route("a", 1000));
+            assert_eq!(export(survivor, true, "b", "m")?, None);
+        }
+        Ok(())
     }
 
     #[test]

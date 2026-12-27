@@ -57,6 +57,12 @@ const TUI_MODELS_SHORTCUTS: &[HintEntry] = &[
         "commands.subcommand.models.uia",
         "Open the UIA model picker (not the UIA profile)",
     ),
+    HintEntry::new(
+        "manage",
+        "",
+        "commands.subcommand.models.manage",
+        "Manage models, presets and which ones are shown",
+    ),
 ];
 
 /// Owned metadata is translated by identity; syntax and supplied metadata are payload.
@@ -109,7 +115,7 @@ fn usage_for(name: &str) -> Option<&'static str> {
     }
     if name == "models" {
         return Some(
-            "/models [settings|session|uia|show|image [show|reset|target]|set <role> <target> [effort]|reset <role>|pick <role>|worker [<role|all> <uia|target>]]",
+            "/models [settings|session|uia|manage|show|image [show|reset|target]|set <role> <target> [effort]|reset <role>|pick <role>|worker [<role|all> <uia|target>]]",
         );
     }
     command_meta::help_for(name)
@@ -403,6 +409,29 @@ mod tests {
     }
 
     #[test]
+    fn models_manage_shortcut_is_listed_in_help_and_completion() {
+        use crate::i18n::with_language;
+        use harw_config::UiLanguage;
+        let manage = |language| {
+            with_language(language, || {
+                subcommand_hints("models")
+                    .into_iter()
+                    .find(|hint| hint.name == "manage")
+                    .map(|hint| (hint.args, hint.summary))
+            })
+        };
+        assert_eq!(
+            manage(UiLanguage::English),
+            Some(("", "Manage models, presets and which ones are shown"))
+        );
+        assert_eq!(
+            manage(UiLanguage::German),
+            Some(("", "Modelle, Zusammenstellungen und Sichtbarkeit verwalten"))
+        );
+        assert!(usage_for("models").is_some_and(|usage| usage.contains("|manage|")));
+    }
+
+    #[test]
     fn subcommand_hints_follow_the_op_grammar() {
         let names =
             |cmd: &str| -> Vec<&str> { subcommand_hints(cmd).iter().map(|h| h.name).collect() };
@@ -411,7 +440,7 @@ mod tests {
         assert_eq!(
             names("models"),
             [
-                "show", "set", "reset", "pick", "worker", "settings", "session", "uia"
+                "show", "set", "reset", "pick", "worker", "settings", "session", "uia", "manage",
             ]
         );
         assert_eq!(names("sandbox-lease"), ["status", "revoke"]);

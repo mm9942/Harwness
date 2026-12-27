@@ -267,6 +267,9 @@ pub mod memory;
 pub mod memory_job;
 pub mod mode;
 pub mod model;
+// Modelle und Zusammenstellungen planen und ändern. Bewusst keine Operation und
+// nicht Teil von `register_all`: das Sprachmodell darf nichts davon aufrufen.
+pub mod model_admin;
 pub mod models;
 // Runde 5, Teil G: `/models worker` — Modellwahl je UIA-Worker-Rolle.
 pub(crate) mod models_workers;
@@ -311,6 +314,13 @@ pub mod work_result;
 pub mod proactive;
 pub mod work_driver;
 pub mod workbench;
+
+// `plan`, `apply` und `view` bleiben unter `model_admin::`, damit ihre Namen
+// hier nicht mehrdeutig sind.
+pub use model_admin::{
+    Blocked, ChangePlan, ExactModelTest, ModelChange, ModelTestBackend, ModelUseSource, OwnValues,
+    ProviderUses, ScanCoverage, SharedModelTestBackend, SharedModelUseSource, VisibilityRule,
+};
 
 use std::sync::Arc;
 

@@ -1047,7 +1047,16 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
             // PL-97 D3: jede `harw dod`-Aktion liefert eine JSON-Form.
             | Command::Dod { .. }
             // PL-97 B2: `harw tool list|describe` ebenso.
-            | Command::Tool { .. },
+            | Command::Tool { .. }
+            | Command::Model {
+                action: None
+                    | Some(
+                        ModelsAction::List { .. }
+                        | ModelsAction::Add { target: Some(_), .. }
+                        | ModelsAction::Remove { .. }
+                        | ModelsAction::Admin(_),
+                    ),
+            },
         ) => Ok(()),
         other => printer.require_text(&command_label(other)),
     }

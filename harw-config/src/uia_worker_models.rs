@@ -19,7 +19,9 @@
 //!
 //! Ohne Eintrag gilt der alte `uia_worker_model`-Pin als feste Wahl — jetzt
 //! mit dem Provider, dem das Modell im Katalog gehört (nicht mehr der
-//! UIA-Provider) —, sonst „wie UIA“. Eine feste Wahl bleibt nur, solange ihr
+//! UIA-Provider) —, sonst „wie UIA“. Bieten mehrere Provider die Kennung an,
+//! gilt der UIA-Provider, dann `default_provider`; bietet sie keiner von
+//! beiden an, wird nicht geraten. Eine feste Wahl bleibt nur, solange ihr
 //! Provider angemeldet ist ([`provider_is_logged_in`]); sonst fällt die Rolle
 //! mit einem Hinweis auf „wie UIA“ zurück. Der UIA-Wechsel selbst scheitert
 //! dadurch nie an einer Worker-Bindung.
@@ -27,7 +29,12 @@
 //! # Nebenläufigkeit
 //! Reine Funktionen über [`crate::ResolvedConfig`].
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+use crate::model_toml::ModelToml;
+use crate::provider_toml::ProviderToml;
 
 /// Die Rollen der `uia-worker`-Familie (Organisationsrolle `uia-worker`),
 /// in Anzeige-Reihenfolge.
@@ -206,14 +213,30 @@ pub struct ResolvedUiaWorkerModel {
     pub notice: Option<String>,
 }
 
-/// Kanonischer Name des Providers `name` (Schlüssel oder `name`), falls
-/// konfiguriert.
-fn canonical_provider<'a>(config: &'a crate::ResolvedConfig, name: &str) -> Option<&'a str> {
+/// Der konfigurierte Provider `name` (Schlüssel oder `name`).
+pub(crate) fn find_provider<'a>(
+    config: &'a crate::ResolvedConfig,
+    name: &str,
+) -> Option<&'a ProviderToml> {
     config
         .providers
         .iter()
         .find(|(key, provider)| key.as_str() == name || provider.name == name)
-        .map(|(_, provider)| provider.name.as_str())
+        .map(|(_, provider)| provider)
+}
+
+/// Kanonischer Name des Providers `name` (Schlüssel oder `name`), falls
+/// konfiguriert.
+pub(crate) fn canonical_provider<'a>(
+    config: &'a crate::ResolvedConfig,
+    name: &str,
+) -> Option<&'a str> {
+    find_provider(config, name).map(|provider| provider.name.as_str())
+}
+
+/// Wie [`canonical_provider`]; ein unbekannter Name bleibt, wie er ist.
+pub(crate) fn canonical_name(config: &crate::ResolvedConfig, name: &str) -> String {
+    canonical_provider(config, name).unwrap_or(name).to_owned()
 }
 
 /// `true`, wenn der Provider `name` konfiguriert, aktiviert und angemeldet
@@ -222,36 +245,119 @@ fn canonical_provider<'a>(config: &'a crate::ResolvedConfig, name: &str) -> Opti
 /// ein lokaler Endpunkt).
 #[must_use]
 pub fn provider_is_logged_in(config: &crate::ResolvedConfig, name: &str) -> bool {
+    find_provider(config, name).is_some_and(|provider| {
+        provider.enabled
+            && (provider.auth.is_some()
+                || provider.has_plaintext_secret()
+                || provider
+                    .auth_header
+                    .as_deref()
+                    .is_some_and(|header| header.eq_ignore_ascii_case("none")))
+    })
+}
+
+/// Alle Katalogeinträge mit genau der Kennung `model`, über alle Provider.
+///
+/// Die alte Map ist nach Kennung geschlüsselt und kennt bei gleicher Kennung
+/// nur einen Provider; der Index kennt alle. Aufrufer übergeben auch
+/// Schlüssel der alten Map, deshalb zählt sie mit. Ein Eintrag kann doppelt
+/// vorkommen.
+pub(crate) fn exact_catalog_entries<'a>(
+    config: &'a crate::ResolvedConfig,
+    model: &str,
+) -> Vec<&'a ModelToml> {
     config
-        .providers
-        .iter()
-        .find(|(key, provider)| key.as_str() == name || provider.name == name)
-        .is_some_and(|(_, provider)| {
-            provider.enabled
-                && (provider.auth.is_some()
-                    || provider.has_plaintext_secret()
-                    || provider
-                        .auth_header
-                        .as_deref()
-                        .is_some_and(|header| header.eq_ignore_ascii_case("none")))
-        })
+        .model_index
+        .values()
+        .map(|entry| &entry.effective)
+        .filter(|entry| entry.id == model)
+        .chain(config.models.get(model))
+        .chain(config.models.values().filter(|entry| entry.id == model))
+        .collect()
+}
+
+/// Modelle des Providers `name`, gleich ob ihre Modelldatei seinen Schlüssel
+/// oder seinen Namen nennt.
+pub(crate) fn models_at<'a>(config: &'a crate::ResolvedConfig, name: &str) -> Vec<&'a ModelToml> {
+    let canonical = canonical_name(config, name);
+    let mut names = BTreeSet::from([name, canonical.as_str()]);
+    names.extend(
+        config
+            .providers
+            .iter()
+            .filter(|(_, provider)| provider.name == canonical)
+            .map(|(key, _)| key.as_str()),
+    );
+    names
+        .into_iter()
+        .flat_map(|name| config.models_of(name))
+        .collect()
+}
+
+/// Alle Provider, die `model` im Katalog anbieten, kanonisiert.
+///
+/// Eine genaue Kennung (oder ein Schlüssel der alten Map) geht vor; nur ohne
+/// eine solche zählen Aliase.
+#[must_use]
+pub fn catalog_providers_of(config: &crate::ResolvedConfig, model: &str) -> BTreeSet<String> {
+    let mut entries = exact_catalog_entries(config, model);
+    if entries.is_empty() {
+        entries = config
+            .model_index
+            .values()
+            .map(|entry| &entry.effective)
+            .chain(config.models.values())
+            .filter(|entry| entry.aliases.iter().any(|alias| alias == model))
+            .collect();
+    }
+    entries
+        .into_iter()
+        .map(|entry| canonical_name(config, &entry.provider))
+        .collect()
 }
 
 /// Provider, dem `model` im Katalog gehört (Schlüssel, `id` oder Alias),
 /// kanonisiert.
+///
+/// Bieten mehrere Provider das Modell an, gilt `default_provider`, wenn er
+/// dazugehört. Sonst `None`: es wird nicht geraten.
 #[must_use]
 pub fn catalog_provider_of(config: &crate::ResolvedConfig, model: &str) -> Option<String> {
-    let entry = config.models.get(model).or_else(|| {
-        config
-            .models
-            .values()
-            .find(|entry| entry.id == model || entry.aliases.iter().any(|alias| alias == model))
-    })?;
-    Some(
-        canonical_provider(config, &entry.provider)
-            .unwrap_or(entry.provider.as_str())
-            .to_owned(),
+    only_or_preferred(
+        config,
+        catalog_providers_of(config, model),
+        &[config.harness.default_provider.as_deref()],
     )
+}
+
+/// Provider des alten Pins `uia_worker_model`: der einzige Anbieter, bei
+/// mehreren der UIA-Provider, dann `default_provider`, sonst `None`.
+pub(crate) fn legacy_pin_provider(config: &crate::ResolvedConfig, model: &str) -> Option<String> {
+    only_or_preferred(
+        config,
+        catalog_providers_of(config, model),
+        &[
+            config.harness.uia_provider.as_deref(),
+            config.harness.default_provider.as_deref(),
+        ],
+    )
+}
+
+/// Der einzige Provider aus `offering`, bei mehreren der erste aus
+/// `preferred`, der dazugehört.
+fn only_or_preferred(
+    config: &crate::ResolvedConfig,
+    offering: BTreeSet<String>,
+    preferred: &[Option<&str>],
+) -> Option<String> {
+    if offering.len() <= 1 {
+        return offering.into_iter().next();
+    }
+    preferred
+        .iter()
+        .flatten()
+        .map(|name| canonical_name(config, name.trim()))
+        .find(|name| offering.contains(name))
 }
 
 /// Rückfall auf „wie UIA“ mit Hinweis.
@@ -337,13 +443,20 @@ pub fn resolve_uia_worker_model(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return match catalog_provider_of(config, legacy) {
+        return match legacy_pin_provider(config, legacy) {
             Some(provider) => checked_fixed(
                 config,
                 role,
                 &provider,
                 legacy,
                 UiaWorkerModelSource::Legacy,
+            ),
+            None if !catalog_providers_of(config, legacy).is_empty() => fell_back(
+                role,
+                format!(
+                    "{role}: mehrere Provider bieten uia_worker_model „{legacy}“ an — die Rolle \
+                     folgt der UIA."
+                ),
             ),
             None => fell_back(
                 role,
@@ -376,8 +489,8 @@ mod tests {
     use super::*;
     use crate::ResolvedConfig;
     use crate::auth_toml::SecretRef;
-    use crate::model_toml::ModelToml;
-    use crate::provider_toml::ProviderToml;
+    use crate::model_index::ModelEntry;
+    use crate::model_prefs::ModelRef;
     use crate::test_support::{TestResult, ctx};
     use std::collections::HashMap;
     use std::str::FromStr;
@@ -585,6 +698,105 @@ mod tests {
             openai.enabled = false;
         }
         assert!(!provider_is_logged_in(&config, "openai"));
+        Ok(())
+    }
+
+    /// Legt `id` bei `provider` in den Index und, wie beim Laden, in die alte
+    /// Map: dort gewinnt der letzte Aufruf.
+    fn offer(config: &mut ResolvedConfig, id: &str, provider: &str) -> TestResult {
+        let entry = model(id, provider)?;
+        config.model_index.insert(
+            ModelRef::new(provider, id),
+            ModelEntry {
+                effective: entry.clone(),
+                reported: entry.clone(),
+                own_fields: BTreeSet::new(),
+                file: None,
+            },
+        );
+        config.models.insert(id.to_owned(), entry);
+        Ok(())
+    }
+
+    /// Zwei Provider, eine Kennung: `default_provider` entscheidet, sonst
+    /// bleibt es offen — egal, welche Datei zuletzt gelesen wurde.
+    #[test]
+    fn catalog_provider_of_does_not_guess_between_two_providers() -> TestResult {
+        let mut config = config()?;
+        offer(&mut config, "shared", "anthropic")?;
+        offer(&mut config, "shared", "openai")?;
+        assert_eq!(
+            catalog_providers_of(&config, "shared"),
+            BTreeSet::from(["anthropic".to_owned(), "openai".to_owned()])
+        );
+        assert_eq!(catalog_provider_of(&config, "shared"), None);
+        config.harness.default_provider = Some("local".to_owned());
+        assert_eq!(catalog_provider_of(&config, "shared"), None);
+        config.harness.default_provider = Some("anthropic".to_owned());
+        assert_eq!(
+            catalog_provider_of(&config, "shared").as_deref(),
+            Some("anthropic")
+        );
+        // Nur ein Provider: er gilt, auch wenn der Standard ein anderer ist.
+        assert_eq!(
+            catalog_provider_of(&config, "gpt-5").as_deref(),
+            Some("openai")
+        );
+        assert_eq!(catalog_provider_of(&config, "unbekannt"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn aliases_and_map_keys_still_find_their_provider() -> TestResult {
+        let mut config = config()?;
+        let mut aliased = model("lang", "openai")?;
+        aliased.aliases = vec!["kurz".to_owned(), "gpt-5".to_owned()];
+        config.models.insert("datei".to_owned(), aliased);
+        for name in ["kurz", "datei", "lang"] {
+            assert_eq!(
+                catalog_provider_of(&config, name).as_deref(),
+                Some("openai"),
+                "{name}"
+            );
+        }
+        // Eine genaue Kennung geht vor einem gleichnamigen Alias.
+        offer(&mut config, "kurz", "anthropic")?;
+        assert_eq!(
+            catalog_provider_of(&config, "kurz").as_deref(),
+            Some("anthropic")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_legacy_pin_prefers_uia_provider_or_falls_back() -> TestResult {
+        let mut config = config()?;
+        offer(&mut config, "shared", "anthropic")?;
+        offer(&mut config, "shared", "openai")?;
+        config.harness.uia_worker_model = Some("shared".to_owned());
+        config.harness.default_provider = Some("openai".to_owned());
+        let resolved = resolve_uia_worker_model(&config, "uia-writer");
+        assert_eq!(
+            resolved.choice,
+            UiaWorkerModelChoice::Fixed {
+                provider: "anthropic".to_owned(),
+                model: "shared".to_owned(),
+            }
+        );
+        assert_eq!(resolved.source, UiaWorkerModelSource::Legacy);
+
+        config.harness.uia_provider = None;
+        config.harness.default_provider = None;
+        let resolved = resolve_uia_worker_model(&config, "uia-writer");
+        assert!(resolved.choice.follows_uia());
+        assert_eq!(resolved.source, UiaWorkerModelSource::FellBack);
+        assert!(
+            resolved
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("mehrere Provider")),
+            "{resolved:?}"
+        );
         Ok(())
     }
 }
