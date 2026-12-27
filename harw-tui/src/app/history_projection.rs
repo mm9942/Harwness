@@ -2,6 +2,10 @@
 //! within one transcript. ClearTranscript drops this window before ID reuse.
 //! Virtual slots, mutable agents, tools and live previews never enter it.
 
+mod window;
+
+pub(super) use window::paint;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -30,6 +34,7 @@ pub(super) struct Projection {
     #[cfg(test)]
     bypass: bool,
     entries: RefCell<BTreeMap<CellId, Prepared>>,
+    heights: RefCell<BTreeMap<CellId, (u16, Theme, usize)>>,
 }
 
 impl Projection {
