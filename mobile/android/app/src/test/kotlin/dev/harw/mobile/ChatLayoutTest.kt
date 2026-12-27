@@ -84,6 +84,7 @@ import uniffi.harw_mobile_ffi.MobileTemporaryChatReply
 import uniffi.harw_mobile_ffi.TemporaryChatInterface
 import uniffi.harw_mobile_ffi.TemporaryChatObserver
 import uniffi.harw_mobile_ffi.TranscriptKind
+import uniffi.harw_mobile_ffi.UiaModelChoice
 
 /** Renders production composables with invented examples. Never starts the application, a model or a network. */
 @RunWith(RobolectricTestRunner::class)
@@ -112,6 +113,28 @@ class ChatLayoutTest {
         val bitmap = ui.onRoot().captureToImage().asAndroidBitmap()
         check(folder.isDirectory || folder.mkdirs())
         File(folder, "$file.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+    }
+
+    @Test
+    fun aNewRevisionClosesTheProviderDialogEvenWhenTheChoiceLooksIdentical() {
+        val choice = UiaModelChoice(
+            selection = "provider/a", onDevice = false, providerName = "Provider",
+            destination = "binding", approved = false, effort = null,
+        )
+        val review = RuntimeEnvironment.getApplication().getString(R.string.local_uia_room_review_saved, choice.selection)
+        var revision by mutableStateOf(1L)
+        var approved = 0
+        render {
+            Column { StoredRoomApproval("assistant", choice, true, revision) { approved++ } }
+        }
+        ui.onNodeWithText(review).performClick()
+        text(R.string.local_uia_room_provider_confirm_title).assertIsDisplayed()
+        ui.runOnIdle { revision++ }
+        text(R.string.local_uia_room_provider_confirm_title).assertDoesNotExist()
+        assertEquals(0, approved)
+        ui.onNodeWithText(review).performClick()
+        text(R.string.local_uia_room_provider_confirm).performClick()
+        assertEquals(1, approved)
     }
 
     @Test
