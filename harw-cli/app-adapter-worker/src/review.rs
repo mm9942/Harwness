@@ -4,6 +4,25 @@ use super::Stage;
 use harw_app_adapter::private_job::{Access, Digest, Purpose, Role};
 use harw_translation_memory::{Error, Result};
 
+/// permits_prior uses manifest positions, while check_stage only verifies
+/// membership. Bind every piece in order, including pieces other than the
+/// target. Fixed-width fields avoid allocating a second copy of the book.
+fn piece_order(pieces: &[harw_app_adapter::private_job::PieceRef]) -> Digest {
+    let mut hash = blake3::Hasher::new_derive_key("harwness.app-adapter.piece-order.v1");
+    for piece in pieces {
+        hash.update(&piece.source_revision.to_le_bytes());
+        hash.update(&piece.edition_or_work.to_le_bytes());
+        hash.update(&piece.chapter_or_spine_occurrence.to_le_bytes());
+        hash.update(&piece.paragraph.to_le_bytes());
+        hash.update(&piece.utf8_range.0.to_le_bytes());
+        hash.update(&piece.utf8_range.1.to_le_bytes());
+        hash.update(&piece.protected_group_digest);
+        hash.update(&piece.source_hash);
+        hash.update(&piece.chunker_version.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 impl Stage<'_> {
     /// The authenticated owner freezes this digest when the user reviews one
     /// assertion. An approval for the stage alone cannot authorize a fact.
@@ -80,6 +99,7 @@ impl Stage<'_> {
                 s.paragraph, s.utf8_range, s.protected_group_digest, s.source_hash,
                 s.chunker_version),
             (b.id, b.resolution, b.attempt, b.capacity, a.ceiling.tokens, a.ceiling.micros),
+            piece_order(&plan.ordered_piece_refs),
             (access, plan.graph_revision, plan.limits, plan.expires_at,
                 plan.retention.curated, plan.retention.sidecar),
             (g.scope, g.opted_in, g.subject, g.sense, g.expires_at),
@@ -87,7 +107,7 @@ impl Stage<'_> {
         let bytes = zeroize::Zeroizing::new(
             serde_json::to_vec(&reviewed).map_err(|_| Error::Invalid)?,
         );
-        Ok(blake3::derive_key("harwness.app-adapter.reviewed-translation.v1", &bytes))
+        Ok(blake3::derive_key("harwness.app-adapter.reviewed-translation.v2", &bytes))
     }
 }
 
@@ -153,6 +173,35 @@ pub(crate) mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn review_binds_prior_context_even_with_unchanged_manifest_and_graph() -> Result<()> {
+        use harw_app_adapter::private_job::Frontier;
+        let (admission, mut plan, scope) = inputs();
+        let target = admission.request.piece_ref;
+        let other = PieceRef { paragraph: 2, source_hash: [20; 32], ..target };
+        plan.ordered_piece_refs.push(other);
+        let prior = |plan: &JobPlan| plan.permits_prior(
+            Purpose::TranslationOnly, &other, &target, Frontier::Reader { confirmed: 1 },
+        );
+        let digest = |plan: &JobPlan| {
+            let stage = fixture(&admission, plan, &scope, true);
+            stage.check_translation(1)?;
+            stage.review_commitment()
+        };
+        let original = digest(&plan)?;
+        assert!(!prior(&plan));
+        plan.ordered_piece_refs.swap(0, 1);
+        assert!(prior(&plan));
+        assert_ne!(original, digest(&plan)?);
+        plan.ordered_piece_refs.swap(0, 1);
+        assert_eq!(original, digest(&plan)?);
+        // Even with the same positions and target, another source at the
+        // same paragraph must not inherit this approval.
+        plan.ordered_piece_refs[1].source_hash = [21; 32];
+        assert_ne!(original, digest(&plan)?);
+        Ok(())
     }
 
     #[test]
