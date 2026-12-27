@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">This message was not sent.</string>
     <string name="assistant_follow_up_not_saved">This message could not be saved on this phone and was not sent.</string>
     <string name="assistant_follow_up_invalid">This message is too long or contains characters that cannot be sent.</string>
-    <string name="assistant_follow_up_restored">Kept from before. It is sent with the model and selection chosen now.</string>
+    <string name="assistant_follow_up_restored">When you send paused messages, this one uses the model and messages selected at that moment.</string>
+    <string name="assistant_follow_up_gateway_default">The gateway chooses its default model at delivery.</string>
     <string name="assistant_follow_up_model">Model: %1$s</string>
     <string name="assistant_follow_up_recall">Selected messages: %1$d</string>
     <string name="assistant_follow_up_choice_invalid">The model or selection of this message is no longer available. Use its text again with a new choice.</string>

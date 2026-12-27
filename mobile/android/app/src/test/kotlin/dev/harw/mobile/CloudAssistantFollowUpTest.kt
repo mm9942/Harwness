@@ -261,6 +261,64 @@ class CloudAssistantFollowUpTest {
         assertEquals("two" to emptyList<String>(), second.model to second.recallIds)
     }
 
+    @Test fun resumeBindsEveryRestoredCloudMessageAtTheTapEvenWhenDeliveryWaits() = runBlocking {
+        val disk = Disk()
+        val before = followUps(disk, "unconfirmed", "first", "second")
+        val firstId = before.items.first().id
+        assertTrue(before.begin(firstId))
+        val restored = followUps(disk)
+        val displayed = restored.items
+        val selected = mutableSetOf("later", "earlier")
+        val choice = cloudComposerChoice(
+            "A/m", listOf("B/m", "A/m"), true, selected, true,
+            linkedMapOf("earlier" to 10, "later" to 20),
+        )!!
+        restored.resumeCloud(displayed, choice)
+        selected.clear()
+        assertNull(restored.next())
+        assertNull(restored.choice(firstId))
+        restored.confirmFrom(setOf(firstId))
+        assertEquals("first", restored.next()?.text)
+        restored.pauseAll()
+        restored.resumeCloud(restored.items, AssistantSendChoice("B/m", emptyList()))
+        assertEquals(2, restored.items.size)
+        for (item in restored.items) {
+            val saved = restored.choice(item.id)!!
+            assertEquals("A/m", saved.model)
+            assertEquals(listOf("earlier", "later"), saved.recallIds)
+            assertFalse(cloudChoiceValid(saved, listOf("B/m"), mapOf("earlier" to 10, "later" to 20)))
+        }
+    }
+
+    @Test fun expiredChoiceOrChangedListCannotResumeUnseenMessages() = runBlocking {
+        val disk = Disk()
+        followUps(disk, "one", "two")
+        val restored = followUps(disk)
+        val displayed = restored.items
+        restored.resumeCloud(displayed, null)
+        assertNull(restored.next())
+        assertNull(restored.choice(displayed.first().id))
+        assertTrue(restored.edit(displayed.first().id, "different text"))
+        val explicitDefault = AssistantSendChoice(null, emptyList())
+        restored.resumeCloud(displayed, explicitDefault)
+        assertNull(restored.next())
+        assertNull(restored.choice(displayed.first().id))
+        restored.resumeCloud(restored.items, explicitDefault)
+        assertEquals("different text", restored.next()?.text)
+        assertEquals(explicitDefault, restored.choice(displayed.first().id))
+    }
+
+    @Test fun aPartialRecallCannotBecomeAnUnintendedPlainOrShorterPrompt() {
+        val bytes = mapOf("a" to 4, "b" to 2)
+        fun pick(selection: Set<String>?, recallSupported: Boolean = true) =
+            cloudComposerChoice("A/m", listOf("A/m"), true, selection, recallSupported, bytes)
+        assertNull(pick(emptySet()))
+        assertNull(pick(setOf("a", "missing")))
+        assertNull(pick(setOf("a"), recallSupported = false))
+        assertEquals(emptyList<String>(), pick(null, recallSupported = false)?.recallIds)
+        assertEquals(listOf("b"), pick(setOf("b"))?.recallIds)
+    }
+
     @Test fun aChoiceMustStillBeAvailable() {
         val bytes = mapOf("a" to 10, "b" to 8 * 1024, "c" to 1, "d" to 1, "e" to 1)
         fun valid(model: String?, vararg ids: String) =

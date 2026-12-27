@@ -484,6 +484,13 @@ können dort ebenfalls geschrieben haben.
     erneut. Auch wenn `B/m` jetzt zuerst erscheint, muss `A/m` ausgewählt
     bleiben. Fehlt `A/m` in der Freigabeliste des Gateways, darfst du erst
     nach einer neuen Auswahl wieder senden.
+12. Öffne den allgemeinen Cloud-Assistenten mit zwei wiederhergestellten,
+    pausierten Nachrichten. Wähle `A/m` und einen früheren Austausch.
+    Sende die pausierten Nachrichten. Wechsle während der ersten Antwort
+    auf `B/m` und ändere die Auswahl. Die zweite Nachricht muss weiterhin
+    `A/m` und die ursprüngliche Auswahl zeigen. Fehlt der Austausch vor
+    dem Versand, muss die Nachricht auf deine Entscheidung warten.
+    Beim Gateway-Standard legt der Server das Modell erst beim Versand fest.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

@@ -222,7 +222,6 @@ internal class AssistantFollowUps(
 
     fun item(id: String): FollowUp? = queue.items.firstOrNull { it.id == id }
     fun choice(id: String): AssistantSendChoice? = choices[id]
-    fun choose(id: String, choice: AssistantSendChoice) { choices[id] = choice }
 
     /** Earlier definite refusals of this ID because the assistant was busy. */
     fun busyTries(id: String): Int = busy[id] ?: 0
@@ -337,6 +336,21 @@ internal class AssistantFollowUps(
         reasons = emptyMap()
         queue = queue.resume()
         save()
+    }
+
+    fun canResumeCloud(displayed: List<FollowUp>, choice: AssistantSendChoice?): Boolean =
+        loaded && !hidden && !adding && !reloading && storageWarning == null && displayed == items &&
+            displayed.any { it.state == FollowUpState.Paused } &&
+            (choice != null || displayed.none { it.state == FollowUpState.Paused && it.id !in choices })
+
+    /** A restored message has no saved choice. Capture the displayed selection at the tap,
+     * even if another answer or a delivery check will hold up this batch for a while. */
+    suspend fun resumeCloud(displayed: List<FollowUp>, choice: AssistantSendChoice?) {
+        if (!canResumeCloud(displayed, choice)) return
+        if (choice != null) displayed.forEach { item ->
+            if (item.state == FollowUpState.Paused && item.id !in choices) choices[item.id] = choice
+        }
+        resume()
     }
 
     suspend fun pauseAll() {
@@ -525,6 +539,16 @@ internal fun cloudChoiceValid(
         choice.recallIds.size <= AssistantRecallTurns && choice.recallIds.all(turnBytes::containsKey) &&
         choice.recallIds.sumOf { turnBytes[it] ?: 0 } <= AssistantRecallBytes
 
+/** Null selection means plain chat. An incomplete selection is never silently shortened. */
+internal fun cloudComposerChoice(
+    model: String?, models: List<String>?, modelsSupported: Boolean,
+    selection: Set<String>?, recallSupported: Boolean, turnBytes: Map<String, Int>,
+): AssistantSendChoice? {
+    if (selection != null && (!recallSupported || selection.isEmpty() || !turnBytes.keys.containsAll(selection))) return null
+    val ids = if (selection == null) emptyList() else turnBytes.keys.filter { it in selection }
+    return AssistantSendChoice(model, ids).takeIf { cloudChoiceValid(it, models, turnBytes, modelsSupported) }
+}
+
 /** The stop request of one running reply. It never ends the send itself, whose real result still counts. */
 internal class AssistantStop(val id: String) {
     private var job: Job? = null
@@ -630,6 +654,7 @@ internal fun AssistantFollowUpList(
     canUseAsNew: Boolean,
     onCheck: (String) -> Unit,
     canCheck: Boolean,
+    canResume: Boolean = true,
     canEdit: (String) -> Boolean = { true },
     canResend: (String) -> Boolean = { false },
     resendLabel: Int = R.string.cloud_screen_resend,
@@ -651,7 +676,7 @@ internal fun AssistantFollowUpList(
             Text(stringResource(R.string.assistant_follow_up_full, MaxFollowUps), style = MaterialTheme.typography.bodySmall)
         }
         if (items.any { it.state == FollowUpState.Paused }) {
-            TextButton(onClick = onResume) { Text(stringResource(R.string.assistant_follow_up_resume)) }
+            TextButton(enabled = canResume, onClick = onResume) { Text(stringResource(R.string.assistant_follow_up_resume)) }
         }
         items.forEach { item ->
             val reason = reasons[item.id]
@@ -908,15 +933,6 @@ internal fun CloudAssistantScreen(
         management = next
     }
 
-    /** The model and exchanges shown in the composer; null while exchanges are being chosen but none fits. */
-    fun shownChoice(displayed: CloudAssistantModelSnapshot? = loadedModel): AssistantSendChoice? {
-        if (displayed == null || displayed !== loadedModel || !displayed.current(currentModelOwner) ||
-            modelSaving || modelPreferenceError) return null
-        if (!recallMode) return AssistantSendChoice(displayed.model, emptyList())
-        val ids = snapshot?.turns.orEmpty().mapNotNull { it.clientMessageId.takeIf(selectedRecall::contains) }
-        return if (ids.isEmpty()) null else AssistantSendChoice(displayed.model, ids)
-    }
-
     suspend fun show(result: MobileCloudAssistantSnapshot) {
         snapshot = result
         if (result.status == MobileCloudAssistantStatus.READY) {
@@ -987,12 +1003,11 @@ internal fun CloudAssistantScreen(
         }
         val item = followUps.item(id)?.takeIf { it.state == FollowUpState.Waiting } ?: return
         val current = snapshot?.takeIf { it.status == MobileCloudAssistantStatus.READY } ?: return
-        val choice = followUps.choice(id) ?: shownChoice()
+        val choice = followUps.choice(id)
         if (choice == null || !cloudChoiceValid(choice, availableModels, cloudTurnBytes(current.turns), owner.modelsSupported)) {
             followUps.refused(id, R.string.assistant_follow_up_choice_invalid)
             return
         }
-        followUps.choose(id, choice)
         val stopping = AssistantStop(id)
         var check = false
         sendingId = id
@@ -1087,11 +1102,16 @@ internal fun CloudAssistantScreen(
     val sending = sendingId != null
     val recallBytes = remember(result) { cloudTurnBytes(turns) }
     val selectedBytes = selectedRecall.sumOf { recallBytes[it] ?: 0 }
-    val canSubmitNew = modelChoiceLoaded && !modelPreferenceError && draft.isNotBlank() &&
-        followUps.canAdd &&
-        cloudModelConfirmed(selectedModel, availableModels, owner.modelsSupported) && (!recallMode ||
-        (owner.recallSupported && selectedRecall.size in 1..AssistantRecallTurns &&
-            selectedRecall.all(recallBytes::containsKey) && selectedBytes <= AssistantRecallBytes))
+    val visibleRecall = selectedRecall.takeIf { recallMode }
+    val displayedChoice = if (modelChoiceLoaded && !modelPreferenceError && result?.status == MobileCloudAssistantStatus.READY) {
+        cloudComposerChoice(selectedModel, availableModels, owner.modelsSupported, visibleRecall, owner.recallSupported, recallBytes)
+    } else null
+    fun admittedChoice(): AssistantSendChoice? = displayedChoice?.takeIf {
+        shownModel != null && shownModel === loadedModel && shownModel.current(currentModelOwner) &&
+            !modelSaving && !modelPreferenceError && result === snapshot && visibleRecall == selectedRecall.takeIf { recallMode } &&
+            cloudChoiceValid(it, availableModels, recallBytes, owner.modelsSupported)
+    }
+    val canSubmitNew = displayedChoice != null && draft.isNotBlank() && followUps.canAdd
     // Below all effects, so a running send survives the change to the other room.
     if (openSharedRoom && owner.sharedSupported) {
         CloudSharedAssistantScreen(owner, connection, onBack = { openSharedRoom = false })
@@ -1252,15 +1272,21 @@ internal fun CloudAssistantScreen(
                 onUse = { text -> draft = text; followUps.closeStopped() },
                 onClose = followUps::closeStopped,
             )
+            val displayedQueue = followUps.items
             AssistantFollowUpList(
-                items = followUps.items,
+                items = displayedQueue,
                 reasons = followUps.reasons,
                 edit = edit,
                 onEdit = { edit = it },
                 accepts = followUps.accepts,
                 onSave = followUps::edit,
                 onRemove = { id -> scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(id) } },
-                onResume = { scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.resume() } },
+                canResume = followUps.canResumeCloud(displayedQueue, displayedChoice),
+                onResume = {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        followUps.resumeCloud(displayedQueue, admittedChoice())
+                    }
+                },
                 onUseAsNew = { item ->
                     if (draft.isBlank()) {
                         draft = item.text
@@ -1279,7 +1305,8 @@ internal fun CloudAssistantScreen(
                 val choice = followUps.choice(item.id)
                 val lines = if (choice == null) listOf(stringResource(R.string.assistant_follow_up_restored))
                 else listOfNotNull(
-                    choice.model?.let { stringResource(R.string.assistant_follow_up_model, it) },
+                    choice.model?.let { stringResource(R.string.assistant_follow_up_model, it) }
+                        ?: stringResource(R.string.assistant_follow_up_gateway_default),
                     choice.recallIds.size.takeIf { it > 0 }
                         ?.let { stringResource(R.string.assistant_follow_up_recall, it) },
                 )
@@ -1305,7 +1332,7 @@ internal fun CloudAssistantScreen(
                     FilledIconButton(
                         enabled = canSubmitNew,
                         onClick = {
-                            val choice = shownChoice(shownModel)
+                            val choice = admittedChoice()
                             // Selection mode can never silently send a plain prompt.
                             if (canSubmitNew && choice != null) {
                                 val text = draft

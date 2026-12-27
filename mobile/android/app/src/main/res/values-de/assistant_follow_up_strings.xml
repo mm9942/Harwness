@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">Diese Nachricht wurde nicht gesendet.</string>
     <string name="assistant_follow_up_not_saved">Diese Nachricht konnte auf diesem Handy nicht gespeichert werden und wurde nicht gesendet.</string>
     <string name="assistant_follow_up_invalid">Diese Nachricht ist zu lang oder enthält Zeichen, die nicht gesendet werden können.</string>
-    <string name="assistant_follow_up_restored">Von vorher behalten. Sie wird mit dem Modell und der Auswahl gesendet, die jetzt eingestellt sind.</string>
+    <string name="assistant_follow_up_restored">Wenn du pausierte Nachrichten sendest, gilt für diese Nachricht die dann sichtbare Modell- und Nachrichtenauswahl.</string>
+    <string name="assistant_follow_up_gateway_default">Das Gateway wählt beim Versand sein aktuelles Standardmodell.</string>
     <string name="assistant_follow_up_model">Modell: %1$s</string>
     <string name="assistant_follow_up_recall">Ausgewählte Nachrichten: %1$d</string>
     <string name="assistant_follow_up_choice_invalid">Das Modell oder die Auswahl dieser Nachricht ist nicht mehr verfügbar. Verwende ihren Text mit einer neuen Auswahl.</string>
