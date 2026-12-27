@@ -11675,8 +11675,8 @@ impl ToolProvider for AuthoredProjectionProvider {
         Some(spec)
     }
 
-    fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-        None
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+        StubToolProvider::with_names(&["fs.read"]).executor(name)
     }
 }
 
@@ -12073,8 +12073,11 @@ fn discovery_pages_refuse_stale_catalog_and_late_description_after_source_retire
             self.specs.clone()
         }
 
-        fn executor(&self, _: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-            None
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            self.specs
+                .iter()
+                .any(|spec| spec.name() == name.as_str())
+                .then(|| Arc::new(StubExecutor) as Arc<dyn ToolExecutor>)
         }
 
         fn tool_source_is_current(&self) -> bool {

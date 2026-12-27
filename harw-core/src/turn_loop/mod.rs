@@ -4082,7 +4082,7 @@ async fn resume_after_approval_with_store(
                                 Ok::<_, CoreError>((
                                     (
                                         ToolCallResult::error(format!(
-                                            "no executor for tool '{}'",
+                                            "no executor for tool '{}' (not callable in the current session; use tool.discover or tool.describe to find the canonical available tool name; do not guess aliases or retry unchanged)",
                                             pending.call.name
                                         )),
                                         0u64,
@@ -5678,7 +5678,7 @@ async fn drive_turn(
                         Ok::<_, CoreError>((
                             (
                                 ToolCallResult::error(format!(
-                                    "no executor for tool '{}'",
+                                    "no executor for tool '{}' (not callable in the current session; use tool.discover or tool.describe to find the canonical available tool name; do not guess aliases or retry unchanged)",
                                     call.name
                                 )),
                                 0u64,

@@ -17,6 +17,8 @@ use super::{collect_tool_catalog, tool_enabled};
 use crate::activation::ToolExposure;
 use crate::{AgentSession, CoreResult};
 
+mod name_query;
+
 const PAGE_SIZE: usize = 32;
 const MAX_QUERY_BYTES: usize = 128;
 const MAX_QUERIES: usize = 6;
@@ -187,6 +189,7 @@ impl DiscoveryProjection {
                     && serde_json::to_vec(&current)
                         .is_ok_and(|bytes| ContentDigest::of(&bytes) == *digest)
             })
+            && source.executor(&function.name).is_some()
             && source.tool_source_is_current()
     }
 }
@@ -210,13 +213,31 @@ pub(super) fn instruction_names<'a>(
         .collect()
 }
 
+/// The declared tool surface also serves delegation/remote worker rights
+/// projection. Do not remove schema-only entries from that contract: a
+/// remote worker can own the actual executor. The local model and its
+/// discovery surface, however, may only expose registered tools that this
+/// session can actually dispatch through its current source. Generated
+/// delegation tools are composed separately by the turn loop.
+fn collect_callable_tool_catalog(
+    session: &AgentSession,
+    authored_help: bool,
+) -> CoreResult<Vec<AdmittedTool>> {
+    let mut catalog = collect_tool_catalog(session, authored_help)?;
+    catalog.retain(|tool| {
+        let ToolSpec::Function(function) = &tool.full;
+        tool.source.executor(&function.name).is_some() && tool.source.tool_source_is_current()
+    });
+    Ok(catalog)
+}
+
 /// All admitted specs for the workflow compiler, plus names to defer only
 /// when emitting the provider-bound array. Generated handoffs then remain
 /// resident since they are composed after this registered catalog.
 pub(super) fn prepare_model_catalog(
     session: &AgentSession,
 ) -> CoreResult<(Vec<ToolSpec>, Option<DiscoveryProjection>)> {
-    let catalog = collect_tool_catalog(session, session.compact_tool_schemas())?;
+    let catalog = collect_callable_tool_catalog(session, session.compact_tool_schemas())?;
     let state = session.progressive_tools();
     if !state.can_project(&catalog) {
         return Ok((
@@ -285,7 +306,7 @@ pub(super) fn prepare_tool_discovery(
         // A description can finish after the current mode or provider was
         // replaced and restored. A matching name and schema alone cannot
         // make that previous visit current again.
-        if let Ok(tools) = collect_tool_catalog(session, false)
+        if let Ok(tools) = collect_callable_tool_catalog(session, false)
             && let Some(revision) = catalog_revision(session, &tools)
             && let Some(tool) = tools.into_iter().find(|tool| tool.full.name() == name)
             && let Some(reveal) = Reveal::from_current(&tool)
@@ -303,7 +324,7 @@ pub(super) fn prepare_tool_discovery(
 
     if call.name.as_str() == TOOL_DISCOVER_NAME
         && let Ok(query) = serde_json::from_value::<ToolDiscoveryQuery>(call.arguments.clone())
-        && let Ok(catalog) = collect_tool_catalog(session, false)
+        && let Ok(catalog) = collect_callable_tool_catalog(session, false)
     {
         let (response, receipt) = page(session, catalog, query);
         return (context.with_tool_discovery(response), receipt);
@@ -319,7 +340,7 @@ pub(super) fn finish_tool_discovery(
     let Some(receipt) = receipt.filter(|_| result.is_success()) else {
         return;
     };
-    let valid = collect_tool_catalog(session, false).is_ok_and(|current| {
+    let valid = collect_callable_tool_catalog(session, false).is_ok_and(|current| {
         catalog_revision(session, &current) == Some(receipt.catalog_revision)
             && receipt
                 .reveals
@@ -475,7 +496,7 @@ fn search_page<'a>(
     };
     let mut matches = catalog
         .iter()
-        .filter(|tool| tool.full.name().to_ascii_lowercase().contains(&query))
+        .filter(|tool| name_query::matches(tool.full.name(), &query))
         .skip(offset);
     let tools: Vec<_> = matches.by_ref().take(PAGE_SIZE).collect();
     let next_cursor = matches
@@ -532,7 +553,9 @@ mod tests {
     use crate::activation::{SessionActivation, ToolProfile};
     use crate::test_support::{TestError, TestResult};
     use harw_extension_api::ExtensionRegistryBuilder;
-    use harw_tools::{FunctionToolSpec, JsonSchema, ToolExecutor, ToolName};
+    use harw_tools::{
+        FunctionToolSpec, JsonSchema, ToolExecutor, ToolExecutorFuture, ToolName, ToolOutput,
+    };
     use harw_types::AgentRole;
 
     const DEFERRED: [&str; 6] = [
@@ -547,6 +570,23 @@ mod tests {
     /// Offers a shorter authored description for each of its tools.
     struct Fixture {
         specs: Vec<ToolSpec>,
+        unavailable: Option<&'static str>,
+    }
+
+    struct FixtureExecutor;
+
+    impl ToolExecutor for FixtureExecutor {
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolExecutionContext,
+            _call: &'a ToolCall,
+        ) -> ToolExecutorFuture<'a> {
+            Box::pin(async {
+                Ok(ToolOutput::Text {
+                    content: "ok".to_owned(),
+                })
+            })
+        }
     }
 
     impl ToolProvider for Fixture {
@@ -565,8 +605,10 @@ mod tests {
             Some(spec)
         }
 
-        fn executor(&self, _name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
-            None
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            (self.unavailable != Some(name.as_str())
+                && self.specs.iter().any(|spec| spec.name() == name.as_str()))
+            .then(|| Arc::new(FixtureExecutor) as Arc<dyn ToolExecutor>)
         }
     }
 
@@ -580,12 +622,17 @@ mod tests {
     }
 
     fn fixture_session() -> AgentSession {
+        fixture_session_with_unavailable(None)
+    }
+
+    fn fixture_session_with_unavailable(unavailable: Option<&'static str>) -> AgentSession {
         let provider = Arc::new(Fixture {
             specs: RESIDENT_TOOL_NAMES
                 .iter()
                 .chain(&DEFERRED)
                 .map(|name| full_spec(name))
                 .collect(),
+            unavailable,
         });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let registry = ExtensionRegistryBuilder::default()
@@ -603,7 +650,7 @@ mod tests {
         arguments: serde_json::Value,
     ) -> TestResult<(Vec<ToolSpec>, Option<DiscoveryReceipt>)> {
         let query = serde_json::from_value::<ToolDiscoveryQuery>(arguments)?;
-        let catalog = collect_tool_catalog(session, false)?;
+        let catalog = collect_callable_tool_catalog(session, false)?;
         let (response, receipt) = page(session, catalog, query);
         let described = match response {
             ToolDiscoveryResponse::Page(page) => page.described_tools,
@@ -717,6 +764,29 @@ mod tests {
         assert_eq!(described, full_specs(&DEFERRED));
         let revealed = select(visible(&session)?, &DEFERRED);
         assert_eq!(revealed, full_specs(&DEFERRED));
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_and_model_catalog_exclude_registered_tools_without_executor() -> TestResult {
+        let mut session = fixture_session_with_unavailable(Some(DEFERRED[0]));
+        let (tools, _) = prepare_model_catalog(&session)?;
+        assert!(!tools.iter().any(|spec| spec.name() == DEFERRED[0]));
+        assert!(tools.iter().any(|spec| spec.name() == DEFERRED[1]));
+        // A declared descriptor still belongs to the rights surface; only
+        // this local model/discovery projection excludes the missing executor.
+        assert!(
+            super::super::collect_tools(&session)?
+                .iter()
+                .any(|spec| spec.name() == DEFERRED[0])
+        );
+        let discovered = discover(&mut session, serde_json::json!({"query": "mcp_fixture"}))?;
+        assert!(!discovered.iter().any(|spec| spec.name() == DEFERRED[0]));
+        assert!(discovered.iter().any(|spec| spec.name() == DEFERRED[1]));
+        assert!(super::super::find_executor(&session, &ToolName::new(DEFERRED[0])).is_none());
+        assert!(
+            super::super::find_executor(&session, &ToolName::new("mcp_fixture_lookup1")).is_none()
+        );
         Ok(())
     }
 
