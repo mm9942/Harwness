@@ -2,6 +2,7 @@
 //! Storage only. A write is never a dispatch credential.
 use super::*;
 use harw_app_adapter::private_job::{Charge, Digest, PieceReceipt};
+use harw_app_adapter_host::VerifiedOutput;
 use harw_job_store::{RecordStore, StoreError, StoreRecord};
 use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
 use secrecy::ExposeSecret;
@@ -41,6 +42,7 @@ struct Binding {
     signer: Digest,
     manifest: Digest,
     operation: [u64; 8],
+    capacity: [u32; 5],
     piece: [u64; 7],
     source: Digest,
     groups: Digest,
@@ -63,13 +65,16 @@ impl Binding {
             || b.operation_id != r.operation_id
             || r.operation_id == 0
             || b.id == 0
+            || b.capacity.contains(&0)
             || !b.price_verified
             || a.projection == [0; 32]
         {
             return Err(Failure::Invalid);
         }
         Ok(Self {
-            version: 1,
+            // Fail closed on older rows. Preserve the original marker keys.
+            version: 3,
+            capacity: b.capacity,
             principal: [
                 p.owner,
                 p.tenant,
@@ -119,6 +124,10 @@ pub enum Status {
     AckUnknown,
     Settled {
         result: Digest,
+        batch_ref: u64,
+        // Accounting evidence only. Only the owner may release the difference.
+        unused_tokens: u64,
+        unused_micros: u64,
         tokens: u64,
         micros: u64,
     },
@@ -141,11 +150,37 @@ impl<'a> Journal<'a> {
         &self.rows
     }
 
+    // No in-place upgrade. A v2 operation marker cannot attest that a
+    // different operation did not spend the allocation. Only the owner can
+    // reconcile legacy history and provision a fresh, isolated key domain.
+    const FORMAT: &'static str = "private-translation-allocation-v3";
+
     pub fn open(path: &std::path::Path, wrapper: &'a dyn DekWrapper) -> Result<Self, Failure> {
+        // Check before create_ambient so legacy stores remain untouched.
+        let bytes = std::fs::read(path.join(Self::FORMAT)).map_err(|_| Failure::Invalid)?;
+        let marker: SecretRecord = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+        let clear = envelope::open_v3(wrapper, &marker).map_err(|_| Failure::Invalid)?;
+        if &clear.expose_secret()[..] != Self::FORMAT.as_bytes() {
+            return Err(Failure::Invalid);
+        }
         Ok(Self {
             rows: RecordStore::create_ambient(path)?,
             wrapper,
         })
+    }
+
+    // Production provisioning awaits the authenticated owner's reconciliation
+    // protocol. Even fixtures must never stamp an existing directory.
+    #[cfg(test)]
+    pub(super) fn provision_fixture(path: &std::path::Path, wrapper: &dyn DekWrapper) -> Result<(), Failure> {
+        use std::io::Write;
+        std::fs::create_dir(path).map_err(|_| Failure::Invalid)?;
+        let marker = envelope::seal_v3(wrapper, &CryptoPolicy::strongest(),
+            SecretId::new(), Self::FORMAT.as_bytes()).map_err(|_| Failure::Uncertain)?;
+        let bytes = serde_json::to_vec(&marker).map_err(|_| Failure::Uncertain)?;
+        let mut file = std::fs::File::create_new(path.join(Self::FORMAT))
+            .map_err(|_| Failure::Uncertain)?;
+        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| Failure::Uncertain)
     }
     fn seal(&self, id: SecretId, entry: &Entry) -> Result<Row, Failure> {
         let bytes =
@@ -177,15 +212,31 @@ impl<'a> Journal<'a> {
     // This marker is created once, never passed to update_locked_checked.
     // A quarantined mutable row must not make a previous send replayable.
     fn require_marker(&self, id: &str, a: &Admission) -> Result<(), Failure> {
-        let key = format!("used-{id}");
-        let marker = self.decode(&key, a, &self.rows.load(&key)?)?;
-        if marker.status != Status::Reserved {
-            return Err(Failure::Invalid);
+        for key in [format!("used-{id}"), Self::allocation_key(a)] {
+            let marker = self.decode(&key, a, &self.rows.load(&key)?)?;
+            if marker.status != Status::Reserved {
+                return Err(Failure::Invalid);
+            }
         }
         Ok(())
     }
 
+    // Reservation IDs must be opaque, owner-issued and unique across this
+    // journal, even across worker restarts. Never namespace by operation:
+    // two distinct operations must not spend the same allowance.
+    fn allocation_key(a: &Admission) -> String {
+        format!("allocation-{:016x}", a.request.budget_reservation.id)
+    }
+
     pub(super) fn reserve(&self, id: &str, a: &Admission) -> Result<(), Failure> {
+        let allocation = self.seal(
+            SecretId::new(),
+            &Entry {
+                key: Self::allocation_key(a),
+                binding: Binding::new(a)?,
+                status: Status::Reserved,
+            },
+        )?;
         let marker = self.seal(
             SecretId::new(),
             &Entry {
@@ -202,9 +253,10 @@ impl<'a> Journal<'a> {
                 status: Status::Reserved,
             },
         )?;
-        // A crash between writes consumes the key. Listing corrupt entries
-        // can quarantine even the marker, so neither ID may be reissued.
+        // A crash between writes consumes each published ID. A listing may
+        // quarantine any of the three rows, including the allocation marker.
         self.rows.create_once(&marker)?;
+        self.rows.create_once(&allocation)?;
         Ok(self.rows.create_once(&row)?)
     }
     pub(super) fn status(&self, id: &str, a: &Admission) -> Result<Status, Failure> {
@@ -241,28 +293,44 @@ impl<'a> Journal<'a> {
         id: &str,
         a: &Admission,
         r: &PieceReceipt,
-        micros: u64,
+        output: &VerifiedOutput,
         check: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        self.transition(id, a, Self::validated_status(a, r, output)?, check)
+    }
+
+    pub(super) fn validated_status(
+        a: &Admission, r: &PieceReceipt, output: &VerifiedOutput,
+    ) -> Result<Status, Failure> {
         r.check_commit(&a.request, a.projection)
             .map_err(|_| Failure::Invalid)?;
-        let tokens = r.usage.ok_or(Failure::Invalid)?;
-        if r.charge_state != Charge::Reported
+        output.result.validate(&a.request).map_err(|_| Failure::Invalid)?;
+        let harw_app_adapter::private_job::Value::ValidatedBatchRef(batch_ref) =
+            &output.result.bounded_value
+        else {
+            return Err(Failure::Invalid);
+        };
+        let tokens = output.actual.tokens;
+        let micros = output.actual.micros;
+        if *batch_ref == 0 || output.digest == [0; 32]
+            || r.charge_state != Charge::Reported
+            || output.result.charge_state != Charge::Reported
+            || output.digest != r.result_digest
+            || output.result.usage != Some(tokens)
+            || r.usage != Some(tokens)
             || tokens > a.ceiling.tokens
             || micros > a.ceiling.micros
         {
             return Err(Failure::Invalid);
         }
-        self.transition(
-            id,
-            a,
-            Status::Settled {
-                result: r.result_digest,
-                tokens,
-                micros,
-            },
-            check,
-        )
+        Ok(Status::Settled {
+            result: r.result_digest,
+            batch_ref: *batch_ref,
+            unused_tokens: a.ceiling.tokens.checked_sub(tokens).ok_or(Failure::Invalid)?,
+            unused_micros: a.ceiling.micros.checked_sub(micros).ok_or(Failure::Invalid)?,
+            tokens,
+            micros,
+        })
     }
 }
 // The work ID must be opaque and the operation stable across attempts.
@@ -271,28 +339,39 @@ fn operation_key(claim: &JobClaim, a: &Admission) -> String {
     format!("op-{}-{:016x}", claim.job.id.as_str(), a.request.operation_id)
 }
 
-pub enum Mutation<'a> {
+pub(super) enum Mutation<'a> {
     Reserve,
     AckUnknown,
     Settle {
         receipt: &'a PieceReceipt,
-        micros: u64,
+        output: &'a VerifiedOutput,
     },
 }
 
 impl Journal<'_> {
-    /// Query an already-authorized operation. Recovery never returns dispatch
-    /// permission. A reservation may have reached the endpoint before a crash.
+    /// RunnerAuthority alone cannot prove the owner's durable settlement.
     pub fn recover<A: RunnerAuthority>(
+        &self, _host: &mut A, _store: &harw_job_store::FsJobRecordStore,
+        _caller: &A::Caller, _grant: &A::Grant,
+    ) -> Result<Status, Error> {
+        Err(Error::Unsupported)
+    }
+
+    pub(super) fn recover_for<A: dispatch::ManagedWorker>(
         &self, host: &mut A, store: &harw_job_store::FsJobRecordStore,
         caller: &A::Caller, grant: &A::Grant,
+        pin: &dispatch::Assignment<'_>,
     ) -> Result<Status, Error> {
         let (a, claim) = preflight(host, store, caller, grant)?;
+        pin.check(&a, &claim)?;
+        host.check_assignment(pin)?;
         let status = self.status(&operation_key(&claim, &a), &a).map_err(|_| Error::Unknown)?;
-        let (current, live) = preflight(host, store, caller, grant)?;
-        if current != a || live.job.id != claim.job.id || live.scope != claim.scope || live.token != claim.token {
+        if matches!(&status, Status::Settled { .. }) && host.owner_settlement(pin)? != status {
             return Err(Error::Stale);
         }
+        let (current, live) = preflight(host, store, caller, grant)?;
+        pin.check(&current, &live)?;
+        host.check_assignment(pin)?;
         Ok(match status {
             Status::Reserved => Status::AckUnknown,
             other => other,
@@ -301,7 +380,8 @@ impl Journal<'_> {
 
     /// Lock order: existing Harw job, then journal record. No scheduling or
     /// provider work inside this critical section. Authorizers must be local.
-    pub fn record<A: RunnerAuthority>(
+    #[cfg(test)]
+    pub(super) fn record<A: RunnerAuthority>(
         &self,
         host: &mut A,
         store: &harw_job_store::FsJobRecordStore,
@@ -309,7 +389,22 @@ impl Journal<'_> {
         grant: &A::Grant,
         mutation: Mutation<'_>,
     ) -> Result<(), Error> {
+        self.record_for(host, store, caller, grant, mutation, None)
+    }
+
+    pub(super) fn record_for<A: RunnerAuthority>(
+        &self,
+        host: &mut A,
+        store: &harw_job_store::FsJobRecordStore,
+        caller: &A::Caller,
+        grant: &A::Grant,
+        mutation: Mutation<'_>,
+        expected: Option<&dispatch::Assignment<'_>>,
+    ) -> Result<(), Error> {
         let (a, claim) = preflight(host, store, caller, grant)?;
+        if let Some(pin) = expected {
+            pin.check(&a, &claim)?;
+        }
         let key = operation_key(&claim, &a);
         let id = key.as_str();
         let lock = store
@@ -342,7 +437,9 @@ impl Journal<'_> {
         let result = check().and_then(|()| match mutation {
             Mutation::Reserve => self.reserve(id, &a),
             Mutation::AckUnknown => self.unknown(id, &a),
-            Mutation::Settle { receipt, micros } => self.settle(id, &a, receipt, micros, check),
+            Mutation::Settle { receipt, output } => {
+                self.settle(id, &a, receipt, output, check)
+            }
         });
         lock.release().map_err(|_| Error::Unknown)?;
         result.map_err(|e| match e {
@@ -352,4 +449,3 @@ impl Journal<'_> {
         })
     }
 }
-
