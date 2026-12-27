@@ -86,6 +86,7 @@ pub(crate) mod mode_picker;
 // Noch nicht aus der Oberfläche erreichbar; bis dahin laufen nur ihre Tests.
 #[allow(dead_code)]
 pub(crate) mod model_admin_form;
+pub(crate) mod model_admin_screen;
 #[allow(dead_code)]
 pub(crate) mod model_admin_view;
 pub mod model_picker;

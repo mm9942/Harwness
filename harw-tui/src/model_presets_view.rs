@@ -22,11 +22,8 @@
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use harw_config::{
-    PresetError, PresetProblem, PresetProblemKind, ResolvedConfig, RoleEffect, RoleLayers,
-    RoleModelRow, RolePreset, capture_preset, plan_preset,
-};
-use harw_ops::model_admin::ModelChange;
+use harw_config::{PresetProblemKind, RoleModelRow};
+use harw_ops::model_admin::{ModelChange, PresetView, PresetViewState, PresetsView};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -60,32 +57,6 @@ pub(crate) enum ModelPresetsAction {
     Change(ModelChange),
 }
 
-/// Warum eine Zusammenstellung nicht angewendet werden kann, oder ihre
-/// Wirkung.
-#[derive(Debug, Clone)]
-enum PresetState {
-    Usable {
-        effects: Vec<RoleEffect>,
-        overridden_by_project: Vec<String>,
-    },
-    /// Die Datei setzt Schlüssel, die diese Version nicht erlaubt.
-    Refused(Vec<String>),
-    /// Mindestens ein Verweis wäre nicht nutzbar.
-    Problems(Vec<PresetProblem>),
-    /// Eine Ebene oder die Zusammenstellung ist ungültig.
-    Invalid(String),
-}
-
-/// Eine Zeile der Liste.
-#[derive(Debug, Clone)]
-struct Entry {
-    name: String,
-    label: Option<String>,
-    /// Anwenden würde die gespeicherten Rollen nicht ändern.
-    active: bool,
-    state: PresetState,
-}
-
 /// Eingabefeld beim Speichern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -116,11 +87,11 @@ enum Notice {
 /// Ansicht „Zusammenstellungen“ (implementiert [`OverlayView`]).
 #[derive(Debug, Clone)]
 pub(crate) struct ModelPresetsView {
-    entries: Vec<Entry>,
+    entries: Vec<PresetView>,
     selected: usize,
     mode: Mode,
     notice: Option<Notice>,
-    /// Nicht lesbare `model-prefs.toml`: Pfad und Grund. Nicht leer: nichts
+    /// Nicht lesbare `model-prefs.toml`: Dateiname und Grund. Nicht leer: nichts
     /// lässt sich anwenden, speichern oder löschen.
     broken: Vec<String>,
     /// Erste sichtbare Zeile der Einzelheiten.
@@ -133,53 +104,15 @@ pub(crate) struct ModelPresetsView {
 }
 
 impl ModelPresetsView {
-    /// Baut die Ansicht. `layers` sind die `config.toml`-Texte, auf die ein
-    /// Umschalten wirken würde.
+    /// Baut die Ansicht aus dem Stand von [`harw_ops::model_admin::presets_view`].
     #[must_use]
-    pub(crate) fn new(config: &ResolvedConfig, layers: RoleLayers<'_>) -> Self {
-        let prefs = &config.model_prefs;
-        let current = capture_values(layers, "current");
-        let home_only = capture_values(
-            RoleLayers {
-                home: layers.home,
-                profile: "",
-                project: None,
-            },
-            "current",
-        );
-        let mut entries: Vec<Entry> = prefs
-            .presets
-            .iter()
-            .filter(|preset| {
-                !prefs
-                    .refused_presets
-                    .iter()
-                    .any(|refused| refused.name == preset.name)
-            })
-            .map(|preset| Entry {
-                name: preset.name.clone(),
-                label: preset.label.clone(),
-                active: is_active(current.as_ref(), home_only.as_ref(), preset),
-                state: preset_state(config, layers, preset),
-            })
-            .collect();
-        entries.extend(prefs.refused_presets.iter().map(|refused| Entry {
-            name: refused.name.clone(),
-            label: None,
-            active: false,
-            state: PresetState::Refused(refused.keys.clone()),
-        }));
-        let broken = config
-            .model_prefs_broken
-            .iter()
-            .map(|broken| format!("{}: {}", broken.path.display(), broken.reason))
-            .collect();
+    pub(crate) fn from_view(view: PresetsView) -> Self {
         Self {
-            entries,
+            entries: view.presets,
             selected: 0,
             mode: Mode::Browse,
             notice: None,
-            broken,
+            broken: view.broken,
             scroll: 0,
             max_scroll: Cell::new(0),
             page: Cell::new(1),
@@ -249,7 +182,7 @@ impl ModelPresetsView {
         let Some(entry) = self.entries.get(self.selected) else {
             return ModelPresetsAction::Stay;
         };
-        if !self.broken.is_empty() || !matches!(entry.state, PresetState::Usable { .. }) {
+        if !self.broken.is_empty() || !matches!(entry.state, PresetViewState::Usable { .. }) {
             self.notice = Some(Notice::CannotUse);
             return ModelPresetsAction::Stay;
         }
@@ -334,7 +267,7 @@ impl ModelPresetsView {
                 let name = name.trim().to_owned();
                 let label = Some(label.trim().to_owned()).filter(|label| !label.is_empty());
                 let refused = self.entries.iter().any(|entry| {
-                    entry.name == name && matches!(entry.state, PresetState::Refused(_))
+                    entry.name == name && matches!(entry.state, PresetViewState::Refused(_))
                 });
                 if name.is_empty() {
                     self.notice = Some(Notice::NameMissing);
@@ -379,12 +312,14 @@ impl ModelPresetsView {
         lines
     }
 
-    fn list_line(&self, index: usize, entry: &Entry, theme: Theme) -> Line<'static> {
+    fn list_line(&self, index: usize, entry: &PresetView, theme: Theme) -> Line<'static> {
         let selected = index == self.selected;
         let marker = if selected { "❯" } else { " " };
         let (sign, state) = match (&entry.state, entry.active) {
-            (PresetState::Usable { .. }, true) => ("*", tr("model_admin.preset_active", "active")),
-            (PresetState::Usable { .. }, false) => (" ", ""),
+            (PresetViewState::Usable { .. }, true) => {
+                ("*", tr("model_admin.preset_active", "active"))
+            }
+            (PresetViewState::Usable { .. }, false) => (" ", ""),
             (_, _) => ("!", tr("model_admin.preset_unusable", "cannot be used")),
         };
         let state = if sign == "!" && entry.active {
@@ -411,7 +346,7 @@ impl ModelPresetsView {
         Line::styled(text, style)
     }
 
-    fn detail_lines(&self, entry: &Entry, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    fn detail_lines(&self, entry: &PresetView, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let plain_style = Style::default();
@@ -435,7 +370,7 @@ impl ModelPresetsView {
         );
         push_wrapped(&mut lines, not_switched, width, style::dim_style(theme));
         match &entry.state {
-            PresetState::Usable {
+            PresetViewState::Usable {
                 effects,
                 overridden_by_project,
             } => {
@@ -486,7 +421,7 @@ impl ModelPresetsView {
                     push_wrapped(&mut lines, &text, width, style::dim_style(theme));
                 }
             }
-            PresetState::Refused(keys) => {
+            PresetViewState::Refused(keys) => {
                 let text = tr_args(
                     "model_admin.preset_refused",
                     "Cannot be used: it sets keys this version does not allow: {keys}",
@@ -494,7 +429,7 @@ impl ModelPresetsView {
                 );
                 push_wrapped(&mut lines, &text, width, style::error_style(theme));
             }
-            PresetState::Problems(problems) => {
+            PresetViewState::Problems(problems) => {
                 let heading = tr("model_admin.preset_problems", "Cannot be used:");
                 push_wrapped(&mut lines, heading, width, style::error_style(theme));
                 for problem in problems {
@@ -512,7 +447,7 @@ impl ModelPresetsView {
                     push_wrapped(&mut lines, &text, width, style::error_style(theme));
                 }
             }
-            PresetState::Invalid(reason) => {
+            PresetViewState::Invalid(reason) => {
                 let text = tr_args(
                     "model_admin.preset_invalid",
                     "Cannot be used: {reason}",
@@ -681,42 +616,6 @@ impl OverlayView for ModelPresetsView {
     }
 }
 
-/// Die wirksamen Rollenwerte aus `layers`; `None`, wenn sie nicht bestimmbar
-/// sind.
-fn capture_values(layers: RoleLayers<'_>, name: &str) -> Option<RolePreset> {
-    capture_preset(layers, name, None).ok()
-}
-
-/// Ob das Profil nach dem Umschalten denselben Stand hätte wie jetzt. Ein
-/// unbestimmbarer Stand ist nie aktiv.
-fn is_active(
-    current: Option<&RolePreset>,
-    home_only: Option<&RolePreset>,
-    preset: &RolePreset,
-) -> bool {
-    let (Some(current), Some(home_only)) = (current, home_only) else {
-        return false;
-    };
-    let mut after = home_only.values.clone();
-    after.extend(preset.values.clone());
-    after == current.values
-}
-
-fn preset_state(
-    config: &ResolvedConfig,
-    layers: RoleLayers<'_>,
-    preset: &RolePreset,
-) -> PresetState {
-    match plan_preset(config, layers, preset) {
-        Ok(plan) => PresetState::Usable {
-            effects: plan.effects,
-            overridden_by_project: plan.overridden_by_project,
-        },
-        Err(PresetError::Refused(problems)) => PresetState::Problems(problems),
-        Err(PresetError::Config(error)) => PresetState::Invalid(error.to_string()),
-    }
-}
-
 fn same_model(before: &RoleModelRow, after: &RoleModelRow) -> bool {
     before.provider == after.provider
         && before.model == after.model
@@ -793,61 +692,61 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style:
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use crossterm::event::KeyModifiers;
-    use harw_config::{PresetValue, ProviderToml, RefusedPreset};
+    use harw_config::{ModelRole, PresetProblem, RoleEffect, RoleModelSource, RoleOrigin};
 
     use super::*;
     use crate::test_support::display_buffer_text;
-
-    const PROFILE: &str = "default_provider = \"a\"\ndefault_model = \"big\"\n";
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn preset(name: &str, model: &str) -> RolePreset {
-        RolePreset {
-            name: name.to_owned(),
-            label: None,
-            values: BTreeMap::from([
-                (
-                    "default_provider".to_owned(),
-                    PresetValue::Text("a".to_owned()),
-                ),
-                (
-                    "default_model".to_owned(),
-                    PresetValue::Text(model.to_owned()),
-                ),
-            ]),
+    fn row(model: &str) -> RoleModelRow {
+        RoleModelRow {
+            role: ModelRole::Orchestrator,
+            provider: Some("a".to_owned()),
+            model: Some(model.to_owned()),
+            source: RoleModelSource::DefaultModel,
+            reasoning_effort: None,
         }
     }
 
-    fn config(presets: Vec<RolePreset>) -> ResolvedConfig {
-        let mut config = ResolvedConfig::default();
-        let provider: ProviderToml = toml::from_str(
-            "name = \"a\"\napi = \"openai-chat\"\nbase_url = \"https://example.invalid/v1\"\n\
-             auth = \"env:TEST_API_KEY\"\nmodels = [\"big\", \"small\"]\n",
-        )
-        .expect("provider fixture");
-        config.providers.insert("a".to_owned(), provider);
-        // Wie `PROFILE`: die Zeilen „vorher“ kommen aus der Konfiguration.
-        config.harness.default_provider = Some("a".to_owned());
-        config.harness.default_model = Some("big".to_owned());
-        config.model_prefs.presets = presets;
-        config
+    fn entry(name: &str, active: bool, state: PresetViewState) -> PresetView {
+        PresetView {
+            name: name.to_owned(),
+            label: None,
+            active,
+            state,
+        }
     }
 
-    fn view(config: &ResolvedConfig) -> ModelPresetsView {
-        ModelPresetsView::new(
-            config,
-            RoleLayers {
-                home: "",
-                profile: PROFILE,
-                project: None,
+    /// Nutzbar; die eine Rolle wechselt von `a/big` zu `a/<model>`.
+    fn preset(name: &str, model: &str) -> PresetView {
+        entry(
+            name,
+            model == "big",
+            PresetViewState::Usable {
+                effects: vec![RoleEffect {
+                    worker: None,
+                    before: row("big"),
+                    after: row(model),
+                    origin: RoleOrigin::Preset,
+                }],
+                overridden_by_project: Vec::new(),
             },
         )
+    }
+
+    fn presets(presets: Vec<PresetView>) -> PresetsView {
+        PresetsView {
+            presets,
+            broken: Vec::new(),
+        }
+    }
+
+    fn view(entries: Vec<PresetView>) -> ModelPresetsView {
+        ModelPresetsView::from_view(presets(entries))
     }
 
     fn screen(view: &ModelPresetsView, width: u16, height: u16) -> String {
@@ -859,7 +758,7 @@ mod tests {
 
     #[test]
     fn no_presets_says_so_and_has_nothing_to_use_or_delete() {
-        let mut view = view(&config(Vec::new()));
+        let mut view = view(Vec::new());
         assert!(screen(&view, 80, 24).contains("No saved presets"));
         assert_eq!(
             view.handle_key(key(KeyCode::Enter)),
@@ -878,12 +777,11 @@ mod tests {
 
     #[test]
     fn refused_preset_shows_its_reason_and_cannot_be_used() {
-        let mut config = config(Vec::new());
-        config.model_prefs.refused_presets = vec![RefusedPreset {
-            name: "odd".to_owned(),
-            keys: vec!["permissions.mode".to_owned()],
-        }];
-        let mut view = view(&config);
+        let mut view = view(vec![entry(
+            "odd",
+            false,
+            PresetViewState::Refused(vec!["permissions.mode".to_owned()]),
+        )]);
         assert!(screen(&view, 80, 24).contains("permissions.mode"));
         assert_eq!(
             view.handle_key(key(KeyCode::Enter)),
@@ -894,7 +792,17 @@ mod tests {
 
     #[test]
     fn preset_with_a_missing_model_cannot_be_used() {
-        let mut view = view(&config(vec![preset("gone", "absent")]));
+        let mut view = view(vec![entry(
+            "gone",
+            false,
+            PresetViewState::Problems(vec![PresetProblem {
+                key: "default_model".to_owned(),
+                origin: RoleOrigin::Preset,
+                provider: Some("a".to_owned()),
+                model: Some("absent".to_owned()),
+                kind: PresetProblemKind::ModelMissing,
+            }]),
+        )]);
         assert!(screen(&view, 80, 24).contains("model is missing"));
         assert_eq!(
             view.handle_key(key(KeyCode::Enter)),
@@ -904,10 +812,7 @@ mod tests {
 
     #[test]
     fn active_preset_is_marked_and_other_shows_the_change() {
-        let mut view = view(&config(vec![
-            preset("same", "big"),
-            preset("other", "small"),
-        ]));
+        let mut view = view(vec![preset("same", "big"), preset("other", "small")]);
         assert!(view.entries[0].active);
         assert!(!view.entries[1].active);
         assert!(screen(&view, 120, 40).contains("* [active] same"));
@@ -925,7 +830,7 @@ mod tests {
 
     #[test]
     fn delete_asks_first() {
-        let mut view = view(&config(vec![preset("same", "big")]));
+        let mut view = view(vec![preset("same", "big")]);
         assert_eq!(
             view.handle_key(key(KeyCode::Delete)),
             ModelPresetsAction::Stay
@@ -948,7 +853,7 @@ mod tests {
 
     #[test]
     fn letters_stay_text_and_escape_first_leaves_the_field() {
-        let mut view = view(&config(Vec::new()));
+        let mut view = view(Vec::new());
         view.handle_key(key(KeyCode::Char('s')));
         for c in "qsd".chars() {
             assert_eq!(
@@ -971,13 +876,9 @@ mod tests {
 
     #[test]
     fn unreadable_prefs_are_an_error_and_block_changes() {
-        let mut config = config(vec![preset("same", "big")]);
-        config.model_prefs_broken = vec![harw_config::BrokenModelPrefs {
-            path: "model-prefs.toml".into(),
-            line: None,
-            reason: "bad".to_owned(),
-        }];
-        let mut view = view(&config);
+        let mut broken = presets(vec![preset("same", "big")]);
+        broken.broken = vec!["model-prefs.toml: bad".to_owned()];
+        let mut view = ModelPresetsView::from_view(broken);
         assert!(screen(&view, 80, 24).contains("cannot be read"));
         assert_eq!(
             view.handle_key(key(KeyCode::Enter)),
@@ -990,7 +891,7 @@ mod tests {
 
     #[test]
     fn tiny_areas_do_not_panic() {
-        let mut view = view(&config(vec![preset("other", "small")]));
+        let mut view = view(vec![preset("other", "small")]);
         for step in [None, Some(KeyCode::Delete), Some(KeyCode::Char('s'))] {
             view.mode = Mode::Browse;
             if let Some(code) = step {

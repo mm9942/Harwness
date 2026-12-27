@@ -29,7 +29,9 @@ mod change;
 mod commit;
 mod document;
 mod draft;
+mod line;
 mod preset;
+mod preset_view;
 mod scan;
 mod state;
 mod test_call;
@@ -43,6 +45,8 @@ mod web;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_types::{Principal, PrincipalKind};
 
+pub use line::manage_line;
+pub use preset_view::{PresetView, PresetViewState, PresetsView, presets_view};
 pub use test_call::{
     ExactModelTest, ModelTestBackend, ModelTestCall, ModelTestFailure, ModelTestFuture,
     ModelTestReply, ModelTestResult, ModelTestUsage, SharedModelTestBackend, test_model,

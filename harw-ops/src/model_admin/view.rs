@@ -12,8 +12,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use harw_config::{
-    ModelCapabilitiesToml, ModelCapability, ModelEntry, ModelField, ModelRef, ModelToml,
-    ModelUsage, ModelUse, ModelVisibility, ProviderToml, is_visible, provider_is_logged_in,
+    ModelCapabilitiesToml, ModelCapability, ModelEntry, ModelField, ModelRef, ModelRole, ModelToml,
+    ModelUsage, ModelUse, ModelVisibility, ProviderToml, UseLayer, is_visible,
+    provider_is_logged_in,
 };
 use harw_model_catalog::descriptor::{
     ModelDescriptor, ReasoningSupport, ToolCallingSupport, bootstrap_descriptors,
@@ -92,6 +93,38 @@ impl ModelView {
             "visible_because_used": self.visible_because_used,
         })
     }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            target: ModelRef::new(text(value, "provider")?, text(value, "id")?),
+            name: optional(value, "name", |name| name.as_str().map(str::to_owned))?,
+            aliases: list(value, "aliases", string)?,
+            context_window: optional(value, "context_window", Value::as_u64)?,
+            max_tokens: optional(value, "max_tokens", Value::as_u64)?,
+            image_input: optional(value, "image_input", Value::as_bool)?,
+            reasoning: optional(value, "reasoning", Value::as_bool)?,
+            tool_calling: optional(value, "tool_calling", Value::as_bool)?,
+            own_fields: list(value, "own_fields", |key| field_from_key(key.as_str()?))?
+                .into_iter()
+                .collect(),
+            stored_uses: list(value, "stored_uses", usage_from_json)?,
+            implied_uses: list(value, "implied_uses", usage_from_json)?,
+            lifecycle: match value.get("lifecycle")?.as_str()? {
+                "active" => "active",
+                "deprecated" => "deprecated",
+                "retirement_window" => "retirement_window",
+                "retired" => "retired",
+                _ => "unknown",
+            },
+            files: list(value, "files", |path| path.as_str().map(PathBuf::from))?,
+            favorite: flag(value, "favorite")?,
+            new: flag(value, "new")?,
+            test_model: flag(value, "test_model")?,
+            active: flag(value, "active")?,
+            hidden_by_rule: flag(value, "hidden_by_rule")?,
+            visible_because_used: flag(value, "visible_because_used")?,
+        })
+    }
 }
 
 /// Ein Anbieter in der Übersicht.
@@ -135,6 +168,32 @@ impl ProviderView {
             "models": self.models.iter().map(ModelView::to_json).collect::<Vec<_>>(),
         })
     }
+
+    /// `hidden` wird nicht gelesen, sondern aus `total` und `visible` gebildet.
+    fn from_json(value: &Value) -> Option<Self> {
+        let total = count(value, "total")?;
+        let visible = count(value, "visible")?;
+        // Sonst liefe [`Self::hidden`] über.
+        if visible > total {
+            return None;
+        }
+        Some(Self {
+            name: text(value, "name")?,
+            enabled: flag(value, "enabled")?,
+            logged_in: flag(value, "logged_in")?,
+            rule: match value.get("rule")?.as_str()? {
+                "all" => ModelVisibility::All,
+                "only" => ModelVisibility::Only,
+                "except" => ModelVisibility::Except,
+                _ => return None,
+            },
+            rule_models: list(value, "rule_models", string)?,
+            total,
+            visible,
+            new: count(value, "new")?,
+            models: list(value, "models", ModelView::from_json)?,
+        })
+    }
 }
 
 /// Die ganze Übersicht.
@@ -155,6 +214,102 @@ impl ModelsView {
             "unreadable": self.unreadable,
         })
     }
+
+    /// Gegenstück zu [`Self::to_json`]; weitere Schlüssel werden übergangen.
+    /// `None` bei jeder fehlenden oder falschen Angabe, nie eine gekürzte
+    /// Liste. Von den Verwendungen fehlen `targets` und `providers`: das JSON
+    /// trägt sie nicht, sie bleiben leer. Die Ansichten lesen Name und Ort.
+    #[must_use]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            providers: list(value, "providers", ProviderView::from_json)?,
+            unreadable: list(value, "unreadable", string)?,
+        })
+    }
+}
+
+fn string(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    string(value.get(key)?)
+}
+
+fn flag(value: &Value, key: &str) -> Option<bool> {
+    value.get(key)?.as_bool()
+}
+
+fn count(value: &Value, key: &str) -> Option<usize> {
+    usize::try_from(value.get(key)?.as_u64()?).ok()
+}
+
+/// `null` heißt unbekannt; ein fehlender Schlüssel oder ein falscher Typ ist
+/// ein Fehler.
+fn optional<T>(
+    value: &Value,
+    key: &str,
+    read: impl FnOnce(&Value) -> Option<T>,
+) -> Option<Option<T>> {
+    let entry = value.get(key)?;
+    if entry.is_null() {
+        Some(None)
+    } else {
+        read(entry).map(Some)
+    }
+}
+
+/// Alle Einträge oder gar keine.
+fn list<T>(value: &Value, key: &str, read: impl Fn(&Value) -> Option<T>) -> Option<Vec<T>> {
+    value.get(key)?.as_array()?.iter().map(read).collect()
+}
+
+/// Umkehrung von [`field_key`].
+fn field_from_key(key: &str) -> Option<ModelField> {
+    [
+        ModelField::Name,
+        ModelField::Aliases,
+        ModelField::ContextWindow,
+        ModelField::MaxTokens,
+        ModelField::ImageInput,
+        ModelField::ToolCalling,
+        ModelField::Reasoning,
+        ModelField::DefaultReasoningEffort,
+    ]
+    .into_iter()
+    .find(|field| field_key(*field) == key)
+}
+
+/// Umkehrung von [`usage_json`], ohne `targets` und `providers`.
+fn usage_from_json(value: &Value) -> Option<ModelUsage> {
+    let name = text(value, "name")?;
+    let usage = match value.get("kind")?.as_str()? {
+        "default_model" => ModelUse::DefaultModel,
+        "role" => ModelUse::Role(ModelRole::parse(&name)?),
+        "uia_worker" => ModelUse::UiaWorker(name),
+        "dod_triage" => ModelUse::DodTriage,
+        "fast_model" => ModelUse::FastModel,
+        "agent" => ModelUse::Agent(name),
+        "provider_list" => ModelUse::ProviderList(name),
+        "preset" => ModelUse::Preset(name),
+        "test_model" => ModelUse::TestModel(name),
+        "personal_uia" => ModelUse::PersonalUia(name),
+        "live_session" => ModelUse::LiveSession,
+        _ => return None,
+    };
+    Some(ModelUsage {
+        usage,
+        place: text(value, "place")?,
+        layer: optional(value, "layer", |layer| match layer.as_str()? {
+            "home" => Some(UseLayer::Home),
+            "profile" => Some(UseLayer::Profile),
+            "project" => Some(UseLayer::Project),
+            _ => None,
+        })?,
+        implied: flag(value, "implied")?,
+        targets: BTreeSet::new(),
+        providers: BTreeSet::new(),
+    })
 }
 
 /// Zeigt die Modelle eines oder aller Anbieter. Ohne `all` fehlen
@@ -337,6 +492,115 @@ impl Known<'_> {
             reported,
             own_fields,
             file: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    fn usage(usage: ModelUse, layer: Option<UseLayer>, implied: bool) -> ModelUsage {
+        ModelUsage {
+            usage,
+            place: "config.toml".to_owned(),
+            layer,
+            implied,
+            targets: BTreeSet::new(),
+            providers: BTreeSet::new(),
+        }
+    }
+
+    fn sample() -> ModelsView {
+        let model = ModelView {
+            target: ModelRef::new("p", "org/m"),
+            name: Some("Modell".to_owned()),
+            aliases: vec!["kurz".to_owned()],
+            context_window: Some(8),
+            max_tokens: None,
+            image_input: None,
+            reasoning: Some(false),
+            tool_calling: None,
+            own_fields: [ModelField::Name, ModelField::DefaultReasoningEffort]
+                .into_iter()
+                .collect(),
+            stored_uses: vec![
+                usage(
+                    ModelUse::Role(ModelRole::CompactionSummary),
+                    Some(UseLayer::Home),
+                    false,
+                ),
+                usage(ModelUse::Preset("büro".to_owned()), None, false),
+                usage(ModelUse::LiveSession, Some(UseLayer::Project), false),
+            ],
+            implied_uses: vec![usage(ModelUse::FastModel, Some(UseLayer::Profile), true)],
+            lifecycle: "retirement_window",
+            files: vec![PathBuf::from("/x/models/m.toml")],
+            favorite: true,
+            new: false,
+            test_model: true,
+            active: true,
+            hidden_by_rule: true,
+            visible_because_used: true,
+        };
+        ModelsView {
+            providers: vec![ProviderView {
+                name: "p".to_owned(),
+                enabled: true,
+                logged_in: false,
+                rule: ModelVisibility::Except,
+                rule_models: vec!["org/m".to_owned()],
+                total: 2,
+                visible: 1,
+                new: 0,
+                models: vec![model],
+            }],
+            unreadable: vec!["personal_uia".to_owned()],
+        }
+    }
+
+    #[test]
+    fn view_survives_json() {
+        let view = sample();
+        let mut value = view.to_json();
+        value["action"] = json!("manage");
+        value["presets"] = json!({});
+        assert_eq!(ModelsView::from_json(&value), Some(view));
+    }
+
+    #[test]
+    fn unknown_lifecycle_stays_unknown() {
+        let mut value = sample().to_json();
+        value["providers"][0]["models"][0]["lifecycle"] = json!("sunset");
+        let read = ModelsView::from_json(&value);
+        assert_eq!(
+            read.map(|view| view.providers[0].models[0].lifecycle),
+            Some("unknown")
+        );
+    }
+
+    #[test]
+    fn malformed_json_is_no_view() {
+        assert_eq!(ModelsView::from_json(&json!({})), None);
+        assert_eq!(ModelsView::from_json(&json!({ "providers": [] })), None);
+        for (pointer, bad) in [
+            ("/providers", json!(null)),
+            ("/unreadable", json!([1])),
+            ("/providers/0/rule", json!("some")),
+            ("/providers/0/visible", json!(3)),
+            ("/providers/0/models", json!([{}])),
+            ("/providers/0/models/0/context_window", json!("8")),
+            ("/providers/0/models/0/own_fields", json!(["colour"])),
+            ("/providers/0/models/0/stored_uses/0/kind", json!("other")),
+            ("/providers/0/models/0/stored_uses/0/layer", json!("system")),
+        ] {
+            let mut value = sample().to_json();
+            let slot = value.pointer_mut(pointer);
+            assert!(slot.is_some(), "{pointer}");
+            if let Some(slot) = slot {
+                *slot = bad;
+            }
+            assert_eq!(ModelsView::from_json(&value), None, "{pointer}");
         }
     }
 }

@@ -2373,6 +2373,7 @@ fn handle_manage(
         let view = model_admin::view(ctx, None, true)?;
         let mut data = view.to_json();
         data["action"] = json!("manage");
+        data["presets"] = model_admin::presets_view(ctx)?.to_json();
         return Ok(OpOutput {
             text: manage_overview(&view),
             data: Some(data),
@@ -4450,6 +4451,201 @@ mod remote_tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn manage_line_is_read_back_unchanged() -> TestResult {
+        use model_admin::{ModelChange, OwnValues, VisibilityRule};
+        let config = ResolvedConfig::default();
+        let target = ModelRef::new("p", "org/modell-ü%20");
+        let other = ModelRef::new("q", "org/modell-ü%20");
+        let ids = vec!["m1".to_owned(), "größe%".to_owned()];
+        let provider = "p".to_owned();
+        let values = OwnValues {
+            name: Some("auto".to_owned()),
+            aliases: Some(vec![
+                "--confirm".to_owned(),
+                " 100 % Ärger + mehr ".to_owned(),
+            ]),
+            context_window: Some(8),
+            max_tokens: Some(4),
+            image_input: Some(true),
+            tool_calling: Some(false),
+            reasoning: Some(true),
+            default_reasoning_effort: Some(harw_types::ReasoningEffort::Xhigh),
+        };
+        let changes = [
+            ModelChange::Add {
+                target: target.clone(),
+                values: values.clone(),
+            },
+            ModelChange::Add {
+                target: target.clone(),
+                values: OwnValues::default(),
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values,
+                reset: std::collections::BTreeSet::new(),
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values: OwnValues::default(),
+                reset: [
+                    harw_config::ModelField::Name,
+                    harw_config::ModelField::Aliases,
+                    harw_config::ModelField::DefaultReasoningEffort,
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ModelChange::Remove {
+                target: target.clone(),
+                replacement: None,
+            },
+            ModelChange::Remove {
+                target: target.clone(),
+                replacement: Some(other.clone()),
+            },
+            ModelChange::Show {
+                provider: provider.clone(),
+                models: ids.clone(),
+            },
+            ModelChange::Hide {
+                provider: provider.clone(),
+                models: ids.clone(),
+                replacement: None,
+            },
+            ModelChange::Hide {
+                provider: provider.clone(),
+                models: ids.clone(),
+                replacement: Some(other),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: Vec::new(),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: ids.clone(),
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::All,
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Only(ids.clone()),
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Except(ids),
+            },
+            ModelChange::Favorite {
+                target: target.clone(),
+                on: true,
+            },
+            ModelChange::Favorite {
+                target: target.clone(),
+                on: false,
+            },
+            ModelChange::Move {
+                target: target.clone(),
+                position: 0,
+            },
+            ModelChange::SetTestModel { target },
+            ModelChange::SavePreset {
+                name: "Büro 50% günstig".to_owned(),
+                label: None,
+            },
+            ModelChange::SavePreset {
+                name: "-n".to_owned(),
+                label: Some("--label".to_owned()),
+            },
+            ModelChange::UsePreset {
+                name: "zu Hause".to_owned(),
+            },
+            ModelChange::UsePreset {
+                name: "pick".to_owned(),
+            },
+            ModelChange::DeletePreset {
+                name: "%41".to_owned(),
+            },
+        ];
+        for change in changes {
+            let line = model_admin::manage_line(&change).ok_or(TestError::Missing("Zeile"))?;
+            let request = manage_request(&config, Some(&line))
+                .map_err(ctx("lesen"))?
+                .ok_or(TestError::Missing("Änderung"))?;
+            assert_eq!(request.change, change, "{line}");
+            assert_eq!(request.line, line);
+            assert!(request.confirm.is_none(), "{line}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manage_line_refuses_what_the_grammar_cannot_say() {
+        use model_admin::{ModelChange, OwnValues, VisibilityRule};
+        let target = ModelRef::new("p", "m");
+        let provider = "p".to_owned();
+        let changes = [
+            ModelChange::SavePreset {
+                name: "n".to_owned(),
+                label: Some(String::new()),
+            },
+            ModelChange::UsePreset {
+                name: "a\nb".to_owned(),
+            },
+            // Die Eingabezeile des Terminals nähme die Anführungszeichen weg.
+            ModelChange::SetTestModel {
+                target: ModelRef::new("p", "a\"b\""),
+            },
+            ModelChange::SetTestModel {
+                target: ModelRef::new("p", "zwei teile"),
+            },
+            ModelChange::SetTestModel {
+                target: ModelRef::new("a/b", "m"),
+            },
+            ModelChange::Show {
+                provider: provider.clone(),
+                models: Vec::new(),
+            },
+            ModelChange::MarkSeen {
+                provider: provider.clone(),
+                models: vec!["--confirm".to_owned()],
+            },
+            ModelChange::SetRule {
+                provider: provider.clone(),
+                rule: VisibilityRule::Only(Vec::new()),
+            },
+            ModelChange::SetRule {
+                provider,
+                rule: VisibilityRule::Except(Vec::new()),
+            },
+            ModelChange::Add {
+                target: target.clone(),
+                values: OwnValues {
+                    aliases: Some(Vec::new()),
+                    ..OwnValues::default()
+                },
+            },
+            ModelChange::Edit {
+                target: target.clone(),
+                values: OwnValues {
+                    name: Some("n".to_owned()),
+                    ..OwnValues::default()
+                },
+                reset: [harw_config::ModelField::Name].into_iter().collect(),
+            },
+            ModelChange::Move {
+                target,
+                position: usize::MAX,
+            },
+        ];
+        for change in changes {
+            assert_eq!(model_admin::manage_line(&change), None, "{change:?}");
+        }
     }
 
     #[test]
