@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: use superpowers:subagent-driven-development
 > or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox
 > syntax. The owner requested this separate plan on 24 December 2026 and has since released
-> the build: #180 is merged. Q is reviewed below, R is in progress, S to AB are not started.
+> the build: #180 is merged. Q is reviewed below, R is done, S is done except for the macro, T to AB are not started.
 > Merging still needs owner direction.
 
 **Goal:** Give agents a typed, composable internal Python toolkit with meaningful approvals
@@ -61,8 +61,8 @@ S7 uses J–P; S8 uses Q–AB. No automatic rebase or execution is authorized by
 | Package | Deliverable | Depends on | Status |
 |---|---|---|---|
 | Q | Rebase review, architecture and capability contracts | #180 merged; explicit execution direction | Reviewed; baseline test snapshot open |
-| R | Pure IR, value types, canonical digest and validator | Q | In progress |
-| S | Macro-generated operations + fluent Rust/model builders | R | Planned |
+| R | Pure IR, value types, canonical digest and validator | Q | Done |
+| S | Macro-generated operations + fluent Rust/model builders | R | Operations, catalog and builder done; `py_operation!` open |
 | T | Workbench draft/freeze/artifact store + scoped provider/discovery | R, S | Planned |
 | U | Review renderer, exact approval binding, registry/authority | T | Planned |
 | V | Typed launch through existing Job System, single end-to-end CSV slice | U | Planned |
@@ -452,18 +452,18 @@ freeze(checked, ResolvedBindings) → Result<FrozenPlan, PyError> produces canon
 digest for versioned IR including resolved identities/effects. Model wire and
 Rust builder use same checked draft.
 
-- [ ] Write tests in ir_contract.rs: rejects_unknown_schema_and_fields,
+- [x] Write tests in ir_contract.rs: rejects_unknown_schema_and_fields,
   rejects_duplicate_step_missing_input_cycle_and_bad_types, rejects_unbounded_graph,
   rejects_duplicate_output_and_invalid_path, canonical_digest_is_stable,
   every_execution_relevant_change_changes_digest.
   Include content-only input change, adapter/env revisions, network and bounds,
   ordering of semantic map fields, invalid Unicode/path traversal and nonfinite numbers.
-- [ ] Run cargo test -p harw-python-core --test ir_contract; red.
-- [ ] Implement closed tagged enums, versioned schema and bounded validation
+- [x] Run cargo test -p harw-python-core --test ir_contract; red.
+- [x] Implement closed tagged enums, versioned schema and bounded validation
   independent of CPython. Canonical encoding/digest domain explicit;
   never use Display strings as identity. Define safe path request separate
   from resolved handle; allocator and authority kept outside.
-- [ ] Run same tests + cargo test -p harw-python-core; assert compile without PyO3
+- [x] Run same tests + cargo test -p harw-python-core; assert compile without PyO3
   or async runtime dependencies. Commit scope only.
 
 ## Task S — Macro-generated operation catalog and Builder
@@ -479,6 +479,12 @@ Builder method, PyNode constructor and dispatch key, schema, effect template,
 concurrency declaration. Builder.finish/build → Result<PyPlanDraft, PyError>;
 model JSON decoding calls same operation constructors and validator. No Python
 dependency on macro crate; actual dispatch adapter registered separately.
+
+State: `src/{expr,operation,builder}.rs` and both contract tests exist. The four
+operations are written by hand in the shape the macro has to generate: a constant id,
+`node(..)`, `descriptor()`. The dispatch key is the `OperationId`; there is no second key.
+`may_overlap` is the instance-level conflict check. Still open are `py_operation!`, its
+compile-fail tests and the switch of the four operations to it, so no box below is ticked.
 
 - [ ] Macro compile tests: reject_duplicate_operation_ids_in_declaration,
   reject_missing_effects_and_concurrency, reject_unsupported_argument_schema.
