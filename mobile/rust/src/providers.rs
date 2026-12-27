@@ -6,6 +6,10 @@
 //! readable until the user replaces the key.
 
 mod app_models;
+#[cfg(feature = "app-provider-management")]
+mod local_translation;
+#[cfg(feature = "app-provider-management")]
+pub use local_translation::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit};
 pub use app_models::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider};
 
 use std::path::PathBuf;

@@ -1,0 +1,326 @@
+//! In-process local API translation for an explicitly selected app provider.
+//! This is not a remote Harwness owner grant, unattended agent or job ledger.
+//! The application must show the exact review and obtain a fresh user action
+//! before execute; it independently verifies the captured page before applying
+//! the candidate. No remote/UIA/default selection is silently substituted.
+
+use super::{ProviderStore, internal, route_config, route_revision, ensure_outside_runtime, ROUTE_WRITES};
+use crate::{home::AppHome, secrets::{KeystoreSecretResolver, route_credential_epoch, route_secret_slot, route_target_slot}, types::MobileError};
+use harw_config::{ResolvedConfig, ModelRef, SecretRef, app_models::{AppModelRole, AppModelSelection, profile}};
+use harw_core::{ConversationHistory, ModelRequest, model::StopReason};
+use harw_extension_api::LoadedInstructions;
+use harw_protocol::app_adapter::page::literal_translation;
+use harw_provider_http::{ExactRequestAdmission, build_exact_backend_with_admission};
+use harw_types::{ModelId, ProviderId, cancel::{CancelReason, CancelToken}};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use zeroize::Zeroizing;
+
+const REVIEW_TTL: Duration = Duration::from_secs(120);
+const SEND_TTL: Duration = Duration::from_secs(30);
+const MAX_OUTPUT: u32 = 4096;
+const MAX_INPUT_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, uniffi::Record)]
+pub struct LocalTranslationReview {
+    pub provider: String,
+    pub model: String,
+    /// Effective HTTPS or loopback API base, not an account credential.
+    pub endpoint: String,
+    pub source_locale: String,
+    pub target_locale: String,
+    pub values_count: u32,
+    pub input_bytes: u32,
+    pub max_output_tokens: u32,
+}
+
+#[derive(uniffi::Record)]
+pub struct LocalTranslationCandidate {
+    pub values: Vec<String>,
+    /// Measured provider usage, not a financial settlement.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Clone)]
+struct Pin {
+    home: AppHome,
+    target: ModelRef,
+    endpoint: String,
+    route_revision: String,
+    config_digest: [u8; 32],
+    credential_epoch: u64,
+}
+
+fn unavailable() -> MobileError {
+    internal("The selected local translation route is unavailable or changed")
+}
+
+impl Pin {
+    /// Called under the shared provider write lock. Only an explicitly
+    /// configured local API route with its destination-bound keystore key.
+    fn capture(home: &AppHome, secrets: &KeystoreSecretResolver) -> Result<(Self, ResolvedConfig), MobileError> {
+        let active = harw_home::active_profile_name(home.home());
+        if harw_home::profile_dir(home.home(), &active).map_err(|_| unavailable())? != home.profile_dir() {
+            return Err(unavailable());
+        }
+        let config = route_config(home)?;
+        let choices = profile::load(home.profile_dir()).map_err(|_| unavailable())?;
+        let AppModelSelection::Exact { provider, model } = choices.selection(AppModelRole::Translation) else {
+            return Err(unavailable());
+        };
+        super::check_id(&provider).map_err(|_| unavailable())?;
+        let target = choices.resolve(&config, AppModelRole::Translation)
+            .map_err(|_| unavailable())?.ok_or_else(unavailable)?;
+        if target != ModelRef::new(provider, model) { return Err(unavailable()); }
+        let route = config.providers.get(&target.provider).ok_or_else(unavailable)?;
+        if !matches!(route.api.as_str(), "openai-chat" | "openai-responses" | "anthropic-messages")
+            || route.api_key.is_some() || !route.headers.is_empty() || route.auth_header.as_deref() == Some("none")
+        {
+            return Err(unavailable());
+        }
+        // Do not fall back to process environment, a file credential, another
+        // account, a custom secret header or shared OAuth session.
+        let Some(SecretRef::Secrets(slot)) = route.auth.as_ref() else { return Err(unavailable()); };
+        let bound = route_target_slot(&target.provider, &route.api, &route.base_url);
+        if route_secret_slot(&target.provider, route) != Some(slot.as_str())
+            || (slot != &bound && slot != &bound.replacen("route-v-", "route-w-", 1))
+            || !secrets.has(slot) { return Err(unavailable()); }
+        let model_config = config.find_model(&target).ok_or_else(unavailable)?;
+        let endpoint = ExactRequestAdmission::effective_endpoint(route).map_err(|_| unavailable())?;
+        let file = home.providers_dir().join(format!("{}.toml", target.provider));
+        let route_revision = route_revision(&file).ok_or_else(unavailable)?;
+        // No API key or provider headers may enter the digest. The provider and
+        // model settings are otherwise sealed together, including rate policy.
+        let serialized = Zeroizing::new(serde_json::to_vec(&(route, model_config)).map_err(|_| unavailable())?);
+        let config_digest = blake3::derive_key("harwness.app.local-translation.route.v1", &serialized);
+        let pin = Self { home: home.clone(), target, endpoint, route_revision, config_digest,
+            credential_epoch: route_credential_epoch() };
+        Ok((pin, config))
+    }
+    fn matches(&self, fresh: &Self) -> bool {
+        self.home.profile_dir() == fresh.home.profile_dir()
+            && self.target == fresh.target && self.endpoint == fresh.endpoint
+            && self.route_revision == fresh.route_revision && self.config_digest == fresh.config_digest
+            && self.credential_epoch == fresh.credential_epoch
+    }
+    fn current(&self, secrets: &KeystoreSecretResolver) -> bool {
+        let Ok(_lock) = ROUTE_WRITES.lock() else { return false; };
+        Self::capture(&self.home, secrets).is_ok_and(|(fresh, _)| self.matches(&fresh))
+    }
+}
+
+/// Frozen, short-lived, single-use native review. Source text stays in memory
+/// and is removed from this object at execution or cancellation. No file/job
+/// writes, tools, fallback, retry or automatic URL fetching.
+#[derive(uniffi::Object)]
+pub struct LocalTranslationPermit {
+    pin: Pin,
+    secrets: KeystoreSecretResolver,
+    review: LocalTranslationReview,
+    input: Mutex<Option<Zeroizing<String>>>,
+    created: Instant,
+    cancel: CancelToken,
+}
+
+#[uniffi::export]
+impl ProviderStore {
+    /// Prepare without sending. The caller must display the reviewed route,
+    /// language pair and the exact captured source before allowing execution.
+    pub fn prepare_local_translation(&self, source_locale: String, target_locale: String,
+        values: Vec<String>) -> Result<Arc<LocalTranslationPermit>, MobileError> {
+        ensure_outside_runtime()?;
+        let values = Zeroizing::new(values);
+        let input = Zeroizing::new(literal_translation::encode(&source_locale, &target_locale,
+            values.iter().map(String::as_str)).filter(|input| input.len() <= MAX_INPUT_BYTES)
+            .ok_or_else(|| internal("Invalid or oversized local translation input"))?);
+        let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
+        let (pin, _) = Pin::capture(&self.home, &self.secrets)?;
+        let review = LocalTranslationReview {
+            provider: pin.target.provider.clone(), model: pin.target.id.clone(), endpoint: pin.endpoint.clone(),
+            source_locale, target_locale, values_count: values.len() as u32,
+            input_bytes: input.len() as u32, max_output_tokens: MAX_OUTPUT,
+        };
+        Ok(Arc::new(LocalTranslationPermit { pin, secrets: self.secrets.clone(),
+            review, input: Mutex::new(Some(input)), created: Instant::now(), cancel: CancelToken::new() }))
+    }
+}
+
+#[uniffi::export]
+impl LocalTranslationPermit {
+    pub fn review(&self) -> LocalTranslationReview { self.review.clone() }
+
+    /// Discard review or cancel in-flight request. If already transmitted,
+    /// provider charges may still occur; this does not assert remote cancellation.
+    pub fn cancel(&self) {
+        self.cancel.cancel(CancelReason::User);
+        if let Ok(mut input) = self.input.lock() { input.take(); }
+    }
+
+    /// Explicit confirmed user action only. A timeout/rejection is not
+    /// retryable on this permit, and cannot produce an applicable candidate.
+    pub fn execute_confirmed(&self) -> Result<LocalTranslationCandidate, MobileError> {
+        ensure_outside_runtime()?;
+        let input = self.input.lock().map_err(|_| unavailable())?.take().ok_or_else(unavailable)?;
+        if self.created.elapsed() > REVIEW_TTL || self.cancel.is_cancelled() {
+            return Err(unavailable());
+        }
+        let mut config = {
+            let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
+            let (fresh, config) = Pin::capture(&self.pin.home, &self.secrets)?;
+            if !self.pin.matches(&fresh) { return Err(unavailable()); }
+            config
+        };
+        config.harness.default_provider = Some(self.pin.target.provider.clone());
+        config.harness.default_model = Some(self.pin.target.id.clone());
+        config.env_layer.clear();
+        let backend = build_exact_backend_with_admission(&config, &self.pin.target.provider,
+            self.pin.home.home(), Some(&self.secrets), None, Some(ExactRequestAdmission::require_scope()))
+            .map_err(|_| unavailable())?;
+        let provider = ProviderId::try_from_str(self.pin.target.provider.as_str()).map_err(|_| unavailable())?;
+        let model = ModelId::try_from_str(self.pin.target.id.as_str()).map_err(|_| unavailable())?;
+        let mut history = ConversationHistory::new();
+        history.push_user_text(input.as_str());
+        let request = ModelRequest::new(LoadedInstructions {
+            system_prompt: literal_translation::INSTRUCTION.into(), fragments: Vec::new(),
+        }, Vec::new(), history, Vec::new())
+            .with_provider_id(Some(provider)).with_model_id(Some(model))
+            .with_max_output_tokens(Some(MAX_OUTPUT)).with_cancel_token(self.cancel.clone());
+        let pin = self.pin.clone();
+        let secrets = self.secrets.clone();
+        let stop = self.cancel.clone();
+        let created = self.created;
+        let sent = Arc::new(AtomicBool::new(false));
+        let dispatched = sent.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|_| internal("Could not start local translation runtime"))?;
+        let response = runtime.block_on(async { tokio::time::timeout(SEND_TTL,
+            ExactRequestAdmission::with_scope(move || {
+                !stop.is_cancelled() && created.elapsed() <= REVIEW_TTL && pin.current(&secrets)
+                    && dispatched.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            }, backend.respond(request))).await })
+            .map_err(|_| internal("Local translation timed out; no automatic retry"))?
+            .map_err(|_| internal("Local translation request failed; no automatic retry"))?;
+        if !sent.load(Ordering::SeqCst) || self.cancel.is_cancelled()
+            || !self.pin.current(&self.secrets)
+            || response.stop != StopReason::EndTurn || !response.tool_calls.is_empty()
+            || response.usage.prompt_tokens() == 0 || response.usage.output_tokens == 0
+            || response.usage.output_tokens > u64::from(MAX_OUTPUT) {
+            return Err(unavailable());
+        }
+        let body = Zeroizing::new(response.message.ok_or_else(unavailable)?);
+        let values = literal_translation::decode(&body, self.review.values_count as usize)
+            .ok_or_else(|| internal("Provider returned an invalid literal translation"))?;
+        Ok(LocalTranslationCandidate { values, input_tokens: response.usage.prompt_tokens(),
+            output_tokens: response.usage.output_tokens })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{providers::{AppFunction, AppModelChoice}, secrets::test_support::MemoryKeystore,
+        types::{ProviderKind, ProviderRoute}};
+    use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    #[test]
+    fn actual_local_api_translation_is_exact_and_single_use() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let dir = tempfile::tempdir()?;
+        let store = ProviderStore::new(dir.path().to_str().ok_or("invalid path")?.into(), MemoryKeystore::new())?;
+        let route = ProviderRoute { id: "local-fixture".into(), kind: ProviderKind::OpenAiCompatible,
+            base_url: format!("http://127.0.0.1:{port}/v1"), default_model: "literal-test".into(),
+            has_secret: false, active: false };
+        {
+            // Exercise the real persistent route and credential registration
+            // without a separate discovery network call in the fixture.
+            let _guard = ROUTE_WRITES.lock().map_err(|_| "lock")?;
+            let mut prepared = store.prepare(&route, b"synthetic-fixture-key", &[])?;
+            prepared.provider.stream = Some(false);
+            prepared.text = toml::to_string(&prepared.provider)?;
+            store.persist_prepared(prepared)?;
+        }
+        let prepare = || store.prepare_local_translation("ja".into(), "de".into(),
+            vec!["こんにちは".into(), "Café".into()]);
+        let choice = AppModelChoice::Exact { provider: route.id.clone(), model: route.default_model.clone() };
+        assert!(prepare().is_err()); // Disabled by default.
+        let _ = store.set_app_model_assignment(AppFunction::Translation, AppModelChoice::HostDefault);
+        assert!(prepare().is_err()); // Remote/default choices never authorize local dispatch.
+        store.set_app_model_assignment(AppFunction::Translation, choice.clone())?;
+        let stale = prepare()?;
+        store.set_app_model_assignment(AppFunction::Translation, AppModelChoice::Disabled)?;
+        assert!(stale.execute_confirmed().is_err());
+        assert!(stale.execute_confirmed().is_err());
+        store.set_app_model_assignment(AppFunction::Translation, choice.clone())?;
+        let cancelled = prepare()?;
+        cancelled.cancel();
+        assert!(cancelled.execute_confirmed().is_err());
+        let old_key = prepare()?;
+        {
+            let _guard = ROUTE_WRITES.lock().map_err(|_| "lock")?;
+            let current = store.read_all()?;
+            let prepared = store.prepare(&route, b"synthetic-fixture-key", &current)?;
+            store.persist_prepared(prepared)?;
+        }
+        assert!(old_key.execute_confirmed().is_err()); // Even same bytes in a fresh credential slot invalidate review.
+        let approved = prepare()?;
+        let review = approved.review();
+        assert_eq!(review.provider, route.id);
+        assert_eq!(review.model, route.default_model);
+        assert_eq!(review.endpoint, route.base_url);
+        assert_eq!(review.values_count, 2);
+        // All preparations and denials are local: no TCP connection so far.
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let server = std::thread::spawn(move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let end = Instant::now() + Duration::from_secs(8);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            let mut authorized = false;
+            let mut total = 0;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line)?;
+                total += n;
+                if n == 0 || total > 16384 { return Err("invalid headers".into()); }
+                if line == "\r\n" { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse::<usize>().ok(); }
+                    if name.eq_ignore_ascii_case("authorization") { authorized = value.trim() == "Bearer synthetic-fixture-key"; }
+                }
+            }
+            assert!(authorized);
+            let mut request = vec![0; length.filter(|n| *n <= 32768).ok_or("invalid length")?];
+            reader.read_exact(&mut request)?;
+            let request: serde_json::Value = serde_json::from_slice(&request)?;
+            assert_eq!(request["model"], "literal-test");
+            let body = serde_json::json!({"id":"fixture","object":"chat.completion","created":0,
+                "model":"literal-test","choices":[{"index":0,"message":{"role":"assistant",
+                    "content":r#"{"values":["Hallo","Kaffee"]}"#},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}
+            }).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body)?;
+            Ok(request)
+        });
+        let result = approved.execute_confirmed()?;
+        assert_eq!(result.values, ["Hallo", "Kaffee"]);
+        assert_eq!((result.input_tokens, result.output_tokens), (12, 8));
+        assert!(approved.execute_confirmed().is_err());
+        let request = server.join().map_err(|_| "fixture thread")??;
+        let text = request.to_string();
+        assert!(text.contains("こんにちは") && text.contains("Café"));
+        assert!(!text.contains("synthetic-fixture-key"));
+        Ok(())
+    }
+}
