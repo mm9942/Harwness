@@ -2677,10 +2677,10 @@ fn deferred_chat_input_allowed(app: &ChatApp) -> bool {
 
 /// Offers pasted text to an open view; `true` when the view consumed it.
 fn paste_into_overlay(app: &mut ChatApp, text: &str) -> bool {
-    matches!(
-        app.session_ui.overlay.as_mut(),
-        Some(Overlay::View(view)) if view.handle_paste(text)
-    )
+    match app.session_ui.overlay.as_mut() {
+        Some(Overlay::View(view)) => view.handle_paste(text),
+        _ => false,
+    }
 }
 
 /// Applies the TTY owner's focus before chat scroll, prompts, or composer.
