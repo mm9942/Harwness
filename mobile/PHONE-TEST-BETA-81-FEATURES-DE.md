@@ -471,11 +471,19 @@ können dort ebenfalls geschrieben haben.
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
 Speicher einen Verweis auf ihre Quelle. Solange solche Vorschläge dort
-liegen, kann eine ältere Serverversion den Speicher nicht öffnen. Frühere
-Testversionen haben bei der manuellen Prüfung keinen solchen Verweis
-gespeichert. Ihre offenen Vorschläge laufen beim Wechsel ab. Für neue
-Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
-Erinnerungen bleiben erhalten.
+liegen, kann eine ältere Serverversion den Speicher nicht öffnen.
+
+**Vor dem Wechsel zurück** mit der neuen Version noch einmal sichern.
+Die erste Sicherung enthält keine späteren Einträge oder Änderungen.
+Die frische Sicherung zuerst in einem getrennten, privaten Verzeichnis
+wiederherstellen und dort mit der vorgesehenen Serverversion prüfen.
+Offene Vorschläge, Freigaben und abgeleitete Einträge werden beim Sichern
+entfernt. Freigaben musst du nach der Wiederherstellung neu erteilen.
+
+Frühere Testversionen haben bei der manuellen Prüfung keinen Verweis
+auf die Quelle gespeichert. Ihre offenen Vorschläge laufen beim Update ab.
+Für neue Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
+Erinnerungen bleiben beim Update erhalten.
 
 Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
 kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem
