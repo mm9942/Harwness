@@ -494,6 +494,13 @@ impl RemoteHarwness {
         renewal::current(&self.link)
     }
 
+    /// Pin the current transport for one approved job and chat session.
+    /// The native caller must check its installation grant for every operation.
+    #[must_use]
+    pub fn paired_app_port(&self, job: harw_types::WorkId, session: harw_types::SessionId) -> PairedAppPort {
+        PairedAppPort { port: self.port(), link: self.link.clone(), job, session }
+    }
+
     /// Die Sitzungen, die der Host kennt und die dieser Client sehen darf.
     ///
     /// # Fehler
@@ -2592,5 +2599,55 @@ mod tests {
         }
         assert_eq!(sent(&creates_in)?.len(), 1);
         Ok(())
+    }
+}
+
+/// Restricted paired transport. Re-enroll after a connection replacement.
+pub struct PairedAppPort {
+    port: Arc<dyn SessionPort>,
+    link: renewal::Link,
+    job: harw_types::WorkId,
+    session: harw_types::SessionId,
+}
+
+impl PairedAppPort {
+    fn current(&self) -> std::result::Result<(), PortError> {
+        if Arc::ptr_eq(&self.port, &renewal::current(&self.link)) {
+            Ok(())
+        } else {
+            Err(PortError::Revoked)
+        }
+    }
+
+    /// Forward only operations for the pinned work ID.
+    ///
+    /// # Errors
+    /// Returns the transport error or revocation. Never retry mutations blindly.
+    pub async fn app_adapter_job(&self, request: harw_protocol::app_adapter::Request)
+        -> std::result::Result<harw_protocol::app_adapter::Reply, PortError>
+    {
+        if request.job() != &self.job { return Err(PortError::Revoked); }
+        self.current()?;
+        let reply = self.port.app_adapter_job(request).await;
+        self.current()?;
+        reply
+    }
+
+    /// Submit a plain message to the pinned session using the existing session RPC.
+    ///
+    /// # Errors
+    /// Rejects attachments, forced sends, rewinds and replaced connections.
+    pub async fn submit(&self, params: SubmitParams)
+        -> std::result::Result<harw_protocol::session_wire::SubmitResult, PortError>
+    {
+        if params.session_id != self.session || params.force || params.rewind_before.is_some()
+            || !params.files.is_empty() || !params.images.is_empty()
+        {
+            return Err(PortError::Revoked);
+        }
+        self.current()?;
+        let reply = self.port.submit(params).await;
+        self.current()?;
+        reply
     }
 }

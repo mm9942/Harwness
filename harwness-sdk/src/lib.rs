@@ -457,7 +457,7 @@ pub use remote::{
     ProjectCreateRefusalV1, ProjectCreationV1, ProjectFolderDecisionV1, ProjectMemoryChangeV1,
     ProjectMemorySettingsV1, ProjectMemorySourceV1, ProjectMemoryStateV1, ProjectMemoryUpdateV1,
     ProjectMemoryV1, ProjectNameV1, ProjectSourcePinV1, RemoteAttachment, RemoteBuilder,
-    RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
+    PairedAppPort, RemoteHarwness, RemoteSession, RemoteSessionInfo, SessionRowV1, WorkspaceV1,
 };
 #[cfg(feature = "remote")]
 pub use remote_error::{
