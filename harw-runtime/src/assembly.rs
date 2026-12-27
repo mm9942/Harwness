@@ -1533,6 +1533,43 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
     identity
 }
 
+/// Ein bereits geladener Konfigurationsstand samt der Angaben, unter denen er
+/// geladen wurde ([`RuntimeAssemblyBuilder::with_loaded_config`]).
+struct LoadedConfig {
+    home: PathBuf,
+    cwd: PathBuf,
+    model_override: Option<String>,
+    config: ResolvedConfig,
+    agents: ConfigAgents,
+    trust: ConfigTrustReport,
+}
+
+impl LoadedConfig {
+    /// Der Stand, wenn ein erneutes Laden für `spec` dieselben Layer und
+    /// dieselbe Vertrauenslage sähe; sonst `None`.
+    fn reusable_for(
+        self,
+        spec: &RuntimeSpec,
+    ) -> Option<(ResolvedConfig, ConfigAgents, ConfigTrustReport)> {
+        if self.home != spec.home
+            || self.cwd != spec.cwd
+            || self.model_override != spec.model_override
+        {
+            return None;
+        }
+        // Seit dem Laden kann `<projekt>/.harw` entstanden, das Vertrauen
+        // entzogen bzw. der Inhalt geändert oder das Profil gewechselt worden
+        // sein. Die Prüfung liest keine Konfiguration. Ist die Lage nicht
+        // lesbar, meldet das volle Laden den Fehler.
+        let current = harw_home::config_layers_report_at(&spec.home, &spec.cwd).ok()?;
+        // Der Lader hängt höchstens die Projekt-Einstellungen hinten an.
+        let same_trust = current.untrusted_repo == self.trust.untrusted_repo
+            && current.status == self.trust.trust_status
+            && self.trust.layers.starts_with(&current.layers);
+        same_trust.then_some((self.config, self.agents, self.trust))
+    }
+}
+
 /// Baut eine [`RuntimeAssembly`] Schritt für Schritt.
 ///
 /// # Beschreibung
@@ -1541,6 +1578,8 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 /// dann bewusst, statt durch einen erfundenen Vorgabewert ersetzt zu werden.
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
+    /// Siehe [`Self::with_loaded_config`].
+    loaded_config: Option<Box<LoadedConfig>>,
     #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
     remote_child_dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
     personal_selection: Option<PersonalAssemblySelection>,
@@ -1611,6 +1650,8 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeAssemblyBuilder")
             .field("entry", &self.spec.entry)
+            // Nie der Inhalt der Konfiguration.
+            .field("loaded_config", &self.loaded_config.is_some())
             .field("model", &self.model)
             .field("stores", &self.stores)
             .field("agent_job_store", &self.agent_job_store.is_some())
@@ -1645,6 +1686,36 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
 }
 
 impl RuntimeAssemblyBuilder {
+    /// Übergibt einen bereits geladenen Konfigurationsstand, damit
+    /// [`Self::build`] ihn nicht ein zweites Mal liest.
+    ///
+    /// # Argumente
+    /// - `spec` (`&RuntimeSpec`): die Beschreibung, mit der **geladen** wurde,
+    ///   nicht die dieses Builders.
+    /// - `loaded`: das unveränderte Ergebnis von
+    ///   [`load_config_with_agents`] für genau diese `spec`.
+    ///
+    /// [`Self::build`] lädt neu, wenn sich Home, Arbeitsverzeichnis,
+    /// Modellwahl, Profil oder Vertrauenslage unterscheiden. Ein eingebetteter
+    /// Lauf ignoriert den Stand.
+    #[must_use]
+    pub fn with_loaded_config(
+        mut self,
+        spec: &RuntimeSpec,
+        loaded: (ResolvedConfig, ConfigAgents, ConfigTrustReport),
+    ) -> Self {
+        let (config, agents, trust) = loaded;
+        self.loaded_config = Some(Box::new(LoadedConfig {
+            home: spec.home.clone(),
+            cwd: spec.cwd.clone(),
+            model_override: spec.model_override.clone(),
+            config,
+            agents,
+            trust,
+        }));
+        self
+    }
+
     /// Selects the isolated root assembly for the exact catalog binding and
     /// model route. Only the local coordinator supplies this selection.
     #[must_use]
@@ -2078,6 +2149,7 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
+            loaded_config,
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             remote_child_dispatch,
             mut personal_selection,
@@ -2350,7 +2422,10 @@ impl RuntimeAssemblyBuilder {
                     },
                 )
             }
-            None => load_config_with_agents(&spec)?,
+            None => match loaded_config.and_then(|loaded| (*loaded).reusable_for(&spec)) {
+                Some(loaded) => loaded,
+                None => load_config_with_agents(&spec)?,
+            },
         };
         #[cfg(all(target_os = "linux", feature = "eop-agent-outbound"))]
         if network_worker {
@@ -9320,6 +9395,7 @@ impl RuntimeAssembly {
     pub fn builder(spec: RuntimeSpec) -> RuntimeAssemblyBuilder {
         RuntimeAssemblyBuilder {
             spec,
+            loaded_config: None,
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             remote_child_dispatch: None,
             personal_selection: None,
@@ -12154,6 +12230,155 @@ mod tests {
                 format!("provider = \"{provider}\"\n{}", model_toml(provider)),
             )?;
         }
+        Ok(())
+    }
+
+    /// Ersetzt das Vorgabemodell im Standardprofil des Fixtures.
+    fn set_fixture_default_model(fixture: &BuildFixture, model: &str) -> TestResult {
+        let path = fixture.home.join("profiles/default/config.toml");
+        let existing = std::fs::read_to_string(&path)?;
+        std::fs::write(
+            &path,
+            existing.replace(
+                "default_model = \"fixture-model\"",
+                &format!("default_model = \"{model}\""),
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn default_model_of(assembly: &RuntimeAssembly) -> Option<&str> {
+        assembly.config().harness.default_model.as_deref()
+    }
+
+    #[test]
+    fn a_handed_over_config_is_not_read_again() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let builder = fixture_builder(EntryKind::LocalEcho, &fixture);
+        let spec = builder.spec.clone();
+        let loaded = load_config_with_agents(&spec)?;
+        let trust = loaded.2.clone();
+        set_fixture_default_model(&fixture, "changed-model")?;
+
+        let assembly = builder
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("LocalEcho montiert"))?;
+        assert_eq!(default_model_of(&assembly), Some("fixture-model"));
+        assert_eq!(assembly.trust_report(), &trust);
+
+        let fresh = fixture_builder(EntryKind::LocalEcho, &fixture)
+            .build()
+            .map_err(ctx("LocalEcho montiert ohne Übergabe"))?;
+        assert_eq!(default_model_of(&fresh), Some("changed-model"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_handed_over_config_of_another_cwd_or_home_is_read_again() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let other = fixture._dir.path().join("other");
+        std::fs::create_dir_all(&other).map_err(ctx("other project"))?;
+        std::fs::write(other.join("Cargo.toml"), "[workspace]\n").map_err(ctx("marker"))?;
+        let spec = fixture_builder(EntryKind::LocalEcho, &fixture).spec.clone();
+        let loaded = load_config_with_agents(&spec)?;
+        set_fixture_default_model(&fixture, "changed-model")?;
+        let assembly = builder_at(EntryKind::LocalEcho, &fixture.home, &other)
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("anderes Arbeitsverzeichnis"))?;
+        assert_eq!(default_model_of(&assembly), Some("changed-model"));
+
+        let second = build_fixture_with_default_provider_effort("low")?;
+        set_fixture_default_model(&second, "second-model")?;
+        let loaded = load_config_with_agents(&spec)?;
+        let assembly = builder_at(EntryKind::LocalEcho, &second.home, &fixture.project)
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("anderes Home"))?;
+        assert_eq!(default_model_of(&assembly), Some("second-model"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_handed_over_config_of_another_model_choice_is_read_again() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        write_two_provider_models(&fixture, |provider| format!("id = \"{provider}-own\"\n"))?;
+        let plain = fixture_builder(EntryKind::LocalEcho, &fixture).spec.clone();
+        let mut chosen = plain.clone();
+        chosen.model_override = Some("fixture-provider-own".to_owned());
+
+        let loaded = load_config_with_agents(&plain)?;
+        let mut builder = fixture_builder(EntryKind::LocalEcho, &fixture);
+        builder.spec.model_override = chosen.model_override.clone();
+        let assembly = builder
+            .with_loaded_config(&plain, loaded)
+            .build()
+            .map_err(ctx("Modellwahl nach dem Laden"))?;
+        assert_eq!(default_model_of(&assembly), Some("fixture-provider-own"));
+
+        let loaded = load_config_with_agents(&chosen)?;
+        let assembly = fixture_builder(EntryKind::LocalEcho, &fixture)
+            .with_loaded_config(&chosen, loaded)
+            .build()
+            .map_err(ctx("Modellwahl nur beim Laden"))?;
+        assert_eq!(default_model_of(&assembly), Some("fixture-model"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_settings_folder_created_after_the_load_forces_a_reload() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let builder = fixture_builder(EntryKind::LocalEcho, &fixture);
+        let spec = builder.spec.clone();
+        let loaded = load_config_with_agents(&spec)?;
+        std::fs::create_dir_all(fixture.project.join(".harw")).map_err(ctx("repo .harw"))?;
+        set_fixture_default_model(&fixture, "changed-model")?;
+
+        let assembly = builder
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("LocalEcho montiert"))?;
+        assert!(assembly.trust_report().has_untrusted_repo());
+        assert_eq!(default_model_of(&assembly), Some("changed-model"));
+        Ok(())
+    }
+
+    #[test]
+    fn trust_revoked_after_the_load_forces_a_reload() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        std::fs::create_dir_all(fixture.project.join(".harw")).map_err(ctx("repo .harw"))?;
+        harw_home::trust_project(&fixture.home, &fixture.project).map_err(ctx("trust"))?;
+        let builder = fixture_builder(EntryKind::LocalEcho, &fixture);
+        let spec = builder.spec.clone();
+        let loaded = load_config_with_agents(&spec)?;
+        assert!(!loaded.2.has_untrusted_repo());
+        harw_home::untrust_project(&fixture.home, &fixture.project).map_err(ctx("untrust"))?;
+
+        let assembly = builder
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("LocalEcho montiert"))?;
+        assert!(assembly.trust_report().has_untrusted_repo());
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_switch_after_the_load_forces_a_reload() -> TestResult {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let builder = fixture_builder(EntryKind::LocalEcho, &fixture);
+        let spec = builder.spec.clone();
+        let loaded = load_config_with_agents(&spec)?;
+        let other = fixture.home.join("profiles/other");
+        std::fs::create_dir_all(&other).map_err(ctx("other profile"))?;
+        std::fs::write(harw_home::active_profile_path(&fixture.home), "other\n")
+            .map_err(ctx("select other profile"))?;
+
+        let assembly = builder
+            .with_loaded_config(&spec, loaded)
+            .build()
+            .map_err(ctx("LocalEcho montiert"))?;
+        assert!(assembly.trust_report().layers.contains(&other));
         Ok(())
     }
 

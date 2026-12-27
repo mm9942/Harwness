@@ -82,9 +82,9 @@ use harw_protocol::{SessionEvent, TurnEvent};
 use harw_registry_defaults::ConfigAgents;
 use harw_runtime::memory_wiring::{SessionFactStores, open_session_fact_stores};
 use harw_runtime::{
-    AssemblyContributor, AssemblyInputs, AssemblyParts, EntryKind, ModelSource, PlanServices,
-    RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeError, RuntimeResult, RuntimeSpec,
-    RuntimeStores, job_store_root, open_tier_store,
+    AssemblyContributor, AssemblyInputs, AssemblyParts, ConfigTrustReport, EntryKind, ModelSource,
+    PlanServices, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeError,
+    RuntimeResult, RuntimeSpec, RuntimeStores, job_store_root, open_tier_store,
 };
 use harw_session_store::{
     HolderKind, JobStore, LastOrigin, SessionLease, SessionStoreError, TranscriptHead,
@@ -122,6 +122,9 @@ const PART_PLANNING_FAILED: &str =
     "Die Planung des isolierten Projekts konnte nicht geöffnet werden.";
 const PART_GOAL_FAILED: &str = "Das Ziel konnte im isolierten Projekt nicht angelegt werden.";
 const JOB_LEDGER_UNRESOLVED: &str = "Der Job-Speicher des Projekts lässt sich nicht bestimmen.";
+
+// Ein Ladestand, wie `harw_runtime::load_config_with_agents` ihn liefert.
+type LoadedChatConfig = (ResolvedConfig, ConfigAgents, ConfigTrustReport);
 
 // Die fail-closed Auflösung einer defensiv abgefangenen One-shot-Rückfrage.
 fn one_shot_approval_rejection() -> ApprovalResolution {
@@ -305,14 +308,16 @@ pub fn run_chat(
         (EntryKind::Tui, IngressSurface::Tui)
     };
     let spec = runtime_spec(entry, &home, &cwd, local_principal(surface));
-    let (mut config, mut agents) = load_chat_config(&spec)?;
+    // Jedes erneute Laden ersetzt alle drei Teile: weitergereicht wird immer
+    // der Stand nach dem letzten Schreiben.
+    let (mut config, mut agents, mut trust) = load_chat_config(&spec)?;
 
     // Ein lokaler Chat braucht immer eine UIA. Fehlt die Auswahl, verwenden
     // wir eine vorhandene UIA oder erzeugen eine minimale lokale Definition;
     // danach wird die Konfiguration neu geladen, damit die Runtime exakt den
     // persistenten Profilwert validiert und montiert.
     if crate::uia_bootstrap::ensure_active_uia(&home, &config, &agents)?.is_some() {
-        (config, agents) = load_chat_config(&spec)?;
+        (config, agents, trust) = load_chat_config(&spec)?;
     }
 
     // Erststart-Fluss: nur wenn der Home-Workspace noch nicht einsatzbereit ist,
@@ -338,7 +343,7 @@ pub fn run_chat(
             };
             return crate::attach_cmd::run(&args, Some(home.clone()));
         }
-        (config, agents) = load_chat_config(&spec)?;
+        (config, agents, trust) = load_chat_config(&spec)?;
     }
     // Veraltete Credential-Pool-Einträge überspringt der Provider-Aufbau nur
     // mit `tracing::warn!` — zusätzlich sichtbar auf stderr, mit dem Befehl
@@ -368,6 +373,8 @@ pub fn run_chat(
                 config.harness.active_agent_definition.as_ref() != Some(agent)
             });
             let started_agent = startup.agent.clone();
+            // Die Beschreibung des Ladens: `new` ändert sie (z. B. `--model`).
+            let loaded_spec = spec.clone();
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
 
             let local_memory = inputs.local_memory.clone();
@@ -379,6 +386,9 @@ pub fn run_chat(
             // Terminal hat `prompt_for_session` bereits entschieden, dann
             // bleibt der Picker aus.
             let bare_resume = matches!(resume_selection, Some(None));
+            // Bei `--resume` kann eine Auswahl beliebig lange offen stehen;
+            // dann lädt die Montage selbst.
+            let hand_over = resume_selection.is_none();
             let existing_session_id = resolve_startup_resume_selection(
                 &sessions_root,
                 resume_selection,
@@ -390,8 +400,11 @@ pub fn run_chat(
             if remote_workspace.is_some() && open_picker_at_start {
                 return Err(REMOTE_WORKSPACE_NEEDS_SESSION.to_owned());
             }
-            let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs)
+            let mut factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs)
                 .with_first_folder(remote_workspace);
+            if hand_over {
+                factory = factory.with_loaded_config(loaded_spec, (config.clone(), agents, trust));
+            }
             let background = ChatBackground::new()?;
             let (assembly, wiring) =
                 background.assemble(|| factory.assemble(existing_session_id))?;
@@ -513,7 +526,8 @@ pub(crate) fn assemble_personal_uia_work(
     admission: harw_runtime::model::PersonalWorkAdmission,
     driver: Option<Arc<dyn harw_ops::work_driver::personal::PersonalDriverControl>>,
 ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
-    let (mut config, agents) = load_chat_config(&spec)?;
+    // Die veränderte Kopie geht nicht an die Montage; sie lädt selbst.
+    let (mut config, agents, _trust) = load_chat_config(&spec)?;
     config.harness.active_agent_definition = None;
     install_command_port(&spec.home, &config.harness.jobs);
     let setup = crate::setup_cmd::proposal_contributor(&spec.home, root_id.clone());
@@ -544,12 +558,10 @@ pub(crate) fn assemble_personal_uia_work(
 }
 
 // Lädt die Konfiguration mit Vertrauensbericht samt gesenkten
-// Agentendefinitionen; der Bericht selbst wird von der Montage erneut erzeugt
-// und dort ausgewertet.
-fn load_chat_config(spec: &RuntimeSpec) -> Result<(ResolvedConfig, ConfigAgents), String> {
-    harw_runtime::load_config_with_agents(spec)
-        .map(|(config, agents, _trust_report)| (config, agents))
-        .map_err(|error| error.to_string())
+// Agentendefinitionen; die erste Montage des interaktiven Chats übernimmt den
+// Stand, wenn er für sie noch gilt.
+fn load_chat_config(spec: &RuntimeSpec) -> Result<LoadedChatConfig, String> {
+    harw_runtime::load_config_with_agents(spec).map_err(|error| error.to_string())
 }
 
 // Die Modellquelle des produktiven Pfads: der konfigurierte HTTP-Provider.
@@ -931,6 +943,9 @@ struct ChatTuiFactory {
     add_dirs: Vec<PathBuf>,
     // Remote-Ordner aus `--remote-workspace`; nur die erste Montage nimmt ihn.
     first_folder: std::sync::Mutex<Option<PathBuf>>,
+    // Beim Start geladene Konfiguration samt ihrer Beschreibung; nur die erste
+    // Montage nimmt sie, `/new` und `/resume` lesen den aktuellen Stand.
+    loaded: std::sync::Mutex<Option<(RuntimeSpec, LoadedChatConfig)>>,
 }
 
 impl ChatTuiFactory {
@@ -946,6 +961,7 @@ impl ChatTuiFactory {
             model,
             add_dirs,
             first_folder: std::sync::Mutex::new(None),
+            loaded: std::sync::Mutex::new(None),
         }
     }
 
@@ -953,6 +969,19 @@ impl ChatTuiFactory {
     fn with_first_folder(mut self, folder: Option<PathBuf>) -> Self {
         self.first_folder = std::sync::Mutex::new(folder);
         self
+    }
+
+    // Die erste Montage übernimmt diesen mit `spec` geladenen Stand.
+    fn with_loaded_config(mut self, spec: RuntimeSpec, loaded: LoadedChatConfig) -> Self {
+        self.loaded = std::sync::Mutex::new(Some((spec, loaded)));
+        self
+    }
+
+    fn take_loaded_config(&self) -> Option<(RuntimeSpec, LoadedChatConfig)> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn take_first_folder(&self) -> Option<PathBuf> {
@@ -979,6 +1008,9 @@ impl ChatTuiFactory {
         let mut builder = configure(wiring.install(chat_builder(&self.inputs, (self.model)())));
         if let Some(id) = root_session_id {
             builder = builder.root_session_id(id);
+        }
+        if let Some((spec, loaded)) = self.take_loaded_config() {
+            builder = builder.with_loaded_config(&spec, loaded);
         }
         let assembly = builder
             .build()
@@ -2085,7 +2117,7 @@ mod tests {
         startup: ChatStartup,
     ) -> TestResult<ChatRuntimeInputs> {
         let spec = runtime_spec(entry, &fixture.home, &fixture.cwd, local_principal(surface));
-        let (config, agents) = load_chat_config(&spec).map_err(ctx("load fixture config"))?;
+        let (config, agents, _) = load_chat_config(&spec).map_err(ctx("load fixture config"))?;
         ChatRuntimeInputs::new(spec, &config, &agents, startup, false)
             .map_err(ctx("build chat inputs"))
     }
@@ -2209,7 +2241,7 @@ mod tests {
             folder,
             local_principal(IngressSurface::Tui),
         );
-        let (config, agents) = load_chat_config(&spec).map_err(ctx("load world config"))?;
+        let (config, agents, _) = load_chat_config(&spec).map_err(ctx("load world config"))?;
         ChatRuntimeInputs::new(spec, &config, &agents, startup, false)
             .map_err(ctx("build chat inputs"))
     }
@@ -3237,6 +3269,89 @@ mod tests {
         assert!(
             Arc::ptr_eq(resumed.state_store(), fresh.state_store()),
             "every assembly of one factory must share the same transcript store"
+        );
+        Ok(())
+    }
+
+    /// Lädt wie `run_chat` und gibt den Stand an die Fabrik weiter.
+    fn handing_over_factory(
+        fixture: &ChatFixture,
+        startup: ChatStartup,
+        after_load: impl FnOnce() -> TestResult,
+    ) -> TestResult<ChatTuiFactory> {
+        let spec = runtime_spec(
+            EntryKind::Tui,
+            &fixture.home,
+            &fixture.cwd,
+            local_principal(IngressSurface::Tui),
+        );
+        let loaded = load_chat_config(&spec).map_err(ctx("load fixture config"))?;
+        let inputs = ChatRuntimeInputs::new(spec.clone(), &loaded.0, &loaded.1, startup, false)
+            .map_err(ctx("build chat inputs"))?;
+        after_load()?;
+        Ok(ChatTuiFactory::new(inputs, echo_model_source, Vec::new())
+            .with_loaded_config(spec, loaded))
+    }
+
+    /// Ersetzt das von `configure_fixture_model` gesetzte Vorgabemodell.
+    fn replace_default_model(fixture: &ChatFixture, model: &str) -> TestResult {
+        let path = fixture.home.join("profiles/default/config.toml");
+        let existing = std::fs::read_to_string(&path).map_err(ctx("read profile config"))?;
+        std::fs::write(
+            &path,
+            existing.replace(
+                &format!("default_model = \"{FIXTURE_MODEL_ID}\""),
+                &format!("default_model = \"{model}\""),
+            ),
+        )
+        .map_err(ctx("replace default_model"))
+    }
+
+    #[test]
+    fn only_the_first_assembly_takes_the_loaded_config() -> TestResult {
+        let fixture = chat_fixture()?;
+        configure_fixture_model(&fixture)?;
+        // Schon vor dem Laden da, sonst lädt die Montage zu Recht neu.
+        std::fs::create_dir_all(fixture.cwd.join(".harw")).map_err(ctx("repo .harw"))?;
+        let factory = handing_over_factory(&fixture, startup(InteractionMode::Chat), || {
+            replace_default_model(&fixture, "changed-model")
+        })?;
+
+        let (first, _wiring) = factory.assemble(None).map_err(ctx("first assembly"))?;
+        assert_eq!(
+            first.config().harness.default_model.as_deref(),
+            Some(FIXTURE_MODEL_ID)
+        );
+        let (second, _wiring) = factory.assemble(None).map_err(ctx("second assembly"))?;
+        assert_eq!(
+            second.config().harness.default_model.as_deref(),
+            Some("changed-model")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_start_in_a_project_reports_the_new_settings_folder() -> TestResult {
+        let fixture = chat_fixture()?;
+        let factory = handing_over_factory(&fixture, startup(InteractionMode::Chat), || Ok(()))?;
+        let (assembly, _wiring) = factory.assemble(None).map_err(ctx("first assembly"))?;
+        assert!(assembly.trust_report().has_untrusted_repo());
+        Ok(())
+    }
+
+    #[test]
+    fn a_chosen_model_is_not_lost_by_the_hand_over() -> TestResult {
+        let fixture = chat_fixture()?;
+        configure_fixture_model(&fixture)?;
+        replace_default_model(&fixture, "other-model")?;
+        std::fs::create_dir_all(fixture.cwd.join(".harw")).map_err(ctx("repo .harw"))?;
+        let mut chosen = startup(InteractionMode::Chat);
+        chosen.model = Some(FIXTURE_MODEL_ID.to_owned());
+        let factory = handing_over_factory(&fixture, chosen, || Ok(()))?;
+        let (assembly, _wiring) = factory.assemble(None).map_err(ctx("first assembly"))?;
+        assert_eq!(
+            assembly.config().harness.default_model.as_deref(),
+            Some(FIXTURE_MODEL_ID)
         );
         Ok(())
     }
