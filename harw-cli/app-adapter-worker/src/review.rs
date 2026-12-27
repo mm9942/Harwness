@@ -178,9 +178,11 @@ pub(crate) mod tests {
     #[test]
     fn review_binds_prior_context_even_with_unchanged_manifest_and_graph() -> Result<()> {
         use harw_app_adapter::private_job::Frontier;
-        let (admission, mut plan, scope) = inputs();
+        let (mut admission, mut plan, scope) = inputs();
+        admission.request.piece_ref.paragraph = 2;
         let target = admission.request.piece_ref;
-        let other = PieceRef { paragraph: 2, source_hash: [20; 32], ..target };
+        plan.ordered_piece_refs[0] = target;
+        let other = PieceRef { paragraph: 1, source_hash: [20; 32], ..target };
         plan.ordered_piece_refs.push(other);
         let prior = |plan: &JobPlan| plan.permits_prior(
             Purpose::TranslationOnly, &other, &target, Frontier::Reader { confirmed: 1 },
@@ -202,6 +204,36 @@ pub(crate) mod tests {
         plan.ordered_piece_refs[1].source_hash = [21; 32];
         assert_ne!(original, digest(&plan)?);
         Ok(())
+    }
+
+    #[test]
+    fn reviewed_facts_share_the_settled_graph_and_source_order() -> Result<()> {
+        let (admission, mut root_plan, scope) = inputs();
+        let (_, mut plan, _) = inputs();
+        let other = PieceRef { paragraph: 2, ..admission.request.piece_ref };
+        root_plan.ordered_piece_refs.push(other);
+        plan.ordered_piece_refs.push(other);
+        let root = fixture(&admission, &root_plan, &scope, true);
+        root.check(1)?;
+        let check = |plan: &JobPlan| {
+            let mut fact = fixture(&admission, plan, &scope, true);
+            fact.grant.graph_revision = plan.graph_revision;
+            fact.grant.subject = 2;
+            fact.grant.sense = 3;
+            fact.grant.expires_at = 60;
+            // Each fact is valid on its own, including under the other
+            // graph. Only the association with the root can reject it.
+            assert_eq!(fact.check(1), Ok(()));
+            root.check_fact_stage(&fact, 1)
+        };
+        check(&plan)?;
+        plan.graph_revision += 1;
+        assert_eq!(check(&plan), Err(Error::Denied));
+        plan.graph_revision -= 1;
+        plan.ordered_piece_refs.swap(0, 1);
+        assert_eq!(check(&plan), Err(Error::Denied));
+        plan.ordered_piece_refs.swap(0, 1);
+        check(&plan)
     }
 
     #[test]

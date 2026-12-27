@@ -119,6 +119,20 @@ impl Stage<'_> {
         Ok(hint)
     }
 
+    fn check_fact_stage(&self, stage: &Stage<'_>, now: u64) -> Result<()> {
+        stage.check(now)?;
+        // Facts have distinct subject, sense and expiry approvals. They
+        // must still refer to the settled piece's exact source history.
+        if stage.page != self.page || stage.admission != self.admission || stage.scope != self.scope
+            || stage.job != self.job || stage.claim_epoch != self.claim_epoch
+            || stage.grant.graph_revision != self.grant.graph_revision
+            || stage.grant.plan.ordered_piece_refs != self.grant.plan.ordered_piece_refs
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     /// One settled piece, one owner transaction. The owner supplies the
     /// approval manifest and independently opens the settled receipt and
     /// current source. Only a live, reviewed projection can write page facts.
@@ -157,12 +171,7 @@ impl Stage<'_> {
         let mut entries = Vec::with_capacity(facts.len());
         for fact in facts {
             let stage = fact.stage;
-            stage.check(now)?;
-            if stage.page != self.page || stage.admission != self.admission || stage.scope != self.scope
-                || stage.job != self.job || stage.claim_epoch != self.claim_epoch
-            {
-                return Err(Error::Denied);
-            }
+            self.check_fact_stage(stage, now)?;
             let slot = approval.slots.iter().find(|slot| slot.id == fact.slot_id)
                 .ok_or(Error::Denied)?;
             let live_commitment = stage.fact_commitment(
