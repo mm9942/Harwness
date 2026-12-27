@@ -372,8 +372,8 @@ fn fixture_admission(epoch: u64) -> Admission {
         },
         deadline: 20,
     };
-    let a = Admission {
-        principal: peer.clone(),
+    Admission {
+        principal: peer,
         request,
         projection: [1; 32],
         grant_epoch: 1,
@@ -381,8 +381,7 @@ fn fixture_admission(epoch: u64) -> Admission {
             tokens: 10,
             micros: 5,
         },
-    };
-    a
+    }
 }
 #[test]
 fn journal_fences_duplicates_and_ambiguous_delivery() {

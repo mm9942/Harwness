@@ -285,6 +285,9 @@ impl<'a> Journal<'a> {
             check,
         )
     }
+    // The fixture exercises an explicit ambiguous receipt. Live recovery
+    // derives AckUnknown from the retained reservation and owner settlement.
+    #[cfg(test)]
     pub(super) fn unknown(&self, id: &str, a: &Admission) -> Result<(), Failure> {
         self.transition(id, a, Status::AckUnknown, || Ok(()))
     }
@@ -341,6 +344,7 @@ fn operation_key(claim: &JobClaim, a: &Admission) -> String {
 
 pub(super) enum Mutation<'a> {
     Reserve,
+    #[cfg(test)]
     AckUnknown,
     Settle {
         receipt: &'a PieceReceipt,
@@ -436,6 +440,7 @@ impl Journal<'_> {
         };
         let result = check().and_then(|()| match mutation {
             Mutation::Reserve => self.reserve(id, &a),
+            #[cfg(test)]
             Mutation::AckUnknown => self.unknown(id, &a),
             Mutation::Settle { receipt, output } => {
                 self.settle(id, &a, receipt, output, check)
