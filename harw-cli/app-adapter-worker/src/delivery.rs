@@ -1,7 +1,8 @@
 //! Publish only the recipient-sealed result of an already settled operation.
 //! Publication never invokes the provider, spends a reservation or reacquires
 //! the owner journal. After an ambiguous write, query status before recovery.
-use harw_app_adapter::private_job::{Charge, PieceReceipt, State};
+use harw_app_adapter::private_job::{Charge, PieceReceipt};
+use harw_app_adapter_host::Admission;
 use harw_job_core::{JobClaim, JobKind, JobOutcome, WorkId};
 use harw_job_store::{FsJobRecordStore, StoreError, mechanics};
 use harw_protocol::app_adapter::SealedReceipt;
@@ -39,6 +40,19 @@ pub struct Delivery<'a> {
     pub text: &'a str,
 }
 
+/// Shared local checks after the trusted owner opens its settled journal.
+/// Only the owner can prove settlement, including the monetary charge.
+pub(super) fn check_receipt(admission: &Admission, receipt: &PieceReceipt) -> Result<()> {
+    receipt.check_commit(&admission.request, admission.projection)
+        .map_err(|_| Error::Denied)?;
+    if receipt.charge_state != Charge::Reported
+        || !matches!(receipt.usage, Some(tokens) if tokens <= admission.ceiling.tokens)
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 impl Stage<'_> {
     /// The caller holds the current assignment and app grant, after settling
     /// the charge. The last check must not re-enter the job store.
@@ -52,16 +66,12 @@ impl Stage<'_> {
     ) -> Result<()> {
         self.check_translation(now)?;
         let r = output.receipt;
-        let req = &self.admission.request;
+        check_receipt(self.admission, r)?;
         let claim = output.claim;
         let epoch = claim.token.epoch;
-        if r.state != State::Committed || r.charge_state != Charge::Reported
-            || r.job_ref != self.job || r.claim_epoch != epoch || epoch != self.claim_epoch
-            || r.operation_id != req.operation_id || r.piece_ref != req.piece_ref
-            || r.attempt_id != req.budget_reservation.attempt
-            || r.execution_digest != req.budget_reservation.resolution
-            || r.projection_digest != self.admission.projection
-            || r.dependency_digest != req.dependency_stamps
+        if epoch != self.claim_epoch || r.claim_epoch != epoch
+            || !claim.lease.matches_token(&claim.token)
+            || claim.lease.is_expired(Timestamp::now())
             || output.binding == [0; 32] || output.recipient != recipient(wrapper)?
             || output.text.trim().is_empty() || output.text.len() > 8192
             || output.text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))

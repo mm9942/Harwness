@@ -108,6 +108,7 @@ mod tests {
                 },
             },
         }.review_commitment();
+        check_settlement_guards(&admission)?;
         let reviewed = digest(&admission, false)?;
         assert_ne!(reviewed, digest(&admission, true)?);
         admission.ceiling.micros += 1;
@@ -118,6 +119,34 @@ mod tests {
         admission.projection = [16; 32];
         admission.request.budget_reservation.resolution = [18; 32];
         assert_eq!(digest(&admission, false), Err(Error::Denied));
+        Ok(())
+    }
+
+    fn check_settlement_guards(admission: &Admission) -> Result<()> {
+        use crate::delivery::check_receipt;
+        use harw_app_adapter::private_job::{Charge, PieceReceipt, State};
+        let r = &admission.request;
+        let mut receipt = PieceReceipt {
+            job_ref: r.job_ref, piece_ref: r.piece_ref, operation_id: r.operation_id,
+            attempt_id: r.budget_reservation.attempt, claim_epoch: r.claim_epoch,
+            dependency_digest: r.dependency_stamps,
+            execution_digest: r.budget_reservation.resolution,
+            projection_digest: admission.projection, result_digest: [20; 32],
+            usage: Some(0), charge_state: Charge::Reported, state: State::Committed,
+        };
+        check_receipt(admission, &receipt)?;
+        receipt.usage = Some(admission.ceiling.tokens);
+        check_receipt(admission, &receipt)?;
+        receipt.usage = None;
+        assert_eq!(check_receipt(admission, &receipt), Err(Error::Denied));
+        receipt.usage = Some(admission.ceiling.tokens + 1);
+        assert_eq!(check_receipt(admission, &receipt), Err(Error::Denied));
+        receipt.usage = Some(1);
+        receipt.charge_state = Charge::NotSent;
+        assert_eq!(check_receipt(admission, &receipt), Err(Error::Denied));
+        receipt.charge_state = Charge::Reported;
+        receipt.result_digest = [0; 32];
+        assert_eq!(check_receipt(admission, &receipt), Err(Error::Denied));
         Ok(())
     }
 }

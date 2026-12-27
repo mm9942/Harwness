@@ -141,6 +141,7 @@ impl Stage<'_> {
         {
             return Err(Error::Denied);
         }
+        delivery::check_receipt(self.admission, settled.receipt)?;
         let mut entries = Vec::with_capacity(facts.len());
         for fact in facts {
             let stage = fact.stage;
