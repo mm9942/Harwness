@@ -131,6 +131,13 @@ pub(in crate::session_serve_remote) fn mount(
         epoch: host.epoch(), pins, members, root: (meta.dev(), meta.ino()),
         records: Arc::clone(&store),
     };
+    // Only the mounted directory may reconcile its interrupted claims.
+    // The ordinary profile worker never opens an app record by work ID.
+    let profile_dir = harw_home::profile_dir(&index.home, &index.profile)
+        .map_err(|_| HostError::Revoked)?;
+    harw_job_runtime::lanes::profile::ProfileAdmission::reconcile_paired(
+        &profile_dir.join("jobs"), store.records(),
+    ).map_err(|_| unavailable())?;
     let issuer = Issuer(index.clone(), host.clone());
     host.install_app_jobs(Arc::new(Server { index, store }))?;
     Ok(Some(issuer))
@@ -539,15 +546,14 @@ impl Issuer {
         binding: [u8; 32],
         revision: u64,
         runner: &harw_job_runtime::RunnerId,
-        reserve: impl FnOnce(&StoredJob, &str) -> std::io::Result<Option<
-            harw_job_runtime::lanes::profile::ProfileAdmission,
-        >>,
     ) -> Result<Option<worker::ManagedClaim>, HostError> {
         let request = Request::Submit { job: job.clone() };
         let before = self.0.with_current(Origin::Dispatch(member), &request, |approved| {
             worker::ready(&self.0.records, approved, binding, revision)
         })?;
-        let Some(seat) = reserve(&before, runner.as_str()).map_err(|_| unavailable())? else {
+        let Some(seat) = crate::job_worker::JobWorkerOptions::reserve_paired(
+            &self.0.home, &self.0.profile, &self.0.records, &before, runner.as_str(),
+        ).map_err(|_| unavailable())? else {
             return Ok(None);
         };
         worker::activate(

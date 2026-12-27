@@ -32,6 +32,8 @@ const STATUS: &str = "lane-status";
 const MAX_STATE: u64 = 512 * 1024;
 const MAX_CONFIG: u64 = 4096;
 
+mod paired;
+
 type Records = RecordStore<StoredJob>;
 
 fn malformed() -> io::Error {
@@ -173,6 +175,10 @@ struct Charge {
     holder: String,
     epoch: u64,
     binding: ContentDigest,
+    /// None for all pre-existing profile jobs. An older reader rejects an
+    /// active private charge instead of resolving its ID in the wrong store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_store: Option<ContentDigest>,
     /// Present after activation. Never publish a bearer credential in
     /// the profile index. A failure before activation leaves the expected
     /// holder, immutable job identity and next epoch as recovery evidence.
@@ -184,8 +190,13 @@ struct Charge {
 }
 
 impl Charge {
-    fn new(job: &StoredJob, holder: &str, epoch: u64) -> io::Result<Self> {
-        let lane = lane_for(job).ok_or_else(malformed)?;
+    fn new(
+        job: &StoredJob,
+        holder: &str,
+        epoch: u64,
+        paired_store: Option<ContentDigest>,
+    ) -> io::Result<Self> {
+        let lane = paired::lane(job, paired_store.is_some()).ok_or_else(malformed)?;
         if holder.is_empty() || holder.len() > 128 || epoch == 0 {
             return Err(malformed());
         }
@@ -195,6 +206,7 @@ impl Charge {
             holder: holder.to_owned(),
             epoch,
             binding: binding(job)?,
+            paired_store,
             token: None,
             reserved: true,
         })
@@ -217,7 +229,7 @@ impl Charge {
                     && lease.holder == self.holder
                     && self.token.is_none_or(|token| lease_digest(lease) == token)
             })
-            && lane_for(row) == Some(self.lane.as_str())
+            && paired::lane(row, self.paired_store.is_some()) == Some(self.lane.as_str())
             && binding(row)? == self.binding)
     }
 }
@@ -253,6 +265,8 @@ fn read_index(records: &Records) -> io::Result<Option<Index>> {
         || index.charges.len() > MAX_PERMITS * LANE_NAMES.len()
         || index.charges.iter().any(|entry| {
             entry.epoch == 0
+                || (entry.paired_store.is_some()
+                    && (!entry.reserved || entry.epoch != 1 || entry.lane != LANE_WORK_DRIVER))
                 || !LANE_NAMES.contains(&entry.lane.as_str())
                 || !seen.insert(entry.work.as_str().to_owned())
         })
@@ -292,6 +306,11 @@ impl Index {
     ) -> io::Result<()> {
         let mut active = Vec::new();
         for entry in self.charges.drain(..) {
+            if entry.paired_store.is_some() {
+                // Only refresh_private can read the bound private record.
+                active.push(entry);
+                continue;
+            }
             // A live process still owns this reservation, including the
             // pre-claim and post-commit windows. It must release it itself.
             let Some(_presence) = lock(records.lock(&entry.key()))? else {
@@ -344,6 +363,8 @@ impl Index {
 pub struct ProfilePermit {
     _compatibility: RecordLock,
     _presence: RecordLock,
+    // Drop last, after both locks. See paired::Source::drop.
+    paired: Option<paired::Source>,
 }
 
 /// Locked pre-claim admission. Drop without claiming on any failed final
@@ -372,6 +393,17 @@ impl ProfileAdmission {
         holder: &str,
         expire: impl FnMut(&StoredJob) -> io::Result<bool>,
     ) -> io::Result<Option<Self>> {
+        Self::reserve_from(root, defaults, job, holder, expire, None)
+    }
+
+    fn reserve_from(
+        root: &Path,
+        defaults: [usize; 2],
+        job: &StoredJob,
+        holder: &str,
+        expire: impl FnMut(&StoredJob) -> io::Result<bool>,
+        mut paired: Option<paired::Source>,
+    ) -> io::Result<Option<Self>> {
         if job.job.state != JobState::Ready
             || job.lease.is_some()
             || job.not_before > Timestamp::now()
@@ -385,6 +417,7 @@ impl ProfileAdmission {
             job,
             holder,
             job.lease_epoch.checked_add(1).ok_or_else(malformed)?,
+            paired.as_ref().map(|source| source.id),
         )?;
         let records = Records::create_ambient(root).map_err(io::Error::other)?;
         let Some(compatibility) = lock(records.lock_shared(COMPATIBILITY_LOCK))? else {
@@ -395,6 +428,10 @@ impl ProfileAdmission {
         let mut index = index_for_consumer(&records, defaults)?;
         let prior = (index.defaults, index.charges.len());
         index.refresh(&records, expire)?;
+        if let Some(source) = &mut paired {
+            source.bind(&records)?;
+            index.refresh_private(&records, source)?;
+        }
         index.apply_defaults(defaults);
         if index.charges.iter().any(|c| c.work == charge.work)
             || index
@@ -410,7 +447,8 @@ impl ProfileAdmission {
         let Some(presence) = lock(records.lock(&charge.key()))? else {
             return Ok(None);
         };
-        if records
+        let jobs = paired.as_ref().map_or(&records, |source| &source.jobs);
+        if jobs
             .load(job.job.id.as_str())
             .map_err(io::Error::other)?
             != *job
@@ -429,6 +467,7 @@ impl ProfileAdmission {
             permit: ProfilePermit {
                 _compatibility: compatibility,
                 _presence: presence,
+                paired,
             },
         }))
     }
@@ -448,8 +487,8 @@ impl ProfileAdmission {
         {
             return Err(malformed());
         }
-        let current = self
-            .records
+        let jobs = self.permit.paired.as_ref().map_or(&self.records, |source| &source.jobs);
+        let current = jobs
             .load(self.charge.work.as_str())
             .map_err(io::Error::other)?;
         if !self.charge.matches(&current)?
@@ -485,7 +524,7 @@ fn index_for_consumer(records: &Records, defaults: [usize; 2]) -> io::Result<Ind
         .map_err(io::Error::other)?
     {
         let lease = row.lease.as_ref().ok_or_else(malformed)?;
-        let mut charge = Charge::new(&row, &lease.holder, row.lease_epoch)?;
+        let mut charge = Charge::new(&row, &lease.holder, row.lease_epoch, None)?;
         charge.reserved = false;
         charge.token = Some(lease_digest(lease));
         if !charge.matches(&row)? || charges.len() >= LANE_NAMES.len() * MAX_PERMITS {
@@ -559,7 +598,7 @@ pub fn abandoned_charge(root: &Path, observed: &StoredJob) -> io::Result<bool> {
     let Some(entry) = index
         .charges
         .iter()
-        .find(|charge| charge.reserved && charge.work == observed.job.id)
+        .find(|charge| charge.reserved && charge.paired_store.is_none() && charge.work == observed.job.id)
     else {
         return Ok(false);
     };
