@@ -12,10 +12,18 @@
 //!    Messages-API höchstens?
 //! 4. Prüft die API bei signierten Thinking-Blöcken den Gesprächspräfix?
 //!
-//! IDs ohne Tabellenzeile (Foundry-Deployment-Namen, Gateway-Aliase,
-//! zurückgezogene Modelle) liefern `None`: der Wire-Builder sendet dann
-//! **keine** Reasoning-Felder (fail closed — ein falsches `thinking`-Feld
-//! erzeugt HTTP 400), und `max_tokens` bleibt ungeklemmt.
+//! Zwei Arten der Suche, bewusst getrennt:
+//! - **Was gesendet wird** (`thinking`, `output_config`, `defer_loading`,
+//!   Beta-Header): [`lookup`] vergleicht exakt, [`has_preserved_thinking`]
+//!   nur mit Anbieter-Präfix. Andere Schreibweisen und unbekannte IDs
+//!   (Foundry-Deployment-Namen, Gateway-Aliase) liefern `None`: der
+//!   Wire-Builder sendet dann **keine** Reasoning-Felder (fail closed — ein
+//!   falsches `thinking`-Feld erzeugt HTTP 400).
+//! - **Was nur lokal gilt** (Ausgabe-Limit, Prüfung des Gesprächspräfixes vor
+//!   der Wiedergabe): [`clamp_max_tokens`] und [`binds_thinking_locally`]
+//!   erkennen zusätzlich Gateway-, Bedrock- und datierte Schreibweisen, aber
+//!   nur bei vollständiger Gleichheit nach der Normalisierung. Ein wirklich
+//!   unbekannter Name hat kein Limit, `max_tokens` bleibt dann ungeklemmt.
 //!
 //! ## Quellen (Stand 2026-12-26, offizielle Anthropic-Doku)
 //! - Modelle, IDs, Aliase, Max-Output (Tabelle „All models“, 128k/64k):
@@ -27,6 +35,8 @@
 //!   <https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration>
 //! - Präfixprüfung signierter Thinking-Blöcke:
 //!   <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+//! - 32k-Ausgabe für Opus 4.1 (nur noch über Bedrock und Google Cloud):
+//!   dieselbe Modellübersicht
 //! - 64k-Ausgabe für Opus 4.5 und Sonnet 4.5: Modellseiten
 //!   `…/docs/en/models/opus-4-5/overview`, `…/docs/en/models/sonnet-4-5/overview`
 //! - Extended thinking (`enabled` + `budget_tokens`) ist auf Opus 4.6 und
@@ -276,6 +286,21 @@ const MODELS: &[AnthropicModelCaps] = &[
     },
 ];
 
+// Zeilen nur für Ausgabe-Limit und lokale Prüfung. Nicht in `MODELS`: ein
+// Treffer in `lookup` würde am offiziellen Host `defer_loading` einschalten.
+const LIMIT_ONLY_MODELS: &[AnthropicModelCaps] = &[
+    // Modellübersicht: „32K tokens“, gezählt wie dort 64K und 128K, also 32000.
+    AnthropicModelCaps {
+        id: "claude-opus-4-1-20250805",
+        aliases: &["claude-opus-4-1"],
+        thinking: ThinkingSupport::ExtendedOnly,
+        effort: false,
+        xhigh: false,
+        max: false,
+        max_output_tokens: Some(32_000),
+    },
+];
+
 /// Sucht die Capability-Zeile zu einer Modell-ID (exakt, inkl. Alias).
 ///
 /// # Arguments
@@ -285,9 +310,111 @@ const MODELS: &[AnthropicModelCaps] = &[
 /// `Some(&caps)` für eine dokumentierte ID, sonst `None` (fail closed).
 #[must_use]
 pub(crate) fn lookup(model: &str) -> Option<&'static AnthropicModelCaps> {
-    MODELS
-        .iter()
-        .find(|caps| caps.id == model || caps.aliases.contains(&model))
+    MODELS.iter().find(|caps| matches_id(caps, model))
+}
+
+/// `true`, wenn `id` genau die ID oder ein Alias der Zeile ist.
+fn matches_id(caps: &AnthropicModelCaps, id: &str) -> bool {
+    caps.id == id || caps.aliases.contains(&id)
+}
+
+/// Zeile für Ausgabe-Limit und lokale Präfixprüfung, **nie** für Wire-Felder.
+///
+/// # Description
+/// Erst exakt, dann nach [`canonical_id`], beides nur bei vollständiger
+/// Gleichheit: kein Präfix- oder Teilstring-Vergleich, ein anderes Modell
+/// bekommt nie die Zeile eines Nachbarn.
+fn resolve(model: &str) -> Option<&'static AnthropicModelCaps> {
+    let rows = || MODELS.iter().chain(LIMIT_ONLY_MODELS);
+    rows().find(|caps| matches_id(caps, model)).or_else(|| {
+        let canonical = canonical_id(model);
+        rows().find(|caps| matches_id(caps, &canonical))
+    })
+}
+
+/// Normalisiert eine Schreibweise auf die Claude-API-ID oder ihren Alias.
+///
+/// # Description
+/// Kleinschreibung; Gateway- und ARN-Pfad bis zum letzten `/`; Bedrock-Präfix
+/// (`anthropic.`, `us.anthropic.`, …); `@Datum`, `@latest`, `@default`;
+/// Bedrock-Revision (`-v1:0`); `-latest`; **ein** Datumssuffix (`-YYYYMMDD`
+/// oder `-YYYY-MM-DD`); Versionspunkte (`4.5` → `4-5`). Ein vierstelliges
+/// `-YYMM`, das der Katalogabgleich in harw-runtime auch entfernt, bleibt
+/// stehen: Anthropic nutzt es nicht, es wäre geraten. Das Ergebnis dient nur
+/// dem Vergleich; gesendet wird immer die konfigurierte ID.
+fn canonical_id(model: &str) -> String {
+    let lowered = model.trim().to_ascii_lowercase();
+    let mut id = lowered
+        .rsplit_once('/')
+        .map_or(lowered.as_str(), |(_, tail)| tail);
+    if let Some((head, tail)) = id.split_once("anthropic.")
+        && (head.is_empty() || head.ends_with('.'))
+    {
+        id = tail;
+    }
+    if let Some((head, version)) = id.rsplit_once('@')
+        && (is_date(version) || version == "latest" || version == "default")
+    {
+        id = head;
+    }
+    id = strip_bedrock_revision(id);
+    id = id.strip_suffix("-latest").unwrap_or(id);
+    id = strip_date(id);
+    let bytes = id.as_bytes();
+    id.char_indices()
+        .map(|(index, character)| {
+            let between_digits = character == '.'
+                && index > 0
+                && bytes.get(index - 1).is_some_and(u8::is_ascii_digit)
+                && bytes.get(index + 1).is_some_and(u8::is_ascii_digit);
+            if between_digits { '-' } else { character }
+        })
+        .collect()
+}
+
+/// Entfernt eine Bedrock-Revision `-v<Ziffern>` oder `-v<Ziffern>:<Ziffern>`.
+fn strip_bedrock_revision(id: &str) -> &str {
+    let Some((head, revision)) = id.rsplit_once("-v") else {
+        return id;
+    };
+    let is_revision = revision
+        .splitn(2, ':')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    if is_revision { head } else { id }
+}
+
+/// Entfernt ein Datumssuffix `-YYYYMMDD` oder `-YYYY-MM-DD`.
+fn strip_date(id: &str) -> &str {
+    if let Some((head, tail)) = id.rsplit_once('-')
+        && is_date(tail)
+    {
+        return head;
+    }
+    let mut parts = id.rsplitn(4, '-');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(day), Some(month), Some(year), Some(head))
+            if year.len() == 4
+                && month.len() == 2
+                && day.len() == 2
+                && is_date(&format!("{year}{month}{day}")) =>
+        {
+            head
+        }
+        _ => id,
+    }
+}
+
+/// `true` für acht Ziffern, die ein plausibles Datum `YYYYMMDD` bilden.
+fn is_date(digits: &str) -> bool {
+    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let number =
+        |range: std::ops::Range<usize>| digits.get(range).and_then(|part| part.parse::<u32>().ok());
+    matches!(
+        (number(0..4), number(4..6), number(6..8)),
+        (Some(2023..=2099), Some(1..=12), Some(1..=31))
+    )
 }
 
 /// Übersetzt ein internes Effort-Level in den `output_config.effort`-Wert
@@ -328,14 +455,22 @@ pub(crate) fn effort_wire_value(
 /// Gesprächspräfix binden und Abweichungen mit HTTP 400 ablehnen können.
 ///
 /// # Description
-/// Nur vollständige IDs, nie ein Familienpräfix; Gateway- und
-/// Bedrock-Schreibweisen (`anthropic/…`, `global.anthropic.…`) zählen mit.
+/// Schranke für das, was **gesendet** wird (`defer_loading` und, über die
+/// Wiedergabe, Beta-Header und `block_binding`). Nur vollständige IDs, nie ein
+/// Familienpräfix; Gateway- und Bedrock-Schreibweisen (`anthropic/…`,
+/// `global.anthropic.…`) zählen mit. Für die lokale Prüfung gilt das weitere
+/// [`binds_thinking_locally`].
 /// Quelle:
 /// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
 #[must_use]
 pub(crate) fn has_preserved_thinking(model: &str) -> bool {
+    is_prefix_checked_id(model.rsplit(['/', '.']).next().unwrap_or(model))
+}
+
+/// Die dokumentierten IDs mit Präfixprüfung.
+fn is_prefix_checked_id(id: &str) -> bool {
     matches!(
-        model.rsplit(['/', '.']).next().unwrap_or(model),
+        id,
         "claude-fable-5-2"
             | "claude-mythos-5-2"
             | "claude-fable-5-1"
@@ -348,16 +483,40 @@ pub(crate) fn has_preserved_thinking(model: &str) -> bool {
     )
 }
 
+/// `true`, wenn die Wiedergabe veraltetes signiertes Thinking selbst entfernen
+/// muss. Ändert nichts an dem, was an Feldern und Headern gesendet wird.
+///
+/// # Description
+/// Gilt für Modelle mit Präfixprüfung in jeder erkannten Schreibweise, für
+/// unbekannte Namen (ein Deployment-Name kann für ein prüfendes Modell stehen)
+/// und für `-latest`/`@latest`, weil der Zeiger weiterwandern kann. Bekannte
+/// Modelle ohne Prüfung liefern `false`.
+///
+/// Preis bei unbekannten Namen: hat sich System, Tools oder eine frühere
+/// Nachricht geändert, wird älteres Thinking nicht mehr wiedergegeben. Das
+/// Modell verliert diese frühere Überlegung und ab dort den Prompt-Cache;
+/// Text, Tool-Aufrufe und Ergebnisse bleiben vollständig. Das ist besser als
+/// HTTP 400 auf jede weitere Nachricht des Chats.
+#[must_use]
+pub(crate) fn binds_thinking_locally(model: &str) -> bool {
+    let name = model.trim().to_ascii_lowercase();
+    has_preserved_thinking(model)
+        || name.ends_with("-latest")
+        || name.ends_with("@latest")
+        || resolve(model).is_none_or(|caps| is_prefix_checked_id(caps.id))
+}
+
 /// Klemmt eine gewünschte Ausgabe-Obergrenze auf das Modell-Limit.
 ///
 /// # Returns
-/// `min(requested, max_output_tokens)` für bekannte Modelle mit Limit, sonst
+/// `min(requested, max_output_tokens)` für bekannte Modelle mit Limit, auch in
+/// Gateway-, Bedrock- und datierter Schreibweise (siehe [`resolve`]), sonst
 /// `requested` unverändert. Nie `0`: ein Wunsch von `0` wird auf `1` gehoben,
 /// weil die API `max_tokens >= 1` verlangt.
 #[must_use]
 pub(crate) fn clamp_max_tokens(model: &str, requested: u32) -> u32 {
     let requested = requested.max(1);
-    match lookup(model).and_then(|caps| caps.max_output_tokens) {
+    match resolve(model).and_then(|caps| caps.max_output_tokens) {
         Some(limit) => requested.min(limit),
         None => requested,
     }
@@ -647,5 +806,92 @@ mod tests {
         assert_eq!(clamp_max_tokens("claude-opus-5", 4096), 4096);
         assert_eq!(clamp_max_tokens("custom-deployment", 500_000), 500_000);
         assert_eq!(clamp_max_tokens("claude-opus-5", 0), 1);
+    }
+
+    #[test]
+    fn test_clamp_max_tokens_recognises_other_spellings() {
+        for (model, limit) in [
+            ("anthropic/claude-opus-5-6", 128_000),
+            ("openrouter/anthropic/claude-opus-5.6", 128_000),
+            ("anthropic.claude-opus-5-6", 128_000),
+            ("us.anthropic.claude-opus-5-6-v1:0", 128_000),
+            ("global.anthropic.claude-opus-5-6", 128_000),
+            ("claude-opus-5-6-20260801", 128_000),
+            ("claude-opus-5-6-2026-08-01", 128_000),
+            ("claude-opus-5-6@20260801", 128_000),
+            ("claude-opus-5-latest", 128_000),
+            ("Claude-Opus-5-6", 128_000),
+            ("claude-opus-4-5@20251101", 64_000),
+            ("eu.anthropic.claude-sonnet-4-5-20250929-v1:0", 64_000),
+            ("claude-opus-4-1", 32_000),
+            ("claude-opus-4-1-20250805", 32_000),
+            ("us.anthropic.claude-opus-4-1-20250805-v1:0", 32_000),
+        ] {
+            assert_eq!(clamp_max_tokens(model, 136_192), limit, "{model}");
+        }
+        // Das Limit allein schaltet keine Wire-Felder ein.
+        assert!(lookup("claude-opus-4-1").is_none());
+    }
+
+    #[test]
+    fn test_resolve_keeps_the_model_apart_from_its_neighbours() {
+        for (model, row) in [
+            ("claude-opus-5-20260401", "claude-opus-5"),
+            ("claude-opus-5-6-20260801", "claude-opus-5-6"),
+            ("claude-opus-4-6-20260101", "claude-opus-4-6"),
+        ] {
+            assert_eq!(resolve(model).map(|caps| caps.id), Some(row), "{model}");
+        }
+        for model in [
+            "claude-opus-4-20250514",
+            "claude-opus-4",
+            "claude-opus-5-custom",
+            "claude-opus-5-7",
+            "claude-opus-5-60",
+            "claude-opus-5-20269901",
+            "claude-opus-5@6",
+            "my-claude-opus-5-6",
+            "claude-opus-5-6-mini",
+            "",
+            "modell-ä-€€€€",
+        ] {
+            assert!(resolve(model).is_none(), "{model}");
+            assert_eq!(clamp_max_tokens(model, 500_000), 500_000, "{model}");
+        }
+    }
+
+    #[test]
+    fn test_every_id_and_alias_names_exactly_one_row() {
+        let mut seen = std::collections::HashSet::new();
+        for caps in MODELS.iter().chain(LIMIT_ONLY_MODELS) {
+            for id in std::iter::once(&caps.id).chain(caps.aliases) {
+                assert!(seen.insert(*id), "{id}");
+                assert_eq!(resolve(id).map(|row| row.id), Some(caps.id), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_binds_thinking_locally_covers_unknown_and_dated_names() {
+        for model in [
+            "claude-opus-5-6-20260801",
+            "us.anthropic.claude-opus-5-6-v1:0",
+            "my-deployment",
+            "claude-opus-5-latest",
+        ] {
+            assert!(binds_thinking_locally(model), "{model}");
+        }
+        for model in [
+            "claude-opus-5",
+            "anthropic/claude-opus-5",
+            "claude-opus-5-20260401",
+            "claude-opus-4-1",
+        ] {
+            assert!(!binds_thinking_locally(model), "{model}");
+        }
+        // Gesendet wird für diese Namen nichts Neues.
+        for model in ["claude-opus-5-6-20260801", "my-deployment"] {
+            assert!(!has_preserved_thinking(model), "{model}");
+        }
     }
 }

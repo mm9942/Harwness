@@ -1103,8 +1103,9 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// Die Ausgabe-Obergrenze ist `request.max_output_tokens`, sofern gesetzt
 /// und > 0, sonst der Provider-Default `max_tokens`. Sie wird über
 /// [`anthropic_caps::clamp_max_tokens`] auf das Ausgabe-Limit des Modells
-/// geklemmt, bevor sie auf `body["max_tokens"]` landet; für unbekannte
-/// Modelle bleibt der Wert unverändert.
+/// geklemmt, bevor sie auf `body["max_tokens"]` landet. Die Klemme erkennt
+/// auch Gateway-, Bedrock- und datierte Schreibweisen; für unbekannte Modelle
+/// bleibt der Wert unverändert.
 ///
 /// # Arguments
 /// - `model` (`&str`): Modell-/Deployment-Name für das `model`-Feld.
@@ -5763,6 +5764,107 @@ mod tests {
             assert_eq!(body["model"], model);
             assert_eq!(deferred_names(&body)?, ["fs_read"], "{model}");
             assert_eq!(reference_names(&body)?, ["fs_read"], "{model}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_limit_holds_streamed_and_not_streamed_for_a_dated_id() -> TestResult {
+        let provider = test_provider()?;
+        for stream in [None, Some(harw_core::StreamSink::new(|_| {}))] {
+            let streaming = stream.is_some();
+            let mut request = request_with_ids(Some("claude-opus-5-6-20260801"), None)
+                .with_max_output_tokens(Some(136_192));
+            request.stream = stream;
+            let body = sent_body(&provider, request).await?;
+            assert_eq!(body["max_tokens"], 128_000, "stream {streaming}");
+            assert_eq!(body["model"], "claude-opus-5-6-20260801");
+            assert_eq!(body["stream"] == true, streaming);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locally_bound_models_send_nothing_new_to_the_official_host() -> TestResult {
+        let policy = crate::replay_bounds::ReplayPolicy::Degrade;
+        assert!(!supports_deferred_tools("claude-opus-4-1", OFFICIAL_URL));
+        for model in ["my-claude-deployment", "claude-opus-5-6-20260801"] {
+            assert!(!supports_deferred_tools(model, OFFICIAL_URL), "{model}");
+            let provider = AnthropicMessagesProvider::new(
+                OFFICIAL_URL,
+                model,
+                AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+            )
+            .map_err(ctx("AnthropicMessagesProvider::new"))?;
+            let identity = harw_core::RequestIdentity {
+                session: "session-a".to_owned(),
+                agent: "agent-a".to_owned(),
+                role: "worker".to_owned(),
+            };
+            let mut history = user_history();
+            let request = discovery_request(&history, &[]).with_identity(identity.clone());
+            let mut wire = build_messages_body(model, DEFAULT_MAX_TOKENS, &request);
+            let sent = provider
+                .restore_thinking(OFFICIAL_URL, model, &request, &mut wire, policy)
+                .map_err(ctx("prepare first request"))?;
+            let raw = serde_json::json!({"stop_reason": "tool_use", "content": [
+                {"type": "thinking", "thinking": "opaque", "signature": "signature=="},
+                {"type": "tool_use", "id": "toolu_1", "name": "tool_discover", "input": {}},
+            ]});
+            let response = provider
+                .interpret_body(&request, model, &raw)
+                .map_err(ctx("interpret reply"))?;
+            provider
+                .thinking_replay
+                .remember(
+                    &provider.provider_id,
+                    OFFICIAL_URL,
+                    model,
+                    &sent,
+                    &response,
+                    &raw,
+                )
+                .map_err(ctx("remember reply"))?;
+
+            push_discovery(
+                &mut history,
+                "toolu_1",
+                TOOL_DISCOVER_NAME,
+                &page(&["fs.read"], None, &["fs.read"]),
+            );
+            let next = discovery_request(&history, &[]).with_identity(identity);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = crate::REJECT_TEST_REQUESTS
+                .scope(tx, provider.respond(next))
+                .await;
+            assert!(matches!(result, Err(ModelError::Auth { .. })));
+            let sent = rx
+                .try_iter()
+                .next()
+                .ok_or(TestError::Missing("HTTP request"))?;
+            assert!(
+                !sent
+                    .headers()
+                    .get_all("anthropic-beta")
+                    .iter()
+                    .any(|value| value
+                        .to_str()
+                        .is_ok_and(|betas| betas.contains(THINKING_BINDING_BETA))),
+                "{model}"
+            );
+            let bytes = sent
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(TestError::Missing("request body"))?;
+            let body: Value = serde_json::from_slice(bytes).map_err(ctx("parse request body"))?;
+            assert_eq!(
+                body["messages"][1]["content"][0]["signature"], "signature==",
+                "{model}"
+            );
+            assert!(body.get("thinking").is_none(), "{model}");
+            let json = body.to_string();
+            assert!(!json.contains("defer_loading"), "{model}");
+            assert!(!json.contains("tool_reference"), "{model}");
         }
         Ok(())
     }

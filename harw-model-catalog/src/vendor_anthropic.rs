@@ -343,12 +343,12 @@ pub fn anthropic_descriptors() -> Vec<ModelDescriptor> {
         }),
         // ── Zurückgezogen (Claude API) ────────────────────────────────────────
         // model-deprecations: Retired 2026-08-05 („retired, except on Bedrock
-        // and Google Cloud“); Pricing: $15/$75, Cache $1.50. Max-Output aus
-        // docs/research/models/anthropic.json (Doku führt keinen Wert mehr).
+        // and Google Cloud“); Pricing: $15/$75, Cache $1.50. Max-Output
+        // laut Modellübersicht „32K tokens“.
         claude(ClaudeSpec {
             model: "claude-opus-4-1-20250805",
             context_window: CTX_200K,
-            max_output_tokens: Some(32_768),
+            max_output_tokens: Some(32_000),
             tool_calling: Parallel,
             computer_use: false,
             code_execution: false,
