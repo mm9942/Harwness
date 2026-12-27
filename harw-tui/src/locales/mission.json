@@ -35,6 +35,18 @@
     "vi": "Không có công việc.",
     "hi": "कोई जॉब नहीं।"
   },
+  "mission.no_active_jobs": {
+    "en": "No active jobs.",
+    "de": "Keine aktiven Jobs.",
+    "es": "No hay tareas activas.",
+    "fr": "Aucune tâche active.",
+    "pt": "Nenhuma tarefa ativa.",
+    "ja": "実行中のジョブはありません。",
+    "zh-CN": "无活动作业。",
+    "ko": "활성 작업이 없습니다.",
+    "vi": "Không có công việc đang hoạt động.",
+    "hi": "कोई सक्रिय जॉब नहीं।"
+  },
   "mission.finished": {
     "en": "FINISHED / FAILED",
     "de": "FERTIG / FEHLGESCHLAGEN",

@@ -41,10 +41,36 @@ use ratatui::widgets::{
 };
 
 use super::WindowUi;
-use super::projection::{job_window_rows, older_job_count, running_job_count};
-use crate::jobs_panel::JobRow;
+use super::projection::{job_window_rows, running_job_count};
+use crate::jobs_panel::{ChildRunLink, JobRow};
 use crate::status_line::fit_width;
 use crate::style::{self, Theme};
+
+/// A terminal row whose linked run or suspension is unresolved remains visible:
+/// the absence of a terminal event is not permission to hide a live divergence.
+fn requires_attention(row: &JobRow) -> bool {
+    row.active
+        || row.suspension_unresolved
+        || matches!(
+            row.child_link,
+            ChildRunLink::Pending | ChildRunLink::RunActive
+        )
+}
+
+fn display_rows<'a>(jobs: &'a [JobRow], ui: &WindowUi) -> Vec<&'a JobRow> {
+    let mut rows: Vec<_> = jobs
+        .iter()
+        .filter(|row| row.is_listed() && requires_attention(row))
+        .collect();
+    if ui.job_history_expanded() {
+        rows.extend(
+            job_window_rows(jobs)
+                .into_iter()
+                .filter(|row| !requires_attention(row)),
+        );
+    }
+    rows
+}
 
 /// Draws the Active Jobs window into `area` (bordered, title with the number
 /// of running jobs). `badges` are the `(job id, n)` pairs of the DoD job
@@ -63,7 +89,7 @@ pub(crate) fn render(
     if area.width < 3 || area.height < 3 {
         return;
     }
-    let rows = job_window_rows(jobs);
+    let rows = display_rows(jobs, ui);
     let running = running_job_count(jobs);
     let inner_width = usize::from(area.width.saturating_sub(2));
     let mut title = crate::i18n::tr_args(
@@ -71,9 +97,17 @@ pub(crate) fn render(
         " Jobs · {running} active ",
         &[("running", &running.to_string())],
     );
-    let older = older_job_count(jobs);
-    if older > 0 {
-        title.push_str(&format!("· +{older} "));
+    let historical = jobs
+        .iter()
+        .filter(|row| row.is_listed() && !requires_attention(row))
+        .count();
+    if historical > 0 || ui.job_history_expanded() {
+        let history_marker = if ui.job_history_expanded() {
+            '−'
+        } else {
+            '+'
+        };
+        title.push_str(&format!("· {history_marker}{historical} [h] "));
     }
     let title = fit_width(&title, inner_width);
     let border = if focused {
@@ -92,8 +126,13 @@ pub(crate) fn render(
     let keys: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     if rows.is_empty() {
         ui.window_start(&keys, height);
+        let empty = if historical > 0 {
+            crate::i18n::tr("mission.no_active_jobs", "No active jobs.")
+        } else {
+            crate::i18n::tr("mission.no_jobs", "No jobs.")
+        };
         Paragraph::new(Line::styled(
-            fit_width(crate::i18n::tr("mission.no_jobs", "No jobs."), inner_width),
+            fit_width(empty, inner_width),
             style::dim_style(theme),
         ))
         .render(inner, buf);
@@ -145,8 +184,8 @@ pub(crate) fn render(
 
 /// Row keys (job ids) in display order: the selection anchor of the window.
 #[must_use]
-pub(crate) fn row_keys(jobs: &[JobRow]) -> Vec<&str> {
-    job_window_rows(jobs)
+pub(crate) fn row_keys<'a>(jobs: &'a [JobRow], ui: &WindowUi) -> Vec<&'a str> {
+    display_rows(jobs, ui)
         .into_iter()
         .map(|row| row.id.as_str())
         .collect()
@@ -161,7 +200,7 @@ pub(crate) fn selected_job(jobs: &[JobRow], ui: &WindowUi) -> Option<String> {
 /// The selected job row, if any.
 #[must_use]
 pub(crate) fn selected_row<'a>(jobs: &'a [JobRow], ui: &WindowUi) -> Option<&'a JobRow> {
-    let rows = job_window_rows(jobs);
+    let rows = display_rows(jobs, ui);
     let keys: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     rows.get(ui.selected(&keys)).copied()
 }
@@ -225,7 +264,9 @@ mod tests {
         assert!(first.contains("▸") && first.contains("name-j1"), "{rows:?}");
         assert!(row(&rows, 2)?.contains("name-j2"), "{rows:?}");
 
-        ui.select_edge(true, &row_keys(&jobs));
+        ui.toggle_job_history();
+        let keys = row_keys(&jobs, &ui);
+        ui.select_edge(true, &keys);
         let rows = screen(&jobs, &ui, true)?;
         let last = row(&rows, 2)?;
         assert!(
@@ -245,6 +286,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn zero_active_jobs_show_only_the_history_count_until_expanded() -> TestResult {
+        let jobs = vec![job("old", false, true, "failed")];
+        let mut ui = WindowUi::default();
+        assert!(row_keys(&jobs, &ui).is_empty());
+        let view = screen(&jobs, &ui, true)?.join("\n");
+        assert!(view.contains("+1") && !view.contains("name-old"), "{view}");
+        ui.toggle_job_history();
+        assert_eq!(row_keys(&jobs, &ui), ["old"]);
+        ui.hide_job_history();
+        assert!(row_keys(&jobs, &ui).is_empty());
+        assert_eq!(jobs.len(), 1, "presentation did not delete the job");
+        Ok(())
+    }
+
+    #[test]
+    fn a_terminal_job_with_unresolved_child_link_remains_visible() {
+        let mut pending = job("unresolved", false, true, "failed");
+        pending.child_link = ChildRunLink::RunActive;
+        let jobs = vec![job("old", false, true, "failed"), pending];
+        let ui = WindowUi::default();
+        assert_eq!(row_keys(&jobs, &ui), ["unresolved"]);
+    }
+
     /// The selection is anchored by job id: when the job above it finishes
     /// and the rows reorder (running first, then finished), Enter still
     /// opens the job the operator picked.
@@ -256,12 +321,14 @@ mod tests {
             job("j3", true, false, "läuft"),
         ];
         let mut ui = WindowUi::default();
-        ui.select_step(true, &row_keys(&jobs));
+        ui.toggle_job_history();
+        let keys = row_keys(&jobs, &ui);
+        ui.select_step(true, &keys);
         assert_eq!(selected_job(&jobs, &ui).as_deref(), Some("j2"));
         let first = jobs.first_mut().ok_or(TestError::Missing("j1"))?;
         first.active = false;
         first.state = harw_tool_job::JobState::Succeeded;
-        assert_eq!(row_keys(&jobs), vec!["j2", "j3", "j1"]);
+        assert_eq!(row_keys(&jobs, &ui), vec!["j2", "j3", "j1"]);
         assert_eq!(selected_job(&jobs, &ui).as_deref(), Some("j2"));
         let rows = screen(&jobs, &ui, true)?;
         let marked = rows

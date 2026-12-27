@@ -92,9 +92,25 @@ pub(crate) struct WindowUi {
     follow: Cell<bool>,
     /// Visible rows at the last render (page size for PageUp/PageDown).
     viewport_rows: Cell<usize>,
+    /// Presentation-only: completed Jobs are collapsed until the operator asks.
+    job_history_expanded: bool,
 }
 
 impl WindowUi {
+    pub(crate) fn job_history_expanded(&self) -> bool {
+        self.job_history_expanded
+    }
+
+    pub(crate) fn toggle_job_history(&mut self) {
+        self.job_history_expanded = !self.job_history_expanded;
+        self.follow.set(true);
+    }
+
+    pub(crate) fn hide_job_history(&mut self) {
+        self.job_history_expanded = false;
+        self.follow.set(true);
+    }
+
     /// Index of the selected row among `keys` (the window's row keys in
     /// display order): the anchored row if it is still listed, otherwise the
     /// last index clamped to the rows, which then becomes the new anchor.
