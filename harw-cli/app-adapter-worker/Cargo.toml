@@ -1,11 +1,13 @@
-[workspace]
-resolver = "3"
-
 [package]
 name = "harw-app-adapter-worker"
 version = "0.1.0"
-edition = "2024"
-publish = false
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 harw-app-adapter = { path = "../../harw-app-adapter" }
@@ -16,12 +18,12 @@ rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 harw-job-core = { path = "../../harw-job-core" }
 harw-job-store = { path = "../../harw-job-store" }
 harw-protocol = { path = "../../harw-protocol" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-blake3 = "1"
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
 zeroize = "1"
-jiff = "0.2"
+jiff.workspace = true
 
 [dev-dependencies]
 harw-types = { path = "../../harw-types" }
-tempfile = "3.27.0"
+tempfile.workspace = true
