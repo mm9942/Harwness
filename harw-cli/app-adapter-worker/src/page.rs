@@ -101,18 +101,12 @@ impl ReviewedPage {
         Ok(())
     }
 
-    /// Tie the memory owner's absolute source ranges to the native projection.
-    /// Memory independently verifies contiguous coverage and SHA-256 hashes
-    /// of the original piece and each slot in the same transaction.
-    pub(super) fn check_memory_source(
-        &self, current: &LivePage<'_>, slots: &[harw_translation_memory::review::SourceSlot],
-        original_run: &str,
-    ) -> Result<()> {
+    /// Revalidate the exact source before issuing model input or accepting
+    /// any result. Browser and Reader share this path, but not their digests.
+    pub(super) fn check_live(&self, current: &LivePage<'_>) -> Result<()> {
         let snapshot = current.snapshot;
         let source = snapshot.source;
-        if current.projection != &self.0 || current.reader != self.1
-            || slots.len() != self.0.slot_ids.len() || snapshot.slots.len() != slots.len()
-        {
+        if current.projection != &self.0 || current.reader != self.1 {
             return Err(Error::Stale);
         }
         let values = snapshot.slots.iter().map(|s| (s.id, s.text.as_str()));
@@ -123,7 +117,23 @@ impl ReviewedPage {
                 self.0.matches_reader_source(&piece, source.document, source.revision, values),
             _ => false,
         };
-        if !matches || !slots.iter().zip(&snapshot.slots).all(|(slot, captured)| {
+        if !matches { return Err(Error::Stale); }
+        Ok(())
+    }
+
+    /// Tie the memory owner's absolute source ranges to the native projection.
+    /// Memory independently verifies contiguous coverage and SHA-256 hashes
+    /// of the original piece and each slot in the same transaction.
+    pub(super) fn check_memory_source(
+        &self, current: &LivePage<'_>, slots: &[harw_translation_memory::review::SourceSlot],
+        original_run: &str,
+    ) -> Result<()> {
+        self.check_live(current)?;
+        let snapshot = current.snapshot;
+        if slots.len() != self.0.slot_ids.len() || snapshot.slots.len() != slots.len() {
+            return Err(Error::Stale);
+        }
+        if !slots.iter().zip(&snapshot.slots).all(|(slot, captured)| {
             let (start, end) = slot.span;
             slot.id == captured.id
                 && original_run.get(start as usize..end as usize) == Some(captured.text.as_str())
