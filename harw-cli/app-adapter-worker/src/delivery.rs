@@ -37,7 +37,12 @@ pub struct Delivery<'a> {
     pub binding: [u8; 32],
     pub recipient: [u8; 32],
     pub receipt: &'a PieceReceipt,
-    pub text: &'a str,
+    pub payload: Payload<'a>,
+}
+
+pub enum Payload<'a> {
+    Single(&'a str),
+    Page(super::page::SettledPage),
 }
 
 /// Shared local checks after the trusted owner opens its settled journal.
@@ -72,16 +77,33 @@ impl Stage<'_> {
         if epoch != self.claim_epoch || r.claim_epoch != epoch
             || !claim.lease.matches_token(&claim.token)
             || output.binding == [0; 32] || output.recipient != recipient(wrapper)?
-            || output.text.trim().is_empty() || output.text.len() > 8192
-            || output.text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-            || r.result_digest != *blake3::hash(output.text.as_bytes()).as_bytes()
         {
             return Err(Error::Denied);
         }
-        let body = Body {
-            job: &claim.job.id, binding: output.binding, epoch, text: output.text,
-        };
-        let bytes = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| Error::Invalid)?);
+        let bytes = Zeroizing::new(match (self.page, output.payload) {
+            (Some(reviewed), Payload::Page(settled)) => {
+                if &settled.batch.page != reviewed.projection()
+                    || settled.batch.digest() != Some(r.result_digest)
+                    || r.usage != Some(settled.tokens)
+                {
+                    return Err(Error::Stale);
+                }
+                serde_json::to_vec(&harw_protocol::app_adapter::page::PageDelivery {
+                    version: 2, job: claim.job.id.clone(), binding: output.binding,
+                    epoch, batch: settled.batch, result_digest: r.result_digest,
+                })
+            }
+            (None, Payload::Single(text)) => {
+                if text.trim().is_empty() || text.len() > 8192
+                    || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                    || r.result_digest != *blake3::hash(text.as_bytes()).as_bytes()
+                {
+                    return Err(Error::Denied);
+                }
+                serde_json::to_vec(&Body { job: &claim.job.id, binding: output.binding, epoch, text })
+            }
+            _ => return Err(Error::Denied),
+        }.map_err(|_| Error::Invalid)?);
         let sealed = envelope::seal_v3(wrapper, &CryptoPolicy::strongest(), SecretId::new(), &bytes)
             .map_err(|_| Error::Custody)?;
         let envelope = serde_json::to_vec(&sealed).map_err(|_| Error::Custody)?;

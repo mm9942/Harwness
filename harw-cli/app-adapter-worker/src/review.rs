@@ -32,7 +32,9 @@ impl Stage<'_> {
             return Err(Error::Denied);
         }
         // Fixed-order tuples avoid hashing Rust layout, map order or Debug strings.
+        if let Some(page) = self.page { page.check(a)?; }
         let reviewed = (
+            self.page.map(|p| p.projection()),
             (&p.package, p.signing_lineage, p.uid, p.tenant, p.workspace, p.device,
                 p.installation, p.profile, p.owner, p.channel_epoch, a.grant_epoch),
             (self.job.job, self.job.manifest, r.operation_id, r.input_digest,
@@ -99,7 +101,7 @@ mod tests {
             projection: [16; 32], grant_epoch: 1, ceiling: Cost { tokens: 64, micros: 10 },
         };
         let digest = |a: &Admission, opted_in| Stage {
-            admission: a, job, claim_epoch: 1, scope: &scope,
+            page: None, admission: a, job, claim_epoch: 1, scope: &scope,
             grant: Grant {
                 plan: &plan, job, scope: &scope, target: piece, graph_revision: 1,
                 expires_at: 80, opted_in, subject: 1, sense: 1,
@@ -109,6 +111,7 @@ mod tests {
             },
         }.review_commitment();
         check_settlement_guards(&admission)?;
+        check_page_result(&admission)?;
         let reviewed = digest(&admission, false)?;
         assert_ne!(reviewed, digest(&admission, true)?);
         admission.ceiling.micros += 1;
@@ -147,6 +150,49 @@ mod tests {
         receipt.charge_state = Charge::Reported;
         receipt.result_digest = [0; 32];
         assert_eq!(check_receipt(admission, &receipt), Err(Error::Denied));
+        Ok(())
+    }
+
+    fn check_page_result(a: &Admission) -> Result<()> {
+        use crate::page::ReviewedPage;
+        use harw_app_adapter::{Dialect, Snapshot, SourceRef, TextSlot,
+            private_job::{Charge, StageResult, State, Value}};
+        use harw_app_adapter_host::VerifiedOutput;
+        let mut snapshot = Snapshot {
+            source: SourceRef { dialect: Dialect::Browser, document: 7, revision: 4 },
+            slots: vec![
+                TextSlot { id: 77, text: "Yes".into() },
+                TextSlot { id: 18, text: "Yes".into() },
+            ],
+        };
+        let page = ReviewedPage::capture(&snapshot, a)?;
+        assert!(page.bind_literals(vec!["Ja".into()]).is_err());
+        let batch = page.bind_literals(vec!["Ja".into(), "Doch".into()])?;
+        assert_eq!(batch.slots[0].id, 77);
+        assert_eq!(batch.slots[1].id, 18);
+        let output = VerifiedOutput {
+            actual: Cost { tokens: 2, micros: 1 },
+            digest: batch.digest().ok_or(Error::Invalid)?,
+            result: StageResult {
+                operation_id: a.request.operation_id, status: State::Verified,
+                bounded_value: Value::ValidatedBatchRef(42),
+                witnesses: vec![a.request.piece_ref],
+                actual_resolution_stamp: Some(a.request.budget_reservation.resolution),
+                usage: Some(2), charge_state: Charge::Reported,
+            },
+        };
+        let _settled = page.open_settled(a, &output, |id| {
+            assert_eq!(id, 42);
+            Ok(batch)
+        })?;
+        assert!(page.open_settled(a, &output, |_| {
+            page.bind_literals(vec!["Doch".into(), "Ja".into()])
+        }).is_err());
+        snapshot.source.revision += 1;
+        assert!(ReviewedPage::capture(&snapshot, a).is_err());
+        snapshot.source.revision -= 1;
+        snapshot.source.dialect = Dialect::Reader;
+        assert!(ReviewedPage::capture(&snapshot, a).is_err());
         Ok(())
     }
 }

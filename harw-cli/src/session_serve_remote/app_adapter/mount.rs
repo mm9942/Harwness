@@ -27,6 +27,7 @@ struct Permit {
     partition: [u8; 32],
     signer: [u8; 32],
     single_literal_slot: Option<std::num::NonZeroU64>,
+    page: Option<harw_protocol::app_adapter::page::PageProjection>,
     membership_revision: u64,
     session: SessionId,
     generation: u32,
@@ -171,7 +172,8 @@ impl Index {
             || p.device != member.device || p.node != member.node
             || p.installation_key != member.key_fingerprint
             || [p.partition, p.signer, p.installation_key, p.gateway_key].contains(&[0; 32])
-            || p.membership_revision == 0 || p.resolve != p.single_literal_slot.is_some()
+            || p.membership_revision == 0 || p.resolve != (p.single_literal_slot.is_some() || p.page.is_some())
+            || p.page.as_ref().is_some_and(|page| !page.valid() || p.single_literal_slot.is_some())
             || p.membership_revision != member.issued_revision
             || p.host_epoch != self.epoch || self.epoch == 0 || p.approval == [0; 32]
             || p.issued > now || p.expires <= now
@@ -273,7 +275,8 @@ impl Issuer {
         if reviewed.installation_key == [0; 32]
             || reviewed.installation_key != member.key_fingerprint
             || reviewed.signer != reviewed.stage.admission.principal.signing_lineage
-            || reviewed.resolve != reviewed.single_literal_slot.is_some()
+            || reviewed.resolve != (reviewed.single_literal_slot.is_some() || reviewed.stage.page.is_some())
+            || reviewed.stage.page.is_some() && reviewed.single_literal_slot.is_some()
             || reviewed.recipient != harw_app_adapter_worker::delivery::recipient(
                 reviewed.recipient_wrapper,
             ).map_err(|_| HostError::Revoked)?
@@ -293,6 +296,7 @@ impl Issuer {
             installation_key: reviewed.installation_key,
             partition: reviewed.partition, signer: reviewed.signer,
             single_literal_slot: reviewed.single_literal_slot,
+            page: reviewed.stage.page.map(|p| p.projection().clone()),
             membership_revision: member.issued_revision, session: reviewed.session,
             generation: reviewed.generation, host_epoch: index.epoch,
             workbench_revision: reviewed.workbench_revision,
@@ -336,7 +340,7 @@ impl Issuer {
             host_epoch: permit.host_epoch, recipient: permit.recipient,
             result: permit.result, resolve: permit.resolve, pause: permit.pause,
             resume: permit.resume, cancel: permit.cancel,
-            single_literal_slot: permit.single_literal_slot,
+            single_literal_slot: permit.single_literal_slot, page: permit.page,
         })
     }
 }
@@ -368,6 +372,7 @@ struct IssuedRegistration {
     resume: bool,
     cancel: bool,
     single_literal_slot: Option<std::num::NonZeroU64>,
+    page: Option<harw_protocol::app_adapter::page::PageProjection>,
 }
 
 use harw_app_adapter_worker::{Authority, ExecutionError, Outcome, Stage};

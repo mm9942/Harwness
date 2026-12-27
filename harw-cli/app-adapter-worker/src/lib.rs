@@ -5,6 +5,7 @@
 
 mod review;
 pub mod delivery;
+pub mod page;
 pub use harw_translation_memory::Error as MemoryError;
 pub mod execution;
 pub use harw_app_adapter::Error as ExecutionError;
@@ -33,6 +34,7 @@ pub struct ReviewedFact<'a> {
 
 /// Live inputs from the authenticated worker, never deserialized from a request.
 pub struct Stage<'a> {
+    pub page: Option<&'a page::ReviewedPage>,
     pub admission: &'a Admission,
     pub grant: Grant<'a>,
     pub job: JobRef,
@@ -60,6 +62,7 @@ impl Stage<'_> {
     }
 
     fn check_translation(&self, now: u64) -> Result<()> {
+        if let Some(page) = self.page { page.check(self.admission)?; }
         let principal = &self.admission.principal;
         let request = &self.admission.request;
         let grant = &self.grant;
@@ -146,7 +149,7 @@ impl Stage<'_> {
         for fact in facts {
             let stage = fact.stage;
             stage.check(now)?;
-            if stage.admission != self.admission || stage.scope != self.scope
+            if stage.page != self.page || stage.admission != self.admission || stage.scope != self.scope
                 || stage.job != self.job || stage.claim_epoch != self.claim_epoch
             {
                 return Err(Error::Denied);
