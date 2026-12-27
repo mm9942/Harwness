@@ -149,13 +149,24 @@ impl Ledger<'_> {
         })
     }
 
-    /// Use a fresh transaction and the independent current owner checkpoint.
-    /// Verified settlement is still subject to the SDK mirror and worker fences.
+    /// Hold the owner guard throughout. Read the independent checkpoint on
+    /// each callback, never the writer's tentative Head or a cached copy.
+    /// Both checkpoint reads run outside the short SQLite read transaction.
     pub fn readback(
-        &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
+        &self, db: &mut rusqlite::Connection, a: &Assignment<'_>,
+        mut checkpoint: impl FnMut(Domain) -> Result<Head, Error>,
         current: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<Snapshot, Error> {
-        let book = self.load(tx, expected)?;
+        if !db.is_autocommit() { return Err(Error::Stale); }
+        let expected = checkpoint(self.domain)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(|_| Error::Unknown)?;
+        let dirty: i64 = tx.query_row("PRAGMA read_uncommitted", [], |row| row.get(0))
+            .map_err(|_| Error::Stale)?;
+        if dirty != 0 { return Err(Error::Stale); }
+        let book = self.load(&tx, expected)?;
+        tx.commit().map_err(|_| Error::Unknown)?;
+        if checkpoint(self.domain)? != expected { return Err(Error::Stale); }
         let row = &book.rows[book.position(a)?];
         a.stage.check_translation(current()?).map_err(|_| Error::Revoked)?;
         if row.revision == 0 || row.revision > book.revision { return Err(Error::Stale); }
@@ -165,20 +176,22 @@ impl Ledger<'_> {
             Status::Unknown => Allocation::Unknown,
             Status::Settled(batch) => Allocation::Settled(Box::new(batch.open(a.stage)?)),
         };
-        Ok(Snapshot { revision: row.revision, allocation })
+        Ok(Snapshot { head: expected, revision: row.revision, allocation })
     }
 
     /// Supply run_managed with an actual settled row. Keep the authoritative
     /// checkpoint guard separate from this short read transaction.
     pub fn reopen(
-        &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
+        &self, db: &mut rusqlite::Connection, a: &Assignment<'_>,
+        checkpoint: impl FnMut(Domain) -> Result<Head, Error>,
         current: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<Reopened, Error> {
-        let Allocation::Settled(row) = self.readback(tx, expected, a, current)?.allocation else {
+        let snapshot = self.readback(db, a, checkpoint, current)?;
+        let Allocation::Settled(row) = snapshot.allocation else {
             return Err(Error::Stale);
         };
         Ok(Reopened {
-            domain: self.domain, head: expected, claim: a.claim.clone(),
+            domain: self.domain, head: snapshot.head, claim: a.claim.clone(),
             stage: a.stage.review_commitment().map_err(|_| Error::Stale)?,
             binding: a.binding, recipient: a.recipient, row,
         })

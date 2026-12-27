@@ -77,6 +77,8 @@ pub enum Change<'a> {
 /// SDK OwnerLedger::readback uses this assignment's last write revision.
 /// The independent Head still fences the entire balance book on every call.
 pub struct Snapshot {
+    /// Committed book checkpoint, distinct from the assignment revision.
+    pub head: Head,
     pub revision: u64,
     pub allocation: Allocation,
 }
