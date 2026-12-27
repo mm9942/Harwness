@@ -1,7 +1,9 @@
 //! Rust-only composition for an already enrolled app. No second session,
 //! transport, signer or raw SessionPort is constructed by this module.
 use super::*;
-use registry::{ApprovedAction, BoundDecision};
+use registry::{ApprovedAction, BoundDecision, CallerRegistry};
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 use harwness_sdk::{RemoteHarwness, RemoteSource};
 use harw_types::TurnId;
 use harw_secrets::DekWrapper;
@@ -79,7 +81,39 @@ struct Entry {
     confirmed: Option<(TurnId, Cursor, Cursor)>,
 }
 
-enum Client { Sdk(Arc<RemoteHarwness>), Mobile(Arc<MobileVisit>) }
+/// Targets expected on this exact carrier. This list conveys no rights.
+#[derive(PartialEq, Eq)]
+pub struct ReviewTarget {
+    pub job: WorkId,
+    pub session: SessionId,
+    pub generation: u32,
+}
+
+impl ReviewTarget {
+    pub(super) fn matches(&self, issued: &Issued) -> bool {
+        self.job == issued.job && self.session == issued.session
+            && self.generation == issued.generation
+    }
+}
+
+/// Native SDK owner supplies its existing runtime and visit stop token.
+/// The registry must be scoped to this same visit and retired on replacement.
+pub struct SdkReview {
+    pub registry: Arc<CallerRegistry>,
+    pub runtime: Handle,
+    pub stop: CancellationToken,
+    pub targets: Vec<ReviewTarget>,
+}
+
+struct PinnedSdk {
+    client: Arc<RemoteHarwness>,
+    registry: Arc<CallerRegistry>,
+    runtime: Handle,
+    stop: CancellationToken,
+    targets: Vec<(ReviewTarget, Arc<harwness_sdk::PairedAppPort>)>,
+}
+
+enum Client { Sdk(PinnedSdk), Mobile(Arc<MobileVisit>) }
 pub enum Origin<'a> { Sdk(&'a RemoteSource), Mobile(&'a Arc<MobileVisit>) }
 impl<'a> From<&'a RemoteSource> for Origin<'a> {
     fn from(value: &'a RemoteSource) -> Self { Self::Sdk(value) }
@@ -103,16 +137,33 @@ pub(super) fn recipient(wrapper: &dyn DekWrapper) -> Option<[u8; 32]> {
 }
 
 impl NodeEnrollment {
-    /// The installation owner retains the returned object for rotation
-    /// and logout. Every replacement needs fresh issuer evidence.
+    /// Call BEFORE owner review. Never acquire a new port from the renewal
+    /// channel while consuming a decision. This method sends no request.
     pub fn from_existing(client: Arc<RemoteHarwness>, installation: Installation,
-                         custody: Custody) -> Option<Arc<Self>> {
+                         custody: Custody, review: SdkReview) -> Option<Arc<Self>> {
         let s = client.source();
         let i = &installation;
         if s.is_local() || s.node_id() != Some(i.gateway.as_str())
             || s.key_fingerprint() != Some(&i.gateway_key)
         { return None; }
-        Self::bind(Client::Sdk(client), installation, custody)
+        let SdkReview { registry, runtime, stop, targets } = review;
+        if !registry.dedicated_installation(i) || !registry.matches_keys(&custody)
+            || stop.is_cancelled() || !(1..=1024).contains(&targets.len()) {
+            return None;
+        }
+        let mut pinned: Vec<(ReviewTarget, Arc<harwness_sdk::PairedAppPort>)> =
+            Vec::with_capacity(targets.len());
+        for target in targets {
+            if pinned.iter().any(|(prior, _)| prior == &target) { return None; }
+            let port = client.paired_app_port(target.job.clone(), target.session.clone());
+            pinned.push((target, Arc::new(port)));
+        }
+        // Reject rollover even if it happened between two individual pins.
+        if pinned.iter().any(|(_, port)| port.current().is_err()) || stop.is_cancelled() {
+            return None;
+        }
+        Self::bind(Client::Sdk(PinnedSdk { client, registry, runtime, stop, targets: pinned }),
+            installation, custody)
     }
 
     /// Called only by the native owner under its current-link guard.
@@ -162,8 +213,11 @@ impl NodeEnrollment {
             || issued.binding == [0; 32] || ttl.is_zero() || ttl > Duration::from_secs(900)
             || !self.active.load(Ordering::Acquire) { return None; }
         let port = Arc::new(match (&self.client, source.into()) {
-            (Client::Sdk(client), Origin::Sdk(s)) if client.source() == s =>
-                PairedAppPort::Sdk(client.paired_app_port(issued.job.clone(), issued.session.clone())),
+            (Client::Sdk(sdk), Origin::Sdk(s)) if sdk.client.source() == s => {
+                let (_, pinned) = sdk.targets.iter().find(|(target, _)| target.matches(issued))?;
+                PairedAppPort::Sdk(pinned.clone(), BoundDecision::pin(&sdk.registry, issued, action)?,
+                    sdk.runtime.clone(), sdk.stop.clone())
+            }
             (Client::Mobile(v), Origin::Mobile(s)) if Arc::ptr_eq(v, s) && v.matches(&self.installation) =>
                 PairedAppPort::Mobile(v.clone(), issued.job.clone(), issued.session.clone(),
                     BoundDecision::pin(&v.registry, issued, action)?),

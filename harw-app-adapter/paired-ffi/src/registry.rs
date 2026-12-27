@@ -105,10 +105,13 @@ impl CallerRegistry {
             && node::recipient(custody.recipient.as_ref()) == Some(self.pinned.recipient_pin)
     }
 
+    pub(super) fn dedicated_installation(&self, i: &Installation) -> bool {
+        self.current() && &self.pinned.installation == i && self.pinned.member_key == i.installation_key
+    }
+
     pub(super) fn dedicated(&self, i: &Installation, local: &LocalNode) -> bool {
-        self.current() && &self.pinned.installation == i
+        self.dedicated_installation(i)
             && local.node_id() == &self.pinned.member_node
-            && self.pinned.member_key == i.installation_key
             && node_key_fingerprint(&local.identity.public_key) == Some(self.pinned.member_key)
     }
 
@@ -200,6 +203,18 @@ mod tests {
             session: SessionId::new(), generation: 1, binding: [12; 32],
             expires: SystemTime::now() + Duration::from_secs(60),
         };
+        let mut target = node::ReviewTarget {
+            job: issued.job.clone(), session: issued.session.clone(), generation: issued.generation,
+        };
+        assert!(target.matches(&issued));
+        target.generation += 1;
+        assert!(!target.matches(&issued));
+        target.generation -= 1;
+        target.session = SessionId::new();
+        assert!(!target.matches(&issued));
+        target.session = issued.session.clone();
+        target.job = WorkId::new();
+        assert!(!target.matches(&issued));
         let make = |first_issue| ApprovedAction::Job { first_issue, page: None,
             rights: JobPermissions { result: true, recipient: [9; 32], ..Default::default() } };
         let decision = Decision { issued: issued.clone(), association: association(), action: make(false) };

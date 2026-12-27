@@ -4,7 +4,14 @@ Source baseline is server PR 189 at a464676a83e2d9672aa752654c5f69355a2961de. Th
 
 ## Composition in the trusted native app process
 
-1. Keep the existing enrolled Arc<RemoteHarwness> and the authenticated RemoteSource that received the owner decision. NodeEnrollment::from_existing(client, installation, custody) checks the gateway and key pin. Supply installation facts from platform package/signature checks and the membership registry. The stable partition must distinguish tenant, user, app installation, profile and server. Keep intent custody separate from the installation recipient key. Install the resulting Arc with install(). Invalidate on logout, package, membership, session or key changes via revoke(reference) or disconnect(). Installing a replacement invalidates outstanding handles.
+1. Keep the existing enrolled Arc<RemoteHarwness> and the authenticated RemoteSource that received the owner decision. Before approval, NodeEnrollment::from_existing(client, installation, custody, review) checks the gateway and key pin and captures the current restricted port for each expected target. Supply installation facts from platform package/signature checks and the membership registry. The stable partition must distinguish tenant, user, app installation, profile and server. Keep intent custody separate from the installation recipient key. Install the resulting Arc with install(). Invalidate on logout, package, membership, session or key changes via revoke(reference) or disconnect(). Installing a replacement invalidates outstanding handles.
+   Supply node::SdkReview with the live CallerRegistry, the owner's existing
+   Tokio Handle, a cancellation token scoped to this exact visit, and one
+   to 1024 distinct node::ReviewTarget entries (job, session, generation).
+   A target is an upper bound, never approval. The owner binds the registry's
+   decision lookup to this pinned review, invalidates it before rollover,
+   and supplies the same decision fields as the mobile owner. Do not use
+   a companion caller identity on this dedicated-peer path.
 2. For register_job(source, reference, issued, permissions), the native owner supplies the exact binding returned by Issuer::issue under the server membership guard. Never derive it from reserialized data. The owner delivers the matching WorkId, session, expiry, membership revision, installation key, actions and recipient pin over its authenticated approval path. Source identity and the 15-minute ceiling are checked at registration. Wrong or replaced ports fail closed. No grant creation RPC, arbitrary job selector, token or signer is available in Kotlin.
 3. Pass single_literal_slot only for a compiler-reviewed unprotected single slot. Legacy delivery supports one UTF-8 value. A reviewed Browser or Reader group must omit single_literal_slot and use the separate page path below. Use the existing compiler's private slot binding when applying results. Never split a string to fit several slots or interpret markup.
 4. register_message is a distinct owner decision with its own session, expected cursor, binding and message key. register_response requires another grant and an independently authenticated ConfirmedTurn from the owner's message ledger. The send binding, sent intent, key, session, generation and cursor range must match. A conflicting mapping invalidates the parent. Do not construct ConfirmedTurn from queue position, visible text, latest turn or model output. Where no authenticated mapping exists, withhold the response handle. Only matching final assistant text is returned from bounded history pages.
@@ -13,6 +20,13 @@ Source baseline is server PR 189 at a464676a83e2d9672aa752654c5f69355a2961de. Th
    a reference. The restore path can only open an existing compatible record
    and cannot send again, even through lookupRegisteredApp. A new operation
    requires result permission as enforced by the server. Keep the custody directory and quarantine evidence private and persistent. Any missing or rolled-back state requires owner reconciliation. A local commitment cannot substitute for server budget settlement.
+
+The direct SDK visit rules match the server attachment review at
+b0769c33be6fdd6056d228a4347d11b46975c394. Registration does not acquire
+a successor port. A new carrier requires a new review, with restore-only
+evidence for a prior operation. Drop the old enrollment and cancel its
+visit token before installing the replacement. A stable RemoteSource is
+insufficient to authorize an operation.
 
 ## Kotlin entry points after binding generation
 

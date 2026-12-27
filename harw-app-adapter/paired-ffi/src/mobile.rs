@@ -57,41 +57,44 @@ impl MobileVisit {
         c.check_session_link(Duration::from_secs(90))?;
         Ok(p)
     }
+}
 
-    // Enter the owner's reactor for each foreign poll. Dropping this future
-    // drops the call too. Never leave a detached task or retry a write.
-    async fn bounded<T>(&self, grant: &BoundDecision, call: impl Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
+pub(super) enum PairedAppPort {
+    Sdk(Arc<harwness_sdk::PairedAppPort>, BoundDecision, Handle, CancellationToken),
+    Mobile(Arc<MobileVisit>, WorkId, SessionId, BoundDecision),
+}
+
+impl PairedAppPort {
+    // Enter the existing owner reactor per foreign poll. No detached work
+    // or reconnect on cancellation, timeout, changed grant or carrier.
+    async fn bounded<T>(&self, call: impl Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
+        let (runtime, stop) = match self {
+            Self::Sdk(_, _, runtime, stop) => (runtime, stop),
+            Self::Mobile(v, ..) => (&v.runtime, &v.stop),
+        };
         let mut pending = std::pin::pin!(async {
             tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => Err(PortError::Revoked),
+                _ = stop.cancelled() => Err(PortError::Revoked),
                 result = tokio::time::timeout(Duration::from_secs(30), call) =>
                     result.map_err(|_| PortError::Protocol("paired outcome unknown".into()))?,
             }
         });
         let reply = poll_fn(|cx| {
-            let _entered = self.runtime.enter();
-            if !grant.current() { return std::task::Poll::Ready(Err(PortError::Revoked)); }
-            match self.live() {
-                Ok(_) => pending.as_mut().poll(cx),
+            let _entered = runtime.enter();
+            match self.current() {
+                Ok(()) => pending.as_mut().poll(cx),
                 Err(e) => std::task::Poll::Ready(Err(e)),
             }
         }).await;
-        self.live()?;
-        if !grant.current() { return Err(PortError::Revoked); }
+        self.current()?;
         reply
     }
-}
 
-pub(super) enum PairedAppPort {
-    Sdk(harwness_sdk::PairedAppPort),
-    Mobile(Arc<MobileVisit>, WorkId, SessionId, BoundDecision),
-}
-
-impl PairedAppPort {
     pub(super) fn current(&self) -> Result<(), PortError> {
         match self {
-            Self::Sdk(p) => p.current(),
+            Self::Sdk(p, g, _, stop) if !stop.is_cancelled() && g.current() => p.current(),
+            Self::Sdk(..) => Err(PortError::Revoked),
             Self::Mobile(v, _, _, g) if g.current() => v.live().map(drop),
             Self::Mobile(..) => Err(PortError::Revoked),
         }
@@ -99,10 +102,10 @@ impl PairedAppPort {
 
     pub(super) async fn app_adapter_job(&self, r: Request) -> Result<Reply, PortError> {
         match self {
-            Self::Sdk(p) => p.app_adapter_job(r).await,
-            Self::Mobile(v, j, _, g) if r.job() == j => {
+            Self::Sdk(p, ..) => self.bounded(p.app_adapter_job(r)).await,
+            Self::Mobile(v, j, _, _) if r.job() == j => {
                 let p = v.live()?;
-                v.bounded(g, p.app_adapter_job(r)).await
+                self.bounded(p.app_adapter_job(r)).await
             }
             _ => Err(PortError::Revoked),
         }
@@ -110,12 +113,12 @@ impl PairedAppPort {
 
     pub(super) async fn submit(&self, r: SubmitParams) -> Result<SubmitResult, PortError> {
         match self {
-            Self::Sdk(p) => p.submit(r).await,
-            Self::Mobile(v, _, s, g) if &r.session_id == s && !r.force && r.rewind_before.is_none()
+            Self::Sdk(p, ..) => self.bounded(p.submit(r)).await,
+            Self::Mobile(v, _, s, _) if &r.session_id == s && !r.force && r.rewind_before.is_none()
                 && r.files.is_empty() && r.images.is_empty() => {
                 let p = v.live()?;
                 if !p.connection().hello_ack().granted.steer { return Err(PortError::Revoked); }
-                v.bounded(g, p.submit(r)).await
+                self.bounded(p.submit(r)).await
             }
             _ => Err(PortError::Revoked),
         }
@@ -123,13 +126,13 @@ impl PairedAppPort {
 
     pub(super) async fn history(&self, r: HistoryParams) -> Result<Vec<FrameEnvelope>, PortError> {
         match self {
-            Self::Sdk(p) => p.history(r).await,
-            Self::Mobile(v, _, s, g) if &r.session_id == s && (1..=32).contains(&r.limit) => {
+            Self::Sdk(p, ..) => self.bounded(p.history(r)).await,
+            Self::Mobile(v, _, s, _) if &r.session_id == s && (1..=32).contains(&r.limit) => {
                 let p = v.live()?;
                 if !p.connection().hello_ack().granted.observe { return Err(PortError::Revoked); }
                 let limit = r.limit as usize;
                 let generation = r.before.generation;
-                let frames = v.bounded(g, p.history(r)).await?;
+                let frames = self.bounded(p.history(r)).await?;
                 if frames.len() > limit || frames.iter().any(|f|
                     &f.session_id != s || f.cursor.generation != generation)
                 { return Err(PortError::Revoked); }
