@@ -15,6 +15,20 @@ pub trait Custody {
     ) -> Result<Head, Error>;
 }
 
+/// A one-use witness constructed only after the Managed runner read back
+/// a durable reservation. It cannot be manufactured from caller input.
+pub struct ReservedInvocation<'a,'s> {
+    assignment: &'a Assignment<'s>,
+    unused: std::sync::atomic::AtomicBool,
+}
+
+impl ReservedInvocation<'_, '_> {
+    pub(crate) fn consume(&self, assignment:&Assignment<'_>) -> bool {
+        std::ptr::eq(self.assignment, assignment)
+            && self.unused.swap(false,std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Native authentication and invocation only. Every check must bind the
 /// exact immutable assignment (including account, route and model) and
 /// authenticated owner. An invocation must never retry, switch or fall back.
@@ -29,7 +43,7 @@ pub trait Native {
     /// Nonblocking guard on the live grant. No host, job or SQL re-entry.
     fn current(&self, assignment: &Assignment<'_>) -> Result<u64, Error>;
     fn invoke_once(
-        &mut self, assignment: &Assignment<'_>,
+        &mut self, assignment: &Assignment<'_>, permit:&ReservedInvocation<'_,'_>,
     ) -> Result<(VerifiedOutput, Opened), Error>;
 }
 
@@ -121,7 +135,8 @@ impl<N: Native, C: Custody> Authority for Managed<'_, '_, N, C> {
         let now = self.native.current(task)?;
         if !task.stage.owner_window(opened).contains(&now) { return Err(Error::Stale); }
         task.stage.check_translation(now).map_err(|_| Error::Revoked)?;
-        let (output, value) = match self.native.invoke_once(task) {
+        let permit=ReservedInvocation {assignment:task,unused:std::sync::atomic::AtomicBool::new(true)};
+        let (output, value) = match self.native.invoke_once(task,&permit) {
             Ok(result) => result,
             Err(_) => {
                 // A lost response must retain the entire charge. A failed
@@ -193,7 +208,9 @@ mod tests {
             Ok(self.approved.clone())
         }
         fn current(&self, _: &Assignment<'_>) -> Result<u64, Error> { Ok(self.now()) }
-        fn invoke_once(&mut self, task: &Assignment<'_>) -> Result<(VerifiedOutput, Opened), Error> {
+        fn invoke_once(&mut self, task: &Assignment<'_>, permit:&ReservedInvocation<'_,'_>) -> Result<(VerifiedOutput, Opened), Error> {
+            assert!(permit.consume(task));
+            assert!(!permit.consume(task));
             self.calls += 1;
             if self.lost { return Err(Error::Unknown); }
             let r = task.stage.admission.request;
@@ -252,6 +269,116 @@ mod tests {
         assert!(book.balances.iter().all(|b| (b.tokens, b.micros, b.admissions) == expected));
         let row = book.position(&assignment(&stage, &claim))?;
         assert!(matches!(&book.rows[row].state, Status::Unknown) == lost);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_http_translation_uses_one_reviewed_model_and_measured_candidate() -> Result<(),Error> {
+        use crate::{page::{LivePage,ReviewedPage}, translation::route::{self,ExactRoute}};
+        use harw_app_adapter::{Dialect,SourceRef,Snapshot,TextSlot};
+        use harw_config::{ResolvedConfig,ProviderToml,ModelToml,app_models::{AppModelBindings,AppModelRole,AppModelSelection}};
+        use harw_protocol::app_adapter::page::{PageProjection,source_digest};
+        use std::{io::{BufRead,BufReader,Read,Write},net::TcpListener,time::{Duration,Instant},sync::Arc};
+        let listener=TcpListener::bind(("127.0.0.1",0)).map_err(|_|Error::Invalid)?;
+        listener.set_nonblocking(true).map_err(|_|Error::Invalid)?;
+        let port=listener.local_addr().map_err(|_|Error::Invalid)?.port();
+        let server=std::thread::spawn(move || -> Result<serde_json::Value,Error> {
+            let end=Instant::now()+Duration::from_secs(8);
+            let mut socket=loop {
+                match listener.accept() {
+                    Ok((socket,_))=>break socket,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<end =>
+                        std::thread::sleep(Duration::from_millis(10)),
+                    Err(_)=>return Err(Error::Unknown),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_|Error::Invalid)?;
+            socket.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_|Error::Invalid)?;
+            let mut reader=BufReader::new(&mut socket);
+            let mut length=None;
+            let mut bytes=0;
+            loop {
+                let mut line=String::new();
+                let n=reader.read_line(&mut line).map_err(|_|Error::Invalid)?;
+                bytes+=n;
+                if n==0 || bytes>16384 {return Err(Error::Invalid);}
+                if line=="\r\n" {break;}
+                if let Some((name,value))=line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {length=value.trim().parse::<usize>().ok();}
+                    assert!(!name.eq_ignore_ascii_case("authorization"));
+                }
+            }
+            let length=length.filter(|n|*n<=32768).ok_or(Error::Invalid)?;
+            let mut data=vec![0;length];
+            reader.read_exact(&mut data).map_err(|_|Error::Invalid)?;
+            let request=serde_json::from_slice(&data).map_err(|_|Error::Invalid)?;
+            let body=serde_json::json!({"id":"fixture","object":"chat.completion","created":0,
+                "model":"offline-test","choices":[{"index":0,"message":{"role":"assistant",
+                    "content":r#"{"values":["Hallo"]}"#},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}).to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)
+                .map_err(|_|Error::Invalid)?;
+            Ok(request)
+        });
+        let mut config=ResolvedConfig::default();
+        let provider:ProviderToml=serde_json::from_value(serde_json::json!({
+            "name":"fixture","api":"openai-chat","base_url":format!("http://127.0.0.1:{port}/v1"),
+            "models":["offline-test"],"stream":false,"retry_timeouts":false
+        })).map_err(|_|Error::Invalid)?;
+        let model:ModelToml=serde_json::from_value(serde_json::json!({"id":"offline-test","provider":"fixture"}))
+            .map_err(|_|Error::Invalid)?;
+        config.providers.insert("fixture".into(),provider);
+        config.models.insert("offline-test".into(),model);
+        let mut bindings=AppModelBindings::default();
+        bindings.set(AppModelRole::Translation,AppModelSelection::Exact {
+            provider:"fixture".into(),model:"offline-test".into(),
+        });
+        let route=ExactRoute::resolve(&config,&bindings,[3;32],None).map_err(|_|Error::Denied)?;
+        let changed=ExactRoute::resolve(&config,&bindings,[4;32],None).map_err(|_|Error::Denied)?;
+        assert!(route.stamps.resolution!=changed.stamps.resolution);
+        let (mut admission,mut plan,scope)=inputs();
+        admission.request.budget_reservation.resolution=route.stamps.resolution;
+        plan.role_resolutions.insert(harw_app_adapter::private_job::Role::Translate,route.stamps.resolution);
+        plan.permissions=harw_app_adapter::private_job::Access::AuthorizedSnapshot;
+        let r=&admission.request;
+        let snap=Snapshot{source:SourceRef{dialect:Dialect::Browser,document:9,revision:4},
+            slots:vec![TextSlot{id:11,text:"Hello".into()}]};
+        let projection=PageProjection{document:9,revision:4,slot_ids:vec![11],
+            originals:source_digest(9,4,[(11,"Hello")]).ok_or(Error::Invalid)?,
+            manifest:r.job_ref.manifest,source_hash:r.piece_ref.source_hash,
+            protected_group:r.piece_ref.protected_group_digest,input:r.input_digest,
+            projection:admission.projection,route:route.stamps.resolution};
+        let reviewed=ReviewedPage::capture(&snap,&admission,&projection).map_err(|_|Error::Invalid)?;
+        let live=LivePage{snapshot:&snap,projection:&projection,reader:None};
+        let mut stage=fixture(&admission,&plan,&scope,false);
+        stage.page=Some(&reviewed);
+        let approved=stage.review_commitment().map_err(|_|Error::Invalid)?;
+        let claim=fresh_claim()?;
+        let mut task=assignment(&stage,&claim);
+        task.account=route.stamps.account;
+        task.route=route.stamps.route;
+        task.model=route.stamps.model;
+        // Test-only witness: the production constructor is Managed::invoke_once,
+        // whose separate durable ledger tests verify the reservation phase.
+        let permit=ReservedInvocation{assignment:&task,unused:std::sync::atomic::AtomicBool::new(true)};
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|Error::Invalid)?;
+        let home=tempfile::tempdir().map_err(|_|Error::Invalid)?;
+        let current:Arc<dyn Fn()->bool+Send+Sync>=Arc::new(||true);
+        let candidate=rt.block_on(route::invoke(&task,&permit,&live,approved,&route,&config,&bindings,
+            home.path(),None,None,8,|request| {
+                assert!(request.tools.is_empty());
+                assert_eq!(request.max_output_tokens,Some(8));
+                Some(40)
+            },current.clone(),||2,harw_types::cancel::CancelToken::new())).map_err(|_|Error::Unknown)?;
+        assert_eq!(candidate.batch.slots[0].id,11);
+        assert_eq!(candidate.batch.slots[0].text,"Hallo");
+        assert_eq!(candidate.usage.total(),5);
+        assert!(rt.block_on(route::invoke(&task,&permit,&live,approved,&route,&config,&bindings,
+            home.path(),None,None,8,|_|Some(40),current,||2,harw_types::cancel::CancelToken::new())).is_err());
+        let request=server.join().map_err(|_|Error::Unknown)??;
+        assert_eq!(request["model"],"offline-test");
+        assert!(request["tools"].is_null() || request["tools"]==serde_json::json!([]));
+        assert!(request["messages"].to_string().contains("Hello"));
         Ok(())
     }
 

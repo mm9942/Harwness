@@ -1,6 +1,8 @@
 //! Shared Harwness translation compiler for all app dialects.
 //! This is not a provider, agent runtime, approval service or settlement.
 //! The existing owner dispatch supplies live authorization and handles charges.
+pub mod route;
+
 use crate::{Stage, page::LivePage};
 use harw_app_adapter::{Dialect, private_job::{Access, Digest}};
 use harw_protocol::app_adapter::page::{MAX_BATCH_JSON_BYTES, PageBatch};

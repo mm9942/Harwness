@@ -3039,9 +3039,13 @@ dependencies = [
  "blake3",
  "harw-app-adapter",
  "harw-app-adapter-host",
+ "harw-config",
+ "harw-core",
+ "harw-extension-api",
  "harw-job-core",
  "harw-job-store",
  "harw-protocol",
+ "harw-provider-http",
  "harw-secrets",
  "harw-translation-memory",
  "harw-types",
@@ -3051,6 +3055,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "zeroize",
 ]
 
