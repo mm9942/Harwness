@@ -123,11 +123,21 @@ impl PairedAppPort {
         }
     }
 
+    pub(super) fn permits_message(&self, session: &SessionId, head: &Cursor,
+        key: &str, text: &str) -> bool {
+        let decision = match self {
+            Self::Sdk(_, decision, ..) | Self::Mobile(_, _, _, decision) => decision,
+        };
+        decision.permits_message(session, head, key, text)
+    }
+
     pub(super) async fn submit(&self, lease: &node::Lease, r: SubmitParams) -> Result<SubmitResult, PortError> {
+        if r.force || r.rewind_before.is_some() || !r.files.is_empty() || !r.images.is_empty()
+            || !self.permits_message(&r.session_id, &r.expect_head, &r.client_msg_id, &r.text)
+        { return Err(PortError::Revoked); }
         match self {
             Self::Sdk(p, ..) => self.bounded(lease, None, p.submit(r)).await,
-            Self::Mobile(v, _, s, _) if &r.session_id == s && !r.force && r.rewind_before.is_none()
-                && r.files.is_empty() && r.images.is_empty() => {
+            Self::Mobile(v, _, s, _) if &r.session_id == s => {
                 let p = v.live()?;
                 if !p.connection().hello_ack().granted.steer { return Err(PortError::Revoked); }
                 self.bounded(lease, None, p.submit(r)).await

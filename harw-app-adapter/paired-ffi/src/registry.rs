@@ -35,7 +35,9 @@ pub struct Association {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ApprovedAction {
     Job { first_issue: bool, rights: JobPermissions, page: Option<PageProjection> },
-    Message { first_issue: bool, head: Cursor, key: String },
+    /// Exact BLAKE3 commitment of the UTF-8 bytes approved and armed by
+    /// AppJobVisit::observe_chat. Native decision only, never a foreign field.
+    Message { first_issue: bool, head: Cursor, key: String, approved_text: [u8; 32] },
     Response(ConfirmedTurn),
 }
 
@@ -127,6 +129,16 @@ impl CallerRegistry {
     }
 }
 
+impl ApprovedAction {
+    fn authorizes_message(&self, head: &Cursor, key: &str, text: &str) -> bool {
+        matches!(self, Self::Message { first_issue: true, head: approved_head,
+            key: approved_key, approved_text }
+            if approved_head == head && head.live == 0 && approved_key.as_str() == key
+                && !text.trim().is_empty() && text.len() <= 16_384
+                && *approved_text != [0; 32] && blake3::hash(text.as_bytes()).as_bytes() == approved_text)
+    }
+}
+
 pub(super) struct BoundDecision {
     registry: Arc<CallerRegistry>,
     expected: Decision,
@@ -139,6 +151,12 @@ impl BoundDecision {
         let expected = registry.lookup(&issued.binding)?;
         if &expected.issued != issued || expected.action != action { return None; }
         Some(Self { registry: registry.clone(), expected, revoked: AtomicBool::new(false) })
+    }
+
+    pub(super) fn permits_message(&self, session: &SessionId, head: &Cursor,
+        key: &str, text: &str) -> bool {
+        &self.expected.issued.session == session && self.expected.issued.generation == head.generation
+            && self.expected.action.authorizes_message(head, key, text) && self.current()
     }
 
     pub(super) fn current(&self) -> bool {
@@ -155,6 +173,22 @@ impl BoundDecision {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn chat_uses_exact_reviewed_bytes_and_first_issue_only() {
+        let head = Cursor { generation: 1, durable: 7, live: 0 };
+        let approve = |first_issue| ApprovedAction::Message {
+            first_issue, head, key: "synthetic".to_owned(),
+            approved_text: *blake3::hash("Grün".as_bytes()).as_bytes(),
+        };
+        let send = approve(true);
+        assert!(send.authorizes_message(&head, "synthetic", "Grün"));
+        assert!(!send.authorizes_message(&head, "synthetic", "Grün "));
+        assert!(!send.authorizes_message(&head, "synthetic", "Gru\u{308}n"));
+        assert!(!send.authorizes_message(&head, "other", "Grün"));
+        assert!(!send.authorizes_message(&Cursor { durable: 8, ..head }, "synthetic", "Grün"));
+        assert!(!approve(false).authorizes_message(&head, "synthetic", "Grün"));
+    }
 
     fn association() -> Association {
         Association {

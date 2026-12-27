@@ -277,7 +277,7 @@ impl NodeEnrollment {
             }
             (ApprovedAction::Job { first_issue, rights, page: None }, None) =>
                 self.bind_job(visit, reference, issued, rights, None, !first_issue),
-            (ApprovedAction::Message { first_issue, head, key }, None) =>
+            (ApprovedAction::Message { first_issue, head, key, .. }, None) =>
                 self.bind_message(visit, reference, issued, head, key, !first_issue),
             (ApprovedAction::Response(evidence), None) =>
                 self.register_response(visit, reference, issued, evidence),
@@ -352,12 +352,19 @@ impl NodeEnrollment {
 
     fn bind_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
                     issued: &Issued, head: Cursor, key: String, restore_only: bool) -> bool {
-        let Some(lease) = self.lease(source, issued, ApprovedAction::Message {
-            first_issue: !restore_only, head, key: key.clone(),
-        }) else { return false; };
-        if head.generation != issued.generation || key.trim().is_empty() || key.len() > 128 {
+        let registry = match &self.client {
+            Client::Sdk(sdk) => &sdk.registry,
+            Client::Mobile(visit) => &visit.registry,
+        };
+        let Some(decision) = registry.lookup(&issued.binding) else { return false; };
+        let ApprovedAction::Message { first_issue, head: approved_head,
+            key: approved_key, approved_text } = &decision.action else { return false; };
+        if &decision.issued != issued || *first_issue == restore_only || *approved_text == [0; 32]
+            || *approved_head != head || approved_key != &key || head.live != 0
+            || head.generation != issued.generation || key.trim().is_empty() || key.len() > 128 {
             return false;
         }
+        let Some(lease) = self.lease(source, issued, decision.action) else { return false; };
         self.insert(reference, issued, lease, Target::ChatSend {
             session: issued.session.clone(), head, key,
         }, restore_only)
@@ -370,7 +377,7 @@ impl NodeEnrollment {
         let Some(mut lease) = self.lease(source, read, ApprovedAction::Response(evidence.clone())) else { return false; };
         let ConfirmedTurn { message_reference, send_binding, message_key, turn,
             after, before } = evidence;
-        if reference == 0 || before.durable <= after.durable
+        if reference == 0 || after.live != 0 || before.live != 0 || before.durable <= after.durable
             || after.generation != read.generation || before.generation != read.generation {
             return false;
         }

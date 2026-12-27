@@ -155,6 +155,9 @@ impl PairedChatMessage {
     pub async fn submit_text_once(&self, text: String) -> ChatResponse {
         if text.trim().is_empty() || text.len() > 16384 { return ChatResponse::Denied; }
         if !self.grant.current() { return ChatResponse::Revoked; }
+        if !self.port.permits_message(&self.session, &self.head, &self.key, &text) {
+            return ChatResponse::Denied;
+        }
         if self.sent.swap(true, Ordering::AcqRel) || !self.vault.consume(self.grant.as_ref()) { return ChatResponse::AckUnknown; }
         let reply = self.port.submit(&self.grant, SubmitParams {
             session_id: self.session.clone(), text, expect_head: self.head.clone(),
