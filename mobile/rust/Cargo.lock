@@ -2753,6 +2753,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-app-adapter"
+version = "0.1.0"
+
+[[package]]
+name = "harw-app-paired-ffi"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "blake3",
+ "harw-app-adapter",
+ "harw-job-store",
+ "harw-node-transport",
+ "harw-protocol",
+ "harw-secrets",
+ "harw-session-remote",
+ "harw-types",
+ "harwness-sdk",
+ "secrecy 0.8.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+ "uniffi",
+]
+
+[[package]]
 name = "harw-authority"
 version = "0.11.0"
 dependencies = [
@@ -3529,6 +3556,7 @@ dependencies = [
  "crc32fast",
  "crypt_guard",
  "flate2",
+ "harw-app-paired-ffi",
  "harw-cloud-gateway",
  "harw-config",
  "harw-core",

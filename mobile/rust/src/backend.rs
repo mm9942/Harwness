@@ -92,6 +92,13 @@ impl Backend {
         self.port.as_ref()
     }
 
+    // Crate-private. The application owner also checks the active Link by
+    // pointer, profile/policy epochs, installation and authenticated server.
+    #[cfg(feature = "paired-app-owner")]
+    pub(crate) fn app_owner_port(&self) -> Option<Arc<RemotePort>> {
+        self.remote.as_ref().filter(|port| port.uses_isolated_domains()).cloned()
+    }
+
     /// Only authenticated Onion visits opt into separate application ports.
     pub(crate) fn isolated_anchor(&self) -> Option<&harw_session_remote::RemoteConnection> {
         self.remote
