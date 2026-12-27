@@ -3108,6 +3108,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-frontend-ir"
+version = "0.0.0"
+
+[[package]]
 name = "harw-fsutil"
 version = "0.11.0"
 dependencies = [
@@ -3561,6 +3565,7 @@ dependencies = [
  "harw-config",
  "harw-core",
  "harw-extension-api",
+ "harw-frontend-ir",
  "harw-fsutil",
  "harw-home",
  "harw-infra-client",

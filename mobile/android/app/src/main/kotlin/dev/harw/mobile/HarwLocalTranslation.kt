@@ -73,3 +73,31 @@ class HarwLocalTranslation private constructor(private val permit: LocalTranslat
         }
     }
 }
+
+/** Live renderer projection consumer: Harwness owns the typed IR compiler.
+ * The owning WebView adapter checks the exact document before send and apply. */
+class HarwLocalPageTranslation private constructor(private val permit: uniffi.harw_mobile_ffi.LocalPagePermit): AutoCloseable {
+    val review: LocalTranslationReview = permit.review()
+    private val closed=AtomicBoolean(false)
+    suspend fun executeConfirmed(fresh:uniffi.harw_mobile_ffi.LocalPageFrame):uniffi.harw_mobile_ffi.LocalPageCandidate =
+        withContext(Dispatchers.IO) {permit.executeConfirmed(fresh)}
+    fun cancel() {if(!closed.get()) permit.cancel()}
+    override fun close() {if(closed.compareAndSet(false,true)) try {permit.cancel()} finally {permit.close()}}
+    companion object {
+        suspend fun prepare(context:Context,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwLocalPageTranslation {
+            val retained=AtomicReference<HarwLocalPageTranslation?>()
+            try {
+                val result=withContext(Dispatchers.IO) {
+                    val app=context.applicationContext
+                    ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use {store ->
+                        val permit=store.prepareLocalPageTranslation(source,target,frame)
+                        try {HarwLocalPageTranslation(permit).also {retained.set(it)}}
+                        catch(error:Throwable) {permit.close();throw error}
+                    }
+                }
+                retained.set(null)
+                return result
+            } finally {retained.getAndSet(null)?.close()}
+        }
+    }
+}

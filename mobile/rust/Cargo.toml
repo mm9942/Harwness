@@ -50,7 +50,7 @@ bootstrap = [
 # Standalone mode: in-process harw session host, provider-http validation and the
 # model source. Off in the APK build until the phone runtime is enabled.
 # Shared application settings need provider discovery, not the whole on-device host or llama.
-app-provider-management = ["dep:harw-provider-http", "dep:harw-core", "dep:harw-extension-api"]
+app-provider-management = ["dep:harw-provider-http", "dep:harw-core", "dep:harw-extension-api", "dep:harw-frontend-ir"]
 local-host = [
     "app-provider-management", "dep:harw-local-host", "dep:harw-core", "dep:harw-llama",
     "dep:harw-extension-api", "dep:harw-media", "dep:harw-model-catalog", "dep:reqwest",
@@ -80,6 +80,7 @@ harw-config = { path = "../../harw-config" }
 harw-core = { path = "../../harw-core", optional = true }
 harw-extension-api = { path = "../../harw-extension-api", optional = true }
 harw-fsutil = { path = "../../harw-fsutil", optional = true }
+harw-frontend-ir = { path = "../../harw-frontend-ir", optional = true }
 harw-home = { path = "../../harw-home" }
 harw-infra-client = { path = "../../harw-infra-client", optional = true }
 harw-llama = { path = "../../harw-llama", optional = true }

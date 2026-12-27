@@ -435,7 +435,7 @@ pub use overview::{
 };
 pub use provider::{ChatgptLinkAvailability, ChatgptProviderCredential, ChatgptProviderStatus};
 #[cfg(feature = "app-provider-management")]
-pub use providers::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit};
+pub use providers::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit, LocalPageRole, LocalPageLiteral, LocalPageFrame, LocalPagePatch, LocalPageCandidate, LocalPagePermit};
 pub use providers::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider,
     MobileImageInput, ProviderStore, activate_local_model, active_local_model};
 pub use qr::{
