@@ -53,7 +53,7 @@ struct ArchiveFixtureDriver {
 
 impl TurnDriver for ArchiveFixtureDriver {
     fn archive_published_head(&self, _: &SessionId) -> Result<Option<NonZeroU64>, HostError> {
-        Ok(NonZeroU64::new(4))
+        Ok(NonZeroU64::new(5))
     }
 
     fn archive_journal_binding(
@@ -172,6 +172,8 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
     let assistant_id = ItemId::new();
     let user_time = jiff::Timestamp::from_second(1_700_000_000)?;
     let assistant_time = jiff::Timestamp::from_second(1_700_000_001)?;
+    let stop_time = jiff::Timestamp::from_second(1_700_000_002)?;
+    let stop_id = ItemId::new();
     let thread = driver.archive_journal_binding(&source)?.thread;
     let rec = |seq, timestamp, kind, payload| {
         TranscriptRecord::new(
@@ -188,7 +190,7 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
             0,
             user_time,
             RecordKind::Lifecycle,
-            serde_json::json!({"marker":"history_replace_started","item_count":2}),
+            serde_json::json!({"marker":"history_replace_started","item_count":3}),
         ),
         rec(
             1,
@@ -223,12 +225,22 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
         ),
         rec(
             3,
-            assistant_time,
+            stop_time,
+            RecordKind::Item,
+            serde_json::to_value(TurnItem::Error(harw_protocol::items::ErrorItem {
+                id: stop_id.clone(),
+                message: harw_protocol::items::CANCELLED_TURN_NOTICE.into(),
+                retryable: false,
+            }))?,
+        ),
+        rec(
+            4,
+            stop_time,
             RecordKind::Lifecycle,
-            serde_json::json!({"marker":"history_replaced","item_count":2}),
+            serde_json::json!({"marker":"history_replaced","item_count":3}),
         ),
     ])?;
-    let revision = NonZeroU64::new(4).ok_or("fixture revision")?;
+    let revision = NonZeroU64::new(5).ok_or("fixture revision")?;
     assert!(
         other_tenant
             .issue_archive_ticket(&source, revision)
@@ -239,7 +251,7 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
         alice
             .issue_archive_ticket(
                 &source,
-                NonZeroU64::new(5).ok_or("future fixture revision")?
+                NonZeroU64::new(6).ok_or("future fixture revision")?
             )
             .await
             .is_err()
@@ -289,8 +301,8 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
         export_inclusive_guarded_v1(&transcripts, &source, &ticket.revision, &clicked)
             .map_err(archive_error)?;
     transcripts.append(&rec(
-        4,
-        assistant_time,
+        5,
+        stop_time,
         RecordKind::Lifecycle,
         json!({"marker":"a later writer commit","item_count":0}),
     ))?;
@@ -315,11 +327,21 @@ async fn archive_import_commits_exact_history_project_and_same_store_media_witho
         .collect();
     assert_eq!(
         visible.iter().map(|r| r.recorded_at).collect::<Vec<_>>(),
-        vec![user_time, assistant_time]
+        vec![user_time, assistant_time, stop_time]
     );
     let media = serde_json::to_value(media)?;
     assert_eq!(visible[0].payload["content"][1]["media"], media);
     assert_eq!(visible[1].payload["content"][0]["text"], "visible reply");
+    assert!(matches!(
+        serde_json::from_value::<TurnItem>(visible[2].payload.clone())?,
+        TurnItem::Error(error) if error.id == stop_id && !error.retryable &&
+            error.message == harw_protocol::items::CANCELLED_TURN_NOTICE
+    ));
+    for marker in ["history_replace_started", "history_replaced"] {
+        assert!(saved.iter().any(|row| row.kind == RecordKind::Lifecycle
+            && row.payload["marker"] == marker
+            && row.payload["item_count"] == 3));
+    }
     assert!(
         visible.iter().all(
             |row| row.thread.as_str() == format!("test-archive:{}", result.session_id.as_str())

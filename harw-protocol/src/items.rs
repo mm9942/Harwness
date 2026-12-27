@@ -4,6 +4,22 @@
 use harw_types::{ItemId, MessagePhase, ToolCallId, TurnId, background_result::BackgroundResult};
 use serde::{Deserialize, Serialize};
 
+/// A durable refusal for the waiting user images. Keep these messages stable
+/// across transcript writers, archive imports and clients.
+pub const REJECTED_IMAGES_NOTICE: &str = "The provider rejected this message with its images. These images are not sent again with later messages.";
+
+/// Older, answered images are withheld. The latest message may still be tried.
+pub const ANSWERED_IMAGES_NOTICE: &str = "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages.";
+
+/// The user withdrew the request, possibly after a partial answer.
+pub const CANCELLED_TURN_NOTICE: &str =
+    "The user cancelled this request. It is not continued unless they ask for it again.";
+
+/// A tool-only response provided the evidence needed by a later image limit.
+/// The archive never carries the original tool call or any of its output.
+pub const ARCHIVED_IMAGE_ANSWER_NOTICE: &str =
+    "The model had already processed these images in the original conversation.";
+
 /// Ein einzelnes inhaltliches Element innerhalb eines Turns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]

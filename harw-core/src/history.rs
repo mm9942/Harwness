@@ -12,27 +12,15 @@ use harw_protocol::session_wire::MAX_SUBMIT_IMAGE_B64_BYTES;
 use harw_types::{ItemId, MessagePhase, ToolCallId};
 use serde::{Deserialize, Serialize};
 
-/// Fixed error item stored after a user message whose images were refused for
-/// good. [`ConversationHistory::to_model_messages`] stops sending the images of
-/// such a message. Clients match this exact text, so it must not change.
-pub const REJECTED_IMAGES_NOTICE: &str = "The provider rejected this message with its images. These images are not sent again with later messages.";
+/// These fixed outcomes affect future model input after an archive fork.
+pub use harw_protocol::items::{
+    ANSWERED_IMAGES_NOTICE, ARCHIVED_IMAGE_ANSWER_NOTICE, CANCELLED_TURN_NOTICE,
+    REJECTED_IMAGES_NOTICE,
+};
 
 /// Same as [`REJECTED_IMAGES_NOTICE`] for images opened by tools. A text of its
 /// own, because clients read the other one as a refusal of the prompt's images.
 pub const REJECTED_TOOL_IMAGES_NOTICE: &str = "The provider rejected the request with the images opened by tools. These images are not sent again with later messages.";
-
-/// Fixed error item stored when the provider refused the number or size of the
-/// images while older images were still sent. `ConversationHistory::for_model`
-/// then leaves the older images out; those of the refused message are tried
-/// once more. Clients match this exact text, so it must not change.
-pub const ANSWERED_IMAGES_NOTICE: &str = "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages.";
-
-/// Fixed error item stored when the user cancels a running request, after the
-/// partial answer if there is one. Unlike every other error item it also reaches
-/// the model, see [`ConversationHistory::to_model_messages`]. Clients match this
-/// exact text, so it must not change.
-pub const CANCELLED_TURN_NOTICE: &str =
-    "The user cancelled this request. It is not continued unless they ask for it again.";
 
 /// What the model reads in place of a [`CANCELLED_TURN_NOTICE`].
 pub(crate) const CANCELLED_TURN_MODEL_TEXT: &str = "[The user cancelled the request above before it was finished. Treat it as withdrawn: do not continue or complete it unless the user asks for it again.]";
@@ -269,9 +257,7 @@ impl ConversationHistory {
             return 0;
         };
         let following = &self.items[index + 1..];
-        let answered = following
-            .iter()
-            .any(|item| matches!(item, TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)));
+        let answered = following.iter().any(answers_user_images);
         if answered || images_rejected(following) {
             return 0;
         }
@@ -1198,10 +1184,21 @@ fn group_is_pinned(group: &[TurnItem]) -> bool {
 
 /// `true` for every stored notice that keeps images out of later requests:
 /// [`REJECTED_IMAGES_NOTICE`], [`REJECTED_TOOL_IMAGES_NOTICE`] and
-/// [`ANSWERED_IMAGES_NOTICE`]. A trim must keep them. Any other error item, even
+/// [`ANSWERED_IMAGES_NOTICE`], including evidence of an archived response.
+/// A trim must keep them. Any other error item, even
 /// one quoting such a text, is not a notice.
 pub(crate) fn is_rejected_images_notice(item: &TurnItem) -> bool {
-    refuses_waiting_images(item) || is_answered_images_notice(item)
+    refuses_waiting_images(item) || is_answered_images_notice(item) || archived_image_answer(item)
+}
+
+fn archived_image_answer(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error)
+        if !error.retryable && error.message == ARCHIVED_IMAGE_ANSWER_NOTICE)
+}
+
+fn answers_user_images(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_))
+        || archived_image_answer(item)
 }
 
 /// `true` for the two notices that refuse images still waiting for an answer.
@@ -1244,7 +1241,7 @@ fn answered_images_withheld(item: &TurnItem, following: &[TurnItem]) -> bool {
             for next in following {
                 match next {
                     TurnItem::UserMessage(_) => newer = true,
-                    TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_) => answered = true,
+                    _ if answers_user_images(next) => answered = true,
                     _ if is_answered_images_notice(next) => {
                         if newer && (answered || tried) {
                             return true;
@@ -1275,12 +1272,7 @@ fn is_assistant_message(item: &TurnItem) -> bool {
 fn images_rejected(following: &[TurnItem]) -> bool {
     following
         .iter()
-        .take_while(|item| {
-            !matches!(
-                item,
-                TurnItem::UserMessage(_) | TurnItem::AssistantMessage(_) | TurnItem::ToolCall(_)
-            )
-        })
+        .take_while(|item| !matches!(item, TurnItem::UserMessage(_)) && !answers_user_images(item))
         .any(refuses_waiting_images)
 }
 
@@ -2973,6 +2965,23 @@ mod tests {
         for (following, sent) in [
             // Answered, and refused again with a newer message.
             (vec![assistant("a"), user("next"), older_notice()], 0),
+            // Same conversation after an archive import omitted the tool pair.
+            (
+                vec![
+                    error_item(ARCHIVED_IMAGE_ANSWER_NOTICE),
+                    user("next"),
+                    older_notice(),
+                ],
+                0,
+            ),
+            (
+                vec![error_item(ARCHIVED_IMAGE_ANSWER_NOTICE), user("next")],
+                1,
+            ),
+            (
+                vec![error_item(ARCHIVED_IMAGE_ANSWER_NOTICE), older_notice()],
+                1,
+            ),
             (
                 vec![
                     call("c1", "lookup"),

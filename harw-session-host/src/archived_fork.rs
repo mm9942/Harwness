@@ -30,6 +30,8 @@ use harw_types::{ItemId, SessionId, ThreadRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+mod outcomes;
+
 const MAX_SCAN_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_RECORDS: u64 = 32_768;
 const MAX_EXPORT_ROWS: usize = 512;
@@ -88,6 +90,10 @@ struct ExportRowV1 {
     source_sequence: u64,
     source_recorded_at: jiff::Timestamp,
     message: ExportMessageV1,
+    /// Host-only replay metadata. Archive pages and the displayed-prefix
+    /// encoding continue to cover exactly the same visible rows.
+    #[serde(skip)]
+    outcomes: Vec<outcomes::Outcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -440,19 +446,7 @@ pub(crate) fn export_inclusive_guarded_v1(
         .iter()
         .position(|item| item.sequence == clicked.sequence && item.id() == &clicked.id)
         .ok_or(ArchivedForkError::ClickNotVisible)?;
-    let mut rows = Vec::new();
-    let mut encoded_row_bytes = 0_usize;
-    for record in revision.items.into_iter().take(through + 1) {
-        if let Some(row) = record.into_visible_row() {
-            let encoded =
-                serde_json::to_vec(&row).map_err(|_| ArchivedForkError::InvalidJournal)?;
-            encoded_row_bytes = encoded_row_bytes.saturating_add(encoded.len());
-            if rows.len() >= MAX_EXPORT_ROWS || encoded_row_bytes > MAX_EXPORT_BYTES {
-                return Err(ArchivedForkError::ExceedsLimit);
-            }
-            rows.push(row);
-        }
-    }
+    let (rows, outcome_bytes) = outcomes::project(revision.items, through)?;
     if rows
         .last()
         .is_none_or(|row| row.source_sequence != clicked.sequence)
@@ -468,6 +462,7 @@ pub(crate) fn export_inclusive_guarded_v1(
     if serde_json::to_vec(&result)
         .map_err(|_| ArchivedForkError::InvalidJournal)?
         .len()
+        .saturating_add(outcome_bytes)
         > MAX_EXPORT_BYTES
     {
         return Err(ArchivedForkError::ExceedsLimit);
@@ -529,7 +524,12 @@ impl ArchivedPrefixV1 {
         if blake3::hash(&encoded).as_bytes() != &proof.digest {
             return Err(ArchivedForkError::Changed);
         }
+        let first = self.rows[start].source_sequence;
         self.rows.drain(..start);
+        for row in &mut self.rows {
+            row.outcomes
+                .retain(|outcome| outcome.belongs_to_suffix(first));
+        }
         Ok(())
     }
 
@@ -563,7 +563,8 @@ impl ArchivedPrefixV1 {
     }
 
     pub(crate) fn into_seed(self) -> impl ExactSizeIterator<Item = (jiff::Timestamp, TurnItem)> {
-        self.rows.into_iter().map(|row| {
+        let mut seed = Vec::with_capacity(self.rows.len());
+        for row in self.rows {
             let item = match row.message {
                 ExportMessageV1::User {
                     content,
@@ -594,8 +595,10 @@ impl ArchivedPrefixV1 {
                     })
                 }
             };
-            (row.source_recorded_at, item)
-        })
+            seed.push((row.source_recorded_at, item));
+            seed.extend(row.outcomes.into_iter().map(outcomes::Outcome::into_item));
+        }
+        seed.into_iter()
     }
 }
 
@@ -671,6 +674,7 @@ impl RecordedItem {
             source_sequence: self.sequence,
             source_recorded_at: self.recorded_at,
             message,
+            outcomes: Vec::new(),
         })
     }
 }

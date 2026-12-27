@@ -7,6 +7,8 @@ use harw_session_store::{RecordKind, TranscriptRecord};
 use harw_types::{ContentDigest, ThreadRef};
 use serde_json::{Value, json};
 
+mod turn_outcomes;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn id(text: &str) -> ItemId {
