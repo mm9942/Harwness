@@ -100,3 +100,141 @@ fn encrypted_reopen_exact_link_and_tamper_rejection() {
     db.execute("UPDATE translation_sealed_v1 SET payload=x'00'",[]).unwrap();
     assert!(matches!(lookup(&link),Err(Error::Custody)));
 }
+
+#[test]
+fn reviewed_slots_share_one_cas_and_roll_back_with_owner() {
+    use harw_app_adapter::private_job::{Charge, PieceReceipt, Reservation, Role, StageRequest, State};
+    use harw_translation_memory::review::{Approval, Confirmed, Settlement, SourceSlot};
+
+    let s = scope();
+    let mut p = plan(6);
+    p.role_resolutions.insert(Role::Translate, [5; 32]);
+    let run = "x灯灯";
+    p.ordered_piece_refs[1].utf8_range = (1, 7);
+    p.ordered_piece_refs[1].source_hash = Sha256::digest(&run.as_bytes()[1..]).into();
+    let first = grant(&p, &s, 1);
+    let second = Grant { sense: 10, ..grant(&p, &s, 1) };
+    let req = StageRequest {
+        job_ref: first.job, claim_epoch: 2, piece_ref: first.target,
+        role: Role::Translate, operation_id: 11, input_digest: [3; 32],
+        dependency_stamps: [4; 32], permit_ref: 1, deadline: 70,
+        budget_reservation: Reservation {
+            id: 1, role: Role::Translate, resolution: [5; 32], operation_id: 11,
+            attempt: 1, capacity: [1; 5], price_verified: true,
+        },
+    };
+    let receipt = PieceReceipt {
+        job_ref: req.job_ref, piece_ref: req.piece_ref, operation_id: 11,
+        attempt_id: 1, claim_epoch: 2, dependency_digest: req.dependency_stamps,
+        execution_digest: req.budget_reservation.resolution,
+        projection_digest: [6; 32], result_digest: [7; 32], usage: Some(4),
+        charge_state: Charge::Reported, state: State::Committed,
+    };
+    let hash = piece(6, 2).source_hash;
+    let slots = [
+        SourceSlot { id: 101, span: (1, 4), source_hash: hash },
+        SourceSlot { id: 102, span: (4, 7), source_hash: hash },
+    ];
+    let approval = Approval {
+        job: first.job, request: &req, projection: [6; 32], grant_epoch: 8, slots: &slots,
+    };
+    let live = Settlement {
+        receipt: &receipt, claim_epoch: 2, grant_epoch: 8, result_digest: [7; 32],
+        live_slots: &slots, original_run: run,
+    };
+    let facts = || vec![
+        Confirmed {
+            approved_commitment: [11; 32], live_commitment: [11; 32],
+            grant: &first, slot_id: 101, review: Review::UserCorrection,
+            decision: Decision { piece: first.target, span: (1, 4), ..decision() },
+        },
+        Confirmed {
+            approved_commitment: [12; 32], live_commitment: [12; 32],
+            grant: &second, slot_id: 102, review: Review::Confirm,
+            decision: Decision {
+                piece: second.target, span: (4, 7), sense: 10, locked: false,
+                fact: Fact::AgeAtEvent { years: 17, event: 12 }, ..decision()
+            },
+        },
+    ];
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    let key = wrapper();
+    let attach = |db: &rusqlite::Connection| {
+        SqliteCustody::attach(db, [3; 32], s.clone()).unwrap().load(&s).unwrap().0
+    };
+    assert_eq!(attach(&db), Head::EMPTY);
+    {
+        let tx = db.transaction().unwrap();
+        let mut store = SqliteCustody::attach(&tx, [3; 32], s.clone()).unwrap();
+        let mut m = Memory::new(&mut store, &key, s.clone()).unwrap();
+        let mut bad = facts();
+        bad[1].slot_id = 101;
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &live, bad), Err(Error::Invalid));
+        let mut swapped = facts();
+        swapped[1].live_commitment = [11; 32];
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &live, swapped), Err(Error::Denied));
+        let mut reused = facts();
+        reused[1].approved_commitment = [11; 32];
+        reused[1].live_commitment = [11; 32];
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &live, reused), Err(Error::Denied));
+        let reversed = [slots[1], slots[0]];
+        let wrong = Settlement { live_slots: &reversed, ..live };
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &wrong, facts()), Err(Error::Invalid));
+        let expired = Settlement { grant_epoch: 9, ..live };
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &expired, facts()), Err(Error::Denied));
+        let unknown = PieceReceipt { charge_state: Charge::AckUnknown, ..receipt };
+        let ambiguous = Settlement { receipt: &unknown, ..live };
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &ambiguous, facts()), Err(Error::Denied));
+        let other = PieceReceipt { operation_id: 12, ..receipt };
+        let mismatch = Settlement { receipt: &other, ..live };
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &mismatch, facts()), Err(Error::Stale));
+        assert_eq!(m.confirm_reviewed(Head::EMPTY, 1, &approval, &live, facts()).unwrap().revision, 1);
+        // The host did not publish its independent receipt.
+        tx.rollback().unwrap();
+    }
+    assert_eq!(attach(&db), Head::EMPTY);
+    let tx = db.transaction().unwrap();
+    let mut store = SqliteCustody::attach(&tx, [3; 32], s.clone()).unwrap();
+    let mut m = Memory::new(&mut store, &key, s.clone()).unwrap();
+    let h = m.confirm_reviewed(Head::EMPTY, 2, &approval, &live, facts()).unwrap();
+    assert_eq!(h.revision, 1);
+    assert_eq!(m.confirm_reviewed(h, 2, &approval, &live, facts()), Ok(h));
+    assert_eq!(m.confirm_reviewed(Head::EMPTY, 2, &approval, &live, facts()), Err(Error::Conflict));
+    tx.commit().unwrap();
+    assert_eq!(attach(&db), h);
+
+    let mut store = SqliteCustody::attach(&db, [3; 32], s.clone()).unwrap();
+    let m = Memory::new(&mut store, &key, s.clone()).unwrap();
+    for (sense, span) in [(9, (1, 4)), (10, (4, 7))] {
+        let g = Grant { sense, ..grant(&p, &s, 2) };
+        let hint = m.lookup(&g, h, 3, g.target, 8, sense, Frontier::Reader { confirmed: 2 }, None)
+            .unwrap().unwrap();
+        assert_eq!(hint.span, span);
+        assert_eq!(hint.revision, 1);
+        hint.verify_source(first.target, run).unwrap();
+        assert_eq!(hint.verify_source(first.target, "x灯花"), Err(Error::Stale));
+    }
+}
+
+#[test]
+fn wrong_scope_cannot_erase_and_expired_permissions_do_not_disclose() {
+    let s = scope();
+    let mut p = plan(6);
+    let key = wrapper();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut store = SqliteCustody::attach(&db, [3; 32], s.clone()).unwrap();
+    let mut m = Memory::new(&mut store, &key, s.clone()).unwrap();
+    let too_long = Decision { expires_at: 91, ..decision() };
+    assert_eq!(m.confirm(&grant(&p, &s, 1), Head::EMPTY, 1, Review::UserCorrection,
+                         too_long, "灯"), Err(Error::Denied));
+    let h = m.confirm(&grant(&p, &s, 1), Head::EMPTY, 1, Review::UserCorrection,
+                      decision(), "灯").unwrap();
+    p.retention.curated = false;
+    let g = grant(&p, &s, 2);
+    assert!(matches!(m.lookup(&g, h, 2, g.target, 8, 9, Frontier::Reader { confirmed: 2 }, None),
+                     Err(Error::Denied)));
+    let other = Scope { device: 123, ..s.clone() };
+    let mut wrong = SqliteCustody::attach(&db, [3; 32], other.clone()).unwrap();
+    assert_eq!(Memory::new(&mut wrong, &key, other).unwrap().forget(h), Err(Error::Stale));
+    assert_eq!(store.load(&s).unwrap().0, h);
+}
