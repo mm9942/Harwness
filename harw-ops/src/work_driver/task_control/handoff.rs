@@ -185,23 +185,23 @@ impl VisitIds {
                 if self.tasks.len() >= 200 || self.tasks.values().any(|(old, _)| old == &name) {
                     return None;
                 }
-                let id = self.tasks.len() as u64 + 1;
-                self.tasks.insert(task.clone(), (name, id));
-                id
+                self.tasks.len() as u64 + 1
             }
         };
-        let Some(key) = attempt else { return Some((id, None)) };
-        let number = match self.attempts.get(&key) {
-            Some(&(seen, n)) if seen == name => n,
-            Some(_) => return None,
-            None => {
-                if self.attempts.len() >= 200 { return None; }
-                let n = self.attempts.len() as u64 + 1;
-                self.attempts.insert(key, (name, n));
-                n
-            }
+        let number = match attempt {
+            None => None,
+            Some(key) => match self.attempts.get(&key) {
+                Some(&(seen, n)) if seen == name => Some(n),
+                Some(_) => return None,
+                None if self.attempts.len() < 200 => Some(self.attempts.len() as u64 + 1),
+                None => return None,
+            },
         };
-        Some((id, Some(number)))
+        self.tasks.entry(task.clone()).or_insert((name, id));
+        if let (Some(key), Some(number)) = (attempt, number) {
+            self.attempts.entry(key).or_insert((name, number));
+        }
+        Some((id, number))
     }
 
     /// Supply the complete current set of visible attempts and proven edges.
@@ -230,6 +230,7 @@ impl VisitIds {
             live.insert(*n, *alias);
         }
         let mut rows = BTreeMap::new();
+        let mut new_receipts = BTreeMap::new();
         for edge in edges {
             if edge.binding != self.binding || edge.source == edge.target
                 || live.get(&edge.source) != Some(&edge.from)
@@ -237,13 +238,15 @@ impl VisitIds {
             {
                 return None;
             }
-            let id = match self.receipts.get(&edge.key) {
+            let known = self.receipts.get(&edge.key).or_else(|| new_receipts.get(&edge.key));
+            let id = match known {
                 Some(&(seen, id)) if seen == *edge => id,
                 Some(_) => return None,
                 None => {
-                    if self.receipts.len() >= 4096 { return None; }
-                    let id = self.receipts.len() as u64 + 1;
-                    self.receipts.insert(edge.key, (*edge, id));
+                    let count = self.receipts.len() + new_receipts.len();
+                    if count >= 4096 { return None; }
+                    let id = count as u64 + 1;
+                    new_receipts.insert(edge.key, (*edge, id));
                     id
                 }
             };
@@ -251,6 +254,7 @@ impl VisitIds {
                 id, source: edge.source, target: edge.target, kind: edge.kind,
             });
         }
+        self.receipts.extend(new_receipts);
         Some(rows.into_values().collect())
     }
 }
@@ -283,6 +287,7 @@ mod tests {
         let attempt = Some(ContentDigest::of(b"attempt"));
         assert!(ids.issue(&v, a, &v.pin(a).ok_or("a")?, attempt).is_some());
         assert!(ids.issue(&v, b, &v.pin(b).ok_or("b")?, attempt).is_none());
+        assert_eq!(ids.tasks.len(), 1);
         assert!(VisitIds::new(&v).receipts(&w, &[], Some(&[])).is_none());
         assert!(VisitIds::new(&v).receipts(&v, &[], None).is_none());
         assert!(VisitIds::new(&v).receipts(&v, &[], Some(&[])).is_some());
@@ -323,6 +328,9 @@ mod tests {
         assert_eq!(ids.issue(&view, a, &pa, one), Some((1, Some(1))));
         assert_eq!(ids.issue(&view, b, &pb, two), Some((2, Some(2))));
         assert_eq!(ids.issue(&view, b, &pb, two), Some((2, Some(2))));
+        let wrong = Edge { target: 3, ..first };
+        assert!(ids.receipts(&view, &[1, 2], Some(&[first, wrong])).is_none());
+        assert!(ids.receipts.is_empty());
         let rows = ids.receipts(&view, &[1, 2], Some(&[first, first])).ok_or("receipts")?;
         assert_eq!(rows.len(), 1);
         assert!(rows.first().is_some_and(|r| r.id == 1 && r.kind == Kind::Interaction));
