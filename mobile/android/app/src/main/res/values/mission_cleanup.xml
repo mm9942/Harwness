@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mission_history_count">Completed jobs (%1$d)</string>
+    <string name="mission_hide_completed">Hide displayed completed jobs</string>
+    <string name="mission_restore_hidden">Restore hidden jobs (%1$d)</string>
+    <string name="mission_no_active_jobs">No active jobs</string>
+    <string name="mission_snapshot_refresh_failed">Last known list · refresh unsuccessful</string>
+    <string name="mission_show_details">Show details</string>
+    <string name="mission_hide_details">Hide details</string>
+</resources>
