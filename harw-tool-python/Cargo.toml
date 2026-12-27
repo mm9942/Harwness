@@ -1,0 +1,24 @@
+[package]
+name = "harw-tool-python"
+description = "Host-only Workbench review preparation for structured Python plans"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+harw-authority = { path = "../harw-authority" }
+harw-job-core = { path = "../harw-job-core" }
+harw-knowledge = { path = "../harw-knowledge" }
+harw-python-core = { path = "../harw-python-core" }
+harw-session-store = { path = "../harw-session-store" }
+harw-tools = { path = "../harw-tools" }
+harw-types = { path = "../harw-types" }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
