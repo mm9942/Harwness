@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod delivery;
+pub use harw_translation_memory::Error as MemoryError;
 pub mod execution;
 pub use harw_app_adapter::Error as ExecutionError;
 pub use harw_app_adapter_host::{Authority, Outcome};

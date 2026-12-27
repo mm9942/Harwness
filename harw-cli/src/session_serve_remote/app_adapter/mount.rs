@@ -307,3 +307,33 @@ impl Issuer {
         stage.execute_claim(claim, owner, caller, grant, live)
     }
 }
+
+impl Issuer {
+    /// Reconcile only from the owner's settled journal. The final callback
+    /// rechecks the owner fence without re-entering the job or membership lock.
+    pub(crate) fn publish_settled(
+        &self,
+        member: &VerifiedUserMembership,
+        stage: &Stage<'_>,
+        output: harw_app_adapter_worker::delivery::Delivery<'_>,
+        key: &dyn harw_secrets::DekWrapper,
+        now: u64,
+        owner_current: impl FnOnce() -> bool,
+    ) -> Result<(), HostError> {
+        let request = Request::Result { job: output.claim.job.id.clone() };
+        self.0.with_current(member, &request, |job| {
+            if job.binding != output.binding || job.recipient != output.recipient
+                || stage.admission.ceiling.tokens > job.tokens
+            {
+                return Err(HostError::Revoked);
+            }
+            job.check_claim(&self.0.records, output.claim)?;
+            stage.publish(&self.0.records, output, key, now, || {
+                if Timestamp::now() >= job.expires || !owner_current() {
+                    return Err(harw_app_adapter_worker::MemoryError::Denied);
+                }
+                Ok(())
+            }).map_err(|_| unavailable())
+        })
+    }
+}
