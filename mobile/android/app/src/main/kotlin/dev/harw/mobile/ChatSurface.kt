@@ -60,7 +60,7 @@ internal fun ChatToolsButton(open: Boolean, onClick: () -> Unit) {
 
 /** Measure the space left after the keyboard, app bars and other fixed panels. */
 internal fun chatTrayHeight(available: Dp): Dp {
-    val editorReserve = if (available < 300.dp) 88.dp else 136.dp
+    val editorReserve = if (available < 300.dp) 112.dp else 160.dp
     return minOf(248.dp, available * 0.45f, (available - editorReserve).coerceAtLeast(0.dp))
 }
 

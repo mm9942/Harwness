@@ -419,7 +419,11 @@ internal fun CloudSharedAssistantScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(stringResource(R.string.cloud_shared_assistant_recipient_disclosure), style = MaterialTheme.typography.bodySmall)
-                ChatInput(
+                BoundVoiceInput(
+                    route = VoiceRoute(VoiceSlot.SHARED, owner,
+                        { !followUps.adding && page == SharedPage.Conversation && canReadSharedHistory(snapshot?.status) },
+                        { it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes },
+                        allowDirect = !sending && followUps.canAdd),
                     value = draft,
                     readOnly = followUps.adding,
                     onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes) draft = it },

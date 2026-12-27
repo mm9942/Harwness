@@ -1913,6 +1913,11 @@ private fun PersonalUiaWritingArea(
         if (writing == PersonalUiaWriting.Queue) {
             val send = conversation.send
             PersonalUiaFollowUpComposer(
+                voiceVisit = conversation,
+                voiceCurrent = {
+                    state.selection.access === selected && state.conversation === conversation &&
+                        state.writable() && unlocked() && !followUps.adding
+                },
                 draft = conversation.followUpDraft,
                 onDraft = { if (!followUps.adding) conversation.followUpDraft = it },
                 label = stringResource(R.string.personal_uia_submit_message),
@@ -2080,7 +2085,7 @@ internal fun PersonalUiaFollowUpTray(
     notice: (@Composable () -> Unit)?,
     queue: @Composable () -> Unit,
 ) {
-    val editorReserve = 200.dp * LocalConfiguration.current.fontScale.coerceAtLeast(1f)
+    val editorReserve = 240.dp * LocalConfiguration.current.fontScale.coerceAtLeast(1f)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val trayHeight = minOf(chatTrayHeight(maxHeight), (maxHeight - editorReserve).coerceAtLeast(0.dp))
         Column(Modifier.fillMaxWidth().heightIn(max = trayHeight)) {

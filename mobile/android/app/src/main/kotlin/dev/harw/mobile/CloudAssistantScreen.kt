@@ -859,17 +859,18 @@ private fun AssistantFollowUpEditor(
         text = {
             // A dialog brings its own registry. Nothing of a private message goes into Android's saved state.
             CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                OutlinedTextField(
-                    value = edit.text,
-                    readOnly = edit.saving,
-                    onValueChange = { edit.update(it); refused = false },
-                    isError = !valid || refused,
-                    supportingText = if (valid && !refused) null
-                    else ({ Text(stringResource(if (valid) R.string.assistant_follow_up_queue_changed else R.string.assistant_follow_up_invalid)) }),
-                    keyboardOptions = keyboard,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column {
+                    BoundVoiceInput(
+                        route = VoiceRoute(VoiceSlot.ASSISTANT_EDIT, edit, { !edit.saving }, accepts),
+                        value = edit.text, readOnly = edit.saving,
+                        onValueChange = { edit.update(it); refused = false },
+                        hint = stringResource(R.string.assistant_follow_up_edit_title),
+                        keyboardOptions = keyboard,
+                    ) {}
+                    if (!valid || refused) Text(stringResource(if (valid)
+                        R.string.assistant_follow_up_queue_changed else R.string.assistant_follow_up_invalid),
+                        color = MaterialTheme.colorScheme.error)
+                }
             }
         },
         confirmButton = {
@@ -1460,7 +1461,12 @@ internal fun CloudAssistantScreen(
                     stringResource(R.string.cloud_assistant_recall_count, selectedRecall.size, AssistantRecallTurns),
                     style = MaterialTheme.typography.bodySmall,
                 )
-                ChatInput(
+                BoundVoiceInput(
+                    route = VoiceRoute(VoiceSlot.CLOUD, listOf(owner, modelOwner, displayedChoice?.model, recallMode, selectedRecall),
+                        { !followUps.adding && snapshot?.status == MobileCloudAssistantStatus.READY },
+                        { it.toByteArray(Charsets.UTF_8).size <= AssistantPromptBytes },
+                        allowDirect = !recallMode && selectedRecall.isEmpty() && !sending &&
+                            followUps.canAdd && admittedChoice() != null),
                     value = draft,
                     readOnly = followUps.adding,
                     onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= AssistantPromptBytes) draft = it },

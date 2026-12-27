@@ -1,0 +1,30 @@
+<resources>
+    <string name="voice_mic">Enregistrer la voix</string>
+    <string name="voice_expand">Agrandir le brouillon</string>
+    <string name="voice_collapse">Réduire le brouillon</string>
+    <string name="voice_resume">Continuer la dictée</string>
+    <string name="voice_pause">Suspendre et transcrire cette partie</string>
+    <string name="voice_dismiss">Fermer et vérifier l’envoi</string>
+    <string name="voice_cancel">Annuler la saisie vocale</string>
+    <string name="voice_transcribe">Arrêter et transcrire dans le brouillon</string>
+    <string name="voice_send">Transcrire et envoyer le texte</string>
+    <string name="voice_disabled">Vérifiez le texte avant envoi</string>
+    <string name="voice_pause_play">Suspendre la lecture</string>
+    <string name="voice_play">Lire le message vocal</string>
+    <string name="voice_time">%1$s / %2$s</string>
+    <string name="voice_starting">Activation du micro…</string>
+    <string name="voice_live">Enregistrement</string>
+    <string name="voice_working">Transcription…</string>
+    <string name="voice_sending">Envoi du texte…</string>
+    <string name="voice_allow">Appuyez à nouveau sur le micro pour enregistrer.</string>
+    <string name="voice_denied">Accès au micro refusé. Vous pouvez encore écrire.</string>
+    <string name="voice_unavailable">Voix indisponible. Vérifiez le micro et la connexion.</string>
+    <string name="voice_invalid">Insertion impossible. Vérifiez le brouillon et réessayez.</string>
+    <string name="voice_uncertain">Vérifiez la livraison avant tout nouvel envoi.</string>
+    <string name="voice_inserted">Transcription prête à modifier</string>
+    <string name="voice_sent">Transcription envoyée</string>
+    <string name="voice_silent">Aucun son détecté. Vérifiez l’accès au micro.</string>
+    <string name="voice_expired">Délai de saisie vocale dépassé. Brouillon inchangé.</string>
+    <string name="voice_handoff">Transmis. En attente de confirmation.</string>
+    <string name="voice_continue">Partie ajoutée. Appuyez sur le micro pour continuer.</string>
+</resources>
