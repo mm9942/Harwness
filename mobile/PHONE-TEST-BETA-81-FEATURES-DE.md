@@ -484,6 +484,23 @@ können dort ebenfalls geschrieben haben.
     erneut. Auch wenn `B/m` jetzt zuerst erscheint, muss `A/m` ausgewählt
     bleiben. Fehlt `A/m` in der Freigabeliste des Gateways, darfst du erst
     nach einer neuen Auswahl wieder senden.
+12. Öffne den allgemeinen Cloud-Assistenten mit zwei wiederhergestellten,
+    pausierten Nachrichten. Wähle `A/m` und einen früheren Austausch.
+    Sende die pausierten Nachrichten. Wechsle während der ersten Antwort
+    auf `B/m` und ändere die Auswahl. Die zweite Nachricht muss weiterhin
+    `A/m` und die ursprüngliche Auswahl zeigen. Fehlt der Austausch vor
+    dem Versand, muss die Nachricht auf deine Entscheidung warten.
+    Beim Gateway-Standard legt der Server das Modell erst beim Versand fest.
+13. Öffne in zwei Fenstern dieselbe Liste mit einer Nachricht, deren
+    Zustellung unklar ist. Entferne sie im ersten Fenster. Tippe im zweiten
+    auf **Als neue Nachricht verwenden**. Das Eingabefeld muss leer bleiben.
+    Lade die Liste neu und prüfe, dass die Nachricht verschwunden ist.
+14. Lass eine Nachricht im Cloud-Assistenten warten. Entziehe mit einem
+    Testprofil den Zugriff und aktualisiere den Status im anderen Fenster.
+    Die wartende Nachricht darf auch nach einer erneuten Freigabe nicht
+    zurückkehren. Die Warteliste eines anderen Chats muss erhalten bleiben.
+    Kann das Handy die Löschung nicht bestätigen, bietet es die Löschung
+    erneut an, ohne den privaten Text anzuzeigen.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

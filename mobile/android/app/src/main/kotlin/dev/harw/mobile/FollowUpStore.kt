@@ -80,18 +80,44 @@ internal class FollowUpStore(
      */
     inner class QueueWindow(private val target: FollowUpKey) {
         private var expected: String? = null
+        private var unconfirmed: String? = null
+        private val path by lazy { file(target) }
+        private var access: Any? = null
 
         private fun revision(): String = sealedBytes(target)?.let(::sha256Hex).orEmpty()
 
         fun load(): FollowUpLoad = synchronized(Lock) {
             expected = null
+            unconfirmed = null
+            access = AccessRevisions[path]
             readLocked(target) { bytes -> expected = bytes?.let(::sha256Hex).orEmpty() }
         }
 
-        fun save(queue: FollowUpQueue): QueueWrite = synchronized(Lock) {
+        /** Confirmed loss of access invalidates every earlier view of this particular
+         * queue, including an empty one. Deletion never needs the decryption key. */
+        fun purge(): Boolean = synchronized(Lock) {
+            expected = null
+            unconfirmed = null
+            access = Any().also { AccessRevisions[path] = it }
+            try {
+                deleteLocked(target, confirmAbsence = true) {}
+                expected = ""
+                true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun save(queue: FollowUpQueue, undoUnconfirmed: Boolean = false): QueueWrite = synchronized(Lock) {
             var replaced = false
             try {
-                if (expected == null || expected != revision()) return@synchronized QueueWrite.Rejected
+                // A failed handoff to the composer may undo only its own replacement.
+                // Restored plaintext would hide a change from paused to waiting.
+                val before = if (undoUnconfirmed) unconfirmed else expected
+                unconfirmed = null
+                if (before == null || access !== AccessRevisions[path] || before != revision()) return@synchronized QueueWrite.Rejected
                 saveLocked(target, queue) { replaced = true }
                 expected = revision()
                 QueueWrite.Saved
@@ -99,8 +125,16 @@ internal class FollowUpStore(
                 throw cancelled
             } catch (_: Exception) {
                 if (!replaced) return@synchronized QueueWrite.Rejected
-                // Require a fresh read before another change, including the start of delivery.
+                // Read back under the same lock. Normal writes, including the start of
+                // delivery, still require an explicit reload after an uncertain save.
                 expected = null
+                unconfirmed = try {
+                    revision()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
                 QueueWrite.Unconfirmed
             }
         }
@@ -138,7 +172,7 @@ internal class FollowUpStore(
     }
 
     private fun saveLocked(target: FollowUpKey, queue: FollowUpQueue, replaced: () -> Unit) {
-        if (queue.items.isEmpty()) return deleteLocked(target, replaced)
+        if (queue.items.isEmpty()) return deleteLocked(target, replaced = replaced)
         val file = file(target)
         val directory = requireNotNull(file.parentFile)
         val plain = encode(queue)
@@ -180,12 +214,14 @@ internal class FollowUpStore(
         deleteLocked(target) {}
     }
 
-    private fun deleteLocked(target: FollowUpKey, replaced: () -> Unit) {
+    private fun deleteLocked(target: FollowUpKey, confirmAbsence: Boolean = false, replaced: () -> Unit) {
         val file = file(target)
         val removed = Files.deleteIfExists(file.toPath())
         if (removed) replaced()
         val removedPending = Files.deleteIfExists(pending(file).toPath())
-        if (removed || removedPending) syncDirectory(requireNotNull(file.parentFile))
+        val directory = requireNotNull(file.parentFile)
+        // After a sync error the retry can find the file already missing.
+        if (removed || removedPending || (confirmAbsence && directory.isDirectory)) syncDirectory(directory)
     }
 
     /** Works with the saved id alone, also when the profile document cannot be read any more. */
@@ -314,6 +350,8 @@ internal class FollowUpStore(
 
     private companion object {
         val Lock = Any()
+        // Guarded by Lock. Contains only opaque file names and process-local identities.
+        val AccessRevisions = mutableMapOf<File, Any>()
         val LocalDirectory = sha256Hex("local".encodeToByteArray())
         fun cloudDirectory(profileId: String) = sha256Hex("cloud\n$profileId".encodeToByteArray())
         const val Transformation = "AES/GCM/NoPadding"

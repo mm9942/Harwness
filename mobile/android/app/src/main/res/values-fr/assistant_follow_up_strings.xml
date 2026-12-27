@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">Ce message n’a pas été envoyé.</string>
     <string name="assistant_follow_up_not_saved">Ce message n’a pas pu être enregistré sur ce téléphone et n’a pas été envoyé.</string>
     <string name="assistant_follow_up_invalid">Ce message est trop long ou contient des caractères qui ne peuvent pas être envoyés.</string>
-    <string name="assistant_follow_up_restored">Conservé d’avant. Il est envoyé avec le modèle et la sélection choisis maintenant.</string>
+    <string name="assistant_follow_up_restored">Lors de la reprise, ce message utilisera le modèle et les messages sélectionnés à cet instant.</string>
+    <string name="assistant_follow_up_gateway_default">La passerelle choisit son modèle par défaut au moment de l’envoi.</string>
     <string name="assistant_follow_up_model">Modèle : %1$s</string>
     <string name="assistant_follow_up_recall">Messages sélectionnés : %1$d</string>
     <string name="assistant_follow_up_choice_invalid">Le modèle ou la sélection de ce message n’est plus disponible. Réutilisez son texte avec un nouveau choix.</string>
@@ -38,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">Impossible de mettre à jour les messages en attente. Rechargez la liste pour vérifier les messages enregistrés.</string>
     <string name="assistant_follow_up_queue_unconfirmed">Le téléphone n’a pas pu confirmer l’enregistrement. Vérifiez la liste avant de renvoyer le message.</string>
     <string name="assistant_follow_up_reload_queue">Recharger les messages en attente</string>
+    <string name="assistant_follow_up_clear_failed">L’accès a pris fin. Ce téléphone n’a pas pu confirmer la suppression des messages en attente de cette discussion.</string>
+    <string name="assistant_follow_up_retry_clear">Supprimer les messages en attente de ce téléphone</string>
 </resources>

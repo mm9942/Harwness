@@ -19,10 +19,17 @@ class CloudAssistantFollowUpTest {
         var gate: CompletableDeferred<Unit>? = null
         var afterReplace = false
         var refuseClear = false
+        var refusePurge = false
 
-        override suspend fun writeQueue(queue: FollowUpQueue): QueueWrite {
+        override suspend fun purgeQueue(): Boolean {
+            if (refusePurge) return false
+            clear()
+            return true
+        }
+
+        override suspend fun writeQueue(queue: FollowUpQueue, undoUnconfirmed: Boolean): QueueWrite {
             if (refuseClear && queue.items.isEmpty()) return QueueWrite.Rejected
-            val result = super<AssistantFollowUpStorage>.writeQueue(queue)
+            val result = super<AssistantFollowUpStorage>.writeQueue(queue, undoUnconfirmed)
             return if (afterReplace && result == QueueWrite.Saved) QueueWrite.Unconfirmed else result
         }
 
@@ -106,6 +113,106 @@ class CloudAssistantFollowUpTest {
         assertNull(followUps.choice(item.id))
         assertNull(followUps.next())
         assertNull(followUps.storageWarning)
+    }
+
+    @Test fun useAsNewDoesNotCopyWhenAnotherWindowAlreadyChangedTheList() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "old")
+        val shown = list.items.single()
+        disk.refuseClear = true
+        disk.queue = FollowUpQueue(listOf(FollowUp("other", "other window")))
+        list.moveToDraft(shown) { error("the stale text must not reach the composer") }
+        assertEquals(shown, list.items.single())
+        assertFalse(list.canMove)
+        assertNull(list.next())
+        list.reload()
+        assertEquals("other window", list.items.single().text)
+        list.moveToDraft(shown) { error("a stale tap must do nothing") }
+        assertEquals("other window", disk.queue?.items?.single()?.text)
+    }
+
+    @Test fun movingTextHoldsDeliveryAndRestoresTheQueueIfTheOwnerHasTyped() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val original = list.items
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        var draft = ""
+        val moving = async(start = CoroutineStart.UNDISPATCHED) {
+            list.moveToDraft(original.first()) { text ->
+                if (draft.isNotEmpty()) false else { draft = text; true }
+            }
+        }
+        try {
+            assertNull(list.next())
+            assertFalse(list.canMove)
+            list.moveToDraft(original.first()) { error("a second tap cannot move the same text") }
+            draft = "typed while saving"
+        } finally {
+            gate.complete(Unit)
+        }
+        moving.await()
+        assertEquals("typed while saving", draft)
+        assertEquals(original, list.items)
+        assertEquals(original, disk.queue?.items)
+        assertTrue(list.canMove)
+    }
+
+    @Test fun anUnconfirmedRemovalKeepsOneCopyAndHoldsTheNextMessage() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        disk.afterReplace = true
+        val draft = mutableListOf<String>()
+        list.moveToDraft(list.items.first()) { draft.add(it) }
+        assertEquals(listOf("one"), draft)
+        assertEquals("two", list.items.single().text)
+        assertEquals(R.string.assistant_follow_up_queue_unconfirmed, list.storageWarning)
+        assertNull(list.next())
+        disk.afterReplace = false
+        list.reload()
+        assertEquals("two", list.items.single().text)
+        assertNull(list.next())
+    }
+
+    @Test fun hidingWhileMovingNeverRefillsAPrivateComposer() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "one", "two")
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        val moving = async(start = CoroutineStart.UNDISPATCHED) {
+            list.moveToDraft(list.items.first()) { error("the chat is no longer visible") }
+        }
+        list.hide()
+        gate.complete(Unit)
+        moving.await()
+        assertTrue(list.items.isEmpty())
+        assertEquals(listOf("one", "two"), disk.queue?.items?.map { it.text })
+    }
+
+    @Test fun anEditorAdmitsOneFrozenSaveAtATimeAndReopensAfterFailure() = runBlocking {
+        val edit = AssistantFollowUpEdit("message", "first")
+        val gate = CompletableDeferred<Unit>()
+        val saved = mutableListOf<String>()
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            edit.save { _, text ->
+                gate.await()
+                saved += text
+                false
+            }
+        }
+        try {
+            assertTrue(edit.saving)
+            edit.update("late edit")
+            assertEquals("first", edit.text)
+            assertFalse(edit.save { _, _ -> error("second save admitted") })
+        } finally {
+            gate.complete(Unit)
+        }
+        assertFalse(pending.await())
+        assertFalse(edit.saving)
+        edit.update("retry")
+        assertTrue(edit.save { _, text -> saved.add(text) })
+        assertEquals(listOf("first", "retry"), saved)
     }
 
     @Test fun aSlowSaveCannotReleaseAProvisionalMessage() = runBlocking {
@@ -261,6 +368,64 @@ class CloudAssistantFollowUpTest {
         assertEquals("two" to emptyList<String>(), second.model to second.recallIds)
     }
 
+    @Test fun resumeBindsEveryRestoredCloudMessageAtTheTapEvenWhenDeliveryWaits() = runBlocking {
+        val disk = Disk()
+        val before = followUps(disk, "unconfirmed", "first", "second")
+        val firstId = before.items.first().id
+        assertTrue(before.begin(firstId))
+        val restored = followUps(disk)
+        val displayed = restored.items
+        val selected = mutableSetOf("later", "earlier")
+        val choice = cloudComposerChoice(
+            "A/m", listOf("B/m", "A/m"), true, selected, true,
+            linkedMapOf("earlier" to 10, "later" to 20),
+        )!!
+        restored.resumeCloud(displayed, choice)
+        selected.clear()
+        assertNull(restored.next())
+        assertNull(restored.choice(firstId))
+        restored.confirmFrom(setOf(firstId))
+        assertEquals("first", restored.next()?.text)
+        restored.pauseAll()
+        restored.resumeCloud(restored.items, AssistantSendChoice("B/m", emptyList()))
+        assertEquals(2, restored.items.size)
+        for (item in restored.items) {
+            val saved = restored.choice(item.id)!!
+            assertEquals("A/m", saved.model)
+            assertEquals(listOf("earlier", "later"), saved.recallIds)
+            assertFalse(cloudChoiceValid(saved, listOf("B/m"), mapOf("earlier" to 10, "later" to 20)))
+        }
+    }
+
+    @Test fun expiredChoiceOrChangedListCannotResumeUnseenMessages() = runBlocking {
+        val disk = Disk()
+        followUps(disk, "one", "two")
+        val restored = followUps(disk)
+        val displayed = restored.items
+        restored.resumeCloud(displayed, null)
+        assertNull(restored.next())
+        assertNull(restored.choice(displayed.first().id))
+        assertTrue(restored.edit(displayed.first().id, "different text"))
+        val explicitDefault = AssistantSendChoice(null, emptyList())
+        restored.resumeCloud(displayed, explicitDefault)
+        assertNull(restored.next())
+        assertNull(restored.choice(displayed.first().id))
+        restored.resumeCloud(restored.items, explicitDefault)
+        assertEquals("different text", restored.next()?.text)
+        assertEquals(explicitDefault, restored.choice(displayed.first().id))
+    }
+
+    @Test fun aPartialRecallCannotBecomeAnUnintendedPlainOrShorterPrompt() {
+        val bytes = mapOf("a" to 4, "b" to 2)
+        fun pick(selection: Set<String>?, recallSupported: Boolean = true) =
+            cloudComposerChoice("A/m", listOf("A/m"), true, selection, recallSupported, bytes)
+        assertNull(pick(emptySet()))
+        assertNull(pick(setOf("a", "missing")))
+        assertNull(pick(setOf("a"), recallSupported = false))
+        assertEquals(emptyList<String>(), pick(null, recallSupported = false)?.recallIds)
+        assertEquals(listOf("b"), pick(setOf("b"))?.recallIds)
+    }
+
     @Test fun aChoiceMustStillBeAvailable() {
         val bytes = mapOf("a" to 10, "b" to 8 * 1024, "c" to 1, "d" to 1, "e" to 1)
         fun valid(model: String?, vararg ids: String) =
@@ -321,6 +486,41 @@ class CloudAssistantFollowUpTest {
         assertTrue(followUps.items.isEmpty())
         assertNull(disk.queue)
         assertEquals(1, disk.clears)
+    }
+
+    @Test fun confirmedRevocationPurgesEvenBeforeLoadAndDoesNotUseAnOldWindowRevision() = runBlocking {
+        val disk = Disk(FollowUpQueue(listOf(FollowUp("other", "other window"))))
+        disk.refuseClear = true
+        val list = AssistantFollowUps(disk) { true }
+        list.clear()
+        list.load()
+        assertTrue(list.items.isEmpty())
+        assertNull(disk.queue)
+        assertFalse(list.clearFailed)
+        assertEquals(1, disk.clears)
+    }
+
+    @Test fun failedPurgeHidesPrivateMessagesAndOffersOnlyDeletionUntilConfirmed() = runBlocking {
+        val disk = Disk()
+        val list = followUps(disk, "private")
+        disk.refusePurge = true
+        list.clear()
+        assertTrue(list.items.isEmpty())
+        assertTrue(list.clearFailed)
+        assertEquals(R.string.assistant_follow_up_clear_failed, list.storageWarning)
+        assertFalse(list.canReload)
+        assertFalse(list.canAdd)
+        list.reload()
+        list.resume()
+        assertTrue(list.items.isEmpty())
+        assertEquals("private", disk.queue?.items?.single()?.text)
+        assertNull(list.next())
+        disk.refusePurge = false
+        list.clear()
+        assertNull(disk.queue)
+        assertNull(list.storageWarning)
+        assertFalse(list.clearFailed)
+        assertTrue(list.canAdd)
     }
 
     @Test fun anUnclearMessageIsReadOnceAndOnceMoreAtTheForeground() = runBlocking {

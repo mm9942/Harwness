@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">Este mensaje no se envió.</string>
     <string name="assistant_follow_up_not_saved">Este mensaje no se pudo guardar en este teléfono y no se envió.</string>
     <string name="assistant_follow_up_invalid">Este mensaje es demasiado largo o contiene caracteres que no se pueden enviar.</string>
-    <string name="assistant_follow_up_restored">Conservado de antes. Se envía con el modelo y la selección elegidos ahora.</string>
+    <string name="assistant_follow_up_restored">Al enviar los mensajes en pausa, este usará el modelo y los mensajes seleccionados en ese momento.</string>
+    <string name="assistant_follow_up_gateway_default">La pasarela usa su modelo predeterminado en el momento del envío.</string>
     <string name="assistant_follow_up_model">Modelo: %1$s</string>
     <string name="assistant_follow_up_recall">Mensajes seleccionados: %1$d</string>
     <string name="assistant_follow_up_choice_invalid">El modelo o la selección de este mensaje ya no está disponible. Usa su texto de nuevo con otra selección.</string>
@@ -38,4 +39,6 @@
     <string name="assistant_follow_up_queue_changed">No se pudieron actualizar los mensajes pendientes. Vuelve a cargar la lista para comprobar qué se guardó.</string>
     <string name="assistant_follow_up_queue_unconfirmed">El teléfono no pudo confirmar que se guardaran los cambios. Revisa la lista antes de volver a enviar.</string>
     <string name="assistant_follow_up_reload_queue">Recargar mensajes pendientes</string>
+    <string name="assistant_follow_up_clear_failed">El acceso ha terminado. Este teléfono no pudo confirmar que se borraran los mensajes pendientes de este chat.</string>
+    <string name="assistant_follow_up_retry_clear">Borrar los mensajes pendientes de este teléfono</string>
 </resources>

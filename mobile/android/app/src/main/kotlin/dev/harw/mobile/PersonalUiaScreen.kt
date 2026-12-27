@@ -2008,11 +2008,20 @@ private fun PersonalUiaFollowUps(
     val conversation = state.conversation
     val followUps = conversation.followUps
     val field = permit?.takeIf { writing == PersonalUiaWriting.Ready && !it.used && !it.invalidated }
+    val access = state.selection.access
+    val slot = connection.personalUiaSelections.value.selectedSlot
     // Only a field that is shown and empty takes a text back.
     val canUse = if (writing == PersonalUiaWriting.Queue) conversation.followUpDraft.isBlank() else field?.draft?.isBlank() == true
     fun use(text: String): Boolean {
         if (!canUse) return false
-        if (field != null) field.draft = text else conversation.followUpDraft = text
+        if (field != null) {
+            if (field.used || field.invalidated || field.draft.isNotBlank() || conversation.history?.permit !== field) return false
+            field.draft = text
+        } else {
+            if (conversation.followUpDraft.isNotBlank() ||
+                (conversation.send == null && conversation.historyRead?.afterReply != true && !followUps.adding)) return false
+            conversation.followUpDraft = text
+        }
         return true
     }
     PersonalUiaFollowUpTray(
@@ -2040,9 +2049,15 @@ private fun PersonalUiaFollowUps(
                     ) onOpenWriting()
                 },
                 onUseAsNew = { item ->
-                    if (use(item.text)) state.scope.launch(start = CoroutineStart.UNDISPATCHED) { followUps.remove(item.id) }
+                    if (canUse) state.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        followUps.moveToDraft(item) { text ->
+                            lifecycle.currentState == Lifecycle.State.RESUMED && access != null && state.selection.access === access &&
+                                connection.personalUiaSelections.value.selectedSlot === slot && access.thread == conversation.thread &&
+                                state.threads.current?.id == conversation.thread && state.writable() && use(text)
+                        }
+                    }
                 },
-                canUseAsNew = canUse,
+                canUseAsNew = canUse && followUps.canMove,
                 onCheck = {
                     if (outstanding != null) {
                         checkPersonalUiaReceipt(connection, source, lifecycle, state, outstanding, onProtectHistory)
