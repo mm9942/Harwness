@@ -3135,7 +3135,7 @@ mod scope_tests {
 
     /// A [`Scene`] below `parent`. Scoped tests use `/var/tmp`: every
     /// profile keeps `/tmp` writable, so a scope below it cannot hold.
-    pub(super) fn scene_in(parent: &str) -> TestResult<Scene> {
+    pub(super) fn scene_in(parent: impl AsRef<Path>) -> TestResult<Scene> {
         let dir = tempfile::Builder::new()
             .prefix("harw-scope-")
             .tempdir_in(parent)
@@ -3157,7 +3157,28 @@ mod scope_tests {
     }
 
     pub(super) fn scene() -> TestResult<Scene> {
-        scene_in("/var/tmp")
+        // Some containers symlink /var/tmp to /tmp. That would exercise the
+        // intended fail-closed rejection instead of the scoped allow fixture.
+        // Fall back only to a caller-provided temporary root outside /tmp;
+        // never relax the production Landlock rule or skip these tests.
+        let shared = Path::new("/tmp")
+            .canonicalize()
+            .map_err(ctx("canonical /tmp"))?;
+        if let Ok(parent) = Path::new("/var/tmp").canonicalize()
+            && !parent.starts_with(&shared)
+        {
+            return scene_in(parent);
+        }
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .map_err(ctx("canonical TMPDIR"))?;
+        if parent.starts_with(&shared) {
+            return Err(TestError::Unexpected(
+                "scoped tests require TMPDIR outside canonical /tmp when /var/tmp aliases /tmp"
+                    .to_owned(),
+            ));
+        }
+        scene_in(parent)
     }
 
     pub(super) fn context(workspace: &Path) -> TestResult<AttemptContext> {

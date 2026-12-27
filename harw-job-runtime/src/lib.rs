@@ -58,6 +58,7 @@ pub mod coordinator;
 pub mod detached;
 pub mod host;
 pub mod lanes;
+pub mod namespaces;
 pub mod offer;
 pub mod permits;
 
@@ -68,6 +69,7 @@ pub use host::{
 #[cfg(target_os = "linux")]
 pub use host::{BackendSelection, select_backend};
 pub use lanes::{JobLanes, LaneStatus};
+pub use namespaces::{NamespaceRegistry, NamespaceRegistryError};
 pub use permits::{MAX_PERMITS, MIN_PERMITS, Permit, PermitStatus, ResizablePermits};
 
 #[cfg(target_os = "macos")]

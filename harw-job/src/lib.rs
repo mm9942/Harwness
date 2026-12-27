@@ -72,7 +72,8 @@ use std::time::Duration;
 
 pub use harw_job_core::{
     AttemptId, CancellationCause, EnforcementState, ExitOutcome, IdempotencyKey, JobScopeId,
-    JobSpec, JobSpecBuilder, JobSpecEnvelope, LifecycleState, ResourceRequest, RunnerId,
+    JobSpec, JobSpecBuilder, JobSpecEnvelope, LifecycleState, NamespaceError, NamespaceGeneration,
+    NamespacePath, NamespaceSegment, ResourceRequest, RunnerId, RuntimeNamespace,
     SandboxProfileName, SandboxReport, SandboxRequirement, SpecError, WorkspacePath,
 };
 #[cfg(all(feature = "oci", unix))]
@@ -92,6 +93,7 @@ pub use harw_job_runtime::host::{
 };
 #[cfg(target_os = "linux")]
 pub use harw_job_runtime::host::{BackendSelection, select_backend};
+pub use harw_job_runtime::{NamespaceRegistry, NamespaceRegistryError};
 pub use harw_job_store::FsJobRecordStore;
 pub use harw_types::WorkId;
 
