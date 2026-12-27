@@ -27,6 +27,16 @@ pub const REJECTED_TOOL_IMAGES_NOTICE: &str = "The provider rejected the request
 /// once more. Clients match this exact text, so it must not change.
 pub const ANSWERED_IMAGES_NOTICE: &str = "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages.";
 
+/// Fixed error item stored when the user cancels a running request, after the
+/// partial answer if there is one. Unlike every other error item it also reaches
+/// the model, see [`ConversationHistory::to_model_messages`]. Clients match this
+/// exact text, so it must not change.
+pub const CANCELLED_TURN_NOTICE: &str =
+    "The user cancelled this request. It is not continued unless they ask for it again.";
+
+/// What the model reads in place of a [`CANCELLED_TURN_NOTICE`].
+pub(crate) const CANCELLED_TURN_MODEL_TEXT: &str = "[The user cancelled the request above before it was finished. Treat it as withdrawn: do not continue or complete it unless the user asks for it again.]";
+
 /// What a refusal of the next request can mean for the images it carries, see
 /// [`ConversationHistory::refused_images_notice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +610,11 @@ impl ConversationHistory {
     /// ([`REJECTED_TOOL_IMAGES_NOTICE`]), wird zu einem Fehler-Ergebnis seines
     /// Aufrufs. Der [`ANSWERED_IMAGES_NOTICE`] wirkt hier nicht; ältere Bilder
     /// lässt schon `for_model` weg.
+    ///
+    /// Fehler-Items sieht das Modell nicht. Einzige Ausnahme ist der
+    /// [`CANCELLED_TURN_NOTICE`]: Er wird zu einer User-Nachricht oder zum Ende
+    /// der User-Nachricht direkt davor, damit das Modell den abgebrochenen
+    /// Auftrag beim nächsten Turn nicht nachholt.
     #[must_use]
     pub fn to_model_messages(&self) -> Vec<ModelMessage> {
         self.messages_and_file_data_bytes().0
@@ -740,6 +755,19 @@ impl ConversationHistory {
                         call_id: r.call_id.clone(),
                         result,
                     });
+                }
+                item if is_cancelled_notice(item) => {
+                    // Directly after the request it joins that message: some
+                    // local models refuse several user messages in a row.
+                    if let Some(ModelMessage::User { text, .. }) = out.last_mut() {
+                        text.push_str("\n\n");
+                        text.push_str(CANCELLED_TURN_MODEL_TEXT);
+                    } else {
+                        out.push(ModelMessage::User {
+                            text: CANCELLED_TURN_MODEL_TEXT.to_owned(),
+                            images: Vec::new(),
+                        });
+                    }
                 }
                 TurnItem::Reasoning(_) | TurnItem::Error(_) => {}
             }
@@ -1015,10 +1043,14 @@ impl ConversationHistory {
         // Älteste nicht angeheftete Gruppe zuerst entfernen; angeheftete
         // Zusammenfassungen bleiben immer stehen. Der Hinweis auf abgelehnte
         // Bilder bleibt ebenfalls: ohne ihn gingen die Bilder der behaltenen
-        // Nachricht erneut an den Provider.
+        // Nachricht erneut an den Provider. Auch der Abbruch-Hinweis bleibt, weil
+        // sein Auftrag immer behalten wird.
         while used.saturating_add(after_bytes) > max_bytes {
             let Some(position) = after.iter().position(|group| {
-                !group_is_pinned(group) && !group.iter().any(is_rejected_images_notice)
+                !group_is_pinned(group)
+                    && !group
+                        .iter()
+                        .any(|item| is_rejected_images_notice(item) || is_cancelled_notice(item))
             }) else {
                 break;
             };
@@ -1095,6 +1127,9 @@ struct GroupSelection {
 ///   übernommen; ihre Bytes werden vorab reserviert.
 /// - Eine nicht passende Gruppe wird übersprungen (`continue`), ältere
 ///   kleinere Gruppen können danach noch übernommen werden.
+/// - Passt ein [`CANCELLED_TURN_NOTICE`] nicht, entfällt auch alles davor bis
+///   einschließlich seiner User-Nachricht. Ohne den Hinweis würde das Modell den
+///   abgebrochenen Auftrag sonst nachholen.
 /// - Die Ausgabe bleibt chronologisch geordnet.
 ///
 /// # Arguments
@@ -1121,6 +1156,8 @@ fn select_newest_first(
     let newest_index = groups.len().checked_sub(1);
     let mut keep = vec![false; groups.len()];
     let mut items_dropped = 0_usize;
+    // Set while the request of a dropped cancel notice is still to be dropped.
+    let mut withdrawn = false;
     for (index, group) in groups.iter().enumerate().rev() {
         if group_is_pinned(group) {
             keep[index] = true;
@@ -1128,11 +1165,16 @@ fn select_newest_first(
         }
         let group_size = group_bytes(group);
         let forced = keep_newest && Some(index) == newest_index;
-        if forced || used_bytes.saturating_add(group_size) <= max_bytes {
+        if forced || (!withdrawn && used_bytes.saturating_add(group_size) <= max_bytes) {
             used_bytes = used_bytes.saturating_add(group_size);
             keep[index] = true;
         } else {
             items_dropped += group.len();
+            if group.iter().any(is_cancelled_notice) {
+                withdrawn = groups[..index].iter().any(|older| is_user_group(older));
+            } else if is_user_group(group) {
+                withdrawn = false;
+            }
         }
     }
     let groups = groups
@@ -1170,6 +1212,14 @@ fn refuses_waiting_images(item: &TurnItem) -> bool {
 
 fn is_answered_images_notice(item: &TurnItem) -> bool {
     matches!(item, TurnItem::Error(error) if error.message == ANSWERED_IMAGES_NOTICE)
+}
+
+fn is_cancelled_notice(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Error(error) if error.message == CANCELLED_TURN_NOTICE)
+}
+
+fn is_user_group(group: &[TurnItem]) -> bool {
+    matches!(group, [TurnItem::UserMessage(_)])
 }
 
 fn has_media(message: &UserMessageItem) -> bool {
@@ -2797,6 +2847,110 @@ mod tests {
         assert_eq!(kept, vec!["user", "error"]);
         assert_eq!(outcome.items_dropped, 3);
         Ok(())
+    }
+
+    // --- Abgebrochene Aufträge --------------------------------------------
+
+    /// Role and text of every message the model gets.
+    fn model_view(history: &ConversationHistory) -> Vec<(&'static str, String)> {
+        history
+            .to_model_messages()
+            .into_iter()
+            .map(|message| match message {
+                ModelMessage::User { text, .. } => ("user", text),
+                ModelMessage::BackgroundData { text } => ("data", text),
+                ModelMessage::Assistant { text } => ("assistant", text),
+                ModelMessage::ToolCall { name, .. } => ("call", name),
+                ModelMessage::ToolResult { call_id, .. } => ("result", call_id.to_string()),
+            })
+            .collect()
+    }
+
+    fn seen(role: &'static str, text: &str) -> (&'static str, String) {
+        (role, text.to_owned())
+    }
+
+    #[test]
+    fn a_cancelled_request_reaches_the_model_as_cancelled() -> TestResult {
+        for partial in [Some("1\n2\n3"), None] {
+            let mut history = ConversationHistory::new();
+            history.push_user_text("count to 300");
+            if let Some(text) = partial {
+                history.push_assistant_text(text, None);
+            }
+            history.push_error(CANCELLED_TURN_NOTICE, false);
+            history.push_user_text("are you there?");
+
+            let mut expected = match partial {
+                Some(text) => vec![
+                    seen("user", "count to 300"),
+                    seen("assistant", text),
+                    seen("user", CANCELLED_TURN_MODEL_TEXT),
+                ],
+                // Without a partial answer the notice joins the request.
+                None => vec![(
+                    "user",
+                    format!("count to 300\n\n{CANCELLED_TURN_MODEL_TEXT}"),
+                )],
+            };
+            expected.push(seen("user", "are you there?"));
+            assert_eq!(model_view(&history), expected);
+
+            // The same after the chat was stored, closed and opened again.
+            let stored = serde_json::to_string(&history)?;
+            let reopened: ConversationHistory = serde_json::from_str(&stored)?;
+            assert_eq!(model_view(&reopened), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_during_tools_follows_all_their_results() {
+        let mut history = ConversationHistory::new();
+        history.push_user_text("look it up");
+        history.extend([
+            call("c1", "lookup"),
+            call("c2", "lookup"),
+            result("c1"),
+            result("c2"),
+            error_item(CANCELLED_TURN_NOTICE),
+        ]);
+        let roles: Vec<_> = model_view(&history).iter().map(|(role, _)| *role).collect();
+        assert_eq!(roles, ["user", "call", "call", "result", "result", "user"]);
+    }
+
+    #[test]
+    fn a_tight_budget_never_keeps_a_cancelled_request_without_its_notice() {
+        let (older, request, current) = (assistant("ok"), user("count to 300"), user("hi"));
+        let notice = error_item(CANCELLED_TURN_NOTICE);
+        // Room for the request or the older answer, but not for the notice.
+        let budget = item_bytes(&current) + item_bytes(&request).max(item_bytes(&older));
+        assert!(item_bytes(&notice) + item_bytes(&current) > budget);
+
+        let mut history = ConversationHistory::new();
+        history.extend([older, request, notice.clone(), current]);
+        let (tail, outcome) = history.tail_preserving_current_turn(budget, 1_024);
+        let kept: Vec<_> = tail.items().iter().map(signature).collect();
+        assert_eq!(kept, ["assistant", "user"]);
+        assert_eq!(outcome.items_dropped, 2);
+
+        // After the kept request itself, the notice always stays.
+        let mut open = ConversationHistory::new();
+        open.extend([user("count to 300"), assistant("1 2 3"), notice]);
+        let (tail, _) = open.tail_preserving_current_turn(16, 16);
+        let kept: Vec<_> = tail.items().iter().map(signature).collect();
+        assert_eq!(kept, ["user", "error"]);
+    }
+
+    #[test]
+    fn other_errors_stay_hidden_from_the_model() {
+        let quoted = format!("quoted: {CANCELLED_TURN_NOTICE}");
+        for message in [quoted.as_str(), "rate limited", ANSWERED_IMAGES_NOTICE] {
+            let mut history = ConversationHistory::new();
+            history.push_user_text("hello");
+            history.push_error(message, false);
+            assert_eq!(model_view(&history), [seen("user", "hello")]);
+        }
     }
 
     // --- Ältere Bilder nach einem Bild-Limit des Providers ----------------
