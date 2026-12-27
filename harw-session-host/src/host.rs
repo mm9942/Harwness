@@ -7976,9 +7976,22 @@ impl SessionPort for HostConnection {
             {
                 return Err(PortError::Revoked);
             }
-            let service = self.host.app_jobs.get().ok_or(HostError::Revoked)?;
+            let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
             let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
-            let reply = service.request(self, &member, request).await?;
+            let host = SessionHost { inner: Arc::clone(&self.host) };
+            let identity = self.identity.clone();
+            let admitted = self.transport_admission.clone().ok_or(HostError::Revoked)?;
+            let bound = member.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
+                if !admitted() {
+                    return Err(HostError::Revoked);
+                }
+                host.with_live_owner_epoch(epoch, || {
+                    host.with_current_human(&identity, || service.request(&bound, request))
+                        .ok_or(HostError::Revoked)?
+                }).ok_or(HostError::Revoked)?
+            }).await.map_err(|_| HostError::Revoked)??;
             if !self.identity_is_current()
                 || self.authenticated_membership().await?.as_ref() != Some(&member)
             {
@@ -8842,12 +8855,15 @@ impl SessionHost {
 /// Independently authorized application jobs. Implementations must validate
 /// the live application grant at the effect, not just the device membership.
 pub trait AppJobService: Send + Sync {
-    fn request<'a>(
-        &'a self,
-        connection: &'a HostConnection,
-        member: &'a crate::membership::VerifiedUserMembership,
+    /// One bounded store operation. Do not re-enter the host or wait for a worker.
+    ///
+    /// # Errors
+    /// Reject missing, stale or mismatched app grants before any effect.
+    fn request(
+        &self,
+        member: &crate::membership::VerifiedUserMembership,
         request: harw_protocol::app_adapter::Request,
-    ) -> PortFuture<'a, harw_protocol::app_adapter::Reply>;
+    ) -> Result<harw_protocol::app_adapter::Reply, HostError>;
 }
 
 #[cfg(test)]

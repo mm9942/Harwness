@@ -5,7 +5,7 @@ use harw_job_runtime::{
     Budget, Job, JobClaim, JobKind, JobOutcome, JobScope, JobState, RetryPolicy, StoredJob, WorkId,
 };
 use harw_job_store::{FsJobRecordStore, StoreError};
-use harw_session_host::{HostConnection, HostError, membership::VerifiedUserMembership};
+use harw_session_host::{HostError, membership::VerifiedUserMembership};
 use jiff::{SignedDuration, Timestamp};
 use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
@@ -196,21 +196,17 @@ pub(super) struct Server<I> {
 }
 
 impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {
-    fn request<'a>(
-        &'a self,
-        connection: &'a HostConnection,
-        member: &'a VerifiedUserMembership,
+    fn request(
+        &self,
+        member: &VerifiedUserMembership,
         request: Request,
-    ) -> harw_protocol::PortFuture<'a, Reply> {
-        Box::pin(async move {
-            let response = self.index.with_current(member, &request, |approved| {
-                if member != &approved.member || !connection.identity_is_current() {
-                    return Err(HostError::Revoked);
-                }
-                let response = approved.handle(&self.store, &request)?;
-                approved.check(Timestamp::now())?;
-                Ok(response)
-            })?;
+    ) -> Result<Reply, HostError> {
+        self.index.with_current(member, &request, |approved| {
+            if member != &approved.member {
+                return Err(HostError::Revoked);
+            }
+            let response = approved.handle(&self.store, &request)?;
+            approved.check(Timestamp::now())?;
             Ok(response)
         })
     }
