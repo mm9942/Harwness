@@ -356,8 +356,8 @@ private fun RoomModelChoice(uiaId: String, enabled: Boolean, onChanged: () -> Un
         problem?.let { StatusMessage(stringResource(it), error = true) }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (shown != null) {
-            (state as? LocalUiaModelState.NeedsChoice)?.pending?.let { pending ->
-                StoredRoomApproval(uiaId, pending, usable, modelRevision) { save(it.selection, it.destination, it) }
+            if (state is LocalUiaModelState.NeedsChoice && state.pending != null) {
+                StoredRoomApproval(uiaId, state.pending, usable, modelRevision) { save(it.selection, it.destination, it) }
             }
             TextButton(enabled = usable, onClick = { save(null, null) }) {
                 Text(stringResource(R.string.local_uia_room_use_active_model))
