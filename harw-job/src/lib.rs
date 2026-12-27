@@ -94,7 +94,9 @@ pub use harw_job_runtime::host::{
 };
 #[cfg(target_os = "linux")]
 pub use harw_job_runtime::host::{BackendSelection, select_backend};
-pub use harw_job_runtime::{NamespaceRegistry, NamespaceRegistryError};
+pub use harw_job_runtime::{
+    DomainError, DomainHandle, NamespaceRegistry, NamespaceRegistryError, RuntimeDomain,
+};
 pub use harw_job_store::FsJobRecordStore;
 pub use harw_types::WorkId;
 

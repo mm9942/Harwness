@@ -56,12 +56,14 @@ pub use harw_job_core::JobRuntimeError as JobError;
 
 pub mod coordinator;
 pub mod detached;
+pub mod domains;
 pub mod host;
 pub mod lanes;
 pub mod namespaces;
 pub mod offer;
 pub mod permits;
 
+pub use domains::{DomainError, DomainHandle, RuntimeDomain};
 pub use host::{
     BackendKind, BackendPreferences, BackendRequest, ExecutableSource, HostFacts, HostLandlock,
     HostReport, TRAMPOLINE_NAME, UnknownBackend, predicted_dimensions,
