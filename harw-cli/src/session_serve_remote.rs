@@ -2200,6 +2200,12 @@ async fn start_remote_composed(
                 .map_err(|error| format!("remote membership composition: {error}"))?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
             if !config.private_remote_writer {
+                if app_adapter::mount(
+                    config, &host, resolver.clone(), Arc::clone(&pins),
+                    &authenticated_local_node, server.local_public_key(),
+                ).is_err() {
+                    tracing::warn!("Paired application jobs unavailable");
+                }
                 let worker = device_join::GatewayEffects::live(
                     config,
                     Arc::clone(&pins),

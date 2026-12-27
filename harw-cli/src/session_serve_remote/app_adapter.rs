@@ -9,6 +9,9 @@ use harw_session_host::{HostConnection, HostError, membership::VerifiedUserMembe
 use jiff::{SignedDuration, Timestamp};
 use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
+mod mount;
+pub(super) use mount::mount;
+
 const KIND: &str = "app-adapter.private-translate.v1";
 
 /// Produced only by the server's owner-approved Workbench index. The binding
@@ -143,6 +146,11 @@ impl ApprovedJob {
             self.submit(store)?;
         }
         let row = self.load(store)?;
+        if matches!(request, Request::Submit { .. })
+            && (row.cancellation.is_some() || row.job.state == JobState::Cancelled)
+        {
+            return Err(HostError::Revoked);
+        }
         if !matches!(request, Request::Result { .. }) {
             let state = match row.job.state {
                 JobState::Pending => Status::Pending,
@@ -174,7 +182,7 @@ impl ApprovedJob {
 /// Installed only by a paired listener with an authoritative index.
 pub(super) struct Server<I> {
     pub(super) index: I,
-    pub(super) store: FsJobRecordStore,
+    pub(super) store: std::sync::Arc<FsJobRecordStore>,
 }
 
 impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {

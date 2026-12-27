@@ -7970,6 +7970,12 @@ impl SessionPort for HostConnection {
         request: harw_protocol::app_adapter::Request,
     ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
         Box::pin(async move {
+            self.require_transport_admission()?;
+            if self.transport_admission.is_none()
+                || self.identity.principal.tier() != harw_types::PermissionTier::Owner
+            {
+                return Err(PortError::Revoked);
+            }
             let service = self.host.app_jobs.get().ok_or(HostError::Revoked)?;
             let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
             let reply = service.request(self, &member, request).await?;
@@ -8831,6 +8837,17 @@ impl SessionHost {
             })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
+}
+
+/// Independently authorized application jobs. Implementations must validate
+/// the live application grant at the effect, not just the device membership.
+pub trait AppJobService: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        connection: &'a HostConnection,
+        member: &'a crate::membership::VerifiedUserMembership,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'a, harw_protocol::app_adapter::Reply>;
 }
 
 #[cfg(test)]
@@ -11296,15 +11313,4 @@ mod share_tests {
         }
         Ok(())
     }
-}
-
-/// Independently authorized application jobs. Implementations must validate
-/// the live application grant at the effect, not just the device membership.
-pub trait AppJobService: Send + Sync {
-    fn request<'a>(
-        &'a self,
-        connection: &'a HostConnection,
-        member: &'a crate::membership::VerifiedUserMembership,
-        request: harw_protocol::app_adapter::Request,
-    ) -> PortFuture<'a, harw_protocol::app_adapter::Reply>;
 }

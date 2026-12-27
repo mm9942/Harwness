@@ -83,7 +83,7 @@ impl Stage<'_> {
     /// independent journal head with its receipt in this same transaction.
     pub fn confirm(
         &self,
-        tx: Transaction<'_>,
+        mut tx: Transaction<'_>,
         vault: &Vault<'_>,
         now: u64,
         review: Review,
@@ -91,6 +91,7 @@ impl Stage<'_> {
         original: &str,
         publish: impl FnOnce(&Transaction<'_>, &Admission, Head, Head) -> Result<()>,
     ) -> Result<Head> {
+        tx.set_drop_behavior(rusqlite::DropBehavior::Rollback);
         self.check(now)?;
         if self.scope != vault.scope || decision.expires_at > self.grant.expires_at {
             return Err(Error::Denied);
