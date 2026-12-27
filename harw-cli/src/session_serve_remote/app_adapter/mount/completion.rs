@@ -19,7 +19,8 @@ impl Issuer {
     /// The owner constructs its transaction with admitted.claim() before
     /// entering. open reads the exact settled output and returns a short
     /// owner revision fence. Neither operation can grant a new invocation.
-    /// The fence must not re-enter the host, membership, grant or job storage.
+    /// The fence and final owner clock read must be nonblocking and must
+    /// not re-enter the host, membership, grant or job storage.
     pub(in crate::session_serve_remote) fn run_managed<A, F>(
         &self,
         member: &VerifiedUserMembership,
@@ -81,7 +82,7 @@ impl Issuer {
         let published = row.deliver(
             *committed, stage, claim, binding, recipient, |output, domain, checkpoint| {
                 self.publish_settled(member, stage, admitted, output, key, owner.now(), || {
-                    current(domain, checkpoint)
+                    current(domain, checkpoint).then(|| owner.now())
                 }).map_err(|_| ExecutionError::Unknown)
             },
         );

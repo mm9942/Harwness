@@ -135,12 +135,24 @@ pub(in crate::session_serve_remote) fn mount(
     // The ordinary profile worker never opens an app record by work ID.
     let profile_dir = harw_home::profile_dir(&index.home, &index.profile)
         .map_err(|_| HostError::Revoked)?;
-    harw_job_runtime::lanes::profile::ProfileAdmission::reconcile_paired(
-        &profile_dir.join("jobs"), store.records(),
-    ).map_err(|_| unavailable())?;
-    let issuer = Issuer(index.clone(), host.clone());
-    host.install_app_jobs(Arc::new(Server { index, store }))?;
-    Ok(Some(issuer))
+    // Reconciliation can expire a stale claim and change the profile
+    // charge. It skips busy lane locks, unlike a new lane reservation.
+    mounted_epoch(host, index.epoch, || {
+        let current = open_private(&index.remote.join(DIRECTORY))
+            .and_then(|dir| dir.metadata()).map_err(|_| HostError::Revoked)?;
+        if !index.pins.current()
+            || remote_state_dir(&index.home).ok().as_ref() != Some(&index.remote)
+            || (current.dev(), current.ino()) != index.root
+        {
+            return Err(HostError::Revoked);
+        }
+        harw_job_runtime::lanes::profile::ProfileAdmission::reconcile_paired(
+            &profile_dir.join("jobs"), store.records(),
+        ).map_err(|_| unavailable())?;
+        let issuer = Issuer(index.clone(), host.clone());
+        host.install_app_jobs(Arc::new(Server { index, store }))?;
+        Ok(Some(issuer))
+    })
 }
 
 impl Index {
@@ -540,7 +552,7 @@ impl Issuer {
         output: harw_app_adapter_worker::delivery::Delivery<'_>,
         key: &dyn harw_secrets::DekWrapper,
         now: u64,
-        owner_current: impl FnOnce() -> bool,
+        owner_current: impl FnOnce() -> Option<u64>,
     ) -> Result<(), HostError> {
         if !admitted.matches(output.binding, output.claim) {
             return Err(HostError::Revoked);
@@ -565,10 +577,11 @@ impl Issuer {
         self.local_job(Origin::Settlement(member), &request, |job| {
             check(job)?;
             sealed.commit(&self.0.records, || {
-                if Timestamp::now() >= job.expires || !owner_current() {
+                let observed = owner_current().ok_or(harw_app_adapter_worker::MemoryError::Denied)?;
+                if Timestamp::now() >= job.expires {
                     return Err(harw_app_adapter_worker::MemoryError::Denied);
                 }
-                Ok(())
+                Ok(observed)
             }).map_err(|_| unavailable())
         })
     }
