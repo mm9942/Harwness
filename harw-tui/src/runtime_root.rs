@@ -894,8 +894,7 @@ pub fn run_tui_with_sources(
             )));
         }
     };
-    let history = session.history().clone();
-    install_loaded_history(&mut session, &mut app, history);
+    install_loaded_history(&session, &mut app);
     app.seed_session_usage(session.id().as_str(), session.total_usage());
     app.set_active_mode(session.mode());
     app.set_historic_agent_events(historic_agents);
@@ -1585,8 +1584,7 @@ async fn resume_session(
             return Err(format!("durable orchestration load failed: {error}"));
         }
     };
-    let history = runtime.session.history().clone();
-    install_loaded_history(&mut runtime.session, &mut runtime.app, history);
+    install_loaded_history(&runtime.session, &mut runtime.app);
     runtime
         .app
         .seed_session_usage(runtime.session.id().as_str(), runtime.session.total_usage());
@@ -1910,6 +1908,57 @@ pub(crate) mod tests {
             assembly,
             _fixture: fixture,
         })
+    }
+
+    /// Same assembly, root and turn entry points as local TUI. Excludes CLI,
+    /// terminal I/O and network. Emit only fixture indices and monotonic spans.
+    #[tokio::test]
+    #[ignore = "explicit synthetic timing run"]
+    async fn local_echo_samples() -> TestResult {
+        use std::time::Instant;
+
+        for sample in 0..20 {
+            let fixture = fixture()?;
+            let start = Instant::now();
+            let (assembly, wiring) = tui_assembly(&fixture, None)?;
+            let assembled = Instant::now();
+            let mut root =
+                build_root_runtime(&assembly, wiring, None, false).map_err(ctx("echo root"))?;
+            let store = assembly.state_store().as_ref();
+            root.session
+                .hydrate_from_store(store)
+                .await
+                .map_err(ctx("hydrate"))?;
+            let events = store
+                .load_agent_orchestration(root.session.id())
+                .await
+                .map_err(ctx("orchestration"))?;
+            install_loaded_history(&root.session, &mut root.app);
+            root.app.set_historic_agent_events(events);
+            let ready = Instant::now();
+            let mut turns = [0; 2];
+            for time in &mut turns {
+                let sent = Instant::now();
+                let outcome = harw_core::run_turn(
+                    &mut root.session,
+                    assembly.model().as_ref(),
+                    store,
+                    harw_core::TurnInput::user("fixture"),
+                )
+                .await
+                .map_err(ctx("echo turn"))?;
+                *time = sent.elapsed().as_micros();
+                assert!(matches!(outcome, harw_core::TurnOutcome::Completed));
+            }
+            assembly.close_session(assembly.root_session_id());
+            let [first, second] = turns;
+            eprintln!(
+                "sample={sample} assembly_us={} root_and_hydrate_us={} first_echo_us={first} second_echo_us={second}",
+                assembled.duration_since(start).as_micros(),
+                ready.duration_since(assembled).as_micros(),
+            );
+        }
+        Ok(())
     }
 
     #[test]
