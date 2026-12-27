@@ -5,7 +5,7 @@ use harw_job_runtime::{
     Budget, Job, JobClaim, JobKind, JobOutcome, JobScope, JobState, RetryPolicy, StoredJob, WorkId,
 };
 use harw_job_store::{FsJobRecordStore, StoreError};
-use harw_session_host::{HostError, membership::VerifiedUserMembership};
+use harw_session_host::{HostError, host::AppJobVisit, membership::VerifiedUserMembership};
 use jiff::{SignedDuration, Timestamp};
 use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
@@ -30,13 +30,22 @@ pub(super) struct ApprovedJob {
     pub(super) recipient: [u8; 32],
 }
 
+/// Only a live, locally reviewed visit can start work or receive a reply.
+/// Accounting for an already invoked job must survive loss of the transport.
+#[derive(Clone, Copy)]
+pub(super) enum Origin<'a> {
+    Remote(&'a AppJobVisit),
+    Dispatch(&'a VerifiedUserMembership),
+    Settlement(&'a VerifiedUserMembership),
+}
+
 /// The trusted mount must verify the paired app and the requested right
 /// independently of membership. Hold its live grant through this short effect.
 /// Never run a model or wait for a worker while holding that guard.
 pub(super) trait GrantIndex {
     fn with_current<T>(
         &self,
-        member: &VerifiedUserMembership,
+        origin: Origin<'_>,
         request: &Request,
         effect: impl FnOnce(&ApprovedJob) -> Result<T, HostError>,
     ) -> Result<T, HostError>;
@@ -277,11 +286,11 @@ pub(super) struct Server<I> {
 impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Server<I> {
     fn request(
         &self,
-        member: &VerifiedUserMembership,
+        visit: &AppJobVisit,
         request: Request,
     ) -> Result<Reply, HostError> {
-        self.index.with_current(member, &request, |approved| {
-            if member != &approved.member {
+        self.index.with_current(Origin::Remote(visit), &request, |approved| {
+            if visit.member() != &approved.member || !visit.current() {
                 return Err(HostError::Revoked);
             }
             let response = approved.handle(&self.store, &request)?;

@@ -53,8 +53,20 @@ struct Permit {
     resolve: bool,
 }
 
+// Short-lived server memory only. The durable permit alone cannot attach a
+// new port, and the weak visit cannot prolong the lifetime of the old port.
+#[derive(Clone)]
+struct Attachment {
+    visit: AppJobVisit,
+    expires: Timestamp,
+    original: bool,
+}
+
+type Visits = std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Attachment>>;
+
 #[derive(Clone)]
 struct Index {
+    visits: Arc<Visits>,
     home: PathBuf,
     remote: PathBuf,
     profile: String,
@@ -103,6 +115,7 @@ pub(in crate::session_serve_remote) fn mount(
         records.root_dir().try_clone().map_err(|_| unavailable())?,
     ).map_err(|_| unavailable())?);
     let index = Index {
+        visits: Arc::new(Visits::default()),
         home: config.home.clone(), remote,
         profile: harw_home::active_profile_name(&config.home),
         gateway: gateway.clone(),
@@ -111,7 +124,7 @@ pub(in crate::session_serve_remote) fn mount(
         epoch: host.epoch(), pins, members, root: (meta.dev(), meta.ino()),
         records: Arc::clone(&store),
     };
-    let issuer = Issuer(index.clone());
+    let issuer = Issuer(index.clone(), host.clone());
     host.install_app_jobs(Arc::new(Server { index, store }))?;
     Ok(Some(issuer))
 }
@@ -210,21 +223,74 @@ pub(super) fn read_grant(
     Ok((hold, read()?))
 }
 
+impl Index {
+    // Serialize replacements under the same exclusive grant lock as issuance.
+    // No transport callback or disk operation runs under the visits mutex.
+    fn attach(
+        &self, job: &ApprovedJob, visit: &AppJobVisit, first: bool,
+    ) -> Result<(), PortError> {
+        let previous = self.visits.lock().map_err(|_| PortError::Revoked)?
+            .get(&job.binding).cloned();
+        let original = match previous {
+            Some(old) if old.visit.same_connection(visit) => old.original,
+            Some(old) if old.visit.current() => return Err(PortError::Revoked),
+            _ => first,
+        };
+        let now = Timestamp::now();
+        if job.expires <= now || !visit.current() || visit.member() != &job.member {
+            return Err(PortError::Revoked);
+        }
+        let mut visits = self.visits.lock().map_err(|_| PortError::Revoked)?;
+        visits.retain(|_, row| row.expires > now);
+        if visits.len() >= 1024 && !visits.contains_key(&job.binding) {
+            return Err(PortError::Revoked);
+        }
+        visits.insert(job.binding, Attachment {
+            visit: visit.clone(), expires: job.expires, original,
+        });
+        Ok(())
+    }
+
+    fn check_origin(
+        &self, origin: Origin<'_>, job: &ApprovedJob, request: &Request,
+    ) -> Result<(), PortError> {
+        // The caller still checks the durable owner permit, claim, stage
+        // and receipt on settlement. No reply is sent on that path.
+        if matches!(origin, Origin::Settlement(_)) { return Ok(()); }
+        let attached = self.visits.lock().map_err(|_| PortError::Revoked)?
+            .get(&job.binding).cloned().ok_or(PortError::Revoked)?;
+        if attached.expires != job.expires || attached.expires <= Timestamp::now()
+            || attached.visit.member() != &job.member || !attached.visit.current()
+            || matches!(origin, Origin::Remote(v) if !attached.visit.same_connection(v))
+            || matches!(request, Request::Submit { .. }) && !attached.original
+        {
+            return Err(PortError::Revoked);
+        }
+        Ok(())
+    }
+}
+
 impl GrantIndex for Index {
     fn with_current<T>(
         &self,
-        member: &VerifiedUserMembership,
+        origin: Origin<'_>,
         request: &Request,
         effect: impl FnOnce(&ApprovedJob) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        let member = match origin {
+            Origin::Remote(visit) => visit.member(),
+            Origin::Dispatch(member) | Origin::Settlement(member) => member,
+        };
         let mut effect = Some(effect);
         let mut reply = None;
         self.members.with_endpoint_members(std::slice::from_ref(member), &mut || {
             let (_hold, bytes) = read_grant(&self.records, request.job())?;
             let (permit, job) = self.resolve(member, request, &bytes).map_err(|_| PortError::Revoked)?;
             self.live(member, &permit).map_err(|_| PortError::Revoked)?;
+            self.check_origin(origin, &job, request)?;
             reply = Some(effect.take().ok_or(PortError::Revoked)?(&job));
             self.live(member, &permit).map_err(|_| PortError::Revoked)?;
+            self.check_origin(origin, &job, request)?;
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
         reply.ok_or(HostError::Revoked)?
@@ -232,13 +298,14 @@ impl GrantIndex for Index {
 }
 
 /// Held only by the local Workbench approval executor, never by a client.
-pub(in crate::session_serve_remote) struct Issuer(Index);
+pub(in crate::session_serve_remote) struct Issuer(Index, SessionHost);
 
 /// Construct inside the reviewed effect with its budget reservation held.
 /// The approval digest covers app identity/lineage, route, input, memory
 /// choice, recipient, operation set and the scoped allocation.
 struct ReviewedInstallation<'a> {
     // Exact assignment supplied by the guarded local owner effect.
+    pub visit: &'a AppJobVisit,
     pub stage: &'a Stage<'a>,
     pub job: WorkId,
     pub session: SessionId,
@@ -272,7 +339,8 @@ impl Issuer {
     ) -> Result<IssuedRegistration, HostError> {
         let index = &self.0;
         let now = Timestamp::now();
-        if reviewed.installation_key == [0; 32]
+        if !reviewed.visit.belongs_to(&self.1) || reviewed.visit.member() != member
+            || !reviewed.visit.current() || reviewed.installation_key == [0; 32]
             || reviewed.installation_key != member.key_fingerprint
             || reviewed.signer != reviewed.stage.admission.principal.signing_lineage
             || reviewed.resolve != (reviewed.single_literal_slot.is_some() || reviewed.stage.page.is_some())
@@ -324,9 +392,15 @@ impl Issuer {
             }
             let (_, job) = index.resolve(member, &request, &bytes).map_err(|_| PortError::Revoked)?;
             index.live(member, &permit).map_err(|_| PortError::Revoked)?;
-            if previous.is_none() {
-                records.write_control(&name, &bytes).map_err(|_| PortError::Revoked)?;
+            if !reviewed.visit.current() { return Err(PortError::Revoked); }
+            // Reserve bounded capacity first. Readers cannot use the attachment
+            // until they can read the complete permit under this grant lock.
+            index.attach(&job, reviewed.visit, previous.is_none())?;
+            if previous.is_none() && records.write_control(&name, &bytes).is_err() {
+                index.visits.lock().map_err(|_| PortError::Revoked)?.remove(&job.binding);
+                return Err(PortError::Revoked);
             }
+            if !reviewed.visit.current() { return Err(PortError::Revoked); }
             registration = Some((job.binding, previous.is_none()));
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
@@ -393,15 +467,22 @@ impl Issuer {
         let claim = admitted.begin(binding)?;
         let request = Request::Submit { job: claim.job.id.clone() };
         let commitment = stage.review_commitment().map_err(|_| ExecutionError::Denied)?;
-        let live = || self.0.with_current(member, &request, |job| {
-            if job.binding != binding || job.reviewed_stage != commitment
-                || stage.admission.ceiling.tokens != job.tokens
-            {
-                return Err(HostError::Revoked);
-            }
-            job.check_claim(&self.0.records, claim)
-        }).map_err(|_| ExecutionError::Revoked);
-        live()?;
+        use harw_app_adapter_worker::execution::Boundary;
+        let live = |boundary| {
+            let origin = match boundary {
+                Boundary::Dispatch => Origin::Dispatch(member),
+                Boundary::Settlement => Origin::Settlement(member),
+            };
+            self.0.with_current(origin, &request, |job| {
+                if job.binding != binding || job.reviewed_stage != commitment
+                    || stage.admission.ceiling.tokens != job.tokens
+                {
+                    return Err(HostError::Revoked);
+                }
+                job.check_claim(&self.0.records, claim)
+            }).map_err(|_| ExecutionError::Revoked)
+        };
+        live(Boundary::Dispatch)?;
         stage.execute_claim(claim, owner, caller, grant, live)
     }
 }
@@ -423,7 +504,7 @@ impl Issuer {
             return Err(HostError::Revoked);
         }
         let request = Request::Result { job: output.claim.job.id.clone() };
-        self.0.with_current(member, &request, |job| {
+        self.0.with_current(Origin::Settlement(member), &request, |job| {
             if job.binding != output.binding || job.recipient != output.recipient
                 || stage.admission.ceiling.tokens != job.tokens
                 || stage.review_commitment().map_err(|_| HostError::Revoked)? != job.reviewed_stage
@@ -456,7 +537,7 @@ impl Issuer {
         >>,
     ) -> Result<Option<worker::ManagedClaim>, HostError> {
         let request = Request::Submit { job: job.clone() };
-        let before = self.0.with_current(member, &request, |approved| {
+        let before = self.0.with_current(Origin::Dispatch(member), &request, |approved| {
             worker::ready(&self.0.records, approved, binding, revision)
         })?;
         let Some(seat) = reserve(&before, runner.as_str()).map_err(|_| unavailable())? else {

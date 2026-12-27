@@ -1039,6 +1039,7 @@ impl SessionHost {
             host: Arc::clone(&self.inner),
             identity,
             ordinary_presence,
+            app_visit: Arc::new(AtomicBool::new(false)),
             transport_admission: None,
             hello_observer: None,
             client_domain: None,
@@ -2965,6 +2966,8 @@ pub struct HostConnection {
     host: Arc<HostInner>,
     ordinary_presence: bool,
     identity: ClientIdentity,
+    // Retirement is shared by every visit captured on this transport.
+    app_visit: Arc<AtomicBool>,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     hello_observer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     client_domain: Option<Arc<client_domains::Visit>>,
@@ -3060,6 +3063,7 @@ struct FilesSession {
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        self.app_visit.store(true, Ordering::Release);
         if !self.ordinary_presence {
             return;
         }
@@ -3139,6 +3143,8 @@ impl HostConnection {
     /// Existing accepted work continues under its domain owner's authority.
     #[doc(hidden)]
     pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
         self.transport_admission = Some(current);
     }
 
@@ -3212,6 +3218,33 @@ impl HostConnection {
             return Err(HostError::Revoked);
         }
         Ok(member)
+    }
+
+    /// Capture this negotiated remote owner connection for local review.
+    /// No application right is issued by this lookup.
+    ///
+    /// # Errors
+    /// Reject non-owner, unregistered, retired or unbound transports.
+    pub async fn app_job_visit(&self) -> Result<AppJobVisit, HostError> {
+        let admitted = self.transport_admission.as_ref().ok_or(HostError::Revoked)?;
+        if !self.ordinary_presence || self.identity.agent.is_some()
+            || self.identity.principal.kind() != harw_types::PrincipalKind::Human
+            || self.identity.principal.tier() != harw_types::PermissionTier::Owner
+        {
+            return Err(HostError::Revoked);
+        }
+        let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
+        let visit = AppJobVisit {
+            identity: self.identity.clone(),
+            member,
+            host: Arc::downgrade(&self.host),
+            connection: Arc::downgrade(&self.app_visit),
+            admitted: Arc::downgrade(admitted),
+        };
+        if !visit.current() {
+            return Err(HostError::Revoked);
+        }
+        Ok(visit)
     }
 
     fn cloud_assistant_owner(
@@ -7970,30 +8003,23 @@ impl SessionPort for HostConnection {
         request: harw_protocol::app_adapter::Request,
     ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
         Box::pin(async move {
-            self.require_transport_admission()?;
-            if self.transport_admission.is_none()
-                || self.identity.principal.tier() != harw_types::PermissionTier::Owner
-            {
-                return Err(PortError::Revoked);
-            }
             let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
-            let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
+            let visit = self.app_job_visit().await?;
             let host = SessionHost { inner: Arc::clone(&self.host) };
-            let identity = self.identity.clone();
-            let admitted = self.transport_admission.clone().ok_or(HostError::Revoked)?;
-            let bound = member.clone();
+            let bound = visit.clone();
             let reply = tokio::task::spawn_blocking(move || {
                 let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
-                if !admitted() {
-                    return Err(HostError::Revoked);
-                }
                 host.with_live_owner_epoch(epoch, || {
-                    host.with_current_human(&identity, || service.request(&bound, request))
-                        .ok_or(HostError::Revoked)?
+                    host.with_current_human(&bound.identity, || {
+                        if !bound.current() {
+                            return Err(HostError::Revoked);
+                        }
+                        service.request(&bound, request)
+                    }).ok_or(HostError::Revoked)?
                 }).ok_or(HostError::Revoked)?
             }).await.map_err(|_| HostError::Revoked)??;
-            if !self.identity_is_current()
-                || self.authenticated_membership().await?.as_ref() != Some(&member)
+            if self.authenticated_membership().await?.as_ref() != Some(visit.member())
+                || !visit.current()
             {
                 return Err(PortError::Revoked);
             }
@@ -8852,6 +8878,52 @@ impl SessionHost {
     }
 }
 
+/// Local evidence only. Neither a bearer grant nor proof of a companion's
+/// caller. A retained visit cannot keep the transport or host alive.
+#[derive(Clone)]
+pub struct AppJobVisit {
+    identity: ClientIdentity,
+    member: crate::membership::VerifiedUserMembership,
+    host: Weak<HostInner>,
+    connection: Weak<AtomicBool>,
+    admitted: Weak<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl AppJobVisit {
+    /// Membership captured on this connection. Recheck the registry at use.
+    #[must_use]
+    pub fn member(&self) -> &crate::membership::VerifiedUserMembership {
+        &self.member
+    }
+
+    /// Compare host instances, independent of their numeric epoch.
+    #[must_use]
+    pub fn belongs_to(&self, host: &SessionHost) -> bool {
+        self.host.ptr_eq(&Arc::downgrade(&host.inner))
+    }
+
+    /// Identity comparison only. Also require current admission at the effect.
+    #[must_use]
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection) && self.member == other.member
+    }
+
+    /// Checks port lifetime and bound listener admission. Observing retirement
+    /// invalidates all visits on this binding, even if a listener later resumes.
+    #[must_use]
+    pub fn current(&self) -> bool {
+        let Some(retired) = self.connection.upgrade() else { return false; };
+        if retired.load(Ordering::Acquire) { return false; }
+        if !self.host.upgrade().is_some_and(|host| {
+            !host.is_draining() && !host.is_revoked(&self.identity)
+        }) || !self.admitted.upgrade().is_some_and(|current| current()) {
+            retired.store(true, Ordering::Release);
+            return false;
+        }
+        !retired.load(Ordering::Acquire)
+    }
+}
+
 /// Independently authorized application jobs. Implementations must validate
 /// the live application grant at the effect, not just the device membership.
 pub trait AppJobService: Send + Sync {
@@ -8861,7 +8933,7 @@ pub trait AppJobService: Send + Sync {
     /// Reject missing, stale or mismatched app grants before any effect.
     fn request(
         &self,
-        member: &crate::membership::VerifiedUserMembership,
+        visit: &AppJobVisit,
         request: harw_protocol::app_adapter::Request,
     ) -> Result<harw_protocol::app_adapter::Reply, HostError>;
 }

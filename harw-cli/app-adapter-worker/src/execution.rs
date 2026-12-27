@@ -5,6 +5,14 @@ use harw_app_adapter_host::{Admission, Authority, Bridge, Cost, Outcome, Princip
 use harw_job_core::JobClaim;
 use jiff::Timestamp;
 
+/// The caller must check owner, lease and grant on both paths. Only the
+/// settlement of an already invoked operation may outlive a visit.
+#[derive(Clone, Copy)]
+pub enum Boundary {
+    Dispatch,
+    Settlement,
+}
+
 /// The underlying owner retains atomic reservation, provider custody and
 /// settlement. The extra guard pins every boundary to the same reviewed stage.
 struct Pinned<'a, 's, A, F> {
@@ -14,21 +22,21 @@ struct Pinned<'a, 's, A, F> {
     live: F,
 }
 
-impl<A: Authority, F: FnMut() -> Result<Timestamp, Error>> Pinned<'_, '_, A, F> {
-    fn check(&mut self, admission: &Admission) -> Result<(), Error> {
+impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Pinned<'_, '_, A, F> {
+    fn check(&mut self, admission: &Admission, boundary: Boundary) -> Result<(), Error> {
         if admission != self.stage.admission || self.claim.token.epoch != self.stage.claim_epoch
             || !self.claim.lease.matches_token(&self.claim.token)
         {
             return Err(Error::Revoked);
         }
         self.stage.check_translation(self.owner.now()).map_err(|_| Error::Denied)?;
-        let until = (self.live)()?;
+        let until = (self.live)(boundary)?;
         if Timestamp::now() >= until { return Err(Error::Revoked); }
         Ok(())
     }
 }
 
-impl<A: Authority, F: FnMut() -> Result<Timestamp, Error>> Authority for Pinned<'_, '_, A, F> {
+impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Authority for Pinned<'_, '_, A, F> {
     type Caller = A::Caller;
     type Grant = A::Grant;
 
@@ -44,22 +52,22 @@ impl<A: Authority, F: FnMut() -> Result<Timestamp, Error>> Authority for Pinned<
 
     fn authorize(&mut self, caller: &A::Caller, grant: &A::Grant) -> Result<Admission, Error> {
         let admission = self.owner.authorize(caller, grant)?;
-        self.check(&admission)?;
+        self.check(&admission, Boundary::Dispatch)?;
         Ok(admission)
     }
 
     fn reserve(&mut self, a: &Admission) -> Result<(), Error> {
-        self.check(a)?;
+        self.check(a, Boundary::Dispatch)?;
         self.owner.reserve(a)
     }
 
     fn invoke_once(&mut self, a: &Admission) -> Result<VerifiedOutput, Error> {
-        self.check(a)?;
+        self.check(a, Boundary::Dispatch)?;
         self.owner.invoke_once(a)
     }
 
     fn settle(&mut self, a: &Admission, r: &PieceReceipt, v: &VerifiedOutput) -> Result<(), Error> {
-        self.check(a)?;
+        self.check(a, Boundary::Settlement)?;
         self.owner.settle(a, r, v)
     }
 }
@@ -70,7 +78,7 @@ impl Stage<'_> {
     /// AckUnknown requires owner journal reconciliation, never another call.
     pub fn execute_claim<A: Authority>(
         &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
-        live: impl FnMut() -> Result<Timestamp, Error>,
+        live: impl FnMut(Boundary) -> Result<Timestamp, Error>,
     ) -> Result<Outcome, Error> {
         let pinned = Pinned { owner, stage: self, claim, live };
         Bridge::attach(pinned, caller)?.translate(caller, grant)

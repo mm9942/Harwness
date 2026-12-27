@@ -63,7 +63,7 @@ pub(super) fn activate(
     let mut pending = None;
     // Keep the token outside the callback. The membership guard can still
     // reject the operation after a successful activation but before handoff.
-    let checked = index.with_current(member, &request, |approved| {
+    let checked = index.with_current(Origin::Dispatch(member), &request, |approved| {
         if approved.binding != binding {
             return Err(HostError::Revoked);
         }
