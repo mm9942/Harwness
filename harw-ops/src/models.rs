@@ -15,7 +15,7 @@
 //! | `/models worker` | Wahl je UIA-Worker-Rolle („wie UIA“ oder Provider/Modell), Runde 5 Teil G |
 //! | `/models worker <rolle\|all> <uia\|ziel>` | Setzt die Wahl einer bzw. aller UIA-Worker-Rollen |
 //! | `/models add <provider>/<id>` | Nimmt das Modell über [`crate::model_admin`] auf (Modelldatei, Zulassungsliste) |
-//! | `/models remove <provider>/<id>` | Entfernt es; ein benutztes Modell bleibt, und jede Verwendung wird genannt |
+//! | `/models remove <provider>/<id>` | Zeigt die Vorschau wie `manage remove`, mit jeder Verwendung und dem Befehl zum Anwenden |
 //! | `/models manage` | Übersicht der Modellverwaltung ([`crate::model_admin::view`]) |
 //! | `/models manage <änderung> …` | Vorschau; angewendet erst mit `--confirm <prüfsumme>` am Ende |
 //! | `/models scan [provider]` | Delegiert an den URL-Guard; bis dahin `NotAvailable` |
@@ -54,9 +54,9 @@
 //! # Datenvertrag (`OpOutput::data`)
 //! `show` → `{"roles":[{"role","label","provider","model","source","effort"}],"live":{"provider","model"}}`;
 //! `set`/`reset` → `{"action","role","provider","model","persisted","note"}`;
-//! `add`/`remove` → die Felder von [`crate::model_admin::apply`] plus
-//! `{"action","provider","model","persisted","note"}` (`remove` auch
-//! `model_file_removed`); `manage` → [`crate::model_admin::ModelsView::to_json`]
+//! `add` → die Felder von [`crate::model_admin::apply`] plus
+//! `{"action","provider","model","persisted","note"}`; `remove` → die Vorschau
+//! von `manage`; `manage` → [`crate::model_admin::ModelsView::to_json`]
 //! plus `action`, die Vorschau `{"action","change","status","plan"}` oder die
 //! Felder von `apply` plus `action` und `change`.
 //!
@@ -953,11 +953,12 @@ async fn models(ctx: &OpContext, args: ModelsArgs) -> Result<OpOutput, OpError> 
         }
         "add" => {
             let config = crate::provider::resolved_config(ctx)?;
-            handle_list_change(ctx, &config, "add", args.role.as_deref())
+            handle_add(ctx, &config, args.role.as_deref())
         }
         "remove" => {
             let config = crate::provider::resolved_config(ctx)?;
-            handle_list_change(ctx, &config, "remove", args.role.as_deref())
+            let target = args.role.as_deref().unwrap_or_default();
+            handle_manage(ctx, &config, Some(&format!("remove {target}")))
         }
         "manage" => {
             let config = crate::provider::resolved_config(ctx)?;
@@ -1903,37 +1904,24 @@ fn list_change(
     Ok((target, change))
 }
 
-/// Führt `add|remove <provider>/<modell>` aus: planen und sofort anwenden.
-fn handle_list_change(
+/// Führt `add <provider>/<modell>` aus: planen und sofort anwenden.
+fn handle_add(
     ctx: &OpContext,
     config: &ResolvedConfig,
-    action: &str,
     raw: Option<&str>,
 ) -> Result<OpOutput, OpError> {
-    let (target, change) = list_change(config, action, raw)?;
+    let (target, change) = list_change(config, "add", raw)?;
     let plan = model_admin::plan(ctx, &change)?;
     let applied = model_admin::apply(ctx, &plan)?;
-    let done = if action == "add" {
-        "hinzugefügt"
-    } else {
-        "entfernt"
-    };
     let mut data = applied.data.unwrap_or_else(|| json!({}));
-    data["action"] = json!(action);
+    data["action"] = json!("add");
     data["provider"] = json!(target.provider);
     data["model"] = json!(target.id);
     data["persisted"] = json!(true);
     data["note"] = json!(EFFECTIVE_NEXT_SESSION);
-    if action == "remove" {
-        data["model_file_removed"] = json!(
-            plan.steps
-                .iter()
-                .any(|step| step.action == model_admin::StepAction::Delete)
-        );
-    }
     Ok(OpOutput {
         text: format!(
-            "{}/{} {done}. {EFFECTIVE_NEXT_SESSION}\n{}",
+            "{}/{} hinzugefügt. {EFFECTIVE_NEXT_SESSION}\n{}",
             target.provider, target.id, applied.text
         ),
         data: Some(data),
@@ -4147,6 +4135,17 @@ mod remote_tests {
             .ok_or(TestError::Missing("plan.digest"))
     }
 
+    /// `remove` zeigt nur die Vorschau; angewendet wird sie mit ihrer Prüfsumme.
+    async fn remove_confirmed(fx: &ListFixture, target: &str) -> Result<OpOutput, OpError> {
+        let before = snapshot(fx).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        let preview = run_models(fx, &["remove", target]).await?;
+        let after = snapshot(fx).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        assert_eq!(after, before);
+        let digest =
+            preview_digest(&preview).map_err(|error| OpError::Execution(format!("{error:?}")))?;
+        run_models(fx, &["manage", "remove", target, "--confirm", &digest]).await
+    }
+
     #[tokio::test]
     async fn add_then_remove_roundtrip() -> TestResult {
         let fx = list_fixture()?;
@@ -4170,14 +4169,11 @@ mod remote_tests {
             .map_err(ctx("add 2"))?;
         assert_eq!(file_models(&path)?, ["m1", "m2"]);
 
-        let removed = run_models(&fx, &["remove", "p1/m2"])
+        remove_confirmed(&fx, "p1/m2")
             .await
             .map_err(ctx("remove"))?;
         assert_eq!(file_models(&path)?, ["m1"]);
         assert!(!model_file.exists());
-        let data = removed.data.ok_or(TestError::Missing("data"))?;
-        assert_eq!(data["model_file_removed"], true);
-        assert_eq!(data["persisted"], true);
         let text = std::fs::read_to_string(&path).map_err(ctx("lesen"))?;
         assert!(text.contains("api = \"openai-chat\""), "{text}");
         Ok(())
@@ -4224,7 +4220,7 @@ mod remote_tests {
         std::fs::write(&real, "id = \"m1\"\nprovider = \"p1\"\n").map_err(ctx("real"))?;
         let link = fx.profile.join("models").join("m1.toml");
         std::os::unix::fs::symlink(&real, &link).map_err(ctx("symlink"))?;
-        run_models(&fx, &["remove", "p1/m1"])
+        remove_confirmed(&fx, "p1/m1")
             .await
             .map_err(ctx("remove"))?;
         assert!(link.symlink_metadata().is_ok());
@@ -4233,7 +4229,7 @@ mod remote_tests {
         assert_eq!(file_models(&path)?, ["m2"]);
         // Der letzte Eintrag bleibt: eine leere Liste erlaubte alles.
         let before = std::fs::read(&path).map_err(ctx("lesen"))?;
-        assert!(run_models(&fx, &["remove", "p1/m2"]).await.is_err());
+        assert!(remove_confirmed(&fx, "p1/m2").await.is_err());
         assert_eq!(std::fs::read(&path).map_err(ctx("lesen"))?, before);
         Ok(())
     }
@@ -4249,14 +4245,14 @@ mod remote_tests {
         )
         .map_err(ctx("Profil"))?;
         let before = snapshot(&fx)?;
-        assert!(matches!(
-            run_models(&fx, &["remove", "p1/m1"]).await,
-            Err(OpError::Execution(message)) if message.contains("Wird benutzt")
-        ));
+        let short = run_models(&fx, &["remove", "p1/m1"])
+            .await
+            .map_err(ctx("Kurzform"))?;
         assert!(plan_models_change(&fx.ctx, &toks(&["remove", "p1/m1"])).is_err());
         let preview = run_models(&fx, &["manage", "remove", "p1/m1"])
             .await
             .map_err(ctx("Vorschau"))?;
+        assert_eq!(short.text, preview.text);
         assert!(preview.text.contains("Wird benutzt"), "{}", preview.text);
         assert!(!preview.text.contains("Anwenden:"), "{}", preview.text);
         let digest = preview_digest(&preview)?;
@@ -4284,9 +4280,7 @@ mod remote_tests {
         let other_model = fx.profile.join("models/p2-m.toml");
         let model_before = std::fs::read(&other_model).map_err(ctx("p2-m"))?;
 
-        run_models(&fx, &["remove", "p1/m"])
-            .await
-            .map_err(ctx("remove"))?;
+        remove_confirmed(&fx, "p1/m").await.map_err(ctx("remove"))?;
         assert_eq!(file_models(&fx.profile.join("providers/p1.toml"))?, ["n"]);
         assert!(!fx.profile.join("models/p1-m.toml").exists());
         assert_eq!(std::fs::read(&other).map_err(ctx("p2"))?, other_before);

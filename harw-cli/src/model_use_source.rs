@@ -7,8 +7,9 @@
 //! Verweise ([`harw_config::ModelUse::PersonalUia`]) nennen nur die Instanz-ID.
 //! Die Agentendefinition einer UIA zählt `harw-ops` selbst auf.
 //!
-//! Auch pausierte, freigegebene und stillgelegte Instanzen zählen: ihr Eintrag
-//! ist gespeichert.
+//! Auch pausierte und freigegebene Instanzen zählen. Nur eine endgültig
+//! stillgelegte zählt nicht, und auch das erst nach geprüftem Eintrag: Lässt
+//! er sich nicht lesen, ist die ganze Liste ein Fehler.
 
 use std::{path::Path, sync::Arc};
 
@@ -71,7 +72,7 @@ mod store {
     use harw_protocol::uia::AssistantChatRoute;
     use harw_session_host::{
         HostError,
-        uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+        uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord, PersonalUiaState},
     };
 
     use crate::{
@@ -97,6 +98,9 @@ mod store {
         let mut uses = Vec::new();
         for (key, slot) in entries {
             let record = catalog.read(key)?.ok_or(HostError::Revoked)?;
+            if record.lifecycle.state == PersonalUiaState::Retired {
+                continue;
+            }
             record_uses(&record, &mut uses);
             chat_uses(&slot.open_root(&state, key)?, &record, &mut uses)?;
         }
@@ -186,7 +190,7 @@ mod tests {
         DefinitionRef,
     };
     use harw_session_host::uia_catalog::{
-        PersonalUiaCatalog, PersonalUiaDeviceChoices, PersonalUiaModelRoute,
+        LifecycleChange, PersonalUiaCatalog, PersonalUiaDeviceChoices, PersonalUiaModelRoute,
         PersonalUiaProfilePolicy, PersonalUiaRecord,
     };
     use harw_types::{ContentDigest, DeviceId, ModelId, NodeId, ProviderId, SessionId, TenantId};
@@ -316,6 +320,22 @@ mod tests {
             uses.iter()
                 .all(|entry| entry.usage == ModelUse::PersonalUia(INSTANCE.to_owned()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_retired_instance_no_longer_counts() -> TestResult {
+        let (remote, record) = fixture()?;
+        let catalog = PersonalUiaCatalog::open(&remote.path().join("personal-uia/catalog"))
+            .map_err(ctx("open catalog"))?;
+        let paused = catalog
+            .change_lifecycle(&record, LifecycleChange::Pause, NonZeroU64::MIN, None)
+            .map_err(ctx("pause"))?;
+        assert_eq!(read(remote.path()).map_err(ctx("read paused"))?.len(), 2);
+        catalog
+            .change_lifecycle(&paused, LifecycleChange::Retire, NonZeroU64::MIN, None)
+            .map_err(ctx("retire"))?;
+        assert!(read(remote.path()).map_err(ctx("read retired"))?.is_empty());
         Ok(())
     }
 
