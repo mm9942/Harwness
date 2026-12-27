@@ -5631,4 +5631,147 @@ mod tests {
         assert_eq!(deferred_names(&body)?, ["fs_read"]);
         Ok(())
     }
+
+    /// Alle Wire-Namen unter `tools`.
+    fn tool_names(body: &Value) -> TestResult<Vec<&str>> {
+        Ok(body_tools(body)?
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn respond_failover_to_a_foreign_host_sends_the_plain_body() -> TestResult {
+        let gateway = "https://gateway.example.test";
+        let mut auth = harw_config::AuthConfig::default();
+        auth.credential_pool.insert(
+            "anthropic".to_owned(),
+            vec![harw_config::CredentialEntry {
+                secret: "env:HARW_TEST_FAILOVER_KEY"
+                    .parse()
+                    .map_err(ctx("valid secret ref"))?,
+                label: None,
+                priority: 0,
+                base_url: Some(gateway.to_owned()),
+            }],
+        );
+        let env_layer = BTreeMap::from([(
+            "HARW_TEST_FAILOVER_KEY".to_owned(),
+            "sk-failover".to_owned(),
+        )]);
+        let pool = crate::credential_pool::CredentialPool::from_auth_config(
+            &auth,
+            "anthropic",
+            crate::SecretSources {
+                env_layer: &env_layer,
+                resolver: None,
+                home: None,
+                endpoint: None,
+            },
+            |secret| Ok(AnthropicCredential::ApiKey(secret)),
+        )
+        .map_err(ctx("resolve pool"))?
+        .ok_or(TestError::Missing("pool"))?
+        .prepend_primary(
+            AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+            "anthropic#primary".to_owned(),
+        );
+        let mut provider = deferring_provider(OFFICIAL_URL)?;
+        provider.configure_credential_pool(Some(pool));
+
+        let request = past_discovery_request();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = crate::REJECT_TEST_REQUESTS
+            .scope(tx, provider.respond(request.clone()))
+            .await;
+        assert!(matches!(result, Err(ModelError::Auth { .. })));
+        let sent: Vec<reqwest::Request> = rx.try_iter().collect();
+        let [first, second] = sent.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected two attempts, got {}",
+                sent.len()
+            )));
+        };
+        assert_eq!(first.url().as_str(), OFFICIAL_URL);
+        assert_eq!(second.url().as_str(), anthropic_messages_url(gateway));
+        let parse = |sent: &reqwest::Request| -> TestResult<Value> {
+            let bytes = sent
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(TestError::Missing("request body"))?;
+            serde_json::from_slice(bytes).map_err(ctx("parse request body"))
+        };
+        let first = parse(first)?;
+        assert_eq!(deferred_names(&first)?, ["fs_read"]);
+        assert_eq!(reference_names(&first)?, ["fs_read"]);
+
+        let second = parse(second)?;
+        let json = second.to_string();
+        assert!(!json.contains("defer_loading"));
+        assert!(!json.contains("tool_reference"));
+        assert!(!tool_names(&second)?.contains(&"fs_read"));
+        // Nichts aus dem ersten Versuch bleibt am Request hängen.
+        let mut expected = build_messages_body(DEFER_MODEL, DEFAULT_MAX_TOKENS, &request);
+        crate::cache_strategy::apply_messages_cache_control(
+            &mut expected,
+            crate::cache_strategy::resolve_cache_strategy("anthropic", DEFER_MODEL, None),
+        );
+        assert_eq!(second, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferring_follows_the_model_of_the_request() -> TestResult {
+        let unknown = "totally-unknown-deployment";
+
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        let mut request = past_discovery_request();
+        request.model_id = Some(unknown.into());
+        let body = sent_body(&provider, request).await?;
+        assert_eq!(body["model"], unknown);
+        let json = body.to_string();
+        assert!(!json.contains("defer_loading"));
+        assert!(!json.contains("tool_reference"));
+        assert!(!tool_names(&body)?.contains(&"fs_read"));
+
+        let provider = AnthropicMessagesProvider::new(
+            OFFICIAL_URL,
+            unknown,
+            AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+        )
+        .map_err(ctx("AnthropicMessagesProvider::new"))?;
+        let mut request = past_discovery_request();
+        request.model_id = Some(DEFER_MODEL.into());
+        let body = sent_body(&provider, request).await?;
+        assert_eq!(body["model"], DEFER_MODEL);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn models_known_only_to_the_capability_table_defer() -> TestResult {
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        for model in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"] {
+            assert!(
+                !crate::anthropic_caps::has_preserved_thinking(model),
+                "{model}"
+            );
+            let mut request = past_discovery_request();
+            request.model_id = Some(model.into());
+            let body = sent_body(&provider, request).await?;
+            assert_eq!(body["model"], model);
+            assert_eq!(deferred_names(&body)?, ["fs_read"], "{model}");
+            assert_eq!(reference_names(&body)?, ["fs_read"], "{model}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn minimal_effort_keeps_adaptive_thinking_without_an_effort_level() {
+        let request = request_with_effort(Some(harw_types::ReasoningEffort::Minimal));
+        let body = build_messages_body("claude-opus-5", 256, &request);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        assert!(body.get("output_config").is_none());
+    }
 }
