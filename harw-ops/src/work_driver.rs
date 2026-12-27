@@ -120,6 +120,7 @@ use crate::memory_job::{effective_job, released_sources_of, wrap_released_source
 use crate::project_memory::unavailable_text;
 
 pub mod personal;
+pub mod task_control;
 
 /// `JobKind::Custom` discriminator of a WorkDriver job. Must equal
 /// `harw_runtime::job_ledger::WORK_DRIVER_JOB_KIND` (see module docs).

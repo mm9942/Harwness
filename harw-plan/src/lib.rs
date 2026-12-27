@@ -67,6 +67,7 @@ pub mod ids;
 pub mod memory_store;
 pub mod parent_progress;
 pub mod store;
+pub mod task_pin;
 // H12: Mandanten-Sicht auf Plan- und Goal-Stores.
 pub mod tenant_scope;
 // Test-Fixtures für dieses Crate **und** seine Konsumenten. Bewusst
