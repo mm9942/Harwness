@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "harw-translation-memory"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+harw-app-adapter = { path = "../harw-app-adapter" }
+harw-secrets = { path = "../harw-secrets" }
+secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
