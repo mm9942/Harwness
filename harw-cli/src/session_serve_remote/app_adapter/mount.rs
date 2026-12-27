@@ -2,7 +2,9 @@
 //! Workbench approval per job in the private profile store, under the matching
 //! control lock. The remote port has no grant creation or update operation.
 use super::*;
-mod companion;
+pub(in crate::session_serve_remote) mod companion;
+pub(in crate::session_serve_remote) mod issuance;
+pub(in crate::session_serve_remote) mod gateway;
 use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
 use harw_protocol::PortError;
 use harw_session_host::{SessionHost, membership::UserMembershipResolver};
@@ -15,51 +17,53 @@ use super::super::{PeerPolicyGate, RemoteServeConfig, remote_state_dir};
 /// during pairing. A package label or general owner key alone is insufficient.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Permit {
-    job: WorkId,
-    profile: String,
-    gateway: NodeId,
-    gateway_key: [u8; 32],
-    tenant: TenantId,
-    user: String,
-    device: DeviceId,
-    node: NodeId,
-    installation_key: [u8; 32],
+pub(in crate::session_serve_remote) struct Permit {
+    pub(in crate::session_serve_remote) job: WorkId,
+    pub(in crate::session_serve_remote) profile: String,
+    pub(in crate::session_serve_remote) gateway: NodeId,
+    pub(in crate::session_serve_remote) gateway_key: [u8; 32],
+    pub(in crate::session_serve_remote) tenant: TenantId,
+    pub(in crate::session_serve_remote) user: String,
+    pub(in crate::session_serve_remote) device: DeviceId,
+    pub(in crate::session_serve_remote) node: NodeId,
+    pub(in crate::session_serve_remote) installation_key: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    association: Option<[u8; 32]>,
-    partition: [u8; 32],
-    signer: [u8; 32],
-    single_literal_slot: Option<std::num::NonZeroU64>,
-    page: Option<harw_protocol::app_adapter::page::PageProjection>,
-    membership_revision: u64,
-    session: SessionId,
-    generation: u32,
-    host_epoch: u64,
-    workspace: WorkspaceId,
-    workbench_revision: harw_types::ContentDigest,
-    approval: [u8; 32],
-    reviewed_stage: [u8; 32],
-    recipient: [u8; 32],
-    issued: Timestamp,
-    expires: Timestamp,
-    tokens: u64,
-    submit: bool,
-    status: bool,
-    result: bool,
+    pub(in crate::session_serve_remote) association: Option<[u8; 32]>,
+    pub(in crate::session_serve_remote) partition: [u8; 32],
+    pub(in crate::session_serve_remote) signer: [u8; 32],
+    pub(in crate::session_serve_remote) single_literal_slot: Option<std::num::NonZeroU64>,
+    pub(in crate::session_serve_remote) page: Option<harw_protocol::app_adapter::page::PageProjection>,
+    pub(in crate::session_serve_remote) membership_revision: u64,
+    pub(in crate::session_serve_remote) session: SessionId,
+    pub(in crate::session_serve_remote) generation: u32,
+    pub(in crate::session_serve_remote) host_epoch: u64,
+    pub(in crate::session_serve_remote) workspace: WorkspaceId,
+    pub(in crate::session_serve_remote) workbench_revision: harw_types::ContentDigest,
+    pub(in crate::session_serve_remote) approval: [u8; 32],
+    pub(in crate::session_serve_remote) reviewed_stage: [u8; 32],
+    pub(in crate::session_serve_remote) recipient: [u8; 32],
+    pub(in crate::session_serve_remote) issued: Timestamp,
+    pub(in crate::session_serve_remote) expires: Timestamp,
+    pub(in crate::session_serve_remote) tokens: u64,
+    pub(in crate::session_serve_remote) submit: bool,
+    pub(in crate::session_serve_remote) status: bool,
+    pub(in crate::session_serve_remote) result: bool,
     #[serde(default)]
-    pause: bool,
+    pub(in crate::session_serve_remote) pause: bool,
     #[serde(default)]
-    resume: bool,
+    pub(in crate::session_serve_remote) resume: bool,
     #[serde(default)]
-    cancel: bool,
+    pub(in crate::session_serve_remote) cancel: bool,
     #[serde(default)]
-    resolve: bool,
+    pub(in crate::session_serve_remote) resolve: bool,
 }
 
 // Short-lived server memory only. The durable permit alone cannot attach a
 // new port, and the weak visit cannot prolong the lifetime of the old port.
 #[derive(Clone)]
 struct Attachment {
+    job: WorkId,
+    authority: Arc<issuance::LiveGrant>,
     companion: Option<Arc<companion::Session>>,
     visit: AppJobVisit,
     expires: Timestamp,
@@ -161,6 +165,7 @@ pub(in crate::session_serve_remote) fn mount(
 
 impl Index {
     fn live(&self, member: &VerifiedUserMembership, permit: &Permit) -> Result<(), HostError> {
+        crate::personal_uia_grant::require_delegate_owner(&self.remote, member)?;
         self.live_session(member, &permit.session, permit.generation, permit.workbench_revision)
     }
 
@@ -265,46 +270,22 @@ pub(super) fn read_grant(
 }
 
 impl Index {
-    // Serialize replacements under the same exclusive grant lock as issuance.
-    // No transport callback or disk operation runs under the visits mutex.
-    fn attach(
-        &self, job: &ApprovedJob, visit: &AppJobVisit, first: bool,
-        companion: Option<Arc<companion::Enrollment>>,
-    ) -> Result<bool, PortError> {
-        let previous = self.visits.lock().map_err(|_| PortError::Revoked)?
-            .get(&job.binding).cloned();
-        let original = match previous {
-            Some(old) if old.visit.same_connection(visit) => old.original,
-            Some(old) if old.visit.current() => return Err(PortError::Revoked),
-            _ => first,
-        };
-        let now = Timestamp::now();
-        if job.expires <= now || !visit.current() || visit.member() != &job.member {
-            return Err(PortError::Revoked);
-        }
-        let mut visits = self.visits.lock().map_err(|_| PortError::Revoked)?;
-        visits.retain(|_, row| row.expires > now);
-        if visits.len() >= 1024 && !visits.contains_key(&job.binding) {
-            return Err(PortError::Revoked);
-        }
-        visits.insert(job.binding, Attachment {
-            companion: companion.map(companion::Session::new),
-            visit: visit.clone(), expires: job.expires, original,
-        });
-        Ok(original)
-    }
-
     fn check_origin(
         &self, origin: Origin<'_>, job: &ApprovedJob, request: &Request,
         association: Option<[u8; 32]>,
     ) -> Result<(), PortError> {
         // The caller still checks the durable owner permit, claim, stage
         // and receipt on settlement. No reply is sent on that path.
-        if association.is_none() && matches!(origin, Origin::Settlement(_)) {
-            return Ok(());
-        }
         let attached = self.visits.lock().map_err(|_| PortError::Revoked)?
             .get(&job.binding).cloned().ok_or(PortError::Revoked)?;
+        // The retained approval is independent of transport lifetime.
+        // Settlement may outlive a visit but cannot outlive revocation.
+        if !attached.authority.current()
+            || (matches!(origin, Origin::Remote(_) | Origin::Companion(_))
+                && matches!(request, Request::Submit { .. }) && !attached.authority.first())
+        {
+            return Err(PortError::Revoked);
+        }
         match (association, attached.companion.as_ref()) {
             (None, None) if !matches!(origin, Origin::Companion(_)) => {}
             (Some(id), Some(session)) if !matches!(origin, Origin::Remote(_))
@@ -399,7 +380,7 @@ impl Issuer {
 /// Construct inside the reviewed effect with its budget reservation held.
 /// The approval digest covers app identity/lineage, route, input, memory
 /// choice, recipient, operation set and the scoped allocation.
-struct ReviewedInstallation<'a> {
+pub(in crate::session_serve_remote) struct ReviewedInstallation<'a> {
     // Exact assignment supplied by the guarded local owner effect.
     pub visit: &'a AppJobVisit,
     pub stage: &'a Stage<'a>,
@@ -426,141 +407,35 @@ struct ReviewedInstallation<'a> {
     pub cancel: bool,
 }
 
-impl Issuer {
-    /// Return native registration metadata only after durable publication. An uncertain
-    /// acknowledgement can be reconciled with the identical reviewed effect.
-    // Private until the typed Workbench approval callback can call this
-    // under its live owner reservation. No crate-wide issuance entry.
-    fn issue(
-        &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation<'_>,
-    ) -> Result<IssuedRegistration, HostError> {
-        let index = &self.0;
-        let now = Timestamp::now();
-        let association = match &reviewed.companion {
-            Some(owner) => Some(owner.reviewed(index, member, &reviewed)?),
-            None if reviewed.installation_key == member.key_fingerprint => None,
-            None => return Err(HostError::Revoked),
-        };
-        if !reviewed.visit.belongs_to(&self.1) || reviewed.visit.member() != member
-            || !reviewed.visit.current() || reviewed.installation_key == [0; 32]
-            || reviewed.signer != reviewed.stage.admission.principal.signing_lineage
-            || reviewed.resolve != (reviewed.single_literal_slot.is_some() || reviewed.stage.page.is_some())
-            || reviewed.stage.page.is_some() && reviewed.single_literal_slot.is_some()
-            || reviewed.recipient != harw_app_adapter_worker::delivery::recipient(
-                reviewed.recipient_wrapper,
-            ).map_err(|_| HostError::Revoked)?
-            // Publication requires Result. Never start an unfinishable job.
-            || !reviewed.result
-            || reviewed.stage.admission.ceiling.tokens != reviewed.tokens
-            || reviewed.expires <= now
-            || now.duration_until(reviewed.expires) > SignedDuration::from_secs(900)
-        {
-            return Err(HostError::Revoked);
-        }
-        let mut permit = Permit {
-            job: reviewed.job, profile: index.profile.clone(),
-            gateway: index.gateway.clone(), gateway_key: index.gateway_key,
-            tenant: member.tenant.clone(), user: member.user_id.clone(),
-            device: member.device.clone(), node: member.node.clone(),
-            installation_key: reviewed.installation_key, association,
-            partition: reviewed.partition, signer: reviewed.signer,
-            single_literal_slot: reviewed.single_literal_slot,
-            page: reviewed.stage.page.map(|p| p.projection().clone()),
-            membership_revision: member.issued_revision, session: reviewed.session,
-            generation: reviewed.generation, host_epoch: index.epoch,
-            workbench_revision: reviewed.workbench_revision,
-            workspace: reviewed.workspace, approval: reviewed.approval,
-            reviewed_stage: reviewed.stage.review_commitment().map_err(|_| HostError::Revoked)?,
-            recipient: reviewed.recipient, issued: now, expires: reviewed.expires,
-            tokens: reviewed.tokens, submit: true, status: true,
-            result: reviewed.result, resolve: reviewed.resolve, pause: reviewed.pause,
-            resume: reviewed.resume, cancel: reviewed.cancel,
-        };
-        let name = format!("grant-{}", permit.job.as_str());
-        let request = Request::Submit { job: permit.job.clone() };
-        let mut registration = None;
-        let mut persist = || {
-            let records = index.records.records();
-            let _lock = records.lock(&name).map_err(|_| PortError::Revoked)?;
-            let previous = records.read_control(&name, 8192).map_err(|_| PortError::Revoked)?;
-            if let Some(bytes) = previous.as_ref() {
-                let old: Permit = serde_json::from_slice(bytes).map_err(|_| PortError::Revoked)?;
-                permit.issued = old.issued;
-            }
-            let bytes = serde_json::to_vec(&permit).map_err(|_| PortError::Revoked)?;
-            if bytes.len() > 8192 || previous.as_ref().is_some_and(|old| old != &bytes) {
-                return Err(PortError::Revoked);
-            }
-            let (_, job) = index.resolve(member, &request, &bytes).map_err(|_| PortError::Revoked)?;
-            index.live(member, &permit).map_err(|_| PortError::Revoked)?;
-            if !reviewed.visit.current() { return Err(PortError::Revoked); }
-            // Reserve bounded capacity first. Readers cannot use the attachment
-            // until they can read the complete permit under this grant lock.
-            if let Some(owner) = &reviewed.companion {
-                owner.current().map_err(|_| PortError::Revoked)?;
-            }
-            let original = index.attach(
-                &job, reviewed.visit, previous.is_none(), reviewed.companion.clone(),
-            )?;
-            if previous.is_none() && records.write_control(&name, &bytes).is_err() {
-                index.visits.lock().map_err(|_| PortError::Revoked)?.remove(&job.binding);
-                return Err(PortError::Revoked);
-            }
-            if !reviewed.visit.current() { return Err(PortError::Revoked); }
-            if let Some(owner) = &reviewed.companion {
-                owner.current().map_err(|_| PortError::Revoked)?;
-            }
-            registration = Some((job.binding, previous.is_none(), original));
-            Ok(())
-        };
-        mounted_epoch(&self.1, index.epoch, || {
-            index.members.with_endpoint_members(std::slice::from_ref(member), &mut persist)
-                .map_err(|_| HostError::Revoked)
-        })?;
-        let (binding, first_issue, original) = registration.ok_or(HostError::Revoked)?;
-        Ok(IssuedRegistration {
-            binding, first_issue, association, job: permit.job, session: permit.session, generation: permit.generation,
-            expires: permit.expires, partition: permit.partition, signer: permit.signer,
-            installation_key: permit.installation_key, device: permit.device,
-            tenant: permit.tenant, profile: permit.profile, gateway: permit.gateway,
-            gateway_key: permit.gateway_key, membership_revision: permit.membership_revision,
-            host_epoch: permit.host_epoch, recipient: permit.recipient,
-            result: permit.result, resolve: permit.resolve, pause: original && permit.pause,
-            resume: original && permit.resume, cancel: permit.cancel,
-            single_literal_slot: permit.single_literal_slot, page: permit.page,
-        })
-    }
-}
-
 /// Local handoff to the authenticated enrollment owner. No serialization of
 /// the permit, approval, key wrapper, session content or owner allocation.
-struct IssuedRegistration {
+pub(in crate::session_serve_remote) struct IssuedRegistration {
     // A retry following a lost response must restore, never initialize new custody.
-    first_issue: bool,
-    association: Option<[u8; 32]>,
-    binding: [u8; 32],
-    job: WorkId,
-    session: SessionId,
-    generation: u32,
-    expires: Timestamp,
-    partition: [u8; 32],
-    signer: [u8; 32],
-    installation_key: [u8; 32],
-    device: DeviceId,
-    tenant: TenantId,
-    profile: String,
-    gateway: NodeId,
-    gateway_key: [u8; 32],
-    membership_revision: u64,
-    host_epoch: u64,
-    recipient: [u8; 32],
-    result: bool,
-    resolve: bool,
-    pause: bool,
-    resume: bool,
-    cancel: bool,
-    single_literal_slot: Option<std::num::NonZeroU64>,
-    page: Option<harw_protocol::app_adapter::page::PageProjection>,
+    pub(in crate::session_serve_remote) first_issue: bool,
+    pub(in crate::session_serve_remote) association: Option<[u8; 32]>,
+    pub(in crate::session_serve_remote) binding: [u8; 32],
+    pub(in crate::session_serve_remote) job: WorkId,
+    pub(in crate::session_serve_remote) session: SessionId,
+    pub(in crate::session_serve_remote) generation: u32,
+    pub(in crate::session_serve_remote) expires: Timestamp,
+    pub(in crate::session_serve_remote) partition: [u8; 32],
+    pub(in crate::session_serve_remote) signer: [u8; 32],
+    pub(in crate::session_serve_remote) installation_key: [u8; 32],
+    pub(in crate::session_serve_remote) device: DeviceId,
+    pub(in crate::session_serve_remote) tenant: TenantId,
+    pub(in crate::session_serve_remote) profile: String,
+    pub(in crate::session_serve_remote) gateway: NodeId,
+    pub(in crate::session_serve_remote) gateway_key: [u8; 32],
+    pub(in crate::session_serve_remote) membership_revision: u64,
+    pub(in crate::session_serve_remote) host_epoch: u64,
+    pub(in crate::session_serve_remote) recipient: [u8; 32],
+    pub(in crate::session_serve_remote) result: bool,
+    pub(in crate::session_serve_remote) resolve: bool,
+    pub(in crate::session_serve_remote) pause: bool,
+    pub(in crate::session_serve_remote) resume: bool,
+    pub(in crate::session_serve_remote) cancel: bool,
+    pub(in crate::session_serve_remote) single_literal_slot: Option<std::num::NonZeroU64>,
+    pub(in crate::session_serve_remote) page: Option<harw_protocol::app_adapter::page::PageProjection>,
 }
 
 use harw_app_adapter_worker::{Authority, ExecutionError, Stage, execution::settlement::Dispatch};
@@ -651,7 +526,7 @@ impl Issuer {
 impl Issuer {
     /// One already selected job from the trusted owner. The serve worker
     /// reserves its profile lane outside all membership and grant locks.
-    pub(crate) fn claim_ready(
+    fn claim_ready(
         &self,
         member: &VerifiedUserMembership,
         job: &WorkId,
