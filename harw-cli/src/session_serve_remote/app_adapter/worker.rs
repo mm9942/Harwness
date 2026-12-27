@@ -48,18 +48,87 @@ pub(super) fn ready(
 }
 
 pub(super) fn activate(
+    index: &impl GrantIndex,
+    member: &VerifiedUserMembership,
     store: &FsJobRecordStore,
-    approved: &ApprovedJob,
     before: &StoredJob,
     runner: &RunnerId,
     seat: ProfileAdmission,
+    binding: [u8; 32],
 ) -> Result<ManagedClaim, HostError> {
-    let claim = claim_once(store, approved, before, runner)?;
-    // Activation reopens the exact persisted lease. If it fails, never run
-    // or roll the epoch back. Normal fenced reconciliation owns the row.
-    let permit = seat.activate(&claim).map_err(|_| HostError::Revoked)?;
-    approved.check_claim(store, &claim)?;
-    Ok(ManagedClaim { claim, binding: approved.binding, started: false, _permit: permit })
+    let request = Request::Submit { job: before.job.id.clone() };
+    let mut pending = None;
+    // Keep the token outside the callback. The membership guard can still
+    // reject the operation after a successful activation but before handoff.
+    let checked = index.with_current(member, &request, |approved| {
+        if approved.binding != binding {
+            return Err(HostError::Revoked);
+        }
+        let claim = pending.insert(claim_once(store, approved, before, runner)?);
+        let permit = seat.activate(claim).map_err(|_| HostError::Revoked)?;
+        approved.check_claim(store, claim)?;
+        Ok(permit)
+    });
+    let Some(claim) = pending else {
+        return Err(checked.err().unwrap_or(HostError::Revoked));
+    };
+    finish_admission(store, claim, binding, checked)
+}
+
+fn finish_admission(
+    store: &FsJobRecordStore,
+    claim: JobClaim,
+    binding: [u8; 32],
+    checked: Result<ProfilePermit, HostError>,
+) -> Result<ManagedClaim, HostError> {
+    let permit = match checked {
+        Ok(permit) => permit,
+        Err(error) => {
+            // This token never escaped to a runner. Do not roll back the
+            // epoch, retry the work or modify a concurrent cancellation.
+            fail_unstarted(store, &claim, binding)?;
+            return Err(error);
+        }
+    };
+    Ok(ManagedClaim { claim, binding, started: false, _permit: permit })
+}
+
+fn fail_unstarted(
+    store: &FsJobRecordStore, claim: &JobClaim, binding: [u8; 32],
+) -> Result<(), HostError> {
+    use harw_job_store::mechanics;
+    struct Refused;
+    impl From<StoreError> for Refused {
+        fn from(_: StoreError) -> Self { Self }
+    }
+    store.records().update_locked_checked(
+        claim.job.id.as_str(),
+        |row| {
+            if row.job.id != claim.job.id || row.scope != claim.scope
+                || row.job.kind != JobKind::Custom(KIND.into())
+                || row.job.state != JobState::Running || row.lease_epoch != claim.token.epoch
+                || row.lease.as_ref() != Some(&claim.lease)
+                || !claim.lease.matches_token(&claim.token)
+                || row.input != serde_json::json!({ "adapter_binding_v1": binding })
+                || row.completion.is_some() || row.cancellation.is_some()
+            {
+                return Err(Refused);
+            }
+            let now = Timestamp::now();
+            if claim.lease.is_expired(now) {
+                let _ = mechanics::expire_if_due(row, now, harw_job_store::LEASE_EXPIRED_EXHAUSTED_REASON)?;
+                if row.job.state != JobState::Failed {
+                    return Err(Refused);
+                }
+            } else {
+                mechanics::complete(row, &claim.token, now, JobOutcome::Failed {
+                    reason: "paired worker admission failed before dispatch".into(),
+                })?;
+            }
+            Ok(())
+        },
+        || Ok::<(), Refused>(()),
+    ).map_err(|_| unavailable())
 }
 
 fn claim_once(
@@ -109,6 +178,30 @@ mod tests {
         let revision = store.load(&job.id)?.revision;
         job.handle(&store, &Request::Cancel { job: job.id.clone(), revision })?;
         assert!(job.check_claim(&store, &claim).is_err());
+        let cancelled = store.load(&job.id)?;
+        assert!(fail_unstarted(&store, &claim, job.binding).is_err());
+        assert_eq!(store.load(&job.id)?, cancelled);
+        assert!(claim_once(&store, &job, &before, &runner).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_activation_closes_only_the_unissued_claim() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let store = FsJobRecordStore::create_ambient(tmp.path())?;
+        let job = approved();
+        job.submit(&store)?;
+        let before = ready(&store, &job, job.binding, 1)?;
+        let runner = RunnerId::new("paired-worker")?;
+        let claim = claim_once(&store, &job, &before, &runner)?;
+        assert!(fail_unstarted(&store, &claim, [9; 32]).is_err());
+        job.check_claim(&store, &claim)?;
+        let rejected = finish_admission(&store, claim, job.binding, Err(HostError::Revoked));
+        assert!(matches!(rejected, Err(HostError::Revoked)));
+        let row = store.load(&job.id)?;
+        assert_eq!(row.job.state, JobState::Failed);
+        assert!(row.lease.is_none());
+        assert!(row.completion.is_some());
         assert!(claim_once(&store, &job, &before, &runner).is_err());
         Ok(())
     }

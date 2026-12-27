@@ -457,9 +457,8 @@ impl Issuer {
         let Some(seat) = reserve(&before, runner.as_str()).map_err(|_| unavailable())? else {
             return Ok(None);
         };
-        let claim = self.0.with_current(member, &request, |approved| {
-            worker::activate(&self.0.records, approved, &before, runner, seat)
-        })?;
-        Ok(Some(claim))
+        worker::activate(
+            &self.0, member, &self.0.records, &before, runner, seat, binding,
+        ).map(Some)
     }
 }
