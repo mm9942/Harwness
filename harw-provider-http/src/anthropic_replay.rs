@@ -36,7 +36,8 @@ struct Round {
     model: String,
     prefix_len: usize,
     prefix_digest: ContentDigest,
-    /// Set only for a round with thinking from a model that checks the prefix.
+    /// Set only for a round with thinking from a model that may check the
+    /// prefix (see [`crate::anthropic_caps::binds_thinking_locally`]).
     binding: Option<ThinkingBinding>,
     expected: Vec<ModelMessage>,
     content: Value,
@@ -94,10 +95,11 @@ fn digest(items: &[TurnItem]) -> Result<ContentDigest, ModelError> {
 /// (calls may run concurrently) that holds digests only, never content.
 pub(crate) struct SentRequest<'a> {
     request: &'a ModelRequest,
-    /// `None` for models without the prefix check.
+    /// `None` for models known to have no prefix check.
     prefix: Option<ContentDigest>,
     last_thinking: Option<ContentDigest>,
-    /// The request carries signed thinking that the API will check.
+    /// The request carries signed thinking that the API will check, and the
+    /// model is one that gets the binding controls.
     pub(crate) replayed_thinking: bool,
 }
 
@@ -300,8 +302,9 @@ impl AnthropicReplayCache {
     /// an open tool loop, this one request goes without thinking.
     ///
     /// Models with preserved thinking also bind each signature to the request
-    /// that produced it. Where that content changed (temporary context, system
-    /// text, tools), or an earlier thinking block is gone from the middle of
+    /// that produced it. Unknown model names are treated the same way here,
+    /// because they may stand for such a model. Where that content changed
+    /// (temporary context, system text, tools), or an earlier thinking block is gone from the middle of
     /// the run, only the thinking blocks of the affected round are left out of
     /// this body. Text, calls and their order stay, and the cached round is
     /// kept for a request with the old prefix.
@@ -325,7 +328,7 @@ impl AnthropicReplayCache {
         }
         let mut sent = SentRequest {
             request,
-            prefix: if crate::anthropic_caps::has_preserved_thinking(model) {
+            prefix: if crate::anthropic_caps::binds_thinking_locally(model) {
                 Some(system_and_tools_digest(body)?)
             } else {
                 None
@@ -476,7 +479,9 @@ impl AnthropicReplayCache {
             {
                 if next_kept.is_none() {
                     sent.last_thinking = Some(binding.last);
-                    sent.replayed_thinking = true;
+                    // Decides the beta header and `block_binding`: not for
+                    // names that are only bound locally.
+                    sent.replayed_thinking = crate::anthropic_caps::has_preserved_thinking(model);
                 }
                 next_kept = Some(binding);
             } else {
@@ -517,13 +522,15 @@ mod tests {
         extract_anthropic_stop_reason, extract_anthropic_text, extract_anthropic_tool_calls,
         extract_anthropic_usage,
     };
-    use crate::local_model_tests::{Script, fake_server, join_error, tool};
+    use crate::local_model_tests::{FakeServer, Observed, Script, fake_server, join_error, tool};
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_core::ModelProvider;
     use harw_protocol::items::{ReasoningItem, ToolCallResult};
     use harw_types::{ItemId, ReasoningEffort};
     use secrecy::SecretString;
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
 
     const STRICT: crate::replay_bounds::ReplayPolicy = crate::replay_bounds::ReplayPolicy::Strict;
     const DEGRADE: crate::replay_bounds::ReplayPolicy = crate::replay_bounds::ReplayPolicy::Degrade;
@@ -853,19 +860,110 @@ mod tests {
         reply: Value,
     }
 
+    /// The SSE frames of one complete native reply.
+    fn sse_frames(reply: &Value) -> String {
+        let mut events = vec![json!({"type":"message_start", "message":{
+            "role":"assistant", "content":[], "stop_reason":null, "usage":{"input_tokens":1}
+        }})];
+        for (index, block) in reply["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            events
+                .push(json!({"type":"content_block_start", "index":index, "content_block":block}));
+            events.push(json!({"type":"content_block_stop", "index":index}));
+        }
+        events.push(json!({"type":"message_delta",
+            "delta":{"stop_reason":reply["stop_reason"]}, "usage":{"output_tokens":1}}));
+        events.push(json!({"type":"message_stop"}));
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
+    }
+
+    /// Like `fake_server`, but answers each connection with an event stream.
+    fn sse_server(replies: Vec<Value>) -> TestResult<FakeServer> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(ctx("bind SSE server"))?;
+        let base_url = format!(
+            "http://{}",
+            listener.local_addr().map_err(ctx("SSE server address"))?
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || -> TestResult<()> {
+            for reply in replies {
+                let (stream, _) = listener.accept().map_err(ctx("accept SSE request"))?;
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).map_err(ctx("read SSE head"))? == 0 {
+                        return Err(TestError::Unexpected(
+                            "client closed connection before headers completed".to_owned(),
+                        ));
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line.to_ascii_lowercase());
+                }
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .ok_or(TestError::Missing("content length"))?;
+                let mut bytes = vec![0_u8; length];
+                reader
+                    .read_exact(&mut bytes)
+                    .map_err(ctx("read SSE body"))?;
+                let body = serde_json::from_slice(&bytes).map_err(ctx("SSE request JSON"))?;
+                sender
+                    .send(Observed {
+                        head,
+                        body: Some(body),
+                    })
+                    .map_err(ctx("report SSE request"))?;
+                let frames = sse_frames(&reply);
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{frames}",
+                    frames.len()
+                )
+                .map_err(ctx("write SSE response"))?;
+            }
+            Ok(())
+        });
+        Ok((base_url, receiver, handle))
+    }
+
     /// Sends every turn through the provider and returns what arrived.
     async fn converse(turns: Vec<Turn>) -> TestResult<Vec<Exchange>> {
-        let scripts = turns.iter().map(|turn| Script::json(&turn.reply)).collect();
-        let (base_url, requests, server) = fake_server(scripts)?;
+        converse_with(CHECKED_MODEL, false, turns).await
+    }
+
+    /// [`converse`] for any model, as plain JSON or as an event stream.
+    async fn converse_with(
+        model: &str,
+        streaming: bool,
+        turns: Vec<Turn>,
+    ) -> TestResult<Vec<Exchange>> {
+        let (base_url, requests, server) = if streaming {
+            sse_server(turns.iter().map(|turn| turn.reply.clone()).collect())?
+        } else {
+            fake_server(turns.iter().map(|turn| Script::json(&turn.reply)).collect())?
+        };
         let provider = AnthropicMessagesProvider::new(
             format!("{base_url}/v1/messages"),
-            CHECKED_MODEL,
+            model,
             AnthropicCredential::ApiKey(SecretString::new("test-key".into())),
         )
         .map_err(ctx("build provider"))?;
         let mut request = request();
         request.system_prompt = "You look things up.".into();
         request.tools = vec![tool("lookup")];
+        request.stream = streaming.then(|| harw_core::StreamSink::new(|_| {}));
         let mut exchanges = Vec::new();
         for turn in turns {
             if let Some(text) = turn.user {
@@ -888,6 +986,8 @@ mod tests {
             assert!(!observed.head.contains("thinking-binding-controls"));
             let body = observed.body.ok_or(TestError::Missing("request body"))?;
             assert!(body["thinking"].get("block_binding").is_none());
+            assert_eq!(body["model"], model);
+            assert_eq!(body["stream"] == true, streaming);
             exchanges.push(Exchange {
                 body,
                 reply: turn.reply,
@@ -1091,10 +1191,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_and_dated_models_never_send_stale_thinking() -> TestResult {
+        for model in ["my-claude-deployment", "claude-opus-5-6-20260801"] {
+            for streaming in [false, true] {
+                let changed = converse_with(
+                    model,
+                    streaming,
+                    tool_chat([Some("context A"), Some("context B"), None, None]),
+                )
+                .await?;
+                assert_eq!(changed.len(), 4);
+                check_like_the_api(&changed)?;
+                let thinking: Vec<_> = changed
+                    .iter()
+                    .map(|exchange| sent_thinking(&exchange.body))
+                    .collect();
+                assert!(thinking[..3].iter().all(Vec::is_empty), "{model}");
+                assert_eq!(thinking[3], ["sig-3"], "{model}");
+
+                let unchanged = converse_with(model, streaming, tool_chat([None; 4])).await?;
+                assert_eq!(unchanged.len(), 4);
+                check_like_the_api(&unchanged)?;
+                assert_eq!(
+                    sent_thinking(&unchanged[3].body),
+                    ["sig-1", "sig-2", "sig-3"],
+                    "{model}"
+                );
+                for exchange in changed.iter().chain(&unchanged) {
+                    assert!(exchange.body.get("thinking").is_none(), "{model}");
+                    assert!(exchange.body.get("output_config").is_none(), "{model}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_model_is_bound_locally_without_binding_controls() -> TestResult {
+        const UNKNOWN: &str = "my-claude-deployment";
+        for context in [None, Some("temporary context")] {
+            let cache = AnthropicReplayCache::default();
+            let mut next = request();
+            next.data_block = context.map(Into::into);
+            let raw = reply("sig", "answer", None);
+            let parsed = response(&raw)?;
+            remember(&cache, UNKNOWN, &next, &parsed, &raw).map_err(ctx("remember"))?;
+            append(&mut next, &parsed);
+            next.data_block = None;
+            next.history.push_user_text("Continue");
+            let mut wire = build_messages_body(UNKNOWN, 4096, &next);
+            let sent = cache
+                .apply(PROVIDER, ENDPOINT, UNKNOWN, &next, &mut wire, DEGRADE)
+                .map_err(ctx("replay"))?;
+            assert!(!sent.replayed_thinking);
+            let mut strict_wire = build_messages_body(UNKNOWN, 4096, &next);
+            let strict = cache.apply(PROVIDER, ENDPOINT, UNKNOWN, &next, &mut strict_wire, STRICT);
+            if context.is_none() {
+                assert_eq!(sent_thinking(&wire), ["sig"]);
+                assert!(strict.is_ok());
+            } else {
+                assert!(sent_thinking(&wire).is_empty());
+                assert!(is_unavailable(strict));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn output_limit_on_the_wire_never_exceeds_the_model_limit() -> TestResult {
         let reserve = harw_core::output_reserve_tokens(1_000_000, None, Some(128_000), true);
         let reserve = u32::try_from(reserve).map_err(ctx("reserve fits u32"))?;
-        let cases = [(reserve, 128_000_u64), (136_192, 128_000), (4_096, 4_096)];
+        // (model of the request, requested, on the wire)
+        let cases = [
+            (None, reserve, 128_000_u64),
+            (None, 136_192, 128_000),
+            (None, 4_096, 4_096),
+            (Some("anthropic/claude-opus-5-6"), 136_192, 128_000),
+            (Some("us.anthropic.claude-opus-5-6-v1:0"), 136_192, 128_000),
+            (Some("claude-opus-5-6-20260801"), 136_192, 128_000),
+            (Some("claude-opus-4-1"), 65_536, 32_000),
+            (Some("my-claude-deployment"), 136_192, 136_192),
+        ];
         let answer = json!({"stop_reason":"end_turn", "content":[{"type":"text", "text":"ok"}]});
         let scripts = cases.iter().map(|_| Script::json(&answer)).collect();
         let (base_url, requests, server) = fake_server(scripts)?;
@@ -1104,14 +1281,14 @@ mod tests {
             AnthropicCredential::ApiKey(SecretString::new("test-key".into())),
         )
         .map_err(ctx("build provider"))?;
-        for (requested, expected) in cases {
-            provider
-                .respond(request().with_max_output_tokens(Some(requested)))
-                .await
-                .map_err(ctx("respond"))?;
+        for (model, requested, expected) in cases {
+            let mut limited = request().with_max_output_tokens(Some(requested));
+            limited.model_id = model.map(Into::into);
+            provider.respond(limited).await.map_err(ctx("respond"))?;
             let observed = requests.recv().map_err(ctx("observed request"))?;
             let body = observed.body.ok_or(TestError::Missing("request body"))?;
-            assert_eq!(body["max_tokens"], expected, "requested {requested}");
+            assert_eq!(body["max_tokens"], expected, "{model:?} {requested}");
+            assert_eq!(body["model"], model.unwrap_or(CHECKED_MODEL));
         }
         server.join().map_err(join_error)??;
         Ok(())
