@@ -1,8 +1,13 @@
-[workspace]
 [package]
 name = "harw-app-adapter-host"
 version = "0.1.0"
-edition = "2024"
-publish = false
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
 [dependencies]
 harw-app-adapter = { path = ".." }

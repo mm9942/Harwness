@@ -7256,3 +7256,88 @@ async fn a_driver_without_limits_refuses_a_change_but_shows_and_resets() -> Test
     assert!(owner.budget_reset(&session).await?.ok);
     Ok(())
 }
+
+#[tokio::test]
+async fn app_job_visit_is_bound_to_the_exact_live_owner_transport() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+    use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
+
+    struct Membership(VerifiedUserMembership);
+    impl UserMembershipResolver for Membership {
+        fn resolve_current(
+            &self, identity: &ClientIdentity,
+        ) -> Result<Option<VerifiedUserMembership>, HostError> {
+            Ok(self.0.matches(identity).then(|| self.0.clone()))
+        }
+    }
+
+    let fx = fixture()?;
+    let member = VerifiedUserMembership {
+        user_id: "owner".into(),
+        tenant: TenantId::try_from_str("visit-tenant")?,
+        device: DeviceId::try_from_str("visit-client")?,
+        node: NodeId::try_from_str("visit-node")?,
+        key_fingerprint: [5; 32],
+        issued_revision: 4,
+    };
+    fx.host.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    let identity = |id| {
+        let mut user = scoped(id, PermissionTier::Owner, &member.tenant);
+        user.principal = Principal::trusted_ingress(
+            PrincipalKind::Human, "device:visit-client", IngressSurface::Gateway,
+            PermissionTier::Owner,
+        );
+        user.zone = TrustZone::Remote;
+        user.strength = AuthStrength::MutualTls;
+        user.device = Some(member.device.clone());
+        user.authenticated_node = Some(member.node.clone());
+        user.authenticated_key_fingerprint = Some(member.key_fingerprint);
+        user
+    };
+    let mut first = connect(&fx.host, identity(41)).await?;
+    let mut second = connect(&fx.host, identity(42)).await?;
+    assert!(first.app_job_visit().await.is_err());
+    let online = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&online);
+    first.bind_transport_admission(Arc::new(move || flag.load(Ordering::Acquire)));
+    second.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (_sender, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let (close, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
+    let issued = first.app_job_visit().await?;
+    let repeated = first.app_job_visit().await?;
+    let parallel = second.app_job_visit().await?;
+    assert!(issued.belongs_to(&fx.host) && issued.current());
+    assert!(issued.same_connection(&repeated));
+    assert!(!issued.same_connection(&parallel));
+    assert!(issued.member() == parallel.member());
+    online.store(false, Ordering::Release);
+    assert!(!issued.current());
+    online.store(true, Ordering::Release);
+    assert!(!repeated.current() && first.app_job_visit().await.is_err());
+    first.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (socket, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let rebound = first.app_job_visit().await?;
+    assert!(rebound.current() && !issued.same_connection(&rebound));
+    drop(socket);
+    assert!(!rebound.current() && first.app_job_visit().await.is_err());
+    assert!(parallel.current());
+    close.send_replace(true);
+    assert!(!parallel.current());
+    let (_live, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let last = first.app_job_visit().await?;
+    drop(first);
+    assert!(!last.current());
+    let (_active, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
+    let revoked = second.app_job_visit().await?;
+    fx.host.revoke_connection(identity(42).connection);
+    assert!(!revoked.current());
+    Ok(())
+}

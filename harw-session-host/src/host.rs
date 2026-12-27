@@ -499,6 +499,7 @@ struct HostInner {
     overview: std::sync::OnceLock<Arc<crate::overview::Overview>>,
     plan_status: std::sync::OnceLock<Arc<dyn plan_status::PlanStatusSource>>,
     device_access: std::sync::OnceLock<device_access::Installed>,
+    app_jobs: std::sync::OnceLock<Arc<dyn AppJobService>>,
     cloud_assistant: std::sync::OnceLock<Arc<crate::cloud_assistant::CloudAssistant>>,
     user_memberships: std::sync::OnceLock<Arc<dyn crate::membership::UserMembershipResolver>>,
     owner_process: std::sync::OnceLock<owner_relay::ProcessCoordinates>,
@@ -634,6 +635,7 @@ impl SessionHost {
                 overview: std::sync::OnceLock::new(),
                 plan_status: std::sync::OnceLock::new(),
                 device_access: std::sync::OnceLock::new(),
+                app_jobs: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
                 user_memberships: std::sync::OnceLock::new(),
                 owner_process: std::sync::OnceLock::new(),
@@ -709,6 +711,15 @@ impl SessionHost {
         }
         authority.check_live()?;
         Ok(receipt)
+    }
+
+    /// Mount once on the paired listener only. No grant is implied by mounting.
+    ///
+    /// # Errors
+    /// Rejects replacing a live service.
+    pub fn install_app_jobs(&self, service: Arc<dyn AppJobService>) -> Result<(), HostError> {
+        self.inner.app_jobs.set(service)
+            .map_err(|_| HostError::Protocol("App jobs already configured".into()))
     }
 
     /// Install the separate Cloud Assistant for this server-side profile.
@@ -1028,6 +1039,8 @@ impl SessionHost {
             host: Arc::clone(&self.inner),
             identity,
             ordinary_presence,
+            app_visit: Arc::new(AtomicBool::new(false)),
+            app_closed: None,
             transport_admission: None,
             hello_observer: None,
             client_domain: None,
@@ -2954,6 +2967,9 @@ pub struct HostConnection {
     host: Arc<HostInner>,
     ordinary_presence: bool,
     identity: ClientIdentity,
+    // Retirement is shared by every visit captured on this transport.
+    app_visit: Arc<AtomicBool>,
+    app_closed: Option<tokio::sync::watch::Receiver<bool>>,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     hello_observer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     client_domain: Option<Arc<client_domains::Visit>>,
@@ -3049,6 +3065,7 @@ struct FilesSession {
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        self.app_visit.store(true, Ordering::Release);
         if !self.ordinary_presence {
             return;
         }
@@ -3128,7 +3145,20 @@ impl HostConnection {
     /// Existing accepted work continues under its domain owner's authority.
     #[doc(hidden)]
     pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = None;
         self.transport_admission = Some(current);
+    }
+
+    /// Bind only the exact authenticated client Onion session. Its live-table
+    /// sender disappears when the upgrade fails or the socket task exits,
+    /// even if a pending dispatch still owns the port.
+    #[doc(hidden)]
+    pub fn bind_app_job_carrier(&mut self, closed: tokio::sync::watch::Receiver<bool>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = Some(closed);
     }
 
     /// Report the features a client offered, once, after its hello succeeded.
@@ -3201,6 +3231,34 @@ impl HostConnection {
             return Err(HostError::Revoked);
         }
         Ok(member)
+    }
+
+    /// Capture this negotiated remote owner connection for local review.
+    /// No application right is issued by this lookup.
+    ///
+    /// # Errors
+    /// Reject non-owner, unregistered, retired or unbound transports.
+    pub async fn app_job_visit(&self) -> Result<AppJobVisit, HostError> {
+        let admitted = self.transport_admission.as_ref().ok_or(HostError::Revoked)?;
+        if !self.ordinary_presence || self.identity.agent.is_some()
+            || self.identity.principal.kind() != harw_types::PrincipalKind::Human
+            || self.identity.principal.tier() != harw_types::PermissionTier::Owner
+        {
+            return Err(HostError::Revoked);
+        }
+        let member = self.authenticated_membership().await?.ok_or(HostError::Revoked)?;
+        let visit = AppJobVisit {
+            identity: self.identity.clone(),
+            member,
+            host: Arc::downgrade(&self.host),
+            connection: Arc::downgrade(&self.app_visit),
+            closed: self.app_closed.clone().ok_or(HostError::Revoked)?,
+            admitted: Arc::downgrade(admitted),
+        };
+        if !visit.current() {
+            return Err(HostError::Revoked);
+        }
+        Ok(visit)
     }
 
     fn cloud_assistant_owner(
@@ -7954,6 +8012,35 @@ impl SessionPort for HostConnection {
         })
     }
 
+    fn app_adapter_job(
+        &self,
+        request: harw_protocol::app_adapter::Request,
+    ) -> PortFuture<'_, harw_protocol::app_adapter::Reply> {
+        Box::pin(async move {
+            let service = self.host.app_jobs.get().cloned().ok_or(HostError::Revoked)?;
+            let visit = self.app_job_visit().await?;
+            let host = SessionHost { inner: Arc::clone(&self.host) };
+            let bound = visit.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                let epoch = std::num::NonZeroU64::new(host.epoch()).ok_or(HostError::Revoked)?;
+                host.with_live_owner_epoch(epoch, || {
+                    host.with_current_human(&bound.identity, || {
+                        if !bound.current() {
+                            return Err(HostError::Revoked);
+                        }
+                        service.request(&bound, request)
+                    }).ok_or(HostError::Revoked)?
+                }).ok_or(HostError::Revoked)?
+            }).await.map_err(|_| HostError::Revoked)??;
+            if self.authenticated_membership().await?.as_ref() != Some(visit.member())
+                || !visit.current()
+            {
+                return Err(PortError::Revoked);
+            }
+            Ok(reply)
+        })
+    }
+
     fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
         Box::pin(async move {
             let (store, grant) = self.cloud_assistant_owner()?;
@@ -8803,6 +8890,69 @@ impl SessionHost {
             })
             .map_err(|_| HostError::Denied("DoD read already installed".into()))
     }
+}
+
+/// Local evidence only. Neither a bearer grant nor proof of a companion's
+/// caller. A retained visit cannot keep the transport or host alive.
+#[derive(Clone)]
+pub struct AppJobVisit {
+    identity: ClientIdentity,
+    member: crate::membership::VerifiedUserMembership,
+    host: Weak<HostInner>,
+    connection: Weak<AtomicBool>,
+    closed: tokio::sync::watch::Receiver<bool>,
+    admitted: Weak<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl AppJobVisit {
+    /// Membership captured on this connection. Recheck the registry at use.
+    #[must_use]
+    pub fn member(&self) -> &crate::membership::VerifiedUserMembership {
+        &self.member
+    }
+
+    /// Compare host instances, independent of their numeric epoch.
+    #[must_use]
+    pub fn belongs_to(&self, host: &SessionHost) -> bool {
+        self.host.ptr_eq(&Arc::downgrade(&host.inner))
+    }
+
+    /// Identity comparison only. Also require current admission at the effect.
+    #[must_use]
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection) && self.member == other.member
+    }
+
+    /// Checks port lifetime and bound listener admission. Observing retirement
+    /// invalidates all visits on this binding, even if a listener later resumes.
+    #[must_use]
+    pub fn current(&self) -> bool {
+        let Some(retired) = self.connection.upgrade() else { return false; };
+        if retired.load(Ordering::Acquire) { return false; }
+        if !self.host.upgrade().is_some_and(|host| {
+            !host.is_draining() && !host.is_revoked(&self.identity)
+        }) || !self.admitted.upgrade().is_some_and(|current| current())
+            || self.closed.has_changed().is_err() || *self.closed.borrow()
+        {
+            retired.store(true, Ordering::Release);
+            return false;
+        }
+        !retired.load(Ordering::Acquire)
+    }
+}
+
+/// Independently authorized application jobs. Implementations must validate
+/// the live application grant at the effect, not just the device membership.
+pub trait AppJobService: Send + Sync {
+    /// One bounded store operation. Do not re-enter the host or wait for a worker.
+    ///
+    /// # Errors
+    /// Reject missing, stale or mismatched app grants before any effect.
+    fn request(
+        &self,
+        visit: &AppJobVisit,
+        request: harw_protocol::app_adapter::Request,
+    ) -> Result<harw_protocol::app_adapter::Reply, HostError>;
 }
 
 #[cfg(test)]

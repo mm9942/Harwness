@@ -1,0 +1,19 @@
+[package]
+name = "harw-translation-memory"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+harw-app-adapter = { path = "../harw-app-adapter" }
+harw-secrets = { path = "../harw-secrets" }
+secrecy = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
