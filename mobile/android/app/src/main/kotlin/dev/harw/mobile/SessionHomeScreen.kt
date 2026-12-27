@@ -132,7 +132,9 @@ internal fun SessionHomeScreen(
 
     LaunchedEffect(connection, scope, generation, revision) {
         loading = true
-        rows = emptyList()
+        // Keep the last successfully authorized rows visible while a same-generation
+        // refresh is pending. A generation change still creates a fresh screen state.
+        // Never paginate using a cursor from the previous refresh attempt.
         cursor = null
         error = null
         try {
@@ -291,7 +293,7 @@ internal fun SessionHomeScreen(
                     }
                 }
             }
-            IconButton(onClick = { revision++ }, enabled = !loading) {
+            IconButton(onClick = { revision++; connection.refreshProjects() }, enabled = !loading) {
                 Icon(Icons.Outlined.Refresh, stringResource(R.string.unified_home_refresh))
             }
         }
