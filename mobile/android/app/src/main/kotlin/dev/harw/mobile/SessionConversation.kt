@@ -2077,14 +2077,22 @@ internal fun displayedForkPrefix(displayed: List<TranscriptEntry>, index: Int): 
 /** Show only the provider-facing display text, never treat it as Markdown or a command. */
 @Composable
 private fun InlineReasoning(text: String, live: Boolean) {
-    val preview = if (live && text.length > 1_200) "…" + text.takeLast(1_200) else text
-    SelectionContainer {
-        Text(
-            preview, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-            style = MaterialTheme.typography.bodySmall,
-            fontStyle = FontStyle.Italic,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        TextButton(onClick = { expanded = !expanded }) {
+            Text((if (expanded) "▾ " else "▸ ") + stringResource(R.string.live_chat_reasoning_label))
+        }
+        if (expanded) {
+            val preview = if (live && text.length > 1_200) "…" + text.takeLast(1_200) else text
+            SelectionContainer {
+                Text(
+                    preview, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontStyle = FontStyle.Italic,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
