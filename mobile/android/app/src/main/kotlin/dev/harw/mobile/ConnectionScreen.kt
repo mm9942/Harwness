@@ -29,7 +29,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -612,48 +611,58 @@ private fun ContinueWithChatgpt(enabled: Boolean = true, onClick: () -> Unit) {
 internal fun HarwHeader(
     title: String,
     onBack: (() -> Unit)? = null,
+    subtitle: String? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = if (onBack == null) 17.dp else 4.dp, end = 12.dp, top = 3.dp, bottom = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (onBack != null) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = stringResource(R.string.connection_setup_back)) }
-        } else {
-            Surface(shape = RoundedCornerShape(11.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(6.dp).size(27.dp))
+    HarwTitleBar(
+        modifier = Modifier.padding(start = if (onBack == null) pageInset else 4.dp, end = pageInset),
+        leading = {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, stringResource(R.string.connection_setup_back))
+                }
+            } else {
+                Surface(shape = RoundedCornerShape(11.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(6.dp).size(27.dp))
+                }
             }
-        }
-        Column(Modifier.weight(1f).padding(start = 4.dp, top = 6.dp, bottom = 6.dp)) {
-            Text("Harw", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        actions()
-    }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        },
+        title = {
+            Column {
+                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        subtitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        },
+        actions = actions,
+    )
 }
 
 /** Shared, non-modal header for the Local, Cloud and DoD workspace tabs. */
 @Composable
 internal fun HarwWorkspaceHeader(title: String, actions: @Composable RowScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
-            Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(7.dp).size(27.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text("harw", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        actions()
-    }
+    HarwTitleBar(
+        modifier = Modifier.padding(horizontal = pageInset),
+        leading = {
+            Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
+                Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(7.dp).size(27.dp))
+            }
+        },
+        title = {
+            Column {
+                Text("harw", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        },
+        actions = actions,
+    )
 }
 
 @Composable
@@ -674,7 +683,7 @@ internal fun ConnectionBadge(state: WorkspaceState) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(6.dp).background(foreground, CircleShape))
-            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

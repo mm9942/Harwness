@@ -1034,9 +1034,9 @@ pub(crate) fn destination(
         .get(route.provider.as_str())
         .filter(|provider| provider.enabled)
         .ok_or(HostError::Revoked)?;
+    let target = harw_config::ModelRef::new(route.provider.as_str(), route.model.as_str());
     if !config
-        .models
-        .get(route.model.as_str())
+        .find_model(&target)
         .is_some_and(|model| {
             model.id == route.model.as_str() && model.provider == route.provider.as_str()
         })
@@ -1640,6 +1640,27 @@ mod tests {
             }))?,
         );
         let before = destination(&config, &route)?;
+        // The old ID-only map now names another provider. Only the reviewed
+        // pair in the index can satisfy this route.
+        let target = harw_config::ModelRef::new(route.provider.as_str(), route.model.as_str());
+        let model = config.models.remove(route.model.as_str()).ok_or("test model")?;
+        config.models.insert(
+            route.model.as_str().to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "id": route.model.as_str(), "provider": "other-provider",
+            }))?,
+        );
+        assert!(destination(&config, &route).is_err());
+        config.model_index.insert(
+            target,
+            harw_config::ModelEntry {
+                effective: model.clone(),
+                reported: model,
+                own_fields: Default::default(),
+                file: None,
+            },
+        );
+        assert_eq!(before, destination(&config, &route)?);
         config
             .providers
             .get_mut(route.provider.as_str())

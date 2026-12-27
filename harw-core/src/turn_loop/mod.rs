@@ -531,6 +531,7 @@
 //!
 mod api;
 mod background_results;
+mod cancelled_reply;
 pub mod capabilities;
 mod completion;
 mod control;
@@ -4503,16 +4504,11 @@ async fn drive_turn(
         // abort its own retry loop early; this `select!` is the backstop
         // for every provider, cancel-aware or not.
         let respond_session = session.id().clone();
+        let capture = cancelled_reply::PartialReply::attach(&mut request, personal_compose);
         let response = tokio::select! {
             biased;
             _ = control.cancel_token().cancelled() => {
-                return cancel_turn(
-                    session,
-                    handle,
-                    total_usage,
-                    control.cancel_token().reason().unwrap_or(CancelReason::User),
-                )
-                .await;
+                Ok(Err(crate::model::ModelError::Cancelled))
             }
             result = crate::model::with_current_session(
                 respond_session,
@@ -4542,6 +4538,13 @@ async fn drive_turn(
                     ).await)
                 },
             ) => result,
+        };
+        let partial = match &response {
+            Ok(Err(crate::model::ModelError::Cancelled)) => capture.close(),
+            _ => {
+                drop(capture.close());
+                None
+            }
         };
         // The outer error comes only from `before_dispatch`. A stale context
         // source was noticed before anything was sent or written to the
@@ -4578,14 +4581,15 @@ async fn drive_turn(
         let mut response = match response {
             Ok(response) => response,
             Err(crate::model::ModelError::Cancelled) => {
+                let reason = control.cancel_token().reason();
+                if !personal_compose && matches!(reason, Some(CancelReason::User)) {
+                    cancelled_reply::record_user_stop(session, store, &handle, partial).await?;
+                }
                 return cancel_turn(
                     session,
                     handle,
                     total_usage,
-                    control
-                        .cancel_token()
-                        .reason()
-                        .unwrap_or(CancelReason::User),
+                    reason.unwrap_or(CancelReason::User),
                 )
                 .await;
             }

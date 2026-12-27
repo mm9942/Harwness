@@ -10,6 +10,7 @@
 //!   Lesebereich geprüft wird, **bevor** ein Dateisystemzugriff stattfindet.
 //! - [`query`]/[`query_scoped`] — betten die Frage ein, fragen den Index ab,
 //!   lassen Duplikate über `harw_lens_rank::collapse` zusammenfallen.
+//! - [`occurrence::query_occurrences`] prüft Revisionen vor dem Laden und fusioniert Fundstellen.
 //! - [`QueryError`] — der eine Fehlertyp dieser Crate.
 //!
 //! Diese Crate baut und schreibt **keinen** Index — das ist
@@ -121,6 +122,7 @@
 //! `harw-lens-rank` (alle vorgelagert gelandet) und `harw-home` (AW0-02).
 
 mod error;
+pub mod occurrence;
 mod query;
 mod resolve;
 mod selector;

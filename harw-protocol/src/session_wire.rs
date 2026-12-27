@@ -2206,6 +2206,18 @@ pub struct CatalogModel {
     pub input_types: Vec<String>,
     /// `active` | `deprecated` | `retirement_window` | `retired` | `unknown` (string, additive).
     pub lifecycle: String,
+    /// Hidden by the list rule; `None` = unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// Newly found and not yet seen; `None` = unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<bool>,
+    /// Favorite; `None` = unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    /// Stored uses from the configuration; `None` = unknown, empty = none found there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<Vec<String>>,
 }
 
 /// A role binding.
@@ -2550,6 +2562,29 @@ mod tests {
 
     fn ctx<T, E: std::fmt::Display>(result: Result<T, E>, context: &'static str) -> TestResult<T> {
         result.map_err(with_context(context))
+    }
+
+    #[test]
+    fn catalog_model_without_the_new_values_keeps_the_old_json() -> TestResult {
+        let old = r#"{"key":"p/m","id":"m","name":null,"provider":"p","aliases":[],"context_window":null,"max_tokens":null,"reasoning":false,"input_types":[],"lifecycle":"unknown"}"#;
+        let model: CatalogModel = ctx(serde_json::from_str(old), "old catalog model")?;
+        assert_eq!(model.hidden, None);
+        assert_eq!(model.new, None);
+        assert_eq!(model.favorite, None);
+        assert_eq!(model.used_by, None);
+        assert_eq!(ctx(serde_json::to_string(&model), "serialize")?, old);
+
+        let known = CatalogModel {
+            hidden: Some(false),
+            new: Some(true),
+            favorite: Some(false),
+            used_by: Some(Vec::new()),
+            ..model
+        };
+        let text = ctx(serde_json::to_string(&known), "serialize known")?;
+        let back: CatalogModel = ctx(serde_json::from_str(&text), "known catalog model")?;
+        assert_eq!(back, known);
+        Ok(())
     }
 
     fn sid(value: &str) -> TestResult<SessionId> {

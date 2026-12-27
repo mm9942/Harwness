@@ -334,7 +334,16 @@ macro_rules! reviewed_exchange {
                             }
                             // Read from this connection before its only
                             // request, which consumes it.
-                            $(let $shared = connection.$shared();)?
+                            $(
+                                let $shared = connection.$shared();
+                                // Only memory exchanges carry negotiated extensions.
+                                // Refuse locally before sending a rescan to an older host.
+                                if request.action.requires_rescan()
+                                    && (!$shared.spaces || !$shared.rescan)
+                                {
+                                    return Ok(Err(Status::Unsupported));
+                                }
+                            )?
                             let reply = connection
                                 .$method(request.clone(), &cancellation)
                                 .await

@@ -45,7 +45,7 @@ use harw_protocol::uia::{
     AssistantSharedMemorySpace, AssistantSharedMemoryState as State, AssistantTranscriptResidence,
 };
 use harw_session_remote::AssistantMemoryExtensions as Extensions;
-use harw_types::DeviceId;
+use harw_types::{ContentDigest, DeviceId};
 use jiff::{SignedDuration, Timestamp};
 #[cfg(feature = "local-host")]
 use std::sync::Arc;
@@ -59,10 +59,19 @@ const MAX_GRANT_DAYS: u16 = 90;
 
 pub(super) enum Bound {
     Sources {
+        complete: bool,
         access: Access,
         revision: u64,
         sources: Vec<Source>,
     },
+    /// Exact host preview, consumed only by explicit confirmation.
+    RescanReview {
+        space: String,
+        expected: u64,
+        proof: ContentDigest,
+    },
+    /// Only this proof may be used to read an in-flight rescan.
+    RescanPending { proof: ContentDigest },
     Rows {
         access: Access,
         rows: Vec<AssistantMemoryRow>,
@@ -545,6 +554,45 @@ impl Bound {
 
     pub(super) fn action(self, command: Command) -> Result<Action, Status> {
         match (self, command) {
+            (
+                Self::Sources {
+                    complete: true,
+                    access,
+                    revision,
+                    sources,
+                },
+                Command::PreviewMemoryRescan,
+            ) if access.save && access.share && access.rescan && revision > 0 => {
+                let mut selected = sources.into_iter().filter(|source| source.selected_write);
+                let target = selected.next().ok_or(Status::RefreshRequired)?;
+                if selected.next().is_some()
+                    || target.project
+                    || target.shared
+                    || !target.online
+                    || !target.writable
+                {
+                    return Err(Status::Denied);
+                }
+                Ok(Action::PreviewRescan {
+                    space: target.space,
+                    expected: revision,
+                })
+            }
+            (
+                Self::RescanReview {
+                    space,
+                    expected,
+                    proof,
+                },
+                Command::RescanMemory,
+            ) => Ok(Action::Rescan {
+                space,
+                expected,
+                proof,
+            }),
+            (Self::RescanPending { proof }, Command::MemoryRescanStatus) => {
+                Ok(Action::RescanStatus { proof })
+            }
             (Self::Sources { .. }, Command::Search { query }) => {
                 Ok(Action::Search { query, offset: 0 })
             }
@@ -553,6 +601,7 @@ impl Bound {
                     access,
                     revision,
                     sources,
+                    ..
                 },
                 Command::Select { read, write },
             ) if access.select => selection(&sources, revision, read, write),
@@ -1593,6 +1642,7 @@ pub(super) fn project(
         revoke: reply.access.revoke,
         share,
         release: known.release,
+        rescan: known.rescan && share,
         // Before `select` is narrowed to what this overview can replace.
         settings: share && reply.access.select,
     };
@@ -1621,6 +1671,7 @@ pub(super) fn project(
                 })
                 .collect::<Vec<_>>();
             let next = Bound::Sources {
+                complete: !reply.partial,
                 access,
                 revision,
                 sources: sources.clone(),
@@ -1673,6 +1724,46 @@ pub(super) fn project(
                 Some(Binding::Memory(next)),
             )
         }
+        Outcome::RescanPreview {
+            space,
+            expected,
+            provider,
+            model,
+            origin,
+            proof,
+        } if known.rescan && share && !reply.partial => (
+            View::MemoryRescanPreview {
+                space: space.clone(),
+                provider,
+                model,
+                origin,
+            },
+            Some(Binding::Memory(Bound::RescanReview {
+                space,
+                expected,
+                proof,
+            })),
+        ),
+        Outcome::RescanPending { proof } if known.rescan && share && !reply.partial => (
+            View::MemoryRescanPending,
+            Some(Binding::Memory(Bound::RescanPending { proof })),
+        ),
+        Outcome::Rescanned {
+            scanned,
+            skipped,
+            added,
+            existing,
+            limited,
+        } if known.rescan && share && !reply.partial => (
+            View::MemoryRescanned {
+                scanned,
+                skipped,
+                added,
+                existing,
+                limited,
+            },
+            None,
+        ),
         Outcome::Changed { revision, replay } => (View::Applied { revision, replay }, None),
         Outcome::Conflict { current_revision } => (View::Conflict { current_revision }, None),
         Outcome::Shared { result } if share => {
@@ -1695,7 +1786,10 @@ pub(super) fn project(
             let (view, next) = project_releases(*result, access, reply.checked_at)?;
             (view, Some(Binding::Memory(next)))
         }
-        Outcome::Shared { .. }
+        Outcome::RescanPreview { .. }
+        | Outcome::RescanPending { .. }
+        | Outcome::Rescanned { .. }
+        | Outcome::Shared { .. }
         | Outcome::Profile { .. }
         | Outcome::Rights { .. }
         | Outcome::Settings { .. }
@@ -1722,6 +1816,7 @@ mod tests {
         Extensions {
             spaces: all,
             release: all,
+            rescan: all,
         }
     }
 
@@ -1735,6 +1830,7 @@ mod tests {
                 revoke: true,
                 share: false,
                 release: false,
+                rescan: false,
                 settings: false,
             },
             rows: vec![AssistantMemoryRow {
@@ -1984,6 +2080,7 @@ mod tests {
 
     fn sources(share: bool) -> Bound {
         Bound::Sources {
+            complete: true,
             access: Access {
                 view: true,
                 save: true,
@@ -1992,10 +2089,267 @@ mod tests {
                 revoke: true,
                 share,
                 release: share,
+                rescan: share,
                 settings: share,
             },
             revision: 1,
             sources: vec![],
+        }
+    }
+
+    fn rescan_overview() -> Bound {
+        let mut bound = sources(true);
+        if let Bound::Sources {
+            revision, sources, ..
+        } = &mut bound
+        {
+            *revision = 7;
+            sources.push(Source {
+                space: "host-selected".into(),
+                project: false,
+                shared: false,
+                online: true,
+                writable: true,
+                read_position: None,
+                selected_write: true,
+            });
+        }
+        bound
+    }
+
+    #[test]
+    fn rescan_uses_only_the_host_selected_personal_write_space_and_revision() {
+        assert!(matches!(
+            rescan_overview().action(Command::PreviewMemoryRescan),
+            Ok(Action::PreviewRescan { space, expected: 7 }) if space == "host-selected"
+        ));
+        let changes: [fn(&mut Source); 5] = [
+            |source| source.selected_write = false,
+            |source| source.writable = false,
+            |source| source.online = false,
+            |source| source.shared = true,
+            |source| source.project = true,
+        ];
+        for change in changes {
+            let mut bound = rescan_overview();
+            if let Bound::Sources { sources, .. } = &mut bound {
+                change(&mut sources[0]);
+            }
+            assert!(bound.action(Command::PreviewMemoryRescan).is_err());
+        }
+        for (save, share, revision) in [(false, true, 7), (true, false, 7), (true, true, 0)] {
+            let mut bound = rescan_overview();
+            if let Bound::Sources {
+                access,
+                revision: expected,
+                ..
+            } = &mut bound
+            {
+                access.save = save;
+                access.share = share;
+                *expected = revision;
+            }
+            assert!(bound.action(Command::PreviewMemoryRescan).is_err());
+        }
+        let mut duplicate = rescan_overview();
+        if let Bound::Sources { sources, .. } = &mut duplicate {
+            sources.push(sources[0].clone());
+        }
+        assert!(duplicate.action(Command::PreviewMemoryRescan).is_err());
+        assert!(sources(true).action(Command::PreviewMemoryRescan).is_err());
+        assert!(metadata().action(Command::PreviewMemoryRescan).is_err());
+        assert!(
+            inspected(|_| {})
+                .1
+                .action(Command::PreviewMemoryRescan)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rescan_start_and_status_require_their_exact_preceding_host_page() {
+        let proof = ContentDigest::of(b"host-bound-rescan-preview");
+        let preview = || Bound::RescanReview {
+            space: "host-selected".into(),
+            expected: 7,
+            proof,
+        };
+        let start = preview().action(Command::RescanMemory);
+        assert!(
+            matches!(start, Ok(Action::Rescan { space, expected: 7, proof: held })
+            if space == "host-selected" && held == proof)
+        );
+        assert!(preview().action(Command::MemoryRescanStatus).is_err());
+        assert!(preview().action(Command::PreviewMemoryRescan).is_err());
+        let pending = || Bound::RescanPending { proof };
+        assert!(matches!(pending().action(Command::MemoryRescanStatus),
+            Ok(Action::RescanStatus { proof: held }) if held == proof));
+        assert!(pending().action(Command::RescanMemory).is_err());
+        assert!(pending().action(Command::PreviewMemoryRescan).is_err());
+        assert!(rescan_overview().action(Command::RescanMemory).is_err());
+        assert!(
+            rescan_overview()
+                .action(Command::MemoryRescanStatus)
+                .is_err()
+        );
+        let mut partial = rescan_overview();
+        if let Bound::Sources { complete, .. } = &mut partial {
+            *complete = false;
+        }
+        assert!(partial.action(Command::PreviewMemoryRescan).is_err());
+    }
+
+    #[test]
+    fn rescan_requires_a_fresh_overview_with_bound_sharing_authority() {
+        let now = Instant::now();
+        let page = |sharing, until| Authority {
+            grant: NonZeroU64::MIN,
+            sharing,
+            until,
+            state: Binding::Memory(rescan_overview()),
+        };
+        assert!(matches!(
+            page(Some(NonZeroU64::MIN), now + Duration::from_secs(5))
+                .resolve(Command::PreviewMemoryRescan, now),
+            Ok(super::super::Action::Memory(Action::PreviewRescan {
+                expected: 7,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            page(None, now + Duration::from_secs(5)).resolve(Command::PreviewMemoryRescan, now),
+            Err(Status::RefreshRequired)
+        ));
+        assert!(matches!(
+            page(Some(NonZeroU64::MIN), now).resolve(Command::PreviewMemoryRescan, now),
+            Err(Status::RefreshRequired)
+        ));
+    }
+
+    fn rescan_reply(
+        result: Outcome,
+        partial: bool,
+    ) -> Result<AssistantMemoryReply, serde_json::Error> {
+        let now = Timestamp::UNIX_EPOCH;
+        serde_json::from_value(serde_json::json!({
+            "instance": {
+                "key": {
+                    "scope": {
+                        "issuer": "host", "issuer_key_fingerprint": vec![1; 32],
+                        "tenant": "home", "user_id": "owner",
+                    },
+                    "instance_id": "research",
+                },
+                "coordinator": {
+                    "node": "host", "key_fingerprint": vec![2; 32], "epoch": 1,
+                },
+            },
+            "definition": {
+                "id": "research", "revision": 1,
+                "digest": ContentDigest::of(b"definition"),
+            },
+            "config_revision": 1, "grant_revision": 1, "sharing_revision": 1,
+            "checked_at": now, "expires_at": now + SignedDuration::from_secs(60),
+            "access": {
+                "view": true, "save": true, "forget": true, "select": true, "revoke": true,
+            },
+            "writable": true, "partial": partial, "result": result,
+        }))
+    }
+
+    #[test]
+    fn rescan_projection_preserves_the_host_preview_pending_proof_and_counts() -> TestResult {
+        let proof = ContentDigest::of(b"preview");
+        let preview = || Outcome::RescanPreview {
+            space: "host-selected".into(),
+            expected: 7,
+            provider: "selected-provider".into(),
+            model: "selected-model".into(),
+            origin: Some("https://selected-origin.example".into()),
+            proof,
+        };
+        let shown = project(rescan_reply(preview(), false)?, None, known(true))
+            .map_err(|_| "preview refused")?;
+        assert!(matches!(shown.result,
+            View::MemoryRescanPreview { space, provider, model, origin }
+                if space == "host-selected" && provider == "selected-provider"
+                    && model == "selected-model"
+                    && origin.as_deref() == Some("https://selected-origin.example")));
+        assert!(matches!(shown.next,
+            Some(Binding::Memory(Bound::RescanReview { expected: 7, proof: held, .. })) if held == proof));
+        let pending = project(
+            rescan_reply(Outcome::RescanPending { proof }, false)?,
+            None,
+            known(true),
+        )
+        .map_err(|_| "pending refused")?;
+        assert!(matches!(pending.result, View::MemoryRescanPending));
+        assert!(matches!(pending.next,
+            Some(Binding::Memory(Bound::RescanPending { proof: held })) if held == proof));
+        let result = || Outcome::Rescanned {
+            scanned: 8,
+            skipped: 2,
+            added: 3,
+            existing: 3,
+            limited: true,
+        };
+        let complete = project(rescan_reply(result(), false)?, None, known(true))
+            .map_err(|_| "completed rescan refused")?;
+        assert!(matches!(
+            complete.result,
+            View::MemoryRescanned {
+                scanned: 8,
+                skipped: 2,
+                added: 3,
+                existing: 3,
+                limited: true
+            }
+        ));
+        assert!(complete.next.is_none());
+        for (partial, negotiated) in [(true, true), (false, false)] {
+            for outcome in [preview(), Outcome::RescanPending { proof }, result()] {
+                assert!(matches!(
+                    project(rescan_reply(outcome, partial)?, None, known(negotiated)),
+                    Err(Status::Unavailable)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rescan_confirmation_and_status_cannot_outlive_their_authority() {
+        let now = Instant::now();
+        let proof = ContentDigest::of(b"preview");
+        for (sharing, until) in [
+            (None, now + Duration::from_secs(5)),
+            (Some(NonZeroU64::MIN), now),
+        ] {
+            for confirm in [false, true] {
+                let authority = Authority {
+                    grant: NonZeroU64::MIN,
+                    sharing,
+                    until,
+                    state: Binding::Memory(if confirm {
+                        Bound::RescanReview {
+                            space: "host-selected".into(),
+                            expected: 7,
+                            proof,
+                        }
+                    } else {
+                        Bound::RescanPending { proof }
+                    }),
+                };
+                let command = if confirm {
+                    Command::RescanMemory
+                } else {
+                    Command::MemoryRescanStatus
+                };
+                assert!(matches!(
+                    authority.resolve(command, now),
+                    Err(Status::RefreshRequired)
+                ));
+            }
         }
     }
 
@@ -2241,6 +2595,7 @@ mod tests {
             revoke: true,
             share,
             release: share,
+            rescan: share,
             settings: share,
         }
     }

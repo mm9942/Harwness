@@ -396,7 +396,7 @@ impl RuntimeAssembly {
             None,
             Some(provider),
         );
-        let image_input = declared_image_input(&self.config.models, provider, model);
+        let image_input = declared_image_input(&self.config, provider, model);
         let provider_id = selection.provider.clone();
         let model_id = selection.model.clone();
         let direct_xai = selection.exact_http_backend
@@ -1405,16 +1405,21 @@ impl Drop for LoadedFiles {
 /// What the configuration says about images. The catalogue only confirms,
 /// because its silence is no knowledge about a configured model.
 fn declared_image_input(
-    models: &std::collections::HashMap<String, harw_config::ModelToml>,
+    config: &harw_config::ResolvedConfig,
     provider: &str,
     model: &str,
 ) -> Option<bool> {
-    let configured: Vec<_> = models
-        .values()
-        .filter(|entry| {
-            entry.provider == provider
-                && (entry.id == model || entry.aliases.iter().any(|alias| alias == model))
-        })
+    // `models_of` keeps one entry per ID, so the old map is read as well.
+    let configured: Vec<_> = config
+        .models_of(provider)
+        .into_iter()
+        .chain(
+            config
+                .models
+                .values()
+                .filter(|entry| entry.provider == provider),
+        )
+        .filter(|entry| entry.id == model || entry.aliases.iter().any(|alias| alias == model))
         .collect();
     // Several files can name one model. The provider refuses images as soon as
     // one of them does.
@@ -2423,9 +2428,43 @@ mod tests {
             (vec![silent.clone(), takes], Some(true)),
             (vec![silent, foreign], None),
         ] {
-            let models = entries.into_iter().collect();
-            assert_eq!(declared_image_input(&models, PROVIDER, MODEL), expected);
+            let config = harw_config::ResolvedConfig {
+                models: entries.into_iter().collect(),
+                ..Default::default()
+            };
+            assert_eq!(declared_image_input(&config, PROVIDER, MODEL), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn image_support_belongs_to_the_provider_and_model_pair() -> Result {
+        let entry = |provider: &str, extra: &str| {
+            toml::from_str::<harw_config::ModelToml>(&format!(
+                "id = '{MODEL}'\nprovider = '{provider}'\n{extra}\n"
+            ))
+        };
+        // Only the index still holds the model of the first provider.
+        let refuses = entry(PROVIDER, "[capabilities]\nimage_input = false")?;
+        let mut config = harw_config::ResolvedConfig::default();
+        config.model_index.insert(
+            harw_config::ModelRef::new(PROVIDER, MODEL),
+            harw_config::ModelEntry {
+                effective: refuses.clone(),
+                reported: refuses,
+                own_fields: std::collections::BTreeSet::new(),
+                file: None,
+            },
+        );
+        config.models.insert(
+            MODEL.to_owned(),
+            entry("elsewhere", "input_types = ['image']")?,
+        );
+        assert_eq!(declared_image_input(&config, PROVIDER, MODEL), Some(false));
+        assert_eq!(
+            declared_image_input(&config, "elsewhere", MODEL),
+            Some(true)
+        );
         Ok(())
     }
 

@@ -1275,6 +1275,24 @@ impl JobStore {
         self.cancel_selected(work_id, request, CancelTarget::Blocked)
     }
 
+    /// For an owner-authorized operation. Check the reviewed snapshot while the
+    /// job lock is held, before the cancellation is published.
+    pub fn cancel_exact_checked(
+        &self,
+        expected: &StoredJob,
+        request: &CancelRequest,
+        current: impl FnOnce() -> bool,
+    ) -> SessionStoreResult<CancellationTransition> {
+        let id = &expected.job.id;
+        self.cancel_selected_when(id, request, CancelTarget::Active, |store| {
+            let actual = store.load(id.as_str())?;
+            if actual != *expected || actual.revision == u64::MAX || !current() {
+                return Err(SessionStoreError::JobClaimChanged { work_id: id.clone() });
+            }
+            Ok(())
+        })
+    }
+
     fn cancel_selected(
         &self,
         work_id: &WorkId,
@@ -2397,6 +2415,43 @@ mod tests {
             ),
             Err(SessionStoreError::LeaseTokenMismatch { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_checked_cancel_refuses_stale_or_revoked_then_fences() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let ready = record("work-audio-cancel")?;
+        store.admit(&ready)?;
+        let id = &ready.job.id;
+        let stale = store.get(id)?;
+        let now = Timestamp::now();
+        let claim = claim_for(&store, id, now)?;
+        let request = CancelRequest {
+            cancelled_at: now.checked_add(SignedDuration::from_secs(1))
+                .map_err(ctx("now + 1s"))?,
+            cancelled_by: operator(),
+            reason: "owner cancelled dictation".into(),
+        };
+        let mut called = false;
+        let stale_result = store.cancel_exact_checked(&stale, &request, || {
+            called = true;
+            true
+        });
+        assert!(matches!(stale_result, Err(SessionStoreError::JobClaimChanged { .. })));
+        assert!(!called);
+        let current = store.get(id)?;
+        assert_eq!(current.job.state, JobState::Running);
+        let denied = store.cancel_exact_checked(&current, &request, || false);
+        assert!(matches!(denied, Err(SessionStoreError::JobClaimChanged { .. })));
+        assert_eq!(store.get(id)?, current);
+        let stopped = store.cancel_exact_checked(&current, &request, || true)?;
+        assert_eq!(stopped.previous_state, JobState::Running);
+        let row = store.get(id)?;
+        assert_eq!(row.job.state, JobState::Cancelled);
+        assert!(row.lease_epoch > claim.token.epoch);
+        assert!(row.lease.is_none());
         Ok(())
     }
 

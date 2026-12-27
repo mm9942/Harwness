@@ -12,7 +12,7 @@
 
 ## Global constraints
 
-- Exact phone node/device phone-efce17fa6e840442e9c895ba3a853990; tenant mobile; target gateway-mobile. Resolve its current complete key fingerprint from the trusted registry.
+- Exact phone node/device <phone-device-id>; tenant mobile; target gateway-mobile. Resolve its current complete key fingerprint from the trusted registry.
 - No global tier raise, generic root fallback, agent access, model approval bypass, or silent change of isolated execution semantics.
 - Do not cap model/Harw output. Stream terminal/command bytes through existing bounded transport backpressure and truthful gap reporting.
 - No Cargo log tailing or regular status queries. Wait for process completion; read the relevant error once on failure.

@@ -5,11 +5,11 @@ pub(crate) use access::review_access;
 mod catalog;
 mod conversation;
 pub(crate) use conversation::{
-    exclude_message, kept_out, may_learn_from, may_remember, may_teach, require_remembered,
-    session_of,
+    ReviewPermissions, exclude_message, kept_out, may_learn_from, may_remember, may_teach,
+    require_remembered, session_of,
 };
 mod episodes;
-pub(crate) use episodes::MarkedTurn;
+pub(crate) use episodes::{MarkedTurn, ReviewEvidence, fresh_pairs};
 mod event;
 mod ingest;
 pub(crate) mod lessons;

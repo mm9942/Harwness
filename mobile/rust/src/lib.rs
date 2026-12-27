@@ -342,7 +342,10 @@ pub use core::cloud_library::{
     CloudLibraryCaptionAccess, CloudLibraryGeneratedCaption, MobileCloudLibraryAsset,
     MobileCloudLibraryCommand, MobileCloudLibraryReply, MobileCloudLibraryScope,
 };
-pub use core::local_assistant_sessions::LocalAssistantSessionAccess;
+pub use core::local_assistant_sessions::{
+    LocalAssistantSessionAccess, MobileLocalMemoryPage, MobileLocalReviewSource,
+    local_memory_suggestions, memory_review_prompt, memory_review_selection,
+};
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::media_preview::{MobileMediaPreview, MobileMediaPreviewMode, MobileMediaScope};
 #[cfg(feature = "onion")]
@@ -453,6 +456,10 @@ pub use uia::{
 };
 
 uniffi::setup_scaffolding!();
+
+// Keep the component and its registration state in this owner library.
+#[cfg(feature = "paired-app-owner")]
+harw_app_paired_ffi::uniffi_reexport_scaffolding!();
 
 #[cfg(test)]
 mod tests;

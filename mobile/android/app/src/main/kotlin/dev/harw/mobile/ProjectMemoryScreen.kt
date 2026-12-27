@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -1014,7 +1013,7 @@ internal fun ProjectMemoryHost(
             Column(Modifier.fillMaxSize()) {
                 HarwHeader(title = pageTitle(model, page), onBack = model::back) {}
                 LazyColumn(
-                    contentPadding = PaddingValues(12.dp),
+                    contentPadding = pageListPadding(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     model.notice?.let { notice -> item { NoticeLine(notice) } }

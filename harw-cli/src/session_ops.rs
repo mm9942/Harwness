@@ -19,6 +19,8 @@
 //! - Slice 3 (global writes): plan, park behind a step-up ([`StepUpRegistry`]),
 //!   write only after `stepup.confirm`. Gated by
 //!   `harw_ops::command_meta::REMOTE_ENABLED_SLICE` (see [`HostedOps::stepup_enabled`]).
+//!   Removing a model or provider is refused here: the gateway cannot see which
+//!   model a running session uses.
 //!
 //! A session of a project with isolated memory gets a context of its part
 //! ([`PartHome`]) for the few commands that read the project, and the profile's
@@ -44,7 +46,7 @@ use harw_operations::{OpContext, OpError, OpOutput};
 use harw_ops::command_meta::{RemoteResolved, resolve_profile_uia, resolve_remote};
 use harw_ops::models::{ProfileUiaChange, apply_profile_uia_change, plan_profile_uia_change};
 use harw_ops::provider::{
-    ProviderPlan, ProviderStepUpPort, RemoteManage, StagedKeyInfo, StagedKeyShape,
+    ProviderChange, ProviderPlan, ProviderStepUpPort, RemoteManage, StagedKeyInfo, StagedKeyShape,
     StagedSecretPort, StagedStepUp,
 };
 use harw_ops::settings::{ConfigChange, RemoteConfigCeiling};
@@ -75,6 +77,11 @@ const SESSION_ACCEPTED: &str = "übernommen";
 /// The project of the session cannot be verified. Never names the cause, which
 /// may contain paths or ids.
 const PROJECT_UNVERIFIED: &str = "Das Projekt dieses Gesprächs lässt sich nicht prüfen.";
+
+/// No session controller is reachable here, so the check of the model a running
+/// session uses cannot run.
+const REMOVAL_UNCHECKED: &str = "Aus der Ferne wird nichts entfernt: Welches Modell eine \
+    laufende Sitzung nutzt, lässt sich hier nicht prüfen. Bitte am Gateway entfernen.";
 
 /// The listener owns the live enrollment and peer pin checks. At commit,
 /// hold its human policy lock while checking and performing the write.
@@ -134,6 +141,15 @@ fn part_access(path: &str, verb: &RemoteVerb, args: &[String]) -> PartAccess {
             PartAccess::Profile
         }
         _ => PartAccess::Refused,
+    }
+}
+
+/// `/models remove` and `/models manage remove`.
+fn removes_model(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("remove") => true,
+        Some("manage") => args.get(1).is_some_and(|change| change == "remove"),
+        _ => false,
     }
 }
 
@@ -553,6 +569,14 @@ impl HostedOps {
         now: Timestamp,
     ) -> CommandRunResult {
         let verb = invocation.verb;
+        let removal = match adapter.path() {
+            "/models" => removes_model(&args),
+            "/provider" => args.first().is_some_and(|sub| sub == "remove"),
+            _ => false,
+        };
+        if removal {
+            return refused_code(refusal_codes::NOT_AVAILABLE, REMOVAL_UNCHECKED);
+        }
         match adapter.path() {
             "/provider" => {
                 let port = Arc::new(ProviderStepUpAdapter {
@@ -779,9 +803,27 @@ impl HostedOps {
                     grant: grant_for(caller),
                     verb,
                 };
+                if removes_model(&args) {
+                    return Ok(refused_code(
+                        refusal_codes::NOT_AVAILABLE,
+                        REMOVAL_UNCHECKED,
+                    ));
+                }
                 let ctx = self.op_context(caller, None, Some(invocation), None);
                 match harw_ops::models::plan_models_change(&ctx, &args) {
                     Ok(change) if change.canonical == canonical => {
+                        let mut args = args;
+                        // `manage` only previews without the digest of the
+                        // confirmed plan.
+                        if change.action == "manage" {
+                            let Some(digest) = change.digest else {
+                                return Ok(refused_code(
+                                    refusal_codes::OP_FAILED,
+                                    "Prüfsumme fehlt",
+                                ));
+                            };
+                            args.extend(["--confirm".to_owned(), digest]);
+                        }
                         dispatch_result(adapter.dispatch(&ctx, args).await, verb.effect)
                     }
                     Ok(_) => refused_code(
@@ -792,6 +834,12 @@ impl HostedOps {
                 }
             }
             StagedOp::Provider(plan) => {
+                if matches!(plan.change, ProviderChange::Remove { .. }) {
+                    return Ok(refused_code(
+                        refusal_codes::NOT_AVAILABLE,
+                        REMOVAL_UNCHECKED,
+                    ));
+                }
                 let resolver = harw_provider_http::url_guard::SystemResolver;
                 if let Err(error) = harw_ops::provider::guard_plan(&plan, &resolver).await {
                     return Ok(op_refusal(error));
@@ -1178,6 +1226,19 @@ fn context_on(
 ) -> OpContext {
     let mut services = ServiceMap::new();
     services.insert(Arc::clone(home));
+    // Preserve the authenticated actor, including non-human callers. A
+    // narrowed session must never inherit the identity's higher tier.
+    let principal = &caller.identity.principal;
+    services.insert::<harw_types::Principal>(harw_types::Principal::trusted_ingress(
+        principal.kind(),
+        principal.id(),
+        principal.surface(),
+        principal.tier().min(caller.tier),
+    ));
+    // Without it, removals would not see the models of personal UIAs.
+    services.insert::<harw_ops::model_admin::SharedModelUseSource>(
+        crate::models::model_use_source::shared(home),
+    );
     if let Some(jobs) = jobs {
         services.insert(jobs);
     }
@@ -1565,6 +1626,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_operations_keep_the_actor_and_only_the_narrower_tier() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        for (kind, identity_tier, effective) in [
+            (PrincipalKind::Human, PermissionTier::Owner, PermissionTier::Operator),
+            (PrincipalKind::Model, PermissionTier::Operator, PermissionTier::Owner),
+            (PrincipalKind::Operation, PermissionTier::Owner, PermissionTier::Owner),
+        ] {
+            let mut source = caller(OWNER_CAPS);
+            source.tier = effective;
+            source.identity.principal = Principal::trusted_ingress(
+                kind,
+                "authenticated-test-actor",
+                IngressSurface::Gateway,
+                identity_tier,
+            );
+            let op = ops.op_context(&source, None, None, None);
+            let bound = op.service::<Principal>().ok_or(TestError::Missing("principal"))?;
+            assert_eq!(bound.kind(), kind);
+            assert_eq!(bound.id(), source.identity.principal.id());
+            assert_eq!(bound.surface(), IngressSurface::Gateway);
+            assert_eq!(bound.tier(), identity_tier.min(effective));
+            if kind != PrincipalKind::Human {
+                assert!(matches!(
+                    harw_ops::model_admin::provider_uses(&op, "unused"),
+                    Err(OpError::NotAvailable(_))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn status_and_models_show_like_tui() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let ops = ops(dir.path())?;
@@ -1899,6 +1993,181 @@ mod tests {
             harw_protocol::session_wire::ProviderAuthKind::Unknown
         )));
         assert_eq!(result.live.model.as_deref(), Some("m1"));
+        Ok(())
+    }
+
+    /// The verb of a command line as if the global slice were enabled.
+    fn global_invocation<'a>(
+        ops: &'a HostedOps,
+        caller: &OpsCaller,
+        path: &str,
+        args: &[String],
+    ) -> TestResult<(&'a CommandAdapter, RemoteInvocation)> {
+        let adapter = ops
+            .adapters
+            .iter()
+            .find(|a| a.path() == path)
+            .ok_or(TestError::Missing("command adapter"))?;
+        let grant = grant_for(caller);
+        let verb = adapter
+            .allows_remote_invocation(
+                harw_ops::command_meta::remote_policy(path),
+                &grant,
+                RemoteSlice::Global,
+                args,
+            )
+            .map_err(|refusal| TestError::Unexpected(refusal.reason_de()))?;
+        Ok((adapter, RemoteInvocation { grant, verb }))
+    }
+
+    /// Parks a `/models` line behind the slice gate, which is closed in this
+    /// build.
+    fn park_models(
+        ops: &HostedOps,
+        caller: &OpsCaller,
+        args: &[String],
+        canonical: String,
+    ) -> TestResult<StepUpConfirmParams> {
+        let (adapter, invocation) = global_invocation(ops, caller, "/models", args)?;
+        challenge_of(&ops.request_stepup(
+            caller,
+            "models.manage".to_owned(),
+            "models".to_owned(),
+            canonical.clone(),
+            StagedOp::Dispatch {
+                path: adapter.path().to_owned(),
+                args: args.to_vec(),
+                canonical,
+                verb: invocation.verb,
+            },
+            Timestamp::now(),
+        ))
+    }
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_manage_change_is_applied_and_a_changed_one_refused() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, _, _) = uia_fixture(dir.path())?;
+        let owner = caller(OWNER_CAPS);
+        let prefs = ops.bound.profile_dir.join("model-prefs.toml");
+        let args = words("manage favorite p1/m2");
+        let (_, invocation) = global_invocation(&ops, &owner, "/models", &args)?;
+        let context = ops.op_context(&owner, None, Some(invocation), None);
+        let change = harw_ops::models::plan_models_change(&context, &args).map_err(ctx("plan"))?;
+
+        let changed = park_models(&ops, &owner, &args, format!("{} ", change.canonical))?;
+        let stale = ops
+            .confirm_at(&owner, &changed, Timestamp::now(), true)
+            .await
+            .map_err(ctx("changed"))?;
+        assert_eq!(code(&stale), refusal_codes::STALE, "{stale:?}");
+        assert!(!prefs.exists());
+
+        let confirm = park_models(&ops, &owner, &args, change.canonical)?;
+        let done = ops
+            .confirm_at(&owner, &confirm, Timestamp::now(), true)
+            .await
+            .map_err(ctx("confirm"))?;
+        assert!(done.ok, "{done:?}");
+        let data = done.data.ok_or(TestError::Missing("applied data"))?;
+        assert_eq!(data["action"], "manage");
+        assert_ne!(data["status"], "preview");
+        assert!(prefs.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removals_are_refused_without_the_live_session() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, _, _) = uia_fixture(dir.path())?;
+        let owner = caller(OWNER_CAPS);
+        let provider = ops.bound.profile_dir.join("providers/p1.toml");
+        let before = read_bytes(&provider);
+        let lines = ["remove p1/m2", "manage remove p1/m2"];
+        for (index, line) in lines.into_iter().enumerate() {
+            let args = words(line);
+            let (adapter, invocation) = global_invocation(&ops, &owner, "/models", &args)?;
+            let staged = ops
+                .stage_global(
+                    &owner,
+                    None,
+                    adapter,
+                    args.clone(),
+                    invocation,
+                    Timestamp::now(),
+                )
+                .await;
+            assert_eq!(code(&staged), refusal_codes::NOT_AVAILABLE, "{line}");
+            assert!(staged.stepup.is_none(), "{line}");
+
+            let confirm = park_models(&ops, &owner, &args, format!("parked {index}"))?;
+            let done = ops
+                .confirm_at(&owner, &confirm, Timestamp::now(), true)
+                .await
+                .map_err(ctx("confirm"))?;
+            assert_eq!(code(&done), refusal_codes::NOT_AVAILABLE, "{line}");
+        }
+        assert_eq!(read_bytes(&provider), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_removal_is_refused_without_the_live_session() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, _, _) = uia_fixture(dir.path())?;
+        let owner = caller(OWNER_CAPS);
+        // Unused, so that planning its removal succeeds.
+        let provider = ops.bound.profile_dir.join("providers/p2.toml");
+        std::fs::write(
+            &provider,
+            "name='p2'\napi='openai-chat'\nbase_url='http://127.0.0.1:31124/v1'\n",
+        )
+        .map_err(ctx("provider"))?;
+        let args = words("remove p2");
+        let (adapter, invocation) = global_invocation(&ops, &owner, "/provider", &args)?;
+        let staged = ops
+            .stage_global(
+                &owner,
+                None,
+                adapter,
+                args.clone(),
+                invocation,
+                Timestamp::now(),
+            )
+            .await;
+        assert_eq!(code(&staged), refusal_codes::NOT_AVAILABLE, "{staged:?}");
+        assert!(staged.stepup.is_none(), "{staged:?}");
+
+        // Park the plan past that refusal: the confirmation checks on its own.
+        let port = Arc::new(ProviderStepUpAdapter {
+            stepups: Arc::clone(&ops.stepups),
+            identity: owner.identity.clone(),
+            issued: Mutex::new(None),
+        });
+        let manage = Arc::new(RemoteManage {
+            stepup: Arc::clone(&port) as Arc<dyn ProviderStepUpPort>,
+            secrets: Arc::new(ops.key_port(&owner.identity)),
+            resolver: Arc::new(harw_provider_http::url_guard::SystemResolver),
+        });
+        let context = ops.op_context(&owner, None, Some(invocation), Some(manage));
+        let out = adapter
+            .dispatch(&context, args)
+            .await
+            .map_err(ctx("plan removal"))?;
+        let challenge = port
+            .take_issued()
+            .ok_or(TestError::Missing("parked removal"))?;
+        let confirm = challenge_of(&stepup_result(out.text, out.data, challenge))?;
+        let done = ops
+            .confirm_at(&owner, &confirm, Timestamp::now(), true)
+            .await
+            .map_err(ctx("confirm"))?;
+        assert_eq!(code(&done), refusal_codes::NOT_AVAILABLE, "{done:?}");
+        assert!(provider.exists());
         Ok(())
     }
 

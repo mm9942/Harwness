@@ -318,3 +318,104 @@ fn lane_limit_symlink_is_neither_followed_nor_replaced() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+mod paired_jobs {
+    use super::*;
+
+    const KIND: &str = "app-adapter.private-translate.v1";
+
+    fn seat(root: &Path, private: &Records, job: &StoredJob) -> TestResult<ProfileAdmission> {
+        ProfileAdmission::reserve_paired(root, [1, 1], private, job, HOLDER, |_| Ok(false))
+            .map_err(ctx("private reserve"))?
+            .ok_or(TestError::Missing("private seat"))
+    }
+
+    #[test]
+    fn private_claim_and_ordinary_worker_share_one_limit() -> TestResult {
+        let profile = tempfile::tempdir().map_err(ctx("profile"))?;
+        let private = tempfile::tempdir().map_err(ctx("private"))?;
+        let root = profile.path();
+        let ordinary = Records::create_ambient(root).map_err(ctx("ordinary"))?;
+        let jobs = Records::create_ambient(private.path()).map_err(ctx("app"))?;
+        let app = ready(&jobs, "paired", KIND)?;
+        let other = ready(&ordinary, "ordinary", "work_driver")?;
+        assert!(reserve(root, &app).is_err());
+        assert!(ProfileAdmission::reserve_paired(
+            root, DEFAULTS, &jobs, &other, HOLDER, |_| Ok(false),
+        ).is_err());
+        let admission = seat(root, &jobs, &app)?;
+        let token = claim(&jobs, &app)?;
+        let permit = admission.activate(&token).map_err(ctx("activate"))?;
+        assert_eq!(counts(root, LANE_WORK_DRIVER)?, (1, 1, 0));
+        assert!(reserve(root, &other)?.is_none());
+        finish(&jobs, Running { claim: token, permit })?;
+        assert_eq!(counts(root, LANE_WORK_DRIVER)?, (1, 0, 1));
+        assert!(reserve(root, &other)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn same_id_in_another_store_never_activates_or_releases_the_charge() -> TestResult {
+        let profile = tempfile::tempdir().map_err(ctx("profile"))?;
+        let a = tempfile::tempdir().map_err(ctx("first"))?;
+        let b = tempfile::tempdir().map_err(ctx("second"))?;
+        let root = profile.path();
+        let first = Records::create_ambient(a.path()).map_err(ctx("app"))?;
+        let second = Records::create_ambient(b.path()).map_err(ctx("other app"))?;
+        let job = ready(&first, "same-id", KIND)?;
+        second.create(&job).map_err(ctx("same row"))?;
+        let held = seat(root, &first, &job)?;
+        assert!(held.activate(&claim(&second, &job)?).is_err());
+        let held = seat(root, &first, &job)?;
+        let token = claim(&first, &job)?;
+        let permit = held.activate(&token).map_err(ctx("activate"))?;
+        drop(permit);
+        let observed = first.load("same-id").map_err(ctx("private row"))?;
+        assert!(!abandoned_charge(root, &observed).map_err(ctx("ordinary recovery"))?);
+        let ordinary = Records::create_ambient(root).map_err(ctx("ordinary"))?;
+        let unrelated = ready(&ordinary, "same-id", "work_driver")?;
+        ProfileAdmission::reconcile_paired(root, &second).map_err(ctx("wrong store"))?;
+        refresh_profile(root, [1, 1], |_| Ok(true)).map_err(ctx("profile only"))?;
+        assert_eq!(counts(root, LANE_WORK_DRIVER)?, (1, 1, 0));
+        assert_eq!(ordinary.load("same-id").map_err(ctx("untouched"))?, unrelated);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_expires_only_the_bound_one_attempt_claim() -> TestResult {
+        let profile = tempfile::tempdir().map_err(ctx("profile"))?;
+        let private = tempfile::tempdir().map_err(ctx("private"))?;
+        let root = profile.path();
+        let ordinary = Records::create_ambient(root).map_err(ctx("ordinary"))?;
+        let jobs = Records::create_ambient(private.path()).map_err(ctx("app"))?;
+        let mut app = ready(&jobs, "lost-worker", KIND)?;
+        let old = app.not_before.checked_sub(SignedDuration::from_secs(120))
+            .map_err(ctx("backdate"))?;
+        app.not_before = old;
+        app.job.created_at = old;
+        app.submitted_at = old;
+        jobs.update_locked("lost-worker", |row| {
+            *row = app.clone();
+            Ok::<(), StoreError>(())
+        }).map_err(ctx("fixture"))?;
+        let admission = seat(root, &jobs, &app)?;
+        jobs.update_locked("lost-worker", |row| {
+            mechanics::claim(row, HOLDER, SignedDuration::from_secs(30), old, "lost".into())
+        }).map_err(ctx("interrupted claim"))?;
+        // Simulate death after the job CAS and before activation: leave only
+        // the durable reservation, with no in-process release callback.
+        let permit = admission.permit;
+        drop(admission._writer);
+        let busy = ordinary.lock(GATE).map_err(ctx("busy profile writer"))?;
+        drop(permit);
+        drop(busy);
+        assert_eq!(counts(root, LANE_WORK_DRIVER)?, (1, 1, 0));
+        ProfileAdmission::reconcile_paired(root, &jobs).map_err(ctx("restart"))?;
+        let failed = jobs.load("lost-worker").map_err(ctx("expired"))?;
+        assert_eq!(failed.job.state, JobState::Failed);
+        assert!(failed.lease.is_none());
+        assert_eq!(counts(root, LANE_WORK_DRIVER)?, (1, 0, 1));
+        Ok(())
+    }
+}

@@ -356,6 +356,56 @@ pub fn compile_agent(
     ParsedAgentSources::parse(*sources)?.compile(target_id, now)
 }
 
+/// A single immutable source and its literal TOML ID. The ID is only a
+/// lookup hint for diagnostics and target tables, never a resolved identity.
+/// Keep these together when a target shadows part of the built-in stack.
+pub struct IndexedSource {
+    file: SourceFile,
+    declared: Option<String>,
+}
+
+impl IndexedSource {
+    /// Index an already discovered file without consulting the filesystem.
+    #[must_use]
+    pub fn new(file: SourceFile) -> Self {
+        let declared = file.declared_id();
+        Self { file, declared }
+    }
+
+    /// The original file, including its diagnostic path and layer.
+    #[must_use]
+    pub fn file(&self) -> &SourceFile {
+        &self.file
+    }
+
+    /// Literal top-level string before any normalization.
+    #[must_use]
+    pub fn declared_id(&self) -> Option<&str> {
+        self.declared.as_deref()
+    }
+}
+
+/// Lower a resolved target with the exact ordered subset of indexed files
+/// selected for it. As with [`lower_v2`], instructions and context programs
+/// are looked up for this call. No resolved IR or loader output is cached.
+///
+/// # Errors
+/// Returns the same diagnostics as [`lower_v2`] over these source files.
+pub fn lower_indexed<'a>(
+    resolved: &ResolvedAgentDefinition,
+    files: impl Iterator<Item = &'a IndexedSource>,
+    instructions: &dyn InstructionsLoader,
+    programs: &ContextProgramLibrary,
+) -> Result<AgentIr, Diagnostics> {
+    let (files, ids): (Vec<_>, Vec<_>) = files
+        .map(|source| (source.file.clone(), source.declared.clone()))
+        .unzip();
+    let sources = LowerSources::new(&files)
+        .with_instructions(instructions)
+        .with_context_programs(programs);
+    lower_v2_indexed(resolved, &sources, Some(&ids))
+}
+
 /// An immutable source set parsed once for a batch of target definitions.
 ///
 /// Each target still resolves its own layers, context bindings and trace timestamp.

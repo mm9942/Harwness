@@ -308,12 +308,14 @@ impl RunnerContext {
             context: "resolve the root space for the job-backed child backend",
             source: io::Error::other(source),
         })?;
+        let retention = harw_runtime::job_wiring::home_job_record_retention(&home);
         let config = harw_tool_job::JobManagerConfig::new(home);
         let manager = harw_tool_job::JobManager::new(config, Arc::new(harw_tool_job::NoopNotifier))
             .map_err(|source| RunnerError::Io {
                 context: "start the job manager for the job-backed child backend",
                 source,
             })?;
+        manager.set_record_retention(retention);
         // PL-97 E2b: the execution path of the embedded run's config and
         // the canonical root the parent run works on.
         let backend = JobChildBackend::new(manager, self.args.offline_echo)

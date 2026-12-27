@@ -1,0 +1,30 @@
+<resources>
+    <string name="voice_mic">Record voice</string>
+    <string name="voice_expand">Expand draft</string>
+    <string name="voice_collapse">Collapse draft</string>
+    <string name="voice_resume">Continue dictating</string>
+    <string name="voice_pause">Pause and transcribe this part</string>
+    <string name="voice_dismiss">Close and check delivery</string>
+    <string name="voice_cancel">Cancel voice input</string>
+    <string name="voice_transcribe">Stop and transcribe to draft</string>
+    <string name="voice_send">Transcribe and send text</string>
+    <string name="voice_disabled">Edit the transcript before sending</string>
+    <string name="voice_pause_play">Pause playback</string>
+    <string name="voice_play">Play voice message</string>
+    <string name="voice_time">%1$s / %2$s</string>
+    <string name="voice_starting">Starting microphone…</string>
+    <string name="voice_live">Recording</string>
+    <string name="voice_working">Transcribing…</string>
+    <string name="voice_sending">Sending text…</string>
+    <string name="voice_allow">Tap the mic again to record.</string>
+    <string name="voice_denied">Microphone access denied. You can still type.</string>
+    <string name="voice_unavailable">Voice unavailable. Check microphone and connection.</string>
+    <string name="voice_invalid">Could not insert text. Check the draft and try again.</string>
+    <string name="voice_uncertain">Check delivery before sending again.</string>
+    <string name="voice_inserted">Transcript ready to edit</string>
+    <string name="voice_sent">Transcript sent</string>
+    <string name="voice_silent">No audio detected. Check microphone access.</string>
+    <string name="voice_expired">Voice input timed out. Your draft is unchanged.</string>
+    <string name="voice_handoff">Submitted. Awaiting confirmation.</string>
+    <string name="voice_continue">Part added. Tap the mic to continue.</string>
+</resources>

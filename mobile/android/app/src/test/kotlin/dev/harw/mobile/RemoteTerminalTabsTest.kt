@@ -114,6 +114,7 @@ class RemoteTerminalTabsTest {
         assertFalse(launch.claimStart())
         launch.profile = MobileTerminalProfile("shell", "operator")
         assertTrue(launch.claimStart())
+        assertTrue(launch.starting)
         assertFalse(launch.claimStart())
 
         val failed = RemoteTerminalVisit.Launch(null)
@@ -138,6 +139,7 @@ class RemoteTerminalTabsTest {
             "new", "opening", "choose_host", "menu", "duplicate", "folder", "folder_unknown", "limit_host",
             "host_missing", "no_profile", "ending", "end_unconfirmed", "not_ended", "retry", "close_view",
         ).map { "terminal_tab_$it" }
+        val allKeys = keys + "terminal_tab_connecting" + "terminal_tab_root_target"
         val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
         fun names(file: File): List<String> {
             val nodes = parser.parse(file).documentElement.childNodes
@@ -148,9 +150,25 @@ class RemoteTerminalTabsTest {
             assertTrue("$folder has no tab texts", file.isFile)
             assertEquals(folder, keys.sorted(), names(file).sorted())
             for (other in File("src/main/res/$folder").listFiles().orEmpty()) {
-                if (other.extension != "xml" || other.name == file.name) continue
-                assertEquals("$folder/${other.name}", emptySet<String>(), names(other).toSet() intersect keys.toSet())
+                if (other.extension != "xml" || other.name in setOf(file.name, "terminal_tabs.xml")) continue
+                assertEquals("$folder/${other.name}", emptySet<String>(), names(other).toSet() intersect allKeys.toSet())
             }
         }
     }
+
+    @Test
+    fun connectingAndRootLabelsExistInEveryLocale() {
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        for (folder in listOf("values", "values-de", "values-es", "values-fr")) {
+            val file = File("src/main/res/$folder/terminal_tabs.xml")
+            assertTrue("$folder has no dedicated tab state strings", file.isFile)
+            val nodes = parser.parse(file).documentElement.childNodes
+            val values = (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
+                .associate { it.getAttribute("name") to it.textContent }
+            assertEquals(setOf("terminal_tab_connecting", "terminal_tab_root_target"), values.keys)
+            assertTrue("$folder has no connecting label", values.getValue("terminal_tab_connecting").isNotBlank())
+            assertTrue("$folder has no root target label", values.getValue("terminal_tab_root_target").contains("%1\$s"))
+        }
+    }
+
 }

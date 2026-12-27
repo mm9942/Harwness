@@ -1,0 +1,8 @@
+<resources>
+    <string name="settings_hide_gesture">Gestenleiste ausblenden</string>
+    <string name="settings_hide_gesture_note">Nur in Harw. Wische vom unteren Rand nach oben, um sie kurz einzublenden.</string>
+    <string name="chat_tools_open">Chatwerkzeuge öffnen</string>
+    <string name="chat_tools_close">Chatwerkzeuge schließen</string>
+    <string name="chat_project_auto">Aus erster Nachricht</string>
+    <string name="chat_message_hint">Nachricht an Harw</string>
+</resources>

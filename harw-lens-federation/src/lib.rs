@@ -78,6 +78,7 @@
 
 mod error;
 mod federated;
+pub mod rerank;
 
 pub use error::{FederationError, FederationResult};
 pub use federated::{FederatedOutcome, SkipReason, SkippedIndex, federated_pack, federated_query};

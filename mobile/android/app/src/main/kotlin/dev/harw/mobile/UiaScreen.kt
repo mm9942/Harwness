@@ -306,7 +306,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
         // Each mode has its own scroll position.
         key(editId) {
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val editing = editId
@@ -438,12 +438,14 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                         run {
                             val id = request.id
                             if (id == null) {
-                                val created = withContext(Dispatchers.IO) { store.createUia(request.setup) }
+                                val created = withContext(Dispatchers.IO) {
+                                    store.createUia(request.setup).also { notifyRoomModelChange() }
+                                }
                                 draft = emptyUiaSetup()
                                 notice = context.getString(R.string.uia_edit_created, created.displayName(unnamed))
                             } else {
                                 val saved = withContext(Dispatchers.IO) {
-                                    store.updateUia(id, request.revision, request.setup)
+                                    store.updateUia(id, request.revision, request.setup).also { notifyRoomModelChange() }
                                 }
                                 leaveEdit()
                                 notice = context.getString(R.string.uia_edit_saved, saved.displayName(unnamed))
@@ -491,7 +493,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                 importing = null
                 run {
                     val created = withContext(Dispatchers.IO) {
-                        store.importUia(request.text, request.preview.digest, name)
+                        store.importUia(request.text, request.preview.digest, name).also { notifyRoomModelChange() }
                     }
                     notice = context.getString(R.string.uia_edit_created, created.displayName(unnamed))
                 }
@@ -512,7 +514,10 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                     onClick = {
                         pendingDelete = null
                         run {
-                            withContext(Dispatchers.IO) { store.deleteUia(profile.id) }
+                            withContext(Dispatchers.IO) {
+                                store.deleteUia(profile.id)
+                                notifyRoomModelChange()
+                            }
                             notice = context.getString(R.string.uia_edit_deleted, displayName)
                         }
                     },

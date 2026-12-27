@@ -24,7 +24,7 @@
 //! „keine Live-Auswahl“ (Rückfall auf den UIA-Client des Starts), nie als
 //! Panik.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 use harw_config::{ResolvedConfig, UiaWorkerModelChoice, catalog_provider_of};
@@ -55,7 +55,10 @@ pub struct UiaWorkerRouting {
     /// UIA-Standardroute); jedes Worker-Modell wird darum gebaut.
     base: Arc<dyn ModelProvider>,
     /// Modell-Kennung → Provider laut Katalog, für eine Live-Auswahl ohne
-    /// Provider.
+    /// Provider. Bieten mehrere Provider die Kennung an, gilt der wirksame
+    /// UIA-Provider, dann `default_provider`. Bietet sie keiner von beiden
+    /// an, fehlt der Eintrag und die Standardroute des UIA-Clients
+    /// entscheidet.
     catalog: HashMap<String, String>,
     state: RwLock<RoutingState>,
 }
@@ -94,10 +97,32 @@ impl UiaWorkerRouting {
             choices.insert(resolved.role, resolved.choice);
         }
         let mut catalog = HashMap::new();
-        for (key, entry) in &config.models {
-            if let Some(provider) = catalog_provider_of(config, key) {
-                catalog.insert(key.clone(), provider.clone());
-                catalog.insert(entry.id.clone(), provider);
+        let uia_provider = crate::model::effective_uia_route(config).map(|(provider, _)| provider);
+        let uia_ids: BTreeSet<&str> = uia_provider
+            .as_deref()
+            .map(|provider| crate::live_model::models_of_provider(config, provider))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let names: BTreeSet<&str> = config
+            .models
+            .keys()
+            .map(String::as_str)
+            .chain(
+                crate::live_model::catalog_models(config)
+                    .into_iter()
+                    .map(|entry| entry.id.as_str()),
+            )
+            .collect();
+        for name in names {
+            let provider = if uia_ids.contains(name) {
+                uia_provider.clone()
+            } else {
+                catalog_provider_of(config, name)
+            };
+            if let Some(provider) = provider {
+                catalog.insert(name.to_owned(), provider);
             }
         }
         Self {
@@ -350,6 +375,63 @@ mod tests {
         assert_eq!(
             routing.route_for_role("uia-shell-worker"),
             Some((Some("openai".to_owned()), "gpt-5".to_owned()))
+        );
+        Ok(())
+    }
+
+    /// Provider `a`, `b` und `c`; `a` und `b` führen beide `m`, die alte Map
+    /// kennt nur `b/m`.
+    fn shared_id_config() -> TestResult<ResolvedConfig> {
+        let mut config = ResolvedConfig::default();
+        for name in ["a", "b", "c"] {
+            config.providers.insert(
+                name.to_owned(),
+                toml::from_str(&format!(
+                    "name = \"{name}\"\napi = \"openai-chat\"\n\
+                     base_url = \"https://{name}.example/v1\"\nauth = \"env:SHARED_TEST_KEY\"\n"
+                ))
+                .map_err(|error| TestError::Unexpected(error.to_string()))?,
+            );
+        }
+        for provider in ["a", "b"] {
+            let model: harw_config::ModelToml =
+                toml::from_str(&format!("id = \"m\"\nprovider = \"{provider}\"\n"))
+                    .map_err(|error| TestError::Unexpected(error.to_string()))?;
+            config.model_index.insert(
+                harw_config::ModelRef::new(provider, "m"),
+                harw_config::ModelEntry {
+                    effective: model.clone(),
+                    reported: model.clone(),
+                    own_fields: BTreeSet::new(),
+                    file: None,
+                },
+            );
+            config.models.insert("m".to_owned(), model);
+        }
+        Ok(config)
+    }
+
+    /// Eine ID bei zwei Providern: der UIA-Provider gilt, nicht der zuletzt
+    /// gelesene. Bietet er sie nicht an, bleibt der Provider offen.
+    #[test]
+    fn live_model_with_a_shared_id_stays_on_the_uia_provider() -> TestResult {
+        let mut config = shared_id_config()?;
+        config.harness.uia_provider = Some("a".to_owned());
+        config.harness.uia_model = Some("m".to_owned());
+        let (_recorder, on_a) = routing(&config);
+        on_a.set_live_uia(None, Some("m".to_owned()));
+        assert_eq!(
+            on_a.route_for_role("uia-worker"),
+            Some((Some("a".to_owned()), "m".to_owned()))
+        );
+
+        config.harness.uia_provider = Some("c".to_owned());
+        config.harness.uia_model = Some("other".to_owned());
+        let (_recorder, open) = routing(&config);
+        open.set_live_uia(None, Some("m".to_owned()));
+        assert_eq!(
+            open.route_for_role("uia-worker"),
+            Some((None, "m".to_owned()))
         );
         Ok(())
     }

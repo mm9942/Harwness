@@ -1,0 +1,10 @@
+[package]
+name = "harw-app-adapter"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

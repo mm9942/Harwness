@@ -387,20 +387,6 @@ pub(crate) fn media_in_checkpoint_v1(
     Ok((media, ArchivedSourceFenceV1(revision.reader)))
 }
 
-/// Verify a previously trusted checkpoint and include its exact clicked row.
-/// Stored media are returned only as references found in user rows of this
-/// source prefix. An eventual destination must prove its own authorized
-/// access before importing blobs. There is no media/load API in this module.
-pub(crate) fn export_inclusive_v1(
-    store: &TranscriptStore,
-    authorized_source: &SessionId,
-    checkpoint: &ArchivedCheckpointV1,
-    clicked: &ArchivedRowV1,
-) -> Result<ArchivedPrefixV1, ArchivedForkError> {
-    export_inclusive_guarded_v1(store, authorized_source, checkpoint, clicked)
-        .map(|(prefix, _)| prefix)
-}
-
 /// The opened bounded byte horizon is already validated by the archive scan.
 /// Before publication, confirm the scoped journal still matches that inode
 /// and its metadata without holding a source writer or model lock.
@@ -418,6 +404,11 @@ impl ArchivedSourceFenceV1 {
     }
 }
 
+/// Verify a previously trusted checkpoint and include its exact clicked row.
+/// Stored media are returned only as references found in user rows of this
+/// source prefix. An eventual destination must prove its own authorized
+/// access before importing blobs. There is no media/load API in this module.
+/// The returned fence must be checked with `still_current` before publication.
 pub(crate) fn export_inclusive_guarded_v1(
     store: &TranscriptStore,
     authorized_source: &SessionId,

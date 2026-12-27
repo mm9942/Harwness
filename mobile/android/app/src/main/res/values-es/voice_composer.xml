@@ -1,0 +1,30 @@
+<resources>
+    <string name="voice_mic">Grabar voz</string>
+    <string name="voice_expand">Ampliar borrador</string>
+    <string name="voice_collapse">Reducir borrador</string>
+    <string name="voice_resume">Seguir dictando</string>
+    <string name="voice_pause">Pausar y transcribir esta parte</string>
+    <string name="voice_dismiss">Cerrar y comprobar el envío</string>
+    <string name="voice_cancel">Cancelar entrada de voz</string>
+    <string name="voice_transcribe">Detener y transcribir al borrador</string>
+    <string name="voice_send">Transcribir y enviar texto</string>
+    <string name="voice_disabled">Revisa el texto antes de enviarlo</string>
+    <string name="voice_pause_play">Pausar reproducción</string>
+    <string name="voice_play">Reproducir mensaje de voz</string>
+    <string name="voice_time">%1$s / %2$s</string>
+    <string name="voice_starting">Iniciando micrófono…</string>
+    <string name="voice_live">Grabando</string>
+    <string name="voice_working">Transcribiendo…</string>
+    <string name="voice_sending">Enviando texto…</string>
+    <string name="voice_allow">Toca el micrófono de nuevo para grabar.</string>
+    <string name="voice_denied">Sin acceso al micrófono. Puedes seguir escribiendo.</string>
+    <string name="voice_unavailable">Voz no disponible. Revisa el micrófono y la conexión.</string>
+    <string name="voice_invalid">No se pudo insertar el texto. Revisa el borrador y vuelve a intentarlo.</string>
+    <string name="voice_uncertain">Comprueba el envío antes de volver a enviar.</string>
+    <string name="voice_inserted">Transcripción lista para editar</string>
+    <string name="voice_sent">Transcripción enviada</string>
+    <string name="voice_silent">No se detectó audio. Comprueba el acceso al micrófono.</string>
+    <string name="voice_expired">Se agotó el tiempo de voz. El borrador no cambió.</string>
+    <string name="voice_handoff">Enviado al sistema. Falta la confirmación.</string>
+    <string name="voice_continue">Parte añadida. Toca el micrófono para continuar.</string>
+</resources>

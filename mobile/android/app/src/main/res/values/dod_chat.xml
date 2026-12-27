@@ -1,0 +1,15 @@
+<resources>
+    <string name="dod_chat_title">DoD assistant</string>
+    <string name="dod_chat_ask">Ask the DoD assistant</string>
+    <string name="dod_chat_ask_question">Suggest a response</string>
+    <string name="dod_chat_choose">Choose a model</string>
+    <string name="dod_chat_end">Close and clear chat</string>
+    <string name="dod_chat_description">I can explain open questions and suggest a response. You choose and confirm it yourself. Closing clears this chat on your phone.</string>
+    <string name="dod_chat_suggest_response">What would you recommend and why?</string>
+    <string name="dod_chat_suggest_delayed">What might be missing? What should I check?</string>
+    <string name="dod_chat_suggest_inbox">How do I handle open questions?</string>
+    <string name="dod_chat_hint">Ask about DoD</string>
+    <string name="dod_chat_external">Use this provider for this chat?</string>
+    <string name="dod_chat_external_detail">The provider receives your messages, the conversation, these status notes and the response options. Harw adds no raw reports or identifiers. Leave private details out of your questions.</string>
+    <string name="dod_inbox_clear_search">Clear search</string>
+</resources>

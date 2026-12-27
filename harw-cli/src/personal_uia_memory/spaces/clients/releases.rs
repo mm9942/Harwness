@@ -212,6 +212,7 @@ impl Enrollment {
             return Err(HostError::Revoked);
         }
         let snapshot = Snapshot {
+            reviewed: Vec::new(),
             scope,
             projects: pins,
             shared: None,

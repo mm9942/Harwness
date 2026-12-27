@@ -59,6 +59,53 @@ class LocalBackupTest {
     }
 
     @Test
+    fun restoringMemoryProfilesKeepsOptOutsAndProtectsConflictingChats() {
+        val source = files.newFolder()
+        val target = files.newFolder()
+        write(source, transcript, "old chat")
+        write(target, transcript, "current chat")
+        write(source, "state/local-host/sessions/fresh.jsonl", "fresh chat")
+        write(source, "state/local-host/sessions/same.jsonl", "same chat")
+        write(target, "state/local-host/sessions/same.jsonl", "same chat")
+        write(source, chatSelections, """
+            {"profiles":{"chat":"no_memory","fresh":"no_memory","same":"no_memory",
+             "keep":"local_independent","unknown":"future_profile","future":"local_independent"}}
+        """.trimIndent())
+        write(target, chatSelections, """
+            {"profiles":{"chat":"local_independent","same":"local_independent",
+             "keep":"no_memory","unknown":"no_memory","future":"future_profile"}}
+        """.trimIndent())
+
+        restore(target, LocalBackup.encode(source, password))
+
+        val profiles = JsonParser.parseString(File(target, chatSelections).readText()).asJsonObject
+            .getAsJsonObject("profiles")
+        assertEquals("local_independent", profiles.get("chat").asString)
+        assertEquals("no_memory", profiles.get("fresh").asString)
+        assertEquals("no_memory", profiles.get("same").asString)
+        assertEquals("no_memory", profiles.get("keep").asString)
+        assertEquals("no_memory", profiles.get("unknown").asString)
+        assertEquals("future_profile", profiles.get("future").asString)
+    }
+
+    @Test
+    fun restoringWithoutExistingAssignmentsStillSkipsConflictingChatProfiles() {
+        val source = files.newFolder()
+        val target = files.newFolder()
+        write(source, transcript, "old chat")
+        write(target, transcript, "different chat")
+        write(source, "state/local-host/sessions/fresh.jsonl", "fresh chat")
+        write(source, chatSelections, """{"profiles":{"chat":"no_memory","fresh":"no_memory"}}""")
+
+        restore(target, LocalBackup.encode(source, password))
+
+        val profiles = JsonParser.parseString(File(target, chatSelections).readText()).asJsonObject
+            .getAsJsonObject("profiles")
+        assertFalse(profiles.has("chat"))
+        assertEquals("no_memory", profiles.get("fresh").asString)
+    }
+
+    @Test
     fun restoringUiaModelsKeepsCurrentEntriesAndIgnoresChatConflicts() {
         val source = files.newFolder()
         val target = files.newFolder()

@@ -104,6 +104,54 @@ fn create_private_dir(path: &Path) -> Result<(), MobileError> {
         })
 }
 
+// New unmanaged primary streams only. The managed carrier has its own
+// admission and rollover protocol. No scope is sent to the remote node.
+#[derive(Clone, Copy)]
+enum PrimaryPurpose {
+    Session,
+    NodeHttp,
+}
+
+#[cfg(feature = "onion")]
+impl PrimaryPurpose {
+    fn isolation(
+        self,
+        profile: &ValidatedProfile,
+        network: std::num::NonZeroU64,
+    ) -> Result<harw_onion::IsolationScope, String> {
+        let mut label = b"harw.mobile.primary/v1\0".to_vec();
+        label.push(match self {
+            Self::Session => 1,
+            Self::NodeHttp => 2,
+        });
+        label.extend_from_slice(&profile.onion_instance.to_be_bytes());
+        label.extend_from_slice(&network.get().to_be_bytes());
+        harw_onion::IsolationScope::from_label(&label)
+            .map_err(|_| "Invalid primary Onion partition".to_owned())
+    }
+}
+
+// Keep the optional-domain anchor and primary I/O on the same VPN gate
+// snapshot. Looking up the gate again can bind them to different owners.
+struct PrimaryStream {
+    io: harw_onion::OnionStream,
+    #[cfg(all(feature = "onion", feature = "android-vpn", unix))]
+    owner: ConnectCancellation,
+}
+
+#[cfg(all(feature = "onion", feature = "android-vpn", unix))]
+impl PrimaryStream {
+    fn scoped(io: harw_onion::OnionStream, owner: ConnectCancellation) -> Result<Self, String> {
+        if owner.is_cancelled() {
+            return Err("VPN session route changed".into());
+        }
+        Ok(Self {
+            io: harw_onion::scope_onion_stream(io, &owner),
+            owner,
+        })
+    }
+}
+
 struct DialerInner {
     #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
     managed: Mutex<std::collections::BTreeMap<String, Arc<managed::ProfileRollover>>>,
@@ -974,20 +1022,16 @@ impl Dialer {
                 connect_node(direct, local, &profile.verifier, options).await
             }
             ConnectionRoute::Onion => {
-                // Capture the VPN owner independently of changes to Android's
-                // default network. A replaced owner requires a fresh Session.
-                #[cfg(all(feature = "onion", unix, feature = "android-vpn"))]
-                let anchor_owner = crate::android_vpn_jni::hub_route(profile)
-                    .map_err(|error| RemoteError::Connect(error.into()))?
-                    .lifetime;
                 let stream = self
-                    .dial_onion(profile)
+                    .dial_onion(profile, PrimaryPurpose::Session)
                     .await
                     .map_err(|detail| RemoteError::Connect(format!("tor: {detail}")))?;
+                #[cfg(all(feature = "onion", unix, feature = "android-vpn"))]
+                let anchor_owner = stream.owner;
                 options.limits.hello_timeout =
                     options.limits.hello_timeout.max(ONION_HELLO_TIMEOUT);
                 let connection = harw_session_remote::conn::connect_node_over(
-                    stream,
+                    stream.io,
                     &profile.expected_node,
                     local,
                     &profile.verifier,
@@ -1405,18 +1449,20 @@ impl Dialer {
                 .await
                 .map_err(drop)
             }
-            ConnectionRoute::Onion => match self.dial_onion(profile).await {
-                Ok(stream) => NodeTransportClient::connect_over(
-                    stream,
-                    local,
-                    &profile.expected_node,
-                    &profile.verifier,
-                    &onion_transport_options(),
-                )
-                .await
-                .map_err(drop),
-                Err(_) => Err(()),
-            },
+            ConnectionRoute::Onion => {
+                match self.dial_onion(profile, PrimaryPurpose::NodeHttp).await {
+                    Ok(stream) => NodeTransportClient::connect_over(
+                        stream.io,
+                        local,
+                        &profile.expected_node,
+                        &profile.verifier,
+                        &onion_transport_options(),
+                    )
+                    .await
+                    .map_err(drop),
+                    Err(_) => Err(()),
+                }
+            }
         };
         connected.map_err(|()| MobileError::Connect {
             detail: "Could not authenticate the selected server for ChatGPT access".into(),
@@ -1427,11 +1473,33 @@ impl Dialer {
     async fn dial_onion(
         &self,
         profile: &ValidatedProfile,
-    ) -> Result<harw_onion::OnionStream, String> {
+        purpose: PrimaryPurpose,
+    ) -> Result<PrimaryStream, String> {
         let locator = profile
             .onion
             .as_ref()
             .ok_or_else(|| "this server profile has no .onion route".to_owned())?;
+        // The optional-channel epoch partitions future attempts only.
+        // It must not disconnect a healthy primary Session or trigger a
+        // replacement dial. A protected owner's lifetime is a hard fence.
+        let network = self.inner.channels.network_generation();
+        let scope = purpose.isolation(profile, network)?;
+        let embedded = || async {
+            let stream = self
+                .tor_client()?
+                .dial_sealed_retaining_client(
+                    locator,
+                    scope,
+                    ONION_BOOTSTRAP_TIMEOUT,
+                    ONION_DIAL_TIMEOUT,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if stream.locator() != locator || stream.scope() != scope {
+                return Err("Onion stream partition mismatch".to_owned());
+            }
+            Ok::<_, String>(stream.into_io())
+        };
         #[cfg(all(feature = "android-vpn", unix))]
         {
             let route = crate::android_vpn_jni::hub_route(profile)?;
@@ -1439,18 +1507,11 @@ impl Dialer {
                 if let Some(client) = route.client.as_ref() {
                     lock(&self.inner.tor).take();
                     client
-                        .dial_hub(locator, ONION_DIAL_TIMEOUT)
+                        .dial_hub_scoped_once(locator, scope, ONION_DIAL_TIMEOUT)
                         .await
                         .map_err(|error| error.to_string())
                 } else {
-                    self.tor_client()?
-                        .dial_with_bootstrap_budget(
-                            locator,
-                            ONION_BOOTSTRAP_TIMEOUT,
-                            ONION_DIAL_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|error| error.to_string())
+                    embedded().await
                 }
             };
             let stream = tokio::select! {
@@ -1458,14 +1519,13 @@ impl Dialer {
                 () = route.lifetime.cancelled() => return Err("VPN session route changed".into()),
                 result = dial => result?,
             };
-            Ok(harw_onion::scope_onion_stream(stream, &route.lifetime))
+            PrimaryStream::scoped(stream, route.lifetime)
         }
         #[cfg(not(all(feature = "android-vpn", unix)))]
         {
-            self.tor_client()?
-                .dial_with_bootstrap_budget(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
-                .await
-                .map_err(|error| error.to_string())
+            Ok(PrimaryStream {
+                io: embedded().await?,
+            })
         }
     }
 
@@ -1493,7 +1553,8 @@ impl Dialer {
     async fn dial_onion(
         &self,
         _profile: &ValidatedProfile,
-    ) -> Result<tokio::io::DuplexStream, String> {
+        _purpose: PrimaryPurpose,
+    ) -> Result<PrimaryStream, String> {
         Err(TOR_UNAVAILABLE.to_owned())
     }
 
@@ -1581,6 +1642,62 @@ mod tests {
     use crate::{OwnerStatusHubPin, ServerProfile};
     use harw_protocol::session_wire::{ClientCaps, features};
 
+    #[cfg(all(feature = "android-vpn", unix))]
+    #[tokio::test]
+    async fn primary_stream_and_domain_anchor_retire_together()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let owner = ConnectCancellation::new();
+        let (io, mut peer) = tokio::io::duplex(8);
+        let mut stream = PrimaryStream::scoped(Box::pin(io), owner.clone())?;
+        stream.io.write_u8(7).await?;
+        assert_eq!(peer.read_u8().await?, 7);
+
+        owner.cancel();
+        assert!(stream.owner.is_cancelled());
+        assert!(matches!(
+            stream.io.write_u8(8).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotConnected
+        ));
+        let (other, _) = tokio::io::duplex(8);
+        assert!(PrimaryStream::scoped(Box::pin(other), owner).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn primary_onion_partitions_follow_instance_network_and_purpose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (owner, _) = restore_identity(&[1; 32], "Owner".into())?;
+        let document = ServerProfile {
+            version: 1,
+            label: "Owner".into(),
+            endpoint: String::new(),
+            server_node_id: owner.node_id,
+            server_public_key_hex: owner.public_key_hex,
+            onion: Some(
+                "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
+            ),
+            admin_url: None,
+            owner_status_hub: None,
+        };
+        let first = ValidatedProfile::new(document.clone())?;
+        let second = ValidatedProfile::new(document)?;
+        assert!(first.same_route_authority(&second));
+        let dialer = Dialer::default();
+        let network = dialer.inner.channels.network_generation();
+        let session = PrimaryPurpose::Session.isolation(&first, network)?;
+        let reconnect = first.clone();
+        assert_eq!(session, PrimaryPurpose::Session.isolation(&reconnect, network)?);
+        assert_ne!(session, PrimaryPurpose::Session.isolation(&second, network)?);
+        assert_ne!(session, PrimaryPurpose::NodeHttp.isolation(&first, network)?);
+        assert_ne!(session, harw_onion::IsolationScope::SESSION);
+        dialer.retire_network_channels();
+        let next = dialer.inner.channels.network_generation();
+        assert_ne!(session, PrimaryPurpose::Session.isolation(&first, next)?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn strict_onion_failure_never_dials_the_advertised_direct_alternate()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1634,6 +1751,7 @@ mod tests {
                     &device,
                     ConnectOptions::new("Phone"),
                 ),
+                Box::pin(dialer.connect_transport(chat_routes[0], &profile, &device)),
                 dialer.connect_assistant_presentation(
                     &assistant_route,
                     &profile,
@@ -1714,6 +1832,7 @@ mod tests {
         };
         let (
             chat,
+            node_http,
             assistant,
             persona,
             missing_mount,
@@ -1733,6 +1852,7 @@ mod tests {
             }
         };
         assert!(matches!(chat, Err(RemoteError::Connect(detail)) if detail.starts_with("tor:")));
+        assert!(matches!(node_http, Err(MobileError::Connect { .. })));
         assert!(matches!(assistant, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
         assert!(matches!(persona, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
         assert!(

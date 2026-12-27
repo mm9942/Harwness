@@ -48,6 +48,7 @@
 pub mod chunk;
 pub mod error;
 pub mod manifest;
+pub mod occurrence;
 pub mod rank;
 
 pub use chunk::{ByteSpan, Chunk, ChunkDigest, SourceRef};

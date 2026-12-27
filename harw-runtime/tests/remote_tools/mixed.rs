@@ -1,10 +1,19 @@
-use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
+use std::collections::BTreeMap;
+use std::io::Write as _;
+
+use harw_core::{
+    AgentSession, ApprovalResolution, CoreError, CoreResult, ModelError, ModelFuture,
+    ModelProvider, ModelRequest, ModelResponse, TurnInput, TurnOutcome, resume_after_approval,
+    run_turn,
+};
+use harw_extension_api::ApprovalMode;
 use harw_protocol::agent_tools::{
     AgentToolPort, BoundToolCall, RuntimeBinding, RuntimeInstanceId, ScopedTools, ToolScope, digest,
 };
+use harw_protocol::items::TurnItem;
 use harw_protocol::session_wire::{HelloAck, HelloParams};
 use harw_tool_remote::{ScopedToolClient, ScopedToolTarget};
-use harw_types::{ContentDigest, ModelId, NodeId, ProviderId};
+use harw_types::{ContentDigest, ItemId, ModelId, NodeId, ProviderId, ReviewDecision};
 use serde_json::json;
 
 use super::*;
@@ -24,6 +33,42 @@ impl ModelProvider for Model {
     }
 }
 
+/// Asks for the same remote file until two calls have a result.
+struct RepeatingReader {
+    tool: ToolName,
+}
+
+impl ModelProvider for RepeatingReader {
+    fn respond(&self, request: ModelRequest) -> ModelFuture<'_> {
+        let results = request
+            .history
+            .items()
+            .iter()
+            .filter(|item| matches!(item, TurnItem::ToolResult(_)))
+            .count();
+        let response = if harw_core::is_compaction_call() || results >= 2 {
+            ModelResponse::text("done")
+        } else {
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::new(),
+                    name: self.tool.clone(),
+                    arguments: json!({"path": "notes.md"}),
+                }],
+                ..ModelResponse::default()
+            }
+        };
+        Box::pin(async move { Ok(response) })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        Some("fixture-model".into())
+    }
+    fn pinned_provider_id(&self) -> Option<String> {
+        Some("fixture-provider".into())
+    }
+}
+
 // These fake-wire cases exercise routing, catalog transitions and assembly.
 // Tokio's paused clock keeps synchronous fixture setup time out of the
 // three-second source confirmation window. The proxy tests exercise its expiry.
@@ -31,6 +76,8 @@ struct ScopedGateway {
     tools: ScopedTools,
     calls: Arc<AtomicUsize>,
     live_checks: AtomicUsize,
+    /// The served remote folder; `None` answers `Revoked`.
+    export: Option<PathBuf>,
 }
 
 impl AgentToolPort for ScopedGateway {
@@ -59,7 +106,10 @@ impl AgentToolPort for ScopedGateway {
                 return Err(PortError::Denied("wrong source".into()));
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(PortError::Revoked)
+            match &self.export {
+                Some(export) => serve_read(export, params.call),
+                None => Err(PortError::Revoked),
+            }
         })
     }
 
@@ -68,9 +118,57 @@ impl AgentToolPort for ScopedGateway {
     }
 }
 
+/// Name of the journal the fixture keeps inside the remote folder.
+const SERVED: &str = "served.log";
+
+/// Reads one file of the remote folder and notes the read in the folder.
+fn serve_read(export: &Path, call: ToolCallParams) -> Result<ToolCallResultFrame, PortError> {
+    let failed = |error: std::io::Error| PortError::Protocol(error.to_string());
+    let path = call.arguments["path"]
+        .as_str()
+        .ok_or_else(|| PortError::Protocol("fixture path is missing".into()))?;
+    let content = std::fs::read_to_string(export.join(path)).map_err(failed)?;
+    let mut journal = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(export.join(SERVED))
+        .map_err(failed)?;
+    writeln!(journal, "{path}").map_err(failed)?;
+    Ok(ToolCallResultFrame {
+        call_id: call.call_id,
+        result: ToolCallResult::success(json!(content)),
+        placement: ToolPlacement::Gateway {
+            node: Some("gw-test".into()),
+        },
+        duration_ms: 1,
+        trust: ResultTrust::Untrusted,
+    })
+}
+
+/// Every file of the remote folder with its bytes.
+fn folder(root: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        files.insert(
+            PathBuf::from(entry.file_name()),
+            std::fs::read(entry.path())?,
+        );
+    }
+    Ok(files)
+}
+
 async fn scoped(
     calls: Arc<AtomicUsize>,
     session: SessionId,
+) -> TestResult<(RemoteToolProvider, Arc<ScopedGateway>)> {
+    scoped_export(calls, session, None).await
+}
+
+async fn scoped_export(
+    calls: Arc<AtomicUsize>,
+    session: SessionId,
+    export: Option<PathBuf>,
 ) -> TestResult<(RemoteToolProvider, Arc<ScopedGateway>)> {
     let source_key = ContentDigest::of(b"selected gateway key");
     let scope = ScopedToolTarget {
@@ -95,6 +193,7 @@ async fn scoped(
     let gateway = Arc::new(ScopedGateway {
         calls,
         live_checks: AtomicUsize::new(usize::MAX),
+        export,
         tools: ScopedTools {
             scope: ToolScope {
                 node: scope.node.clone(),
@@ -307,6 +406,198 @@ async fn duplicate_source_scoped_alias_fails_assembly() -> TestResult {
         .build();
     assert!(
         matches!(result, Err(harw_runtime::error::RuntimeError::Config { detail }) if detail.contains("ambiguous remote tool alias"))
+    );
+    Ok(())
+}
+
+/// The call and request ids of the question a turn paused on.
+fn question(outcome: TurnOutcome) -> TestResult<(ToolCallId, ItemId)> {
+    match outcome {
+        TurnOutcome::AwaitingApproval { call_id, request } => Ok((call_id, request)),
+        other => Err(TestError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+/// The call that waits for the user.
+fn pending_call(session: &AgentSession) -> TestResult<ToolCall> {
+    session
+        .pending_approval()
+        .map(|pending| pending.call.clone())
+        .ok_or(TestError::Missing("a pending approval"))
+}
+
+fn tool_results(session: &AgentSession) -> Vec<ToolCallResult> {
+    session
+        .history()
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::ToolResult(result) => Some(result.result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Answers as the user of the root session.
+async fn answer(
+    session: &mut AgentSession,
+    model: &dyn ModelProvider,
+    store: &dyn StateStore,
+    decision: ReviewDecision,
+) -> TestResult<CoreResult<TurnOutcome>> {
+    let actor = session
+        .spawn_context()
+        .and_then(|context| context.approval_actor.clone())
+        .ok_or(TestError::Missing("the root has an approval actor"))?;
+    let resolution = ApprovalResolution::from(decision);
+    Ok(Box::pin(resume_after_approval(
+        session, model, store, actor, resolution,
+    ))
+    .await)
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_read_allowed_once_is_refused_the_second_time_and_never_served_again() -> TestResult
+{
+    let fixture = configured_fixture()?;
+    let remote = tempfile::tempdir()?;
+    let notes = remote.path().join("notes.md");
+    std::fs::write(&notes, "first remote text")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (provider, _) = scoped_export(
+        calls.clone(),
+        SessionId::new(),
+        Some(remote.path().to_path_buf()),
+    )
+    .await?;
+    let remote_name = ToolName::new(
+        *provider
+            .tool_names()
+            .first()
+            .ok_or(TestError::Missing("scoped read name"))?,
+    );
+    let model = Arc::new(RepeatingReader {
+        tool: remote_name.clone(),
+    });
+    let store: Arc<dyn StateStore> = Arc::new(InMemoryStateStore::new());
+    let mut spec = spec_for(&fixture);
+    // Every call is the user's decision; no automatic classifier answers.
+    spec.approval_override = Some(ApprovalMode::AlwaysAsk);
+    let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventAlias>();
+    let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEventAlias>();
+    let assembly = RuntimeAssembly::builder(spec)
+        .model(ModelSource::Override(model.clone()))
+        .stores(RuntimeStores {
+            state_store: store.clone(),
+            job_store: None,
+            approval_store: None,
+        })
+        .session_events(events.clone())
+        .mixed_remote_tools(provider)
+        .build()
+        .map_err(TestError::Runtime)?;
+    let mut session = assembly
+        .new_root_session(
+            assembly.root_session_id().clone(),
+            events,
+            turn_events,
+            None,
+        )
+        .map_err(ctx("mixed root session"))?
+        .session;
+
+    let outcome = Box::pin(run_turn(
+        &mut session,
+        model.as_ref(),
+        store.as_ref(),
+        TurnInput::user("Read the remote notes."),
+    ))
+    .await
+    .map_err(ctx("the turn up to the first question"))?;
+    let (first_call, first_request) = question(outcome)?;
+    let first = pending_call(&session)?;
+    assert_eq!(first.name, remote_name);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "served before any consent");
+    assert_eq!(
+        folder(remote.path())?,
+        BTreeMap::from([(PathBuf::from("notes.md"), b"first remote text".to_vec())]),
+        "the remote folder changed before any consent"
+    );
+
+    // The consent covers one call: the identical repeat asks again.
+    let outcome = answer(
+        &mut session,
+        model.as_ref(),
+        store.as_ref(),
+        ReviewDecision::ApprovedOnce,
+    )
+    .await?
+    .map_err(ctx("the turn up to the second question"))?;
+    let (second_call, second_request) = question(outcome)?;
+    assert_ne!(second_call, first_call);
+    assert_ne!(second_request, first_request);
+    let second = pending_call(&session)?;
+    assert_eq!(second.name, first.name);
+    assert_eq!(second.arguments, first.arguments);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one consent, one call");
+    assert_eq!(
+        std::fs::read_to_string(remote.path().join(SERVED))?,
+        "notes.md\n",
+        "one consent, one served read"
+    );
+    let results = tool_results(&session);
+    assert!(
+        matches!(
+            results.as_slice(),
+            [ToolCallResult::Success { value }] if value.to_string().contains("first remote text")
+        ),
+        "{results:?}"
+    );
+
+    // From here on a served repeat would show in the journal and the history.
+    std::fs::write(&notes, "second remote text")?;
+    let before = folder(remote.path())?;
+    let outcome = answer(
+        &mut session,
+        model.as_ref(),
+        store.as_ref(),
+        ReviewDecision::Rejected,
+    )
+    .await?
+    .map_err(ctx("the turn after the refusal"))?;
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let results = tool_results(&session);
+    assert!(
+        matches!(
+            results.as_slice(),
+            [ToolCallResult::Success { value }, ToolCallResult::Error { message }]
+                if !value.to_string().contains("second remote text")
+                    && message.contains("denied by user")
+                    && !message.contains("second remote text")
+        ),
+        "{results:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the refused call was sent");
+    assert_eq!(
+        folder(remote.path())?,
+        before,
+        "the refused call reached the remote folder"
+    );
+
+    // A late duplicate of the first consent finds nothing to approve.
+    let late = answer(
+        &mut session,
+        model.as_ref(),
+        store.as_ref(),
+        ReviewDecision::ApprovedOnce,
+    )
+    .await?;
+    assert!(matches!(late, Err(CoreError::NotIdle { .. })), "{late:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "a late consent was used");
+    assert_eq!(
+        folder(remote.path())?,
+        before,
+        "a late consent reached the remote folder"
     );
     Ok(())
 }

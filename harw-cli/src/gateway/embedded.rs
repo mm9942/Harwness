@@ -122,6 +122,8 @@ pub(crate) fn run(
     if !profiled::current() {
         return Err(REFUSED.into());
     }
+    // Hosted sessions run permitted commands only through this port.
+    crate::chat::install_command_port(&home, &config.harness.jobs);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

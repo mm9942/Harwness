@@ -524,6 +524,9 @@ pub struct RuntimeServices {
     /// Ablage für einen angenommenen Faden aus `/dream review` (nur Slash,
     /// siehe [`Self::bind_follow_up_sink`]).
     follow_ups: OnceLock<Arc<dyn harw_ops::dream::FollowUpSink>>,
+    /// Modellverweise außerhalb der Konfiguration (nur Slash, siehe
+    /// [`Self::with_model_use_source`]).
+    model_use_source: Option<harw_ops::model_admin::SharedModelUseSource>,
 }
 
 /// Legt `service` in `map` ab und merkt sich seinen Typnamen in `names`.
@@ -575,6 +578,7 @@ impl RuntimeServices {
             work_driver_caller: None,
             work_driver_launch_scope: OnceLock::new(),
             follow_ups: OnceLock::new(),
+            model_use_source: None,
         }
     }
 
@@ -768,6 +772,22 @@ impl RuntimeServices {
         self.agent_events.as_ref()
     }
 
+    /// Gibt der Modellverwaltung die Modellverweise, die außerhalb der
+    /// Konfiguration liegen (persönliche UIAs).
+    ///
+    /// # Beschreibung
+    /// Die Quelle liegt nur auf der Slash-Fläche und nur mit gebundenem Home.
+    /// Ohne sie gilt sie der Modellverwaltung als nicht lesbar, und jedes
+    /// Entfernen wird abgelehnt.
+    #[must_use]
+    pub fn with_model_use_source(
+        mut self,
+        source: harw_ops::model_admin::SharedModelUseSource,
+    ) -> Self {
+        self.model_use_source = Some(source);
+        self
+    }
+
     /// Bindet den Dateisystem-Scope, den jede Operationsfläche erbt.
     ///
     /// # Beschreibung
@@ -945,6 +965,8 @@ impl RuntimeServices {
     /// | [`Principal`] | ✓ | ✓ | ✓ | ✓ |
     /// | [`ProviderLoadRegistry`] | ✓ | ✓ | ✓ | ✓ |
     /// | `SharedProviderConnectionCheck` (`/provider test`) | ✓ | ✓ | ✓ | ✓ |
+    /// | `SharedModelTestBackend` (falls Home gebunden; Dienst für `model_admin::test_model`, kostet Geld) | ✓ | — | — | — |
+    /// | `SharedModelUseSource` (falls gebunden und Home gebunden; Modellverweise für das Entfernen) | ✓ | — | — | — |
     /// | `Arc<`[`harw_home::ResolvedHomeContext`]`>` (falls gebunden; Root-Space der Operator-Kommandos) | ✓ | ✓ | ✓ | ✓ |
     /// | `Arc<dyn Memory>` (falls vorhanden) | ✓ | ✓ | ✓ | ✓ |
     /// | `Arc<JobStore>` (falls vorhanden) | ✓ | ✓ | ✓ | ✓ |
@@ -1073,6 +1095,29 @@ impl RuntimeServices {
             harw_ops::provider::DiscoveryConnectionCheck::new(self.connection_check_home(), None),
         );
         insert_service(&mut map, &mut names, connection_check);
+
+        // Dienst für `model_admin::test_model` (eine bezahlte Anfrage, in der
+        // CLI `harw model test`): nur die getippte Slash-Eingabe, nie
+        // Modell-Werkzeug, Web oder Job. `/models manage test-model` legt nur
+        // das Testmodell fest und sendet nichts. Wie beim Verbindungstest gibt
+        // es hier keinen Secret-Resolver: `secrets:`-Schlüssel bleiben
+        // unaufgelöst, gesendet wird dann nichts.
+        if surface == ServiceSurface::Slash
+            && let Some(home) = self.connection_check_home()
+        {
+            let model_test: harw_ops::model_admin::SharedModelTestBackend =
+                Arc::new(harw_ops::model_admin::ExactModelTest::new(home, None));
+            insert_service(&mut map, &mut names, model_test);
+        }
+
+        // Modellverweise für das Entfernen (`/models manage remove`,
+        // `/provider remove`): dieselben Regeln wie beim Modelltest.
+        if surface == ServiceSurface::Slash
+            && self.home_context.is_some()
+            && let Some(source) = &self.model_use_source
+        {
+            insert_service(&mut map, &mut names, Arc::clone(source));
+        }
 
         if let Some(memory) = &self.parts.memory {
             insert_service(&mut map, &mut names, Arc::clone(memory));
@@ -2445,6 +2490,199 @@ mod tests {
                 surface.as_str()
             );
         }
+        Ok(())
+    }
+
+    /// Der Modelltest kostet Geld: nur die Slash-Fläche trägt ihn, und nur
+    /// mit gebundenem Home.
+    #[test]
+    fn model_test_backend_reaches_the_slash_surface_only() -> TestResult {
+        use harw_ops::model_admin::SharedModelTestBackend;
+
+        let home = tempfile::tempdir()?;
+        let context = test_home_context(home.path())?;
+        let unbound = RuntimeServices::new(full_parts());
+        let bound = RuntimeServices::new(full_parts()).with_home_context(context);
+        for surface in ServiceSurface::ALL {
+            assert_eq!(
+                bound
+                    .service_map(surface)
+                    .get::<SharedModelTestBackend>()
+                    .is_some(),
+                surface == ServiceSurface::Slash,
+                "{}",
+                surface.as_str()
+            );
+            assert!(
+                unbound
+                    .service_map(surface)
+                    .get::<SharedModelTestBackend>()
+                    .is_none(),
+                "{}: ohne Home kein Modelltest",
+                surface.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    /// Quelle mit festem Ergebnis.
+    struct FixedUses(Vec<harw_config::ExternalUse>);
+
+    impl harw_ops::model_admin::ModelUseSource for FixedUses {
+        fn uses(&self) -> Result<Vec<harw_config::ExternalUse>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn fixed_uses(
+        uses: Vec<harw_config::ExternalUse>,
+    ) -> harw_ops::model_admin::SharedModelUseSource {
+        Arc::new(FixedUses(uses))
+    }
+
+    #[test]
+    fn model_use_source_reaches_the_slash_surface_only_with_a_bound_home() -> TestResult {
+        use harw_ops::model_admin::SharedModelUseSource;
+
+        let home = tempfile::tempdir()?;
+        let context = test_home_context(home.path())?;
+        let source = fixed_uses(Vec::new());
+        let unset = RuntimeServices::new(full_parts()).with_home_context(Arc::clone(&context));
+        let unbound = RuntimeServices::new(full_parts()).with_model_use_source(Arc::clone(&source));
+        let bound = RuntimeServices::new(full_parts())
+            .with_model_use_source(source)
+            .with_home_context(context);
+        for surface in ServiceSurface::ALL {
+            assert_eq!(
+                bound
+                    .service_map(surface)
+                    .get::<SharedModelUseSource>()
+                    .is_some(),
+                surface == ServiceSurface::Slash,
+                "{}",
+                surface.as_str()
+            );
+            for services in [&unset, &unbound] {
+                assert!(
+                    services
+                        .service_map(surface)
+                        .get::<SharedModelUseSource>()
+                        .is_none(),
+                    "{}: ohne Quelle oder Home keine Modellverweise",
+                    surface.as_str()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Vorschau für das Entfernen von `a/old` auf der Slash-Fläche.
+    fn plan_model_removal(
+        home: &Path,
+        source: Option<harw_ops::model_admin::SharedModelUseSource>,
+    ) -> TestResult<harw_ops::model_admin::ChangePlan> {
+        use harw_authority::{
+            PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry,
+        };
+        use harw_types::{SessionId, TenantId, TurnId, WorkspaceId};
+
+        let profile = home.join("profiles/default");
+        for (file, text) in [
+            (
+                "config.toml",
+                "default_provider = \"a\"\ndefault_model = \"main\"\n",
+            ),
+            (
+                "providers/a.toml",
+                "name = \"a\"\napi = \"openai-chat\"\n\
+                 base_url = \"https://a.example.test/v1\"\n\
+                 auth = \"env:HARW_TEST_UNUSED\"\nmodels = [\"main\", \"old\"]\n",
+            ),
+            (
+                "models/a-main.toml",
+                "id = \"main\"\nprovider = \"a\"\ncontext_window = 1000\n",
+            ),
+            ("models/a-old.toml", "id = \"old\"\nprovider = \"a\"\n"),
+        ] {
+            let path = profile.join(file);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, text)?;
+        }
+        std::fs::create_dir_all(home.join("project"))?;
+        std::fs::create_dir_all(home.join("ws"))?;
+
+        let mut services =
+            RuntimeServices::new(minimal_parts()).with_home_context(test_home_context(home)?);
+        if let Some(source) = source {
+            services = services.with_model_use_source(source);
+        }
+        let registry = WorkspaceRegistry::build(
+            home,
+            [WorkspaceRegistration {
+                tenant: TenantId::from_str("test-tenant"),
+                workspace: WorkspaceId::from_str("ws"),
+                root: std::path::PathBuf::from("ws"),
+            }],
+        )
+        .map_err(crate::test_support::ctx("Workspace-Registry"))?;
+        let binding = registry
+            .resolve(
+                &TenantId::from_str("test-tenant"),
+                &WorkspaceId::from_str("ws"),
+            )
+            .map_err(crate::test_support::ctx("Workspace"))?;
+        let context = harw_operations::OpContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            SandboxSpec::from_resolved(binding, PermissionSet::empty()),
+            services.service_map(ServiceSurface::Slash),
+        );
+        harw_ops::model_admin::plan(
+            &context,
+            &harw_ops::model_admin::ModelChange::Remove {
+                target: harw_config::ModelRef::new("a", "old"),
+                replacement: None,
+            },
+        )
+        .map_err(crate::test_support::ctx("Vorschau"))
+    }
+
+    #[test]
+    fn model_removal_follows_the_bound_use_source() -> TestResult {
+        use harw_config::{ExternalUse, ModelUse};
+        use harw_ops::model_admin::Blocked;
+
+        let home = tempfile::tempdir()?;
+        let refused = plan_model_removal(home.path(), None)?;
+        assert!(
+            refused.blocked_by.iter().any(
+                |blocked| matches!(blocked, Blocked::Unreadable(what) if what == "personal_uia")
+            ),
+            "{}",
+            refused.to_text()
+        );
+
+        let used = fixed_uses(vec![ExternalUse {
+            usage: ModelUse::PersonalUia("uia-1".to_owned()),
+            place: "personal uia 'uia-1'".to_owned(),
+            layer: None,
+            provider: Some("a".to_owned()),
+            model: "old".to_owned(),
+        }]);
+        let blocked = plan_model_removal(home.path(), Some(used))?;
+        assert!(
+            blocked.blocked_by.iter().any(|entry| matches!(
+                entry,
+                Blocked::Used(usage) if usage.usage == ModelUse::PersonalUia("uia-1".to_owned())
+            )),
+            "{}",
+            blocked.to_text()
+        );
+
+        let free = plan_model_removal(home.path(), Some(fixed_uses(Vec::new())))?;
+        assert!(free.blocked_by.is_empty(), "{}", free.to_text());
         Ok(())
     }
 

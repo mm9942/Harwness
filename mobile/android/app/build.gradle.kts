@@ -1,3 +1,11 @@
+import com.android.build.api.artifact.SingleArtifact
+import groovy.json.JsonSlurper
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.security.MessageDigest
 import java.util.Properties
 
@@ -15,6 +23,96 @@ val localUia = when (providers.environmentVariable("HARW_LOCAL_UIA").orNull) {
     "1" -> true
     else -> throw GradleException("HARW_LOCAL_UIA must be 0 or 1.")
 }
+
+val pairedOwner = when (providers.environmentVariable("HARW_PAIRED_APP_OWNER").orNull) {
+    null, "", "0" -> false
+    "1" -> true
+    else -> throw GradleException("HARW_PAIRED_APP_OWNER must be 0 or 1.")
+}
+
+fun sha256Of(input: InputStream): String {
+    val sha = MessageDigest.getInstance("SHA-256")
+    val bytes = ByteArray(65536)
+    while (true) {
+        val n = input.read(bytes)
+        if (n < 0) break
+        sha.update(bytes, 0, n)
+    }
+    return sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+
+fun File.ownerDigest() = inputStream().use { sha256Of(it) }
+
+fun verifyOwnerElf(file: File) = RandomAccessFile(file, "r").use { elf ->
+    fun read(offset: Long, size: Int): ByteBuffer {
+        check(offset >= 0 && offset <= elf.length() - size)
+        val bytes = ByteArray(size)
+        elf.seek(offset)
+        elf.readFully(bytes)
+        return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    }
+    val header = read(0, 64)
+    check(header.getInt(0) == 0x464c457f && header.get(4).toInt() == 2 &&
+        header.get(5).toInt() == 1 && header.get(6).toInt() == 1 &&
+        header.getShort(16).toInt() == 3 && header.getShort(18).toInt() == 183 &&
+        header.getInt(20) == 1 && header.getShort(52).toInt() == 64)
+    val start = header.getLong(32)
+    val count = header.getShort(56).toInt() and 0xffff
+    check(header.getShort(54).toInt() == 56 && count in 1..65534 &&
+        start >= 64 && start <= elf.length() - count * 56L)
+    var loads = 0
+    repeat(count) { index ->
+        val ph = read(start + index * 56L, 56)
+        if (ph.getInt(0) == 1) {
+            val offset = ph.getLong(8)
+            val address = ph.getLong(16)
+            val filesz = ph.getLong(32)
+            val memsz = ph.getLong(40)
+            val align = ph.getLong(48)
+            check(offset >= 0 && address >= 0 && filesz >= 0 && memsz >= filesz &&
+                offset <= elf.length() - filesz && address <= Long.MAX_VALUE - memsz &&
+                align >= 16384 && (align and (align - 1)) == 0L &&
+                (address and (align - 1)) == (offset and (align - 1))) {
+                "Invalid ARM64 PT_LOAD or alignment below 16 KiB"
+            }
+            loads++
+        }
+    }
+    check(loads > 0)
+}
+
+// A consistency check over owner-produced artifacts, never enrollment evidence.
+fun verifyOwnerSet(generated: File, cargoLock: File, enabled: Boolean): String? {
+    val record = generated.resolve("harw-native-provenance.json")
+    val paired = generated.resolve("uniffi/uniffi/harw_app_paired_ffi/harw_app_paired_ffi.kt")
+    check(enabled == paired.isFile) { "Paired Kotlin feature mismatch" }
+    if (!enabled && !record.exists()) return null
+    val meta = JsonSlurper().parse(record) as Map<*, *>
+    val features = meta["cargoFeatures"] as List<*>
+    check(("paired-app-owner" in features) == enabled &&
+        meta.containsKey("pairedBindingsSha256") == enabled)
+    if (!enabled) return null
+    check(meta["abi"] == "arm64-v8a" && meta["cargoLockSha256"] == cargoLock.ownerDigest())
+    val library = generated.resolve("jniLibs/arm64-v8a/libharw_mobile_ffi.so")
+    val digest = library.ownerDigest()
+    check(meta["librarySha256"] == digest)
+    verifyOwnerElf(library)
+    fun binding(file: File, name: String, field: String) {
+        check(file.isFile && file.ownerDigest() == meta[field])
+        val code = file.readText()
+        check(code.lineSequence().any { it.trim() == "package uniffi.$name" } &&
+            code.lineSequence().any { it.trim() == "return \"harw_mobile_ffi\"" }) {
+            "Unexpected UniFFI namespace or owner library"
+        }
+    }
+    binding(generated.resolve("uniffi/uniffi/harw_mobile_ffi/harw_mobile_ffi.kt"),
+        "harw_mobile_ffi", "bindingsSha256")
+    binding(paired, "harw_app_paired_ffi", "pairedBindingsSha256")
+    return digest
+}
+
+val ownerLock = rootProject.file("../rust/Cargo.lock")
+val ownerGenerated = layout.buildDirectory.dir("generated")
 
 val uniffiSources = layout.buildDirectory.dir("generated/uniffi")
 val mobileLibraries = layout.buildDirectory.dir("generated/jniLibs")
@@ -63,6 +161,7 @@ android {
     defaultConfig {
         buildConfigField("boolean", "LOCAL_UIA", localUia.toString())
         applicationId = "dev.harw.mobile"
+        manifestPlaceholders["pairedOwnerEnabled"] = pairedOwner.toString()
         minSdk = 28
         targetSdk = 37
         versionCode = 81
@@ -71,6 +170,7 @@ android {
     }
 
     buildFeatures { compose = true; buildConfig = true }
+    testOptions.unitTests.isIncludeAndroidResources = true
 
     val harwStable = if (signingProps != null && signingStoreFile != null) {
         signingConfigs.create("harwStable") {
@@ -101,12 +201,17 @@ android {
 
     sourceSets.named("main") {
         // Prepared by the native build script before Gradle runs.
+        if (pairedOwner) kotlin.directories.add(file("src/pairedOwner/kotlin").absolutePath)
         kotlin.directories.add(uniffiSources.get().asFile.absolutePath)
         jniLibs.directories.add(mobileLibraries.get().asFile.absolutePath)
     }
 
     packaging {
-        jniLibs { useLegacyPackaging = false }
+        jniLibs {
+            useLegacyPackaging = false
+            // Preserve the exact post-link bytes bound to both namespaces.
+            if (pairedOwner) keepDebugSymbols += "**/libharw_mobile_ffi.so"
+        }
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     }
 }
@@ -133,10 +238,14 @@ dependencies {
     implementation(libs.androidx.camera.view)
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 val verifyMobileBridge = tasks.register("verifyMobileBridge") {
     doLast {
+        verifyOwnerSet(ownerGenerated.get().asFile, ownerLock, pairedOwner)
         check(uniffiSources.get().asFile.walkTopDown().any { it.isFile && it.extension == "kt" }) {
             "Generate the Rust UniFFI binding before building Harw Android."
         }
@@ -168,3 +277,28 @@ val verifyMobileBridge = tasks.register("verifyMobileBridge") {
     }
 }
 tasks.named("preBuild") { dependsOn(verifyMobileBridge) }
+
+// Read the final packaged bytes, after AGP's strip/merge pipeline. The release
+// verifier separately runs zipalign -c -P 16 and checks every packaged ELF.
+if (pairedOwner) androidComponents.onVariants { variant ->
+    val namePart = variant.name.replaceFirstChar { it.uppercaseChar() }
+    val apkFolder = variant.artifacts.get(SingleArtifact.APK)
+    val inspect = tasks.register("verify${namePart}PairedApk") {
+        inputs.dir(apkFolder)
+        doLast {
+            val expected = checkNotNull(verifyOwnerSet(ownerGenerated.get().asFile, ownerLock, true))
+            val apks = apkFolder.get().asFile.walkTopDown().filter { it.extension == "apk" }.toList()
+            check(apks.isNotEmpty())
+            for (apk in apks) ZipFile(apk).use { zip ->
+                val lib = zip.entries().asSequence().filter {
+                    it.name == "lib/arm64-v8a/libharw_mobile_ffi.so"
+                }.single()
+                check(lib.method == ZipEntry.STORED &&
+                    zip.getInputStream(lib).use { sha256Of(it) } == expected) {
+                    "APK owner bytes differ from the 16 KiB-verified staged library"
+                }
+            }
+        }
+    }
+    tasks.matching { it.name == "assemble$namePart" }.configureEach { dependsOn(inspect) }
+}

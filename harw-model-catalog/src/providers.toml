@@ -68,11 +68,16 @@ auth = [
   { method = "api-key", env_vars = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] },
   { method = "local-import", sources = ["claude-setup-token", "claude-cli"] },
 ]
+# IDs geprüft am 2026-12-26: https://platform.claude.com/docs/en/models/overview
+# Abgeschaltete Modelle werden nicht angeboten:
+# https://platform.claude.com/docs/en/about-claude/model-deprecations
 models = [
   "claude-fable-5",
   "claude-fable-5-1",
+  "claude-fable-5-2",
   "claude-haiku-4-5",
   "claude-haiku-4-5-20251001",
+  "claude-haiku-5-5",
   "claude-opus-4-5",
   "claude-opus-4-5-20251101",
   "claude-opus-4-6",
@@ -80,10 +85,11 @@ models = [
   "claude-opus-4-8",
   "claude-opus-5",
   "claude-opus-5-5",
-  "claude-sonnet-4-5",
-  "claude-sonnet-4-5-20250929",
+  "claude-opus-5-6",
   "claude-sonnet-4-6",
   "claude-sonnet-5",
+  "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
 ]
 
 [[provider]]

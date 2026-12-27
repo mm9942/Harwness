@@ -76,7 +76,7 @@ private fun DodTone.style(): DodToneStyle {
 internal fun DodStatusSentence(text: String, tone: DodTone, modifier: Modifier = Modifier, detail: String? = null) {
     val style = tone.style()
     Row(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics(mergeDescendants = true) {},
+        modifier.fillMaxWidth().padding(horizontal = pageInset).semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -107,12 +107,12 @@ internal fun DodNoticeCard(
     val style = tone.style()
     val announced = tone == DodTone.Action || tone == DodTone.Attention
     Surface(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        modifier.fillMaxWidth().padding(horizontal = pageInset),
         shape = RoundedCornerShape(16.dp),
         color = style.container,
         contentColor = style.content,
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
                     if (announced) liveRegion = LiveRegionMode.Polite
@@ -141,7 +141,7 @@ internal fun DodNoticeCard(
 internal fun DodSectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
-        modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { heading() },
+        modifier.fillMaxWidth().padding(horizontal = pageInset).semantics { heading() },
         style = MaterialTheme.typography.titleMedium,
     )
 }
@@ -192,7 +192,7 @@ internal fun DodTechnicalDetails(key: String, content: @Composable () -> Unit) {
 internal fun DodEmptyState(title: String, modifier: Modifier = Modifier, text: String? = null) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        modifier.fillMaxWidth().padding(horizontal = pageInset),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -224,13 +224,13 @@ internal fun DodStatusLine(
         Modifier.semantics(mergeDescendants = true) {}
     }
     Surface(
-        modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        modifier.fillMaxWidth().padding(horizontal = pageInset),
         shape = RoundedCornerShape(12.dp),
         color = style.container,
         contentColor = style.content,
     ) {
         Row(
-            Modifier.fillMaxWidth().then(behaviour).padding(horizontal = 14.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().then(behaviour).padding(horizontal = cardInset, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

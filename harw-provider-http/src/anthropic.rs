@@ -38,10 +38,13 @@ use harw_core::{
     ModelError, ModelFuture, ModelProvider, ModelRequest, ModelResponse, ToolCallResult,
 };
 use harw_protocol::OpaqueReasoning;
-use harw_tools::{ToolCall, ToolName, ToolSpec};
+use harw_tools::discovery::{RESIDENT_TOOL_NAMES, TOOL_DISCOVER_NAME};
+use harw_tools::spec::TOOL_DESCRIBE_NAME;
+use harw_tools::{FunctionToolSpec, JsonSchema, JsonSchemaType, ToolCall, ToolName, ToolSpec};
 use harw_types::{TokenUsage, ToolCallId};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +55,8 @@ const INVALID_CUSTOM_HEADERS_ERROR: &str = "invalid ANTHROPIC_CUSTOM_HEADERS con
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Beta-Header, der für OAuth-/Setup-Token-Auth gegen `/v1/messages` nötig ist.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+/// Beta-Header für `thinking.block_binding` (siehe [`configure_thinking_binding`]).
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// Standard-Basis eines direkten Anthropic-Providers.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// Offizieller Host der Anthropic-API (Host von [`DEFAULT_ANTHROPIC_BASE_URL`]).
@@ -66,6 +71,15 @@ pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Byte-Deckel je gerendertem Tool-Ergebnis im Messages-Body, wenn der
 /// Request keinen setzt (`ModelRequest::tool_result_max_bytes == None`).
 pub const DEFAULT_TOOL_RESULT_MAX_BYTES: usize = 64 * 1024;
+/// Höchstgröße einer nachgeladenen Tool-Definition als JSON.
+const MAX_LOADED_DEFINITION_BYTES: usize = 64 * 1024;
+/// Höchstzahl und Gesamtgröße der Definitionen, die allein wegen ihres
+/// Discovery-Ergebnisses im Verlauf nachgeladen bleiben.
+const MAX_LOADED_DEFINITIONS: usize = 64;
+const MAX_LOADED_DEFINITIONS_BYTES: usize = 256 * 1024;
+/// Anfang des Platzhalters, den harw-core beim Kappen in die Mitte eines
+/// Tool-Ergebnisses setzt (`truncated_placeholder` in `harw-core/src/history.rs`).
+const SHORTENED_RESULT_MARKER: &str = "[Tool-Ergebnis gekürzt: ";
 
 /// Warnhinweis für die Nutzung eines Abo-OAuth-/Setup-Tokens (Claude Free/Pro/Max)
 /// mit `harw` statt eines Console-API-Keys.
@@ -503,21 +517,507 @@ fn anthropic_custom_headers()
 /// ausgeschlossen (reine Daten-Struktur ohne fehlbare Typen) — im
 /// unwahrscheinlichen Fehlerfall wird ein leeres Objekt-Schema verwendet,
 /// statt zu paniken.
-fn build_anthropic_tools(tools: &[ToolSpec], names: &ToolNameCodec) -> Vec<Value> {
-    tools
+///
+/// Tools aus `deferred` (interne Namen) stehen hinter allen übrigen und tragen
+/// `"defer_loading": true`: Die API hält sie aus dem Präfix heraus, sodass ein
+/// weiteres nachgeladenes Tool den Prompt-Cache nicht verwirft. Beide Gruppen
+/// behalten die Reihenfolge von `tools`.
+/// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+fn build_anthropic_tools(
+    tools: &[ToolSpec],
+    names: &ToolNameCodec,
+    deferred: &BTreeSet<String>,
+) -> Vec<Value> {
+    let (loaded, offered): (Vec<&ToolSpec>, Vec<&ToolSpec>) = tools
         .iter()
+        .partition(|spec| deferred.contains(spec.name()));
+    offered
+        .into_iter()
+        .chain(loaded)
         .map(|spec| match spec {
             ToolSpec::Function(f) => {
                 let input_schema =
                     serde_json::to_value(&f.parameters).unwrap_or_else(|_| serde_json::json!({}));
-                serde_json::json!({
+                let mut tool = serde_json::json!({
                     "name": names.encode(f.name.as_str()),
                     "description": f.description,
                     "input_schema": input_schema,
-                })
+                });
+                if deferred.contains(f.name.as_str()) {
+                    tool["defer_loading"] = Value::Bool(true);
+                }
+                tool
             }
         })
         .collect()
+}
+
+/// `true`, wenn Modell und Endpoint `defer_loading` und `tool_reference`
+/// nachweislich annehmen.
+///
+/// # Description
+/// Jede Zeile der Capability-Tabelle ist Claude 4.5 oder neuer.
+/// `has_preserved_thinking` ergänzt Schreibweisen mit Anbieter-Präfix; gerade
+/// diese Modelle können ein geändertes Präfix mit HTTP 400 beantworten. Nur vom
+/// offiziellen Host ist die Unterstützung sicher: Foundry-Deployments,
+/// Gateways und lokale Endpoints behalten den bisherigen Body, zumal auch die
+/// Absicherung in [`configure_thinking_binding`] nur dort greift. Ohne diese
+/// Unterstützung läuft [`load_discovered_tools`] nicht, es gelangt also auch
+/// keine Definition aus dem Verlauf in den Request.
+/// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+fn supports_deferred_tools(model: &str, endpoint: &str) -> bool {
+    super::endpoint_is_official_host(endpoint, ANTHROPIC_API_HOST)
+        && (crate::anthropic_caps::lookup(model).is_some()
+            || crate::anthropic_caps::has_preserved_thinking(model))
+}
+
+/// Nachgeladene Tools eines Requests, ermittelt von [`load_discovered_tools`].
+#[derive(Default)]
+struct Discovery {
+    /// Je Discovery-Ergebnis, das mindestens ein zurückgestelltes Tool nennt.
+    /// Schlüssel ist der Index in `history.to_model_messages()`, weil Call-IDs
+    /// anderer Provider mehrfach vorkommen können.
+    results: BTreeMap<usize, DiscoveredTools>,
+    /// Interne Namen aller Tools, die `defer_loading` tragen.
+    deferred: BTreeSet<String>,
+}
+
+/// Gekürzter Text eines Discovery-Ergebnisses.
+struct ShortenedResult<'a> {
+    /// Index in `history.to_model_messages()`.
+    index: usize,
+    text: String,
+    /// Bei `tool.describe` der erfragte Name.
+    described: Option<&'a str>,
+}
+
+/// Was ein erfolgreiches Discovery-Ergebnis nachlädt.
+struct DiscoveredTools {
+    /// Interne Namen in Ergebnisreihenfolge. Zu jedem steht nach
+    /// [`load_discovered_tools`] eine Definition in `request.tools`.
+    names: Vec<String>,
+    /// Was die Referenzen nicht enthalten; `None`, wenn nichts fehlt.
+    text: Option<String>,
+}
+
+/// Erweitert `request.tools` um die Definitionen, die Discovery-Ergebnisse im
+/// Verlauf nennen, und legt fest, welche Tools `defer_loading` tragen.
+///
+/// # Description
+/// harw-core bietet ein gefundenes Tool nur vorübergehend an (bis zur nächsten
+/// Nutzernachricht oder bis neuere Funde es verdrängen). Das Ergebnis im
+/// Verlauf muss trotzdem bytegleich bleiben, sonst ist ab dort jeder
+/// Cache-Eintrag verloren. Solange ein vollständiges Ergebnis im Verlauf
+/// steht, bleibt seine Definition daher im Request, notfalls aus dem Ergebnis
+/// selbst. Das erteilt kein Recht: harw-core prüft Zulassung und Freigabe bei
+/// jedem Aufruf.
+///
+/// Danach enthält `request.tools` die übrigen angebotenen Tools, dahinter die
+/// nachgeladenen in Verlaufsreihenfolge und zuletzt zurückgehaltene. Letztere
+/// nennt nur ein gekürztes Ergebnis, oder ihre Definition ist zu groß. Auch sie
+/// brauchen eine Referenz, denn ein Tool mit `defer_loading` ohne Referenz
+/// sieht das Modell nicht. Sie gilt nur, solange harw-core das Tool anbietet;
+/// danach wird aus dem Ergebnis wieder Text, und der Cache gilt nur bis dort.
+///
+/// Ohne beide Discovery-Tools bleibt der Request unverändert: Nur dann hält
+/// harw-core Tools zurück. Sonst standen alle von Anfang an im Präfix. Damit
+/// bleibt auch immer mindestens ein Tool ohne `defer_loading`, wie es die API
+/// verlangt.
+fn load_discovered_tools(request: &mut ModelRequest) -> Discovery {
+    let offered: BTreeMap<&str, &ToolSpec> = request
+        .tools
+        .iter()
+        .map(|spec| (spec.name(), spec))
+        .collect();
+    if !offered.contains_key(TOOL_DISCOVER_NAME) || !offered.contains_key(TOOL_DESCRIBE_NAME) {
+        return Discovery::default();
+    }
+
+    let history = request.history.to_model_messages();
+    let mut calls: BTreeMap<&str, (&str, &Value)> = BTreeMap::new();
+    let mut complete: Vec<(usize, DiscoveryResult)> = Vec::new();
+    let mut shortened: Vec<ShortenedResult<'_>> = Vec::new();
+    let mut last_user: Option<usize> = None;
+    for (index, message) in history.iter().enumerate() {
+        match message {
+            harw_core::ModelMessage::User { .. } => last_user = Some(index),
+            harw_core::ModelMessage::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                calls.insert(call_id.as_str(), (name.as_str(), arguments));
+            }
+            harw_core::ModelMessage::ToolResult {
+                call_id,
+                result: ToolCallResult::Success { value },
+            } => {
+                let Some((tool, arguments)) = calls.get(call_id.as_str()).copied() else {
+                    continue;
+                };
+                let is_discover = tool == TOOL_DISCOVER_NAME;
+                if !is_discover && tool != TOOL_DESCRIBE_NAME {
+                    continue;
+                }
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                match parse_discovery(is_discover, &text) {
+                    Some(result) => complete.push((index, result)),
+                    None => {
+                        let described = arguments
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|_| !is_discover);
+                        shortened.push(ShortenedResult {
+                            index,
+                            text,
+                            described,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if complete.is_empty() && shortened.is_empty() {
+        return Discovery::default();
+    }
+
+    // Der erste Fund bestimmt den Platz, die neueste Definition den Inhalt.
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut definitions: BTreeMap<&str, Option<ToolSpec>> = BTreeMap::new();
+    for definition in complete.iter().flat_map(|(_, result)| result.described()) {
+        let Some(name) = definition.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let known = definitions.entry(name).or_insert_with(|| {
+            candidates.push(name);
+            None
+        });
+        if let Some(spec) = parse_definition(definition) {
+            *known = Some(spec);
+        }
+    }
+
+    let codec = ToolNameCodec::default();
+    let mut wire_names: BTreeMap<String, usize> = BTreeMap::new();
+    for name in offered
+        .keys()
+        .chain(definitions.keys())
+        .copied()
+        .collect::<BTreeSet<&str>>()
+    {
+        *wire_names.entry(codec.encode(name)).or_default() += 1;
+    }
+
+    let mut loaded: Vec<ToolSpec> = Vec::new();
+    let mut loaded_names: BTreeSet<String> = BTreeSet::new();
+    let mut oversized: BTreeSet<String> = BTreeSet::new();
+    let mut count = 0_usize;
+    let mut bytes = 0_usize;
+    for name in candidates {
+        if !is_loadable_name(name) || wire_names.get(&codec.encode(name)) != Some(&1) {
+            continue;
+        }
+        let current = offered.get(name);
+        let definition = match current {
+            Some(spec) => canonical_definition(spec),
+            None => definitions.remove(name).flatten(),
+        };
+        let Some(definition) = definition else {
+            continue;
+        };
+        let Ok(size) = serde_json::to_vec(&definition).map(|json| json.len()) else {
+            continue;
+        };
+        if size > MAX_LOADED_DEFINITION_BYTES {
+            oversized.insert(name.to_owned());
+            continue;
+        }
+        // Angebotene Tools über dem Budget zählen nicht mit: So hängt kein
+        // anderes Tool davon ab, was gerade angeboten wird.
+        if count < MAX_LOADED_DEFINITIONS
+            && bytes.saturating_add(size) <= MAX_LOADED_DEFINITIONS_BYTES
+        {
+            count += 1;
+            bytes += size;
+        } else if current.is_none() {
+            continue;
+        }
+        loaded_names.insert(name.to_owned());
+        loaded.push(definition);
+    }
+
+    let mut remaining: Vec<ToolSpec> = Vec::new();
+    let mut withheld: Vec<ToolSpec> = Vec::new();
+    for spec in std::mem::take(&mut request.tools) {
+        let name = spec.name();
+        if loaded_names.contains(name) {
+            continue;
+        }
+        if is_loadable_name(name)
+            && (oversized.contains(name) || shortened.iter().any(|result| result.mentions(name)))
+        {
+            withheld.push(spec);
+        } else {
+            remaining.push(spec);
+        }
+    }
+
+    let mut deferred = loaded_names;
+    // Eine zu große Definition stammt aus einem vollständigen Ergebnis.
+    deferred.extend(
+        withheld
+            .iter()
+            .map(|spec| spec.name())
+            .filter(|name| oversized.contains(*name))
+            .map(str::to_owned),
+    );
+    let mut results: BTreeMap<usize, DiscoveredTools> = complete
+        .iter()
+        .filter_map(|(index, result)| result.loaded_tools(&deferred).map(|tools| (*index, tools)))
+        .collect();
+    for spec in &withheld {
+        let name = spec.name();
+        if !deferred.insert(name.to_owned()) {
+            continue;
+        }
+        for result in referencing_results(&shortened, last_user, name) {
+            results
+                .entry(result.index)
+                .or_insert_with(|| DiscoveredTools {
+                    names: Vec::new(),
+                    text: Some(result.text.clone()),
+                })
+                .names
+                .push(name.to_owned());
+        }
+    }
+    remaining.extend(loaded);
+    remaining.extend(withheld);
+    request.tools = remaining;
+    Discovery { results, deferred }
+}
+
+/// Die gekürzten Ergebnisse, die auf das angebotene Tool `name` verweisen.
+///
+/// # Description
+/// harw-core bietet ein Tool bis zur nächsten Nutzernachricht an. Daher zählen
+/// alle Ergebnisse danach, die es nennen: Ein weiterer Fund ändert so die
+/// früheren nicht. Gibt es keines, zählt das neueste davor.
+fn referencing_results<'r, 'a>(
+    shortened: &'r [ShortenedResult<'a>],
+    last_user: Option<usize>,
+    name: &str,
+) -> Vec<&'r ShortenedResult<'a>> {
+    let mentioning: Vec<&ShortenedResult<'a>> = shortened
+        .iter()
+        .filter(|result| result.mentions(name))
+        .collect();
+    let first = mentioning
+        .partition_point(|result| last_user.is_some_and(|user| result.index < user))
+        .min(mentioning.len().saturating_sub(1));
+    mentioning.get(first..).unwrap_or_default().to_vec()
+}
+
+/// Ein vollständiges Ergebnis von `tool.discover` oder `tool.describe`.
+struct DiscoveryResult {
+    is_discover: bool,
+    value: Value,
+    /// Hinweis des Harness, der hinter dem Ergebnis steht.
+    hint: Option<String>,
+}
+
+/// Liest den Ergebnistext eines Discovery-Tools. `None`, wenn er gekürzt oder
+/// aus anderem Grund kein vollständiges JSON-Objekt ist.
+///
+/// # Description
+/// harw-core hängt Hinweise mit einer Leerzeile an Ergebnisse an. Ein solches
+/// Ergebnis ist weiterhin vollständig; jeder andere Rest macht es unbrauchbar.
+/// Liegen beide Schnittstellen einer Kürzung in JSON-Strings, bleibt der Text
+/// gültiges JSON, vermischt aber zwei Definitionen. Daher gilt auch JSON mit
+/// dem Platzhalter darin als gekürzt.
+fn parse_discovery(is_discover: bool, text: &str) -> Option<DiscoveryResult> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    let end = stream.byte_offset();
+    if text.get(..end)?.contains(SHORTENED_RESULT_MARKER) {
+        return None;
+    }
+    let rest = text.get(end..)?;
+    let hint = if rest.is_empty() {
+        None
+    } else {
+        Some(rest.strip_prefix("\n\n")?)
+    };
+    value.is_object().then(|| DiscoveryResult {
+        is_discover,
+        value,
+        hint: hint.filter(|hint| !hint.is_empty()).map(str::to_owned),
+    })
+}
+
+impl DiscoveryResult {
+    /// Die Definitionen des Ergebnisses: `described_tools` einer Seite oder
+    /// eines Batches, bei `tool.describe` das Ergebnis selbst.
+    fn described(&self) -> &[Value] {
+        if self.is_discover {
+            self.value
+                .get("described_tools")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            std::slice::from_ref(&self.value)
+        }
+    }
+
+    /// `None`, wenn keine Definition des Ergebnisses nachgeladen ist; es
+    /// bleibt dann vollständig Text.
+    fn loaded_tools(&self, loaded: &BTreeSet<String>) -> Option<DiscoveredTools> {
+        let mut names: Vec<String> = Vec::new();
+        for name in self
+            .described()
+            .iter()
+            .filter_map(|definition| definition.get("name").and_then(Value::as_str))
+        {
+            if loaded.contains(name) && !names.iter().any(|known| known == name) {
+                names.push(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let details = self.unreferenced_details(&names).map(|it| it.to_string());
+        let text = match (details, self.hint.as_deref()) {
+            (Some(details), Some(hint)) => Some(format!("{details}\n\n{hint}")),
+            (details, hint) => details.or_else(|| hint.map(str::to_owned)),
+        };
+        Some(DiscoveredTools { names, text })
+    }
+
+    /// Weitere Treffer (nur Namen), Suchbegriffe und Cursor, die den
+    /// Referenzen auf `names` fehlen. Beschreibungen und Schemas stehen nie
+    /// darin. `None`, wenn nichts fehlt.
+    fn unreferenced_details(&self, names: &[String]) -> Option<Value> {
+        if !self.is_discover {
+            return None;
+        }
+        let Some(pages) = self.value.get("results").and_then(Value::as_array) else {
+            let page = page_details(&self.value, names);
+            return (!page.is_empty()).then_some(Value::Object(page));
+        };
+        let pages: Vec<Value> = pages
+            .iter()
+            .filter_map(|page| {
+                let mut details = page_details(page, names);
+                let matched = page
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty());
+                if !matched && details.is_empty() {
+                    details.insert("matches".to_owned(), Value::from(0));
+                }
+                if details.is_empty() {
+                    return None;
+                }
+                if let Some(query) = page.get("query") {
+                    details.insert("query".to_owned(), query.clone());
+                }
+                Some(Value::Object(details))
+            })
+            .collect();
+        (!pages.is_empty()).then(|| serde_json::json!({ "results": pages }))
+    }
+}
+
+/// Nicht referenzierte Treffer und Cursor einer Ergebnisseite.
+fn page_details(page: &Value, names: &[String]) -> serde_json::Map<String, Value> {
+    let mut details = serde_json::Map::new();
+    let others: Vec<Value> = page
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|tool| !names.iter().any(|name| name == tool))
+        .map(Value::from)
+        .collect();
+    if !others.is_empty() {
+        details.insert("other_matches".to_owned(), Value::Array(others));
+    }
+    if let Some(cursor) = page.get("next_cursor").filter(|cursor| !cursor.is_null()) {
+        details.insert("next_cursor".to_owned(), cursor.clone());
+    }
+    details
+}
+
+/// Liest eine Definition, wie sie Discovery-Ergebnisse enthalten. `None`, wenn
+/// sie unvollständig ist oder ihre Parameter kein Objekt-Schema sind.
+fn parse_definition(definition: &Value) -> Option<ToolSpec> {
+    if definition.get("type").and_then(Value::as_str) != Some("function") {
+        return None;
+    }
+    let name = definition.get("name")?.as_str()?;
+    let description = definition.get("description")?.as_str()?;
+    let parameters: JsonSchema =
+        serde_json::from_value(definition.get("parameters")?.clone()).ok()?;
+    if parameters.schema_type != Some(JsonSchemaType::Object) {
+        return None;
+    }
+    let strict = match definition.get("strict") {
+        Some(strict) => strict.as_bool()?,
+        None => false,
+    };
+    Some(ToolSpec::Function(FunctionToolSpec {
+        name: ToolName::new(name),
+        description: description.to_owned(),
+        parameters,
+        strict,
+    }))
+}
+
+/// Führt ein angebotenes Tool durch dieselbe JSON-Form wie eine Definition aus
+/// dem Verlauf. Sonst wichen etwa `default: null` oder Gleitkommazahlen ab,
+/// sobald das Tool nicht mehr angeboten wird.
+fn canonical_definition(spec: &ToolSpec) -> Option<ToolSpec> {
+    let json = serde_json::to_string(spec).ok()?;
+    parse_definition(&serde_json::from_str(&json).ok()?)
+}
+
+/// `true` für einen gültigen Namen, der nicht ohnehin von Anfang an im Präfix
+/// steht (residente Tools und die Tools zur Übergabe an Agenten).
+fn is_loadable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !RESIDENT_TOOL_NAMES.contains(&name)
+        && !name.starts_with(harw_core::turn_loop::HANDOFF_PREFIX)
+        && name != harw_core::turn_loop::AGENTS_DELEGATE_TOOL
+        && name != harw_core::turn_loop::AGENTS_CATALOG_TOOL
+}
+
+impl ShortenedResult<'_> {
+    /// `true`, wenn das Ergebnis `name` als JSON-String enthält oder die
+    /// Beschreibung genau dieses Tools war.
+    fn mentions(&self, name: &str) -> bool {
+        self.described == Some(name)
+            || serde_json::to_string(name).is_ok_and(|literal| self.text.contains(&literal))
+    }
+}
+
+/// Hängt zurückgestellte Discovery-Texte hinter die `tool_result`-Blöcke der
+/// offenen User-Nachricht; die API verlangt `tool_result`-Blöcke zuerst.
+fn flush_discovery_text(messages: &mut Vec<Value>, pending: &mut Vec<String>) {
+    for text in pending.drain(..) {
+        push_content_block(
+            messages,
+            "user",
+            serde_json::json!({ "type": "text", "text": text }),
+        );
+    }
 }
 
 /// Hängt einen Content-Block an die letzte Nachricht derselben Rolle an oder
@@ -578,6 +1078,10 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// (bestehendes Verhalten für Requests ohne Tools). Rein und I/O-frei, daher
 /// direkt testbar.
 ///
+/// Der Endpoint ist hier unbekannt, daher enthält der Body nie
+/// `defer_loading` oder `tool_reference`; das entscheidet der sendende
+/// Provider je Request-Ziel.
+///
 /// Ist `request.reasoning_effort` `Some(effort)`, schlägt die Funktion das
 /// Modell in der Capability-Tabelle [`crate::anthropic_caps`] nach
 /// ([`anthropic_caps::lookup`]):
@@ -599,8 +1103,9 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// Die Ausgabe-Obergrenze ist `request.max_output_tokens`, sofern gesetzt
 /// und > 0, sonst der Provider-Default `max_tokens`. Sie wird über
 /// [`anthropic_caps::clamp_max_tokens`] auf das Ausgabe-Limit des Modells
-/// geklemmt, bevor sie auf `body["max_tokens"]` landet; für unbekannte
-/// Modelle bleibt der Wert unverändert.
+/// geklemmt, bevor sie auf `body["max_tokens"]` landet. Die Klemme erkennt
+/// auch Gateway-, Bedrock- und datierte Schreibweisen; für unbekannte Modelle
+/// bleibt der Wert unverändert.
 ///
 /// # Arguments
 /// - `model` (`&str`): Modell-/Deployment-Name für das `model`-Feld.
@@ -613,6 +1118,35 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// Ein [`serde_json::Value`]-Objekt, direkt als Request-Body serialisierbar.
 #[must_use]
 pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest) -> Value {
+    build_messages_body_for(model, max_tokens, request, &Discovery::default())
+}
+
+/// [`build_messages_body`] für einen Request, den [`load_discovered_tools`]
+/// bereits um die nachgeladenen Tools erweitert hat.
+///
+/// # Description
+/// Mit [`Discovery::default`] entsteht genau der Body von
+/// [`build_messages_body`]. Sonst weichen nur diese Stellen ab:
+/// - `ToolResult` aus `discovery.results` → der `content` des
+///   `tool_result`-Blocks besteht nur aus
+///   `{"type":"tool_reference","tool_name":<wire_name>}`-Blöcken. Was die
+///   Referenzen nicht enthalten (weitere Treffer, Cursor, Hinweise), folgt
+///   knapp gerendert als eigener `text`-Block hinter allen
+///   `tool_result`-Blöcken derselben Nachricht. Fehlt nichts, entfällt er:
+///   Text direkt hinter Tool-Ergebnissen kann zu leeren Antworten führen.
+/// - `tools` → die Tools aus `discovery.deferred` stehen am Ende mit
+///   `"defer_loading": true` (siehe [`build_anthropic_tools`]).
+///
+/// So bleiben `system`, die übrigen Tools und alle früheren Nachrichten nach
+/// einer Discovery bytegleich, auch wenn die gefundenen Tools später nicht mehr
+/// angeboten werden.
+/// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+fn build_messages_body_for(
+    model: &str,
+    max_tokens: u32,
+    request: &ModelRequest,
+    discovery: &Discovery,
+) -> Value {
     let mut system = request.system_prompt.clone();
     for fragment in &request.instruction_fragments {
         system.push('\n');
@@ -625,8 +1159,13 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
     if request.tool_result_max_bytes.is_none() {
         renderer.max_bytes = DEFAULT_TOOL_RESULT_MAX_BYTES;
     }
+    let history = request.history.to_model_messages();
+    let mut pending_text: Vec<String> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
-    for message in request.history.to_model_messages() {
+    for (index, message) in history.into_iter().enumerate() {
+        if !matches!(message, harw_core::ModelMessage::ToolResult { .. }) {
+            flush_discovery_text(&mut messages, &mut pending_text);
+        }
         match message {
             harw_core::ModelMessage::User { text, images } => {
                 messages.push(serde_json::json!({
@@ -657,6 +1196,32 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
                 );
             }
             harw_core::ModelMessage::ToolResult { call_id, result } => {
+                if let Some(loaded) = discovery.results.get(&index) {
+                    if let Some(text) = &loaded.text {
+                        let text = ToolCallResult::success(Value::String(text.clone()));
+                        pending_text.push(renderer.render(&call_id, &text));
+                    }
+                    let references: Vec<Value> = loaded
+                        .names
+                        .iter()
+                        .map(|name| {
+                            serde_json::json!({
+                                "type": "tool_reference",
+                                "tool_name": names.encode(name),
+                            })
+                        })
+                        .collect();
+                    push_content_block(
+                        &mut messages,
+                        "user",
+                        serde_json::json!({
+                            "type": "tool_result",
+                            "tool_use_id": call_id.as_str(),
+                            "content": references,
+                        }),
+                    );
+                    continue;
+                }
                 let is_error = matches!(result, ToolCallResult::Error { .. });
                 let content = renderer.render(&call_id, &result);
                 let mut block = serde_json::json!({
@@ -671,6 +1236,8 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
             }
         }
     }
+
+    flush_discovery_text(&mut messages, &mut pending_text);
 
     if let Some(data_block) = super::non_empty_data_block(request) {
         push_content_block(
@@ -694,7 +1261,11 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
         body["system"] = Value::String(system);
     }
     if !request.tools.is_empty() {
-        body["tools"] = Value::Array(build_anthropic_tools(&request.tools, &names));
+        body["tools"] = Value::Array(build_anthropic_tools(
+            &request.tools,
+            &names,
+            &discovery.deferred,
+        ));
     }
     if let Some(effort) = request.reasoning_effort
         && let Some(caps) = crate::anthropic_caps::lookup(model)
@@ -970,6 +1541,69 @@ fn apply_anthropic_credential(
     })
 }
 
+/// Hängt die konfigurierten Zusatz-Header an und, falls der Body
+/// `thinking.block_binding` trägt, den zugehörigen Beta-Header. Die API liest
+/// wiederholte `anthropic-beta`-Header gemeinsam; ein dort bereits genannter
+/// Name wird nicht erneut gesendet.
+fn apply_custom_headers(
+    mut builder: reqwest::RequestBuilder,
+    custom_headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    binding_controls: bool,
+) -> reqwest::RequestBuilder {
+    let already_listed = custom_headers.iter().any(|(name, value)| {
+        name.as_str() == "anthropic-beta"
+            && value.to_str().is_ok_and(|betas| {
+                betas
+                    .split(',')
+                    .any(|beta| beta.trim() == THINKING_BINDING_BETA)
+            })
+    });
+    for (name, value) in custom_headers {
+        builder = builder.header(name, value);
+    }
+    if binding_controls && !already_listed {
+        builder = builder.header("anthropic-beta", THINKING_BINDING_BETA);
+    }
+    builder
+}
+
+/// Legt fest, was die API mit wiedergegebenem Thinking tut, dessen Präfix aus
+/// ihrer Sicht doch nicht passt.
+///
+/// # Description
+/// Nur eine Absicherung für Unterschiede, die harw nicht sehen kann: veraltete
+/// Blöcke entfernt bereits [`crate::anthropic_replay`]. Das Feld geht nur an
+/// die offizielle API und nur mit adaptivem Thinking; mit `disabled` oder
+/// `between_tools` und ohne den Beta-Header lehnt sie es mit HTTP 400 ab. Bei
+/// Modellen mit Präfixprüfung ist ein fehlendes `thinking` gleichbedeutend mit
+/// `adaptive`.
+/// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+///
+/// # Returns
+/// `true`, wenn das Feld gesetzt wurde und [`THINKING_BINDING_BETA`]
+/// mitgesendet werden muss; sonst bleibt `wire` unverändert.
+fn configure_thinking_binding(
+    wire: &mut Value,
+    endpoint: &str,
+    replayed_thinking: bool,
+    policy: crate::replay_bounds::ReplayPolicy,
+) -> bool {
+    if !replayed_thinking || !super::endpoint_is_official_host(endpoint, ANTHROPIC_API_HOST) {
+        return false;
+    }
+    match wire.get("thinking") {
+        None => wire["thinking"] = serde_json::json!({"type": "adaptive"}),
+        Some(thinking) if thinking["type"] == "adaptive" => {}
+        Some(_) => return false,
+    }
+    let behavior = match policy {
+        crate::replay_bounds::ReplayPolicy::Degrade => "drop_block",
+        crate::replay_bounds::ReplayPolicy::Strict => "error",
+    };
+    wire["thinking"]["block_binding"] = serde_json::json!({"prefix_mismatch_behavior": behavior});
+    true
+}
+
 /// Übersetzt eine nicht-erfolgreiche Anthropic-Antwort in den
 /// `ModelError`-Vertrag.
 ///
@@ -979,7 +1613,8 @@ fn apply_anthropic_credential(
 /// [`crate::error::retry_after_hint`] für `retry-after-ms`/`Retry-After`/
 /// Body-Hinweis): 529 (overloaded) und 408/5xx → `Transient`, 401/403 →
 /// `Auth`, Kontextlängen-/Kontingent-Fehler → `ContextLength`/
-/// `QuotaExceeded`, übrige 4xx → `RequestFailed`. Einzige Abweichung: ein
+/// `QuotaExceeded`, zu viele oder zu große Bilder → `ImageLimit`, übrige 4xx →
+/// `RequestFailed`. Einzige Abweichung: ein
 /// kurzfristiges 429 wird wie bisher als [`ModelError::RateLimited`]
 /// gemeldet (ebenfalls retryable); ohne Wartehinweis gilt der Fallback von
 /// [`super::parse_retry_after`] (30 s).
@@ -1160,24 +1795,30 @@ impl AnthropicMessagesProvider {
     /// `Timeout` — alle vom `RetryingProvider` wiederholbar.
     async fn respond_once(
         &self,
-        request: ModelRequest,
+        mut request: ModelRequest,
         credential_idx: Option<usize>,
     ) -> Result<ModelResponse, ModelError> {
         let (credential, messages_url) = self.request_target(credential_idx);
-        let model = self.selected_model(&request)?;
+        let model = self.selected_model(&request)?.to_owned();
+        let model = model.as_str();
         let strategy =
             crate::cache_strategy::resolve_cache_strategy(&self.provider_id, model, None);
-        let mut wire = build_messages_body(model, self.max_tokens, &request);
+        // Extends only this attempt's request: a failover may go to another
+        // host. The reply is decoded with the same extended tool names.
+        let discovery = if supports_deferred_tools(model, &messages_url) {
+            load_discovered_tools(&mut request)
+        } else {
+            Discovery::default()
+        };
+        let mut wire = build_messages_body_for(model, self.max_tokens, &request, &discovery);
+        let policy =
+            crate::replay_bounds::ReplayPolicy::for_model(&self.strict_replay_models, model);
+        // Signed thinking is bound to the undecorated content, so restore it
+        // before the cache markers, which turn `system` into an array.
+        let sent = self.restore_thinking(&messages_url, model, &request, &mut wire, policy)?;
+        let binding_controls =
+            configure_thinking_binding(&mut wire, &messages_url, sent.replayed_thinking, policy);
         crate::cache_strategy::apply_messages_cache_control(&mut wire, strategy);
-        // Restore after cache decoration so signed native content stays untouched.
-        self.thinking_replay.apply(
-            &self.provider_id,
-            &messages_url,
-            model,
-            &request,
-            &mut wire,
-            crate::replay_bounds::ReplayPolicy::for_model(&self.strict_replay_models, model),
-        )?;
         let stream_sink = request
             .stream
             .as_ref()
@@ -1215,11 +1856,11 @@ impl AnthropicMessagesProvider {
         };
 
         builder = apply_anthropic_credential(builder, credential)?;
-        if let Some(custom_headers) = custom_headers {
-            for (name, value) in custom_headers {
-                builder = builder.header(name, value);
-            }
-        }
+        builder = apply_custom_headers(
+            builder,
+            custom_headers.unwrap_or_default(),
+            binding_controls,
+        );
 
         // Eingabe-Schätzung nur berechnen, wenn Budgets oder der Header-Pacer
         // sie tatsächlich brauchen (Serialisierung des Wire-Bodys).
@@ -1325,7 +1966,7 @@ impl AnthropicMessagesProvider {
                         &self.provider_id,
                         &messages_url,
                         model,
-                        &request,
+                        &sent,
                         &response,
                         &value,
                     ),
@@ -1408,7 +2049,7 @@ impl AnthropicMessagesProvider {
                     &self.provider_id,
                     &messages_url,
                     model,
-                    &request,
+                    &sent,
                     &response,
                     &value,
                 ),
@@ -1416,6 +2057,52 @@ impl AnthropicMessagesProvider {
         }
         budget_permit.reconcile(&response.usage);
         Ok(response)
+    }
+
+    /// Stellt signierte Thinking-Runden in `wire` wieder her
+    /// ([`crate::anthropic_replay::AnthropicReplayCache::apply`]).
+    ///
+    /// # Description
+    /// Außerhalb des Präfixes, an das die API Thinking bindet, steht nur eine
+    /// Definition mit `defer_loading`, auf die nichts verweist. Sobald ein
+    /// `tool_reference` sie nennt, gehört sie zum geprüften Verlauf.
+    ///
+    /// harw trennt die nachgeladenen Definitionen für den eigenen Vergleich
+    /// trotzdem ab und hängt sie danach unverändert wieder an: Ihre Menge
+    /// wächst mit jeder Discovery, während `tools` gleich bleiben muss. Die
+    /// `tool_reference`-Blöcke werden als Nachrichteninhalt verglichen, und
+    /// dieselbe Definition hat immer dieselben Bytes
+    /// ([`load_discovered_tools`]). Hat sich eine Definition inhaltlich
+    /// geändert, fällt das hier nicht auf; das deckt
+    /// [`configure_thinking_binding`] auf Seiten der API ab.
+    fn restore_thinking<'a>(
+        &self,
+        endpoint: &str,
+        model: &str,
+        request: &'a ModelRequest,
+        wire: &mut Value,
+        policy: crate::replay_bounds::ReplayPolicy,
+    ) -> Result<crate::anthropic_replay::SentRequest<'a>, ModelError> {
+        let mut deferred: Vec<Value> = Vec::new();
+        if let Some(tools) = wire.get_mut("tools").and_then(Value::as_array_mut) {
+            let (loaded, offered): (Vec<Value>, Vec<Value>) = std::mem::take(tools)
+                .into_iter()
+                .partition(crate::cache_strategy::is_deferred_tool);
+            *tools = offered;
+            deferred = loaded;
+        }
+        let sent = self.thinking_replay.apply(
+            &self.provider_id,
+            endpoint,
+            model,
+            request,
+            wire,
+            policy,
+        )?;
+        if let Some(tools) = wire.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.extend(deferred);
+        }
+        Ok(sent)
     }
 
     /// Projiziert einen (ggf. aus SSE rekonstruierten) Messages-Body auf eine
@@ -1552,6 +2239,7 @@ impl crate::ProviderLoadControl for AnthropicMessagesProvider {
 mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
+    use harw_tools::CONTEXT_LOAD_TOOL_NAME;
 
     fn request_with_ids(model_id: Option<&str>, provider_id: Option<&str>) -> ModelRequest {
         ModelRequest {
@@ -2567,6 +3255,33 @@ mod tests {
     }
 
     #[test]
+    fn thinking_reserve_respects_output_limits_on_anthropic_messages() {
+        let request = request_with_effort(Some(harw_types::ReasoningEffort::Medium))
+            .with_max_output_tokens(Some(136_192));
+        for model in [
+            "claude-mythos-5-2",
+            "claude-fable-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-haiku-5-5",
+        ] {
+            let body = build_messages_body(model, DEFAULT_MAX_TOKENS, &request);
+            assert_eq!(body["max_tokens"], 128_000, "{model}");
+            assert_eq!(
+                body["thinking"],
+                serde_json::json!({"type": "adaptive"}),
+                "{model}"
+            );
+            assert_eq!(
+                body["output_config"],
+                serde_json::json!({"effort": "medium"}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn test_build_messages_body_zero_or_missing_max_output_uses_default() {
         for hint in [None, Some(0)] {
             let request = request_with_history(harw_core::ConversationHistory::new())
@@ -3018,6 +3733,108 @@ mod tests {
                 .as_object()
                 .is_some_and(|object| object.is_empty())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_controls_pair_the_beta_header_with_adaptive_replay() {
+        use crate::replay_bounds::ReplayPolicy::{Degrade, Strict};
+
+        let endpoint = "https://api.anthropic.com/v1/messages";
+        for (policy, behavior) in [(Degrade, "drop_block"), (Strict, "error")] {
+            for original in [
+                serde_json::json!({}),
+                serde_json::json!({"thinking":{"type":"adaptive", "display":"omitted"}}),
+            ] {
+                let mut wire = original.clone();
+                assert!(configure_thinking_binding(
+                    &mut wire, endpoint, true, policy
+                ));
+                assert_eq!(wire["thinking"]["type"], "adaptive");
+                assert_eq!(wire["thinking"]["display"], original["thinking"]["display"]);
+                assert_eq!(
+                    wire["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+                    behavior
+                );
+            }
+        }
+        let absent = serde_json::json!({});
+        for (url, replayed, original) in [
+            (endpoint, false, absent.clone()),
+            (
+                endpoint,
+                true,
+                serde_json::json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                endpoint,
+                true,
+                serde_json::json!({"thinking":{"type":"between_tools"}}),
+            ),
+            ("https://gateway.example/v1/messages", true, absent.clone()),
+            (
+                "https://api.anthropic.com.invalid/v1/messages",
+                true,
+                absent,
+            ),
+        ] {
+            let mut wire = original.clone();
+            assert!(!configure_thinking_binding(
+                &mut wire, url, replayed, Degrade
+            ));
+            assert_eq!(wire, original, "{url}");
+        }
+    }
+
+    #[test]
+    fn binding_beta_joins_oauth_and_custom_betas_without_repeating() -> TestResult {
+        let credential = AnthropicCredential::OAuth(SecretString::new("dummy".into()));
+        let listed = "another-feature, thinking-binding-controls-2026-08-01";
+        for (configured, binding_controls, expected) in [
+            (
+                "another-feature",
+                true,
+                vec![
+                    ANTHROPIC_OAUTH_BETA,
+                    "another-feature",
+                    THINKING_BINDING_BETA,
+                ],
+            ),
+            (listed, true, vec![ANTHROPIC_OAUTH_BETA, listed]),
+            (
+                "another-feature",
+                false,
+                vec![ANTHROPIC_OAUTH_BETA, "another-feature"],
+            ),
+        ] {
+            let custom = vec![
+                (
+                    reqwest::header::HeaderName::from_static("anthropic-beta"),
+                    reqwest::header::HeaderValue::from_static(configured),
+                ),
+                (
+                    reqwest::header::HeaderName::from_static("x-extra"),
+                    reqwest::header::HeaderValue::from_static("preserved"),
+                ),
+            ];
+            let url = "https://api.anthropic.com/v1/messages";
+            let builder = super::super::http_client_for_endpoint(url)
+                .map_err(ctx("http_client"))?
+                .post(url);
+            let builder = apply_anthropic_credential(builder, &credential)
+                .map_err(ctx("credential header"))?;
+            let request = apply_custom_headers(builder, custom, binding_controls)
+                .build()
+                .map_err(ctx("request builds"))?;
+            let betas: Vec<_> = request
+                .headers()
+                .get_all("anthropic-beta")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            assert_eq!(betas, expected);
+            assert_eq!(request.headers()["x-extra"], "preserved");
+        }
         Ok(())
     }
 
@@ -3641,5 +4458,1422 @@ mod tests {
         );
         assert!(error.is_retryable());
         Ok(())
+    }
+
+    const DEFER_MODEL: &str = "claude-opus-5-5";
+    const OFFICIAL_URL: &str = "https://api.anthropic.com/v1/messages";
+
+    fn named_tool(name: &str) -> ToolSpec {
+        ToolSpec::Function(harw_tools::FunctionToolSpec {
+            name: ToolName::new(name),
+            description: format!("Help for {name}"),
+            parameters: harw_tools::JsonSchema {
+                schema_type: Some(harw_tools::JsonSchemaType::Object),
+                ..Default::default()
+            },
+            strict: false,
+        })
+    }
+
+    /// Request mit den residenten Tools plus `revealed`, sortiert wie der
+    /// Katalog in harw-core.
+    fn discovery_request(
+        history: &harw_core::ConversationHistory,
+        revealed: &[&str],
+    ) -> ModelRequest {
+        let mut names = RESIDENT_TOOL_NAMES.to_vec();
+        names.extend_from_slice(revealed);
+        names.sort_unstable();
+        let mut request = request_with_history(history.clone());
+        request.system_prompt = "SYS".to_owned();
+        request.tools = names.into_iter().map(named_tool).collect();
+        request
+    }
+
+    fn described(names: &[&str]) -> Vec<Value> {
+        names
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": name,
+                    "description": format!("Help for {name}"),
+                    "parameters": {"type": "object"},
+                })
+            })
+            .collect()
+    }
+
+    fn page(tools: &[&str], next_cursor: Option<&str>, loaded: &[&str]) -> Value {
+        serde_json::json!({
+            "tools": tools,
+            "next_cursor": next_cursor,
+            "described_tools": described(loaded),
+        })
+    }
+
+    fn user_history() -> harw_core::ConversationHistory {
+        let mut history = harw_core::ConversationHistory::new();
+        history.push_user_text("read the file");
+        history
+    }
+
+    fn push_call(history: &mut harw_core::ConversationHistory, id: &str, tool: &str) {
+        history.push_tool_call(
+            ToolCallId::from_str(id.to_owned()),
+            tool,
+            serde_json::json!({}),
+        );
+    }
+
+    fn push_text_result(history: &mut harw_core::ConversationHistory, id: &str, text: String) {
+        history.push_tool_result(
+            ToolCallId::from_str(id.to_owned()),
+            ToolCallResult::success(Value::String(text)),
+            1,
+        );
+    }
+
+    /// Ein abgeschlossener Discovery-Aufruf mit JSON-Text als Ergebnis.
+    fn push_discovery(
+        history: &mut harw_core::ConversationHistory,
+        id: &str,
+        tool: &str,
+        result: &Value,
+    ) {
+        push_call(history, id, tool);
+        push_text_result(history, id, result.to_string());
+    }
+
+    fn deferring_body(request: &ModelRequest) -> Value {
+        let mut request = request.clone();
+        let discovery = load_discovered_tools(&mut request);
+        build_messages_body_for(DEFER_MODEL, 256, &request, &discovery)
+    }
+
+    /// Die nachgeladenen Definitionen als JSON, in Reihenfolge.
+    fn deferred_tool_json(body: &Value) -> TestResult<Vec<String>> {
+        body_tools(body)?
+            .iter()
+            .filter(|tool| crate::cache_strategy::is_deferred_tool(tool))
+            .map(|tool| serde_json::to_string(tool).map_err(ctx("serialize deferred tool")))
+            .collect()
+    }
+
+    fn push_user_turn(history: &mut harw_core::ConversationHistory) {
+        history.push_assistant_text("done", None);
+        history.push_user_text("and now the next task");
+    }
+
+    fn public_body(request: &ModelRequest) -> Value {
+        build_messages_body(DEFER_MODEL, 256, request)
+    }
+
+    fn body_tools(body: &Value) -> TestResult<&[Value]> {
+        body.get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or(TestError::Missing("tools"))
+    }
+
+    /// Wire-Namen der nachgeladenen Tools; prüft, dass sie am Ende stehen.
+    fn deferred_names(body: &Value) -> TestResult<Vec<&str>> {
+        let tools = body_tools(body)?;
+        let first = tools
+            .iter()
+            .position(crate::cache_strategy::is_deferred_tool)
+            .unwrap_or(tools.len());
+        assert!(
+            tools[..first]
+                .iter()
+                .all(|tool| tool.get("defer_loading").is_none())
+        );
+        assert!(
+            tools[first..]
+                .iter()
+                .all(crate::cache_strategy::is_deferred_tool)
+        );
+        Ok(tools[first..]
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect())
+    }
+
+    /// Alle `tool_reference`-Namen in Reihenfolge; prüft, dass ein
+    /// `content`-Array nichts anderes enthält.
+    fn reference_names(body: &Value) -> TestResult<Vec<&str>> {
+        let mut names = Vec::new();
+        for block in body_messages(body)?
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter_map(|block| block["content"].as_array())
+            .flatten()
+        {
+            assert_eq!(block["type"], "tool_reference");
+            names.push(
+                block["tool_name"]
+                    .as_str()
+                    .ok_or(TestError::Missing("tool_name"))?,
+            );
+        }
+        Ok(names)
+    }
+
+    fn resident_tool_bytes(body: &Value) -> TestResult<Vec<u8>> {
+        let resident: Vec<&Value> = body_tools(body)?
+            .iter()
+            .filter(|tool| !crate::cache_strategy::is_deferred_tool(tool))
+            .collect();
+        serde_json::to_vec(&resident).map_err(ctx("serialize resident tools"))
+    }
+
+    fn assert_prefix_kept(earlier: &Value, later: &Value) -> TestResult {
+        assert_eq!(resident_tool_bytes(earlier)?, resident_tool_bytes(later)?);
+        assert_eq!(earlier["system"], later["system"]);
+        let old = body_messages(earlier)?;
+        let new = body_messages(later)?;
+        assert!(old.len() < new.len());
+        for (old, new) in old.iter().zip(new) {
+            assert_eq!(
+                serde_json::to_vec(old).map_err(ctx("serialize earlier message"))?,
+                serde_json::to_vec(new).map_err(ctx("serialize later message"))?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_keeps_the_cached_prefix_byte_identical() -> TestResult {
+        let mut history = user_history();
+        let start = deferring_body(&discovery_request(&history, &[]));
+        assert!(deferred_names(&start)?.is_empty());
+
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read", "fs.write"], Some("more"), &["fs.read"]),
+        );
+        let first = deferring_body(&discovery_request(&history, &["fs.read"]));
+        assert_prefix_kept(&start, &first)?;
+        assert_eq!(deferred_names(&first)?, ["fs_read"]);
+        assert_eq!(reference_names(&first)?, ["fs_read"]);
+
+        push_discovery(
+            &mut history,
+            "c2",
+            TOOL_DISCOVER_NAME,
+            &serde_json::json!({
+                "results": [{"query": "shell", "tools": ["shell.exec"], "next_cursor": null}],
+                "described_tools": described(&["shell.exec"]),
+            }),
+        );
+        let second = deferring_body(&discovery_request(&history, &["fs.read", "shell.exec"]));
+        assert_prefix_kept(&start, &second)?;
+        assert_prefix_kept(&first, &second)?;
+        assert_eq!(deferred_names(&second)?, ["fs_read", "shell_exec"]);
+        assert_eq!(reference_names(&second)?, ["fs_read", "shell_exec"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_marker_sits_on_the_last_resident_tool() -> TestResult {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let mut body = deferring_body(&discovery_request(&history, &["fs.read"]));
+        crate::cache_strategy::apply_messages_cache_control(
+            &mut body,
+            crate::cache_strategy::CacheStrategy::ExplicitEphemeral { max_breakpoints: 4 },
+        );
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        let marked: Vec<&str> = body_tools(&body)?
+            .iter()
+            .filter(|tool| tool.get("cache_control").is_some())
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(marked, ["tool_discover"]);
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_references_offered_and_past_definitions() -> TestResult {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read", "fs.write"], None, &["fs.read", "fs.write"]),
+        );
+        let body = deferring_body(&discovery_request(&history, &["fs.read"]));
+        assert_eq!(reference_names(&body)?, ["fs_read", "fs_write"]);
+        assert_eq!(deferred_names(&body)?, ["fs_read", "fs_write"]);
+        let content = body_messages(&body)?[2]["content"]
+            .as_array()
+            .ok_or(TestError::Missing("content array"))?;
+        assert_eq!(content.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn evicted_tool_keeps_its_reference_and_definition() -> TestResult {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let offered = deferring_body(&discovery_request(&history, &["fs.read"]));
+        let evicted = deferring_body(&discovery_request(&history, &[]));
+        assert_eq!(reference_names(&evicted)?, ["fs_read"]);
+        assert_eq!(offered, evicted);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_user_turn_keeps_the_prefix_of_an_earlier_discovery() -> TestResult {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read", "fs.write"], Some("more"), &["fs.read"]),
+        );
+        let first = deferring_body(&discovery_request(&history, &["fs.read"]));
+        push_user_turn(&mut history);
+        let second = deferring_body(&discovery_request(&history, &[]));
+        assert_prefix_kept(&first, &second)?;
+        assert_eq!(reference_names(&second)?, ["fs_read"]);
+        assert_eq!(deferred_tool_json(&first)?.len(), 1);
+        assert_eq!(deferred_tool_json(&first)?, deferred_tool_json(&second)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_seventh_reveal_keeps_the_prefix_of_the_first_six() -> TestResult {
+        let names = ["t.a", "t.b", "t.c", "t.d", "t.e", "t.f", "t.g"];
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&names[..6], None, &names[..6]),
+        );
+        let six = deferring_body(&discovery_request(&history, &names[..6]));
+        push_discovery(
+            &mut history,
+            "c2",
+            TOOL_DISCOVER_NAME,
+            &page(&names[6..], None, &names[6..]),
+        );
+        let seven = deferring_body(&discovery_request(&history, &names[1..]));
+        assert_prefix_kept(&six, &seven)?;
+        let wire = ["t_a", "t_b", "t_c", "t_d", "t_e", "t_f", "t_g"];
+        assert_eq!(reference_names(&seven)?, wire);
+        assert_eq!(deferred_names(&seven)?, wire);
+        assert_eq!(
+            deferred_tool_json(&six)?,
+            deferred_tool_json(&seven)?[..6].to_vec()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn offered_and_past_definitions_have_the_same_bytes() -> TestResult {
+        let property = |default: Option<Value>, enum_values: Option<Vec<Value>>| JsonSchema {
+            default,
+            enum_values,
+            ..Default::default()
+        };
+        let nested = JsonSchema {
+            schema_type: Some(JsonSchemaType::Object),
+            properties: Some(BTreeMap::from([(
+                "ratio".to_owned(),
+                property(Some(serde_json::json!(0.1)), None),
+            )])),
+            ..Default::default()
+        };
+        let spec = ToolSpec::Function(FunctionToolSpec {
+            name: ToolName::new("fs.read"),
+            description: "Help for fs.read".to_owned(),
+            parameters: JsonSchema {
+                schema_type: Some(JsonSchemaType::Object),
+                properties: Some(BTreeMap::from([
+                    ("empty".to_owned(), property(Some(Value::Null), None)),
+                    (
+                        "mode".to_owned(),
+                        property(
+                            None,
+                            Some(vec![serde_json::json!({"z": 1, "a": 2.5}), Value::Null]),
+                        ),
+                    ),
+                    ("nested".to_owned(), nested),
+                ])),
+                ..Default::default()
+            },
+            strict: true,
+        });
+        let mut history = user_history();
+        push_call(&mut history, "c1", TOOL_DESCRIBE_NAME);
+        push_text_result(
+            &mut history,
+            "c1",
+            serde_json::to_string(&spec).map_err(ctx("serialize definition"))?,
+        );
+        let mut request = discovery_request(&history, &[]);
+        let past = deferring_body(&request);
+        request.tools.push(spec);
+        let offered = deferring_body(&request);
+        assert_eq!(deferred_names(&past)?, ["fs_read"]);
+        assert_eq!(deferred_tool_json(&past)?, deferred_tool_json(&offered)?);
+        assert_eq!(past, offered);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_known_only_from_history_is_decoded_to_its_own_name() -> TestResult {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let mut request = discovery_request(&history, &[]);
+        load_discovered_tools(&mut request);
+        let raw = serde_json::json!({"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "fs_read", "input": {}},
+        ]});
+        let response = test_provider()?
+            .interpret_body(&request, DEFER_MODEL, &raw)
+            .map_err(ctx("interpret reply"))?;
+        let names: Vec<&str> = response
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(names, ["fs.read"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_past_definitions_are_never_sent() {
+        let definition = |name: &str, description: String, parameters: Value| {
+            serde_json::json!({
+                "type": "function", "name": name,
+                "description": description, "parameters": parameters,
+            })
+        };
+        let plain = |name: &str| {
+            definition(
+                name,
+                "short".to_owned(),
+                serde_json::json!({"type": "object"}),
+            )
+        };
+        for (label, definitions) in [
+            (
+                "malformed parameters",
+                vec![definition(
+                    "fs.read",
+                    "short".to_owned(),
+                    serde_json::json!({"type": "object", "properties": 7}),
+                )],
+            ),
+            (
+                "no object type",
+                vec![definition(
+                    "fs.read",
+                    "short".to_owned(),
+                    serde_json::json!({}),
+                )],
+            ),
+            (
+                "oversized",
+                vec![definition(
+                    "fs.read",
+                    "x".repeat(MAX_LOADED_DEFINITION_BYTES),
+                    serde_json::json!({"type": "object"}),
+                )],
+            ),
+            ("whitespace", vec![plain("fs read")]),
+            ("handoff", vec![plain("transfer_to_reviewer")]),
+            ("resident", vec![plain("ask_user")]),
+            ("collision", vec![plain("a.b"), plain("a_b")]),
+            ("collision with a resident", vec![plain("tool_discover")]),
+        ] {
+            let mut history = user_history();
+            push_discovery(
+                &mut history,
+                "c1",
+                TOOL_DISCOVER_NAME,
+                &serde_json::json!({
+                    "tools": [], "next_cursor": null, "described_tools": definitions,
+                }),
+            );
+            let request = discovery_request(&history, &[]);
+            assert_eq!(deferring_body(&request), public_body(&request), "{label}");
+        }
+    }
+
+    #[test]
+    fn past_definitions_are_bounded_in_number_and_size() -> TestResult {
+        let sized = |index: usize, bytes: usize| {
+            serde_json::json!({
+                "type": "function", "name": format!("t.n{index}"),
+                "description": "x".repeat(bytes), "parameters": {"type": "object"},
+            })
+        };
+        for (bytes, limit) in [(1, MAX_LOADED_DEFINITIONS), (60 * 1024, 4)] {
+            let mut history = user_history();
+            for index in 0..limit {
+                let id = format!("c{index}");
+                push_discovery(&mut history, &id, TOOL_DESCRIBE_NAME, &sized(index, bytes));
+            }
+            let full = deferring_body(&discovery_request(&history, &[]));
+            assert_eq!(deferred_names(&full)?.len(), limit);
+
+            push_discovery(
+                &mut history,
+                "later",
+                TOOL_DESCRIBE_NAME,
+                &sized(limit, bytes),
+            );
+            let later = deferring_body(&discovery_request(&history, &[]));
+            assert_prefix_kept(&full, &later)?;
+            assert_eq!(deferred_tool_json(&full)?, deferred_tool_json(&later)?);
+
+            // An offered tool stays usable, and moves none of the others.
+            let name = format!("t.n{limit}");
+            let offered = deferring_body(&discovery_request(&history, &[name.as_str()]));
+            assert_prefix_kept(&full, &offered)?;
+            assert_eq!(deferred_names(&offered)?.len(), limit + 1);
+            assert_eq!(
+                deferred_tool_json(&full)?,
+                deferred_tool_json(&offered)?[..limit].to_vec()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shortened_result_still_references_its_offered_tool() -> TestResult {
+        let mut history = user_history();
+        let start = deferring_body(&discovery_request(&history, &[]));
+        history.push_tool_call(
+            ToolCallId::from_str("c1".to_owned()),
+            TOOL_DISCOVER_NAME,
+            serde_json::json!({"query": "fs"}),
+        );
+        push_text_result(
+            &mut history,
+            "c1",
+            "{\"described_tools\":[{\"description\":\"He[Tool-Ergebnis gekürzt: 9 Bytes \
+             ausgelassen]],\"next_cursor\":null,\"tools\":[\"fs.read\"]}"
+                .to_owned(),
+        );
+        let discovered = deferring_body(&discovery_request(&history, &["fs.read"]));
+        assert_prefix_kept(&start, &discovered)?;
+        assert_eq!(deferred_names(&discovered)?, ["fs_read"]);
+        assert_eq!(reference_names(&discovered)?, ["fs_read"]);
+        let shortened = &body_messages(&discovered)?[2]["content"][1]["text"];
+        assert!(
+            shortened
+                .as_str()
+                .is_some_and(|text| text.contains("gekürzt"))
+        );
+
+        history.push_tool_call(
+            ToolCallId::from_str("c2".to_owned()),
+            TOOL_DESCRIBE_NAME,
+            serde_json::json!({"name": "shell.exec"}),
+        );
+        push_text_result(
+            &mut history,
+            "c2",
+            "{\"description\":\"He[Tool-Ergebnis gekürzt: 9 Bytes ausgelassen]\"}}".to_owned(),
+        );
+        let described = deferring_body(&discovery_request(&history, &["fs.read", "shell.exec"]));
+        assert_prefix_kept(&discovered, &described)?;
+        assert_eq!(deferred_names(&described)?, ["fs_read", "shell_exec"]);
+        assert_eq!(reference_names(&described)?, ["fs_read", "shell_exec"]);
+
+        // Without an offer there is no definition left to refer to.
+        push_user_turn(&mut history);
+        let expired = discovery_request(&history, &[]);
+        assert_eq!(deferring_body(&expired), public_body(&expired));
+        Ok(())
+    }
+
+    fn push_shortened(history: &mut harw_core::ConversationHistory, id: &str, name: &str) {
+        push_call(history, id, TOOL_DISCOVER_NAME);
+        push_text_result(
+            history,
+            id,
+            format!(
+                "{{\"tools\":[\"{name}\"],\"x\":\"He[Tool-Ergebnis gekürzt: 9 Bytes ausgelassen]"
+            ),
+        );
+    }
+
+    #[test]
+    fn every_deferred_tool_has_a_reference() -> TestResult {
+        let mut twice = user_history();
+        push_shortened(&mut twice, "c1", "fs.read");
+        let once = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        push_shortened(&mut twice, "c2", "fs.read");
+        let again = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_prefix_kept(&once, &again)?;
+        assert_eq!(reference_names(&again)?, ["fs_read", "fs_read"]);
+
+        // Found again after a new message: the older result stays as it is.
+        push_user_turn(&mut twice);
+        let expired = deferring_body(&discovery_request(&twice, &[]));
+        push_shortened(&mut twice, "c3", "fs.read");
+        let found = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_prefix_kept(&expired, &found)?;
+        assert_eq!(reference_names(&found)?, ["fs_read"]);
+
+        // Still offered although only an older result names it.
+        push_user_turn(&mut twice);
+        let kept = deferring_body(&discovery_request(&twice, &["fs.read"]));
+        assert_eq!(deferred_names(&kept)?, ["fs_read"]);
+        assert_eq!(reference_names(&kept)?, ["fs_read"]);
+
+        let large = ToolSpec::Function(FunctionToolSpec {
+            name: ToolName::new("fs.large"),
+            description: "x".repeat(MAX_LOADED_DEFINITION_BYTES),
+            parameters: JsonSchema {
+                schema_type: Some(JsonSchemaType::Object),
+                ..Default::default()
+            },
+            strict: false,
+        });
+        let mut history = user_history();
+        push_call(&mut history, "c1", TOOL_DESCRIBE_NAME);
+        push_text_result(
+            &mut history,
+            "c1",
+            serde_json::to_string(&large).map_err(ctx("serialize definition"))?,
+        );
+        let mut request = discovery_request(&history, &[]);
+        request.tools.push(large);
+        let body = deferring_body(&request);
+        assert_eq!(deferred_names(&body)?, ["fs_large"]);
+        assert_eq!(reference_names(&body)?, ["fs_large"]);
+        Ok(())
+    }
+
+    #[test]
+    fn handing_over_to_agents_is_never_deferred() -> TestResult {
+        let agents = [
+            harw_core::turn_loop::AGENTS_CATALOG_TOOL,
+            harw_core::turn_loop::AGENTS_DELEGATE_TOOL,
+        ];
+        let start = deferring_body(&discovery_request(&user_history(), &agents));
+        for name in agents {
+            let mut history = user_history();
+            push_shortened(&mut history, "c1", name);
+            let body = deferring_body(&discovery_request(&history, &agents));
+            assert_prefix_kept(&start, &body)?;
+            assert!(deferred_names(&body)?.is_empty(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_found_twice_is_defined_once() -> TestResult {
+        let mut history = user_history();
+        for id in ["c1", "c2"] {
+            push_discovery(
+                &mut history,
+                id,
+                TOOL_DISCOVER_NAME,
+                &serde_json::json!({
+                    "tools": ["fs.read"], "next_cursor": null,
+                    "described_tools": [{
+                        "type": "function", "name": "fs.read", "description": "Reads a file",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                            "required": ["path"],
+                        },
+                    }],
+                }),
+            );
+        }
+        let body = deferring_body(&discovery_request(&history, &[]));
+        assert_eq!(reference_names(&body)?, ["fs_read", "fs_read"]);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        let tool = body_tools(&body)?
+            .last()
+            .ok_or(TestError::Missing("deferred tool"))?;
+        assert_eq!(
+            tool["input_schema"],
+            serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            })
+        );
+        Ok(())
+    }
+
+    /// Verlauf mit einem Discovery-Ergebnis, das harw-core selbst gekappt hat
+    /// und das trotzdem gültiges JSON geblieben ist.
+    fn history_with_parseable_cut(
+        tool: &str,
+        arguments: Value,
+        result: String,
+    ) -> TestResult<harw_core::ConversationHistory> {
+        let mut history = user_history();
+        history.push_tool_call(ToolCallId::from_str("c1".to_owned()), tool, arguments);
+        push_text_result(&mut history, "c1", result);
+        let (history, _) = history.tail_preserving_current_turn(1024 * 1024, 4096);
+        let text = history
+            .to_model_messages()
+            .into_iter()
+            .find_map(|message| match message {
+                harw_core::ModelMessage::ToolResult {
+                    result:
+                        ToolCallResult::Success {
+                            value: Value::String(text),
+                        },
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .ok_or(TestError::Missing("shortened result"))?;
+        assert!(text.contains(SHORTENED_RESULT_MARKER));
+        let value: Value = serde_json::from_str(&text).map_err(ctx("parse shortened result"))?;
+        assert!(value.is_object());
+        Ok(history)
+    }
+
+    #[test]
+    fn a_shortened_result_that_still_parses_is_never_a_definition() -> TestResult {
+        let long_tool = |name: &str, property: &str| {
+            ToolSpec::Function(FunctionToolSpec {
+                name: ToolName::new(name),
+                description: "x".repeat(8 * 1024),
+                parameters: JsonSchema {
+                    schema_type: Some(JsonSchemaType::Object),
+                    properties: Some(BTreeMap::from([(
+                        property.to_owned(),
+                        JsonSchema::default(),
+                    )])),
+                    ..Default::default()
+                },
+                strict: false,
+            })
+        };
+        // The cut runs from the first description into the second one, which
+        // leaves the first name with the parameters of the second tool.
+        let discovered = harw_tools::discovery::ToolDiscoveryPage {
+            tools: vec!["fs.read".to_owned(), "fs.write".to_owned()],
+            next_cursor: None,
+            described_tools: vec![
+                long_tool("fs.read", "path"),
+                long_tool("fs.write", "content"),
+            ],
+        };
+        let start = deferring_body(&discovery_request(&user_history(), &[]));
+        for (tool, arguments, result) in [
+            (
+                TOOL_DISCOVER_NAME,
+                serde_json::json!({"query": "fs"}),
+                serde_json::to_string(&discovered).map_err(ctx("serialize page"))?,
+            ),
+            (
+                TOOL_DESCRIBE_NAME,
+                serde_json::json!({"name": "fs.read"}),
+                serde_json::to_string(&long_tool("fs.read", "path"))
+                    .map_err(ctx("serialize definition"))?,
+            ),
+        ] {
+            let history = history_with_parseable_cut(tool, arguments, result)?;
+            let past = discovery_request(&history, &[]);
+            assert_eq!(deferring_body(&past), public_body(&past), "{tool}");
+
+            let offered = deferring_body(&discovery_request(&history, &["fs.read"]));
+            assert_prefix_kept(&start, &offered)?;
+            assert_eq!(deferred_names(&offered)?, ["fs_read"], "{tool}");
+            assert_eq!(reference_names(&offered)?, ["fs_read"], "{tool}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_appended_hint_reaches_the_model_beside_the_reference() -> TestResult {
+        let hint = "[harw-Wächter] use the tool now";
+        let mut history = user_history();
+        push_call(&mut history, "c1", TOOL_DISCOVER_NAME);
+        push_text_result(
+            &mut history,
+            "c1",
+            format!("{}\n\n{hint}", page(&["fs.read"], None, &["fs.read"])),
+        );
+        let body = deferring_body(&discovery_request(&history, &[]));
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        let text = body_messages(&body)?[2]["content"][1]["text"]
+            .as_str()
+            .ok_or(TestError::Missing("hint text"))?;
+        assert!(text.contains(hint));
+        assert!(!text.contains("fs.read"));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_text_names_only_what_the_references_lack() -> TestResult {
+        let batch = serde_json::json!({
+            "results": [
+                {"query": "covered", "tools": ["fs.read"], "next_cursor": null},
+                {"query": "paged", "tools": ["fs.read"], "next_cursor": "cursor-1"},
+                {"query": "wide", "tools": ["fs.read", "fs.write"], "next_cursor": null},
+                {"query": "nothing", "tools": [], "next_cursor": null},
+            ],
+            "described_tools": described(&["fs.read"]),
+        });
+        let result = parse_discovery(true, &batch.to_string())
+            .ok_or(TestError::Missing("complete batch"))?;
+        let loaded = result
+            .loaded_tools(&BTreeSet::from(["fs.read".to_owned()]))
+            .ok_or(TestError::Missing("loaded tool"))?;
+        assert_eq!(loaded.names, ["fs.read"]);
+        let text = loaded.text.ok_or(TestError::Missing("compact text"))?;
+        let text: Value = serde_json::from_str(&text).map_err(ctx("parse compact text"))?;
+        assert_eq!(
+            text,
+            serde_json::json!({"results": [
+                {"query": "paged", "next_cursor": "cursor-1"},
+                {"query": "wide", "other_matches": ["fs.write"]},
+                {"query": "nothing", "matches": 0},
+            ]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_results_stay_ahead_of_discovery_text_and_data_block() -> TestResult {
+        let mut history = user_history();
+        push_call(&mut history, "c1", TOOL_DISCOVER_NAME);
+        push_call(&mut history, "c2", CONTEXT_LOAD_TOOL_NAME);
+        push_call(&mut history, "c3", TOOL_DESCRIBE_NAME);
+        push_text_result(
+            &mut history,
+            "c1",
+            page(&["fs.read"], Some("more"), &["fs.read"]).to_string(),
+        );
+        push_text_result(&mut history, "c2", "loaded context".to_owned());
+        push_text_result(
+            &mut history,
+            "c3",
+            serde_json::json!({
+                "type": "function", "name": "shell.exec",
+                "description": "Help for shell.exec", "parameters": {"type": "object"},
+            })
+            .to_string(),
+        );
+        let mut request = discovery_request(&history, &["fs.read", "shell.exec"]);
+        request.data_block = Some("DATA-BLOCK".to_owned());
+        let body = deferring_body(&request);
+        let public = public_body(&request);
+        let messages = body_messages(&body)?;
+        assert_eq!(messages.len(), 3);
+        let content = messages[2]["content"]
+            .as_array()
+            .ok_or(TestError::Missing("content array"))?;
+        let ids: Vec<Option<&str>> = content
+            .iter()
+            .map(|block| block["tool_use_id"].as_str())
+            .collect();
+        assert_eq!(ids, [Some("c1"), Some("c2"), Some("c3"), None, None]);
+        assert_eq!(reference_names(&body)?, ["fs_read", "shell_exec"]);
+        let public_content = &body_messages(&public)?[2]["content"];
+        assert_eq!(content[1], public_content[1]);
+        let text = content[3]["text"]
+            .as_str()
+            .ok_or(TestError::Missing("discovery text"))?;
+        assert!(text.starts_with(harw_core::envelope::UNTRUSTED_BEGIN_PREFIX));
+        assert!(text.contains(r#"{"next_cursor":"more"}"#));
+        assert!(!text.contains("Help for"));
+        assert_eq!(content[4]["text"], "DATA-BLOCK");
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_text_is_kept_only_when_it_says_more_than_the_definitions() -> TestResult {
+        let single = serde_json::json!({
+            "type": "function", "name": "fs.read",
+            "description": "Help for fs.read", "parameters": {"type": "object"},
+        });
+        let batch = serde_json::json!({
+            "results": [{"query": "fs", "tools": ["fs.read"], "next_cursor": null}],
+            "described_tools": described(&["fs.read"]),
+        });
+        for (label, tool, result, blocks) in [
+            (
+                "complete page",
+                TOOL_DISCOVER_NAME,
+                page(&["fs.read"], None, &["fs.read"]),
+                1,
+            ),
+            ("describe", TOOL_DESCRIBE_NAME, single, 1),
+            (
+                "next cursor",
+                TOOL_DISCOVER_NAME,
+                page(&["fs.read"], Some("more"), &["fs.read"]),
+                2,
+            ),
+            (
+                "further match",
+                TOOL_DISCOVER_NAME,
+                page(&["fs.read", "fs.write"], None, &["fs.read"]),
+                2,
+            ),
+            ("batch", TOOL_DISCOVER_NAME, batch, 1),
+        ] {
+            let mut history = user_history();
+            push_discovery(&mut history, "c1", tool, &result);
+            let body = deferring_body(&discovery_request(&history, &["fs.read"]));
+            let content = body_messages(&body)?[2]["content"]
+                .as_array()
+                .ok_or(TestError::Missing("content array"))?;
+            assert_eq!(content.len(), blocks, "{label}");
+            assert_eq!(reference_names(&body)?, ["fs_read"], "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unusable_discovery_results_keep_the_plain_messages() -> TestResult {
+        let complete = page(&["fs.read"], None, &["fs.read"]).to_string();
+        let truncated = complete[..complete.len() / 2].to_owned();
+        for (label, result) in [
+            ("error", ToolCallResult::error(complete)),
+            (
+                "truncated",
+                ToolCallResult::success(Value::String(truncated)),
+            ),
+            (
+                "names only",
+                ToolCallResult::success(Value::String(
+                    serde_json::json!({"tools": ["fs.read"], "next_cursor": null}).to_string(),
+                )),
+            ),
+            (
+                "resident",
+                ToolCallResult::success(Value::String(
+                    page(&["ask_user"], None, &["ask_user"]).to_string(),
+                )),
+            ),
+        ] {
+            let mut history = user_history();
+            push_call(&mut history, "c1", TOOL_DISCOVER_NAME);
+            history.push_tool_result(ToolCallId::from_str("c1".to_owned()), result, 1);
+            let request = discovery_request(&history, &["fs.read"]);
+            let body = deferring_body(&request);
+            let public = public_body(&request);
+            assert_eq!(body["messages"], public["messages"], "{label}");
+            if label == "truncated" {
+                assert_eq!(deferred_names(&body)?, ["fs_read"]);
+            } else {
+                assert_eq!(body, public, "{label}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reused_call_id_never_hides_another_tools_result() -> TestResult {
+        let mut history = user_history();
+        let result = page(&["fs.read"], None, &["fs.read"]);
+        push_discovery(&mut history, "c1", TOOL_DISCOVER_NAME, &result);
+        push_discovery(&mut history, "c1", CONTEXT_LOAD_TOOL_NAME, &result);
+        let body = deferring_body(&discovery_request(&history, &["fs.read"]));
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        assert!(body["messages"][4]["content"][0]["content"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_deferred_without_both_discovery_tools() {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let mut request = discovery_request(&history, &["fs.read"]);
+        request
+            .tools
+            .retain(|spec| spec.name() != TOOL_DESCRIBE_NAME);
+        assert_eq!(deferring_body(&request), public_body(&request));
+    }
+
+    #[test]
+    fn deferred_tools_need_a_known_model_at_the_official_host() -> TestResult {
+        for model in [DEFER_MODEL, "claude-opus-5-6"] {
+            assert!(supports_deferred_tools(model, OFFICIAL_URL), "{model}");
+        }
+        for endpoint in [
+            "https://res.services.ai.azure.com/anthropic/v1/messages",
+            "https://gateway.example.test/v1/messages",
+            "http://127.0.0.1:1/v1/messages",
+        ] {
+            assert!(
+                !supports_deferred_tools(DEFER_MODEL, endpoint),
+                "{endpoint}"
+            );
+        }
+
+        let unknown = "totally-unknown-deployment";
+        assert!(!supports_deferred_tools(unknown, OFFICIAL_URL));
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let request = discovery_request(&history, &["fs.read"]);
+        let body = serde_json::to_string(&build_messages_body_for(
+            unknown,
+            256,
+            &request,
+            &Discovery::default(),
+        ))
+        .map_err(ctx("serialize body"))?;
+        assert_eq!(
+            body,
+            serde_json::to_string(&build_messages_body(unknown, 256, &request))
+                .map_err(ctx("serialize public body"))?
+        );
+        assert!(!body.contains("defer_loading"));
+        assert!(!body.contains("tool_reference"));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_thinking_survives_a_discovery() -> TestResult {
+        let policy = crate::replay_bounds::ReplayPolicy::Degrade;
+        let provider = test_provider()?;
+        let identity = harw_core::RequestIdentity {
+            session: "session-a".to_owned(),
+            agent: "agent-a".to_owned(),
+            role: "worker".to_owned(),
+        };
+        let mut history = user_history();
+        let request = discovery_request(&history, &[]).with_identity(identity.clone());
+        let mut wire = deferring_body(&request);
+        let sent = provider
+            .restore_thinking(OFFICIAL_URL, DEFER_MODEL, &request, &mut wire, policy)
+            .map_err(ctx("prepare first request"))?;
+        let raw = serde_json::json!({"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "opaque", "signature": "signature=="},
+            {"type": "tool_use", "id": "toolu_1", "name": "tool_discover", "input": {}},
+        ]});
+        let response = provider
+            .interpret_body(&request, DEFER_MODEL, &raw)
+            .map_err(ctx("interpret reply"))?;
+        provider
+            .thinking_replay
+            .remember(
+                &provider.provider_id,
+                OFFICIAL_URL,
+                DEFER_MODEL,
+                &sent,
+                &response,
+                &raw,
+            )
+            .map_err(ctx("remember reply"))?;
+
+        push_discovery(
+            &mut history,
+            "toolu_1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let next = discovery_request(&history, &["fs.read"]).with_identity(identity);
+        let mut wire = deferring_body(&next);
+        let sent = provider
+            .restore_thinking(OFFICIAL_URL, DEFER_MODEL, &next, &mut wire, policy)
+            .map_err(ctx("prepare second request"))?;
+        assert!(sent.replayed_thinking);
+        assert_eq!(wire["messages"][1]["content"], raw["content"]);
+        assert_eq!(deferred_names(&wire)?, ["fs_read"]);
+        assert_eq!(reference_names(&wire)?, ["fs_read"]);
+        Ok(())
+    }
+
+    fn deferring_provider(url: &str) -> TestResult<AnthropicMessagesProvider> {
+        AnthropicMessagesProvider::new(
+            url,
+            DEFER_MODEL,
+            AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+        )
+        .map_err(ctx("AnthropicMessagesProvider::new"))
+    }
+
+    /// Body, den [`ModelProvider::respond`] senden würde; ohne Netzwerk.
+    async fn sent_body(
+        provider: &AnthropicMessagesProvider,
+        request: ModelRequest,
+    ) -> TestResult<Value> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = crate::REJECT_TEST_REQUESTS
+            .scope(tx, provider.respond(request))
+            .await;
+        assert!(matches!(result, Err(ModelError::Auth { .. })));
+        let sent = rx
+            .try_iter()
+            .next()
+            .ok_or(TestError::Missing("HTTP request"))?;
+        let bytes = sent
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .ok_or(TestError::Missing("request body"))?;
+        serde_json::from_slice(bytes).map_err(ctx("parse request body"))
+    }
+
+    fn past_discovery_request() -> ModelRequest {
+        let mut history = user_history();
+        push_discovery(
+            &mut history,
+            "c1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        push_user_turn(&mut history);
+        discovery_request(&history, &[])
+    }
+
+    #[tokio::test]
+    async fn respond_sends_references_to_the_official_host() -> TestResult {
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        let body = sent_body(&provider, past_discovery_request()).await?;
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn respond_sends_the_plain_body_to_a_foreign_host() -> TestResult {
+        let provider = deferring_provider("https://gateway.example.test/v1/messages")?;
+        let request = past_discovery_request();
+        let mut expected = build_messages_body(DEFER_MODEL, DEFAULT_MAX_TOKENS, &request);
+        crate::cache_strategy::apply_messages_cache_control(
+            &mut expected,
+            crate::cache_strategy::resolve_cache_strategy("anthropic", DEFER_MODEL, None),
+        );
+        let body = sent_body(&provider, request).await?;
+        assert_eq!(body, expected);
+        let json = body.to_string();
+        assert!(!json.contains("defer_loading"));
+        assert!(!json.contains("tool_reference"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn respond_restores_signed_thinking_after_a_discovery() -> TestResult {
+        let policy = crate::replay_bounds::ReplayPolicy::Degrade;
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        let identity = harw_core::RequestIdentity {
+            session: "session-a".to_owned(),
+            agent: "agent-a".to_owned(),
+            role: "worker".to_owned(),
+        };
+        let mut history = user_history();
+        let request = discovery_request(&history, &[]).with_identity(identity.clone());
+        let mut wire = deferring_body(&request);
+        let sent = provider
+            .restore_thinking(OFFICIAL_URL, DEFER_MODEL, &request, &mut wire, policy)
+            .map_err(ctx("prepare first request"))?;
+        let raw = serde_json::json!({"stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "opaque", "signature": "signature=="},
+            {"type": "tool_use", "id": "toolu_1", "name": "tool_discover", "input": {}},
+        ]});
+        let response = provider
+            .interpret_body(&request, DEFER_MODEL, &raw)
+            .map_err(ctx("interpret reply"))?;
+        provider
+            .thinking_replay
+            .remember(
+                &provider.provider_id,
+                OFFICIAL_URL,
+                DEFER_MODEL,
+                &sent,
+                &response,
+                &raw,
+            )
+            .map_err(ctx("remember reply"))?;
+
+        push_discovery(
+            &mut history,
+            "toolu_1",
+            TOOL_DISCOVER_NAME,
+            &page(&["fs.read"], None, &["fs.read"]),
+        );
+        let next = discovery_request(&history, &["fs.read"]).with_identity(identity);
+        let body = sent_body(&provider, next).await?;
+        assert_eq!(
+            body["messages"][1]["content"][0]["signature"],
+            "signature=="
+        );
+        assert!(body["thinking"]["block_binding"].is_object());
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        Ok(())
+    }
+
+    /// Alle Wire-Namen unter `tools`.
+    fn tool_names(body: &Value) -> TestResult<Vec<&str>> {
+        Ok(body_tools(body)?
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn respond_failover_to_a_foreign_host_sends_the_plain_body() -> TestResult {
+        let gateway = "https://gateway.example.test";
+        let mut auth = harw_config::AuthConfig::default();
+        auth.credential_pool.insert(
+            "anthropic".to_owned(),
+            vec![harw_config::CredentialEntry {
+                secret: "env:HARW_TEST_FAILOVER_KEY"
+                    .parse()
+                    .map_err(ctx("valid secret ref"))?,
+                label: None,
+                priority: 0,
+                base_url: Some(gateway.to_owned()),
+            }],
+        );
+        let env_layer = BTreeMap::from([(
+            "HARW_TEST_FAILOVER_KEY".to_owned(),
+            "sk-failover".to_owned(),
+        )]);
+        let pool = crate::credential_pool::CredentialPool::from_auth_config(
+            &auth,
+            "anthropic",
+            crate::SecretSources {
+                env_layer: &env_layer,
+                resolver: None,
+                home: None,
+                endpoint: None,
+            },
+            |secret| Ok(AnthropicCredential::ApiKey(secret)),
+        )
+        .map_err(ctx("resolve pool"))?
+        .ok_or(TestError::Missing("pool"))?
+        .prepend_primary(
+            AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+            "anthropic#primary".to_owned(),
+        );
+        let mut provider = deferring_provider(OFFICIAL_URL)?;
+        provider.configure_credential_pool(Some(pool));
+
+        let request = past_discovery_request();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = crate::REJECT_TEST_REQUESTS
+            .scope(tx, provider.respond(request.clone()))
+            .await;
+        assert!(matches!(result, Err(ModelError::Auth { .. })));
+        let sent: Vec<reqwest::Request> = rx.try_iter().collect();
+        let [first, second] = sent.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected two attempts, got {}",
+                sent.len()
+            )));
+        };
+        assert_eq!(first.url().as_str(), OFFICIAL_URL);
+        assert_eq!(second.url().as_str(), anthropic_messages_url(gateway));
+        let parse = |sent: &reqwest::Request| -> TestResult<Value> {
+            let bytes = sent
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(TestError::Missing("request body"))?;
+            serde_json::from_slice(bytes).map_err(ctx("parse request body"))
+        };
+        let first = parse(first)?;
+        assert_eq!(deferred_names(&first)?, ["fs_read"]);
+        assert_eq!(reference_names(&first)?, ["fs_read"]);
+
+        let second = parse(second)?;
+        let json = second.to_string();
+        assert!(!json.contains("defer_loading"));
+        assert!(!json.contains("tool_reference"));
+        assert!(!tool_names(&second)?.contains(&"fs_read"));
+        // Nichts aus dem ersten Versuch bleibt am Request hängen.
+        let mut expected = build_messages_body(DEFER_MODEL, DEFAULT_MAX_TOKENS, &request);
+        crate::cache_strategy::apply_messages_cache_control(
+            &mut expected,
+            crate::cache_strategy::resolve_cache_strategy("anthropic", DEFER_MODEL, None),
+        );
+        assert_eq!(second, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferring_follows_the_model_of_the_request() -> TestResult {
+        let unknown = "totally-unknown-deployment";
+
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        let mut request = past_discovery_request();
+        request.model_id = Some(unknown.into());
+        let body = sent_body(&provider, request).await?;
+        assert_eq!(body["model"], unknown);
+        let json = body.to_string();
+        assert!(!json.contains("defer_loading"));
+        assert!(!json.contains("tool_reference"));
+        assert!(!tool_names(&body)?.contains(&"fs_read"));
+
+        let provider = AnthropicMessagesProvider::new(
+            OFFICIAL_URL,
+            unknown,
+            AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+        )
+        .map_err(ctx("AnthropicMessagesProvider::new"))?;
+        let mut request = past_discovery_request();
+        request.model_id = Some(DEFER_MODEL.into());
+        let body = sent_body(&provider, request).await?;
+        assert_eq!(body["model"], DEFER_MODEL);
+        assert_eq!(deferred_names(&body)?, ["fs_read"]);
+        assert_eq!(reference_names(&body)?, ["fs_read"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn models_known_only_to_the_capability_table_defer() -> TestResult {
+        let provider = deferring_provider(OFFICIAL_URL)?;
+        for model in ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"] {
+            assert!(
+                !crate::anthropic_caps::has_preserved_thinking(model),
+                "{model}"
+            );
+            let mut request = past_discovery_request();
+            request.model_id = Some(model.into());
+            let body = sent_body(&provider, request).await?;
+            assert_eq!(body["model"], model);
+            assert_eq!(deferred_names(&body)?, ["fs_read"], "{model}");
+            assert_eq!(reference_names(&body)?, ["fs_read"], "{model}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_limit_holds_streamed_and_not_streamed_for_a_dated_id() -> TestResult {
+        let provider = test_provider()?;
+        for stream in [None, Some(harw_core::StreamSink::new(|_| {}))] {
+            let streaming = stream.is_some();
+            let mut request = request_with_ids(Some("claude-opus-5-6-20260801"), None)
+                .with_max_output_tokens(Some(136_192));
+            request.stream = stream;
+            let body = sent_body(&provider, request).await?;
+            assert_eq!(body["max_tokens"], 128_000, "stream {streaming}");
+            assert_eq!(body["model"], "claude-opus-5-6-20260801");
+            assert_eq!(body["stream"] == true, streaming);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locally_bound_models_send_nothing_new_to_the_official_host() -> TestResult {
+        let policy = crate::replay_bounds::ReplayPolicy::Degrade;
+        assert!(!supports_deferred_tools("claude-opus-4-1", OFFICIAL_URL));
+        for model in ["my-claude-deployment", "claude-opus-5-6-20260801"] {
+            assert!(!supports_deferred_tools(model, OFFICIAL_URL), "{model}");
+            let provider = AnthropicMessagesProvider::new(
+                OFFICIAL_URL,
+                model,
+                AnthropicCredential::ApiKey(SecretString::new("sk-secret".into())),
+            )
+            .map_err(ctx("AnthropicMessagesProvider::new"))?;
+            let identity = harw_core::RequestIdentity {
+                session: "session-a".to_owned(),
+                agent: "agent-a".to_owned(),
+                role: "worker".to_owned(),
+            };
+            let mut history = user_history();
+            let request = discovery_request(&history, &[]).with_identity(identity.clone());
+            let mut wire = build_messages_body(model, DEFAULT_MAX_TOKENS, &request);
+            let sent = provider
+                .restore_thinking(OFFICIAL_URL, model, &request, &mut wire, policy)
+                .map_err(ctx("prepare first request"))?;
+            let raw = serde_json::json!({"stop_reason": "tool_use", "content": [
+                {"type": "thinking", "thinking": "opaque", "signature": "signature=="},
+                {"type": "tool_use", "id": "toolu_1", "name": "tool_discover", "input": {}},
+            ]});
+            let response = provider
+                .interpret_body(&request, model, &raw)
+                .map_err(ctx("interpret reply"))?;
+            provider
+                .thinking_replay
+                .remember(
+                    &provider.provider_id,
+                    OFFICIAL_URL,
+                    model,
+                    &sent,
+                    &response,
+                    &raw,
+                )
+                .map_err(ctx("remember reply"))?;
+
+            push_discovery(
+                &mut history,
+                "toolu_1",
+                TOOL_DISCOVER_NAME,
+                &page(&["fs.read"], None, &["fs.read"]),
+            );
+            let next = discovery_request(&history, &[]).with_identity(identity);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = crate::REJECT_TEST_REQUESTS
+                .scope(tx, provider.respond(next))
+                .await;
+            assert!(matches!(result, Err(ModelError::Auth { .. })));
+            let sent = rx
+                .try_iter()
+                .next()
+                .ok_or(TestError::Missing("HTTP request"))?;
+            assert!(
+                !sent
+                    .headers()
+                    .get_all("anthropic-beta")
+                    .iter()
+                    .any(|value| value
+                        .to_str()
+                        .is_ok_and(|betas| betas.contains(THINKING_BINDING_BETA))),
+                "{model}"
+            );
+            let bytes = sent
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(TestError::Missing("request body"))?;
+            let body: Value = serde_json::from_slice(bytes).map_err(ctx("parse request body"))?;
+            assert_eq!(
+                body["messages"][1]["content"][0]["signature"], "signature==",
+                "{model}"
+            );
+            assert!(body.get("thinking").is_none(), "{model}");
+            let json = body.to_string();
+            assert!(!json.contains("defer_loading"), "{model}");
+            assert!(!json.contains("tool_reference"), "{model}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn minimal_effort_keeps_adaptive_thinking_without_an_effort_level() {
+        let request = request_with_effort(Some(harw_types::ReasoningEffort::Minimal));
+        let body = build_messages_body("claude-opus-5", 256, &request);
+        assert_eq!(body["thinking"], serde_json::json!({"type": "adaptive"}));
+        assert!(body.get("output_config").is_none());
     }
 }

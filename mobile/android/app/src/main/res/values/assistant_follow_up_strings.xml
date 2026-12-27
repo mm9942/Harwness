@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">This message was not sent.</string>
     <string name="assistant_follow_up_not_saved">This message could not be saved on this phone and was not sent.</string>
     <string name="assistant_follow_up_invalid">This message is too long or contains characters that cannot be sent.</string>
-    <string name="assistant_follow_up_restored">Kept from before. It is sent with the model and selection chosen now.</string>
+    <string name="assistant_follow_up_restored">When you send paused messages, this one uses the model and messages selected at that moment.</string>
+    <string name="assistant_follow_up_gateway_default">The gateway chooses its default model at delivery.</string>
     <string name="assistant_follow_up_model">Model: %1$s</string>
     <string name="assistant_follow_up_recall">Selected messages: %1$d</string>
     <string name="assistant_follow_up_choice_invalid">The model or selection of this message is no longer available. Use its text again with a new choice.</string>
@@ -35,4 +36,14 @@
     <string name="assistant_follow_up_ram_only">These messages are kept only while this conversation is open.</string>
     <string name="assistant_follow_up_photo_wait">A photo can only be sent after the running reply has finished.</string>
     <string name="assistant_follow_up_full">%1$d messages are waiting. More can be added after one was sent or removed.</string>
+    <string name="assistant_follow_up_queue_changed">Could not update waiting messages. Reload the list to check what is saved.</string>
+    <string name="assistant_follow_up_queue_unconfirmed">This phone could not confirm the save. Check the list before sending again.</string>
+    <string name="assistant_follow_up_reload_queue">Reload waiting messages</string>
+    <string name="assistant_follow_up_clear_failed">Access ended. This phone could not confirm deletion of the waiting messages for this chat.</string>
+    <string name="assistant_follow_up_retry_clear">Delete waiting messages from this phone</string>
+    <string name="assistant_follow_up_access_pending">Waiting messages and stopped text reappear once the server confirms access.</string>
+    <string name="assistant_follow_up_recover">This message may only be available here. Copy it before leaving this chat.</string>
+    <string name="assistant_follow_up_copy">Copy message</string>
+    <string name="assistant_follow_up_copy_failed">Could not copy the message. Keep this chat open and try again.</string>
+    <string name="assistant_follow_up_discard_copy">Discard copy</string>
 </resources>

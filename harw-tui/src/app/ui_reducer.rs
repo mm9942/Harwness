@@ -142,6 +142,7 @@ impl ConversationUi {
     }
 
     fn clear_visible_history(&mut self) {
+        self.projection = Default::default();
         self.cells.clear();
         self.tool_cells.clear();
         self.open_tool_group = None;
@@ -179,10 +180,10 @@ impl SessionUi {
 }
 
 impl ViewportRenderer {
-    pub(super) fn measure_history(&self, lines: u16, rows: u16, width: u16) -> usize {
+    pub(super) fn measure_history(&self, lines: usize, rows: u16, width: u16) -> usize {
         self.last_history_total_lines.set(lines);
         self.last_history_visible_rows.set(rows);
-        self.scroll.sync_layout(lines.into(), rows.into(), width)
+        self.scroll.sync_layout(lines, rows.into(), width)
     }
 }
 

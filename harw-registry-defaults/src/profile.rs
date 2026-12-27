@@ -182,6 +182,9 @@ use crate::{AssembledRegistry, DefaultApprovalPolicy};
 /// // im `#[cfg(test)]`-Modul dieser Datei.
 /// ```
 pub mod role_names {
+    /// Reserved host-only profile. Never list as an embedded or spawnable role.
+    pub const PRIVATE_TRANSLATOR: &str = "private_translator";
+
     /// Startbarer Orchestrator, den die UIA als Wurzel eines Agentenbaums
     /// einsetzen kann.
     pub const ROOT_ORCHESTRATOR: &str = "root-orchestrator";
@@ -2755,6 +2758,7 @@ impl RegistryProfile {
 #[must_use]
 pub fn profile_for_role(role: &str) -> Option<RegistryProfile> {
     match role {
+        role_names::PRIVATE_TRANSLATOR => Some(RegistryProfile::NoTools),
         // Orchestratoren (Root und die drei Child-Orchestratoren) teilen die
         // read-only Planungsoberfläche ohne Netz; ihr Fan-out-Werkzeug
         // `delegate_wave` steuert die Composition-Root bei (siehe

@@ -89,7 +89,19 @@ impl ProtectedOnionClient {
         target: &OnionLocator,
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
-        let preferences = preferences(target, IsolationScope::SESSION, false);
+        self.dial_hub_scoped_once(target, IsolationScope::SESSION, timeout)
+            .await
+    }
+
+    /// One protected hub attempt with an explicit local circuit partition.
+    /// This keeps the hub's existing retry policy and never uses the apps client.
+    pub async fn dial_hub_scoped_once(
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let preferences = preferences(target, scope, false);
         self.dial(
             &self.hub,
             target.host(),
@@ -263,10 +275,16 @@ impl ProtectedOnionClient {
                 )
                 .await
         };
-        let first = super::retry::initial_circuit_budget(tokio::time::Instant::now(), deadline);
-        let stream = retry_circuit(first, connect, |error| circuit_retry_delay(error.kind()))
-            .await
-            .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
+        let start = tokio::time::Instant::now();
+        let stream = retry_circuit(
+            super::retry::initial_circuit_budget(start, deadline),
+            || tokio::time::Instant::now() < deadline,
+            connect,
+            |error| circuit_retry_delay(error.kind()),
+        )
+        .await
+        .ok_or_else(|| OnionError::ConnectTimeout(deadline.saturating_duration_since(start)))?
+        .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
         Ok(Box::pin(super::RetainedOnionStream {
             io: Box::pin(stream),
             _client: Arc::clone(&self.hub),

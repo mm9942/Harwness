@@ -17,7 +17,7 @@ use harw_protocol::uia::{
 };
 
 use super::{
-    super::learning::{self, Candidate, Fence, Notice, Origin, Saved},
+    super::learning::{self, Candidate, Fence, Notice, Origin, ReviewSource, Saved},
     *,
 };
 use crate::personal_uia_persona::learning::may_remember;
@@ -27,6 +27,60 @@ struct Step<'a> {
     context: &'a Context<'a>,
     request: &'a AssistantMemoryRequest,
     previous: Option<ContentDigest>,
+    review: &'a ReviewGuard<'a>,
+}
+
+/// Keep the original proof across an edit or a save, including after the
+/// staged mutation removed its candidate. Replays and dismissals need none.
+pub(super) struct ReviewGuard<'a> {
+    check: &'a dyn Fn(&ReviewSource) -> Result<(), HostError>,
+    checked: std::cell::OnceCell<ReviewSource>,
+    /// Only the page going on the wire, never other candidates or their text.
+    pub(super) shown: Vec<ReviewSource>,
+}
+
+impl<'a> ReviewGuard<'a> {
+    pub(super) fn new(check: &'a dyn Fn(&ReviewSource) -> Result<(), HostError>) -> Self {
+        Self {
+            check,
+            checked: std::cell::OnceCell::new(),
+            shown: Vec::new(),
+        }
+    }
+
+    pub(super) fn recheck(&self) -> Result<(), HostError> {
+        if let Some(source) = self.checked.get() {
+            (self.check)(source)?;
+        }
+        Ok(())
+    }
+}
+
+impl Step<'_> {
+    fn check_candidate(
+        &self,
+        enrollment: &Enrollment,
+        state: &State,
+        row: &Candidate,
+        deadline: &mut Timestamp,
+    ) -> Result<(), HostError> {
+        if let Origin::ChatReview { source } = &row.origin {
+            let target = rescan::approved_target(enrollment, state, self.context)?;
+            if row.space.is_none() || row.space != target.space || row.selection != target.selection
+            {
+                return Err(HostError::Revoked);
+            }
+            *deadline = (*deadline)
+                .min(target.until)
+                .min(learning::waits_until(row.created).ok_or(HostError::Revoked)?);
+            (self.review.check)(source)?;
+            self.review
+                .checked
+                .set(source.clone())
+                .map_err(|_| HostError::Revoked)?;
+        }
+        Ok(())
+    }
 }
 
 fn conflict(current_revision: Option<u64>) -> (ResultView, bool) {
@@ -72,7 +126,7 @@ fn shown_origin(origin: &Origin) -> ShownOrigin {
             item: item.clone(),
             role: *role,
         },
-        Origin::LookBack => ShownOrigin::LookBack,
+        Origin::LookBack | Origin::ChatReview { .. } => ShownOrigin::LookBack,
     }
 }
 
@@ -112,6 +166,7 @@ impl Enrollment {
         context: &Context<'_>,
         action: &CandidateRequest,
         deadline: &mut Timestamp,
+        review: &mut ReviewGuard<'_>,
     ) -> Result<ResultView, HostError> {
         let CandidateRequest::List { offset } = action else {
             return Err(unavailable());
@@ -136,11 +191,21 @@ impl Enrollment {
         waiting.sort_unstable_by(|a, b| b.created.cmp(&a.created).then(a.id.cmp(&b.id)));
         let offset = usize::from(*offset);
         let mut rows = Vec::with_capacity(ASSISTANT_MEMORY_CANDIDATE_PAGE);
-        for row in waiting
-            .iter()
-            .skip(offset)
-            .take(ASSISTANT_MEMORY_CANDIDATE_PAGE)
-        {
+        // The source may have opted out, moved into a project or stopped
+        // belonging to this device after staging. Filter before pagination
+        // so hidden texts cannot consume a page or leak through its offsets.
+        let check = review.check;
+        let mut visible = waiting
+            .into_iter()
+            .filter(|row| match &row.origin {
+                Origin::ChatReview { source } => check(source).is_ok(),
+                _ => true,
+            })
+            .skip(offset);
+        for row in visible.by_ref().take(ASSISTANT_MEMORY_CANDIDATE_PAGE) {
+            if let Origin::ChatReview { source } = &row.origin {
+                review.shown.push(source.clone());
+            }
             let expires_at = learning::waits_until(row.created).ok_or_else(unavailable)?;
             *deadline = (*deadline).min(expires_at);
             rows.push(Row {
@@ -155,7 +220,9 @@ impl Enrollment {
             });
         }
         let next = offset + rows.len();
-        let next_offset = (next < waiting.len())
+        let next_offset = visible
+            .next()
+            .is_some()
             .then(|| u16::try_from(next).map_err(|_| unavailable()))
             .transpose()?;
         Ok(ResultView::Candidates {
@@ -210,21 +277,25 @@ impl Enrollment {
         context: &Context<'_>,
         state: &mut State,
         request: &AssistantMemoryRequest,
-        action: &CandidateRequest,
+        review: &ReviewGuard<'_>,
         previous: Option<ContentDigest>,
         deadline: &mut Timestamp,
     ) -> Result<(ResultView, bool), HostError> {
+        let Request::Candidates { action } = &request.action else {
+            return Err(unavailable());
+        };
         let step = Step {
             context,
             request,
             previous,
+            review,
         };
         match action {
             CandidateRequest::Keep {
                 source,
                 expected,
                 draft,
-            } => self.keep(&step, state, (source, *expected), draft, *deadline),
+            } => self.keep(&step, state, (source, *expected), draft, deadline),
             CandidateRequest::Remember {
                 source,
                 space,
@@ -255,7 +326,7 @@ impl Enrollment {
         state: &mut State,
         (source, expected): (&Source, u64),
         draft: &Draft,
-        deadline: Timestamp,
+        deadline: &mut Timestamp,
     ) -> Result<(ResultView, bool), HostError> {
         let context = step.context;
         let identity = &context.identity;
@@ -297,7 +368,10 @@ impl Enrollment {
             return Ok(conflict(current.map(NonZeroU64::get)));
         }
         let (origin, created) = match (waiting, source) {
-            (Some(row), _) => (row.origin.clone(), row.created),
+            (Some(row), _) => {
+                step.check_candidate(self, state, row, deadline)?;
+                (row.origin.clone(), row.created)
+            }
             (None, Source::Message { item, role }) => (
                 Origin::Message {
                     item: item.clone(),
@@ -311,7 +385,7 @@ impl Enrollment {
         let notice = Notice {
             id,
             reason: match origin {
-                Origin::LookBack => Reason::LookBack,
+                Origin::LookBack | Origin::ChatReview { .. } => Reason::LookBack,
                 Origin::Message { .. } => reason(target.as_ref(), draft),
             },
             origin,
@@ -321,7 +395,7 @@ impl Enrollment {
             revision,
         };
         state.expire_candidates(context.now);
-        let next = proceed(state, false, deadline)?;
+        let next = proceed(state, false, *deadline)?;
         state.hold(context, notice, draft)?;
         state.settle_candidate(key, fingerprint, next, revision, step.previous)?;
         Ok(changed(revision, false))
@@ -365,12 +439,13 @@ impl Enrollment {
         }
         let item = match source {
             Source::Message { item, .. } => Some(item.clone()),
-            Source::Candidate { .. } => state
-                .waiting(identity, &id, context.now)
-                .ok_or_else(unavailable)?
-                .origin
-                .item()
-                .cloned(),
+            Source::Candidate { .. } => {
+                let row = state
+                    .waiting(identity, &id, context.now)
+                    .ok_or_else(unavailable)?;
+                step.check_candidate(self, state, row, deadline)?;
+                row.origin.item().cloned()
+            }
         };
         let target = self.write_target(state, context)?;
         if !remembers(context)

@@ -302,6 +302,22 @@ pub(crate) fn create_noclobber(
     Ok(())
 }
 
+/// The caller holds the record lock. Match the complete canonical name so
+/// that similar IDs cannot block each other. Do not follow any entries.
+pub(crate) fn has_quarantine(dir: &Dir, name: &str) -> io::Result<bool> {
+    let prefix = format!("{name}.{QUARANTINE_MARKER}-");
+    for entry in dir.entries()? {
+        if entry?
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Moves a corrupt regular file aside to `<name>.corrupt-<ts>[-<n>]` (hard
 /// link, then unlink, then directory `fsync`). Never overwrites, never
 /// follows a symlink. `Ok(None)`: no regular file (any more) under `name`.

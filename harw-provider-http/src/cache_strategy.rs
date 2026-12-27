@@ -169,7 +169,9 @@ pub fn resolve_cache_strategy(
 /// Wandelt einen String- oder bereits-Array-`content`-Wert in ein
 /// `[{"type":"text","text":..}]`-Array und hängt `cache_control` an den
 /// letzten Block. Bereits vorhandene Nicht-String-Inhalte werden nicht
-/// verändert, außer dass der letzte Block einen Marker bekommt.
+/// verändert, außer dass der letzte Block einen Marker bekommt. Ist er ein
+/// Thinking-Block, wird kein Marker gesetzt: dort lehnt die Messages-API
+/// `cache_control` mit HTTP 400 ab.
 fn mark_last_text_block(content: &mut Value, applied: &mut u8, max_breakpoints: u8) -> bool {
     if *applied >= max_breakpoints {
         return false;
@@ -186,6 +188,10 @@ fn mark_last_text_block(content: &mut Value, applied: &mut u8, max_breakpoints: 
     }
     if let Some(array) = content.as_array_mut()
         && let Some(last) = array.last_mut()
+        && !matches!(
+            last.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        )
     {
         last["cache_control"] = serde_json::json!({ "type": "ephemeral" });
         *applied += 1;
@@ -264,6 +270,12 @@ pub fn apply_chat_cache_control(body: &mut Value, strategy: CacheStrategy) {
     }
 }
 
+/// `true` für eine Tool-Definition mit `"defer_loading": true`, die nicht zum
+/// gecachten Präfix gehört.
+pub(crate) fn is_deferred_tool(tool: &Value) -> bool {
+    tool.get("defer_loading").and_then(Value::as_bool) == Some(true)
+}
+
 /// Setzt Cache-Control-Marker auf einen Anthropic-Messages-Request-Body
 /// (`system`-String, `tools`-Array, `messages` mit Content-Arrays).
 ///
@@ -272,10 +284,13 @@ pub fn apply_chat_cache_control(body: &mut Value, strategy: CacheStrategy) {
 /// Body unverändert. Für [`CacheStrategy::ExplicitEphemeral`]:
 /// - `body.system` (falls String) wird zu
 ///   `[{"type":"text","text":..,"cache_control":..}]`.
-/// - Der letzte Eintrag von `body.tools` (falls vorhanden) bekommt
-///   `cache_control`.
+/// - Der letzte Eintrag von `body.tools` ohne `defer_loading` (falls
+///   vorhanden) bekommt `cache_control`. Nachgeladene Tools stehen außerhalb
+///   des Präfixes; einen Marker auf ihnen lehnt die API mit HTTP 400 ab.
 /// - Der letzte Content-Block der letzten `messages`-Nachricht bekommt
-///   `cache_control`.
+///   `cache_control`, außer er ist ein Thinking-Block. Andere nativ
+///   wiederhergestellte Assistant-Blöcke dürfen Marker tragen; Marker zählen
+///   nicht zum geprüften Präfix signierter Thinking-Blöcke.
 ///
 /// Insgesamt werden höchstens `max_breakpoints` Marker gesetzt.
 ///
@@ -302,7 +317,7 @@ pub fn apply_messages_cache_control(body: &mut Value, strategy: CacheStrategy) {
 
     if applied < max_breakpoints
         && let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut)
-        && let Some(last_tool) = tools.last_mut()
+        && let Some(last_tool) = tools.iter_mut().rfind(|tool| !is_deferred_tool(tool))
     {
         last_tool["cache_control"] = serde_json::json!({ "type": "ephemeral" });
         applied += 1;
@@ -474,6 +489,36 @@ mod tests {
     }
 
     #[test]
+    fn messages_cache_control_never_marks_thinking_blocks() {
+        let strategy = CacheStrategy::ExplicitEphemeral { max_breakpoints: 4 };
+        for thinking in [
+            serde_json::json!({"type":"thinking", "thinking":"fixture", "signature":"opaque"}),
+            serde_json::json!({"type":"redacted_thinking", "data":"opaque"}),
+        ] {
+            let mut body = serde_json::json!({
+                "system": "sys",
+                "messages": [{"role":"assistant", "content":[
+                    {"type":"text", "text":"hi"}, thinking,
+                ]}],
+            });
+            let before = body["messages"].clone();
+            apply_messages_cache_control(&mut body, strategy);
+            assert_eq!(body["messages"], before);
+            assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+
+            let mut body = serde_json::json!({
+                "messages": [{"role":"assistant", "content":[
+                    thinking, {"type":"tool_use", "id":"a", "name":"lookup", "input":{}},
+                ]}],
+            });
+            apply_messages_cache_control(&mut body, strategy);
+            let content = &body["messages"][0]["content"];
+            assert_eq!(content[0], thinking);
+            assert_eq!(content[1]["cache_control"]["type"], "ephemeral");
+        }
+    }
+
+    #[test]
     fn apply_messages_cache_control_explicit_marks_system_tools_and_last_message() {
         let mut body = serde_json::json!({
             "system": "sys",
@@ -510,5 +555,38 @@ mod tests {
         .filter(|marked| *marked)
         .count();
         assert!(marker_count <= 4);
+    }
+
+    #[test]
+    fn messages_cache_control_skips_deferred_tools() {
+        let strategy = CacheStrategy::ExplicitEphemeral { max_breakpoints: 4 };
+        let mut body = serde_json::json!({
+            "system": "sys",
+            "tools": [
+                { "name": "a" }, { "name": "b" }, { "name": "c", "defer_loading": true },
+            ],
+            "messages": [ { "role": "user", "content": "hi" } ],
+        });
+        apply_messages_cache_control(&mut body, strategy);
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+        assert!(body["tools"][2].get("cache_control").is_none());
+
+        // Without a resident tool no breakpoint is spent on `tools`.
+        let mut body = serde_json::json!({
+            "system": "sys",
+            "tools": [ { "name": "c", "defer_loading": true } ],
+            "messages": [ { "role": "user", "content": "hi" } ],
+        });
+        apply_messages_cache_control(
+            &mut body,
+            CacheStrategy::ExplicitEphemeral { max_breakpoints: 2 },
+        );
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 }

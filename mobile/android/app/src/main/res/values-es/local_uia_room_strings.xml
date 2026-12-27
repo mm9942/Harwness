@@ -111,7 +111,8 @@
     <string name="local_uia_room_model_current">Modelo elegido: %1$s</string>
     <string name="local_uia_room_model_active">Modelo activo en este dispositivo: %1$s</string>
     <string name="local_uia_room_model_none">No hay ningún modelo elegido ni activo en el dispositivo. Elige uno para enviar mensajes.</string>
-    <string name="local_uia_room_model_outdated">El modelo guardado no está confirmado para este chat privado o ha cambiado. Elígelo de nuevo o elige otro.</string>
+    <string name="local_uia_room_model_outdated">Revisa el modelo guardado antes de usarlo en el chat privado. También puedes elegir otro.</string>
+    <string name="local_uia_room_review_saved">Revisar %1$s para el chat privado</string>
     <string name="local_uia_room_model_unreadable">No se pudo leer la elección del modelo. No se envía nada hasta que esté claro.</string>
     <string name="local_uia_room_model_scope">Este modelo también se aplica a los chats normales de esta UIA en este dispositivo, salvo los que tienen un modelo propio.</string>
     <string name="local_uia_room_use_active_model">Usar el modelo activo en este dispositivo</string>

@@ -5,7 +5,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -265,7 +264,7 @@ internal fun ProjectsScreen(
     }
     Column(modifier.fillMaxSize().padding(top = 9.dp)) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -299,12 +298,12 @@ internal fun ProjectsScreen(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
             singleLine = true,
             label = { Text(stringResource(R.string.directory_search_projects)) },
         )
         when {
-            projects.isEmpty() -> Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+            projects.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = pageInset, vertical = 12.dp), contentAlignment = Alignment.Center) {
                 when {
                     online && !loaded && error == null -> Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -328,11 +327,11 @@ internal fun ProjectsScreen(
                     else -> DirectoryEmpty(stringResource(R.string.directory_projects_empty))
                 }
             }
-            visible.isEmpty() -> Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+            visible.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = pageInset, vertical = 12.dp), contentAlignment = Alignment.Center) {
                 DirectoryEmpty(stringResource(R.string.directory_projects_no_match, query.trim()))
             }
             else -> LazyColumn(
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 14.dp),
+                contentPadding = pageListPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 error?.let { message -> item { StatusMessage(stringResource(R.string.directory_projects_refresh_error, message), error = true) } }

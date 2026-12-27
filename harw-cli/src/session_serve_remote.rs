@@ -155,6 +155,8 @@ mod writer_namespace;
 mod writer_creation;
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod app_adapter;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod device_join;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod dod_wake;
@@ -1172,6 +1174,9 @@ pub struct RemoteIngress {
     personal_events: Option<personal_uia::EventDrivers>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     wake_driver: Option<JoinHandle<()>>,
+    // Local owner lifetime only. Never place the issuer in the RPC service.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    paired_worker: Option<app_adapter::mount::gateway::Gateway>,
     /// Applies recorded device decisions.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     device_worker: Option<JoinHandle<()>>,
@@ -1451,12 +1456,16 @@ impl RemoteIngress {
             wake_driver,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             device_worker,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            paired_worker,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
             owner_reporter,
             ..
         } = self;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        drop(paired_worker);
         let _ = shutdown.send(true);
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if let Some(driver) = wake_driver {
@@ -2190,6 +2199,8 @@ async fn start_remote_composed(
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut assigned = None;
     #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut paired_worker = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut device_requests = None;
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
         Ok(resolver) => {
@@ -2198,6 +2209,13 @@ async fn start_remote_composed(
                 .map_err(|error| format!("remote membership composition: {error}"))?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
             if !config.private_remote_writer {
+                match app_adapter::mount(
+                    config, &host, resolver.clone(), Arc::clone(&pins),
+                    &authenticated_local_node, server.local_public_key(),
+                ).and_then(|issuer| issuer.map(app_adapter::mount::gateway::Gateway::register).transpose()) {
+                    Ok(worker) => paired_worker = worker,
+                    Err(_) => tracing::warn!("Paired application jobs unavailable"),
+                }
                 let worker = device_join::GatewayEffects::live(
                     config,
                     Arc::clone(&pins),
@@ -2506,6 +2524,8 @@ async fn start_remote_composed(
         wake_driver,
         #[cfg(all(target_os = "linux", feature = "onion"))]
         device_worker,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        paired_worker,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]

@@ -1,6 +1,16 @@
 [workspace]
 resolver = "2"
+# Independently built SDK targets keep their own feature sets and lockfiles.
+exclude = [
+    "harw-app-adapter/ffi",
+    "harw-app-adapter/harw-host",
+    "harw-app-adapter/paired-ffi",
+]
 members = [
+    "harw-app-adapter",
+    "harw-app-adapter/host",
+    "harw-cli/app-adapter-worker",
+    "harw-translation-memory",
     # R10 Wave 2A: agent-artifact-v1 container + executable footer (leaf crate).
     "harw-agent-artifact",
     # R10 Wave 2B: compiler driver, passes, backends, `harw agent …` commands.
@@ -28,6 +38,8 @@ members = [
     # H20 — Step-/TODO-Listenbibliothek (Contract:
     # docs/plans/h20-step-list-library-contract.md); eigenständig, ohne TUI.
     "harw-step-list",
+    # Pure plan model for structured Python work: IR, validation, plan digest (S8, package R).
+    "harw-python-core",
     "harw-types",
     # Leaf-Crate für ContentDigest (nur blake3 + serde), re-exportiert von harw-types.
     "harw-digest",

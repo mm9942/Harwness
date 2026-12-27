@@ -202,7 +202,7 @@ internal fun ClaudeDirectCard(providers: ProviderStore, onOpenConnection: () -> 
                     enabled = !busy,
                     onPick = { id ->
                         launchOp {
-                            withContext(Dispatchers.IO) { providers.activateRoute(CLAUDE_ROUTE, id) }
+                            withContext(Dispatchers.IO) { providers.activateDeviceRoute(CLAUDE_ROUTE, id) }
                             notice = context.getString(R.string.provider_screen_model_is_active, id)
                         }
                     },

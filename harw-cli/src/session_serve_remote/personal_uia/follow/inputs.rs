@@ -77,7 +77,7 @@ impl Sources {
     }
 
     fn layer(&mut self, layer: &Path) -> Result<(), HostError> {
-        for file in ["config.toml", "auth.toml", ".env"] {
+        for file in ["config.toml", "auth.toml", ".env", "model-prefs.toml"] {
             self.track(layer.join(file), false)?;
         }
         for directory in ["providers", "models"] {
@@ -305,6 +305,32 @@ mod tests {
         fs::write(&next, fs::read(profile.join("config.toml"))?)?;
         fs::rename(&next, profile.join("config.toml"))?;
         assert!(!captured.current(home));
+        Ok(())
+    }
+
+    #[test]
+    fn creating_editing_and_removing_model_preferences_retires_the_snapshot() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let home = root.path();
+        let profile = profile(home)?;
+        for layer in [home, &profile] {
+            let path = layer.join("model-prefs.toml");
+
+            let captured = Inputs::capture(home, &profile)?;
+            assert!(captured.current(home));
+            fs::write(&path, "version = 1\n")?;
+            assert!(!captured.current(home));
+
+            let captured = Inputs::capture(home, &profile)?;
+            assert!(captured.current(home));
+            fs::write(&path, "version = 1\n")?;
+            assert!(!captured.current(home));
+
+            let captured = Inputs::capture(home, &profile)?;
+            assert!(captured.current(home));
+            fs::remove_file(&path)?;
+            assert!(!captured.current(home));
+        }
         Ok(())
     }
 }

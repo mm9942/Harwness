@@ -47,20 +47,16 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.LocalAssistantSetup
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.ProviderStore
+import uniffi.harw_mobile_ffi.UiaModelChoice
 import uniffi.harw_mobile_ffi.UiaStore
 
 private const val LOCAL_MODEL_PREFIX = "local-gguf/"
-
-// setUiaModel replaces model and effort together. The page can be open twice.
-private val localUiaWrites = Mutex()
 
 /** `null` = the device default. Model names can contain slashes; only the first one separates the route. */
 internal fun localUiaModelLabel(context: Context, selection: String?): String = when {
@@ -92,6 +88,7 @@ private class LocalUiaPage(
     val setup: LocalAssistantSetup,
     val rows: List<LocalUiaRow>,
     val modelUsable: Boolean,
+    val pending: UiaModelChoice?,
 )
 
 private enum class LocalUiaPlace { Choice, Model, Effort }
@@ -118,7 +115,14 @@ private suspend fun readLocalUiaPage(context: Context): LocalUiaPage = withConte
         } catch (_: MobileException) {
             false
         }
-        LocalUiaPage(setup, rows, usable)
+        val pending = setup.uiaId?.takeIf { setup.available && usable && setup.model != null }?.let { id ->
+            try {
+                UiaStore(files).use { it.uiaModel(id) }?.takeIf { it.selection == setup.model }?.pendingRoomApproval()
+            } catch (_: MobileException) {
+                null
+            }
+        }
+        LocalUiaPage(setup, rows, usable, pending)
     }
 }
 
@@ -142,12 +146,14 @@ internal fun LocalAssistantSettingsScreen(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
-    var page by remember { mutableStateOf<LocalUiaPage?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    // Capture the rendered version in callbacks, including delayed sheet results.
+    val modelRevision = localUiaModelRevision.collectAsState().value
+    var page by remember(modelRevision) { mutableStateOf<LocalUiaPage?>(null) }
+    var failed by remember(modelRevision) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<Pair<LocalUiaPlace, Int>?>(null) }
     // The UIA for which the sheet was opened.
-    var modelFor by remember { mutableStateOf<String?>(null) }
+    var modelFor by remember(modelRevision) { mutableStateOf<String?>(null) }
     var writes by remember { mutableIntStateOf(0) }
     var loads by remember { mutableIntStateOf(0) }
 
@@ -161,7 +167,7 @@ internal fun LocalAssistantSettingsScreen(
             null
         }
         // Read before or during a write: it can show the old setting again.
-        if (started != writes) return
+        if (started != writes || modelRevision != localUiaModelRevision.value) return
         page = next
         failed = next == null
         if (modelFor != next?.setup?.uiaId) modelFor = null
@@ -178,7 +184,9 @@ internal fun LocalAssistantSettingsScreen(
             try {
                 val problem = try {
                     val saved = withContext(Dispatchers.IO + NonCancellable) {
-                        localUiaWrites.withLock { UiaStore(context.filesDir.path).use { it.write() } }
+                        writeLocalUiaIfCurrent(modelRevision) {
+                            UiaStore(context.filesDir.path).use { it.write() }
+                        }
                     }
                     if (saved) null else R.string.assistant_settings_changed
                 } catch (cancelled: CancellationException) {
@@ -187,22 +195,23 @@ internal fun LocalAssistantSettingsScreen(
                     R.string.assistant_settings_save_failed
                 }
                 notice = problem?.let { place to it }
-                writes++
-                reload()
             } finally {
                 busy = false
+                // Reload the current revision, including failed writes and revisions
+                // that arrived in another window while this one was busy.
+                writes++
             }
         }
     }
 
-    LaunchedEffect(lifecycle) {
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { reload() }
+    LaunchedEffect(lifecycle, modelRevision, writes) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { if (!busy) reload() }
     }
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.assistant_settings_local_title), onBack = onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             val shown = page
@@ -275,6 +284,13 @@ internal fun LocalAssistantSettingsScreen(
                     }
                     OutlinedButton(enabled = !busy, onClick = { modelFor = uiaId }) {
                         Text(stringResource(R.string.assistant_settings_model_change))
+                    }
+                    shown.pending?.let { pending ->
+                        StoredRoomApproval(uiaId, pending, !busy, modelRevision) { exact ->
+                            save(LocalUiaPlace.Model) {
+                                localAssistant().uiaId == uiaId && approveStoredRoomModel(uiaId, exact)
+                            }
+                        }
                     }
                     Problem(LocalUiaPlace.Model)
 
@@ -459,7 +475,7 @@ internal fun CloudUiaSettingsScreen(
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.assistant_settings_cloud_title), onBack = onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.assistant_settings_cloud_scope), style = MaterialTheme.typography.bodyMedium)

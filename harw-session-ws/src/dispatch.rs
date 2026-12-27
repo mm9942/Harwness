@@ -636,6 +636,7 @@ struct AssistantFeatures {
     review: Option<harw_protocol::channel::AssistantReview>,
     memory_spaces: bool,
     memory_release: bool,
+    memory_rescan: bool,
     settings: bool,
     lifecycle: bool,
     cycle_start: bool,
@@ -1090,6 +1091,7 @@ async fn dispatch_assistant(
                     review: None,
                     memory_spaces: false,
                     memory_release: false,
+                    memory_rescan: false,
                     settings: false,
                     lifecycle: false,
                     historical_receipt: false,
@@ -1950,6 +1952,22 @@ async fn dispatch_with_background_results(
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_SHARED
         | harw_protocol::methods::METHOD_CLOUD_ASSISTANT_CANCEL => {
             dispatch_cloud_assistant(port, &method, id, params).await
+        }
+        harw_protocol::app_adapter::METHOD if params.get("attribution").is_some() => {
+            match serde_json::from_value::<harw_protocol::app_adapter::companion::Call>(params) {
+                Ok(call) => encode(id, port.app_adapter_companion(call).await),
+                Err(_) => error_response(id, error_codes::INVALID_PARAMS, "invalid app attribution"),
+            }
+        }
+        harw_protocol::app_adapter::METHOD => {
+            match serde_json::from_value::<harw_protocol::app_adapter::Request>(params) {
+                Ok(request) => encode(id, port.app_adapter_job(request).await),
+                Err(_) => error_response(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid app job request",
+                ),
+            }
         }
         harw_protocol::device_access::METHOD => {
             match serde_json::from_value::<harw_protocol::device_access::Command>(params) {

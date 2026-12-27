@@ -12,6 +12,9 @@
 //! `harw-lens-index::Bm25Index` und `harw-knowledge::KeywordRanker`, liegt
 //! ab jetzt einmal hier; siehe `bm25.rs` für die Herkunftsbegründung.
 //!
+//! [`occurrence::rrf_fuse_occurrences`] erhält Herkunft und Revision. Ungültige
+//! Eingaben ergeben dort `None`, eine gültige leere Liste ergibt `Some(vec![])`.
+//!
 //! # Nebenläufigkeit
 //! Alle Funktionen sind zustandslos und frei von innerer Veränderlichkeit;
 //! sie sind aus jedem Thread parallel aufrufbar, solange die Eingaben nicht
@@ -29,6 +32,9 @@
 //! Moduldokumentation von [`collapse::collapse`] für eine Vertragslücke
 //! gegenüber Abschnitt C (`EdgeIndex`-Methoden).
 //!
+//! Use [`rerank_prefix`] on a local copy before [`pack::pack`] when
+//! a complete, authorized reranking response is available.
+//!
 //! # Examples
 //! ```rust
 //! use harw_lens_rank::{collapse, mmr, pack, rrf_fuse};
@@ -45,7 +51,9 @@ mod bm25;
 mod collapse;
 mod fuse;
 mod mmr;
+pub mod occurrence;
 mod pack;
+mod rerank;
 #[cfg(test)]
 mod test_support;
 
@@ -54,3 +62,4 @@ pub use collapse::collapse;
 pub use fuse::rrf_fuse;
 pub use mmr::mmr;
 pub use pack::pack;
+pub use rerank::{MAX_RERANK_PREFIX, rerank_prefix};
