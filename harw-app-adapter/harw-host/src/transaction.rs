@@ -3,7 +3,7 @@
 //! The local encrypted journal is a replay fence, never a budget authority.
 use super::{
     dispatch::Assignment,
-    journal::{Journal, JournalDomain, Mutation, Status},
+    journal::{self, Journal, JournalDomain, Mutation, Status},
     preflight, Admission, Error, JobClaim, RunnerAuthority,
 };
 use harw_app_adapter::private_job::{Charge, Digest, PieceReceipt};
@@ -190,6 +190,34 @@ impl<'a> Transaction<'a> {
         self.corroborate(&row, &expected)?;
         self.record(owner, caller, grant, Mutation::Settle { receipt, output })
             .map_err(|_| Error::Unknown)?;
+        self.verify(owner, caller, grant, receipt, output)
+    }
+
+    /// Recover only a lost mirror write after the owner has already settled.
+    /// Caller must supply the owner's exact approved output and receipt. Both
+    /// immutable markers and the original reservation must still be present.
+    /// No CAS, refund, provider call, unknown reversal or new row is allowed.
+    pub fn reconcile<A: OwnerLedger>(&mut self, owner: &mut A, caller: &A::Caller,
+        grant: &A::Grant, receipt: &PieceReceipt, output: &VerifiedOutput) -> Result<(), Error> {
+        if !matches!(self.phase, Phase::Initial | Phase::Closed) {
+            return Err(Error::Conflict);
+        }
+        self.phase = Phase::Closed;
+        let expected = Journal::validated_status(self.pin.admission, receipt, output)
+            .map_err(|_| Error::Unknown)?;
+        let row = self.read(owner, caller, grant)?;
+        self.corroborate(&row, &expected)?;
+        match self.local()? {
+            Status::Reserved => {
+                let fresh = self.read(owner, caller, grant)?;
+                if fresh.revision != row.revision { return Err(Error::Unknown); }
+                self.corroborate(&fresh, &expected)?;
+                self.record(owner, caller, grant, Mutation::Settle { receipt, output })
+                    .map_err(|_| Error::Unknown)?;
+            }
+            settled if settled == expected => {}
+            _ => return Err(Error::Unknown),
+        }
         self.verify(owner, caller, grant, receipt, output)
     }
 

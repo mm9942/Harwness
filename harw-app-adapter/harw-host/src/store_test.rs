@@ -601,6 +601,23 @@ fn owner_domain() -> journal::JournalDomain {
     journal::JournalDomain { owner: 1, incarnation: [7; 32], generation: 1 }
 }
 
+mod owner_fault {
+    pub(super) const SUCCESS: u8 = 29;
+    pub(super) const LOST_HOLD_ACK: u8 = 30;
+    pub(super) const WRONG_BATCH: u8 = 31;
+    pub(super) const WRONG_BINDING: u8 = 32;
+    pub(super) const WRONG_CLAIM: u8 = 33;
+    pub(super) const LOST_CAS: u8 = 34;
+    pub(super) const GRANT_CHANGED: u8 = 35;
+    pub(super) const AMBIGUOUS: u8 = 36;
+    pub(super) const DOUBLE_BEGIN: u8 = 37;
+    pub(super) const REVISION_CHANGED: u8 = 38;
+    pub(super) const WRONG_DOMAIN: u8 = 39;
+    pub(super) const LOST_SETTLEMENT_ACK: u8 = 40;
+    pub(super) const BINDING_CHANGED_AT_CAS: u8 = 41;
+}
+use owner_fault::*;
+
 // A faultable owner record for guard tests only. The existing Bridge remains
 // the sole caller of Authority::invoke_once.
 impl transaction::OwnerLedger for Fixture {
@@ -615,9 +632,9 @@ impl transaction::OwnerLedger for Fixture {
             allocation: transaction::Allocation::Available,
         });
         match self.fault {
-            32 => row.binding = [9; 32],
-            33 => row.claim.token.nonce.push('x'),
-            39 => row.domain.generation += 1,
+            WRONG_BINDING => row.binding = [9; 32],
+            WRONG_CLAIM => row.claim.token.nonce.push('x'),
+            WRONG_DOMAIN => row.domain.generation += 1,
             _ => {}
         }
         Ok(row)
@@ -627,7 +644,16 @@ impl transaction::OwnerLedger for Fixture {
         change: transaction::Change<'_>) -> Result<u64, Error> {
         use transaction::{Allocation, Change};
         let mut row = self.readback(caller, grant, &previous.claim, &previous.admission)?;
-        if row.revision != previous.revision || self.fault == 34 {
+        // Change the approved binding at the same revision, between read and CAS.
+        if self.fault == BINDING_CHANGED_AT_CAS { row.binding = [9; 32]; }
+        let pin = dispatch::Assignment { claim: &previous.claim, admission: &previous.admission };
+        if row.revision != previous.revision || self.fault == LOST_CAS
+            || row.domain != previous.domain || row.binding != previous.binding
+            || pin.check(&row.admission, &row.claim).is_err()
+            || !matches!((&previous.allocation, &row.allocation),
+                (Allocation::Available, Allocation::Available)
+                | (Allocation::Reserved, Allocation::Reserved))
+        {
             return Err(Error::Conflict);
         }
         row.allocation = match (&row.allocation, change) {
@@ -642,7 +668,7 @@ impl transaction::OwnerLedger for Fixture {
                 self.commits += 1;
                 Allocation::Settled {
                     receipt: *receipt,
-                    batch: if self.fault == 31 { 74 } else { *batch },
+                    batch: if self.fault == WRONG_BATCH { 74 } else { *batch },
                     actual: output.actual,
                 }
             }
@@ -651,7 +677,9 @@ impl transaction::OwnerLedger for Fixture {
         row.revision += 1;
         let revision = row.revision;
         self.ledger = Some(row);
-        if self.fault == 30 { return Err(Error::Unknown); }
+        if self.fault == LOST_HOLD_ACK || (self.fault == LOST_SETTLEMENT_ACK && self.commits == 1) {
+            return Err(Error::Unknown);
+        }
         Ok(revision)
     }
 }
@@ -663,7 +691,9 @@ fn owner_guard_requires_both_records_and_never_dispatches() {
         "fixture/operation", 1, harw_secrets::CryptoPolicy::strongest(),
         secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
     ).unwrap();
-    for fault in 29..=39 {
+    for fault in [SUCCESS, LOST_HOLD_ACK, WRONG_BATCH, WRONG_BINDING, WRONG_CLAIM,
+        LOST_CAS, GRANT_CHANGED, AMBIGUOUS, DOUBLE_BEGIN, REVISION_CHANGED,
+        WRONG_DOMAIN, LOST_SETTLEMENT_ACK, BINDING_CHANGED_AT_CAS] {
         let (_dir, store, mut host) = fixture_runner();
         let private = tempfile::tempdir().unwrap();
         let path = private.path().join("owner");
@@ -680,36 +710,41 @@ fn owner_guard_requires_both_records_and_never_dispatches() {
             let mut tx = Transaction::new(&store, &j, &assigned, &a, [8; 32]).unwrap();
             let reserved = tx.reserve(&mut host, &Peer, &Permit);
             match fault {
-                30 | 34 => assert_eq!(reserved, Err(Error::Unknown)),
-                32 | 33 | 39 => {
+                LOST_HOLD_ACK | LOST_CAS | BINDING_CHANGED_AT_CAS => assert_eq!(reserved, Err(Error::Unknown)),
+                WRONG_BINDING | WRONG_CLAIM | WRONG_DOMAIN => {
                     assert_eq!(reserved, Err(Error::Stale));
                     assert_eq!(host.reservations, 0);
+                    // Initial identity failure must not have occupied either marker.
+                    host.fault = 0;
+                    let mut approved = Transaction::new(&store, &j, &assigned, &a, [8; 32]).unwrap();
+                    approved.reserve(&mut host, &Peer, &Permit).unwrap();
+                    approved.unknown(&mut host, &Peer, &Permit).unwrap();
                     assert_eq!(host.calls.get(), 0);
                     continue;
                 }
                 _ => {
                     reserved.unwrap();
-                    if fault == 35 {
+                    if fault == GRANT_CHANGED {
                         host.a.grant_epoch += 1;
                         assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Stale));
                         host.a = a.clone();
                     } else {
                         tx.begin(&mut host, &Peer, &Permit).unwrap();
                         match fault {
-                            36 => {
+                            AMBIGUOUS => {
                                 tx.unknown(&mut host, &Peer, &Permit).unwrap();
                                 assert!(matches!(&host.ledger.as_ref().unwrap().allocation,
                                     Allocation::AckUnknown));
                             }
-                            37 => assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Conflict)),
-                            38 => {
+                            DOUBLE_BEGIN => assert_eq!(tx.begin(&mut host, &Peer, &Permit), Err(Error::Conflict)),
+                            REVISION_CHANGED => {
                                 host.ledger.as_mut().unwrap().revision += 1;
                                 assert_eq!(tx.settle(&mut host, &Peer, &Permit, &receipt, &output),
                                     Err(Error::Unknown));
                             }
                             _ => {
                                 let settled = tx.settle(&mut host, &Peer, &Permit, &receipt, &output);
-                                if fault == 31 { assert_eq!(settled, Err(Error::Unknown)); }
+                                if matches!(fault, WRONG_BATCH | LOST_SETTLEMENT_ACK) { assert_eq!(settled, Err(Error::Unknown)); }
                                 else { settled.unwrap(); }
                             }
                         }
@@ -723,16 +758,26 @@ fn owner_guard_requires_both_records_and_never_dispatches() {
         host.fault = 0;
         assert_eq!(restarted.reserve(&mut host, &Peer, &Permit), Err(Error::Unknown));
         let verified = restarted.verify(&mut host, &Peer, &Permit, &receipt, &output);
-        if fault == 29 {
+        if fault == SUCCESS {
             verified.unwrap();
             host.fault = 1;
             assert_eq!(restarted.verify(&mut host, &Peer, &Permit, &receipt, &output),
                 Err(Error::Denied));
+        } else if fault == LOST_SETTLEMENT_ACK {
+            assert_eq!(verified, Err(Error::Unknown));
+            let mut wrong = receipt;
+            wrong.result_digest = [9; 32];
+            assert!(restarted.reconcile(&mut host, &Peer, &Permit, &wrong, &output).is_err());
+            for _ in 0..2 {
+                restarted.reconcile(&mut host, &Peer, &Permit, &receipt, &output).unwrap();
+                restarted.verify(&mut host, &Peer, &Permit, &receipt, &output).unwrap();
+            }
         } else {
             assert!(verified.is_err());
+            assert!(restarted.reconcile(&mut host, &Peer, &Permit, &receipt, &output).is_err());
         }
-        assert_eq!(host.reservations, if fault == 34 { 0 } else { 1 });
-        assert_eq!(host.commits, if matches!(fault, 29 | 31) { 1 } else { 0 });
+        assert_eq!(host.reservations, if matches!(fault, LOST_CAS | BINDING_CHANGED_AT_CAS) { 0 } else { 1 });
+        assert_eq!(host.commits, if matches!(fault, SUCCESS | WRONG_BATCH | LOST_SETTLEMENT_ACK) { 1 } else { 0 });
         assert_eq!(host.calls.get(), 0);
     }
 }
