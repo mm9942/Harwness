@@ -153,3 +153,88 @@ fn a_waiting_review_cannot_be_redirected_to_a_different_space() -> TestResult {
     assert!(state.spaces["a"].records.is_empty() && state.spaces["b"].records.is_empty());
     Ok(())
 }
+
+fn legacy_id(context: &Context<'_>, state: &State) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "uia-chat-review-candidate/v1",
+        &state.namespace,
+        &context.identity,
+        "a",
+        ContentDigest::of(EXCERPT.as_bytes()),
+    ))
+}
+
+#[test]
+fn old_batch_without_source_expires_even_after_an_edit_and_needs_fresh_review() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let context = fixture.rig.f.context(true);
+    let namespace = fixture.rig.f.namespace()?;
+    let old = {
+        let mut store = store::Store::existing(context.instance, &namespace, true)?;
+        let mut state = store.read()?;
+        let id = legacy_id(&context, &state)?;
+        // The pre-release format put a general look-back origin on an
+        // edited row. Only the batch had a receipt, no individual notice.
+        let old_origin = serde_json::from_str(r#"{"kind":"look_back"}"#)?;
+        let revision = NonZeroU64::new(2).ok_or("revision")?;
+        state.hold(
+            &context,
+            learning::Notice {
+                id,
+                origin: old_origin,
+                space: Some("a".into()),
+                selection: 1,
+                reason: AssistantMemoryCandidateReason::LookBack,
+                created: context.now,
+                revision,
+            },
+            &draft(),
+        )?;
+        let batch = ContentDigest::of(b"batch receipt without individual source");
+        let next = mutations::increment(state.revision)?;
+        state.settle_candidate(
+            batch.to_string(),
+            batch,
+            next,
+            NonZeroU64::MIN,
+            store.head(),
+        )?;
+        store.commit(&state, Timestamp::MAX, || Ok(()))?;
+        id
+    };
+    let state = fixture.rig.f.state()?;
+    assert!(state.candidates_due(context.now));
+    assert!(
+        state
+            .waiting(&context.identity, &old, context.now)
+            .is_none()
+    );
+    assert!(decide(&fixture, remember(old), || true).is_err());
+    let (_, fresh) = publish_waiting(&fixture)?;
+    assert_ne!(old, fresh);
+    assert!(decide(&fixture, remember(old), || true).is_err());
+    assert!(decide(&fixture, remember(fresh), || false).is_err());
+    let state = fixture.rig.f.state()?;
+    assert_eq!(state.candidates.len(), 1);
+    assert!(state.spaces["a"].records.is_empty());
+    assert!(matches!(
+        decide(&fixture, remember(fresh), || true)?,
+        ResultView::Changed { replay: false, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn previous_owner_decisions_survive_the_change_in_review_ids() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let context = fixture.rig.f.context(true);
+    for fence in [learning::Fence::Saved, learning::Fence::Dismissed] {
+        let mut state = fixture.rig.f.state()?;
+        let old = legacy_id(&context, &state)?;
+        let key = state.fence_key(fence, &context.identity, &old)?;
+        let next = mutations::increment(state.revision)?;
+        state.settle_candidate(key, old, next, NonZeroU64::MIN, None)?;
+        assert!(learning::review_id(&context, &state, "a", EXCERPT)?.is_none());
+    }
+    Ok(())
+}

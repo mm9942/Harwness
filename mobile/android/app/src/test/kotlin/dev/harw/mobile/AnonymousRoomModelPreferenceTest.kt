@@ -52,4 +52,24 @@ class AnonymousRoomModelPreferenceTest {
         context.noBackupFilesDir.resolve("private-room-model-${first.key}").writeText("invalid")
         assertThrows(Exception::class.java) { choice.read() }
     }
+
+    @Test fun interruptedFirstWriteCannotSelectTheDeviceDefault() {
+        val choice = AnonymousRoomModelPreference(context, first)
+        val partial = context.noBackupFilesDir.resolve("private-room-model-${first.key}.new")
+        partial.writeText("interrupted")
+        assertThrows(Exception::class.java) { choice.read() }
+        choice.write(null)
+        assertFalse(partial.exists())
+        assertNull(choice.read())
+    }
+
+    @Test fun olderPickerCannotOverwriteAnotherWindow() {
+        val choice = AnonymousRoomModelPreference(context, first)
+        val other = AnonymousRoomModelPreference(context, first)
+        choice.write("model-a")
+        val opened = localUiaModelRevision.value
+        other.write("model-b", expectedRevision = opened)
+        assertThrows(IllegalStateException::class.java) { choice.write("model-c", expectedRevision = opened) }
+        assertEquals("model-b", choice.read())
+    }
 }

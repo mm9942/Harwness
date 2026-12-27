@@ -456,6 +456,51 @@ können dort ebenfalls geschrieben haben.
    abrufen** den Stand desselben Laufs. Mit **Vorschläge prüfen** entscheidest
    du über die Einträge. Auch bei automatischem Lernen wartet diese Auswahl
    auf deine Entscheidung.
+6. Lass einen Cloud-Vorschlag offen und schließe seinen ursprünglichen Chat
+   vom Lernen aus. Öffne den Vorschlag noch einmal. Auch mit geändertem
+   Wortlaut darfst du ihn jetzt nicht mehr speichern. Du kannst ihn weiterhin
+   verwerfen. Ein anderer Chat mit demselben Satz ändert daran nichts.
+7. Öffne die Vorschläge bei langsamer Verbindung. Wechsle während des Ladens
+   in eine andere Unterhaltung und wieder zurück. Die verspätete Antwort
+   darf die aktuelle Liste nicht ersetzen.
+8. Füge einem normalen lokalen Chat ein Testbild hinzu. Wechsle das Modell
+   in einem zweiten Fenster. Der neue Modellname und das Ziel für das Bild
+   müssen zusammenpassen. Ändert sich das Modell während der Prüfung beim
+   Senden, muss das Bild im Entwurf bleiben.
+9. Öffne den allgemeinen Cloud-Assistenten mit demselben Profil in zwei
+   Fenstern. Wähle im zweiten Fenster ein anderes Modell. Das erste Fenster
+   soll die neue Auswahl anzeigen und einen noch offenen Auswahldialog
+   schließen. Wechsle im zweiten Fenster wieder zum Standardmodell.
+   Prüfe beide Fenster und öffne den Chat erneut. Ein anderes Serverprofil
+   muss seine eigene Auswahl behalten.
+10. Lass in beiden Fenstern dieselbe leere Warteschlange anzeigen. Stelle
+    in einem Fenster eine Testnachricht an, während der Assistent noch
+    antwortet. Versuche im zweiten Fenster, eine andere Nachricht anzustellen.
+    Der zweite Text muss im Eingabefeld bleiben. Tippe auf **Wartende
+    Nachrichten neu laden**. Prüfe, dass die erste Nachricht erhalten ist
+    und das zweite Fenster nichts von selbst sendet.
+11. Bietet das Test-Gateway bei zwei Anbietern ein Modell mit derselben ID
+    an, wähle im allgemeinen Cloud-Assistenten etwa `A/m`. Öffne den Chat
+    erneut. Auch wenn `B/m` jetzt zuerst erscheint, muss `A/m` ausgewählt
+    bleiben. Fehlt `A/m` in der Freigabeliste des Gateways, darfst du erst
+    nach einer neuen Auswahl wieder senden.
+
+**Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
+Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
+Speicher einen Verweis auf ihre Quelle. Solange solche Vorschläge dort
+liegen, kann eine ältere Serverversion den Speicher nicht öffnen.
+
+**Vor dem Wechsel zurück** mit der neuen Version noch einmal sichern.
+Die erste Sicherung enthält keine späteren Einträge oder Änderungen.
+Die frische Sicherung zuerst in einem getrennten, privaten Verzeichnis
+wiederherstellen und dort mit der vorgesehenen Serverversion prüfen.
+Offene Vorschläge, Freigaben und abgeleitete Einträge werden beim Sichern
+entfernt. Freigaben musst du nach der Wiederherstellung neu erteilen.
+
+Frühere Testversionen haben bei der manuellen Prüfung keinen Verweis
+auf die Quelle gespeichert. Ihre offenen Vorschläge laufen beim Update ab.
+Für neue Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
+Erinnerungen bleiben beim Update erhalten.
 
 Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
 kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem

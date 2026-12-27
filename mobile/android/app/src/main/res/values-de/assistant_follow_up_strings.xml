@@ -35,4 +35,7 @@
     <string name="assistant_follow_up_ram_only">Diese Nachrichten bleiben nur erhalten, solange dieses Gespräch geöffnet ist.</string>
     <string name="assistant_follow_up_photo_wait">Ein Foto kann erst gesendet werden, wenn die laufende Antwort fertig ist.</string>
     <string name="assistant_follow_up_full">%1$d Nachrichten warten. Weitere kannst du hinzufügen, wenn eine gesendet oder entfernt wurde.</string>
+    <string name="assistant_follow_up_queue_changed">Die wartenden Nachrichten konnten nicht aktualisiert werden. Lade die Liste neu und prüfe den gespeicherten Stand.</string>
+    <string name="assistant_follow_up_queue_unconfirmed">Das Handy konnte das Speichern nicht bestätigen. Prüfe die Liste, bevor du erneut sendest.</string>
+    <string name="assistant_follow_up_reload_queue">Wartende Nachrichten neu laden</string>
 </resources>

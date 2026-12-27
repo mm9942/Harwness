@@ -13,7 +13,10 @@ internal class AnonymousRoomModelPreference(private val context: Context, privat
     private val file = AtomicFile(context.noBackupFilesDir.resolve("private-room-model-${profile.key}"))
 
     fun read(): String? = synchronized(anonymousRoomModelLock) {
-        val stream = try { file.openRead() } catch (_: FileNotFoundException) { return@synchronized null }
+        val stream = try { file.openRead() } catch (missing: FileNotFoundException) {
+            if (atomicFileExists(file.baseFile)) throw missing
+            return@synchronized null
+        }
         DataInputStream(stream).use { input ->
             check(input.readInt() == 1)
             val epoch = input.readLong()
@@ -23,14 +26,26 @@ internal class AnonymousRoomModelPreference(private val context: Context, privat
         }
     }
 
-    fun write(id: String?, epoch: Long = LocalUiaVaultReset.epoch(context, profile.key)) = synchronized(anonymousRoomModelLock) {
+    fun write(
+        id: String?,
+        epoch: Long = LocalUiaVaultReset.epoch(context, profile.key),
+        expectedRevision: Long = localUiaModelRevision.value,
+    ) = synchronized(anonymousRoomModelLock) {
         check(epoch == LocalUiaVaultReset.epoch(context, profile.key))
-        if (id == null) {
-            file.delete()
-            check(!file.baseFile.exists())
-            return@synchronized
+        check(expectedRevision == localUiaModelRevision.value)
+        require(id == null || validAnonymousModelId(id))
+        try {
+            replace(id, epoch)
+        } finally {
+            notifyRoomModelChange()
         }
-        require(validAnonymousModelId(id))
+    }
+
+    private fun replace(id: String?, epoch: Long) {
+        if (id == null) {
+            erase()
+            return
+        }
         val stream = file.startWrite()
         try {
             DataOutputStream(stream).apply {
@@ -44,9 +59,13 @@ internal class AnonymousRoomModelPreference(private val context: Context, privat
             file.failWrite(stream)
             throw error
         }
+        check(read() == id)
     }
 
-    fun erase() = synchronized(anonymousRoomModelLock) { file.delete() }
+    fun erase() = synchronized(anonymousRoomModelLock) {
+        file.delete()
+        check(!atomicFileExists(file.baseFile))
+    }
 }
 
 internal fun validAnonymousModelId(id: String): Boolean =

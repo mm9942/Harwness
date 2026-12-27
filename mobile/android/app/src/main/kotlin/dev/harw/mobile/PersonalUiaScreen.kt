@@ -1119,9 +1119,11 @@ private fun PersonalUiaHistoryEffect(
                     state.conversation.savedDraft.take()?.let { saved ->
                         PersonalUiaRetainedDraft(pending.slot, saved).restore(pending.slot, fresh)
                     }
-                    joinPersonalUiaDrafts(fresh.draft, state.conversation.followUpDraft)?.let { joined ->
-                        fresh.draft = joined
-                        state.conversation.followUpDraft = ""
+                    if (!state.conversation.followUps.adding) {
+                        joinPersonalUiaDrafts(fresh.draft, state.conversation.followUpDraft)?.let { joined ->
+                            fresh.draft = joined
+                            state.conversation.followUpDraft = ""
+                        }
                     }
                 }
                 state.requests.turnChoice(state.conversation.thread).bind(pending.slot)
@@ -1872,7 +1874,8 @@ private fun PersonalUiaWritingArea(
         permitted = permit != null,
         interactive = view?.interactive == true,
         older = state.conversation.older,
-        replying = state.conversation.send != null || state.conversation.historyRead?.afterReply == true,
+        replying = state.conversation.send != null || state.conversation.historyRead?.afterReply == true ||
+            state.conversation.followUps.adding,
     )
     val conversation = state.conversation
     val followUps = conversation.followUps
@@ -1902,19 +1905,29 @@ private fun PersonalUiaWritingArea(
     ) {
         PersonalUiaFollowUps(connection, source, lifecycle, state, writing, permit, outstanding, onProtectHistory, ::reopen)
         if (writing == PersonalUiaWriting.Hidden) return@Column
+        AssistantQueueWarning(followUps)
         if (writing == PersonalUiaWriting.Queue) {
             val send = conversation.send
             PersonalUiaFollowUpComposer(
                 draft = conversation.followUpDraft,
-                onDraft = { conversation.followUpDraft = it },
+                onDraft = { if (!followUps.adding) conversation.followUpDraft = it },
                 label = stringResource(R.string.personal_uia_submit_message),
                 addLabel = stringResource(R.string.assistant_follow_up_add),
                 limitLabel = stringResource(R.string.personal_uia_submit_limit),
-                canAdd = followUps.loaded && !followUps.full,
+                canAdd = followUps.canAdd,
                 onAdd = { text ->
-                    conversation.followUpDraft = ""
                     state.scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        if (!followUps.add(text) && conversation.followUpDraft.isBlank()) conversation.followUpDraft = text
+                        if (followUps.add(text)) {
+                            if (conversation.followUpDraft == text) conversation.followUpDraft = ""
+                        } else if (conversation.send == null && conversation.historyRead == null) {
+                            // History can reopen the regular editor while the local save is in flight.
+                            conversation.history?.permit?.takeUnless { it.used || it.invalidated }?.let { field ->
+                                joinPersonalUiaDrafts(field.draft, conversation.followUpDraft)?.let { joined ->
+                                    field.draft = joined
+                                    conversation.followUpDraft = ""
+                                }
+                            }
+                        }
                     }
                 },
                 stop = send?.stop,
