@@ -366,6 +366,20 @@ internal object LocalBackup {
                 if (!target.has(key) && (field == "projects" || field == "uia_models" || key !in conflicts)) target.add(key, value)
             }
         }
+        // The absence of a profile means memory is enabled. For the same chat,
+        // never replace an existing opt-out (or an unknown future value) with
+        // that default; an incoming opt-out also wins over an explicit default.
+        // Conflicting histories are different chats and retain local settings.
+        saved.getAsJsonObject("profiles")?.let { additions ->
+            val target = merged.getAsJsonObject("profiles") ?: JsonObject().also { merged.add("profiles", it) }
+            for ((id, value) in additions.entrySet()) {
+                if (id in conflicts) continue
+                val old = target.get(id)
+                val wasDefault = old?.isJsonPrimitive == true && old.asJsonPrimitive.isString &&
+                    old.asString == "local_independent"
+                if (old == null || wasDefault) target.add(id, value)
+            }
+        }
         saved.getAsJsonArray("caption_chats")?.let { additions ->
             val target = merged.getAsJsonArray("caption_chats") ?: JsonArray().also { merged.add("caption_chats", it) }
             val known = target.mapTo(mutableSetOf()) { it.asString }

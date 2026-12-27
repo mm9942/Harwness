@@ -269,7 +269,7 @@ internal fun SettingsHub(
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.settings_hub_title), onBack = onBack) {}
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 24.dp)) {
             HubSection(stringResource(R.string.settings_hub_profile_section), first = true) {
                 HubRow(stringResource(R.string.system_setup_title), stringResource(R.string.system_setup_summary), null) {
                     onOpen(SettingsRoute.SystemSetup)
@@ -426,7 +426,7 @@ private fun AssistantRows(state: WorkspaceState, onOpen: (SettingsRoute) -> Unit
     }
     var start by remember { mutableStateOf(readAssistantStartPreference(context)) }
     val side = assistantStartSide(start, state.assistantLandingSource())
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp)) {
         Text(stringResource(R.string.uia_landing_setting_title), style = MaterialTheme.typography.bodyLarge)
         Text(stringResource(R.string.uia_landing_setting_detail), style = MaterialTheme.typography.bodySmall)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -462,13 +462,14 @@ private fun HubSection(title: String, first: Boolean = false, content: @Composab
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DisplaySettings(context: Context) {
+    var hideBar by remember { mutableStateOf(hideGestures(context)) }
     var theme by remember { mutableStateOf(readThemePref(context)) }
     var showReasoning by remember { mutableStateOf(readShowReasoningPref(context)) }
     var screenshotProtection by remember { mutableStateOf(readScreenshotProtection(context)) }
     val homePrefs = remember(context) { SessionHomePreferences(context) }
     var showSystemSessions by remember(homePrefs) { mutableStateOf(homePrefs.showSystemSessions()) }
     FlowRow(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         THEME_CHOICES.forEach { (key, label) ->
@@ -482,8 +483,26 @@ private fun DisplaySettings(context: Context) {
             )
         }
     }
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.settings_hide_gesture), style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(R.string.settings_hide_gesture_note), style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(
+                checked = hideBar,
+                onCheckedChange = {
+                    hideBar = it
+                    context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putBoolean(PrefHideGestures, it).apply()
+                },
+            )
+        }
+    }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -499,7 +518,7 @@ private fun DisplaySettings(context: Context) {
         )
     }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(stringResource(R.string.settings_hub_reasoning), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
@@ -512,7 +531,7 @@ private fun DisplaySettings(context: Context) {
         )
     }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
@@ -543,7 +562,7 @@ private fun LocalImageSettings(context: Context) {
         }
     }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(stringResource(R.string.harw_local_vision_parallel_title), style = MaterialTheme.typography.bodyLarge)
@@ -673,20 +692,20 @@ private fun AdvancedCloudSettings(state: WorkspaceState, connection: HarwConnect
         if (cloudBlock == null) connection.refreshConfig()
     }
     if (cloudBlock != null) {
-        StatusMessage(cloudBlock, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        StatusMessage(cloudBlock, Modifier.padding(horizontal = pageInset, vertical = 4.dp))
         return
     }
 
     val manage = state.manage
     val writable = configWritable(manage.support)
     if (!writable) {
-        StatusMessage(stringResource(R.string.settings_hub_config_permission), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        StatusMessage(stringResource(R.string.settings_hub_config_permission), Modifier.padding(horizontal = pageInset, vertical = 4.dp))
     }
     val configError = manage.configError
     if (configError != null) {
-        StatusMessage(configError, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), error = true)
+        StatusMessage(configError, Modifier.padding(horizontal = pageInset, vertical = 4.dp), error = true)
     } else if (manage.config.isEmpty()) {
-        StatusMessage(stringResource(R.string.settings_hub_config_empty), Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        StatusMessage(stringResource(R.string.settings_hub_config_empty), Modifier.padding(horizontal = pageInset, vertical = 4.dp))
     }
     manage.config.forEach { entry ->
         val applies = stringResource(R.string.settings_hub_config_applies, configApplyText(entry.apply))
@@ -815,7 +834,7 @@ private fun ModelsFolderDialog(context: Context, onDismiss: () -> Unit, onChange
 private fun SectionTitle(text: String) {
     Text(
         text,
-        Modifier.padding(horizontal = 16.dp, vertical = 6.dp).semantics { heading() },
+        Modifier.padding(horizontal = pageInset, vertical = 6.dp).semantics { heading() },
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
     )
@@ -834,7 +853,7 @@ private fun HubRow(
             .fillMaxWidth()
             .clickable(enabled = !locked, onClick = onClick)
             .alpha(if (locked) 0.5f else 1f)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = pageInset, vertical = 10.dp),
     ) {
         Text(title, style = MaterialTheme.typography.bodyLarge)
         Text(

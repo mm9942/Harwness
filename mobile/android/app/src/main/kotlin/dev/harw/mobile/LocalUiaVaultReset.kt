@@ -55,7 +55,14 @@ internal object LocalUiaVaultReset {
                 } != true
             ) return false
             withContext(Dispatchers.IO) {
-                if (LocalUiaDevCapability.current(app) != profile || !raiseEpoch(app, profile.key)) return@withContext false
+                if (LocalUiaDevCapability.current(app) != profile) return@withContext false
+                val retired = synchronized(anonymousRoomModelLock) {
+                    if (!raiseEpoch(app, profile.key)) false else {
+                        AnonymousRoomModelPreference(app, profile).erase()
+                        true
+                    }
+                }
+                if (!retired) return@withContext false
                 AndroidVaultPinStateStore.localProfiles(app).eraseVault(profile) {
                     AndroidVaultPinStateStore.eraseScope(app, it)
                 }

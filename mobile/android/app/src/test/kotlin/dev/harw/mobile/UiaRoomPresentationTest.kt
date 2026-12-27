@@ -8,6 +8,17 @@ import uniffi.harw_mobile_ffi.UiaModelChoice
 class UiaRoomPresentationTest {
     private val roomId = UiaRoomId.parse("uia-local-v1:0123456789abcdef0123456789abcdef")!!
 
+    @Test fun changingAChatOnlyRefreshesChatsWhileAnInheritedModelRefreshesBoth() {
+        val room = localUiaModelRevision.value
+        val chat = localChatModelRevision.value
+        notifyChatModelChange()
+        assertEquals(room, localUiaModelRevision.value)
+        assertEquals(chat + 1, localChatModelRevision.value)
+        notifyRoomModelChange()
+        assertEquals(room + 1, localUiaModelRevision.value)
+        assertEquals(chat + 2, localChatModelRevision.value)
+    }
+
     @Test fun roomIdCannotBeARegularCodingSessionOrForgedPath() {
         assertNull(UiaRoomId.parse("session/0123456789abcdef0123456789abcdef"))
         assertNull(UiaRoomId.parse("uia-local-v1:../0123456789abcdef0123456789abc"))
@@ -170,6 +181,10 @@ class UiaRoomPresentationTest {
     @Test fun anUnapprovedModelNeverFallsBackToTheActiveOne() {
         val outdated = localUiaModelState(choice("api/one", approved = false), activeLocal = "active")
         assertTrue((outdated as LocalUiaModelState.NeedsChoice).outdated)
+        assertEquals("api/one", outdated.pending?.selection)
+        assertNull(choice("api/one", approved = true).pendingRoomApproval())
+        assertNull(choice("api/one", approved = false).copy(destination = "").pendingRoomApproval())
+        assertNull(choice("local-gguf/one", approved = false, onDevice = true).pendingRoomApproval())
         for (none in listOf(null, "")) {
             assertFalse((localUiaModelState(null, none) as LocalUiaModelState.NeedsChoice).outdated)
         }

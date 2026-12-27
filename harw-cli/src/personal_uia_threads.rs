@@ -55,6 +55,15 @@ pub(crate) fn open_rows(
         .collect())
 }
 
+/// Every registered conversation, including archived conversations.
+pub(crate) fn all_ids(dir: &File, key: &AssistantInstanceKey) -> Result<Vec<ThreadId>, HostError> {
+    Ok(storage::read(dir, key)?
+        .rows
+        .into_iter()
+        .map(|row| ThreadId::from_str(row.id.as_str()))
+        .collect())
+}
+
 /// The sessions of all conversations, also of archived ones. The files of a
 /// session may not exist yet.
 pub(crate) fn sessions(

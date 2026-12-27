@@ -7,14 +7,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -59,6 +64,7 @@ import uniffi.harw_mobile_ffi.MobileDeviceMemoryException
 import uniffi.harw_mobile_ffi.MobileDeviceMemorySpace
 import uniffi.harw_mobile_ffi.MobileLocalMemoryProfile
 import uniffi.harw_mobile_ffi.MobileMemoryLearning as Learning
+import uniffi.harw_mobile_ffi.MobilePersonalUiaFunction
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSettingsStatus as Status
 import uniffi.harw_mobile_ffi.MobileRememberCommand as RememberCommand
@@ -102,6 +108,9 @@ internal fun rememberEndOfDay(selectedUtcMillis: Long, zone: ZoneId): String =
 private fun inFuture(end: String): Boolean =
     runCatching { Instant.parse(end).isAfter(Instant.now()) }.getOrDefault(false)
 
+/** One explicit navigation request; its identity prevents replay after replacement. */
+internal class RememberWaitingListRequest(val thread: String?)
+
 /** What one visit knows about keeping memories. Unknown is not refused. */
 internal class PersonalUiaRememberState {
     var offered by mutableStateOf<Boolean?>(null)
@@ -109,6 +118,18 @@ internal class PersonalUiaRememberState {
 
     /** The message a row asked for. The dialog is not part of the row, because a refresh replaces rows. */
     var wanted by mutableStateOf<String?>(null)
+
+    /** One explicit request from Memory or its Cloud rescan receipt to review waiting entries. */
+    var waitingListRequest by mutableStateOf<RememberWaitingListRequest?>(null)
+        private set
+
+    fun requestWaitingList(thread: String?) { waitingListRequest = RememberWaitingListRequest(thread) }
+    // Drop a stale navigation request even when this visit later regains the grant.
+    fun takeWaitingListRequest(request: RememberWaitingListRequest, thread: String?, permitted: Boolean): Boolean {
+        if (waitingListRequest !== request) return false
+        waitingListRequest = null
+        return permitted && request.thread == thread
+    }
 
     /** The newest sent message, if it was a `/remember`. In memory only. */
     private var command by mutableStateOf<String?>(null)
@@ -138,6 +159,7 @@ internal class PersonalUiaRememberState {
     }
 
     fun clear() {
+        waitingListRequest = null
         wanted = null
         command = null
         recheck()
@@ -580,7 +602,9 @@ private fun rememberRememberSession(props: PersonalUiaSlotProps): RememberSessio
     val latest by rememberUpdatedState(props)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val jobs = rememberCoroutineScope()
-    val session = remember(access, entry.slot, entry.reference) { RememberSession(access, entry, jobs) { latest } }
+    val session = remember(access, entry.slot, entry.reference, access.thread) {
+        RememberSession(access, entry, jobs) { latest }
+    }
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
@@ -602,6 +626,14 @@ private fun rememberRememberSession(props: PersonalUiaSlotProps): RememberSessio
 private fun PersonalUiaRemember(props: PersonalUiaSlotProps) {
     val state = props.access.rememberState
     val session = rememberRememberSession(props)
+    val waitingListRequest = state.waitingListRequest
+    LaunchedEffect(session, waitingListRequest, props.access.thread) {
+        if (waitingListRequest != null) {
+            val permitted = props.current() && props.idle() &&
+                MobilePersonalUiaFunction.REMEMBER in props.access.offeredFunctions()
+            if (state.takeWaitingListRequest(waitingListRequest, props.access.thread, permitted)) session.open(null)
+        }
+    }
     val wanted = state.wanted
     LaunchedEffect(session, wanted) {
         if (wanted != null) {
@@ -609,7 +641,7 @@ private fun PersonalUiaRemember(props: PersonalUiaSlotProps) {
             session.open(wanted)
         }
     }
-    // A named conversation offers nothing here. An open dialog stays until it is closed.
+    // Named conversations use the explicit Memory action. An open dialog stays until closed.
     if (session.active == null && (state.offered != true || props.access.thread != null)) return
     OutlinedButton(enabled = props.idle() && session.active == null, onClick = { session.open(null) }) {
         Text(stringResource(R.string.uia_remember_list))
@@ -979,10 +1011,12 @@ internal fun LocalRememberAction(sessionId: String, messageId: String, text: Str
     if (sessionId.isBlank() || messageId.isBlank() || text.isBlank()) return
     val protect = LocalDeviceMemoryProtection.current
     var open by remember(sessionId, messageId) { mutableStateOf(false) }
-    TextButton(onClick = {
+    IconButton(onClick = {
         protect()
         open = true
-    }) { Text(stringResource(R.string.uia_remember_action)) }
+    }) {
+        Icon(Icons.Outlined.BookmarkAdd, stringResource(R.string.uia_remember_action), Modifier.size(20.dp))
+    }
     if (!open) return
     // The list of the chat must not drop the row under an open dialog.
     val container = LocalPinnableContainer.current

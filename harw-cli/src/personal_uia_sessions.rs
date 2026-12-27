@@ -26,12 +26,13 @@ use harw_protocol::{
 };
 use harw_session_host::{
     DurableTranscripts, HostError, ShareMode,
+    membership::VerifiedUserMembership,
     record::{HostedSessionRecord, RecordStore},
     replay::TranscriptSource as _,
     uia_catalog::PersonalUiaCatalog,
 };
 use harw_session_store::{
-    ApprovalStore, RecordKind, TranscriptRecord, TranscriptStore, peek_holder, session_part,
+    ApprovalStore, RecordKind, TranscriptRecord, TranscriptStore, meta, peek_holder, session_part,
 };
 use harw_types::{ContentDigest, ItemId, SessionId, SystemClock, TenantId};
 use jiff::{SignedDuration, Timestamp};
@@ -94,6 +95,28 @@ pub(crate) fn conversations(
     Ok(found)
 }
 
+/// Review-only exclusions also cover every assistant's named and archived
+/// conversations. Ordinary session viewing keeps its original projection.
+pub(crate) fn review_conversations(
+    remote: &File,
+    catalog: &PersonalUiaCatalog,
+) -> Result<Vec<SessionId>, HostError> {
+    let mut found = Vec::new();
+    let roster = load_profile(remote)?;
+    use std::os::fd::AsFd as _;
+    let root = harw_fsutil::open_dir_at(
+        remote.as_fd(),
+        Path::new(crate::personal_uia_provision::STORE),
+    )?;
+    for (key, slot) in roster.entries() {
+        let record = catalog.read(key)?.ok_or_else(unavailable)?;
+        let directory = slot.open_root(&root, key)?;
+        found.extend(crate::personal_uia_threads::sessions(&directory, &record)?);
+        found.push(record.canonical_session);
+    }
+    Ok(found)
+}
+
 /// One page of rows. The next offset exists only after a full page.
 pub(crate) struct Page<T> {
     pub(crate) rows: Vec<T>,
@@ -112,6 +135,13 @@ fn page<T>(rows: Vec<T>, offset: u16) -> Page<T> {
         .then(|| u16::try_from(end).ok())
         .flatten();
     Page { rows, next_offset }
+}
+
+/// Only already authorized ordinary chats can be counted as unavailable.
+#[derive(Default)]
+pub(crate) struct ReviewSessions {
+    pub(crate) ids: Vec<SessionId>,
+    pub(crate) unavailable: u32,
 }
 
 pub(crate) struct History {
@@ -192,6 +222,181 @@ impl Sessions<'_> {
             }
         }
         Ok(found)
+    }
+
+    // Ordinary projects share the default transcript part. The project key
+    // lives in a separate sidecar that can change without advancing the head
+    // or the hosted record. Reading a chat does not grant permission to learn
+    // from it, even when the owner explicitly granted access to that chat.
+    fn review_eligible(
+        &self,
+        store: &TranscriptStore,
+        row: &HostedSessionRecord,
+    ) -> Result<bool, HostError> {
+        let session = &row.session_id;
+        if row.owner_agent.is_some()
+            || store
+                .catalog_session_purpose(session)
+                .map_err(|_| unavailable())?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let Some(saved) = meta::load(self.transcripts, session).map_err(|_| unavailable())? else {
+            return Ok(true);
+        };
+        if saved.version != meta::SESSION_META_VERSION || saved.session_id != *session {
+            return Err(unavailable());
+        }
+        Ok(saved.project_key.as_deref().is_none_or(str::is_empty))
+    }
+
+    /// Bounded sources for a fresh memory review. The caller must separately
+    /// prove both metadata and history rights before entering this method.
+    pub(crate) fn review_sessions(
+        &self,
+        scope: &Scope,
+        owner: &dyn Fn(&HostedSessionRecord) -> bool,
+    ) -> Result<ReviewSessions, HostError> {
+        let store = TranscriptStore::new(self.transcripts);
+        let mut rows = self.covered(scope)?;
+        rows.sort_by(|a, b| a.session_id.as_str().cmp(b.session_id.as_str()));
+        let mut result = ReviewSessions::default();
+        for row in rows {
+            if !owner(&row) {
+                continue;
+            }
+            match self.review_eligible(&store, &row) {
+                Ok(true) => result.ids.push(row.session_id),
+                Ok(false) => {}
+                // Only this chat's sidecar or purpose is unreadable. Errors
+                // checking the grant or enumerating the scope still abort.
+                Err(_) => result.unavailable = result.unavailable.saturating_add(1),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Complete owner text from one bounded snapshot. This is separate from
+    /// display history: long messages are never silently truncated for review.
+    /// A failed or changing file returns no texts for the caller to observe.
+    pub(crate) fn review_texts(
+        &self,
+        session: &SessionId,
+        limit: usize,
+        authorized_owner: &dyn Fn(&HostedSessionRecord) -> bool,
+    ) -> Result<Vec<(u64, String)>, HostError> {
+        let owner = self.find(session)?.ok_or(HostError::NotFound)?;
+        if !authorized_owner(&owner) {
+            return Err(HostError::NotFound);
+        }
+        let store = TranscriptStore::new(self.transcripts);
+        if !self.review_eligible(&store, &owner)? {
+            return Err(HostError::NotFound);
+        }
+        let head = harw_session_store::head(&store, session).map_err(|_| unavailable())?;
+        if head.next_sequence == 0 {
+            return Ok(Vec::new());
+        }
+        if head.len > TRANSCRIPT_BYTES {
+            return Err(unavailable());
+        }
+        let floor = DurableTranscripts::open(self.transcripts)
+            .and_then(|source| source.canonical_floor(session, head.next_sequence))
+            .map_err(|_| unavailable())?;
+        let mut snapshot = store
+            .snapshot_reader(session, TRANSCRIPT_BYTES)
+            .map_err(|_| unavailable())?;
+        let mut rows = Vec::new();
+        let mut next = 0;
+        for record in snapshot.by_ref() {
+            let record = record.map_err(|_| unavailable())?;
+            if record.session_id != *session || record.sequence != next {
+                return Err(unavailable());
+            }
+            next = next.checked_add(1).ok_or_else(unavailable)?;
+            if record.sequence < floor
+                || record.kind != RecordKind::Item
+                || record
+                    .payload
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("user_message")
+            {
+                continue;
+            }
+            let TurnItem::UserMessage(message) =
+                serde_json::from_value(record.payload).map_err(|_| unavailable())?
+            else {
+                continue;
+            };
+            let text = message
+                .content
+                .into_iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            // A steering request is stored as user input, including any
+            // subsequent lines. It is never a statement from the owner.
+            if text.starts_with(harw_session_host::host::session_control::STEER_MARKER) {
+                continue;
+            }
+            if !text.trim().is_empty() && rows.len() < limit {
+                rows.push((record.sequence, text));
+            }
+        }
+        if next != head.next_sequence
+            || !store
+                .snapshot_is_current(session, &snapshot)
+                .map_err(|_| unavailable())?
+        {
+            return Err(busy());
+        }
+        let after = self.find(session)?.ok_or(HostError::Revoked)?;
+        if after != owner || !authorized_owner(&after) || !self.review_eligible(&store, &after)? {
+            return Err(busy());
+        }
+        Ok(rows)
+    }
+
+    /// Review-only creator provenance, independent of the right to read a
+    /// session. A same-tenant principal is not evidence that these are this
+    /// owner's statements. Legacy, imported, forked, rewritten and delegated
+    /// histories fail closed. The caller verifies this exact membership now.
+    /// Ordinary user items have no per-turn author proof; this proves the
+    /// creator binding, never that no other authorized caller appended later.
+    pub(crate) fn review_owner(row: &HostedSessionRecord, member: &VerifiedUserMembership) -> bool {
+        use harw_types::{ApprovalActor, AuthStrength, IngressSurface, PrincipalKind, TrustZone};
+        let principal = format!("device:{}", member.device.as_str());
+        if row.tenant.as_ref() != Some(&member.tenant)
+            || row.owner_principal != principal
+            || !row.fresh_human_origin
+            || row.owner_agent.is_some()
+            || !row.tool_agents.is_empty()
+            || row.manual_cloud_work_receipt.is_some()
+            || !row.exact_rewrites.is_empty()
+            || member.issued_revision == 0
+            || member.key_fingerprint == [0; 32]
+        {
+            return false;
+        }
+        let Some(request) = &row.creator_execution else {
+            return false;
+        };
+        let Some(binding) = &request.binding else {
+            return false;
+        };
+        request.approval_actor == (ApprovalActor::Operator { id: principal })
+            && binding.kind == PrincipalKind::Human
+            && binding.surface == IngressSurface::Gateway
+            && binding.device.as_ref() == Some(&member.device)
+            && binding.authenticated_node.as_ref() == Some(&member.node)
+            && binding.authenticated_key_fingerprint == Some(member.key_fingerprint)
+            && binding.zone == TrustZone::Remote
+            && binding.strength == AuthStrength::MutualTls
     }
 
     /// The stored state, or `Unknown` if it cannot be the current one.
@@ -848,6 +1053,267 @@ mod tests {
             host.append("s1", sequence, kind, payload)?;
         }
         Ok(visible)
+    }
+
+    fn review_identity() -> TestResult<VerifiedUserMembership> {
+        Ok(VerifiedUserMembership {
+            user_id: "owner".into(),
+            tenant: TenantId::try_from_str("acme")?,
+            device: harw_types::DeviceId::try_from_str("phone")?,
+            node: harw_types::NodeId::try_from_str("phone-node")?,
+            key_fingerprint: [7; 32],
+            issued_revision: 1,
+        })
+    }
+
+    fn bind_review_creator(row: &mut HostedSessionRecord, member: &VerifiedUserMembership) {
+        use harw_types::{
+            ApprovalActor, AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TrustZone,
+        };
+        let principal = format!("device:{}", member.device.as_str());
+        row.owner_principal = principal.clone();
+        row.creator_execution = Some(harw_session_host::record::CreatorExecutionRequest {
+            maximum_tier: PermissionTier::Owner,
+            approval_actor: ApprovalActor::Operator { id: principal },
+            binding: Some(harw_session_host::record::CreatorExecutionBinding {
+                kind: PrincipalKind::Human,
+                surface: IngressSurface::Gateway,
+                device: Some(member.device.clone()),
+                authenticated_node: Some(member.node.clone()),
+                authenticated_key_fingerprint: Some(member.key_fingerprint),
+                zone: TrustZone::Remote,
+                strength: AuthStrength::MutualTls,
+            }),
+        });
+    }
+
+    #[test]
+    fn memory_review_requires_exact_verified_creator_provenance() -> TestResult {
+        let host = Host::new()?;
+        let member = review_identity()?;
+        host.save("owned", HostedState::Closed, |row| {
+            bind_review_creator(row, &member)
+        })?;
+        let original = host.records().load(&id("owned")?)?.ok_or("record")?;
+        assert!(Sessions::review_owner(&original, &member));
+        let changes: Vec<Box<dyn Fn(&mut HostedSessionRecord)>> = vec![
+            Box::new(|r| r.owner_principal = "device:another-user".into()),
+            Box::new(|r| r.fresh_human_origin = false),
+            Box::new(|r| r.creator_execution = None),
+            Box::new(|r| r.creator_execution.as_mut().unwrap().binding = None),
+            Box::new(|r| {
+                r.creator_execution
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .as_mut()
+                    .unwrap()
+                    .authenticated_key_fingerprint = Some([8; 32])
+            }),
+            Box::new(|r| {
+                r.creator_execution
+                    .as_mut()
+                    .unwrap()
+                    .binding
+                    .as_mut()
+                    .unwrap()
+                    .authenticated_node =
+                    Some(harw_types::NodeId::try_from_str("another-node").unwrap())
+            }),
+            Box::new(|r| r.owner_agent = Some("agent".into())),
+            Box::new(|r| r.tool_agents.push("shared-agent".into())),
+            Box::new(|r| r.manual_cloud_work_receipt = Some("manual".into())),
+        ];
+        for change in changes {
+            let mut row = original.clone();
+            change(&mut row);
+            assert!(!Sessions::review_owner(&row, &member));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_read_rights_do_not_make_foreign_statements_owner_memory() -> TestResult {
+        let host = Host::new()?;
+        let member = review_identity()?;
+        host.save("owned", HostedState::Closed, |row| {
+            bind_review_creator(row, &member)
+        })?;
+        host.save("foreign", HostedState::Closed, |row| {
+            row.owner_principal = "device:foreign".into()
+        })?;
+        host.append(
+            "owned",
+            0,
+            RecordKind::Item,
+            text("user_message", "My preference"),
+        )?;
+        host.append(
+            "foreign",
+            0,
+            RecordKind::Item,
+            text("user_message", "Another person's preference"),
+        )?;
+        let owner = |row: &HostedSessionRecord| Sessions::review_owner(row, &member);
+        assert_eq!(
+            host.sessions().review_sessions(&ALL, &owner)?.ids,
+            vec![id("owned")?]
+        );
+        assert_eq!(
+            host.sessions()
+                .review_texts(&id("owned")?, usize::MAX, &owner)?
+                .len(),
+            1
+        );
+        assert!(
+            host.sessions()
+                .review_texts(&id("foreign")?, usize::MAX, &owner)
+                .is_err()
+        );
+        // Ordinary viewing keeps its existing tenant-scoped behavior.
+        assert!(host.sessions().find(&id("foreign")?)?.is_some());
+        assert_eq!(
+            host.sessions()
+                .history(&id("foreign")?, None, at(9000)?)?
+                .rows
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_reads_only_complete_owner_texts() -> TestResult {
+        let host = Host::new()?;
+        host.save("s1", HostedState::Closed, |_| {})?;
+        conversation(&host)?;
+        let rows = host.sessions().review_texts(&id("s1")?, 2, &|_| true)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, text)| text == "question"));
+        let long = "a".repeat(ASSISTANT_SESSION_TEXT_BYTES + 1);
+        host.save("long", HostedState::Closed, |_| {})?;
+        host.append("long", 0, RecordKind::Item, text("user_message", &long))?;
+        assert_eq!(
+            host.sessions().review_texts(&id("long")?, 2, &|_| true)?[0].1,
+            long
+        );
+        host.append(
+            "long",
+            1,
+            RecordKind::Item,
+            text("user_message", "[harw-assistant] Follow up.\nI prefer tea."),
+        )?;
+        assert_eq!(
+            host.sessions()
+                .review_texts(&id("long")?, 2, &|_| true)?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_respects_scope_and_excludes_agent_sessions() -> TestResult {
+        let host = Host::new()?;
+        host.save("owner", HostedState::Closed, |_| {})?;
+        host.save("agent", HostedState::Closed, |row| {
+            row.owner_agent = Some("internal".into())
+        })?;
+        let selected = Scope::Selected {
+            sessions: vec![id("owner")?],
+        };
+        assert_eq!(
+            host.sessions().review_sessions(&selected, &|_| true)?.ids,
+            vec![id("owner")?]
+        );
+        assert_eq!(
+            host.sessions()
+                .review_sessions(&Scope::All {}, &|_| true)?
+                .ids,
+            vec![id("owner")?]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_skips_ordinary_projects_even_when_selected() -> TestResult {
+        let host = Host::new()?;
+        for chat in ["general", "project"] {
+            host.save(chat, HostedState::Closed, |_| {})?;
+            host.append(
+                chat,
+                0,
+                RecordKind::Item,
+                text("user_message", "I prefer tea."),
+            )?;
+        }
+        let project = id("project")?;
+        let sessions = host.sessions();
+        let both = selected(&["general", "project"])?;
+        assert_eq!(sessions.review_sessions(&both, &|_| true)?.ids.len(), 2);
+        meta::set_project(&host.transcripts, &project, None, None, Some("ordinary"))?;
+        assert!(session_part(&host.transcripts, &project)?.is_none());
+        assert!(sessions.find(&project)?.is_some());
+        for scope in [&ALL, &both] {
+            let review = sessions.review_sessions(scope, &|_| true)?;
+            assert_eq!(review.ids, [id("general")?]);
+            assert_eq!(review.unavailable, 0);
+        }
+        assert!(matches!(
+            sessions.review_texts(&project, 1, &|_| true),
+            Err(HostError::NotFound)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_rechecks_project_membership_after_reading() -> TestResult {
+        let host = Host::new()?;
+        host.save("chat", HostedState::Closed, |_| {})?;
+        host.append(
+            "chat",
+            0,
+            RecordKind::Item,
+            text("user_message", "I prefer tea."),
+        )?;
+        let chat = id("chat")?;
+        let first = std::cell::Cell::new(true);
+        let outcome = host.sessions().review_texts(&chat, 1, &|_| {
+            // Move the chat on the final owner check, without changing its transcript.
+            first.replace(false)
+                || meta::set_project(&host.transcripts, &chat, None, None, Some("moved")).is_ok()
+        });
+        assert_eq!(
+            meta::load(&host.transcripts, &chat)?
+                .and_then(|m| m.project_key)
+                .as_deref(),
+            Some("moved")
+        );
+        assert!(matches!(outcome, Err(HostError::Busy(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_review_never_treats_invalid_metadata_as_an_unassigned_chat() -> TestResult {
+        let host = Host::new()?;
+        host.save("chat", HostedState::Idle, |_| {})?;
+        let chat = id("chat")?;
+        let mut saved = meta::set_project(&host.transcripts, &chat, None, None, None)?;
+        saved.version += 1;
+        meta::save(&host.transcripts, &saved)?;
+        let sessions = host.sessions();
+        let unsupported = sessions.review_sessions(&ALL, &|_| true)?;
+        assert!(unsupported.ids.is_empty());
+        assert_eq!(unsupported.unavailable, 1);
+        let hidden = sessions.review_sessions(&ALL, &|_| false)?;
+        assert_eq!(hidden.unavailable, 0);
+        host.save("intact", HostedState::Closed, |_| {})?;
+        std::fs::write(meta::meta_path(&host.transcripts, &chat), b"{")?;
+        let damaged = sessions.review_sessions(&ALL, &|_| true)?;
+        assert_eq!(damaged.ids, [id("intact")?]);
+        assert_eq!(damaged.unavailable, 1);
+        assert!(sessions.review_texts(&chat, 1, &|_| true).is_err());
+        Ok(())
     }
 
     #[test]

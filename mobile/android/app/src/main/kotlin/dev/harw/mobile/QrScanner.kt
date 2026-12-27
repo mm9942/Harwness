@@ -160,7 +160,7 @@ internal fun QrScanDialog(onDismiss: () -> Unit, onImport: (ScannedProfile) -> U
                 StepRow(phase)
                 when (val current = scanned) {
                     null -> Column(
-                        Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 17.dp),
+                        Modifier.weight(1f).fillMaxWidth().padding(horizontal = pageInset, vertical = 17.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(stringResource(R.string.fleet_screen_qr_scan_heading), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
@@ -194,7 +194,7 @@ private fun StepRow(phase: ScanPhase) {
     )
     val active = if (phase == ScanPhase.Scan) 0 else 1
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -215,7 +215,7 @@ private fun ConfirmContent(scanned: ScannedProfile, modifier: Modifier, onRescan
     val profile = scanned.profile
     LazyColumn(
         modifier,
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
+        contentPadding = PaddingValues(horizontal = pageInset, vertical = 17.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { Text(stringResource(R.string.fleet_screen_qr_confirm_heading), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
@@ -236,7 +236,7 @@ private fun ConfirmContent(scanned: ScannedProfile, modifier: Modifier, onRescan
         }
         item { StatusMessage(stringResource(R.string.fleet_screen_qr_compare)) }
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HarwActions {
                 OutlinedButton(onClick = onRescan, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.fleet_screen_qr_rescan)) }
                 Button(onClick = onImport, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.fleet_screen_qr_import)) }
             }

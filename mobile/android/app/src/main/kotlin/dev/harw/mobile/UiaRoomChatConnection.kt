@@ -477,6 +477,7 @@ internal class LocalUiaRoomExtras(
     val uia: LocalPersonalUiaChoice,
     val turns: List<UiaCommittedPair>,
     val book: LocalUiaBookPort,
+    val review: LocalMemorySource? = null,
 )
 
 /** The encrypted book of the UIA selected in the current unlock. */

@@ -27,7 +27,8 @@
     <string name="assistant_follow_up_refused">Diese Nachricht wurde nicht gesendet.</string>
     <string name="assistant_follow_up_not_saved">Diese Nachricht konnte auf diesem Handy nicht gespeichert werden und wurde nicht gesendet.</string>
     <string name="assistant_follow_up_invalid">Diese Nachricht ist zu lang oder enthält Zeichen, die nicht gesendet werden können.</string>
-    <string name="assistant_follow_up_restored">Von vorher behalten. Sie wird mit dem Modell und der Auswahl gesendet, die jetzt eingestellt sind.</string>
+    <string name="assistant_follow_up_restored">Wenn du pausierte Nachrichten sendest, gilt für diese Nachricht die dann sichtbare Modell- und Nachrichtenauswahl.</string>
+    <string name="assistant_follow_up_gateway_default">Das Gateway wählt beim Versand sein aktuelles Standardmodell.</string>
     <string name="assistant_follow_up_model">Modell: %1$s</string>
     <string name="assistant_follow_up_recall">Ausgewählte Nachrichten: %1$d</string>
     <string name="assistant_follow_up_choice_invalid">Das Modell oder die Auswahl dieser Nachricht ist nicht mehr verfügbar. Verwende ihren Text mit einer neuen Auswahl.</string>
@@ -35,4 +36,14 @@
     <string name="assistant_follow_up_ram_only">Diese Nachrichten bleiben nur erhalten, solange dieses Gespräch geöffnet ist.</string>
     <string name="assistant_follow_up_photo_wait">Ein Foto kann erst gesendet werden, wenn die laufende Antwort fertig ist.</string>
     <string name="assistant_follow_up_full">%1$d Nachrichten warten. Weitere kannst du hinzufügen, wenn eine gesendet oder entfernt wurde.</string>
+    <string name="assistant_follow_up_queue_changed">Die wartenden Nachrichten konnten nicht aktualisiert werden. Lade die Liste neu und prüfe den gespeicherten Stand.</string>
+    <string name="assistant_follow_up_queue_unconfirmed">Das Handy konnte das Speichern nicht bestätigen. Prüfe die Liste, bevor du erneut sendest.</string>
+    <string name="assistant_follow_up_reload_queue">Wartende Nachrichten neu laden</string>
+    <string name="assistant_follow_up_clear_failed">Der Zugriff ist beendet. Das Handy konnte nicht bestätigen, dass die wartenden Nachrichten dieses Chats gelöscht wurden.</string>
+    <string name="assistant_follow_up_retry_clear">Wartende Nachrichten vom Handy löschen</string>
+    <string name="assistant_follow_up_access_pending">Wartende Nachrichten und gestoppte Texte siehst du wieder, sobald der Server den Zugriff bestätigt.</string>
+    <string name="assistant_follow_up_recover">Diese Nachricht ist vielleicht nur noch hier verfügbar. Kopiere sie, bevor du den Chat verlässt.</string>
+    <string name="assistant_follow_up_copy">Nachricht kopieren</string>
+    <string name="assistant_follow_up_copy_failed">Kopieren fehlgeschlagen. Lass den Chat geöffnet und versuche es erneut.</string>
+    <string name="assistant_follow_up_discard_copy">Kopie verwerfen</string>
 </resources>

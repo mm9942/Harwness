@@ -5,6 +5,7 @@ use super::*;
 use harw_protocol::{
     channel::{
         ASSISTANT_MEMORY_RELEASE_FEATURE, ASSISTANT_MEMORY_RELEASE_MINOR,
+        ASSISTANT_MEMORY_RESCAN_FEATURE, ASSISTANT_MEMORY_RESCAN_MINOR,
         ASSISTANT_MEMORY_SPACES_FEATURE, ASSISTANT_MEMORY_SPACES_MINOR, AssistantReview as Domain,
         MAX_ASSISTANT_REVIEW_MESSAGE_BYTES,
     },
@@ -86,6 +87,7 @@ pub(super) async fn hello(
     // The minor alone carries the offer. Only this domain interprets it.
     let spaces = domain == Domain::Memory && params.wire_minor >= ASSISTANT_MEMORY_SPACES_MINOR;
     let release = spaces && params.wire_minor >= ASSISTANT_MEMORY_RELEASE_MINOR;
+    let rescan = spaces && params.wire_minor >= ASSISTANT_MEMORY_RESCAN_MINOR;
     if domain == Domain::Memory {
         params.wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
     }
@@ -95,12 +97,14 @@ pub(super) async fn hello(
     }
     let memory_spaces = spaces && ack.wire_minor == SESSION_WIRE_MINOR;
     let memory_release = release && memory_spaces;
+    let memory_rescan = rescan && memory_spaces;
     carrier
         .features
         .set(AssistantFeatures {
             review: Some(domain),
             memory_spaces,
             memory_release,
+            memory_rescan,
             ..AssistantFeatures::default()
         })
         .map_err(|_| denied())?;
@@ -114,6 +118,11 @@ pub(super) async fn hello(
         ack.wire_minor = ASSISTANT_MEMORY_RELEASE_MINOR;
         ack.features
             .push(ASSISTANT_MEMORY_RELEASE_FEATURE.to_owned());
+    }
+    if memory_rescan {
+        ack.wire_minor = ASSISTANT_MEMORY_RESCAN_MINOR;
+        ack.features
+            .push(ASSISTANT_MEMORY_RESCAN_FEATURE.to_owned());
     }
     Ok(ack)
 }
@@ -162,6 +171,18 @@ pub(super) async fn execute(
             .features
             .get()
             .is_some_and(|features| features.memory_release)
+    {
+        return invalid(id);
+    }
+    if domain == Domain::Memory
+        && matches!(
+            params.pointer("/action/kind").and_then(Value::as_str),
+            Some("preview_rescan" | "rescan" | "rescan_status")
+        )
+        && !carrier
+            .features
+            .get()
+            .is_some_and(|features| features.memory_rescan)
     {
         return invalid(id);
     }
@@ -449,6 +470,16 @@ mod tests {
                 ASSISTANT_MEMORY_RELEASE_MINOR,
                 vec![base, extra, ASSISTANT_MEMORY_RELEASE_FEATURE],
             ),
+            (
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+                vec![
+                    base,
+                    extra,
+                    ASSISTANT_MEMORY_RELEASE_FEATURE,
+                    ASSISTANT_MEMORY_RESCAN_FEATURE,
+                ],
+            ),
         ] {
             let ack = greet(&open().0, minor, &[base]).await?.ok_or("refused")?;
             assert_eq!(ack.wire_minor, wire);
@@ -491,6 +522,49 @@ mod tests {
                 ));
             }
             assert_eq!(reader.0.load(Ordering::Relaxed), usize::from(admitted));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rescan_reaches_the_reader_only_with_its_own_minor() -> TestResult {
+        let proof = "ab".repeat(32);
+        for action in [
+            json!({"kind": "preview_rescan", "space": "ideas", "expected": 4}),
+            json!({"kind": "rescan", "space": "ideas", "expected": 4, "proof": proof}),
+            json!({"kind": "rescan_status", "proof": proof}),
+        ] {
+            for (minor, admitted) in [
+                (SESSION_WIRE_MINOR, false),
+                (ASSISTANT_MEMORY_SPACES_MINOR, false),
+                (ASSISTANT_MEMORY_RELEASE_MINOR, false),
+                (ASSISTANT_MEMORY_RESCAN_MINOR, true),
+            ] {
+                let (ports, reader) = open();
+                greet(&ports, minor, &[ASSISTANT_MEMORY_FEATURE])
+                    .await?
+                    .ok_or("refused")?;
+                let mut params = shared();
+                params["sharing_revision"] = json!(1);
+                params["action"] = action.clone();
+                let answer = call(
+                    &ports,
+                    ASSISTANT_SUBMIT_CAPS,
+                    METHOD_ASSISTANT_MEMORY,
+                    params,
+                )
+                .await;
+                if !admitted {
+                    assert!(matches!(
+                        answer,
+                        Dispatched::Response(response) if response
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| error.code == error_codes::INVALID_PARAMS)
+                    ));
+                }
+                assert_eq!(reader.0.load(Ordering::Relaxed), usize::from(admitted));
+            }
         }
         Ok(())
     }

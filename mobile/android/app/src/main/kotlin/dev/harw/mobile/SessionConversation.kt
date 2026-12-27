@@ -8,7 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.produceState
@@ -25,7 +24,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -78,7 +76,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -702,21 +699,15 @@ internal fun SessionConversation(
                 )
                 return@Column
             }
-            if (canReloadAnswer) {
-                TextButton(
-                    onClick = ::reloadCurrentAnswer,
-                    modifier = Modifier.align(Alignment.End).padding(horizontal = 10.dp),
-                ) { Text(stringResource(R.string.chat_reply_reload)) }
-            }
             val scope = rememberCoroutineScope()
             if (!state.local) {
                 ServerVisibilityNote(
-                    Modifier.padding(horizontal = 15.dp, vertical = 4.dp),
+                    Modifier.padding(horizontal = pageInset, vertical = 4.dp),
                     state.manage.modelCatalogFor(sessionId)?.liveProvider,
                 )
             }
             HolderBanner(
-                access, holder, Modifier.padding(horizontal = 15.dp, vertical = 4.dp), state.local,
+                access, holder, Modifier.padding(horizontal = pageInset, vertical = 4.dp), state.local,
                 onResume = { scope.launch { connection.resumeSession(sessionId) } },
             )
             if (approvals.isNotEmpty()) {
@@ -729,19 +720,18 @@ internal fun SessionConversation(
                         if (approvals.size == 1) reviewed = approvals.first()
                         else approvalListOpen = true
                     },
-                    modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = pageInset, vertical = 5.dp),
                 )
             }
             // Only the latest failure gets a dismissible notice. A retained partial
             // reply keeps a generic label without exposing older failure details.
-            titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
+            titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = pageInset)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
             // The core writes the image notice for server chats too, and even a stale
             // "running" summary must not bring its raw English text to the screen.
-            val imagesRefused = currentFailure?.text == RejectedImagesNotice || currentFailure?.text == RejectedToolImagesNotice
-            val localNotice = if (imagesRefused || state.local && !replyRunning) {
+            val localNotice = if (state.local && !replyRunning) {
                 localFailureLabel(currentFailure?.text, snapshot?.lastFailure)
-            } else null
+            } else imageFailureLabel(currentFailure?.text, snapshot?.lastFailure)
             val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
                 ?: snapshot?.lastFailure
                 ?: ordinaryDetail?.takeIf { preservingReply && !reloading }
@@ -751,7 +741,7 @@ internal fun SessionConversation(
             }
             if (approvalNotice != null && !dismissed) {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 4.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusMessage(stringResource(approvalNotice.message), Modifier.weight(1f))
@@ -779,7 +769,7 @@ internal fun SessionConversation(
                 }
             }
             ordinaryDetail?.takeUnless { it == failure || reloading || replayPending }?.let {
-                StatusMessage(it, Modifier.padding(horizontal = 15.dp, vertical = 4.dp))
+                StatusMessage(it, Modifier.padding(horizontal = pageInset, vertical = 4.dp))
             }
         if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT && snapshot != null) {
             MissionHeader(
@@ -788,7 +778,7 @@ internal fun SessionConversation(
                 reasoning = snapshot.reasoning,
                 finished = snapshot.finished,
                 availableHeight = availableHeight,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
             )
         }
             val agentName = rememberChatAgentName(sessionId, state.local, agentVersion) ?: "Harw"
@@ -1461,11 +1451,20 @@ internal fun SessionConversation(
             val imagePickers = archiveMenu.quickPickers
             // The settings sheet is a window of its own, so closing it reads the image mode again.
             val windowFocused = LocalWindowInfo.current.isWindowFocused
-            val phoneImageTarget by key(attachmentIdentity) {
-                produceState<ChatImageTarget?>(
-                    null, hasImages, sessionId, agentVersion, imagePickers.model.name, windowFocused,
-                ) {
-                    value = if (state.local && hasImages) readPhoneImageTarget(ctx, sessionId) else null
+            val imageModelRevision = chatModelRevision(state.local && hasImages)
+            val phoneImageTarget by key(
+                attachmentIdentity, imageModelRevision, hasImages, sessionId, agentVersion,
+                imagePickers.model.name, windowFocused,
+            ) {
+                produceState<ChatImageTarget?>(null) {
+                    if (state.local && hasImages) {
+                        withCurrentChatModelLookup(
+                            revision = imageModelRevision,
+                            currentRevision = { localChatModelRevision.value },
+                            current = { true },
+                            lookup = { readPhoneImageTarget(ctx, sessionId) },
+                        ) { target -> value = target }
+                    }
                 }
             }
             val imageTarget = when {
@@ -1474,6 +1473,7 @@ internal fun SessionConversation(
                 else -> serverChatImageTarget(state.manage, sessionId, session?.model)
             }
             var imageWarning by remember(attachmentIdentity) { mutableStateOf<ChatImageTarget?>(null) }
+            var imageWarningRevision by remember(attachmentIdentity) { mutableStateOf<Long?>(null) }
             var checkingImages by remember(attachmentIdentity) { mutableStateOf(false) }
 
             /** Decides on the state at this moment; `true` when the message must not be sent directly. */
@@ -1556,21 +1556,34 @@ internal fun SessionConversation(
                     sendDraft(at)
                 } else if (!state.local) {
                     val target = serverChatImageTarget(connection.state.value.manage, sessionId, session?.model)
-                    if (target.refusesImages) imageWarning = target else sendDraft(at)
+                    if (target.refusesImages) {
+                        imageWarningRevision = null
+                        imageWarning = target
+                    } else sendDraft(at)
                 } else {
                     val currentFiles = window.chatFiles[fileSlot]
+                    val revision = localChatModelRevision.value
                     checkingImages = true
                     scope.launch {
                         try {
-                            val target = readPhoneImageTarget(ctx, sessionId)
-                            if (window.draft(fileSlot) != current || window.chatFiles[fileSlot] != currentFiles ||
-                                !galleryCurrent()
-                            ) return@launch
-                            // Keep the head of the tap: a chat that moved on is still refused as stale.
-                            if (target.refusesImages) {
-                                imageWarning = target
-                            } else {
-                                sendDraft(at)
+                            val handled = withCurrentChatModelLookup(
+                                revision = revision,
+                                currentRevision = { localChatModelRevision.value },
+                                current = {
+                                    window.draft(fileSlot) == current && window.chatFiles[fileSlot] == currentFiles &&
+                                        galleryCurrent()
+                                },
+                                lookup = { readPhoneImageTarget(ctx, sessionId) },
+                            ) { target ->
+                                // Keep the head of the tap: a chat that moved on is still refused as stale.
+                                if (target.refusesImages) {
+                                    imageWarningRevision = revision
+                                    imageWarning = target
+                                } else sendDraft(at)
+                                true
+                            }
+                            if (handled == null && galleryCurrent() && localChatModelRevision.value != revision) {
+                                window.failImage(fileSlot, ctx.getString(R.string.live_chat_changed))
                             }
                         } finally { checkingImages = false }
                     }
@@ -1590,7 +1603,14 @@ internal fun SessionConversation(
                     }) else null,
                     onSendAnyway = if (target.canSendAnyway) ({
                         imageWarning = null
-                        if (head != null && canSendNow && !viewingHistory) sendDraft(head)
+                        if (head != null && canSendNow && !viewingHistory && currentChatVisible()) {
+                            val changed = if (state.local) {
+                                imageWarningRevision != localChatModelRevision.value
+                            } else {
+                                serverChatImageTarget(connection.state.value.manage, sessionId, session?.model) != target
+                            }
+                            if (changed) requestSend() else sendDraft(head)
+                        }
                     }) else null,
                     onCancel = { imageWarning = null },
                 )
@@ -1616,8 +1636,9 @@ internal fun SessionConversation(
             PromptComposer(
                 files = fileComposer,
                 draft = draft,
-                beforeInput = {
-                    if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local)
+                onReload = if (canReloadAnswer) ::reloadCurrentAnswer else null,
+                beforeInput = { toolsOpen ->
+                    if (toolsOpen && showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local)
                     if (viewingHistory && !draft.uncertain) {
                         TextButton(onClick = showCurrentChat) {
                             Text(stringResource(R.string.chat_history_return_current))
@@ -1628,6 +1649,7 @@ internal fun SessionConversation(
                             DeviceMemoryComposerBar(
                                 window.deviceMemory, fileSlot, DeviceMemoryTarget.Session(sessionId),
                                 enabled = composerEnabled && !draft.sending && !draft.uncertain,
+                                showPicker = toolsOpen,
                                 refresh = listOf(generation, turnId, agentVersion, imagePickers.model.name),
                             )
                         }
@@ -1689,7 +1711,7 @@ private fun VerifiedRetainedTimelinePane(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 15.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = pageInset), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.chat_history_retained_readonly), Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium)
             IconButton(onClick = onBackToCurrent) {
@@ -1698,14 +1720,14 @@ private fun VerifiedRetainedTimelinePane(
         }
         if (!timeline.complete) {
             Text(stringResource(R.string.chat_history_partial_readonly),
-                Modifier.padding(horizontal = 15.dp), style = MaterialTheme.typography.bodySmall)
+                Modifier.padding(horizontal = pageInset), style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = onOpenArchive, modifier = Modifier.padding(horizontal = 7.dp)) {
                 Text(stringResource(R.string.chat_history_open_paged_archive))
             }
         }
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 15.dp, vertical = 10.dp),
+            contentPadding = PaddingValues(horizontal = pageInset, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             items(timeline.rows, key = { it.locator.itemId }) { row ->
@@ -1751,9 +1773,7 @@ internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? =
     "The model request timed out." -> R.string.chat_model_timeout
     "The model request failed before a complete reply was available." ->
         if (liveDiagnostic.isNullOrBlank()) R.string.chat_model_failure else null
-    RejectedImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_image_send_rejected else null
-    RejectedToolImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_tool_images_rejected else null
-    else -> null
+    else -> imageFailureLabel(notice, liveDiagnostic)
 }
 
 internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =
@@ -1832,7 +1852,7 @@ private fun ChatErrorNotice(
     }
     if (ledger.isDismissed(key)) return
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 2.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusMessage(message, Modifier.weight(1f), error = true)
@@ -1926,8 +1946,8 @@ private fun ConversationFeed(
     }
     LazyColumn(
         modifier, state = listState, reverseLayout = true,
-        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+        contentPadding = pageListPadding(bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (visibleReply != null) {
             item(key = "live-reply") {
@@ -2076,7 +2096,7 @@ private fun InlineReplyMetadata(text: String) {
 }
 
 @Composable
-private fun MessageBlock(
+internal fun MessageBlock(
     label: String,
     text: String,
     kind: TranscriptKind,
@@ -2093,96 +2113,82 @@ private fun MessageBlock(
 ) {
     val colors = MaterialTheme.colorScheme
     val user = kind == TranscriptKind.USER
-    val (background, foreground) = when (kind) {
-        TranscriptKind.USER -> colors.primaryContainer to colors.onPrimaryContainer
-        TranscriptKind.ASSISTANT -> colors.surfaceContainerLowest to colors.onSurface
-        TranscriptKind.TOOL, TranscriptKind.REASONING, TranscriptKind.NOTICE ->
-            colors.surfaceContainer to colors.onSurfaceVariant
-        TranscriptKind.ERROR -> colors.errorContainer to colors.onErrorContainer
-    }
-    Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
+    val assistant = kind == TranscriptKind.ASSISTANT
+    if (!user && !assistant) {
         Surface(
-            Modifier.fillMaxWidth(if (user) 0.88f else 1f),
-            shape = RoundedCornerShape(15.dp),
-            color = background,
-            contentColor = foreground,
-            border = if (user) null else BorderStroke(1.dp, colors.outlineVariant),
+            Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+            color = if (kind == TranscriptKind.ERROR) colors.errorContainer else colors.surfaceContainer,
+            contentColor = if (kind == TranscriptKind.ERROR) colors.onErrorContainer else colors.onSurfaceVariant,
         ) {
-            Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                if (imageCount > 0) mediaStrip?.invoke()
-                fileStrip?.invoke()
-                if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
-                    if (rendersMarkdown(kind)) {
-                        // MarkdownText (A8) behandelt Code-Blöcke, Listen, Links und Kopieren selbst.
-                        MarkdownText(text = text, modifier = Modifier.fillMaxWidth())
-                    } else {
-                        Text(
-                            text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = if (kind == TranscriptKind.TOOL) FontFamily.Monospace else null,
-                        )
+                SelectionContainer {
+                    Text(
+                        text, style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = if (kind == TranscriptKind.TOOL) FontFamily.Monospace else null,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    var editing by remember(text) { mutableStateOf(false) }
+    var draftText by remember(text) { mutableStateOf(text) }
+    Column(Modifier.fillMaxWidth()) {
+        ChatTurn(user, label) {
+            if (imageCount > 0) mediaStrip?.invoke()
+            fileStrip?.invoke()
+            if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
+                if (rendersMarkdown(kind)) MarkdownText(text = text, modifier = Modifier.fillMaxWidth())
+                else Text(text, style = MaterialTheme.typography.bodyLarge)
+            }
+            if (replyLabel != null) Text(stringResource(replyLabel), style = MaterialTheme.typography.labelMedium)
+            if (oldVersion) Text(stringResource(R.string.live_chat_version_readonly), style = MaterialTheme.typography.labelSmall)
+        }
+        // Keep a pending edit through a temporary loss of rewrite permission.
+        if (editing && onEdit == null) {
+            Text(stringResource(R.string.follow_up_rewrite_wait), style = MaterialTheme.typography.labelSmall)
+        }
+        if (editing && onEdit != null) {
+            ChatInput(
+                draftText, { draftText = it }, stringResource(R.string.live_chat_edit),
+                modifier = Modifier.padding(top = 8.dp), maxLines = 6,
+                leading = { IconButton(onClick = { editing = false; draftText = text }) {
+                    Icon(Icons.Outlined.Close, stringResource(R.string.common_cancel))
+                } },
+            ) {
+                FilledIconButton(
+                    enabled = draftText.isNotBlank(),
+                    onClick = { editing = false; onEdit(draftText.trim()) },
+                ) { Icon(Icons.AutoMirrored.Outlined.Send, stringResource(R.string.personal_uia_submit_send)) }
+            }
+        } else if (footer != null || onFork != null || onRegenerate != null || onEdit != null || nav != null) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.material3.LocalContentColor provides colors.onSurfaceVariant,
+            ) {
+                FlowRow(
+                    Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = if (user) Arrangement.End else Arrangement.Start,
+                ) {
+                    if (nav != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { nav.onPrev?.invoke() }, enabled = nav.onPrev != null) {
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, stringResource(R.string.live_chat_older), Modifier.size(20.dp))
+                        }
+                        Text("${nav.current}/${nav.total}", style = MaterialTheme.typography.labelMedium)
+                        IconButton(onClick = { nav.onNext?.invoke() }, enabled = nav.onNext != null) {
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, stringResource(R.string.live_chat_newer), Modifier.size(20.dp))
+                        }
                     }
-                }
-                if (replyLabel != null) {
-                    Text(stringResource(replyLabel), style = MaterialTheme.typography.labelMedium)
-                }
-                footer?.invoke()
-                if (!user && onFork != null) {
-                    IconButton(onClick = onFork, modifier = Modifier.align(Alignment.End).size(36.dp)) {
-                        Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
+                    footer?.invoke()
+                    if (onFork != null) IconButton(onClick = onFork) {
+                        Icon(Icons.Outlined.CallSplit, stringResource(R.string.live_chat_fork), Modifier.size(20.dp))
                     }
-                }
-                // A reply that starts meanwhile takes the actions away, but never the edited text.
-                var editing by remember(text) { mutableStateOf(false) }
-                var draftText by remember(text) { mutableStateOf(text) }
-                if (user && editing && onEdit == null) {
-                    Text(stringResource(R.string.follow_up_rewrite_wait), style = MaterialTheme.typography.labelSmall)
-                }
-                if (user && (onRegenerate != null || onFork != null || onEdit != null || nav != null)) {
-                    if (editing && onEdit != null) {
-                        androidx.compose.material3.OutlinedTextField(
-                            value = draftText, onValueChange = { draftText = it }, modifier = Modifier.fillMaxWidth(),
-                            label = { Text(stringResource(R.string.live_chat_edit)) },
-                        )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = { editing = false; draftText = text }) { Text(stringResource(R.string.common_cancel)) }
-                            TextButton(
-                                enabled = draftText.isNotBlank(),
-                                onClick = { editing = false; onEdit(draftText.trim()) },
-                            ) { Text(stringResource(R.string.personal_uia_submit_send)) }
-                        }
-                    } else {
-                        if (oldVersion) {
-                            Text(stringResource(R.string.live_chat_version_readonly), style = MaterialTheme.typography.labelSmall)
-                        }
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            if (nav != null) {
-                                IconButton(onClick = { nav.onPrev?.invoke() }, enabled = nav.onPrev != null, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, contentDescription = stringResource(R.string.live_chat_older), modifier = Modifier.size(20.dp))
-                                }
-                                Text("${nav.current}/${nav.total}", style = MaterialTheme.typography.labelSmall)
-                                IconButton(onClick = { nav.onNext?.invoke() }, enabled = nav.onNext != null, modifier = Modifier.size(32.dp)) {
-                                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = stringResource(R.string.live_chat_newer), modifier = Modifier.size(20.dp))
-                                }
-                            }
-                            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                            if (onFork != null) {
-                                IconButton(onClick = onFork, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.CallSplit, contentDescription = stringResource(R.string.live_chat_fork), modifier = Modifier.size(20.dp))
-                                }
-                            }
-                            if (onRegenerate != null) {
-                                IconButton(onClick = onRegenerate, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.live_chat_regenerate), modifier = Modifier.size(20.dp))
-                                }
-                            }
-                            if (onEdit != null) {
-                                IconButton(onClick = { editing = true }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Outlined.Edit, contentDescription = stringResource(R.string.live_chat_edit), modifier = Modifier.size(20.dp))
-                                }
-                            }
-                        }
+                    if (onRegenerate != null) IconButton(onClick = onRegenerate) {
+                        Icon(Icons.Outlined.Refresh, stringResource(R.string.live_chat_regenerate), Modifier.size(20.dp))
+                    }
+                    if (onEdit != null) IconButton(onClick = { editing = true }) {
+                        Icon(Icons.Outlined.Edit, stringResource(R.string.live_chat_edit), Modifier.size(20.dp))
                     }
                 }
             }
@@ -2344,7 +2350,8 @@ internal fun PromptComposer(
     onInterrupt: (() -> Unit)? = null,
     onExportTranscript: (() -> Unit)? = null,
     onManagedSlash: ((String) -> Unit)? = null,
-    beforeInput: (@Composable () -> Unit)? = null,
+    onReload: (() -> Unit)? = null,
+    beforeInput: (@Composable (Boolean) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val slashCommand = parseChatSlashCommand(draft.text)
@@ -2459,59 +2466,78 @@ internal fun PromptComposer(
             confirmButton = { TextButton(onClick = { chooseImageSource = false }) { Text(stringResource(android.R.string.cancel)) } },
         )
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        draft.error?.let { StatusMessage(it, error = true) }
-        if (draft.uncertain) {
-            StatusMessage(stringResource(R.string.live_chat_uncertain), error = true)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                OutlinedButton(onClick = onReview) { Text(stringResource(R.string.live_chat_review_latest)) }
-                TextButton(enabled = !draft.sending, onClick = onDiscard) { Text(stringResource(R.string.live_chat_discard)) }
-            }
-        }
-        if (preparingImages > 0) {
-            Text(stringResource(R.string.live_chat_images_ready, preparedImages, preparingImages), style = MaterialTheme.typography.labelSmall)
-        }
-        if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
-        if (draft.images.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(draft.images) { index, image ->
-                    DraftThumbnail(image, enabled = preparingImages == 0 && enabled && !draft.uncertain) { onDetachImage(index) }
+    val hasTools = files != null || onAttachImage != null || onCommands != null || beforeInput != null || onReload != null
+    var toolsOpen by remember(files?.slot) { mutableStateOf(false) }
+    val hasContent = draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment || files?.files?.isNotEmpty() == true
+    BackHandler(enabled = toolsOpen && !chooseImageSource) { toolsOpen = false }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp)) {
+        // Use the space actually left by system bars, the keyboard and any session warnings.
+        val compact = maxHeight < 300.dp
+        val trayHeight = chatTrayHeight(maxHeight)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Keep launchers, consent and progress in the composition even when the tool tray is closed.
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = trayHeight).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                draft.error?.let { StatusMessage(it, error = true) }
+                if (draft.uncertain) {
+                    StatusMessage(stringResource(R.string.live_chat_uncertain), error = true)
+                    HarwActions {
+                        OutlinedButton(onClick = onReview) { Text(stringResource(R.string.live_chat_review_latest)) }
+                        TextButton(enabled = !draft.sending, onClick = onDiscard) { Text(stringResource(R.string.live_chat_discard)) }
+                    }
+                }
+                if (preparingImages > 0) {
+                    Text(stringResource(R.string.live_chat_images_ready, preparedImages, preparingImages), style = MaterialTheme.typography.labelSmall)
+                }
+                if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
+                if (draft.images.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        itemsIndexed(draft.images) { index, image ->
+                            DraftThumbnail(image, enabled = preparingImages == 0 && enabled && !draft.uncertain) { onDetachImage(index) }
+                        }
+                    }
+                }
+                beforeInput?.invoke(toolsOpen)
+                HarwActions {
+                    if (toolsOpen && onCommands != null) {
+                        IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, stringResource(R.string.live_chat_commands)) }
+                    }
+                    if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain, visible = toolsOpen)
+                    if (toolsOpen && onAttachImage != null) {
+                        IconButton(
+                            enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed,
+                            onClick = {
+                                if (chooseLibrary == null) launchGallery()
+                                else if (galleryOwnerCurrent()) chooseImageSource = true
+                            },
+                        ) { Icon(Icons.Outlined.AddPhotoAlternate, stringResource(R.string.chat_attachment_source_title)) }
+                    }
+                    if (toolsOpen && onReload != null) {
+                        IconButton(onClick = onReload) { Icon(Icons.Outlined.Refresh, stringResource(R.string.chat_reply_reload)) }
+                    }
                 }
             }
-        }
-        beforeInput?.invoke()
-        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (onCommands != null) {
-                IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, stringResource(R.string.live_chat_commands)) }
-            }
-            if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain)
-            if (onAttachImage != null) {
-                IconButton(
-                    enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed,
-                    onClick = {
-                        if (chooseLibrary == null) launchGallery()
-                        else if (galleryOwnerCurrent()) chooseImageSource = true
-                    },
-                ) { Icon(Icons.Outlined.AddPhotoAlternate, stringResource(R.string.chat_attachment_source_title)) }
-            }
-            OutlinedTextField(
+            ChatInput(
                 value = draft.text,
-                onValueChange = onEdit,
-                modifier = Modifier.weight(1f),
-                readOnly = !enabled || draft.uncertain,
-                placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                shape = RoundedCornerShape(17.dp),
-                maxLines = 4,
-            )
-            val actionPalette = MaterialTheme.colorScheme
-            val actionColors = IconButtonDefaults.filledIconButtonColors(
-                containerColor = actionPalette.harwAccentButtonContainer(true),
-                contentColor = actionPalette.harwAccentButtonContent(true),
-                disabledContainerColor = actionPalette.harwAccentButtonContainer(false),
-                disabledContentColor = actionPalette.harwAccentButtonContent(false),
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                onValueChange = { value ->
+                    if (value != draft.text) toolsOpen = false
+                    onEdit(value)
+                },
+                hint = hint, readOnly = !enabled || draft.uncertain,
+                maxLines = if (compact) 2 else 4,
+                leading = if (hasTools) { {
+                    ChatToolsButton(toolsOpen) { toolsOpen = !toolsOpen }
+                } } else null,
+            ) {
+                val actionPalette = MaterialTheme.colorScheme
+                val actionColors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = actionPalette.harwAccentButtonContainer(true),
+                    contentColor = actionPalette.harwAccentButtonContent(true),
+                    disabledContainerColor = actionPalette.harwAccentButtonContainer(false),
+                    disabledContentColor = actionPalette.harwAccentButtonContent(false),
+                )
                 if (showStop) {
                     FilledIconButton(
                         onClick = { onInterrupt?.invoke() },
@@ -2530,9 +2556,10 @@ internal fun PromptComposer(
                         }
                     }
                 }
-                FilledIconButton(
+                if (!showStop || hasContent) FilledIconButton(
                     colors = actionColors,
                     onClick = {
+                        toolsOpen = false
                         routeChatComposerSend(draft.text, onSend) { command ->
                             when (command) {
                                 ChatSlashCommand.Export -> if (onExportTranscript != null) onExportTranscript()
@@ -2546,8 +2573,7 @@ internal fun PromptComposer(
                         }
                     },
                     enabled = preparingImages == 0 && enabled && !draft.uncertain &&
-                        (if (slashCommand != null) !busy else canSend && files?.canSend != false &&
-                            (draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment || files?.files?.isNotEmpty() == true)),
+                        (if (slashCommand != null) !busy else canSend && files?.canSend != false && hasContent),
                 ) {
                     if (busy) {
                         CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
@@ -2896,7 +2922,7 @@ private fun QuestionScreen(
                 HarwHeader(stringResource(R.string.chat_question_title), onBack = onClose) {}
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
+                    contentPadding = PaddingValues(horizontal = pageInset, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     if (expired) item { StatusMessage(stringResource(R.string.chat_question_expired)) }
@@ -2974,9 +3000,8 @@ private fun QuestionScreen(
                         }
                     }
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                HarwActions(
+                    Modifier.padding(horizontal = pageInset, vertical = 8.dp), alignment = Alignment.End,
                 ) {
                     if (canSkip) {
                         TextButton(
@@ -3055,7 +3080,7 @@ private fun ApprovalScreen(
                 val expired = remainingMs != null && remainingMs <= 0L
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
+                    contentPadding = PaddingValues(horizontal = pageInset, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
@@ -3120,10 +3145,8 @@ private fun ApprovalScreen(
                         )
                     }
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+                HarwActions(
+                    Modifier.padding(horizontal = pageInset, vertical = 8.dp), alignment = Alignment.End,
                 ) {
                     TextButton(onClick = onClose) { Text(stringResource(R.string.review_close)) }
                     Button(
@@ -3229,7 +3252,7 @@ internal fun ModelSwitchSheet(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val providers = models.groupBy { it.provider }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (provider == null) stringResource(R.string.live_chat_choose_provider) else stringResource(R.string.live_chat_choose_model),
@@ -3376,21 +3399,34 @@ internal fun rememberLocalModelLabel(
     uiaId: String? = null,
 ): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
-    return produceState(stringResource(R.string.live_chat_model), refresh, sessionId, pendingSelection, newChat, uiaId) {
-        value = withContext(Dispatchers.IO) {
-            try {
-                val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
-                    effectiveLocalModel(it, sessionId, pendingSelection, newChat, uiaId)
-                }
-                val base = localModelLabel(context, provider, model)
-                if (provider == "local-gguf" && localVisionLoaded(model)) {
-                    context.getString(R.string.live_chat_vision_tag, base)
-                } else {
-                    base
-                }
-            } catch (_: Exception) {
-                context.getString(R.string.live_chat_model)
-            }
+    val placeholder = stringResource(R.string.live_chat_model)
+    val revision = chatModelRevision()
+    return key(refresh, sessionId, pendingSelection, newChat, uiaId, revision) {
+        produceState(placeholder) {
+            withCurrentChatModelLookup(
+                revision = revision,
+                currentRevision = { localChatModelRevision.value },
+                current = { true },
+                lookup = {
+                    withContext(Dispatchers.IO) {
+                        try {
+                            val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                                effectiveLocalModel(it, sessionId, pendingSelection, newChat, uiaId)
+                            }
+                            val base = localModelLabel(context, provider, model)
+                            if (provider == "local-gguf" && localVisionLoaded(model)) {
+                                context.getString(R.string.live_chat_vision_tag, base)
+                            } else {
+                                base
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            context.getString(R.string.live_chat_model)
+                        }
+                    }
+                },
+            ) { label -> value = label }
         }
     }
 }
@@ -3467,7 +3503,7 @@ internal fun rememberLocalVisionHint(
     var error by remember { mutableStateOf<String?>(null) }
     val download by ModelDownloads.state.collectAsState()
     // Aktives Modell + Add-on; `null` = nichts anzubieten (kein Gerätemodell, kein Add-on, schon geladen).
-    val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId) {
+    val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId, chatModelRevision()) {
         value = withContext(Dispatchers.IO) {
             try {
                 val (provider, id) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
@@ -3585,8 +3621,9 @@ internal fun LocalModelSheet(
     val localId = "local-gguf"
     class Provider(val id: String, val title: String, val defaultModel: String)
     class Option(val id: String, val title: String)
+    val modelRevision = chatModelRevision()
     val overview by produceState<Triple<List<Provider>, String?, String?>?>(
-        null, reload, sessionId, pendingSelection, newChat, uiaId,
+        null, reload, sessionId, pendingSelection, newChat, uiaId, modelRevision,
     ) {
         value = withContext(Dispatchers.IO) {
             try {
@@ -3614,7 +3651,7 @@ internal fun LocalModelSheet(
         }.getOrNull()
     }
     val projectorDownload by ModelDownloads.state.collectAsState()
-    val options by key(provider, reload) {
+    val options by key(provider, reload, modelRevision) {
         produceState<List<Option>?>(null) {
             val chosen = provider
             value = if (chosen == null) null else withContext(Dispatchers.IO) {
@@ -3639,7 +3676,7 @@ internal fun LocalModelSheet(
             }
         }
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (provider == null || provider == localId) activeLocal?.let { model ->
             ProjectorBlock(
                 model, manager, projectorDownload, busy || !canChange(),
@@ -3669,6 +3706,7 @@ internal fun LocalModelSheet(
                     try {
                         if (sessionId != null) withContext(Dispatchers.IO) {
                             ProviderStore(files, AndroidPlatformKeystore(context)).use { it.setChatModel(sessionId, null) }
+                            notifyChatModelChange()
                         }
                         if (canChange()) {
                             onPick?.invoke(null)
@@ -3750,14 +3788,16 @@ internal fun LocalModelSheet(
                                                         )
                                                     }
                                                     ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
-                                                        if (sessionId != null) store.setChatModel(sessionId, selection)
-                                                        else store.validateChatModel(selection)
+                                                        if (sessionId != null) {
+                                                            store.setChatModel(sessionId, selection)
+                                                            notifyChatModelChange()
+                                                        } else store.validateChatModel(selection)
                                                     }
                                                 } else if (selectedRoute == localId) {
                                                     ModelManager(ModelStore(context.applicationContext)).useLocal(files, option.id)
                                                 } else {
                                                     ProviderStore(files, AndroidPlatformKeystore(context)).use {
-                                                        it.activateRoute(selectedRoute, option.id)
+                                                        it.activateDeviceRoute(selectedRoute, option.id)
                                                     }
                                                 }
                                             }

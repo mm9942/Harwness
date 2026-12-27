@@ -53,7 +53,7 @@ local-host = [
     "dep:harw-extension-api", "dep:harw-media", "dep:harw-model-catalog", "dep:reqwest",
     "dep:crc32fast", "dep:flate2", "reqwest/multipart",
     "dep:harw-memory", "dep:harw-secrets", "dep:secrecy_08",
-    "dep:harw-tool-hosts", "dep:harw-fsutil",
+    "dep:harw-tool-hosts", "dep:harw-fsutil", "dep:harw-session-host", "dep:harw-session-store",
 ]
 # On-device inference: builds llama.cpp (C/C++ via cmake and bindgen/libclang) into the
 # library. Off for host-side checks and tests of `local-host`; the APK build enables it
@@ -93,7 +93,9 @@ harw-protocol = { path = "../../harw-protocol" }
 harw-provider-http = { path = "../../harw-provider-http", optional = true }
 harw-sealed-files = { path = "../../harw-sealed-files" }
 harw-secrets = { path = "../../harw-secrets", optional = true }
+harw-session-host = { path = "../../harw-session-host", optional = true }
 harw-session-remote = { path = "../../harw-session-remote" }
+harw-session-store = { path = "../../harw-session-store", optional = true }
 harw-tailscale = { path = "../../harw-tailscale", optional = true }
 harw-tool-hosts = { path = "../../harw-tool-hosts", optional = true }
 harw-types = { path = "../../harw-types" }

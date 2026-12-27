@@ -1,11 +1,50 @@
 package dev.harw.mobile
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.LocalAssistantSetup
 
 class AssistantSettingsScreenTest {
+    @Test
+    fun anOldRoomConfirmationCannotReplaceANewerModelEvenAfterSwitchingBack() = runBlocking {
+        var stored = "provider/a"
+        val opened = localUiaModelRevision.value
+        fun acceptStaleModel(): Boolean {
+            stored = "provider/stale"
+            return true
+        }
+        assertTrue(writeLocalUiaIfCurrent(opened) {
+            stored = "local-gguf/b"
+            true
+        })
+        assertFalse(writeLocalUiaIfCurrent(opened, ::acceptStaleModel))
+        assertEquals("local-gguf/b", stored)
+        assertTrue(writeLocalUiaIfCurrent(localUiaModelRevision.value) {
+            stored = "provider/a"
+            true
+        })
+        assertFalse(writeLocalUiaIfCurrent(opened, ::acceptStaleModel))
+        assertEquals("provider/a", stored)
+    }
+
+    @Test
+    fun anUnconfirmedAssignmentInvalidatesRoomAndInheritedChatChoices() = runBlocking {
+        val room = localUiaModelRevision.value
+        val chat = localChatModelRevision.value
+        assertFalse(writeLocalUiaIfCurrent(room) { false })
+        assertEquals(room, localUiaModelRevision.value)
+        val failedApproval = IllegalStateException("approval write failed after the model changed")
+        val result = runCatching { writeLocalUiaIfCurrent(room) { throw failedApproval } }
+        assertEquals(failedApproval, result.exceptionOrNull())
+        assertEquals(room + 1, localUiaModelRevision.value)
+        assertEquals(chat + 1, localChatModelRevision.value)
+        assertFalse(writeLocalUiaIfCurrent(room) { error("stale callback ran") })
+    }
+
     private fun state(
         connected: Boolean = true,
         loading: Boolean = false,

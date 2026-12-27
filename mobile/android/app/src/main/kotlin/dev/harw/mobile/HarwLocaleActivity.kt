@@ -12,6 +12,10 @@ import android.os.Build
 import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.Locale
 
 private const val PrefUiLanguage = "app_ui_language"
@@ -83,16 +87,63 @@ internal fun Context.harwDisplayContext(language: HarwUiLanguage = effectiveHarw
     return createConfigurationContext(displayLanguage)
 }
 
+internal const val PrefHideGestures = "hide_gesture_bar"
+
+internal fun hideGestures(context: Context): Boolean =
+    context.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(PrefHideGestures, true)
+
+internal fun hideHarwNavigation(
+    enabled: Boolean, multiWindow: Boolean, bottomGestures: Int, buttonInsets: Int,
+): Boolean = enabled && !multiWindow && bottomGestures > 0 && buttonInsets == 0
+
 /** Shared by the main and additional session windows, including on Android 9–12. */
 internal abstract class HarwLocaleActivity : ComponentActivity() {
     private var attachedLanguage = HarwUiLanguage.English
     private var changingLanguage = false
     private val languageListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == PrefUiLanguage) applyLanguageChange()
+        if (key == null || key == PrefHideGestures) applyGesturePreference()
     }
     private val deviceLanguageListener = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_LOCALE_CHANGED) applyLanguageChange()
+        }
+    }
+
+    private var priorBarBehavior: Int? = null
+
+    init {
+        addOnMultiWindowModeChangedListener { window.decorView.post { applyGesturePreference() } }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyGesturePreference()
+    }
+
+    private fun applyGesturePreference() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || isDestroyed || isFinishing) return
+        val decor = window.decorView
+        val insets = ViewCompat.getRootWindowInsets(decor) ?: return
+        // Use the stable insets so our own hide() cannot change the navigation mode we detect.
+        val buttons = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.tappableElement())
+        val bottomGestures = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.mandatorySystemGestures()).bottom
+        val hide = hideHarwNavigation(
+            hideGestures(this), isInMultiWindowMode, bottomGestures, maxOf(buttons.left, buttons.right, buttons.bottom),
+        )
+        val controls = WindowCompat.getInsetsController(window, decor)
+        val nav = WindowInsetsCompat.Type.navigationBars()
+        if (hide) {
+            if (priorBarBehavior == null && !insets.isVisible(nav)) return
+            if (priorBarBehavior == null) priorBarBehavior = controls.systemBarsBehavior
+            controls.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controls.hide(nav)
+        } else {
+            // Restore only the bar that this activity hid. The terminal owns its own fullscreen mode.
+            val previous = priorBarBehavior ?: return
+            priorBarBehavior = null
+            controls.systemBarsBehavior = previous
+            controls.show(nav)
         }
     }
 

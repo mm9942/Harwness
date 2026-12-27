@@ -68,7 +68,7 @@ internal fun chatFileComposer(
 }
 
 @Composable
-internal fun ChatFilePicker(binding: ChatFileComposer, enabled: Boolean) {
+internal fun ChatFilePicker(binding: ChatFileComposer, enabled: Boolean, visible: Boolean = true) {
     val context = LocalContext.current
     var launchId by rememberSaveable { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -86,6 +86,7 @@ internal fun ChatFilePicker(binding: ChatFileComposer, enabled: Boolean) {
             binding.drafts.add(context, binding.slot, epoch, uris)
         }
     }
+    if (!visible) return
     IconButton(enabled = enabled && launchId == null && binding.supported != null, onClick = {
         if (binding.supported != true || binding.files.size >= MaxChatFiles) {
             val message = if (binding.supported == true) R.string.chat_file_count_limit else R.string.chat_file_unsupported

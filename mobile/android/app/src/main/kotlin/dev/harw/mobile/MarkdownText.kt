@@ -266,7 +266,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, confidential: Bool
         Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (block in blocks) {
                 when (block) {
-                    is MdBlock.Paragraph -> Text(inlineAnnotated(block.text), style = MaterialTheme.typography.bodyMedium)
+                    is MdBlock.Paragraph -> Text(inlineAnnotated(block.text), style = MaterialTheme.typography.bodyLarge)
                     is MdBlock.Heading -> Text(
                         inlineAnnotated(block.text),
                         style = when (block.level) {
@@ -277,8 +277,8 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, confidential: Bool
                         fontWeight = FontWeight.SemiBold,
                     )
                     is MdBlock.ListItem -> Row(Modifier.padding(start = (12 * block.depth).dp)) {
-                        Text(block.marker, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp))
-                        Text(inlineAnnotated(block.text), style = MaterialTheme.typography.bodyMedium)
+                        Text(block.marker, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(end = 8.dp))
+                        Text(inlineAnnotated(block.text), style = MaterialTheme.typography.bodyLarge)
                     }
                     is MdBlock.Quote -> Row(Modifier.fillMaxWidth()) {
                         Box(
@@ -286,10 +286,10 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, confidential: Bool
                                 .padding(end = 8.dp)
                                 .background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp))
                                 .padding(horizontal = 1.dp),
-                        ) { Text(" ", style = MaterialTheme.typography.bodyMedium) }
+                        ) { Text(" ", style = MaterialTheme.typography.bodyLarge) }
                         Text(
                             inlineAnnotated(block.text),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

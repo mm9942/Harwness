@@ -184,7 +184,7 @@ internal fun VpnSettingsScreen(state: WorkspaceState, authorization: VpnAuthoriz
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.vpn_title), onBack = onBack) {}
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = pageInset),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item {

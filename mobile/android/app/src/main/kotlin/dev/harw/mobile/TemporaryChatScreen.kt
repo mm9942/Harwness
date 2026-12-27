@@ -11,24 +11,30 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,7 +50,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -65,6 +70,7 @@ import uniffi.harw_mobile_ffi.MobileDeviceMemorySpace
 import uniffi.harw_mobile_ffi.MobileTemporaryChatDestination
 import uniffi.harw_mobile_ffi.MobileTemporaryChatException
 import uniffi.harw_mobile_ffi.TemporaryChat
+import uniffi.harw_mobile_ffi.TemporaryChatInterface
 import uniffi.harw_mobile_ffi.TemporaryChatObserver
 import uniffi.harw_mobile_ffi.UiaProfile
 import uniffi.harw_mobile_ffi.UiaStore
@@ -117,20 +123,28 @@ internal fun temporaryChatNotSent(error: Exception): Boolean = when (error) {
 }
 
 /** Stops and forgets on the native side, then releases the object. */
-private fun TemporaryChat.retire() {
+private fun TemporaryChatInterface.retire() {
     try {
         end()
     } catch (_: Exception) {
         // Already released.
     }
-    close()
+    (this as? AutoCloseable)?.close()
 }
 
 /**
  * One temporary chat of a window. It lives in memory only and belongs to no session, draft or saved
  * state. All calls on the main thread.
  */
-internal class TemporaryChatVisit(context: Context, private val scope: CoroutineScope) {
+internal class TemporaryChatVisit(
+    context: Context,
+    private val scope: CoroutineScope,
+    // The displayed turn and any restored draft always contain only the user's own words.
+    private val modelInput: (String) -> String = { it },
+    private val openChat: (Context, String?, String?) -> TemporaryChatInterface = { app, model, persona ->
+        TemporaryChat.open(app.filesDir.path, AndroidPlatformKeystore(app), model, persona)
+    },
+) {
     private val app = context.applicationContext
     var shown by mutableStateOf(true)
     var selection by mutableStateOf<String?>(null)
@@ -157,7 +171,7 @@ internal class TemporaryChatVisit(context: Context, private val scope: Coroutine
     var slot by mutableStateOf(newSlot())
         private set
 
-    private var chat: TemporaryChat? = null
+    private var chat: TemporaryChatInterface? = null
     private var opening = 0
     private var answering: Job? = null
     private var turnIds = 0
@@ -194,10 +208,10 @@ internal class TemporaryChatVisit(context: Context, private val scope: Coroutine
         problem = null
         ask = null
         scope.launch {
-            var opened: TemporaryChat? = null
+            var opened: TemporaryChatInterface? = null
             try {
                 val place = withContext(Dispatchers.IO) {
-                    val native = TemporaryChat.open(app.filesDir.path, AndroidPlatformKeystore(app), model, uia)
+                    val native = openChat(app, model, uia)
                     opened = native
                     native.destination()
                 }
@@ -256,7 +270,7 @@ internal class TemporaryChatVisit(context: Context, private val scope: Coroutine
         answering = scope.launch {
             try {
                 val reply = native.send(
-                    text, picks.map { MobileDeviceMemorySelector(it.space, it.id, it.revision) }, confirmed, observer,
+                    modelInput(text), picks.map { MobileDeviceMemorySelector(it.space, it.id, it.revision) }, confirmed, observer,
                 )
                 if (running !== turn) return@launch
                 turn.answer = reply.text
@@ -384,7 +398,7 @@ internal fun TemporaryChatScreen(
                     R.string.temporary_chat_target_api, destination.provider, destination.model, destination.origin,
                 )
             },
-            Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 4.dp),
+            Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -397,7 +411,7 @@ internal fun TemporaryChatScreen(
             bottom = scroll.maxValue
         }
         Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = 15.dp, vertical = 8.dp),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = pageInset, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val closed = visit.closed
@@ -549,24 +563,18 @@ private fun TemporaryChatCard(destination: MobileTemporaryChatDestination) {
 }
 
 @Composable
-private fun TemporaryTurn(turn: TemporaryChatTurn) {
+internal fun TemporaryTurn(turn: TemporaryChatTurn) {
     val colors = MaterialTheme.colorScheme
     val excluded = turn.state == TemporaryTurnState.Stopped || turn.state == TemporaryTurnState.Failed
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (turn.forgotten) StatusMessage(stringResource(R.string.temporary_chat_forgotten))
-        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = colors.surfaceContainerHigh) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Text(
-                    stringResource(R.string.temporary_chat_you),
-                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-                )
-                Text(turn.question, style = MaterialTheme.typography.bodyMedium)
-                TemporaryCopyButton(turn.question)
-            }
+        ChatTurn(user = true, author = stringResource(R.string.temporary_chat_you)) {
+            Text(turn.question, style = MaterialTheme.typography.bodyLarge)
+            TemporaryCopyButton(turn.question)
         }
-        if (turn.answer.isNotEmpty()) {
+        if (turn.answer.isNotEmpty()) ChatTurn(user = false, author = "Harw") {
             if (turn.state == TemporaryTurnState.Done) MarkdownText(turn.answer, Modifier.fillMaxWidth(), confidential = true)
-            else Text(turn.answer, style = MaterialTheme.typography.bodyMedium)
+            else Text(turn.answer, style = MaterialTheme.typography.bodyLarge)
             if (turn.state != TemporaryTurnState.Running) TemporaryCopyButton(turn.answer)
         }
         val note = when {
@@ -597,7 +605,9 @@ private fun TemporaryTurn(turn: TemporaryChatTurn) {
 @Composable
 private fun TemporaryCopyButton(text: String) {
     val context = LocalContext.current
-    TextButton(onClick = { copyTemporaryMessage(context, text) }) { Text(stringResource(R.string.temporary_chat_copy)) }
+    IconButton(onClick = { copyTemporaryMessage(context, text) }) {
+        Icon(Icons.Outlined.ContentCopy, stringResource(R.string.temporary_chat_copy))
+    }
 }
 
 /** The label names neither the chat nor its content. */
@@ -612,41 +622,43 @@ private fun copyTemporaryMessage(context: Context, text: String) {
 private fun TemporaryChatComposer(visit: TemporaryChatVisit, onStartLocalHost: () -> Boolean) {
     val running = visit.running != null
     val destination = visit.destination
+    var tools by remember(visit) { mutableStateOf(false) }
+    BackHandler(enabled = tools && destination != null && visit.closed == null) { tools = false }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        visit.problem?.let { problem ->
-            StatusMessage(stringResource(problem), error = problem != R.string.temporary_chat_host_starting)
-            if (problem == R.string.temporary_chat_error_host) {
-                OutlinedButton(onClick = { if (onStartLocalHost()) visit.hostStarting() }) {
-                    Text(stringResource(R.string.directory_start_local_host))
+        ChatExtras {
+            visit.problem?.let { problem ->
+                StatusMessage(stringResource(problem), error = problem != R.string.temporary_chat_host_starting)
+                if (problem == R.string.temporary_chat_error_host) {
+                    OutlinedButton(onClick = { if (onStartLocalHost()) visit.hostStarting() }) {
+                        Text(stringResource(R.string.directory_start_local_host))
+                    }
+                }
+                if (destination == null && visit.closed == null) {
+                    OutlinedButton(onClick = visit::prepare) { Text(stringResource(R.string.temporary_chat_retry)) }
                 }
             }
-            if (destination == null && visit.closed == null) {
-                OutlinedButton(onClick = visit::prepare) { Text(stringResource(R.string.temporary_chat_retry)) }
+            if (destination != null && visit.closed == null) {
+                DeviceMemoryComposerBar(
+                    visit.memory, visit.slot, DeviceMemoryTarget.NewChat(destination.selection, null), enabled = !running, showPicker = tools,
+                )
             }
         }
         if (visit.closed != null) return@Column
-        if (destination != null) {
-            DeviceMemoryComposerBar(
-                visit.memory, visit.slot, DeviceMemoryTarget.NewChat(destination.selection, null), enabled = !running,
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = visit.draft,
-                onValueChange = { visit.draft = it },
-                label = { Text(stringResource(R.string.temporary_chat_hint)) },
-                maxLines = 6,
-                modifier = Modifier.weight(1f),
-            )
-            if (running) {
-                OutlinedButton(onClick = visit::stop) { Text(stringResource(R.string.temporary_chat_stop)) }
-            } else {
-                Button(enabled = visit.canSend, onClick = visit::requestSend) {
-                    Text(stringResource(R.string.temporary_chat_send))
-                }
+        ChatInput(
+            value = visit.draft, onValueChange = { visit.draft = it; tools = false },
+            hint = stringResource(R.string.temporary_chat_hint),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+            leading = if (destination != null) { {
+                ChatToolsButton(tools) { tools = !tools }
+            } } else null,
+        ) {
+            if (running) FilledIconButton(onClick = visit::stop) {
+                Icon(Icons.Outlined.Stop, stringResource(R.string.temporary_chat_stop))
+            } else FilledIconButton(enabled = visit.canSend, onClick = visit::requestSend) {
+                Icon(Icons.AutoMirrored.Outlined.Send, stringResource(R.string.temporary_chat_send))
             }
         }
     }

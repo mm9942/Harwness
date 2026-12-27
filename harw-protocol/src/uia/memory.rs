@@ -26,6 +26,9 @@
 //! right for every single destination. It hands one exact revision of a fact
 //! to one turn of a conversation that runs on the device. A text from `Get` is
 //! for display only and never for a model.
+//!
+//! Explicit rescans need their own extension. The owner previews the selected
+//! destination and confirms its proof before the host may stage candidates.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -119,8 +122,10 @@ impl AssistantMemoryAccess {
             // Removing records earlier also needs `forget`. Only the host
             // knows the current limit and checks that.
             Settings { .. } => self.select,
-            // A list shows waiting texts, so it needs the same right.
-            Candidates { .. } => self.save,
+            // Waiting candidates and explicit rescans are governed by save access.
+            Candidates { .. } | PreviewRescan { .. } | Rescan { .. } | RescanStatus { .. } => {
+                self.save
+            }
             // The host also checks who may grant, and every single right.
             Release { action } => match action {
                 AssistantMemoryReleaseAction::List { .. } => true,
@@ -193,22 +198,44 @@ pub enum AssistantMemoryAction {
     Release {
         action: AssistantMemoryReleaseAction,
     },
+    /// Review the selected write space and model before authorizing a scan.
+    PreviewRescan {
+        space: String,
+        /// Exact revision of the current selection.
+        expected: u64,
+    },
+    /// Stage waiting candidates using the exact reviewed destination.
+    Rescan {
+        space: String,
+        expected: u64,
+        proof: ContentDigest,
+    },
+    /// Get the status or receipt of one previously confirmed scan.
+    RescanStatus {
+        proof: ContentDigest,
+    },
 }
 
 impl AssistantMemoryAction {
     #[must_use]
     pub fn writes(&self) -> bool {
         match self {
-            Self::Save { .. } | Self::Forget { .. } | Self::Select { .. } | Self::Revoke { .. } => {
-                true
-            }
+            Self::Save { .. }
+            | Self::Forget { .. }
+            | Self::Select { .. }
+            | Self::Revoke { .. }
+            | Self::Rescan { .. } => true,
             Self::Shared { action } => action.writes(),
             Self::Profile { action } => action.writes(),
             Self::Rights { action } => action.writes(),
             Self::Settings { action } => action.writes(),
             Self::Candidates { action } => action.writes(),
             Self::Release { action } => action.writes(),
-            Self::Overview | Self::Search { .. } | Self::Get { .. } => false,
+            Self::Overview
+            | Self::Search { .. }
+            | Self::Get { .. }
+            | Self::PreviewRescan { .. }
+            | Self::RescanStatus { .. } => false,
         }
     }
 
@@ -223,6 +250,9 @@ impl AssistantMemoryAction {
                 | Self::Settings { .. }
                 | Self::Candidates { .. }
                 | Self::Release { .. }
+                | Self::PreviewRescan { .. }
+                | Self::Rescan { .. }
+                | Self::RescanStatus { .. }
         )
     }
 
@@ -230,6 +260,15 @@ impl AssistantMemoryAction {
     #[must_use]
     pub fn requires_release(&self) -> bool {
         matches!(self, Self::Release { .. })
+    }
+
+    /// Only for a peer that acknowledged `assistant.memory.rescan.v1` too.
+    #[must_use]
+    pub fn requires_rescan(&self) -> bool {
+        matches!(
+            self,
+            Self::PreviewRescan { .. } | Self::Rescan { .. } | Self::RescanStatus { .. }
+        )
     }
 
     /// Works on the store of several assistants, not on this device's facts.
@@ -1093,6 +1132,13 @@ impl AssistantMemoryAction {
             Settings { action } => action.valid(sharing),
             Candidates { action } => action.valid(sharing),
             Release { action } => action.valid(sharing),
+            PreviewRescan { space, expected } => sharing.is_some() && name(space) && *expected != 0,
+            Rescan {
+                space,
+                expected,
+                proof,
+            } => sharing.is_some() && name(space) && *expected != 0 && digest_set(proof),
+            RescanStatus { proof } => sharing.is_some() && digest_set(proof),
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -1193,6 +1239,29 @@ pub enum AssistantMemoryResult {
     /// Answer to a list, a proposal or one release. Writes answer as above.
     Release {
         result: Box<AssistantMemoryReleaseResult>,
+    },
+    /// The exact private write target and model route for confirmation.
+    RescanPreview {
+        space: String,
+        expected: u64,
+        provider: String,
+        model: String,
+        /// The reviewed origin, or `None` for a provider-managed route.
+        origin: Option<String>,
+        proof: ContentDigest,
+    },
+    /// The confirmed scan is still in progress.
+    RescanPending {
+        proof: ContentDigest,
+    },
+    /// Counts from an explicit scan for waiting candidates.
+    Rescanned {
+        scanned: u32,
+        skipped: u32,
+        added: u32,
+        /// Already saved, waiting or dismissed, counted before the 24-item model limit.
+        existing: u32,
+        limited: bool,
     },
 }
 
@@ -2399,6 +2468,45 @@ impl AssistantMemoryResult {
             (A::Release { action }, R::Changed { revision, .. }) => {
                 action.writes() && *revision != 0
             }
+            (
+                A::PreviewRescan { space, expected },
+                R::RescanPreview {
+                    space: preview_space,
+                    expected: preview_revision,
+                    provider,
+                    model,
+                    origin: address,
+                    proof,
+                },
+            ) => {
+                preview_space == space
+                    && preview_revision == expected
+                    && route_id(provider)
+                    && route_id(model)
+                    && address.as_deref().is_none_or(origin)
+                    && digest_set(proof)
+            }
+            (
+                A::Rescan { proof, .. } | A::RescanStatus { proof },
+                R::RescanPending {
+                    proof: pending_proof,
+                },
+            ) => proof == pending_proof,
+            (
+                A::Rescan { .. } | A::RescanStatus { .. },
+                R::Rescanned {
+                    scanned,
+                    added,
+                    existing,
+                    ..
+                },
+            ) => {
+                // At most 24 selections. Older entries come from a separate
+                // bounded set of receipts, candidates and records.
+                *added <= 24
+                    && *existing <= 4096
+                    && (*scanned != 0 || (*added == 0 && *existing == 0))
+            }
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
             }
@@ -2441,6 +2549,216 @@ mod tests {
             };
             assert!(action.validate(NonZeroU64::new(1)).is_err());
         }
+    }
+
+    #[test]
+    fn rescanning_requires_save_access_and_the_current_sharing_revision() -> TestResult {
+        let proof = ContentDigest::of(b"review");
+        let preview = AssistantMemoryAction::PreviewRescan {
+            space: "ideas".into(),
+            expected: 4,
+        };
+        let rescan = AssistantMemoryAction::Rescan {
+            space: "ideas".into(),
+            expected: 4,
+            proof,
+        };
+        let status = AssistantMemoryAction::RescanStatus { proof };
+        let sharing = Some(NonZeroU64::MIN);
+        let save = AssistantMemoryAccess {
+            save: true,
+            ..AssistantMemoryAccess::default()
+        };
+        let read = AssistantMemoryAccess {
+            view: true,
+            select: true,
+            ..AssistantMemoryAccess::default()
+        };
+        for action in [&preview, &rescan, &status] {
+            assert!(action.requires_spaces_v2() && action.requires_rescan());
+            assert!(!action.requires_release() && !action.manages_shared());
+            assert!(action.validate(sharing).is_ok());
+            assert!(action.validate(None).is_err());
+            assert!(save.admits(action));
+            assert!(!read.admits(action));
+            let encoded = serde_json::to_string(action)?;
+            assert!(&serde_json::from_str::<AssistantMemoryAction>(&encoded)? == action);
+        }
+        assert!(!preview.writes());
+        assert!(rescan.writes());
+        assert!(!status.writes());
+        assert_eq!(
+            serde_json::to_value(&rescan)?,
+            serde_json::json!({"kind":"rescan","space":"ideas","expected":4,"proof":proof})
+        );
+        assert!(
+            serde_json::from_str::<AssistantMemoryAction>(
+                r#"{"kind":"rescan","space":"ideas","expected":4}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<AssistantMemoryAction>(serde_json::json!({
+                "kind":"preview_rescan","space":"ideas","expected":4,"session":"other"
+            }),)
+            .is_err()
+        );
+        for action in [
+            AssistantMemoryAction::PreviewRescan {
+                space: "../ideas".into(),
+                expected: 4,
+            },
+            AssistantMemoryAction::PreviewRescan {
+                space: "ideas".into(),
+                expected: 0,
+            },
+            AssistantMemoryAction::Rescan {
+                space: "ideas".into(),
+                expected: 4,
+                proof: empty_digest(),
+            },
+            AssistantMemoryAction::RescanStatus {
+                proof: empty_digest(),
+            },
+        ] {
+            assert!(action.validate(sharing).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rescan_preview_binds_the_scope_and_shows_only_a_safe_destination() {
+        let action = AssistantMemoryAction::PreviewRescan {
+            space: "ideas".into(),
+            expected: 4,
+        };
+        let now = Timestamp::now();
+        let proof = ContentDigest::of(b"review");
+        let preview =
+            |space: &str, expected, provider: &str, model: &str, origin: Option<&str>, proof| {
+                AssistantMemoryResult::RescanPreview {
+                    space: space.into(),
+                    expected,
+                    provider: provider.into(),
+                    model: model.into(),
+                    origin: origin.map(str::to_owned),
+                    proof,
+                }
+            };
+        let provider_managed = preview("ideas", 4, "provider", "chat-model", None, proof);
+        assert!(provider_managed.validate(&action, now).is_ok());
+        assert!(
+            provider_managed
+                .validate(&AssistantMemoryAction::RescanStatus { proof }, now)
+                .is_err()
+        );
+        assert!(
+            preview(
+                "ideas",
+                4,
+                "provider",
+                "chat/model",
+                Some("https://example.com:443"),
+                proof
+            )
+            .validate(&action, now)
+            .is_ok()
+        );
+        for result in [
+            preview("other", 4, "provider", "chat-model", None, proof),
+            preview("ideas", 5, "provider", "chat-model", None, proof),
+            preview("ideas", 4, " ", "chat-model", None, proof),
+            preview("ideas", 4, "provider", "chat\nmodel", None, proof),
+            preview(
+                "ideas",
+                4,
+                "provider",
+                "chat-model",
+                Some("https://example.com/private"),
+                proof,
+            ),
+            preview(
+                "ideas",
+                4,
+                "provider",
+                "chat-model",
+                Some("https://secret@example.com"),
+                proof,
+            ),
+            preview("ideas", 4, "provider", "chat-model", None, empty_digest()),
+        ] {
+            assert!(result.validate(&action, now).is_err());
+        }
+    }
+
+    #[test]
+    fn rescan_receipts_are_bound_to_the_confirmation_and_candidate_limit() -> TestResult {
+        let proof = ContentDigest::of(b"review");
+        let rescan = AssistantMemoryAction::Rescan {
+            space: "ideas".into(),
+            expected: 4,
+            proof,
+        };
+        let status = AssistantMemoryAction::RescanStatus { proof };
+        let preview = AssistantMemoryAction::PreviewRescan {
+            space: "ideas".into(),
+            expected: 4,
+        };
+        let now = Timestamp::now();
+        let pending = AssistantMemoryResult::RescanPending { proof };
+        let other_pending = AssistantMemoryResult::RescanPending {
+            proof: ContentDigest::of(b"other"),
+        };
+        let result = |scanned, added, existing| AssistantMemoryResult::Rescanned {
+            scanned,
+            skipped: 3,
+            added,
+            existing,
+            limited: true,
+        };
+        for action in [&rescan, &status] {
+            assert!(pending.validate(action, now).is_ok());
+            assert!(other_pending.validate(action, now).is_err());
+            for (scanned, added, existing, valid) in [
+                (0, 0, 0, true),
+                (0, 1, 0, false),
+                (0, 0, 1, false),
+                (1, 12, 12, true),
+                (1, 24, 48, true),
+                (1, 25, 0, false),
+                (1, 0, u32::MAX, false),
+                (1, u32::MAX, 1, false),
+            ] {
+                assert_eq!(
+                    result(scanned, added, existing)
+                        .validate(action, now)
+                        .is_ok(),
+                    valid
+                );
+            }
+        }
+        assert!(pending.validate(&preview, now).is_err());
+        let result = result(1, 12, 12);
+        assert!(result.validate(&preview, now).is_err());
+        assert!(
+            result
+                .validate(&AssistantMemoryAction::Overview, now)
+                .is_err()
+        );
+        let conflict = AssistantMemoryResult::Conflict {
+            current_revision: Some(5),
+        };
+        assert!(conflict.validate(&rescan, now).is_ok());
+        assert!(conflict.validate(&status, now).is_err());
+        assert!(conflict.validate(&preview, now).is_err());
+
+        let encoded = serde_json::to_string(&result)?;
+        assert_eq!(
+            encoded,
+            r#"{"kind":"rescanned","scanned":1,"skipped":3,"added":12,"existing":12,"limited":true}"#
+        );
+        assert!(serde_json::from_str::<AssistantMemoryResult>(&encoded)? == result);
+        Ok(())
     }
 
     #[test]

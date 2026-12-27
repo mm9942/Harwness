@@ -1,12 +1,12 @@
 package dev.harw.mobile
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
@@ -16,13 +16,13 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -213,24 +213,19 @@ internal fun PersonalUiaComposer(
     if (permit.used) return
     // Outside the paused view, so an upload survives the end of the proof.
     val scope = rememberCoroutineScope()
-    if (choice != null) PersonalUiaTurnChips(choice, permit)
+    var tools by remember(permit) { mutableStateOf(false) }
+    val hasTools = setupApproval != null || (permit.choiceSupported && (choice != null || files != null))
     val currentProof by rememberUpdatedState(canSubmitNow)
     var expired by remember(permit) { mutableStateOf(false) }
     // A continuation temporarily borrows the native connection. Keep the draft
     // while the dialog blocks submission, then recheck the original proof.
     val paused by rememberUpdatedState(readingPart)
     if (permit.invalidated || expired || (!paused() && !canSubmitNow())) {
-        if (permit.draft.isNotEmpty()) {
-            OutlinedTextField(
-                value = permit.draft,
-                onValueChange = {},
-                readOnly = true,
-                label = { Text(label) },
-                maxLines = 5,
-                modifier = Modifier.fillMaxWidth(),
-            )
+        ChatExtras {
+            if (choice != null) PersonalUiaTurnChips(choice, permit, expanded = false)
+            if (permit.draft.isNotEmpty()) ChatInput(permit.draft, {}, label, readOnly = true, maxLines = 5) {}
+            if (files != null) PersonalUiaFileArea(files, permit, writable = false)
         }
-        if (files != null) PersonalUiaFileArea(files, permit, writable = false)
         Text(
             pausedLabel,
             style = MaterialTheme.typography.bodyMedium,
@@ -264,19 +259,26 @@ internal fun PersonalUiaComposer(
     val valid = validPersonalUiaMessage(permit.draft)
     val fits = picks?.fits(permit.draft) ?: true
     val sendable = choice?.sendable(permit) ?: true
-    if (picks != null && (picks.rows.isNotEmpty() || picks.refused)) MemoryPickChips(picks)
     val command = picks != null && picks.rows.isNotEmpty() && permit.draft.trimStart().startsWith("/")
     // The names of the entries count toward the same limit.
     val tooLong = valid && !fits && !command && picks?.rows?.all { it.current } == true
-    if (command) {
-        Text(
-            stringResource(R.string.memory_pick_command),
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        )
+    BackHandler(enabled = hasTools && tools) { tools = false }
+    ChatExtras {
+        // Keep every selected input, disclosure, warning and in-progress upload visible with tools closed.
+        if (choice != null) PersonalUiaTurnChips(choice, permit, expanded = tools)
+        if (picks != null && (picks.rows.isNotEmpty() || picks.refused)) MemoryPickChips(picks)
+        if (command) {
+            Text(
+                stringResource(R.string.memory_pick_command),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        if (files != null) PersonalUiaFileArea(files, permit, writable = true, showPicker = tools)
+        if (setupApproval != null && (tools || isSetupQuestion(permit.draft))) {
+            SetupQuestionArea(permit, setupApproval, writable = files?.busy != true)
+        }
     }
-    if (files != null) PersonalUiaFileArea(files, permit, writable = true)
-    if (setupApproval != null) SetupQuestionArea(permit, setupApproval, writable = files?.busy != true)
     val unasked = setupApproval != null && emptySetupQuestion(permit.draft)
     fun dispatch() {
         val text = permit.draft
@@ -297,23 +299,19 @@ internal fun PersonalUiaComposer(
     // A text from elsewhere puts the cursor at its end. The permit stays the only source of the message.
     val field = if (typed.text == permit.draft) typed
     else TextFieldValue(permit.draft, TextRange(permit.draft.length))
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            value = field,
-            onValueChange = {
-                if (!permit.invalidated && it.text.length <= MaxPersonalUiaMessageBytes) {
-                    typed = it
-                    permit.draft = it.text
-                }
-            },
-            readOnly = files?.busy == true,
-            label = { Text(label) },
-            supportingText = { Text(limitLabel) },
-            isError = permit.draft.isNotBlank() && (!valid || tooLong),
-            minLines = 1,
-            maxLines = 4,
-            modifier = Modifier.weight(1f),
-        )
+    val invalid = permit.draft.isNotBlank() && (!valid || tooLong)
+    ChatInput(
+        value = field,
+        onValueChange = {
+            if (!permit.invalidated && it.text.length <= MaxPersonalUiaMessageBytes) {
+                if (it.text != permit.draft) tools = false
+                typed = it
+                permit.draft = it.text
+            }
+        },
+        readOnly = files?.busy == true, hint = label, validationError = limitLabel.takeIf { invalid },
+        leading = if (hasTools) { { ChatToolsButton(tools) { tools = !tools } } } else null,
+    ) {
         FilledIconButton(
             enabled = valid && !unasked && fits && sendable && !paused() && files?.sendable(permit) != false,
             colors = IconButtonDefaults.filledIconButtonColors(
@@ -330,6 +328,10 @@ internal fun PersonalUiaComposer(
             },
         ) { Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = sendLabel) }
     }
+    if (invalid || tools || permit.draft.length >= MaxPersonalUiaMessageBytes / 2) Text(
+        limitLabel, style = MaterialTheme.typography.bodySmall,
+        color = if (invalid) palette.error else palette.onSurfaceVariant,
+    )
 }
 
 /** Turns the draft into a setup question. The owner still writes and sends it like every message. */
@@ -362,7 +364,7 @@ private fun SetupQuestionArea(permit: PersonalUiaComposerPermit, approval: Strin
 /** The choice for the next message and what the host applied to the last one. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PersonalUiaTurnChips(choice: PersonalUiaTurnChoice, permit: PersonalUiaComposerPermit) {
+private fun PersonalUiaTurnChips(choice: PersonalUiaTurnChoice, permit: PersonalUiaComposerPermit, expanded: Boolean) {
     val applied = choice.applied
     if (applied != null) {
         val purposes = applied.purposes.map { stringResource(it.turnLabel()) }.joinToString(", ")
@@ -373,7 +375,7 @@ private fun PersonalUiaTurnChips(choice: PersonalUiaTurnChoice, permit: Personal
         )
     }
     val supported = permit.choiceSupported
-    if (!supported && choice.isDefault) return
+    if (choice.isDefault && (!supported || !expanded)) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         TurnChip(
             title = R.string.uia_turn_purpose,
@@ -405,6 +407,8 @@ private fun <T : Any> TurnChip(title: Int, value: T?, options: List<T?>, name: (
     Box {
         FilterChip(
             selected = value != null,
+            border = null,
+            colors = FilterChipDefaults.filterChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
             onClick = { open = true },
             label = { Text(stringResource(title, stringResource(name(value)))) },
         )
@@ -478,7 +482,7 @@ internal fun PersonalUiaMessageText(role: MobilePersonalUiaMessageRole, text: St
             style = MaterialTheme.typography.labelSmall,
         )
     }
-    Text(recalled?.text ?: text, style = MaterialTheme.typography.bodyMedium)
+    Text(recalled?.text ?: text, style = MaterialTheme.typography.bodyLarge)
 }
 
 /** Two unsent texts as one, or null if they are too long together. */
@@ -504,20 +508,17 @@ internal fun PersonalUiaFollowUpComposer(
 ) {
     val valid = validPersonalUiaMessage(draft)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(
-            value = draft,
-            onValueChange = { if (it.length <= MaxPersonalUiaMessageBytes) onDraft(it) },
-            label = { Text(label) },
-            supportingText = { Text(limitLabel) },
-            isError = draft.isNotBlank() && !valid,
-            minLines = 1,
-            maxLines = 4,
-            modifier = Modifier.fillMaxWidth(),
+        ChatInput(
+            value = draft, onValueChange = { if (it.length <= MaxPersonalUiaMessageBytes) onDraft(it) },
+            hint = label,
+        ) {}
+        Text(
+            limitLabel, style = MaterialTheme.typography.bodySmall,
+            color = if (draft.isNotBlank() && !valid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        HarwActions {
             OutlinedButton(
                 enabled = canAdd && valid,
-                modifier = Modifier.weight(1f, fill = false),
                 onClick = { if (validPersonalUiaMessage(draft)) onAdd(draft) },
             ) { Text(addLabel) }
             // The host answers once whether this message can still be stopped.
