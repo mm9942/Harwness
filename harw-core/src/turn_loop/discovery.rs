@@ -6,11 +6,11 @@ use std::sync::{Arc, Weak};
 use harw_extension_api::ToolProvider;
 use harw_protocol::ToolCallResult;
 use harw_tools::discovery::{
-    TOOL_DISCOVER_NAME, ToolDiscoveryBatch, ToolDiscoveryPage, ToolDiscoveryQuery,
-    ToolDiscoveryQueryPage, ToolDiscoveryResponse,
+    RESIDENT_TOOL_NAMES, TOOL_DISCOVER_NAME, ToolDiscoveryBatch, ToolDiscoveryPage,
+    ToolDiscoveryQuery, ToolDiscoveryQueryPage, ToolDiscoveryResponse,
 };
 use harw_tools::spec::TOOL_DESCRIBE_NAME;
-use harw_tools::{CONTEXT_LOAD_TOOL_NAME, ToolCall, ToolExecutionContext, ToolSpec};
+use harw_tools::{ToolCall, ToolExecutionContext, ToolSpec};
 use harw_types::{ContentDigest, ItemId};
 
 use super::{collect_tool_catalog, tool_enabled};
@@ -21,12 +21,6 @@ const PAGE_SIZE: usize = 32;
 const MAX_QUERY_BYTES: usize = 128;
 const MAX_QUERIES: usize = 6;
 const MAX_REVEALED_TOOLS: usize = 6;
-const RESIDENT: &[&str] = &[
-    TOOL_DISCOVER_NAME,
-    TOOL_DESCRIBE_NAME,
-    CONTEXT_LOAD_TOOL_NAME,
-    "ask_user",
-];
 
 /// A current provider entry. The projected and full specifications share one
 /// validated callable contract.
@@ -53,7 +47,7 @@ impl AdmittedTool {
 
     /// Always part of the model surface, independent of any reveal.
     fn is_resident(&self) -> bool {
-        RESIDENT.contains(&self.full.name())
+        RESIDENT_TOOL_NAMES.contains(&self.full.name())
     }
 
     fn descriptor_digest(&self) -> Option<ContentDigest> {
@@ -568,7 +562,7 @@ mod tests {
 
     fn fixture_session() -> AgentSession {
         let provider = Arc::new(Fixture {
-            specs: RESIDENT
+            specs: RESIDENT_TOOL_NAMES
                 .iter()
                 .chain(&DEFERRED)
                 .map(|name| full_spec(name))
@@ -638,20 +632,26 @@ mod tests {
         let before = visible(&session)?;
         assert_eq!(
             before.iter().map(ToolSpec::name).collect::<BTreeSet<_>>(),
-            RESIDENT.iter().copied().collect::<BTreeSet<_>>()
+            RESIDENT_TOOL_NAMES.iter().copied().collect::<BTreeSet<_>>()
         );
         assert!(before.iter().all(|spec| *spec != full_spec(spec.name())));
         let before = serde_json::to_vec(&before)?;
 
-        let described = discover(&mut session, serde_json::json!({"queries": RESIDENT}))?;
-        assert_eq!(described, full_specs(RESIDENT));
+        let described = discover(
+            &mut session,
+            serde_json::json!({"queries": RESIDENT_TOOL_NAMES}),
+        )?;
+        assert_eq!(described, full_specs(RESIDENT_TOOL_NAMES));
         assert_eq!(serde_json::to_vec(&visible(&session)?)?, before);
 
         discover(&mut session, serde_json::json!({"query": DEFERRED[0]}))?;
         let after = visible(&session)?;
         let revealed = select(after.clone(), &DEFERRED);
         assert_eq!(revealed, full_specs(&DEFERRED[..1]));
-        assert_eq!(serde_json::to_vec(&select(after, RESIDENT))?, before);
+        assert_eq!(
+            serde_json::to_vec(&select(after, RESIDENT_TOOL_NAMES))?,
+            before
+        );
         Ok(())
     }
 
@@ -662,7 +662,10 @@ mod tests {
         let revealed = select(visible(&session)?, &DEFERRED);
         assert_eq!(revealed, full_specs(&DEFERRED));
 
-        discover(&mut session, serde_json::json!({"queries": RESIDENT}))?;
+        discover(
+            &mut session,
+            serde_json::json!({"queries": RESIDENT_TOOL_NAMES}),
+        )?;
         let revealed = select(visible(&session)?, &DEFERRED);
         assert_eq!(revealed, full_specs(&DEFERRED));
         Ok(())
