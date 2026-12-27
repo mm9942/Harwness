@@ -27,6 +27,10 @@ import uniffi.harw_mobile_ffi.MobileJob
 internal fun jobRows(jobs: List<MobileJob>): List<MobileJob> =
     jobs.sortedWith(compareByDescending<MobileJob> { it.updatedMs }.thenBy { it.workId })
 
+/** Unknown and nonterminal states remain visible; clearing is presentation-only. */
+internal fun jobInClearableHistory(state: String): Boolean =
+    state in setOf("succeeded", "failed", "stopped", "cancelled", "timed_out")
+
 /** Nur Jobs, die noch nicht beendet sind (`state_code` des Hosts), lassen sich abbrechen. */
 internal fun jobCancellable(job: MobileJob): Boolean =
     job.state == "queued" || job.state == "running" || job.state == "suspended"
@@ -50,6 +54,11 @@ internal fun JobsScreen(
     var confirming by remember(sessionId) { mutableStateOf<MobileJob?>(null) }
     var pending by remember(sessionId) { mutableStateOf<Set<String>>(emptySet()) }
     var failure by remember(sessionId) { mutableStateOf<String?>(null) }
+    var historyExpanded by remember(state.profile, state.deviceNodeId, state.sessionResetEpoch, sessionId) { mutableStateOf(false) }
+    // Include the observation in the identity so a later job revision is never accidentally hidden.
+    var hiddenHistory by remember(state.profile, state.deviceNodeId, state.sessionResetEpoch, sessionId) {
+        mutableStateOf<Set<Pair<String, ULong>>>(emptySet())
+    }
     confirming?.let { job ->
         AlertDialog(
             onDismissRequest = { confirming = null },
@@ -86,12 +95,34 @@ internal fun JobsScreen(
             StatusMessage(stringResource(R.string.session_work_jobs_empty), Modifier.padding(horizontal = pageInset, vertical = 12.dp))
         } else {
             val rows = remember(snapshot.jobs) { jobRows(snapshot.jobs) }
+            val active = rows.filterNot { jobInClearableHistory(it.state) }
+            val terminal = rows.filter { jobInClearableHistory(it.state) }
+            val hidden = terminal.filter { (it.workId to it.updatedMs) in hiddenHistory }
+            val history = terminal.filterNot { (it.workId to it.updatedMs) in hiddenHistory }
+            val visible = if (historyExpanded) active + history else active
             val now = System.currentTimeMillis()
             LazyColumn(
                 contentPadding = pageListPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(rows, key = { it.workId }) { job ->
+                if (active.isEmpty()) item(key = "active-empty") {
+                    Text(stringResource(R.string.mission_no_active_jobs), style = MaterialTheme.typography.bodySmall)
+                }
+                if (terminal.isNotEmpty()) item(key = "history-controls") {
+                    Column {
+                        TextButton(onClick = { historyExpanded = !historyExpanded }) {
+                            Text((if (historyExpanded) "▾ " else "▸ ") + stringResource(R.string.mission_history_count, history.size))
+                        }
+                        if (historyExpanded && history.isNotEmpty()) TextButton(onClick = {
+                            // Local view only. The host job record and audit trail are never mutated.
+                            hiddenHistory = hiddenHistory + history.map { it.workId to it.updatedMs }
+                        }) { Text(stringResource(R.string.mission_hide_completed)) }
+                        if (hidden.isNotEmpty()) TextButton(onClick = { hiddenHistory = emptySet() }) {
+                            Text(stringResource(R.string.mission_restore_hidden, hidden.size))
+                        }
+                    }
+                }
+                items(visible, key = { it.workId }) { job ->
                     Surface(
                         Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -104,7 +135,13 @@ internal fun JobsScreen(
                                 Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                             Text(
-                                stringResource(R.string.session_work_updated_ago, formatElapsed(job.updatedMs.toLong(), now)),
+                                listOfNotNull(
+                                    job.updatedMs.toLong().takeIf { it > 0 }?.let {
+                                        java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.MEDIUM)
+                                            .format(java.util.Date(it))
+                                    },
+                                    stringResource(R.string.session_work_updated_ago, formatElapsed(job.updatedMs.toLong(), now)),
+                                ).joinToString(" · "),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
