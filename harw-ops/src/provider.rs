@@ -66,6 +66,7 @@
 //! harwness Plan v2 — `/provider` meta-definition + Wave 5 runtime-truthful ops;
 //! Welle 2 (2d) — `/model switch` becomes the sole atomic provider+model switch.
 
+use crate::model_admin::{self, ProviderUses, SharedModelUseSource};
 use harw_macros::operation;
 use harw_operations::operation::{RemoteEffect, RemoteInvocation, RemotePolicy, RemoteVerb};
 use harw_operations::session_control::UiaSelection;
@@ -612,6 +613,23 @@ fn handle_list(ctx: &OpContext) -> Result<OpOutput, OpError> {
     Ok(OpOutput::from(lines.join("\n")))
 }
 
+/// Das Modell `requested` (ID oder Alias) des Anbieters `provider`. Die ID
+/// allein reicht nicht: zwei Anbieter dürfen dieselbe führen.
+fn model_on_provider<'a>(
+    config: &'a harw_config::ResolvedConfig,
+    provider: &str,
+    requested: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    config
+        .find_model(&harw_config::ModelRef::new(provider, requested))
+        .or_else(|| {
+            config
+                .models_of(provider)
+                .into_iter()
+                .find(|model| model.aliases.iter().any(|alias| alias == requested))
+        })
+}
+
 /// Shared core of the atomic, validated provider (and optional model) switch.
 ///
 /// # Description
@@ -725,8 +743,9 @@ pub(crate) fn handle_switch_core(
     let mut lifecycle_warning: Option<String> = None;
     let resolved_model: Option<String> = match &model {
         Some(requested_model) => {
-            let configured =
-                crate::model::configured_model(&config, requested_model).ok_or_else(|| {
+            let configured = model_on_provider(&config, &canonical_target, requested_model)
+                .or_else(|| crate::model::configured_model(&config, requested_model))
+                .ok_or_else(|| {
                     OpError::InvalidArguments(format!("unknown model: {requested_model}"))
                 })?;
             let model_provider = configured_provider(&config, &configured.provider)
@@ -748,10 +767,8 @@ pub(crate) fn handle_switch_core(
         None => {
             let snap = controller.snapshot();
             if let Some(ref active_model) = snap.active_model
-                && let Some(model) = config.models.values().find(|model| {
-                    model.id == *active_model
-                        || model.aliases.iter().any(|alias| alias == active_model)
-                })
+                && model_on_provider(&config, &canonical_target, active_model).is_none()
+                && let Some(model) = crate::model::configured_model(&config, active_model)
             {
                 let model_provider = configured_provider(&config, &model.provider)
                     .map(|(canonical, _)| canonical)
@@ -1868,6 +1885,95 @@ pub struct ProviderPlan {
     pub key_name: Option<String>,
     /// Kanonischer Text. Gleicher Plan ergibt byte-gleichen Text.
     pub canonical_text: String,
+    /// Nur `remove`/`disable`: Verwendungen bei der Planung samt Nachprüfung.
+    guard: Option<UsesGuard>,
+}
+
+/// Verwendungen eines Anbieters zum Zeitpunkt der Planung und der Weg, sie
+/// beim Anwenden neu auszurechnen. Reist mit dem Plan, damit auch ein hinter
+/// Step-up geparkter Plan geprüft wird.
+#[derive(Clone)]
+struct UsesGuard {
+    check: UsesCheck,
+    /// Vollständige Zeilen, auch die im Text gekürzten.
+    lines: Vec<String>,
+}
+
+type UsesCheck = Arc<dyn Fn() -> ProviderUses + Send + Sync>;
+
+impl std::fmt::Debug for UsesGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsesGuard")
+            .field("uses", &self.lines.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Baut die Nachprüfung. Sie hält nur die Dienste, die die Aufzählung braucht,
+/// nicht den ganzen Kontext: sonst hielte ein geparkter Plan seine eigene
+/// Step-up-Ablage fest. Scheitert die Aufzählung, gilt sie als nicht lesbar.
+fn uses_check(ctx: &OpContext, name: &str) -> Option<UsesCheck> {
+    let home = ctx
+        .service::<Arc<harw_home::ResolvedHomeContext>>()?
+        .clone();
+    let source = ctx.service::<SharedModelUseSource>().cloned();
+    let controller = ctx.service::<SharedSessionController>().cloned();
+    let principal = ctx.service::<harw_types::Principal>().cloned();
+    let session_id = ctx.session_id().clone();
+    let turn_id = ctx.turn_id().clone();
+    let sandbox = ctx.sandbox().clone();
+    let name = name.to_owned();
+    Some(Arc::new(move || {
+        let mut services = harw_operations::context::ServiceMap::new();
+        services.insert(Arc::clone(&home));
+        if let Some(source) = &source {
+            services.insert::<SharedModelUseSource>(Arc::clone(source));
+        }
+        if let Some(controller) = &controller {
+            services.insert::<SharedSessionController>(Arc::clone(controller));
+        }
+        if let Some(principal) = &principal {
+            services.insert(principal.clone());
+        }
+        let ctx = OpContext::new(
+            session_id.clone(),
+            turn_id.clone(),
+            sandbox.clone(),
+            services,
+        );
+        model_admin::provider_uses(&ctx, &name).unwrap_or_else(|_| ProviderUses {
+            stored: Vec::new(),
+            implied: Vec::new(),
+            unreadable: vec!["uses".to_owned()],
+        })
+    }))
+}
+
+/// Eine Zeile je Verwendung und nicht lesbarer Quelle, sortiert, damit der
+/// Text für denselben Stand byte-gleich bleibt.
+fn use_lines(uses: &ProviderUses) -> Vec<String> {
+    let clean = |text: &str| text.replace(char::is_control, "?");
+    let mut lines: Vec<String> = uses
+        .stored
+        .iter()
+        .chain(&uses.implied)
+        .map(|usage| {
+            format!(
+                "verwendet: {} ({}){}",
+                clean(usage.usage.name()),
+                clean(&usage.place),
+                if usage.implied { ", abgeleitet" } else { "" }
+            )
+        })
+        .chain(
+            uses.unreadable
+                .iter()
+                .map(|source| format!("nicht lesbar: {}", clean(source))),
+        )
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
 }
 
 /// Ergebnis von [`apply_plan`].
@@ -2193,6 +2299,8 @@ struct PlanEnv<'a> {
     profile_dir: &'a std::path::Path,
     origin: PlanOrigin,
     secrets: Option<&'a dyn StagedSecretPort>,
+    /// Fehlt er, sind die Verwendungen unbekannt.
+    ctx: Option<&'a OpContext>,
 }
 
 fn provider_file(profile_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -2280,6 +2388,26 @@ fn canonical_simple_text(action: &str, name: &str, base_url: &str) -> Result<Str
         format!("provider: {}", text_value(name)?),
         format!("adresse: {}", text_value(base_url)?),
     ])
+}
+
+/// Kanonischer Text fuer `disable`: wie [`canonical_simple_text`], dazu die
+/// Verwendungen. Was nicht in die Obergrenze passt, wird gezaehlt genannt.
+fn canonical_disable_text(name: &str, base_url: &str, uses: &[String]) -> Result<String, OpError> {
+    /// Platz fuer die Schlusszeile.
+    const REST_RESERVE: usize = 64;
+    let mut text = canonical_simple_text("provider.disable", name, base_url)?;
+    if uses.is_empty() {
+        text.push_str("\nverwendungen: keine");
+    }
+    for (shown, line) in uses.iter().enumerate() {
+        if text.len() + line.len() + 1 + REST_RESERVE > MAX_STEPUP_TEXT_BYTES {
+            text.push_str(&format!("\nund {} weitere", uses.len() - shown));
+            break;
+        }
+        text.push('\n');
+        text.push_str(line);
+    }
+    finish_text(&[text])
 }
 
 /// Beschreibt den vorgemerkten Schluessel; verbraucht ihn NICHT (Regel 5).
@@ -2482,6 +2610,7 @@ fn plan_add_known(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<Provider
         toml: Some(toml),
         key_name: info.map(|i| i.key_name),
         canonical_text,
+        guard: None,
     })
 }
 
@@ -2610,6 +2739,7 @@ fn plan_add_custom(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<Provide
         toml: Some(toml),
         key_name: info.map(|i| i.key_name),
         canonical_text,
+        guard: None,
     })
 }
 
@@ -2643,6 +2773,29 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
                 .map(|p| p.base_url)
         })
         .unwrap_or_else(|| "-".to_owned());
+    let guard = match change {
+        ProviderChange::Remove { .. } | ProviderChange::Disable { .. } => {
+            let check = env
+                .ctx
+                .and_then(|ctx| uses_check(ctx, name))
+                .ok_or_else(|| unchecked_uses_error(name))?;
+            let uses = check();
+            if matches!(change, ProviderChange::Remove { .. }) && uses.blocks() {
+                return Err(provider_in_use_error(name, &uses));
+            }
+            Some(UsesGuard {
+                lines: use_lines(&uses),
+                check,
+            })
+        }
+        _ => None,
+    };
+    let canonical_text = match (&guard, change) {
+        (Some(guard), ProviderChange::Disable { .. }) => {
+            canonical_disable_text(name, &base_url, &guard.lines)?
+        }
+        _ => canonical_simple_text(action, name, &base_url)?,
+    };
     Ok(ProviderPlan {
         change: change.clone(),
         origin: env.origin,
@@ -2650,8 +2803,24 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
         action,
         toml: None,
         key_name: None,
-        canonical_text: canonical_simple_text(action, name, &base_url)?,
+        canonical_text,
+        guard,
     })
+}
+
+fn unchecked_uses_error(name: &str) -> OpError {
+    OpError::NotAvailable(format!(
+        "Die Verwendungen von Provider {name} koennen hier nicht geprueft werden; nichts geaendert"
+    ))
+}
+
+/// Nennt jede Verwendung und jede nicht lesbare Quelle. Uebergehen laesst sich
+/// das nicht.
+fn provider_in_use_error(name: &str, uses: &ProviderUses) -> OpError {
+    OpError::InvalidArguments(format!(
+        "Provider {name} wird benutzt oder ist nicht vollstaendig pruefbar; nichts geaendert.\n{}",
+        use_lines(uses).join("\n")
+    ))
 }
 
 /// Prueft synchron (ohne DNS, ohne Schreiben) und baut den Plan samt kanonischem Text.
@@ -2659,9 +2828,24 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
 /// `existing` ergibt sich aus `config.providers` UND den Dateien `providers/*.toml`.
 /// `secrets` ist Pflicht, wenn `key` gesetzt ist.
 ///
+/// `remove` und `disable` brauchen die Verwendungen und damit einen
+/// Aufruf-Kontext; hier werden sie deshalb abgelehnt.
+///
 /// # Errors
-/// [`OpError::InvalidArguments`] bei jedem Verstoss gegen R1-R4, R7.
+/// [`OpError::InvalidArguments`] bei jedem Verstoss gegen R1-R4, R7;
+/// [`OpError::NotAvailable`] bei `remove` und `disable`.
 pub fn plan_change(
+    config: &harw_config::ResolvedConfig,
+    profile_dir: &std::path::Path,
+    change: ProviderChange,
+    origin: PlanOrigin,
+    secrets: Option<&dyn StagedSecretPort>,
+) -> Result<ProviderPlan, OpError> {
+    plan_change_with(None, config, profile_dir, change, origin, secrets)
+}
+
+fn plan_change_with(
+    ctx: Option<&OpContext>,
     config: &harw_config::ResolvedConfig,
     profile_dir: &std::path::Path,
     change: ProviderChange,
@@ -2673,6 +2857,7 @@ pub fn plan_change(
         profile_dir,
         origin,
         secrets,
+        ctx,
     };
     match &change {
         ProviderChange::AddKnown { .. } => plan_add_known(&env, &change),
@@ -2855,8 +3040,12 @@ fn apply_add(
 /// Wendet einen Plan an. `add*`: Datei `providers/<name>.toml` wird NUR neu angelegt (nie
 /// ueberschrieben). `remove`/`enable`/`disable`: Datei muss existieren. Danach `live.update`.
 ///
+/// `remove`/`disable` rechnen die Verwendungen vorher neu: `remove` lehnt bei
+/// jeder ab, `disable`, sobald sie nicht mehr zur Vorschau passen.
+///
 /// # Errors
-/// [`OpError::InvalidArguments`] (Datei existiert/fehlt), [`OpError::Execution`] (I/O,
+/// [`OpError::InvalidArguments`] (Datei existiert/fehlt, Provider benutzt,
+/// Vorschau veraltet), [`OpError::Execution`] (I/O,
 /// Siegeln); bei Schreibfehler nach dem Siegeln wird der Schluessel zurueckgerollt.
 pub fn apply_plan(
     profile_dir: &std::path::Path,
@@ -2870,6 +3059,14 @@ pub fn apply_plan(
             apply_add(profile_dir, plan, secrets, live)
         }
         ProviderChange::Remove { .. } => {
+            let guard = plan
+                .guard
+                .as_ref()
+                .ok_or_else(|| unchecked_uses_error(&plan.name))?;
+            let uses = (guard.check)();
+            if uses.blocks() {
+                return Err(provider_in_use_error(&plan.name, &uses));
+            }
             std::fs::remove_file(provider_file(profile_dir, &plan.name)).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     OpError::InvalidArguments(format!("Provider {} nicht gefunden", plan.name))
@@ -2892,6 +3089,20 @@ pub fn apply_plan(
         }
         ProviderChange::Enable { .. } | ProviderChange::Disable { .. } => {
             let enabled = matches!(plan.change, ProviderChange::Enable { .. });
+            if !enabled {
+                let guard = plan
+                    .guard
+                    .as_ref()
+                    .ok_or_else(|| unchecked_uses_error(&plan.name))?;
+                let lines = use_lines(&(guard.check)());
+                if lines != guard.lines {
+                    return Err(OpError::InvalidArguments(format!(
+                        "Die Verwendungen von Provider {} haben sich seit der Vorschau geaendert; \
+                         nichts geaendert, neu anfragen",
+                        plan.name
+                    )));
+                }
+            }
             set_enabled_in_file(&provider_file(profile_dir, &plan.name), enabled)?;
             if let Some(live) = live {
                 let name = plan.name.clone();
@@ -2980,7 +3191,8 @@ async fn handle_manage(ctx: &OpContext, sub: &str, rest: &[String]) -> Result<Op
     let profile_dir = crate::config_util::bound_home(ctx)?.profile_dir.clone();
     let config = resolved_config(ctx)?;
     if let Some(remote) = remote {
-        let plan = plan_change(
+        let plan = plan_change_with(
+            Some(ctx),
             &config,
             &profile_dir,
             change,
@@ -3006,11 +3218,28 @@ async fn handle_manage(ctx: &OpContext, sub: &str, rest: &[String]) -> Result<Op
             })),
         });
     }
-    let plan = plan_change(&config, &profile_dir, change, PlanOrigin::Local, None)?;
+    let plan = plan_change_with(
+        Some(ctx),
+        &config,
+        &profile_dir,
+        change,
+        PlanOrigin::Local,
+        None,
+    )?;
     let live = ctx.service::<crate::live_config::SharedLiveConfig>();
     let applied = apply_plan(&profile_dir, &plan, None, live)?;
+    let mut text = format!("{}: {} ({})", applied.action, applied.name, applied.note);
+    // Nach dem Ausschalten die betroffenen Rollen nennen.
+    if let Some(guard) = plan.guard.as_ref()
+        && matches!(plan.change, ProviderChange::Disable { .. })
+    {
+        for line in &guard.lines {
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
     Ok(OpOutput {
-        text: format!("{}: {} ({})", applied.action, applied.name, applied.note),
+        text,
         data: Some(serde_json::json!({ "effect": "applied", "applied": applied })),
     })
 }
@@ -3918,8 +4147,9 @@ mod manage_tests {
         OAUTH_ROUTES, PlanOrigin, ProviderApplied, ProviderArgs, ProviderAuthKind, ProviderChange,
         ProviderPlan, ProviderStepUpPort, RemoteManage, StagedKeyInfo, StagedKeyShape,
         StagedSecretPort, StagedStepUp, apply_plan, guard_plan, known_provider, known_providers,
-        parse_manage_command, plan_change,
+        parse_manage_command, plan_change, plan_change_with,
     };
+    use crate::model_admin::{ModelUseSource, SharedModelUseSource};
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_authority::{
@@ -5068,9 +5298,11 @@ mod manage_tests {
     #[test]
     fn enable_disable_remove_roundtrip() -> TestResult {
         let tmp = tempdir()?;
-        let plan = plan_change(
+        let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+        let plan = plan_change_with(
+            Some(&op_ctx),
             &config(),
-            tmp.path(),
+            &profile,
             change(
                 "add-custom",
                 &[
@@ -5087,13 +5319,14 @@ mod manage_tests {
         )
         .map_err(ctx("plan add"))?;
         let applied: ProviderApplied =
-            apply_plan(tmp.path(), &plan, None, None).map_err(ctx("apply add"))?;
+            apply_plan(&profile, &plan, None, None).map_err(ctx("apply add"))?;
         assert_eq!(applied.action, "provider.add");
-        assert!(read_provider(tmp.path(), "rt")?.enabled);
+        assert!(read_provider(&profile, "rt")?.enabled);
 
-        let disable = plan_change(
+        let disable = plan_change_with(
+            Some(&op_ctx),
             &config(),
-            tmp.path(),
+            &profile,
             change("disable", &["rt"])?,
             PlanOrigin::Remote,
             None,
@@ -5104,35 +5337,38 @@ mod manage_tests {
                 .canonical_text
                 .contains("adresse: https://api.example.test/v1")
         );
-        apply_plan(tmp.path(), &disable, None, None).map_err(ctx("apply disable"))?;
-        assert!(!read_provider(tmp.path(), "rt")?.enabled);
+        apply_plan(&profile, &disable, None, None).map_err(ctx("apply disable"))?;
+        assert!(!read_provider(&profile, "rt")?.enabled);
 
-        let enable = plan_change(
+        let enable = plan_change_with(
+            Some(&op_ctx),
             &config(),
-            tmp.path(),
+            &profile,
             change("enable", &["rt"])?,
             PlanOrigin::Local,
             None,
         )
         .map_err(ctx("plan enable"))?;
-        apply_plan(tmp.path(), &enable, None, None).map_err(ctx("apply enable"))?;
-        assert!(read_provider(tmp.path(), "rt")?.enabled);
+        apply_plan(&profile, &enable, None, None).map_err(ctx("apply enable"))?;
+        assert!(read_provider(&profile, "rt")?.enabled);
 
-        let remove = plan_change(
+        let remove = plan_change_with(
+            Some(&op_ctx),
             &config(),
-            tmp.path(),
+            &profile,
             change("remove", &["rt"])?,
             PlanOrigin::Local,
             None,
         )
         .map_err(ctx("plan remove"))?;
-        apply_plan(tmp.path(), &remove, None, None).map_err(ctx("apply remove"))?;
-        assert!(!file(tmp.path(), "rt").exists());
+        apply_plan(&profile, &remove, None, None).map_err(ctx("apply remove"))?;
+        assert!(!file(&profile, "rt").exists());
         // Unbekannt: Fehler.
         expect_err(
-            plan_change(
+            plan_change_with(
+                Some(&op_ctx),
                 &config(),
-                tmp.path(),
+                &profile,
                 change("remove", &["rt"])?,
                 PlanOrigin::Local,
                 None,
@@ -5144,29 +5380,229 @@ mod manage_tests {
     #[test]
     fn apply_updates_live_config() -> TestResult {
         let tmp = tempdir()?;
+        let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
         let live: crate::live_config::SharedLiveConfig =
             Arc::new(crate::live_config::LiveConfig::new(Arc::new(config())));
         let plan = plan_change(
             &config(),
-            tmp.path(),
+            &profile,
             change("add", &["openai", "--auth", "oauth"])?,
             PlanOrigin::Local,
             None,
         )
         .map_err(ctx("plan"))?;
-        apply_plan(tmp.path(), &plan, None, Some(&live)).map_err(ctx("apply"))?;
+        apply_plan(&profile, &plan, None, Some(&live)).map_err(ctx("apply"))?;
         assert!(live.current().providers.contains_key("openai-oauth"));
-        let remove = plan_change(
+        let remove = plan_change_with(
+            Some(&op_ctx),
             &live.current(),
-            tmp.path(),
+            &profile,
             change("remove", &["openai-oauth"])?,
             PlanOrigin::Local,
             None,
         )
         .map_err(ctx("plan remove"))?;
-        apply_plan(tmp.path(), &remove, None, Some(&live)).map_err(ctx("apply remove"))?;
+        apply_plan(&profile, &remove, None, Some(&live)).map_err(ctx("apply remove"))?;
         assert!(!live.current().providers.contains_key("openai-oauth"));
         Ok(())
+    }
+
+    /// Quelle der persönlichen UIAs; `uses` lässt sich zwischendurch ändern.
+    #[derive(Default)]
+    struct FakeUses {
+        uses: Mutex<Vec<harw_config::ExternalUse>>,
+        broken: bool,
+    }
+
+    impl ModelUseSource for FakeUses {
+        fn uses(&self) -> Result<Vec<harw_config::ExternalUse>, String> {
+            if self.broken {
+                return Err("nicht lesbar".to_owned());
+            }
+            self.uses
+                .lock()
+                .map(|uses| uses.clone())
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    /// Kontext mit Home unter `dir`; liefert dazu das Profilverzeichnis.
+    fn uses_ctx(dir: &Path, source: Arc<FakeUses>) -> TestResult<(OpContext, std::path::PathBuf)> {
+        let mut services = ServiceMap::new();
+        services.insert(crate::config_util::test_home_context(dir)?);
+        services.insert::<SharedModelUseSource>(source);
+        let profile = dir.join("profiles").join("default");
+        std::fs::create_dir_all(profile.join("providers")).map_err(ctx("providers"))?;
+        Ok((
+            crate::knowledge_test_support::op_context(services)?,
+            profile,
+        ))
+    }
+
+    fn write_provider(profile: &Path, name: &str) -> TestResult {
+        std::fs::write(
+            file(profile, name),
+            format!(
+                "name = {name:?}\napi = \"openai-chat\"\n\
+                 base_url = \"https://{name}.example.test/v1\"\n\
+                 auth = \"env:HARW_TEST_UNUSED\"\n"
+            ),
+        )
+        .map_err(ctx("write provider"))
+    }
+
+    /// Anbieter `a` ist Standardanbieter, `b` benutzt niemand.
+    fn write_used_and_unused(profile: &Path) -> TestResult {
+        write_provider(profile, "a")?;
+        write_provider(profile, "b")?;
+        std::fs::create_dir_all(profile.join("models")).map_err(ctx("models"))?;
+        std::fs::write(
+            profile.join("models").join("a-main.toml"),
+            "id = \"main\"\nprovider = \"a\"\n",
+        )
+        .map_err(ctx("write model"))?;
+        std::fs::write(
+            profile.join("config.toml"),
+            "default_provider = \"a\"\ndefault_model = \"main\"\n",
+        )
+        .map_err(ctx("write config"))
+    }
+
+    fn plan_in(
+        op_ctx: &OpContext,
+        profile: &Path,
+        sub: &str,
+        name: &str,
+    ) -> TestResult<Result<ProviderPlan, OpError>> {
+        Ok(plan_change_with(
+            Some(op_ctx),
+            &config(),
+            profile,
+            change(sub, &[name])?,
+            PlanOrigin::Local,
+            None,
+        ))
+    }
+
+    fn uia_use(provider: &str) -> harw_config::ExternalUse {
+        harw_config::ExternalUse {
+            usage: harw_config::ModelUse::PersonalUia("probe".to_owned()),
+            place: "personal uia 'probe'".to_owned(),
+            layer: None,
+            provider: Some(provider.to_owned()),
+            model: String::new(),
+        }
+    }
+
+    #[test]
+    fn used_provider_is_not_removed_and_unused_one_is() -> TestResult {
+        let tmp = tempdir()?;
+        let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+        write_used_and_unused(&profile)?;
+        let before = std::fs::read(file(&profile, "a")).map_err(ctx("read"))?;
+        match plan_in(&op_ctx, &profile, "remove", "a")? {
+            Err(OpError::InvalidArguments(text)) => {
+                assert!(text.contains("default_model"), "{text}");
+            }
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+        assert_eq!(
+            std::fs::read(file(&profile, "a")).map_err(ctx("read"))?,
+            before
+        );
+        let plan = plan_in(&op_ctx, &profile, "remove", "b")?.map_err(ctx("plan"))?;
+        apply_plan(&profile, &plan, None, None).map_err(ctx("apply"))?;
+        assert!(!file(&profile, "b").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_source_blocks_removal() -> TestResult {
+        let tmp = tempdir()?;
+        let source = Arc::new(FakeUses {
+            broken: true,
+            ..FakeUses::default()
+        });
+        let (op_ctx, profile) = uses_ctx(tmp.path(), source)?;
+        write_provider(&profile, "b")?;
+        match plan_in(&op_ctx, &profile, "remove", "b")? {
+            Err(OpError::InvalidArguments(text)) => {
+                assert!(text.contains("nicht lesbar: personal_uia"), "{text}");
+            }
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        }
+        assert!(file(&profile, "b").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn disable_lists_roles_and_changed_uses_make_it_stale() -> TestResult {
+        let tmp = tempdir()?;
+        let source = Arc::new(FakeUses::default());
+        let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::clone(&source))?;
+        write_used_and_unused(&profile)?;
+        let plan = plan_in(&op_ctx, &profile, "disable", "a")?.map_err(ctx("plan"))?;
+        assert!(
+            plan.canonical_text.contains("default_model"),
+            "{}",
+            plan.canonical_text
+        );
+        let before = std::fs::read(file(&profile, "a")).map_err(ctx("read"))?;
+        source
+            .uses
+            .lock()
+            .map_err(|error| TestError::Unexpected(error.to_string()))?
+            .push(uia_use("a"));
+        assert!(apply_plan(&profile, &plan, None, None).is_err());
+        assert_eq!(
+            std::fs::read(file(&profile, "a")).map_err(ctx("read"))?,
+            before
+        );
+        let fresh = plan_in(&op_ctx, &profile, "disable", "a")?.map_err(ctx("plan"))?;
+        assert!(fresh.canonical_text.contains("personal uia 'probe'"));
+        apply_plan(&profile, &fresh, None, None).map_err(ctx("apply"))?;
+        assert!(!read_provider(&profile, "a")?.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn a_use_added_after_the_preview_stops_the_removal() -> TestResult {
+        let tmp = tempdir()?;
+        let source = Arc::new(FakeUses::default());
+        let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::clone(&source))?;
+        write_provider(&profile, "b")?;
+        let plan = plan_in(&op_ctx, &profile, "remove", "b")?.map_err(ctx("plan"))?;
+        source
+            .uses
+            .lock()
+            .map_err(|error| TestError::Unexpected(error.to_string()))?
+            .push(uia_use("b"));
+        assert!(apply_plan(&profile, &plan, None, None).is_err());
+        assert!(file(&profile, "b").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_and_disable_without_context_are_refused() -> TestResult {
+        let tmp = tempdir()?;
+        write_provider_dir(tmp.path())?;
+        write_provider(tmp.path(), "b")?;
+        for sub in ["remove", "disable"] {
+            let result = plan_change(
+                &config(),
+                tmp.path(),
+                change(sub, &["b"])?,
+                PlanOrigin::Local,
+                None,
+            );
+            assert!(matches!(result, Err(OpError::NotAvailable(_))), "{sub}");
+        }
+        assert!(read_provider(tmp.path(), "b")?.enabled);
+        Ok(())
+    }
+
+    fn write_provider_dir(profile: &Path) -> TestResult {
+        std::fs::create_dir_all(profile.join("providers")).map_err(ctx("providers"))
     }
 
     #[test]

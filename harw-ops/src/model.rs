@@ -148,7 +148,7 @@ fn format_show(
     let model_line = match &snap.active_model {
         Some(id) => {
             // Optionaler Display-Name aus dem konfigurierten Katalog.
-            let display = configured_model(config, id)
+            let display = shown_model(config, snap.active_provider.as_deref(), id)
                 .and_then(|model| model.name.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| id.clone());
@@ -216,9 +216,13 @@ fn format_list(
         .as_deref()
         .or(config.harness.default_provider.as_deref());
 
-    let mut models: Vec<_> = config.models.values().collect();
-    models.sort_by(|left, right| left.id.cmp(&right.id));
+    let models = models_by_id(config);
     let total = models.len();
+    // Einmal mit dem aktiven Anbieter auflösen: dieselbe ID kann es bei
+    // mehreren Anbietern geben, markiert wird nur das gemeinte Paar.
+    let current = active_model
+        .and_then(|active| shown_model(config, active_provider, active))
+        .map(|model| pair(config, model));
 
     let mut lines: Vec<String> = Vec::with_capacity(total + 4);
 
@@ -237,9 +241,7 @@ fn format_list(
         ));
         lines.push("-".repeat(72).to_string());
         for model in &models {
-            let marker = if active_model.is_some_and(|active| {
-                configured_model(config, active).is_some_and(|configured| configured.id == model.id)
-            }) {
+            let marker = if current.as_ref() == Some(&pair(config, model)) {
                 "*"
             } else {
                 " "
@@ -258,9 +260,7 @@ fn format_list(
         // Verbose list
         lines.push("Catalog:".to_owned());
         for model in &models {
-            let marker = if active_model.is_some_and(|active| {
-                configured_model(config, active).is_some_and(|configured| configured.id == model.id)
-            }) {
+            let marker = if current.as_ref() == Some(&pair(config, model)) {
                 " *"
             } else {
                 "  "
@@ -281,7 +281,83 @@ fn format_list(
     lines.join("\n")
 }
 
-/// Resolves a model ID or configured alias from the runtime configuration.
+/// Anbieter (kanonisch) und ID eines Katalogeintrags.
+fn pair<'a>(
+    config: &harw_config::ResolvedConfig,
+    model: &'a harw_config::ModelToml,
+) -> (String, &'a str) {
+    (
+        crate::models::canonical_provider_name(config, &model.provider),
+        model.id.as_str(),
+    )
+}
+
+/// Bekannte Modelle, sortiert nach (ID, Anbieter).
+fn models_by_id(config: &harw_config::ResolvedConfig) -> Vec<&harw_config::ModelToml> {
+    let mut models = crate::models::known_models(config);
+    models.sort_by(|left, right| (&left.id, &left.provider).cmp(&(&right.id, &right.provider)));
+    models
+}
+
+/// Alle Modelle, die `requested` meinen kann, je (Anbieter, ID) eines. Die
+/// erste nicht leere Stufe zählt: genaue ID, Alias, `anbieter/rest` (am ersten
+/// `/`, darin wieder ID vor Alias).
+fn named_models<'a>(
+    config: &'a harw_config::ResolvedConfig,
+    requested: &str,
+) -> Vec<&'a harw_config::ModelToml> {
+    let known = crate::models::known_models(config);
+    let matching = |provider: Option<&str>, name: &str, by_alias: bool| {
+        let mut seen = std::collections::BTreeSet::new();
+        known
+            .iter()
+            .copied()
+            .filter(|model| {
+                if by_alias {
+                    model.aliases.iter().any(|alias| alias == name)
+                } else {
+                    model.id == name
+                }
+            })
+            .filter(|model| {
+                let entry = pair(config, model);
+                provider.is_none_or(|provider| entry.0 == provider) && seen.insert(entry)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = matching(None, requested, false);
+    if found.is_empty() {
+        found = matching(None, requested, true);
+    }
+    if found.is_empty()
+        && let Some((prefix, rest)) = requested.split_once('/')
+    {
+        let provider = crate::models::canonical_provider_name(config, prefix);
+        found = matching(Some(&provider), rest, false);
+        if found.is_empty() {
+            found = matching(Some(&provider), rest, true);
+        }
+    }
+    found
+}
+
+/// Sortierte `anbieter/id`-Liste für Meldungen.
+fn pair_list(config: &harw_config::ResolvedConfig, models: &[&harw_config::ModelToml]) -> String {
+    models
+        .iter()
+        .map(|model| {
+            let (provider, id) = pair(config, model);
+            format!("{provider}/{id}")
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolves a model ID, configured alias or `provider/model` from the runtime
+/// configuration. `None` when unknown **or** when several providers match: an
+/// arbitrary entry is never picked.
 ///
 /// The resolved config is the operation layer's catalog authority.  The static
 /// bootstrap catalog intentionally does not participate here: it can advertise
@@ -294,9 +370,53 @@ pub(crate) fn configured_model<'a>(
     config: &'a harw_config::ResolvedConfig,
     requested_id: &str,
 ) -> Option<&'a harw_config::ModelToml> {
-    config.models.values().find(|model| {
-        model.id == requested_id || model.aliases.iter().any(|alias| alias == requested_id)
-    })
+    match named_models(config, requested_id).as_slice() {
+        [model] => Some(*model),
+        _ => None,
+    }
+}
+
+/// Wie [`configured_model`], aber mit Meldung für unbekannt und mehrdeutig.
+fn resolve_named<'a>(
+    config: &'a harw_config::ResolvedConfig,
+    target: &str,
+) -> Result<&'a harw_config::ModelToml, OpError> {
+    match named_models(config, target).as_slice() {
+        [] => Err(OpError::InvalidArguments(format!(
+            "unknown model: {target}"
+        ))),
+        [model] => Ok(*model),
+        several => Err(OpError::InvalidArguments(format!(
+            "Mehrdeutiges Modell: '{target}' passt auf mehrere Katalogmodelle ({}). \
+             Bitte 'provider/modell' angeben.",
+            pair_list(config, several)
+        ))),
+    }
+}
+
+/// Das Modell für eine Anzeige: beim genannten Anbieter nach ID, dann Alias,
+/// sonst wie [`configured_model`].
+fn shown_model<'a>(
+    config: &'a harw_config::ResolvedConfig,
+    provider: Option<&str>,
+    id: &str,
+) -> Option<&'a harw_config::ModelToml> {
+    provider
+        .and_then(|name| {
+            let name = crate::models::canonical_provider_name(config, name);
+            let own: Vec<_> = crate::models::known_models(config)
+                .into_iter()
+                .filter(|model| pair(config, model).0 == name)
+                .collect();
+            own.iter()
+                .find(|model| model.id == id)
+                .or_else(|| {
+                    own.iter()
+                        .find(|model| model.aliases.iter().any(|alias| alias == id))
+                })
+                .copied()
+        })
+        .or_else(|| configured_model(config, id))
 }
 
 /// A picker sends an exact ID and provider. For typed commands without
@@ -306,8 +426,9 @@ pub(crate) fn configured_uia_model<'a>(
     target: &str,
     provider: Option<&str>,
 ) -> Option<&'a harw_config::ModelToml> {
-    let exact = provider.is_some() || config.models.values().any(|model| model.id == target);
-    let mut candidates = config.models.values().filter(|model| {
+    let known = crate::models::known_models(config);
+    let exact = provider.is_some() || known.iter().any(|model| model.id == target);
+    let mut candidates = known.into_iter().filter(|model| {
         let matches = if exact {
             model.id == target
         } else {
@@ -525,8 +646,7 @@ fn handle_switch_core(
 
     // Resolve the target model against the configured catalog (id or alias,
     // never the static bootstrap catalog) to find its configured provider.
-    let configured = configured_model(&config, &target)
-        .ok_or_else(|| OpError::InvalidArguments(format!("unknown model: {target}")))?;
+    let configured = resolve_named(&config, &target)?;
 
     // Delegate fully to the provider switch core: validates the resolved
     // provider (existence, enabled, credentials) and the model together,
@@ -581,14 +701,21 @@ fn handle_uia_model_switch(
     }
 
     let configured = configured_uia_model(&config, target, provider).ok_or_else(|| {
-        let message = if provider.is_some() {
+        let mut message = if provider.is_some() {
             "Mit Provider ist die exakte Modell-ID dieses Providers erforderlich. \
              Einen eindeutigen Alias kannst du ohne Provider angeben."
         } else {
             "UIA-Modell fehlt oder die Auswahl ist mehrdeutig. \
              Gib das genaue Paar mit /uia-model switch <id> <provider> an."
-        };
-        OpError::InvalidArguments(message.to_owned())
+        }
+        .to_owned();
+        if provider.is_none() {
+            let several = named_models(&config, target);
+            if several.len() > 1 {
+                message.push_str(&format!(" Treffer: {}.", pair_list(&config, &several)));
+            }
+        }
+        OpError::InvalidArguments(message)
     })?;
 
     // Delegate fully to the UIA provider switch core: validates the resolved
@@ -647,8 +774,7 @@ fn format_uia_show(selection: &UiaSelection, config: &harw_config::ResolvedConfi
 fn format_uia_list(selection: &UiaSelection, config: &harw_config::ResolvedConfig) -> String {
     let active_model = selection.model();
     let active_provider = selection.provider();
-    let mut models: Vec<_> = config.models.values().collect();
-    models.sort_by(|left, right| left.id.cmp(&right.id));
+    let models = models_by_id(config);
 
     let mut lines = vec![
         format!("UIA model      : {}", active_model.unwrap_or("(none)")),
@@ -834,10 +960,29 @@ fn handle_uia_worker_model_switch(
     // läuft über den Provider, dem das Modell im Katalog gehört
     // (`harw_config::resolve_uia_worker_model`); ein UIA-Providerwechsel
     // scheitert so nie an einer Worker-Bindung.
-    let configured = configured_model(&config, &target)
-        .ok_or_else(|| OpError::InvalidArguments(format!("unknown model: {target}")))?;
+    let configured = resolve_named(&config, &target)?;
 
     let configured_id = configured.id.clone();
+    // Der Pin speichert nur die ID: gibt es sie bei mehreren Anbietern, wäre
+    // offen, welcher gemeint ist.
+    let same_id: Vec<_> = crate::models::known_models(&config)
+        .into_iter()
+        .filter(|model| model.id == configured_id)
+        .collect();
+    if same_id
+        .iter()
+        .map(|model| pair(&config, model))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1
+    {
+        return Err(OpError::InvalidArguments(format!(
+            "Mehrdeutiges Modell: diese Wahl speichert nur die ID '{configured_id}', die es bei \
+             mehreren Anbietern gibt ({}). Nichts geändert. Bitte \
+             `/models worker uia-worker <provider>/<id>` verwenden.",
+            pair_list(&config, &same_id)
+        )));
+    }
     // Lebenszyklus der ausdrücklichen Wahl vor jeder Persistenz: ein
     // abgeschaltetes Modell wird abgelehnt (Profil-Config bleibt unverändert),
     // ein abgekündigtes nur mit Warnung gespeichert. Geprüft wird gegen den
@@ -911,8 +1056,7 @@ fn format_uia_worker_list(
     config: &harw_config::ResolvedConfig,
 ) -> String {
     let active_model = config.harness.uia_worker_model.as_deref();
-    let mut models: Vec<_> = config.models.values().collect();
-    models.sort_by(|left, right| left.id.cmp(&right.id));
+    let models = models_by_id(config);
 
     let mut lines = vec![
         format!(
@@ -1234,6 +1378,48 @@ mod tests {
             .models
             .insert("model-b".to_owned(), model("model-b", "provider-b"));
         config
+    }
+
+    #[test]
+    fn a_shared_id_is_ambiguous_for_switches_until_the_provider_is_named() -> TestResult {
+        let mut config = two_provider_config();
+        for provider in ["provider-a", "provider-b"] {
+            let mut entry = config
+                .models
+                .get("model-a")
+                .cloned()
+                .ok_or(TestError::Missing("model-a"))?;
+            entry.id = "m".to_owned();
+            entry.provider = provider.to_owned();
+            config.model_index.insert(
+                harw_config::ModelRef::new(provider, "m"),
+                harw_config::ModelEntry {
+                    effective: entry.clone(),
+                    reported: entry,
+                    own_fields: std::collections::BTreeSet::new(),
+                    file: None,
+                },
+            );
+        }
+        assert!(configured_model(&config, "m").is_none());
+        assert_eq!(
+            configured_model(&config, "provider-a/m").map(|model| model.provider.as_str()),
+            Some("provider-a")
+        );
+        let (ctx, _tmp) = make_test_ctx(None, Some(Arc::new(config)))?;
+        for result in [
+            super::handle_switch_core(&ctx, "m".to_owned(), |_, _| None),
+            super::handle_uia_worker_model_switch(&ctx, "m".to_owned(), |_| None),
+            super::handle_uia_worker_model_switch(&ctx, "provider-a/m".to_owned(), |_| None),
+        ] {
+            assert!(matches!(
+                result,
+                Err(OpError::InvalidArguments(message))
+                    if message.contains("Mehrdeutig")
+                        && message.contains("provider-a/m, provider-b/m")
+            ));
+        }
+        Ok(())
     }
 
     // ── FromRawArgs ───────────────────────────────────────────────────────────
