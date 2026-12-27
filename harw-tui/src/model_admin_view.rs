@@ -422,7 +422,7 @@ impl ModelAdminView {
         let cursor = if self.searching { "_" } else { "" };
         format!(
             "{} {}{cursor}",
-            tr("pickers.model_admin_search", "Search:"),
+            tr("model_admin.list_search", "Search:"),
             sanitize_inline(&self.query)
         )
     }
@@ -433,10 +433,10 @@ impl ModelAdminView {
         Line::styled(
             format!(
                 "     {} {:>6}  {}  {}",
-                fit(tr("pickers.model_admin_col_model", "Model"), name),
-                fit(tr("pickers.model_admin_col_context", "Ctx"), 6).trim_end(),
-                tr("pickers.model_admin_col_caps", "IRT"),
-                tr("pickers.model_admin_col_note", "Note"),
+                fit(tr("model_admin.list_col_model", "Model"), name),
+                fit(tr("model_admin.list_col_context", "Ctx"), 6).trim_end(),
+                tr("model_admin.list_col_caps", "IRT"),
+                tr("model_admin.list_col_note", "Note"),
             ),
             Style::default()
                 .fg(style::accent_color(theme))
@@ -449,20 +449,14 @@ impl ModelAdminView {
         let shown = self.shown();
         if shown.is_empty() {
             let text = if self.current_provider().is_none() {
-                tr(
-                    "pickers.model_admin_no_providers",
-                    "No providers configured.",
-                )
+                tr("model_admin.list_no_providers", "No providers configured.")
             } else if self.query.is_empty() {
                 tr(
-                    "pickers.model_admin_no_models",
+                    "model_admin.list_no_models",
                     "No models for this provider. n adds one.",
                 )
             } else {
-                tr(
-                    "pickers.model_admin_no_match",
-                    "No model matches the search.",
-                )
+                tr("model_admin.list_no_match", "No model matches the search.")
             };
             return vec![Line::styled(format!("  {text}"), style::dim_style(theme))];
         }
@@ -551,7 +545,7 @@ impl ModelAdminView {
         };
         let row = |label: &str, value: String, field: Option<harw_config::ModelField>| {
             let own = if field.is_some_and(|f| model.own_fields.contains(&f)) {
-                format!("  ({})", tr("pickers.model_admin_own", "own"))
+                format!("  ({})", tr("model_admin.list_own", "own"))
             } else {
                 String::new()
             };
@@ -564,53 +558,53 @@ impl ModelAdminView {
         let unknown = || "?".to_owned();
         let mut lines = vec![
             row(
-                tr("pickers.model_admin_name", "Name"),
+                tr("model_admin.list_name", "Name"),
                 model.name.clone().unwrap_or_else(unknown),
                 Some(harw_config::ModelField::Name),
             ),
             row(
-                tr("pickers.model_admin_alias", "Alias"),
+                tr("model_admin.list_alias", "Alias"),
                 alias_text(model),
                 Some(harw_config::ModelField::Aliases),
             ),
             row(
-                tr("pickers.model_admin_context", "Context"),
+                tr("model_admin.list_context", "Context"),
                 model.context_window.map_or_else(unknown, size_text),
                 Some(harw_config::ModelField::ContextWindow),
             ),
             row(
-                tr("pickers.model_admin_output", "Output"),
+                tr("model_admin.list_output", "Output"),
                 model.max_tokens.map_or_else(unknown, size_text),
                 Some(harw_config::ModelField::MaxTokens),
             ),
             row(
-                tr("pickers.model_admin_image", "Image"),
+                tr("model_admin.list_image", "Image"),
                 word(model.image_input).to_owned(),
                 Some(harw_config::ModelField::ImageInput),
             ),
             row(
-                tr("pickers.model_admin_thinking", "Thinking"),
+                tr("model_admin.list_thinking", "Thinking"),
                 word(model.reasoning).to_owned(),
                 Some(harw_config::ModelField::Reasoning),
             ),
             row(
-                tr("pickers.model_admin_tools", "Tools"),
+                tr("model_admin.list_tools", "Tools"),
                 word(model.tool_calling).to_owned(),
                 Some(harw_config::ModelField::ToolCalling),
             ),
             row(
-                tr("pickers.model_admin_status", "Status"),
+                tr("model_admin.list_status", "Status"),
                 lifecycle_word(model.lifecycle).to_owned(),
                 None,
             ),
         ];
         for (label, uses) in [
             (
-                tr("pickers.model_admin_used_by", "Used by"),
+                tr("model_admin.list_used_by", "Used by"),
                 &model.stored_uses,
             ),
             (
-                tr("pickers.model_admin_implied", "Implied by"),
+                tr("model_admin.list_implied", "Implied by"),
                 &model.implied_uses,
             ),
         ] {
@@ -628,15 +622,15 @@ impl ModelAdminView {
 
     fn header_text(&self) -> String {
         let Some(provider) = self.current_provider() else {
-            return format!("{} —", tr("pickers.model_admin_provider", "Provider:"));
+            return format!("{} —", tr("model_admin.list_provider", "Provider:"));
         };
         let state = match group(provider) {
-            Group::Ready => tr("pickers.model_admin_logged_in", "logged in"),
+            Group::Ready => tr("model_admin.list_logged_in", "logged in"),
             other => group_label(other),
         };
         format!(
             "{} < {} >  {state}  {}",
-            tr("pickers.model_admin_provider", "Provider:"),
+            tr("model_admin.list_provider", "Provider:"),
             fit(
                 &provider.name,
                 UnicodeWidthStr::width(provider.name.as_str()).min(20)
@@ -652,7 +646,7 @@ impl ModelAdminView {
         }
         (!self.data.unreadable.is_empty()).then(|| {
             tr_args(
-                "pickers.model_admin_unreadable",
+                "model_admin.list_unreadable",
                 "Uses are incomplete: {count} sources are unreadable",
                 &[("count", &self.data.unreadable.len().to_string())],
             )
@@ -667,7 +661,7 @@ impl ModelAdminView {
                 target.provider, target.id
             ))),
             Line::from(tr(
-                "pickers.model_admin_in_use",
+                "model_admin.list_in_use",
                 "In use and therefore not removable. Used by:",
             )),
         ];
@@ -693,7 +687,7 @@ impl ModelAdminView {
             buf,
             rows(inner, inner.height.saturating_sub(1), 1),
             &[Line::styled(
-                tr("pickers.model_admin_uses_keys", "Up/Down scroll  Esc back"),
+                tr("model_admin.list_uses_keys", "Up/Down scroll  Esc back"),
                 style::dim_style(theme),
             )],
         );
@@ -729,9 +723,9 @@ impl ModelAdminView {
                     bottom.push(Line::from(sanitize_inline(&format!(
                         "{}  {}: {}  {}: {output}",
                         model.name.as_deref().unwrap_or(&model.target.id),
-                        tr("pickers.model_admin_alias", "Alias"),
+                        tr("model_admin.list_alias", "Alias"),
                         alias_text(model),
-                        tr("pickers.model_admin_output", "Output"),
+                        tr("model_admin.list_output", "Output"),
                     ))));
                     bottom.push(Line::styled(own_text(model), dim));
                 }
@@ -742,7 +736,7 @@ impl ModelAdminView {
                 Some(text) => Line::styled(text, style::warning_style(theme)),
                 None => Line::styled(
                     tr(
-                        "pickers.model_admin_legend",
+                        "model_admin.list_legend",
                         "* favorite - hidden  I image R reasoning T tools  + yes x no ? unknown",
                     ),
                     dim,
@@ -753,15 +747,15 @@ impl ModelAdminView {
         }
         for keys in [
             tr(
-                "pickers.model_admin_keys_edit",
+                "model_admin.list_keys_edit",
                 "Space show/hide  Enter edit  n new  Del remove  t test  T test model",
             ),
             tr(
-                "pickers.model_admin_keys_list",
+                "model_admin.list_keys_list",
                 "f favorite  Shift+arrows order  g seen  v rule  p presets",
             ),
             tr(
-                "pickers.model_admin_keys_nav",
+                "model_admin.list_keys_nav",
                 "Left/Right provider  / search  F5 reload  Esc back",
             ),
         ] {
@@ -813,7 +807,7 @@ impl ModelAdminView {
             buf,
             left,
             &[
-                Line::from(tr("pickers.model_admin_providers", "Provider")),
+                Line::from(tr("model_admin.list_providers", "Provider")),
                 dashes(left.width),
             ],
         );
@@ -844,7 +838,7 @@ impl ModelAdminView {
 
         let first = Line::styled(
             tr(
-                "pickers.model_admin_keys_wide",
+                "model_admin.list_keys_wide",
                 "Tab column  Space show/hide  Enter edit  n new  Del remove  t test  p presets  / search  Esc back",
             ),
             dim,
@@ -853,7 +847,7 @@ impl ModelAdminView {
             Some(text) => Line::styled(text, style::warning_style(theme)),
             None => Line::styled(
                 tr(
-                    "pickers.model_admin_keys_wide_more",
+                    "model_admin.list_keys_wide_more",
                     "f favorite  Shift+arrows order  g seen  v rule  T test model  F5 reload",
                 ),
                 dim,
@@ -872,7 +866,7 @@ impl OverlayView for ModelAdminView {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(style::border_color(theme)))
-            .title(tr("pickers.model_admin_title", "Manage models"));
+            .title(tr("model_admin.list_title", "Manage models"));
         let inner = block.inner(area);
         Widget::render(block, area, buf);
         let wide = area.width >= WIDE_WIDTH;
@@ -991,19 +985,19 @@ fn sign(value: Option<bool>) -> char {
 
 fn word(value: Option<bool>) -> &'static str {
     match value {
-        Some(true) => tr("pickers.model_admin_yes", "yes"),
-        Some(false) => tr("pickers.model_admin_no", "no"),
-        None => tr("pickers.model_admin_unknown", "unknown"),
+        Some(true) => tr("model_admin.list_yes", "yes"),
+        Some(false) => tr("model_admin.list_no", "no"),
+        None => tr("model_admin.list_unknown", "unknown"),
     }
 }
 
 fn lifecycle_word(lifecycle: &str) -> &'static str {
     match lifecycle {
-        "active" => tr("pickers.model_admin_current", "current"),
-        "deprecated" => tr("pickers.model_admin_deprecated", "deprecated"),
-        "retirement_window" => tr("pickers.model_admin_retiring", "retiring"),
-        "retired" => tr("pickers.model_admin_retired", "retired"),
-        _ => tr("pickers.model_admin_unknown", "unknown"),
+        "active" => tr("model_admin.list_current", "current"),
+        "deprecated" => tr("model_admin.list_deprecated", "deprecated"),
+        "retirement_window" => tr("model_admin.list_retiring", "retiring"),
+        "retired" => tr("model_admin.list_retired", "retired"),
+        _ => tr("model_admin.list_unknown", "unknown"),
     }
 }
 
@@ -1017,20 +1011,20 @@ fn note(model: &ModelView) -> String {
         parts.push(lifecycle_word(model.lifecycle).to_owned());
     }
     if model.new {
-        parts.push(tr("pickers.model_admin_new", "new").to_owned());
+        parts.push(tr("model_admin.list_new", "new").to_owned());
     }
     if !model.visible() {
-        parts.push(tr("pickers.model_admin_hidden", "hidden").to_owned());
+        parts.push(tr("model_admin.list_hidden", "hidden").to_owned());
     }
     if model.active {
-        parts.push(tr("pickers.model_admin_active", "active").to_owned());
+        parts.push(tr("model_admin.list_active", "active").to_owned());
     }
     if model.test_model {
-        parts.push(tr("pickers.model_admin_test_model", "test model").to_owned());
+        parts.push(tr("model_admin.list_test_model", "test model").to_owned());
     }
     if let Some(usage) = model.stored_uses.first() {
         parts.push(tr_args(
-            "pickers.model_admin_used",
+            "model_admin.list_used",
             "used: {name}",
             &[("name", &sanitize_inline(usage.usage.name()))],
         ));
@@ -1057,19 +1051,19 @@ fn own_text(model: &ModelView) -> String {
         .map(|field| {
             use harw_config::ModelField;
             match field {
-                ModelField::Name => tr("pickers.model_admin_name", "Name"),
-                ModelField::Aliases => tr("pickers.model_admin_alias", "Alias"),
-                ModelField::ContextWindow => tr("pickers.model_admin_context", "Context"),
-                ModelField::MaxTokens => tr("pickers.model_admin_output", "Output"),
-                ModelField::ImageInput => tr("pickers.model_admin_image", "Image"),
-                ModelField::ToolCalling => tr("pickers.model_admin_tools", "Tools"),
-                ModelField::Reasoning => tr("pickers.model_admin_thinking", "Thinking"),
-                ModelField::DefaultReasoningEffort => tr("pickers.model_admin_effort", "Effort"),
+                ModelField::Name => tr("model_admin.list_name", "Name"),
+                ModelField::Aliases => tr("model_admin.list_alias", "Alias"),
+                ModelField::ContextWindow => tr("model_admin.list_context", "Context"),
+                ModelField::MaxTokens => tr("model_admin.list_output", "Output"),
+                ModelField::ImageInput => tr("model_admin.list_image", "Image"),
+                ModelField::ToolCalling => tr("model_admin.list_tools", "Tools"),
+                ModelField::Reasoning => tr("model_admin.list_thinking", "Thinking"),
+                ModelField::DefaultReasoningEffort => tr("model_admin.list_effort", "Effort"),
             }
         })
         .collect();
     tr_args(
-        "pickers.model_admin_own_values",
+        "model_admin.list_own_values",
         "Own values: {fields}",
         &[("fields", &names.join(", "))],
     )
@@ -1077,23 +1071,23 @@ fn own_text(model: &ModelView) -> String {
 
 fn group_label(group: Group) -> &'static str {
     match group {
-        Group::Ready => tr("pickers.model_admin_logged_in", "logged in"),
-        Group::NotLoggedIn => tr("pickers.model_admin_not_logged_in", "Not logged in"),
-        Group::Disabled => tr("pickers.model_admin_disabled", "Switched off"),
+        Group::Ready => tr("model_admin.list_logged_in", "logged in"),
+        Group::NotLoggedIn => tr("model_admin.list_not_logged_in", "Not logged in"),
+        Group::Disabled => tr("model_admin.list_disabled", "Switched off"),
     }
 }
 
 fn rule_text(provider: &ProviderView) -> String {
     let count = provider.rule_models.len().to_string();
     match provider.rule {
-        ModelVisibility::All => tr("pickers.model_admin_rule_all", "Rule: all").to_owned(),
+        ModelVisibility::All => tr("model_admin.list_rule_all", "Rule: all").to_owned(),
         ModelVisibility::Only => tr_args(
-            "pickers.model_admin_rule_only",
+            "model_admin.list_rule_only",
             "Rule: only {count}",
             &[("count", &count)],
         ),
         ModelVisibility::Except => tr_args(
-            "pickers.model_admin_rule_except",
+            "model_admin.list_rule_except",
             "Rule: all except {count}",
             &[("count", &count)],
         ),
@@ -1102,7 +1096,7 @@ fn rule_text(provider: &ProviderView) -> String {
 
 fn new_count(count: usize) -> String {
     tr_args(
-        "pickers.model_admin_new_count",
+        "model_admin.list_new_count",
         "{count} new",
         &[("count", &count.to_string())],
     )

@@ -91,15 +91,15 @@ impl Field {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Id => tr("model_admin_form.id", "Model ID"),
-            Self::Name => tr("model_admin_form.name", "Name"),
-            Self::Aliases => tr("model_admin_form.aliases", "Aliases"),
-            Self::Context => tr("model_admin_form.context", "Context window"),
-            Self::Output => tr("model_admin_form.output", "Output limit"),
-            Self::Image => tr("model_admin_form.image", "Image"),
-            Self::Tools => tr("model_admin_form.tools", "Tools"),
-            Self::Reasoning => tr("model_admin_form.reasoning", "Reasoning"),
-            Self::Effort => tr("model_admin_form.effort", "Effort"),
+            Self::Id => tr("model_admin.form_id", "Model ID"),
+            Self::Name => tr("model_admin.form_name", "Name"),
+            Self::Aliases => tr("model_admin.form_aliases", "Aliases"),
+            Self::Context => tr("model_admin.form_context", "Context window"),
+            Self::Output => tr("model_admin.form_output", "Output limit"),
+            Self::Image => tr("model_admin.form_image", "Image"),
+            Self::Tools => tr("model_admin.form_tools", "Tools"),
+            Self::Reasoning => tr("model_admin.form_reasoning", "Reasoning"),
+            Self::Effort => tr("model_admin.form_effort", "Effort"),
         }
     }
 }
@@ -118,13 +118,13 @@ enum Source {
 impl Source {
     fn label(self) -> &'static str {
         match self {
-            Self::Own => tr("model_admin_form.source_own", "own value"),
-            Self::Provider => tr("model_admin_form.source_provider", "provider"),
-            Self::Catalog => tr("model_admin_form.source_catalog", "catalog"),
+            Self::Own => tr("model_admin.form_source_own", "own value"),
+            Self::Provider => tr("model_admin.form_source_provider", "provider"),
+            Self::Catalog => tr("model_admin.form_source_catalog", "catalog"),
             Self::ProviderOrCatalog => {
-                tr("model_admin_form.source_reported", "provider or catalog")
+                tr("model_admin.form_source_reported", "provider or catalog")
             }
-            Self::Unknown => tr("model_admin_form.source_unknown", "unknown"),
+            Self::Unknown => tr("model_admin.form_source_unknown", "unknown"),
         }
     }
 }
@@ -446,7 +446,7 @@ impl ModelForm {
                 errors.insert(
                     field,
                     tr(
-                        "model_admin_form.error_number",
+                        "model_admin.form_error_number",
                         "Enter a whole number above 0, or leave empty",
                     )
                     .to_owned(),
@@ -486,7 +486,7 @@ impl ModelForm {
         if self.target.is_none() && id.is_empty() {
             errors.insert(
                 Field::Id,
-                tr("model_admin_form.error_id", "A model ID is required").to_owned(),
+                tr("model_admin.form_error_id", "A model ID is required").to_owned(),
             );
         }
 
@@ -567,8 +567,8 @@ impl ModelForm {
             Field::Reasoning => self.reasoning,
             _ => {
                 return match self.effort {
-                    Effort::Keep => tr("model_admin_form.keep", "unchanged").to_owned(),
-                    Effort::Automatic => tr("model_admin_form.automatic", "automatic").to_owned(),
+                    Effort::Keep => tr("model_admin.form_keep", "unchanged").to_owned(),
+                    Effort::Automatic => tr("model_admin.form_automatic", "automatic").to_owned(),
                     Effort::Level(level) => level.to_string(),
                 };
             }
@@ -579,10 +579,10 @@ impl ModelForm {
             // ist er erst nach dem Speichern bekannt.
             (None, Some(current)) if toggle.initial.is_none() => format!(
                 "{} ({})",
-                tr("model_admin_form.automatic", "automatic"),
+                tr("model_admin.form_automatic", "automatic"),
                 yes_no(current)
             ),
-            (None, _) => tr("model_admin_form.automatic", "automatic").to_owned(),
+            (None, _) => tr("model_admin.form_automatic", "automatic").to_owned(),
         }
     }
 
@@ -593,9 +593,9 @@ impl ModelForm {
             return;
         }
         let title = if self.target.is_some() {
-            tr("model_admin_form.title_edit", "Edit model")
+            tr("model_admin.form_title_edit", "Edit model")
         } else {
-            tr("model_admin_form.title_add", "Add model")
+            tr("model_admin.form_title_add", "Add model")
         };
         let label_width = self
             .fields()
@@ -629,7 +629,7 @@ impl ModelForm {
         let mut pinned = Vec::new();
         if self.unchanged {
             pinned.push(PinnedRow::content(tr(
-                "model_admin_form.unchanged",
+                "model_admin.form_unchanged",
                 "Nothing changed",
             )));
         }
@@ -637,7 +637,7 @@ impl ModelForm {
         pinned.push(PinnedRow {
             line: Line::styled(
                 tr(
-                    "model_admin_form.hint",
+                    "model_admin.form_hint",
                     "Tab/↑↓ field · ←→/Space choose · Enter save · Esc cancel",
                 ),
                 style::dim_style(theme),
@@ -742,9 +742,9 @@ fn sources(model: &ModelView) -> BTreeMap<Field, Source> {
 
 fn yes_no(value: bool) -> &'static str {
     if value {
-        tr("model_admin_form.yes", "yes")
+        tr("model_admin.form_yes", "yes")
     } else {
-        tr("model_admin_form.no", "no")
+        tr("model_admin.form_no", "no")
     }
 }
 
@@ -763,11 +763,11 @@ fn parse_aliases(text: &str) -> Result<Vec<String>, String> {
     let mut aliases: Vec<String> = Vec::new();
     for alias in text.split(',').map(str::trim) {
         if alias.is_empty() {
-            return Err(tr("model_admin_form.error_alias_empty", "Empty alias").to_owned());
+            return Err(tr("model_admin.form_error_alias_empty", "Empty alias").to_owned());
         }
         if aliases.iter().any(|known| known == alias) {
             return Err(tr_args(
-                "model_admin_form.error_alias_duplicate",
+                "model_admin.form_error_alias_duplicate",
                 "Duplicate alias: {alias}",
                 &[("alias", &sanitize_inline(alias))],
             ));

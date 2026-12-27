@@ -356,7 +356,7 @@ impl ModelPresetsView {
         let mut lines = Vec::new();
         for broken in &self.broken {
             let text = tr_args(
-                "pickers.presets_broken",
+                "model_admin.preset_broken",
                 "Error: saved presets cannot be read: {reason}",
                 &[("reason", &sanitize_reveal_inline(broken))],
             );
@@ -365,12 +365,12 @@ impl ModelPresetsView {
         if let Some(notice) = self.notice {
             let text = match notice {
                 Notice::CannotUse => tr(
-                    "pickers.presets_cannot_use",
+                    "model_admin.preset_cannot_use",
                     "This preset cannot be used; see the reason below.",
                 ),
-                Notice::NameMissing => tr("pickers.presets_name_missing", "Enter a name first."),
+                Notice::NameMissing => tr("model_admin.preset_name_missing", "Enter a name first."),
                 Notice::NameRefused => tr(
-                    "pickers.presets_name_refused",
+                    "model_admin.preset_name_refused",
                     "A preset with this name is not understood and cannot be replaced.",
                 ),
             };
@@ -383,12 +383,12 @@ impl ModelPresetsView {
         let selected = index == self.selected;
         let marker = if selected { "❯" } else { " " };
         let (sign, state) = match (&entry.state, entry.active) {
-            (PresetState::Usable { .. }, true) => ("*", tr("pickers.presets_active", "active")),
+            (PresetState::Usable { .. }, true) => ("*", tr("model_admin.preset_active", "active")),
             (PresetState::Usable { .. }, false) => (" ", ""),
-            (_, _) => ("!", tr("pickers.presets_unusable", "cannot be used")),
+            (_, _) => ("!", tr("model_admin.preset_unusable", "cannot be used")),
         };
         let state = if sign == "!" && entry.active {
-            format!("{}, {state}", tr("pickers.presets_active", "active"))
+            format!("{}, {state}", tr("model_admin.preset_active", "active"))
         } else {
             state.to_owned()
         };
@@ -423,14 +423,14 @@ impl ModelPresetsView {
         );
         if let Some(label) = &entry.label {
             let text = tr_args(
-                "pickers.presets_label",
+                "model_admin.preset_label",
                 "Label: {label}",
                 &[("label", &sanitize_reveal_inline(label))],
             );
             push_wrapped(&mut lines, &text, width, plain_style);
         }
         let not_switched = tr(
-            "pickers.presets_not_switched",
+            "model_admin.preset_not_switched",
             "Not switched: DoD triage, agents, personal assistants.",
         );
         push_wrapped(&mut lines, not_switched, width, style::dim_style(theme));
@@ -441,7 +441,7 @@ impl ModelPresetsView {
             } => {
                 if !overridden_by_project.is_empty() {
                     let text = tr_args(
-                        "pickers.presets_overridden",
+                        "model_admin.preset_overridden",
                         "The current project overrides: {keys}",
                         &[(
                             "keys",
@@ -451,7 +451,7 @@ impl ModelPresetsView {
                     push_wrapped(&mut lines, &text, width, style::warning_style(theme));
                 }
                 let heading = tr(
-                    "pickers.presets_effect",
+                    "model_admin.preset_effect",
                     "Effect per role, from the next session:",
                 );
                 push_wrapped(&mut lines, heading, width, bold);
@@ -474,12 +474,12 @@ impl ModelPresetsView {
                     push_wrapped(&mut lines, &text, width, plain_style);
                 }
                 if !changed {
-                    let text = tr("pickers.presets_no_change", "No role changes.");
+                    let text = tr("model_admin.preset_no_change", "No role changes.");
                     push_wrapped(&mut lines, text, width, plain_style);
                 }
                 if !unchanged.is_empty() {
                     let text = tr_args(
-                        "pickers.presets_unchanged",
+                        "model_admin.preset_unchanged",
                         "Unchanged: {roles}",
                         &[("roles", &unchanged.join(", "))],
                     );
@@ -488,14 +488,14 @@ impl ModelPresetsView {
             }
             PresetState::Refused(keys) => {
                 let text = tr_args(
-                    "pickers.presets_refused",
+                    "model_admin.preset_refused",
                     "Cannot be used: it sets keys this version does not allow: {keys}",
                     &[("keys", &sanitize_reveal_inline(&keys.join(", ")))],
                 );
                 push_wrapped(&mut lines, &text, width, style::error_style(theme));
             }
             PresetState::Problems(problems) => {
-                let heading = tr("pickers.presets_problems", "Cannot be used:");
+                let heading = tr("model_admin.preset_problems", "Cannot be used:");
                 push_wrapped(&mut lines, heading, width, style::error_style(theme));
                 for problem in problems {
                     let reference = format!(
@@ -514,7 +514,7 @@ impl ModelPresetsView {
             }
             PresetState::Invalid(reason) => {
                 let text = tr_args(
-                    "pickers.presets_invalid",
+                    "model_admin.preset_invalid",
                     "Cannot be used: {reason}",
                     &[("reason", &sanitize_reveal_inline(reason))],
                 );
@@ -530,7 +530,7 @@ impl ModelPresetsView {
             // Bei defekter Datei ist unbekannt, ob es Zusammenstellungen gibt.
             if self.broken.is_empty() {
                 let text = tr(
-                    "pickers.presets_empty",
+                    "model_admin.preset_empty",
                     "No saved presets. Press s to save the current roles.",
                 );
                 push_wrapped(&mut lines, text, width, style::dim_style(theme));
@@ -565,9 +565,9 @@ impl ModelPresetsView {
         lines.extend(detail.into_iter().skip(start).take(page));
         if overflow && room > 0 {
             let more = if start < max {
-                tr("pickers.presets_more", "▼ more (PgDn)")
+                tr("model_admin.preset_more", "▼ more (PgDn)")
             } else {
-                tr("pickers.presets_top", "▲ back (PgUp)")
+                tr("model_admin.preset_top", "▲ back (PgUp)")
             };
             lines.push(Line::styled(more, style::warning_style(theme)));
         }
@@ -577,7 +577,7 @@ impl ModelPresetsView {
     fn confirm_lines(&self, name: &str, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let mut lines = self.head_lines(width, theme);
         let text = tr_args(
-            "pickers.presets_delete_ask",
+            "model_admin.preset_delete_ask",
             "Delete the preset '{name}'?",
             &[("name", &sanitize_reveal_inline(name))],
         );
@@ -594,13 +594,17 @@ impl ModelPresetsView {
         theme: Theme,
     ) -> Vec<Line<'static>> {
         let mut lines = self.head_lines(width, theme);
-        let heading = tr("pickers.presets_save_title", "Save the current roles as");
+        let heading = tr("model_admin.preset_save_title", "Save the current roles as");
         push_wrapped(&mut lines, heading, width, Style::default());
         for (field, caption, value) in [
-            (Field::Name, tr("pickers.presets_field_name", "Name"), name),
+            (
+                Field::Name,
+                tr("model_admin.preset_field_name", "Name"),
+                name,
+            ),
             (
                 Field::Label,
-                tr("pickers.presets_field_label", "Label (optional)"),
+                tr("model_admin.preset_field_label", "Label (optional)"),
                 label,
             ),
         ] {
@@ -620,7 +624,7 @@ impl ModelPresetsView {
         }
         if self.entries.iter().any(|entry| entry.name == name.trim()) {
             let text = tr(
-                "pickers.presets_replaces",
+                "model_admin.preset_replaces",
                 "A preset with this name exists and will be replaced.",
             );
             push_wrapped(&mut lines, text, width, style::warning_style(theme));
@@ -637,18 +641,18 @@ impl OverlayView for ModelPresetsView {
             Mode::Browse => (
                 self.browse_lines(width, height, theme),
                 tr(
-                    "pickers.presets_keys",
+                    "model_admin.preset_keys",
                     "↑↓ select · Enter use · s save · Del delete · PgUp/PgDn scroll · Esc close",
                 ),
             ),
             Mode::ConfirmDelete(name) => (
                 self.confirm_lines(name, width, theme),
-                tr("pickers.presets_keys_delete", "y delete · n/Esc keep"),
+                tr("model_admin.preset_keys_delete", "y delete · n/Esc keep"),
             ),
             Mode::Save { name, label, focus } => (
                 self.save_lines(name, label, *focus, width, theme),
                 tr(
-                    "pickers.presets_keys_save",
+                    "model_admin.preset_keys_save",
                     "Tab field · Enter save · Esc leave field, again to cancel",
                 ),
             ),
@@ -657,7 +661,7 @@ impl OverlayView for ModelPresetsView {
             area,
             buf,
             theme,
-            tr("pickers.presets_title", "Role presets"),
+            tr("model_admin.preset_title", "Role presets"),
             None,
             &lines,
             0,
@@ -722,7 +726,7 @@ fn same_model(before: &RoleModelRow, after: &RoleModelRow) -> bool {
 /// `anbieter/modell`, bei Bedarf mit Denkstufe.
 fn describe(row: &RoleModelRow) -> String {
     let Some(model) = &row.model else {
-        return tr("pickers.presets_not_set", "not set").to_owned();
+        return tr("model_admin.preset_not_set", "not set").to_owned();
     };
     let mut text = match &row.provider {
         Some(provider) => format!("{provider}/{model}"),
@@ -737,17 +741,21 @@ fn describe(row: &RoleModelRow) -> String {
 fn problem_text(kind: PresetProblemKind) -> &'static str {
     match kind {
         PresetProblemKind::ProviderMissing => {
-            tr("pickers.presets_provider_missing", "provider is missing")
+            tr("model_admin.preset_provider_missing", "provider is missing")
         }
-        PresetProblemKind::ProviderDisabled => {
-            tr("pickers.presets_provider_disabled", "provider is disabled")
+        PresetProblemKind::ProviderDisabled => tr(
+            "model_admin.preset_provider_disabled",
+            "provider is disabled",
+        ),
+        PresetProblemKind::ProviderNotLoggedIn => tr(
+            "model_admin.preset_not_logged_in",
+            "provider is not logged in",
+        ),
+        PresetProblemKind::ModelMissing => {
+            tr("model_admin.preset_model_missing", "model is missing")
         }
-        PresetProblemKind::ProviderNotLoggedIn => {
-            tr("pickers.presets_not_logged_in", "provider is not logged in")
-        }
-        PresetProblemKind::ModelMissing => tr("pickers.presets_model_missing", "model is missing"),
         PresetProblemKind::ModelAmbiguous => tr(
-            "pickers.presets_model_ambiguous",
+            "model_admin.preset_model_ambiguous",
             "several providers offer this model",
         ),
     }
