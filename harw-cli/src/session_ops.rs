@@ -1229,12 +1229,12 @@ fn context_on(
     // Preserve the authenticated actor, including non-human callers. A
     // narrowed session must never inherit the identity's higher tier.
     let principal = &caller.identity.principal;
-    services.insert(Arc::new(harw_types::Principal::trusted_ingress(
+    services.insert::<harw_types::Principal>(harw_types::Principal::trusted_ingress(
         principal.kind(),
         principal.id(),
         principal.surface(),
         principal.tier().min(caller.tier),
-    )));
+    ));
     // Without it, removals would not see the models of personal UIAs.
     services.insert::<harw_ops::model_admin::SharedModelUseSource>(
         crate::models::model_use_source::shared(home),
