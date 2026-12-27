@@ -38,6 +38,8 @@ members = [
     # H20 — Step-/TODO-Listenbibliothek (Contract:
     # docs/plans/h20-step-list-library-contract.md); eigenständig, ohne TUI.
     "harw-step-list",
+    # Pure plan model for structured Python work: IR, validation, plan digest (S8, package R).
+    "harw-python-core",
     "harw-types",
     # Leaf-Crate für ContentDigest (nur blake3 + serde), re-exportiert von harw-types.
     "harw-digest",
