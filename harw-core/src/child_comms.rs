@@ -3451,9 +3451,9 @@ mod tests {
         Ok(())
     }
 
-    /// Runde 9, E3: die Wartezeit auf eine Antwort wird gezählt (sie ruht
-    /// im Zeitbudget des Kindes), der Auszug der Frage ist abrufbar, und die
-    /// Frage an die Wurzel sagt, dass die nächste Nachricht die Antwort ist.
+    /// A pending question tracks waiting time and exact child provenance.
+    /// Historical message rendering must not assign authority to an arbitrary
+    /// later parent message; explicit delivery still answers this live question.
     #[tokio::test]
     async fn a_pending_question_counts_its_wait_and_names_the_routing() -> TestResult {
         let comms = ChildComms::default();
@@ -3473,11 +3473,14 @@ mod tests {
             .pop()
             .ok_or(TestError::Missing("Frage im Eingang der Wurzel"))?;
         let text = message.to_model_text();
+        assert!(text.contains("Frage von matrix-game-master"), "{text}");
+        assert!(text.contains(&child.to_string()), "{text}");
+        assert!(text.contains("Szenario freigeben?"), "{text}");
         assert!(
-            text.contains("gilt als Antwort auf genau diese Frage"),
+            !text.contains("gilt als Antwort auf genau diese Frage"),
             "{text}"
         );
-        assert!(text.contains("wörtlich"), "{text}");
+        assert!(!text.contains("wörtlich"), "{text}");
         tokio::time::sleep(Duration::from_millis(20)).await;
         let open = comms.question_wait(&child);
         assert!(open >= Duration::from_millis(20), "{open:?}");

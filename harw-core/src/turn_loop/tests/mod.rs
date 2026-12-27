@@ -843,6 +843,16 @@ fn live_tool_capabilities_follow_alias_denials_and_source_retirement() -> TestRe
     let original = ToolName::new("fs.read");
     let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full))
         .with_spawn_context(test_spawn_context()?);
+    assert!(
+        tool_capabilities(&session)
+            .map_err(ctx("unbound model must deny scoped tools"))?
+            .is_empty()
+    );
+    assert!(find_executor(&session, &alias).is_none());
+    session = session.with_scoped_tool_model(
+        "fixture-provider".to_owned(),
+        std::collections::BTreeSet::from(["fixture-model".to_owned()]),
+    );
     let allowed = tool_capabilities(&session).map_err(ctx("current tool capabilities"))?;
     assert_eq!(allowed.len(), 1);
     assert_eq!(allowed[0].name, alias);
@@ -5570,6 +5580,9 @@ async fn child_completion_emits_child_completed_after_the_result_is_persisted() 
         .begin_handoff(child.clone(), call_id.clone(), "worker".to_owned())
         .map_err(ctx("Handoff pausiert"))?;
     let store = crate::state_store::InMemoryStateStore::new();
+    // begin_handoff records a monotonic start; a visible wait is measured,
+    // not reported as the old unknown-duration sentinel.
+    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
 
     let outcome = resume_after_child(
         &mut session,
@@ -5598,10 +5611,9 @@ async fn child_completion_emits_child_completed_after_the_result_is_persisted() 
         } => {
             assert_eq!(completed_child, child);
             assert_eq!(outcome, "completed");
-            assert_eq!(
-                duration_ms, 0,
-                "die Laufzeit des Kindes ist an dieser Stelle nicht bekannt \
-                     und wird deshalb nicht geraten"
+            assert!(
+                duration_ms >= 10,
+                "measured handoff duration: {duration_ms} ms"
             );
         }
         other => {
@@ -10235,7 +10247,10 @@ fn openai_compatible_rate_limit_uses_the_fixed_rate_limit_notice() {
 async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> TestResult {
     for persist in [false, true] {
         let mut session = make_session(
-            StubToolProvider::with_names(&[]),
+            // GuardModel classifies tool-free requests as compaction. Give
+            // this normal turn one callable fixture so it consumes the scripted
+            // provider error instead of returning a synthetic summary.
+            StubToolProvider::with_names(&["lookup"]),
             SessionActivation::new(ToolProfile::Full),
         );
         if persist {
