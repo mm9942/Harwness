@@ -180,7 +180,7 @@ internal fun RemoteTerminalScreen(
                     HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
                     TerminalTabRow(
                         visit, current,
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 8.dp),
                     )
                     TerminalSources(visit, current, openingGrid, Modifier.weight(1f))
                 }
@@ -440,7 +440,7 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
     val historyCount = history.size + unresolved.size
     Column(
         modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+            .padding(start = pageInset, end = pageInset, top = 8.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
@@ -533,17 +533,20 @@ internal fun TerminalProfileButton(
 }
 
 @Composable
-internal fun TerminalConnectingProfile(target: String, modifier: Modifier = Modifier, compact: Boolean = false) {
+internal fun TerminalConnectingProfile(
+    target: String, modifier: Modifier = Modifier.fillMaxWidth(), compact: Boolean = false,
+) {
     Surface(
-        modifier = modifier,
+        // Keep the entire former button as the announced status, including
+        // the space around its label. There is no second start action here.
+        modifier = modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.harwAccentButtonContainer(true),
         contentColor = MaterialTheme.colorScheme.harwAccentButtonContent(true),
     ) {
         Row(
             (if (compact) Modifier.height(TerminalButtonHeight) else Modifier.heightIn(min = 48.dp))
-                .padding(horizontal = 14.dp, vertical = if (compact) 0.dp else 9.dp)
-                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+                .padding(horizontal = 14.dp, vertical = if (compact) 0.dp else 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {

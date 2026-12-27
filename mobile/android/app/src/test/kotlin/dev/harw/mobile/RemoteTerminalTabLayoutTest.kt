@@ -24,12 +24,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -77,7 +79,7 @@ class RemoteTerminalTabLayoutTest {
                     Column {
                         HarwHeader(stringResource(R.string.remote_terminal_title), onBack = {}) {}
                         Column(
-                            Modifier.fillMaxWidth().padding(16.dp),
+                            Modifier.fillMaxWidth().padding(pageInset),
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             TerminalTabStrip(Modifier.fillMaxWidth(), true, false, null, {}, {}) {}
@@ -96,9 +98,11 @@ class RemoteTerminalTabLayoutTest {
         ready.performClick()
         val state = ui.onNodeWithText(label(R.string.terminal_tab_connecting) + " · owner-root · root")
         state.assertIsDisplayed().assertHasNoClickAction()
+        state.assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         val after = state.fetchSemanticsNode().boundsInRoot
         assertEquals(before.top, after.top, 1f)
         assertEquals(before.left, after.left, 1f)
+        assertEquals(before.right, after.right, 1f)
         assertTrue(after.right < ui.onRoot().fetchSemanticsNode().boundsInRoot.right)
         capture("remote-terminal-connecting")
     }
