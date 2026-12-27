@@ -419,11 +419,15 @@ impl OnionClient {
                 .await
         };
         let stream = if retry {
-            let initial_budget = retry::initial_circuit_budget(Instant::now(), deadline);
-            retry_circuit(initial_budget, connect, |error| {
-                circuit_retry_delay(error.kind())
-            })
+            let start = Instant::now();
+            retry_circuit(
+                retry::initial_circuit_budget(start, deadline),
+                || Instant::now() < deadline,
+                connect,
+                |error| circuit_retry_delay(error.kind()),
+            )
             .await
+            .ok_or_else(|| OnionError::ConnectTimeout(deadline.saturating_duration_since(start)))?
         } else {
             connect(false).await
         }
@@ -444,13 +448,7 @@ impl OnionClient {
         let bootstrap = self.bootstrap();
         let result = match dial_timeout {
             Some(dial_timeout) => {
-                tokio::time::timeout_at(deadline, bootstrap)
-                    .await
-                    .map_err(|_| OnionError::BootstrapTimeout(timeout))??;
-                let dial_deadline = Instant::now() + dial_timeout;
-                tokio::time::timeout_at(dial_deadline, attempt(dial_deadline))
-                    .await
-                    .map_err(|_| OnionError::ConnectTimeout(dial_timeout))?
+                retry::dial_separate(deadline, timeout, dial_timeout, bootstrap, attempt).await
             }
             None => dial_before_deadline(deadline, timeout, bootstrap, attempt(deadline)).await,
         };
@@ -583,6 +581,7 @@ mod tests {
         let mut attempts = Vec::new();
         let result = retry_circuit(
             Duration::from_secs(1),
+            || true,
             |fresh| {
                 attempts.push(fresh);
                 std::future::ready(Err::<(), _>(ErrorKind::TorNetworkTimeout))
@@ -591,7 +590,7 @@ mod tests {
         )
         .await;
         assert_eq!(attempts, [false, true]);
-        assert_eq!(result, Err(ErrorKind::TorNetworkTimeout));
+        assert_eq!(result, Some(Err(ErrorKind::TorNetworkTimeout)));
     }
 
     #[tokio::test]
@@ -625,6 +624,7 @@ mod tests {
     async fn other_onion_connect_errors_are_returned_without_retry() {
         let result = retry_circuit(
             Duration::from_secs(1),
+            || true,
             |fresh| {
                 assert!(!fresh);
                 std::future::ready(Err::<(), _>(ErrorKind::OnionServiceWrongClientAuth))
@@ -632,13 +632,14 @@ mod tests {
             |kind| circuit_retry_delay(*kind),
         )
         .await;
-        assert_eq!(result, Err(ErrorKind::OnionServiceWrongClientAuth));
+        assert_eq!(result, Some(Err(ErrorKind::OnionServiceWrongClientAuth)));
     }
 
     #[tokio::test]
     async fn stalled_onion_dial_leaves_time_for_a_fresh_attempt() {
         let result = retry_circuit(
             Duration::ZERO,
+            || true,
             |fresh| async move {
                 if fresh {
                     Ok::<_, ErrorKind>(())
@@ -649,7 +650,7 @@ mod tests {
             |kind| circuit_retry_delay(*kind),
         )
         .await;
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Some(Ok(())));
     }
 
     #[test]

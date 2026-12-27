@@ -119,6 +119,10 @@ pub fn parse_server_profile(json: String) -> Result<ServerProfile, MobileError> 
 
 #[derive(Clone)]
 pub(crate) struct ValidatedProfile {
+    // Local-only partition for new primary Onion streams. Clones keep it.
+    // Never used to decide authority, route consent or profile equality.
+    #[cfg(feature = "onion")]
+    pub(crate) onion_instance: u64,
     pub profile: ServerProfile,
     pub direct_endpoint: Option<NodeEndpoint>,
     pub expected_node: NodeId,
@@ -230,7 +234,18 @@ impl ValidatedProfile {
         let mut pins = PinnedPeers::new();
         pins.pin(expected_node.clone(), key)
             .map_err(|_| invalid_profile("invalid pinned ML-DSA-65 public key"))?;
+        #[cfg(feature = "onion")]
+        let onion_instance = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            // An Arti client cannot outlive this process. Never wrap into a
+            // partition that a still-live client may be using.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| invalid_profile("Onion partition space exhausted"))?
+        };
         Ok(Self {
+            #[cfg(feature = "onion")]
+            onion_instance,
             profile,
             direct_endpoint,
             expected_node,
