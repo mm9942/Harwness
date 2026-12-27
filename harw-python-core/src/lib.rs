@@ -131,17 +131,47 @@
 //! assert_eq!(filter.id().to_string(), "dataset.filter@1");
 //! # Ok::<(), PyError>(())
 //! ```
+//!
+//! # First-party operations
+//!
+//! [`Catalog::first_party`] describes `dataset.load_csv`, `dataset.filter`,
+//! `dataset.group_sum` and `dataset.export_csv`, each in version 1. [`PyPlan`]
+//! builds plans from them; the result is an ordinary draft.
+//!
+//! ```
+//! use harw_python_core::{EnvRevisionId, FileRef, PyError, PyPlan, ResourceBounds, col, sum};
+//!
+//! fn paid_per_customer(bounds: ResourceBounds) -> Result<(), PyError> {
+//!     let draft = PyPlan::builder(EnvRevisionId::try_new("analysis@rev3")?, bounds)
+//!         .dataset(FileRef::try_new("orders.csv")?)
+//!         .filter(col("status").eq("paid"))
+//!         .group_by(["customer"])
+//!         .aggregate(sum("amount"))
+//!         .export_csv(FileRef::try_new("summary.csv")?)
+//!         .build()?;
+//!     assert_eq!(draft.nodes.len(), 4);
+//!     Ok(())
+//! }
+//! ```
 
+// Lets generated code name this crate by path, also inside the crate itself.
+extern crate self as harw_python_core;
+
+mod builder;
 mod digest;
+mod expr;
 mod ids;
 mod ir;
+mod operation;
 mod validate;
 mod value;
 
+pub use builder::{Builder, Dataset, Empty, Exported, Grouped, PyPlan};
 pub use digest::{
     AdapterIdentity, EgressTarget, FrozenPlan, MAX_EGRESS_TARGETS, NetworkScope, ResolvedBindings,
     ResolvedEnv, ResolvedFile, freeze,
 };
+pub use expr::{Col, IntoLiteral, Predicate, Sum, col, sum};
 pub use ids::{
     AdapterId, ArgName, ArtifactId, ColumnName, EnvRevisionId, FileRef, HostName, IdKind,
     InvalidId, InvalidIdResult, LiveObjectId, MediaType, OperationId, OperationName, PlanDigest,
@@ -151,6 +181,10 @@ pub use ir::{
     ArgSpec, ArgType, ConcurrencyContract, EffectKind, EffectTemplate, ExecutionBounds,
     GraphBounds, InputSpec, OperationCatalog, OperationContract, PlanArg, PlanOutput, PyNode,
     PyPlanDraft, ResourceBounds, SchemaVersion, assemble_catalog, decode_draft,
+};
+pub use operation::{
+    Catalog, ExportCsv, Filter, GroupSum, LoadCsv, OperationDescriptor, may_overlap,
+    schema_definitions,
 };
 pub use validate::{CheckedDraft, MAX_EXPRESSION_DEPTH, validate};
 pub use value::{
