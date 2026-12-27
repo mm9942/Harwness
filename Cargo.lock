@@ -3022,6 +3022,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-app-adapter"
+version = "0.1.0"
+
+[[package]]
+name = "harw-app-adapter-host"
+version = "0.1.0"
+dependencies = [
+ "harw-app-adapter",
+]
+
+[[package]]
+name = "harw-app-adapter-worker"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "harw-app-adapter",
+ "harw-app-adapter-host",
+ "harw-job-core",
+ "harw-job-store",
+ "harw-protocol",
+ "harw-secrets",
+ "harw-translation-memory",
+ "harw-types",
+ "jiff 0.2.37",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "harw-auth-hub"
 version = "0.11.0"
 dependencies = [
@@ -3191,6 +3223,7 @@ dependencies = [
  "harw-agent-artifact",
  "harw-agent-compiler",
  "harw-agent-dsl",
+ "harw-app-adapter-worker",
  "harw-auth-hub",
  "harw-authority",
  "harw-channel",
@@ -6162,6 +6195,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "harw-translation-memory"
+version = "0.1.0"
+dependencies = [
+ "harw-app-adapter",
+ "harw-secrets",
+ "rusqlite",
+ "secrecy 0.8.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
