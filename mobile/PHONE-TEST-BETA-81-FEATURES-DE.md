@@ -457,9 +457,10 @@ können dort ebenfalls geschrieben haben.
    du über die Einträge. Auch bei automatischem Lernen wartet diese Auswahl
    auf deine Entscheidung.
 6. Lass einen Cloud-Vorschlag offen und schließe seinen ursprünglichen Chat
-   vom Lernen aus. Öffne den Vorschlag noch einmal. Auch mit geändertem
-   Wortlaut darfst du ihn jetzt nicht mehr speichern. Du kannst ihn weiterhin
-   verwerfen. Ein anderer Chat mit demselben Satz ändert daran nichts.
+   vom Lernen aus. Lade die Liste neu. Der Vorschlag darf nicht mehr
+   erscheinen. Auch aus einer zuvor geöffneten Ansicht darfst du ihn
+   jetzt nicht mehr speichern, selbst wenn du seinen Wortlaut änderst.
+   Ein anderer Chat mit demselben Satz ändert daran nichts.
 7. Öffne die Vorschläge bei langsamer Verbindung. Wechsle während des Ladens
    in eine andere Unterhaltung und wieder zurück. Die verspätete Antwort
    darf die aktuelle Liste nicht ersetzen.
@@ -512,6 +513,16 @@ können dort ebenfalls geschrieben haben.
     Das Neuladen der Liste muss die Kopie erhalten, bis der ursprüngliche
     Text dort wieder erscheint oder du **Kopie verwerfen** wählst. Die
     Kopie geht beim Verlassen des Chats oder beim Verlust des Zugriffs verloren.
+
+17. Markiere einen lokalen Vorschlag und ändere das Gedächtnis desselben
+    Assistenten in einem zweiten Fenster. Speichere die erste Auswahl.
+    Bei einem Konflikt bleiben die Markierungen sichtbar. Geh zurück und
+    prüfe die Einträge. Harw darf den Schreibversuch nicht wiederholen.
+18. Öffne die Cloud-Vorschau zweimal für denselben Assistenten und dasselbe
+    Gerät. Nur die jüngste Bestätigung darf das Modell starten. Ändere
+    danach das Modellziel. Die alte Vorschau darf keinen Auftrag mehr
+    auslösen. Bei deaktivierter Gedächtniserfassung muss bereits die
+    Vorschau abgelehnt werden.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
