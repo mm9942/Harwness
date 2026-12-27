@@ -179,7 +179,9 @@ impl Book {
                 b.micros = b.micros.checked_add(micros).ok_or(Error::Conflict)?;
                 // The invocation consumed its admission even when free.
             } else {
-                if capacity[i] == 0 || capacity[i] > b.admissions { return Err(Error::Busy); }
+                // Reviewed capacity is a snapshot. Each invocation needs
+                // one live admission, even if other jobs have spent the rest.
+                if capacity[i] == 0 { return Err(Error::Busy); }
                 b.admissions = b.admissions.checked_sub(1).ok_or(Error::Busy)?;
                 b.tokens = b.tokens.checked_sub(ceiling.tokens).ok_or(Error::Busy)?;
                 b.micros = b.micros.checked_sub(ceiling.micros).ok_or(Error::Busy)?;

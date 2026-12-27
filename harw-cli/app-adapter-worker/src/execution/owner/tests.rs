@@ -38,15 +38,21 @@ fn assignment<'a>(stage: &'a Stage<'a>, claim: &'a JobClaim) -> Assignment<'a> {
 }
 
 fn setup(a: &Assignment<'_>) -> Result<(Connection, LocalHpkeDekWrapper, Head), Error> {
+    let limits = a.buckets().into_iter().map(|bucket| Limit {
+        bucket, tokens: 100, micros: 40, admissions: 2,
+    }).collect();
+    setup_with_limits(a, limits)
+}
+
+fn setup_with_limits(
+    a: &Assignment<'_>, limits: Vec<Limit>,
+) -> Result<(Connection, LocalHpkeDekWrapper, Head), Error> {
     let key = LocalHpkeDekWrapper::new("fixture/owner", 1, CryptoPolicy::strongest(),
         secrecy::SecretBox::new(vec![7; 32].into_boxed_slice())).map_err(|_| Error::Invalid)?;
     let mut db = Connection::open_in_memory().map_err(|_| Error::Invalid)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
     let ledger = ledger(&key);
-    let limits = a.buckets().into_iter().map(|bucket| Limit {
-        bucket, tokens: 100, micros: 40, admissions: 2,
-    }).collect();
     let head = ledger.provision(&tx, limits, || Ok(()))?;
     tx.commit().map_err(|_| Error::Unknown)?;
     assert!(ledger.readback(&mut db, a, |_| Ok(head), || Ok(1)).is_err());
@@ -252,5 +258,81 @@ fn another_assignment_moves_the_book_but_does_not_invalidate_a_hold() -> Result<
     let untouched = ledger.readback(&mut db, &other, |_| Ok(done), || Ok(3))?;
     assert!(matches!(untouched.allocation, Allocation::Available));
     assert_eq!(untouched.revision, advanced.revision);
+    Ok(())
+}
+
+#[test]
+fn shared_capacity_snapshot_allows_two_jobs_but_never_a_third() -> Result<(), Error> {
+    let (base, plan, scope) = inputs();
+    let admissions = [0_u64, 1, 2].map(|i| {
+        let mut a = base.clone();
+        let r = &mut a.request;
+        r.job_ref.job += i;
+        r.operation_id += i;
+        r.permit_ref += i;
+        r.budget_reservation.operation_id = r.operation_id;
+        r.budget_reservation.id += i;
+        r.budget_reservation.capacity = [1, 2, 2, 2, 2];
+        a
+    });
+    let stages = admissions.each_ref().map(|a| fixture(a, &plan, &scope, false));
+    let claims = [fresh_claim()?, fresh_claim()?, fresh_claim()?];
+    let jobs = [0_usize, 1, 2].map(|i| {
+        let mut a = assignment(&stages[i], &claims[i]);
+        a.binding = [i as u8 + 1; 32];
+        a
+    });
+    // Independent jobs share account, route, model and role. Tokens and
+    // micros would cover all three calls. Only admissions can run out.
+    let limits = jobs.iter().map(|a| Limit {
+        bucket: Bucket::Job(a.stage.job.job), tokens: 64, micros: 10, admissions: 1,
+    }).chain(jobs[0].buckets().into_iter().skip(1).map(|bucket| Limit {
+        bucket, tokens: 256, micros: 40, admissions: 2,
+    })).collect();
+    let (mut db, key, first) = setup_with_limits(&jobs[0], limits)?;
+    let ledger = ledger(&key);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Invalid)?;
+    let second = ledger.assign(&tx, first, &jobs[1], || Ok(1))?;
+    let third = ledger.assign(&tx, second, &jobs[2], || Ok(1))?;
+    tx.commit().map_err(|_| Error::Unknown)?;
+
+    let mut head = third;
+    for (i, prior) in [first, second].into_iter().enumerate() {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| Error::Invalid)?;
+        head = ledger.compare_exchange(
+            &tx, head, &jobs[i], prior.revision, Change::Reserve, || Ok(2),
+        )?;
+        let book = ledger.load(&tx, head)?;
+        for b in &book.balances {
+            if !matches!(b.bucket, Bucket::Job(_)) {
+                assert_eq!(b.admissions, 1 - i as u32);
+            }
+        }
+        tx.commit().map_err(|_| Error::Unknown)?;
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Invalid)?;
+    assert!(matches!(ledger.compare_exchange(
+        &tx, head, &jobs[2], third.revision, Change::Reserve, || Ok(3),
+    ), Err(Error::Busy)));
+    tx.commit().map_err(|_| Error::Unknown)?;
+
+    // Commit the refusal as well. No partial third debit may persist.
+    let tx = db.transaction().map_err(|_| Error::Invalid)?;
+    let book = ledger.load(&tx, head)?;
+    for b in &book.balances {
+        let expected = match b.bucket {
+            Bucket::Job(id) if id == jobs[2].stage.job.job => (64, 10, 1),
+            Bucket::Job(_) => (0, 0, 0),
+            _ => (128, 20, 0),
+        };
+        assert_eq!((b.tokens, b.micros, b.admissions), expected);
+    }
+    for a in &jobs[..2] {
+        assert!(matches!(&book.rows[book.position(a)?].state, Status::Reserved));
+    }
+    assert!(matches!(&book.rows[book.position(&jobs[2])?].state, Status::Available));
     Ok(())
 }
