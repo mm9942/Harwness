@@ -3,6 +3,7 @@
 mod activity;
 mod assigned;
 mod attachments;
+pub(crate) mod enrichment;
 mod events;
 mod follow;
 mod live;

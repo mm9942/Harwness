@@ -82,6 +82,7 @@ pub(super) enum ConversationKind {
 }
 
 pub(super) struct Submission {
+    pub(super) enrichment: Option<Arc<dyn super::enrichment::Host>>,
     #[cfg(test)]
     dispatch: Option<DispatchSlot>,
     composer: Mutex<PersonalUiaComposer>,
@@ -183,6 +184,7 @@ impl Submission {
         };
         let image_input = composer.image_input();
         Ok(Self {
+            enrichment: self.enrichment.clone(),
             #[cfg(test)]
             dispatch: self.dispatch.clone(),
             composer: Mutex::new(composer),
@@ -321,6 +323,7 @@ impl Submission {
         let image_input = composer.image_input();
         let processor_route = composer.recall_processor_route().map(str::to_owned);
         Ok(Some(Self {
+            enrichment: None,
             #[cfg(test)]
             dispatch: TEST_DISPATCH.try_with(Arc::clone).ok(),
             composer: Mutex::new(composer),
@@ -339,6 +342,13 @@ impl Submission {
             kind: ConversationKind::Canonical,
             thread: None,
         }))
+    }
+
+    /// Install only a trusted on-mount adapter. A missing adapter leaves this
+    /// instance and all derived conversations on the existing message path.
+    pub(super) fn with_enrichment(mut self, host: Arc<dyn super::enrichment::Host>) -> Self {
+        self.enrichment = Some(host);
+        self
     }
 
     /// The store belongs to the mount and outlives a change of the model.
@@ -574,6 +584,9 @@ impl Submission {
             &message.client_message_id,
         )
         .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?;
+        // Capture the restriction before the composer consumes the context.
+        let can_enrich = self.enrichment.is_some() && learn && !taken_back && !discussed
+            && context.purposes().len() == 1;
         // An unreadable policy captures nothing, and the turn goes on.
         let preference = (learn && self.captures_memory())
             .then(|| {
@@ -678,7 +691,7 @@ impl Submission {
         let data = super::turn::open(sections).await?;
         // A restricted message gets no tools. Without the processor route no
         // answer could be shown later, so nothing is offered then.
-        let tools = if learn && composer.recall_processor_route().is_some() {
+        let tool_selection = if learn && composer.recall_processor_route().is_some() {
             let home = self.processor.spec().home.clone();
             let (admission, record) = (admission.clone(), self.record.clone());
             let id = budget_id.clone();
@@ -696,10 +709,11 @@ impl Submission {
             })
             .await
             .ok()
-            .flatten()
         } else {
             None
         };
+        let selection_returned = tool_selection.is_some();
+        let tools = tool_selection.flatten();
         if discussed {
             // Without tools nothing else ends an action that this conversation
             // prepared before. A failure needs no answer: the action still
@@ -772,6 +786,17 @@ impl Submission {
                 return Ok(end);
             }
         };
+        // No model call or search before foreground admission and tool selection.
+        // The existing Context owner gets a single nonwaiting read at final fit.
+        let enrichment_lease = if can_enrich && selection_returned && tools.is_none()
+            && super::enrichment::has_capacity(&data)
+        {
+            super::enrichment::begin(
+                self, &composer, &connection, &admission, &budget_id, &message, &cancel, files.is_some(),
+            )
+        } else {
+            None
+        };
         // Noted before the send, so a stop before the receipt loses nothing.
         if let Some(preference) = &preference {
             preference
@@ -837,6 +862,7 @@ impl Submission {
         } else {
             reply.await
         };
+        drop(enrichment_lease);
         // Settle before any check below can return early. No borrow of the
         // non-Sync composer may reach the await.
         let meter = composer.take_meter();
