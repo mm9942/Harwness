@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod acceptance;
+mod rollback;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const EXCERPT: &str = "I prefer green tea with breakfast.";
