@@ -195,5 +195,10 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <!-- No intent filter or authority-bearing extras. Every transaction must
+             pass the live enrollment and current Binder-caller fences. -->
+        <service android:name=".PairedOwnerService"
+            android:enabled="${pairedOwnerEnabled}"
+            android:exported="true" />
     </application>
 </manifest>
