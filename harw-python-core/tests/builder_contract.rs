@@ -194,6 +194,31 @@ fn typed_and_wire_csv_plans_lower_identically() -> TestResult {
 }
 
 #[test]
+fn replacing_csv_pipeline_matches_wire_and_preserves_operation_contracts() -> TestResult {
+    let typed = orders()?
+        .filter(col("status").eq("paid"))
+        .group_by(["customer"])
+        .aggregate(sum("amount"))
+        .export_csv_replacing(id("summary.csv")?)
+        .build()?;
+    let mut wire: Value = serde_json::from_str(WIRE_PLAN)?;
+    wire["outputs"][0]["replace_existing"] = json!(true);
+    let wire = decode(&serde_json::to_string(&wire)?)?;
+    assert_eq!(typed, wire);
+
+    let typed = check(typed)?;
+    let wire = check(wire)?;
+    let default_export = check(decode(WIRE_PLAN)?)?;
+    // Replacement changes the output request, never the adapter or its effects.
+    assert_eq!(typed.contracts(), default_export.contracts());
+    assert_eq!(effects(&typed)?, effects(&default_export)?);
+    let replacing = digest(typed)?;
+    assert_eq!(replacing, digest(wire)?);
+    assert_ne!(replacing, digest(default_export)?);
+    Ok(())
+}
+
+#[test]
 fn node_constructors_give_the_steps_of_the_wire_plan() -> TestResult {
     let predicate = equals("status", Literal::Text("paid".to_owned()))?;
     let nodes = [

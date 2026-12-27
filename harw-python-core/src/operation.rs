@@ -1,18 +1,17 @@
 //! First-party operations, their descriptors and the catalog.
 //!
-//! Every operation is declared once, in [`OperationDescriptor`]. The schema for
-//! a model is computed from its contract. Nothing here runs an operation; a
-//! worker finds its adapter by [`OperationId`].
+//! Each declaration generates a typed node constructor and an [`OperationDescriptor`].
+//! The model schema comes from the same contract. A worker finds its adapter
+//! by [`OperationId`]. Nothing here runs an operation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::PyError;
-use crate::ids::{ArgName, ColumnName, FileRef, OperationId, StepId};
+use crate::ids::{ColumnName, OperationId, StepId};
 use crate::ir::{
-    ArgSpec, ArgType, ConcurrencyContract, EffectKind, EffectTemplate, InputSpec, OperationCatalog,
-    OperationContract, PlanArg, PyNode,
+    ArgType, ConcurrencyContract, EffectKind, OperationCatalog, OperationContract, PyNode,
 };
 use crate::validate::CheckedDraft;
 use crate::value::{Expr, MAX_FLOAT_TEXT, ScalarType, ValueRef, ValueType};
@@ -83,12 +82,7 @@ impl Catalog {
     /// # Errors
     /// Only if a declaration in this crate is wrong.
     pub fn first_party() -> Result<Self, PyError> {
-        Self::assemble([
-            LoadCsv::descriptor()?,
-            Filter::descriptor()?,
-            GroupSum::descriptor()?,
-            ExportCsv::descriptor()?,
-        ])
+        Self::assemble(first_party_descriptors()?)
     }
 
     /// One descriptor.
@@ -166,182 +160,44 @@ fn waits_for(nodes: &BTreeMap<&StepId, &PyNode>, step: &StepId, other: &StepId) 
     false
 }
 
-fn input(name: &str, accepts: ValueType) -> Result<InputSpec, PyError> {
-    Ok(InputSpec {
-        name: ArgName::try_new(name)?,
-        accepts: BTreeSet::from([accepts]),
-        required: true,
-    })
-}
-
-fn arg<T: PlanArg>(name: &str) -> Result<ArgSpec, PyError> {
-    Ok(ArgSpec {
-        name: ArgName::try_new(name)?,
-        ty: T::TYPE,
-        required: true,
-    })
-}
-
-/// Reads a CSV file into a dataset.
-#[derive(Debug, Clone, Copy)]
-pub struct LoadCsv;
-
-impl LoadCsv {
-    const ID: &str = "dataset.load_csv@1";
-    const SOURCE: &str = "source";
-
-    /// One step with this operation.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn node(id: StepId, source: FileRef) -> Result<PyNode, PyError> {
-        PyNode::new(id, Self::ID.parse()?)
-            .with_input(ArgName::try_new(Self::SOURCE)?, ValueRef::File(source))
-    }
-
-    /// The declaration.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn descriptor() -> Result<OperationDescriptor, PyError> {
-        let contract = OperationContract::new(
-            Self::ID.parse()?,
-            [input(Self::SOURCE, ValueType::File)?],
-            [],
-            ValueType::Dataset,
-            EffectTemplate::new([EffectKind::ReadFile]),
-            ConcurrencyContract::IndependentInputs,
-        )?;
-        Ok(OperationDescriptor::new(
-            contract,
-            "Reads a CSV file into a dataset.",
-        ))
-    }
-}
-
-/// Keeps the rows that satisfy a condition.
-#[derive(Debug, Clone, Copy)]
-pub struct Filter;
-
-impl Filter {
-    const ID: &str = "dataset.filter@1";
-    const DATA: &str = "data";
-    const PREDICATE: &str = "predicate";
-
-    /// One step with this operation.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn node(id: StepId, data: StepId, predicate: Expr) -> Result<PyNode, PyError> {
-        PyNode::new(id, Self::ID.parse()?)
-            .with_input(ArgName::try_new(Self::DATA)?, ValueRef::Step(data))?
-            .with_arg(ArgName::try_new(Self::PREDICATE)?, predicate)
-    }
-
-    /// The declaration.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn descriptor() -> Result<OperationDescriptor, PyError> {
-        let contract = OperationContract::new(
-            Self::ID.parse()?,
-            [input(Self::DATA, ValueType::Dataset)?],
-            [arg::<Expr>(Self::PREDICATE)?],
-            ValueType::Dataset,
-            EffectTemplate::new([EffectKind::ReadArtifact]),
-            ConcurrencyContract::IndependentInputs,
-        )?;
-        Ok(OperationDescriptor::new(
-            contract,
-            "Keeps the rows that satisfy a condition.",
-        ))
-    }
-}
-
-/// Groups rows by columns and sums one column per group.
-#[derive(Debug, Clone, Copy)]
-pub struct GroupSum;
-
-impl GroupSum {
-    const ID: &str = "dataset.group_sum@1";
-    const DATA: &str = "data";
-    const BY: &str = "by";
-    const COLUMN: &str = "column";
-
-    /// One step with this operation.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn node(
-        id: StepId,
-        data: StepId,
-        by: Vec<ColumnName>,
-        column: ColumnName,
-    ) -> Result<PyNode, PyError> {
-        PyNode::new(id, Self::ID.parse()?)
-            .with_input(ArgName::try_new(Self::DATA)?, ValueRef::Step(data))?
-            .with_arg(ArgName::try_new(Self::BY)?, by)?
-            .with_arg(ArgName::try_new(Self::COLUMN)?, column)
-    }
-
-    /// The declaration.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn descriptor() -> Result<OperationDescriptor, PyError> {
-        let contract = OperationContract::new(
-            Self::ID.parse()?,
-            [input(Self::DATA, ValueType::Dataset)?],
-            [
-                arg::<Vec<ColumnName>>(Self::BY)?,
-                arg::<ColumnName>(Self::COLUMN)?,
-            ],
-            ValueType::Dataset,
-            EffectTemplate::new([EffectKind::ReadArtifact]),
-            ConcurrencyContract::IndependentInputs,
-        )?;
-        Ok(OperationDescriptor::new(
-            contract,
-            "Groups rows by columns and sums one column per group.",
-        ))
-    }
-}
-
-/// Writes a dataset as a CSV artifact.
-#[derive(Debug, Clone, Copy)]
-pub struct ExportCsv;
-
-impl ExportCsv {
-    const ID: &str = "dataset.export_csv@1";
-    const DATA: &str = "data";
-
-    /// One step with this operation.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn node(id: StepId, data: StepId) -> Result<PyNode, PyError> {
-        PyNode::new(id, Self::ID.parse()?)
-            .with_input(ArgName::try_new(Self::DATA)?, ValueRef::Step(data))
-    }
-
-    /// The declaration.
-    ///
-    /// # Errors
-    /// Only if the declaration is wrong.
-    pub fn descriptor() -> Result<OperationDescriptor, PyError> {
-        let contract = OperationContract::new(
-            Self::ID.parse()?,
-            [input(Self::DATA, ValueType::Dataset)?],
-            [],
-            ValueType::Artifact,
-            EffectTemplate::new([EffectKind::ReadArtifact, EffectKind::WriteArtifact]),
-            ConcurrencyContract::Serial,
-        )?;
-        Ok(OperationDescriptor::new(
-            contract,
-            "Writes a dataset as a CSV artifact.",
-        ))
-    }
+harw_macros::py_operation! {
+    fn first_party_descriptors;
+    LoadCsv {
+        id: "dataset.load_csv@1",
+        summary: "Reads a CSV file into a dataset.",
+        inputs: { source: File },
+        args: {},
+        output: Dataset,
+        effects: [ReadFile],
+        concurrency: IndependentInputs,
+    },
+    Filter {
+        id: "dataset.filter@1",
+        summary: "Keeps the rows that satisfy a condition.",
+        inputs: { data: Dataset },
+        args: { predicate: Expr },
+        output: Dataset,
+        effects: [ReadArtifact],
+        concurrency: IndependentInputs,
+    },
+    GroupSum {
+        id: "dataset.group_sum@1",
+        summary: "Groups rows by columns and sums one column per group.",
+        inputs: { data: Dataset },
+        args: { by: Vec<ColumnName>, column: ColumnName },
+        output: Dataset,
+        effects: [ReadArtifact],
+        concurrency: IndependentInputs,
+    },
+    ExportCsv {
+        id: "dataset.export_csv@1",
+        summary: "Writes a dataset as a CSV artifact.",
+        inputs: { data: Dataset },
+        args: {},
+        output: Artifact,
+        effects: [ReadArtifact, WriteArtifact],
+        concurrency: Serial,
+    },
 }
 
 /// Shared definitions for [`OperationDescriptor::step_schema`], to be placed
