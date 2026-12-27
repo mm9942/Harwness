@@ -2611,12 +2611,40 @@ pub struct PairedAppPort {
 }
 
 impl PairedAppPort {
-    fn current(&self) -> std::result::Result<(), PortError> {
-        if Arc::ptr_eq(&self.port, &renewal::current(&self.link)) {
+    /// Check the pinned transport before using local enrollment state.
+    ///
+    /// # Errors
+    /// Rejects closed or replaced renewal channels.
+    pub fn current(&self) -> std::result::Result<(), PortError> {
+        if self.link.has_changed().is_ok() && Arc::ptr_eq(&self.port, &renewal::current(&self.link)) {
             Ok(())
         } else {
             Err(PortError::Revoked)
         }
+    }
+
+    /// Read one bounded history page for the enrolled session.
+    /// The caller still needs a verified turn mapping before projecting text.
+    ///
+    /// # Errors
+    /// Rejects changed sessions, generations, oversized pages and renewal.
+    pub async fn history(&self, params: harw_protocol::session_wire::HistoryParams)
+        -> std::result::Result<Vec<FrameEnvelope>, PortError>
+    {
+        if params.session_id != self.session || !(1..=64).contains(&params.limit) {
+            return Err(PortError::Revoked);
+        }
+        let limit = params.limit as usize;
+        let generation = params.before.generation;
+        self.current()?;
+        let frames = self.port.history(params).await?;
+        self.current()?;
+        if frames.len() > limit || frames.iter().any(|f|
+            f.session_id != self.session || f.cursor.generation != generation)
+        {
+            return Err(PortError::Revoked);
+        }
+        Ok(frames)
     }
 
     /// Forward only operations for the pinned work ID.
