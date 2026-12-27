@@ -557,8 +557,8 @@ fn build_anthropic_tools(
 ///
 /// # Description
 /// Jede Zeile der Capability-Tabelle ist Claude 4.5 oder neuer.
-/// `has_preserved_thinking` ergänzt die dokumentierten neueren IDs ohne eigene
-/// Zeile; gerade sie beantworten ein geändertes Präfix mit HTTP 400. Nur vom
+/// `has_preserved_thinking` ergänzt Schreibweisen mit Anbieter-Präfix; gerade
+/// diese Modelle können ein geändertes Präfix mit HTTP 400 beantworten. Nur vom
 /// offiziellen Host ist die Unterstützung sicher: Foundry-Deployments,
 /// Gateways und lokale Endpoints behalten den bisherigen Body, zumal auch die
 /// Absicherung in [`configure_thinking_binding`] nur dort greift. Ohne diese
@@ -3210,8 +3210,16 @@ mod tests {
         ] {
             let body = build_messages_body(model, DEFAULT_MAX_TOKENS, &request);
             assert_eq!(body["max_tokens"], 128_000, "{model}");
-            assert!(body.get("thinking").is_none(), "{model}");
-            assert!(body.get("output_config").is_none(), "{model}");
+            assert_eq!(
+                body["thinking"],
+                serde_json::json!({"type": "adaptive"}),
+                "{model}"
+            );
+            assert_eq!(
+                body["output_config"],
+                serde_json::json!({"effort": "medium"}),
+                "{model}"
+            );
         }
     }
 
