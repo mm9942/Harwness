@@ -353,3 +353,47 @@ impl Issuer {
         })
     }
 }
+
+impl Issuer {
+    /// Managed runner entry only. The caller already holds its lane permit.
+    /// Compare the reviewed revision inside the existing job record lock so
+    /// a pause/resume or cancellation cannot race an older dispatch decision.
+    pub(crate) fn claim_ready(
+        &self,
+        member: &VerifiedUserMembership,
+        job: &WorkId,
+        binding: [u8; 32],
+        revision: u64,
+        runner: &harw_job_runtime::RunnerId,
+    ) -> Result<JobClaim, HostError> {
+        let request = Request::Submit { job: job.clone() };
+        self.0.with_current(member, &request, |approved| {
+            let before = approved.load(&self.0.records)?;
+            if approved.binding != binding || before.revision != revision
+                || before.job.state != JobState::Ready || before.lease.is_some()
+                || before.completion.is_some() || before.cancellation.is_some()
+                || before.lease_epoch != 0
+            {
+                return Err(HostError::Revoked);
+            }
+            struct Refused;
+            impl From<StoreError> for Refused {
+                fn from(_: StoreError) -> Self { Self }
+            }
+            self.0.records.records().update_locked_checked(
+                job.as_str(),
+                |row| {
+                    let now = Timestamp::now();
+                    let ttl = now.duration_until(approved.expires).min(SignedDuration::from_secs(30));
+                    if row != &before || ttl <= SignedDuration::ZERO || row.not_before > now {
+                        return Err(Refused);
+                    }
+                    Ok(harw_job_store::mechanics::claim(
+                        row, runner.as_str(), ttl, now, WorkId::new().as_str().to_owned(),
+                    )?)
+                },
+                || approved.check(Timestamp::now()).map_err(|_| Refused),
+            ).map_err(|_| HostError::Revoked)
+        })
+    }
+}
