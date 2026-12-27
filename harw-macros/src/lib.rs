@@ -117,6 +117,7 @@ mod tool;
 mod traced;
 mod util;
 mod warden_actions;
+include!("py_operation.rs");
 
 #[cfg(test)]
 mod test_support;
