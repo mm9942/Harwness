@@ -443,28 +443,39 @@ pub(super) async fn assemble_round_request(
         }
     }
 
-    if let Some(projection) = &projection {
-        tools.retain(|spec| projection.allows_current(session, spec));
-        if let Some(fragment) = instruction_fragment(
-            "tool.discovery.v1",
-            "turn_loop.tool_discovery",
-            concat!(
-                "Use tool.discover to find available tools by name. Batch independent lookups ",
-                "in one call with a queries array. Use the callable schemas from discovery ",
-                "directly in the next model round. Continue a result page with its query and ",
-                "cursor. Use tool.describe for an exact name whose schema is still missing. ",
-                "Proceed with the task once a suitable tool is ready. Access and approval ",
-                "checks apply to every tool call."
-            ),
-        ) {
+    let capabilities = if let Some(projection) = projection {
+        let names = projection.project(session, &mut tools)?;
+        // A provider can retire while handoffs are being composed. Without
+        // discovery, guidance must fall back to the remaining actual schemas.
+        let available = super::discovery::discovery_available(|name| {
+            tools.iter().any(|tool| tool.name() == name)
+        });
+        if available
+            && let Some(fragment) = instruction_fragment(
+                "tool.discovery.v1",
+                "turn_loop.tool_discovery",
+                concat!(
+                    "Use tool.discover to find available tools by name. Batch independent lookups ",
+                    "in one call with a queries array. Use the callable schemas from discovery ",
+                    "directly in the next model round. Continue a result page with its query and ",
+                    "cursor. Use tool.describe for an exact name whose schema is still missing. ",
+                    "Proceed with the task once a suitable tool is ready. Access and approval ",
+                    "checks apply to every tool call."
+                ),
+            )
+        {
             fragments.push(fragment);
         }
-    }
+        available.then_some(names)
+    } else {
+        None
+    };
 
-    // Recompute after live admission on every round. Revealed schemas remain
-    // callable in tools without changing baseline or workflow instructions.
-    let tool_names = super::discovery::instruction_names(&tools, projection.as_ref());
-    drop(projection);
+    // Keep baseline and workflow guidance stable across schema reveals.
+    let tool_names: Vec<&str> = match &capabilities {
+        Some(names) => names.iter().map(String::as_str).collect(),
+        None => tools.iter().map(harw_tools::ToolSpec::name).collect(),
+    };
     let mut selected = if personal.is_some() {
         super::InstructionAssembly {
             loaded: super::personal::PersonalTurn::baseline(),

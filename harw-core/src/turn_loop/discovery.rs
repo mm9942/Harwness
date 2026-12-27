@@ -13,7 +13,7 @@ use harw_tools::spec::TOOL_DESCRIBE_NAME;
 use harw_tools::{ToolCall, ToolExecutionContext, ToolSpec};
 use harw_types::{ContentDigest, ItemId};
 
-use super::{collect_tool_catalog, tool_enabled};
+use super::collect_tool_catalog;
 use crate::activation::ToolExposure;
 use crate::{AgentSession, CoreResult};
 
@@ -151,63 +151,68 @@ impl ProgressiveTools {
 
     fn can_project(&self, catalog: &[AdmittedTool]) -> bool {
         self.enabled
-            && [TOOL_DISCOVER_NAME, TOOL_DESCRIBE_NAME]
-                .iter()
-                .all(|required| catalog.iter().any(|tool| tool.full.name() == *required))
+            && discovery_available(|name| catalog.iter().any(|tool| tool.full.name() == name))
     }
+}
+
+pub(super) fn discovery_available(has: impl Fn(&str) -> bool) -> bool {
+    has(TOOL_DISCOVER_NAME) && has(TOOL_DESCRIBE_NAME)
 }
 
 /// A short-lived projection retained while request context is assembled.
 pub(super) struct DiscoveryProjection {
     catalog_salt: ItemId,
     epoch: u64,
-    deferred: BTreeSet<String>,
-    visible: BTreeMap<String, (Arc<dyn ToolProvider>, ContentDigest)>,
+    // Keep an entry even when its source expires during composition. It
+    // must never be mistaken for a newly generated handoff.
+    registered: BTreeMap<String, (Option<Reveal>, ToolExposure)>,
 }
 
 impl DiscoveryProjection {
-    pub(super) fn allows_current(&self, session: &AgentSession, spec: &ToolSpec) -> bool {
+    /// Validate both surfaces together. The prompt sees capabilities. The
+    /// provider receives only the schemas currently exposed for this visit.
+    pub(super) fn project(
+        &self,
+        session: &AgentSession,
+        tools: &mut Vec<ToolSpec>,
+    ) -> CoreResult<Vec<String>> {
         // A mode or route can be replaced and restored with identical specs.
         // Only this visit may use its projected tools and generated handoffs.
         let current = session.progressive_tools();
-        if self.catalog_salt != current.catalog_salt
-            || self.epoch != current.epoch
-            || self.deferred.contains(spec.name())
-        {
-            return false;
+        if self.catalog_salt != current.catalog_salt || self.epoch != current.epoch {
+            tools.clear();
+            return Ok(Vec::new());
         }
-        let Some((source, digest)) = self.visible.get(spec.name()) else {
-            // Generated handoffs were composed alongside the canonical tools.
-            return true;
-        };
-        let ToolSpec::Function(function) = spec;
-        tool_enabled(session, source.as_ref(), &function.name)
-            && source.tools().into_iter().any(|current| {
-                current.name() == spec.name()
-                    && serde_json::to_vec(&current)
-                        .is_ok_and(|bytes| ContentDigest::of(&bytes) == *digest)
-            })
-            && source.tool_source_is_current()
-    }
-}
 
-/// Build instruction input only from the already revalidated wire surface.
-/// Discovery may add callable schemas for a visit. It must not rewrite the
-/// system instructions. Generated handoffs have no registered catalog entry.
-pub(super) fn instruction_names<'a>(
-    tools: &'a [ToolSpec],
-    projection: Option<&DiscoveryProjection>,
-) -> Vec<&'a str> {
-    tools
-        .iter()
-        .map(ToolSpec::name)
-        .filter(|name| {
-            projection.is_none_or(|view| {
-                RESIDENT_TOOL_NAMES.contains(name)
-                    || (!view.visible.contains_key(*name) && !view.deferred.contains(*name))
-            })
-        })
-        .collect()
+        // One fresh activation- and alias-filtered traversal. Avoid asking
+        // the source for its entire inventory once per deferred tool.
+        let live = collect_tool_catalog(session, false)?;
+        let mut names = Vec::with_capacity(tools.len());
+        tools.retain(|spec| {
+            let name = spec.name();
+            let found = live.binary_search_by(|tool| tool.full.name().cmp(name));
+            let tier = match (self.registered.get(name), found) {
+                (Some((Some(original), tier)), Ok(index)) if original.matches(&live[index]) => {
+                    *tier
+                }
+                // Disconnected sources can still reserve an alias. Use
+                // dispatch's ownership check even when no schema was admitted.
+                (None, Err(_)) => {
+                    let ToolSpec::Function(function) = spec;
+                    if !super::delegation::may_offer_generated_tool(session, &[], &function.name) {
+                        return false;
+                    }
+                    ToolExposure::Resident
+                }
+                _ => return false,
+            };
+            if matches!(tier, ToolExposure::Resident | ToolExposure::Deferred) {
+                names.push(name.to_owned());
+            }
+            tier == ToolExposure::Resident
+        });
+        Ok(names)
+    }
 }
 
 /// All admitted specs for the workflow compiler, plus names to defer only
@@ -228,8 +233,7 @@ pub(super) fn prepare_model_catalog(
     let mut projection = DiscoveryProjection {
         catalog_salt: state.catalog_salt.clone(),
         epoch: state.epoch,
-        deferred: BTreeSet::new(),
-        visible: BTreeMap::new(),
+        registered: BTreeMap::new(),
     };
     let mut tools = Vec::with_capacity(catalog.len());
     for tool in catalog {
@@ -242,16 +246,10 @@ pub(super) fn prepare_model_catalog(
         } else {
             ToolExposure::Deferred
         };
-        if tier == ToolExposure::Resident
-            && let Some(digest) = tool.descriptor_digest()
-        {
-            projection.visible.insert(
-                tool.full.name().to_owned(),
-                (Arc::clone(&tool.source), digest),
-            );
-        } else {
-            projection.deferred.insert(tool.full.name().to_owned());
-        }
+        projection.registered.insert(
+            tool.full.name().to_owned(),
+            (Reveal::from_current(&tool), tier),
+        );
         tools.push(if revealed {
             tool.full
         } else {
@@ -534,6 +532,7 @@ mod tests {
     use harw_extension_api::ExtensionRegistryBuilder;
     use harw_tools::{FunctionToolSpec, JsonSchema, ToolExecutor, ToolName};
     use harw_types::AgentRole;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const DEFERRED: [&str; 6] = [
         "mcp.fixture.lookup0",
@@ -547,11 +546,27 @@ mod tests {
     /// Offers a shorter authored description for each of its tools.
     struct Fixture {
         specs: Vec<ToolSpec>,
+        changed: AtomicBool,
     }
 
     impl ToolProvider for Fixture {
+        fn activation_name(&self, name: &ToolName) -> Option<&str> {
+            (self.changed.load(Ordering::Acquire) && name.as_str() == "transfer_to_reserved")
+                .then_some("offline.fixture")
+        }
+
         fn tools(&self) -> Vec<ToolSpec> {
-            self.specs.clone()
+            let mut tools = self.specs.clone();
+            if self.changed.load(Ordering::Acquire) {
+                tools.retain(|spec| spec.name() != DEFERRED[0]);
+                for ToolSpec::Function(tool) in &mut tools {
+                    if tool.name.as_str() == DEFERRED[1] {
+                        tool.strict = !tool.strict;
+                    }
+                }
+                tools.push(full_spec("transfer_to_fixture"));
+            }
+            tools
         }
 
         fn model_tool_spec(&self, name: &ToolName) -> Option<ToolSpec> {
@@ -580,7 +595,12 @@ mod tests {
     }
 
     fn fixture_session() -> AgentSession {
+        fixture_session_with_provider().0
+    }
+
+    fn fixture_session_with_provider() -> (AgentSession, Arc<Fixture>) {
         let provider = Arc::new(Fixture {
+            changed: AtomicBool::new(false),
             specs: RESIDENT_TOOL_NAMES
                 .iter()
                 .chain(&DEFERRED)
@@ -589,13 +609,13 @@ mod tests {
         });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let registry = ExtensionRegistryBuilder::default()
-            .tool_provider(provider)
+            .tool_provider(provider.clone())
             .build();
         let mut session = AgentSession::new(AgentRole::Assistant, None, registry, tx)
             .with_activation(SessionActivation::new(ToolProfile::Full));
         session.set_compact_tool_schemas(true);
         session.set_progressive_tool_metadata(true);
-        session
+        (session, provider)
     }
 
     fn describe(
@@ -626,12 +646,10 @@ mod tests {
     }
 
     fn visible(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
-        let (tools, projection) = prepare_model_catalog(session)?;
+        let (mut tools, projection) = prepare_model_catalog(session)?;
         let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
-        Ok(tools
-            .into_iter()
-            .filter(|spec| projection.allows_current(session, spec))
-            .collect())
+        projection.project(session, &mut tools)?;
+        Ok(tools)
     }
 
     fn select(specs: Vec<ToolSpec>, names: &[&str]) -> Vec<ToolSpec> {
@@ -677,20 +695,48 @@ mod tests {
     #[test]
     fn reveal_changes_callability_without_rewriting_instruction_inputs() -> TestResult {
         let mut session = fixture_session();
-        let before = visible(&session)?;
+        let (mut before, initial) = prepare_model_catalog(&session)?;
+        before.push(full_spec("transfer_to_fixture"));
+        let initial = initial.ok_or(TestError::Missing("initial projection"))?;
+        let expected = initial.project(&session, &mut before)?;
+        assert!(expected.iter().any(|name| name == DEFERRED[0]));
+        assert!(expected.iter().any(|name| name == "transfer_to_fixture"));
+        assert!(!before.iter().any(|tool| tool.name() == DEFERRED[0]));
         discover(&mut session, serde_json::json!({"query": DEFERRED[0]}))?;
         let (mut tools, view) = prepare_model_catalog(&session)?;
         let view = view.ok_or(TestError::Missing("discovery projection"))?;
         tools.push(full_spec("transfer_to_fixture"));
-        tools.retain(|spec| view.allows_current(&session, spec));
-        assert!(instruction_names(&tools, None).contains(&DEFERRED[0]));
-        let mut expected = instruction_names(&before, None);
-        expected.push("transfer_to_fixture");
-        assert_eq!(instruction_names(&tools, Some(&view)), expected);
+        assert_eq!(view.project(&session, &mut tools)?, expected);
+        assert!(tools.iter().any(|tool| tool.name() == DEFERRED[0]));
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.name() == "transfer_to_fixture")
+        );
 
         session.set_progressive_tool_metadata(false);
-        tools.retain(|spec| view.allows_current(&session, spec));
-        assert!(instruction_names(&tools, Some(&view)).is_empty());
+        assert!(view.project(&session, &mut tools)?.is_empty());
+        assert!(tools.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_instructions_skip_removed_changed_and_reassigned_names() -> TestResult {
+        let (session, provider) = fixture_session_with_provider();
+        let (mut tools, view) = prepare_model_catalog(&session)?;
+        let view = view.ok_or(TestError::Missing("discovery projection"))?;
+        tools.push(full_spec("transfer_to_fixture"));
+        tools.push(full_spec("transfer_to_reserved"));
+        provider.changed.store(true, Ordering::Release);
+        let names = view.project(&session, &mut tools)?;
+        assert!(!names.iter().any(|name| name == DEFERRED[0]));
+        assert!(!names.iter().any(|name| name == DEFERRED[1]));
+        assert!(names.iter().any(|name| name == DEFERRED[2]));
+        for unavailable in ["transfer_to_fixture", "transfer_to_reserved"] {
+            assert!(!names.iter().any(|name| name == unavailable));
+            assert!(!tools.iter().any(|tool| tool.name() == unavailable));
+        }
+        assert!(!tools.iter().any(|tool| DEFERRED.contains(&tool.name())));
         Ok(())
     }
 

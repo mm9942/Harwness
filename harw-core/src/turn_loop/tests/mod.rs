@@ -11775,13 +11775,11 @@ fn discovery_call(arguments: serde_json::Value) -> ToolCall {
 }
 
 fn discovery_next_model_tools(session: &AgentSession) -> TestResult<Vec<ToolSpec>> {
-    let (tools, projection) =
+    let (mut tools, projection) =
         super::discovery::prepare_model_catalog(session).map_err(ctx("next model catalog"))?;
     let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
-    Ok(tools
-        .into_iter()
-        .filter(|tool| projection.allows_current(session, tool))
-        .collect())
+    projection.project(session, &mut tools)?;
+    Ok(tools)
 }
 
 #[test]
@@ -11802,11 +11800,9 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
         let (tools, projection) = super::discovery::prepare_model_catalog(&session)
             .map_err(ctx("current discovery projection"))?;
         let projection = projection.ok_or(TestError::Missing("discovery projection"))?;
-        let resident = tools
-            .iter()
-            .find(|spec| spec.name() == TOOL_DESCRIBE_NAME)
-            .ok_or(TestError::Missing("resident descriptor"))?;
-        assert!(projection.allows_current(&session, resident));
+        let mut live = tools.clone();
+        projection.project(&session, &mut live)?;
+        assert!(live.iter().any(|spec| spec.name() == TOOL_DESCRIBE_NAME));
         if mode_switch {
             session.set_mode(crate::mode::InteractionMode::Plan);
             session.set_mode(crate::mode::InteractionMode::Chat);
@@ -11814,7 +11810,9 @@ fn delayed_tool_description_expires_across_mode_or_provider_round_trip() -> Test
             session.set_active_provider(Some(harw_types::ProviderId::from("other")));
             session.set_active_provider(None);
         }
-        assert!(!projection.allows_current(&session, resident));
+        let mut expired = tools;
+        assert!(projection.project(&session, &mut expired)?.is_empty());
+        assert!(expired.is_empty());
         assert!(
             discovery_next_model_tools(&session)?
                 .iter()
@@ -12221,14 +12219,11 @@ fn same_turn_approval_replay_keeps_exact_selection_without_promoting_history() -
         .map_err(ctx("typed approval replay"))?;
     assert_eq!(resumed.call.id, pending.id);
     assert_eq!(resumed.call.arguments, pending.arguments);
-    let (specs, projection) =
+    let (mut specs, projection) =
         prepare_model_catalog(&session).map_err(ctx("replay tool surface"))?;
     let projection = projection.ok_or(TestError::Missing("progressive schema projection"))?;
-    let names: Vec<_> = specs
-        .iter()
-        .filter(|spec| projection.allows_current(&session, spec))
-        .map(ToolSpec::name)
-        .collect();
+    projection.project(&session, &mut specs)?;
+    let names: Vec<_> = specs.iter().map(ToolSpec::name).collect();
     assert!(names.contains(&"fs.write"));
     assert!(!names.contains(&"fs.read"));
     Ok(())
