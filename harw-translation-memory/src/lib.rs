@@ -4,6 +4,8 @@
 //! Never deserialize authorization from a model. Do not reuse a deleted incarnation.
 #![forbid(unsafe_code)]
 
+pub mod review;
+
 use harw_app_adapter::private_job::{Digest, Evidence, Frontier, JobPlan, JobRef, PieceRef, Purpose};
 use harw_secrets::{CryptoPolicy, DekWrapper, SecretId, SecretRecord, envelope};
 use secrecy::{ExposeSecret, SecretVec};
@@ -113,6 +115,8 @@ impl Fact {
 struct Witness {
     chapter: u64, paragraph: u64, range: (u32,u32), span: (u32,u32),
     group: Digest, hash: Digest, chunker: u16, quote_hash: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed: Option<review::Provenance>,
 }
 impl Witness {
     fn piece(&self, s: &Scope) -> PieceRef {
@@ -168,7 +172,8 @@ pub struct Memory<'a, S> {
 
 impl Grant<'_> {
     fn check(&self, scope: &Scope, now: u64, piece: PieceRef) -> Result<()> {
-        if piece != self.target || !self.opted_in || self.scope != scope || self.job.owner != scope.owner
+        if self.subject == 0 || self.sense == 0 || !self.plan.retention.curated
+            || piece != self.target || !self.opted_in || self.scope != scope || self.job.owner != scope.owner
             || !scope.contains(&piece) || now >= self.expires_at
             || self.graph_revision != self.plan.graph_revision
             || !self.plan.ordered_piece_refs.contains(&piece)
@@ -216,9 +221,18 @@ impl<'a, S: Custody> Memory<'a, S> {
     /// Native review only. One sense identifies one assertion history.
     pub fn confirm(&mut self, grant: &Grant<'_>, expected: Head, now: u64,
                    review: Review, decision: Decision, original_run: &str) -> Result<Head> {
-        let d = decision;
+        let row = self.prepare(grant, expected, now, &review, decision, original_run, None)?;
+        let mut book = self.read(expected)?;
+        if !book.append(row, review)? { return Ok(expected); }
+        self.write(expected, book)
+    }
+
+    fn prepare(&self, grant: &Grant<'_>, expected: Head, now: u64,
+               review: &Review, d: Decision, original_run: &str,
+               reviewed: Option<review::Provenance>) -> Result<Row> {
         grant.check(&self.scope, now, d.piece)?;
-        if grant.subject != d.subject || grant.sense != d.sense || !grant.plan.retention.curated || d.expires_at <= now
+        if grant.subject != d.subject || grant.sense != d.sense || d.expires_at <= now
+            || d.expires_at > grant.expires_at
             || d.subject == 0 || d.sense == 0 || !d.fact.valid(d.subject)
             || (d.locked && !matches!(review, Review::UserCorrection))
         { return Err(Error::Denied); }
@@ -240,20 +254,10 @@ impl<'a, S: Custody> Memory<'a, S> {
         let witness = Witness { chapter: p.chapter_or_spine_occurrence, paragraph: p.paragraph,
             range: p.utf8_range, span: d.span, group: p.protected_group_digest,
             hash: p.source_hash, chunker: p.chunker_version,
-            quote_hash: Sha256::digest(quote.as_bytes()).into() };
-        let mut book = self.read(expected)?;
-        if let Some(old) = book.rows.iter().rev().find(|r| r.subject == d.subject && r.sense == d.sense) {
-            if old.fact == d.fact && old.witness == witness && old.locked == d.locked
-                && old.expires_at == d.expires_at && old.graph_revision == grant.graph_revision {
-                return Ok(expected);
-            }
-            if !matches!(review, Review::UserCorrection) { return Err(Error::Conflict); }
-        }
-        if book.rows.len() >= 1024 { return Err(Error::Limit); }
-        book.rows.push(Row { subject: d.subject, sense: d.sense, fact: d.fact, witness,
+            quote_hash: Sha256::digest(quote.as_bytes()).into(), reviewed };
+        Ok(Row { subject: d.subject, sense: d.sense, fact: d.fact, witness,
             locked: d.locked, revision: expected.revision.checked_add(1).ok_or(Error::Limit)?,
-            expires_at: d.expires_at, graph_revision: grant.graph_revision });
-        self.write(expected, book)
+            expires_at: d.expires_at, graph_revision: grant.graph_revision })
     }
 
     /// Retrieve a single authorized sense. No enumeration or free-text search.
@@ -320,10 +324,30 @@ impl<'a, S: Custody> Memory<'a, S> {
     }
 
     pub fn forget(&mut self, expected: Head) -> Result<Head> {
+        // A valid head alone cannot authorize a tombstone in a different partition.
+        self.read(expected)?;
         let next = Head { revision: expected.revision.checked_add(1).ok_or(Error::Limit)?,
                           digest: [0;32] };
         self.store.replace(&self.scope, expected, next, None)?;
         Ok(next)
+    }
+}
+
+impl Book {
+    fn append(&mut self, row: Row, review: Review) -> Result<bool> {
+        if let Some(old) = self.rows.iter().rev()
+            .find(|r| r.subject == row.subject && r.sense == row.sense)
+        {
+            if old.fact == row.fact && old.witness == row.witness && old.locked == row.locked
+                && old.expires_at == row.expires_at && old.graph_revision == row.graph_revision
+            {
+                return Ok(false);
+            }
+            if !matches!(review, Review::UserCorrection) { return Err(Error::Conflict); }
+        }
+        if self.rows.len() >= 1024 { return Err(Error::Limit); }
+        self.rows.push(row);
+        Ok(true)
     }
 }
 
