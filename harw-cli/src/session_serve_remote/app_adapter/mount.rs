@@ -2,6 +2,7 @@
 //! Workbench approval per job in the private profile store, under the matching
 //! control lock. The remote port has no grant creation or update operation.
 use super::*;
+mod companion;
 use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
 use harw_protocol::PortError;
 use harw_session_host::{SessionHost, membership::UserMembershipResolver};
@@ -24,6 +25,8 @@ struct Permit {
     device: DeviceId,
     node: NodeId,
     installation_key: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    association: Option<[u8; 32]>,
     partition: [u8; 32],
     signer: [u8; 32],
     single_literal_slot: Option<std::num::NonZeroU64>,
@@ -57,6 +60,7 @@ struct Permit {
 // new port, and the weak visit cannot prolong the lifetime of the old port.
 #[derive(Clone)]
 struct Attachment {
+    companion: Option<Arc<companion::Session>>,
     visit: AppJobVisit,
     expires: Timestamp,
     original: bool,
@@ -209,7 +213,11 @@ impl Index {
             || p.gateway != self.gateway || p.gateway_key != self.gateway_key
             || p.tenant != member.tenant || p.user != member.user_id
             || p.device != member.device || p.node != member.node
-            || p.installation_key != member.key_fingerprint
+            || match p.association {
+                None => p.installation_key != member.key_fingerprint,
+                Some(id) => id == [0; 32] || p.installation_key == member.key_fingerprint
+                    || p.installation_key == p.gateway_key,
+            }
             || [p.partition, p.signer, p.installation_key, p.gateway_key].contains(&[0; 32])
             || p.membership_revision == 0 || p.resolve != (p.single_literal_slot.is_some() || p.page.is_some())
             || p.page.as_ref().is_some_and(|page| !page.valid() || p.single_literal_slot.is_some())
@@ -254,6 +262,7 @@ impl Index {
     // No transport callback or disk operation runs under the visits mutex.
     fn attach(
         &self, job: &ApprovedJob, visit: &AppJobVisit, first: bool,
+        companion: Option<Arc<companion::Enrollment>>,
     ) -> Result<bool, PortError> {
         let previous = self.visits.lock().map_err(|_| PortError::Revoked)?
             .get(&job.binding).cloned();
@@ -272,6 +281,7 @@ impl Index {
             return Err(PortError::Revoked);
         }
         visits.insert(job.binding, Attachment {
+            companion: companion.map(companion::Session::new),
             visit: visit.clone(), expires: job.expires, original,
         });
         Ok(original)
@@ -279,15 +289,25 @@ impl Index {
 
     fn check_origin(
         &self, origin: Origin<'_>, job: &ApprovedJob, request: &Request,
+        association: Option<[u8; 32]>,
     ) -> Result<(), PortError> {
         // The caller still checks the durable owner permit, claim, stage
         // and receipt on settlement. No reply is sent on that path.
-        if matches!(origin, Origin::Settlement(_)) { return Ok(()); }
+        if association.is_none() && matches!(origin, Origin::Settlement(_)) {
+            return Ok(());
+        }
         let attached = self.visits.lock().map_err(|_| PortError::Revoked)?
             .get(&job.binding).cloned().ok_or(PortError::Revoked)?;
+        match (association, attached.companion.as_ref()) {
+            (None, None) if !matches!(origin, Origin::Companion(_)) => {}
+            (Some(id), Some(session)) if !matches!(origin, Origin::Remote(_))
+                && session.current(id) => {}
+            _ => return Err(PortError::Revoked),
+        }
+        if matches!(origin, Origin::Settlement(_)) { return Ok(()); }
         if attached.expires != job.expires || attached.expires <= Timestamp::now()
             || attached.visit.member() != &job.member || !attached.visit.current()
-            || matches!(origin, Origin::Remote(v) if !attached.visit.same_connection(v))
+            || matches!(origin, Origin::Remote(v) | Origin::Companion(v) if !attached.visit.same_connection(v))
             || !allowed_on_visit(attached.original, request)
         {
             return Err(PortError::Revoked);
@@ -297,6 +317,24 @@ impl Index {
 }
 
 impl GrantIndex for Index {
+    fn attributed(
+        &self, visit: &AppJobVisit, call: &harw_protocol::app_adapter::companion::Call,
+        effect: impl FnOnce(&ApprovedJob) -> Result<Reply, HostError>,
+    ) -> Result<harw_protocol::app_adapter::companion::Response, HostError> {
+        self.with_current(Origin::Companion(visit), call.request(), |job| {
+            // The grant read lock excludes replacement while the proof is
+            // consumed. Never call a verifier with the visits mutex held.
+            let session = self.visits.lock().map_err(|_| HostError::Revoked)?
+                .get(&job.binding).and_then(|a| a.companion.clone())
+                .ok_or(HostError::Revoked)?;
+            session.handle(job.binding, call, || {
+                self.check_origin(Origin::Companion(visit), job, call.request(),
+                    Some(session.association_id())).map_err(|_| HostError::Revoked)?;
+                effect(job)
+            })
+        })
+    }
+
     fn with_current<T>(
         &self,
         origin: Origin<'_>,
@@ -304,7 +342,7 @@ impl GrantIndex for Index {
         effect: impl FnOnce(&ApprovedJob) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let member = match origin {
-            Origin::Remote(visit) => visit.member(),
+            Origin::Remote(visit) | Origin::Companion(visit) => visit.member(),
             Origin::Dispatch(member) | Origin::Settlement(member) => member,
         };
         let mut effect = Some(effect);
@@ -313,10 +351,10 @@ impl GrantIndex for Index {
             let (_hold, bytes) = read_grant(&self.records, request.job())?;
             let (permit, job) = self.resolve(member, request, &bytes).map_err(|_| PortError::Revoked)?;
             self.live(member, &permit).map_err(|_| PortError::Revoked)?;
-            self.check_origin(origin, &job, request)?;
+            self.check_origin(origin, &job, request, permit.association)?;
             reply = Some(effect.take().ok_or(PortError::Revoked)?(&job));
             self.live(member, &permit).map_err(|_| PortError::Revoked)?;
-            self.check_origin(origin, &job, request)?;
+            self.check_origin(origin, &job, request, permit.association)?;
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
         reply.ok_or(HostError::Revoked)?
@@ -361,6 +399,7 @@ struct ReviewedInstallation<'a> {
     pub generation: u32,
     pub workspace: WorkspaceId,
     pub installation_key: [u8; 32],
+    pub companion: Option<Arc<companion::Enrollment>>,
     pub partition: [u8; 32],
     pub signer: [u8; 32],
     // Only supplied by the native owner's reviewed compiler projection.
@@ -388,9 +427,13 @@ impl Issuer {
     ) -> Result<IssuedRegistration, HostError> {
         let index = &self.0;
         let now = Timestamp::now();
+        let association = match &reviewed.companion {
+            Some(owner) => Some(owner.reviewed(index, member, &reviewed)?),
+            None if reviewed.installation_key == member.key_fingerprint => None,
+            None => return Err(HostError::Revoked),
+        };
         if !reviewed.visit.belongs_to(&self.1) || reviewed.visit.member() != member
             || !reviewed.visit.current() || reviewed.installation_key == [0; 32]
-            || reviewed.installation_key != member.key_fingerprint
             || reviewed.signer != reviewed.stage.admission.principal.signing_lineage
             || reviewed.resolve != (reviewed.single_literal_slot.is_some() || reviewed.stage.page.is_some())
             || reviewed.stage.page.is_some() && reviewed.single_literal_slot.is_some()
@@ -410,7 +453,7 @@ impl Issuer {
             gateway: index.gateway.clone(), gateway_key: index.gateway_key,
             tenant: member.tenant.clone(), user: member.user_id.clone(),
             device: member.device.clone(), node: member.node.clone(),
-            installation_key: reviewed.installation_key,
+            installation_key: reviewed.installation_key, association,
             partition: reviewed.partition, signer: reviewed.signer,
             single_literal_slot: reviewed.single_literal_slot,
             page: reviewed.stage.page.map(|p| p.projection().clone()),
@@ -444,12 +487,20 @@ impl Issuer {
             if !reviewed.visit.current() { return Err(PortError::Revoked); }
             // Reserve bounded capacity first. Readers cannot use the attachment
             // until they can read the complete permit under this grant lock.
-            let original = index.attach(&job, reviewed.visit, previous.is_none())?;
+            if let Some(owner) = &reviewed.companion {
+                owner.current().map_err(|_| PortError::Revoked)?;
+            }
+            let original = index.attach(
+                &job, reviewed.visit, previous.is_none(), reviewed.companion.clone(),
+            )?;
             if previous.is_none() && records.write_control(&name, &bytes).is_err() {
                 index.visits.lock().map_err(|_| PortError::Revoked)?.remove(&job.binding);
                 return Err(PortError::Revoked);
             }
             if !reviewed.visit.current() { return Err(PortError::Revoked); }
+            if let Some(owner) = &reviewed.companion {
+                owner.current().map_err(|_| PortError::Revoked)?;
+            }
             registration = Some((job.binding, previous.is_none(), original));
             Ok(())
         };
@@ -459,7 +510,7 @@ impl Issuer {
         })?;
         let (binding, first_issue, original) = registration.ok_or(HostError::Revoked)?;
         Ok(IssuedRegistration {
-            binding, first_issue, job: permit.job, session: permit.session, generation: permit.generation,
+            binding, first_issue, association, job: permit.job, session: permit.session, generation: permit.generation,
             expires: permit.expires, partition: permit.partition, signer: permit.signer,
             installation_key: permit.installation_key, device: permit.device,
             tenant: permit.tenant, profile: permit.profile, gateway: permit.gateway,
@@ -477,6 +528,7 @@ impl Issuer {
 struct IssuedRegistration {
     // A retry following a lost response must restore, never initialize new custody.
     first_issue: bool,
+    association: Option<[u8; 32]>,
     binding: [u8; 32],
     job: WorkId,
     session: SessionId,
