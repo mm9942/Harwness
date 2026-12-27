@@ -433,9 +433,15 @@ pub(crate) fn job_line_with_badge(
     let name_width = display_width(&row.name);
     let full_right = format!(" {} {}", row.state_label(), row.runtime);
     let short_right = format!(" {}", row.state_label());
+    // Use the persisted completion time, not the current render clock or a guessed timestamp.
+    let dated_right = row.ended_at.filter(|_| !row.active).map(|at| format!("{full_right} {at}"));
     let name_reserve = name_width.min(8);
     // `compact`: statt des Labels steht die kompakte Marke (PL-100 WP 3.5).
-    let (right, compact) = if name_reserve.saturating_add(display_width(&full_right)) <= available {
+    let (right, compact) = if let Some(dated) = dated_right.filter(|label| {
+        name_reserve.saturating_add(display_width(label)) <= available
+    }) {
+        (dated, false)
+    } else if name_reserve.saturating_add(display_width(&full_right)) <= available {
         (full_right, false)
     } else if name_reserve.saturating_add(display_width(&short_right)) <= available {
         (short_right, false)
@@ -1064,6 +1070,20 @@ mod tests {
                "owner":{owner},"created_at":"2026-01-01T00:00:00Z",
                "notify_every_secs":60}}"#
         )
+    }
+
+    #[test]
+    fn finished_job_line_uses_persisted_timestamp_when_space_permits() -> TestResult {
+        let status = status_of(
+            &meta_json("succeeded", r#""ended_at":"2026-01-01T00:00:05Z","#, r#"{"session":"uia"}"#),
+            &[],
+        )?;
+        let job = JobRow::from_status(&status);
+        let wide = job_line(&job, false, 120, Theme::Dark);
+        let text: String = wide.spans.iter().map(|span| span.content.as_ref()).collect();
+        assert!(text.contains("2026-01-01T00:00:05Z"), "{text}");
+        assert!(job_line(&job, false, 20, Theme::Dark).width() <= 20);
+        Ok(())
     }
 
     /// TUI-05 (R18 F9): ein fehlgeschlagener Job zeigt seinen Grund in der
