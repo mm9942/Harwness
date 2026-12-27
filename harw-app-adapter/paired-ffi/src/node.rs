@@ -1,0 +1,351 @@
+//! Rust-only composition for an already enrolled app. No second session,
+//! transport, signer or raw SessionPort is constructed by this module.
+use super::*;
+use harwness_sdk::{RemoteHarwness, RemoteSource};
+use harw_types::TurnId;
+use harw_secrets::DekWrapper;
+use std::{collections::BTreeMap, path::PathBuf, sync::RwLock,
+          time::{Duration, Instant, SystemTime}};
+
+type Keys = Arc<dyn DekWrapper + Send + Sync>;
+
+/// Trusted native snapshot after membership and installation verification.
+/// Never populate from Android arguments, model output or a peer label.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Installation {
+    pub partition: [u8; 32],
+    pub installation_key: [u8; 32],
+    pub signer: [u8; 32],
+    pub device: String,
+    pub tenant: String,
+    pub profile: String,
+    pub gateway: String,
+    pub gateway_key: [u8; 32],
+    pub membership_revision: u64,
+    pub host_epoch: u64,
+}
+
+pub struct Custody {
+    pub directory: PathBuf,
+    pub intent: Keys,
+    pub recipient: Keys,
+}
+
+pub struct Issued {
+    pub installation: Installation,
+    pub job: WorkId,
+    pub session: SessionId,
+    pub generation: u32,
+    /// Exact Issuer::issue return value. Never hash a reserialized permit.
+    pub binding: [u8; 32],
+    pub expires: SystemTime,
+}
+
+#[derive(Default)]
+pub struct JobPermissions {
+    pub result: bool,
+    pub resolve: bool,
+    pub pause: bool,
+    pub resume: bool,
+    pub cancel: bool,
+    pub recipient: [u8; 32],
+    /// Set only after the native compiler checks a single literal slot.
+    /// Keep absent for protected inline groups and multi-slot projections.
+    pub single_literal_slot: Option<u64>,
+}
+
+struct Lease {
+    port: Arc<PairedAppPort>,
+    active: Arc<AtomicBool>,
+    revoked: AtomicBool,
+    deadline: Instant,
+    expires: SystemTime,
+    parent: Option<Arc<Lease>>,
+}
+impl CurrentGrant for Lease {
+    fn current(&self) -> bool {
+        self.port.current().is_ok() && self.active.load(Ordering::Acquire) && !self.revoked.load(Ordering::Acquire)
+            && Instant::now() < self.deadline && SystemTime::now() < self.expires
+            && self.parent.as_ref().is_none_or(|p| p.current())
+    }
+}
+struct Entry {
+    approval: Approval,
+    lease: Arc<Lease>,
+    generation: u32,
+    // A conflicting confirmation invalidates every derived reader.
+    confirmed: Option<(TurnId, Cursor, Cursor)>,
+}
+
+enum Client { Sdk(Arc<RemoteHarwness>), Mobile(Arc<MobileVisit>) }
+pub enum Origin<'a> { Sdk(&'a RemoteSource), Mobile(&'a Arc<MobileVisit>) }
+impl<'a> From<&'a RemoteSource> for Origin<'a> {
+    fn from(value: &'a RemoteSource) -> Self { Self::Sdk(value) }
+}
+impl<'a> From<&'a Arc<MobileVisit>> for Origin<'a> {
+    fn from(value: &'a Arc<MobileVisit>) -> Self { Self::Mobile(value) }
+}
+
+pub struct NodeEnrollment {
+    client: Client,
+    installation: Installation,
+    custody: Custody,
+    active: Arc<AtomicBool>,
+    entries: RwLock<BTreeMap<u64, Entry>>,
+}
+
+fn recipient(wrapper: &dyn DekWrapper) -> Option<[u8; 32]> {
+    let bytes = serde_json::to_vec(&(wrapper.profile_id(), wrapper.key_id(),
+        wrapper.key_generation())).ok()?;
+    Some(blake3::derive_key("harwness.app-adapter.recipient.v1", &bytes))
+}
+
+impl NodeEnrollment {
+    /// The installation owner retains the returned object for rotation
+    /// and logout. Every replacement needs fresh issuer evidence.
+    pub fn from_existing(client: Arc<RemoteHarwness>, installation: Installation,
+                         custody: Custody) -> Option<Arc<Self>> {
+        let s = client.source();
+        let i = &installation;
+        if s.is_local() || s.node_id() != Some(i.gateway.as_str())
+            || s.key_fingerprint() != Some(&i.gateway_key)
+        { return None; }
+        Self::bind(Client::Sdk(client), installation, custody)
+    }
+
+    /// Called only by the native owner under its current-link guard.
+    pub fn from_mobile(visit: Arc<MobileVisit>, installation: Installation,
+                       custody: Custody) -> Option<Arc<Self>> {
+        if !visit.matches(&installation) { return None; }
+        Self::bind(Client::Mobile(visit), installation, custody)
+    }
+
+    fn bind(client: Client, installation: Installation, custody: Custody) -> Option<Arc<Self>> {
+        let i = &installation;
+        if [i.partition, i.installation_key, i.signer, i.gateway_key].contains(&[0; 32])
+            || [i.device.as_str(), i.tenant.as_str(), i.profile.as_str()].iter().any(|v| v.trim().is_empty())
+            || i.membership_revision == 0 || i.host_epoch == 0
+            || recipient(custody.intent.as_ref())? == recipient(custody.recipient.as_ref())? {
+            return None;
+        }
+        Some(Arc::new(Self { client, installation, custody,
+            active: Arc::new(AtomicBool::new(true)), entries: RwLock::new(BTreeMap::new()) }))
+    }
+
+    pub fn install(self: &Arc<Self>) -> bool {
+        registration::install_native_owner(self.clone())
+    }
+
+    /// Call from the native connection, membership, package, enrollment and
+    /// key-rotation observers before publishing the replacement.
+    pub fn disconnect(&self) {
+        self.active.store(false, Ordering::Release);
+        if let Ok(mut entries) = self.entries.write() { entries.clear(); }
+    }
+
+    pub fn revoke(&self, reference: u64) {
+        if let Ok(entries) = self.entries.read() {
+            if let Some(entry) = entries.get(&reference) {
+                entry.lease.revoked.store(true, Ordering::Release);
+            }
+        } else {
+            self.active.store(false, Ordering::Release);
+        }
+    }
+
+    fn lease<'a>(&self, source: impl Into<Origin<'a>>, issued: &Issued) -> Option<Arc<Lease>> {
+        let ttl = issued.expires.duration_since(SystemTime::now()).ok()?;
+        if issued.installation != self.installation
+            || issued.binding == [0; 32] || ttl.is_zero() || ttl > Duration::from_secs(900)
+            || !self.active.load(Ordering::Acquire) { return None; }
+        let port = Arc::new(match (&self.client, source.into()) {
+            (Client::Sdk(client), Origin::Sdk(s)) if client.source() == s =>
+                PairedAppPort::Sdk(client.paired_app_port(issued.job.clone(), issued.session.clone())),
+            (Client::Mobile(v), Origin::Mobile(s)) if Arc::ptr_eq(v, s) && v.matches(&self.installation) =>
+                PairedAppPort::Mobile(v.clone(), issued.job.clone(), issued.session.clone()),
+            _ => return None,
+        });
+        port.current().ok()?;
+        Some(Arc::new(Lease { port, active: self.active.clone(), revoked: AtomicBool::new(false),
+            deadline: Instant::now().checked_add(ttl)?, expires: issued.expires, parent: None }))
+    }
+
+    fn insert(&self, reference: u64, issued: &Issued, lease: Arc<Lease>, target: Target,
+              restore_only: bool) -> bool {
+        if reference == 0 || !lease.current() { return false; }
+        let Ok(entries) = self.entries.read() else { return false; };
+        if entries.len() >= 1024 || entries.contains_key(&reference) { return false; }
+        drop(entries);
+        // Only native issuance can initialize intent custody. A foreign
+        // lookup cannot recreate a deleted file or upgrade a restored grant.
+        let locator = match &target {
+            Target::Job { job, rights } => Some((job.as_str().to_owned(), 1, rights.literal_slot)),
+            Target::ChatSend { session, key, .. } =>
+                Some((format!("{}:{}:{}", session.as_str().len(), session.as_str(), key), 2, None)),
+            Target::ChatRead { .. } => None,
+        };
+        let vault = if let Some((operation, kind, slot)) = locator {
+            let Some(vault) = Vault::open(&self.custody.directory, self.custody.intent.clone(),
+                self.installation.partition, operation, issued.binding, kind, slot,
+                match &target {
+                    Target::Job { rights, .. } => rights.page.as_ref().map(|p| p.reviewed.clone()),
+                    _ => None,
+                }, !restore_only, lease.as_ref()) else { return false; };
+            Some(Arc::new(vault))
+        } else { None };
+        let port = Arc::clone(&lease.port);
+        let approval = Approval { port, grant: lease.clone(), binding: issued.binding,
+            vault, restore_only, target };
+        let Ok(mut entries) = self.entries.write() else { return false; };
+        if !lease.current() || entries.len() >= 1024 || entries.contains_key(&reference) { return false; }
+        entries.insert(reference, Entry { approval, lease, generation: issued.generation, confirmed: None });
+        true
+    }
+
+    /// The mounted server requires submit, status and result for publication.
+    pub fn register_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                        issued: &Issued, rights: JobPermissions) -> bool {
+        self.bind_job(source, reference, issued, rights, None, false)
+    }
+
+    /// Requires fresh authenticated owner evidence for an existing operation.
+    /// The original send can never be repeated through this registration.
+    pub fn restore_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                            issued: &Issued, rights: JobPermissions) -> bool {
+        self.bind_job(source, reference, issued, rights, None, true)
+    }
+
+    /// Use only for an authenticated first_issue page decision.
+    pub fn register_page<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+        issued: &Issued, rights: JobPermissions, page: PageApproval) -> bool {
+        self.bind_job(source, reference, issued, rights, Some(Arc::new(page)), false)
+    }
+
+    /// Including a retry after uncertain issuance. Never recreate missing custody.
+    pub fn restore_page<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+        issued: &Issued, rights: JobPermissions, page: PageApproval) -> bool {
+        self.bind_job(source, reference, issued, rights, Some(Arc::new(page)), true)
+    }
+
+    fn bind_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                    issued: &Issued, rights: JobPermissions,
+                    page: Option<Arc<PageApproval>>, restore_only: bool) -> bool {
+        let Some(lease) = self.lease(source, issued) else { return false; };
+        if !rights.result || rights.recipient == [0; 32] || rights.single_literal_slot == Some(0)
+            || recipient(self.custody.recipient.as_ref()) != Some(rights.recipient) { return false; }
+        let right = |enabled: bool| -> Option<Arc<dyn CurrentGrant>> {
+            if enabled { Some(lease.clone()) } else { None }
+        };
+        let resolve = rights.resolve;
+        if resolve != (rights.single_literal_slot.is_some() || page.is_some())
+            || page.as_ref().is_some_and(|p| rights.single_literal_slot.is_some()
+                || p.binding != issued.binding || !p.current()) { return false; }
+        let rights = JobRights {
+            page,
+            literal_slot: rights.single_literal_slot.filter(|id| *id != 0),
+            submit: right(!restore_only), status: right(true), result: right(rights.result),
+            resolve: right(resolve), pause: right(rights.pause),
+            resume: right(rights.resume), cancel: right(rights.cancel),
+            recipient_pin: Some(rights.recipient),
+            recipient: resolve.then(|| self.custody.recipient.clone()),
+        };
+        self.insert(reference, issued, lease, Target::Job { job: issued.job.clone(), rights }, restore_only)
+    }
+
+    /// Separate native chat approval, never derived from job rights.
+    pub fn register_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                            issued: &Issued, head: Cursor, key: String) -> bool {
+        self.bind_message(source, reference, issued, head, key, false)
+    }
+
+    /// Requires fresh authenticated owner evidence for an existing operation.
+    /// The original send can never be repeated through this registration.
+    pub fn restore_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                            issued: &Issued, head: Cursor, key: String) -> bool {
+        self.bind_message(source, reference, issued, head, key, true)
+    }
+
+    fn bind_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                    issued: &Issued, head: Cursor, key: String, restore_only: bool) -> bool {
+        let Some(lease) = self.lease(source, issued) else { return false; };
+        if head.generation != issued.generation || key.trim().is_empty() || key.len() > 128 {
+            return false;
+        }
+        self.insert(reference, issued, lease, Target::ChatSend {
+            session: issued.session.clone(), head, key,
+        }, restore_only)
+    }
+
+    /// Native ledger handoff only. A submit acknowledgment, queue position
+    /// or message text cannot establish the message-key to turn mapping.
+    pub fn register_response<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                             read: &Issued, evidence: ConfirmedTurn) -> bool {
+        let Some(mut lease) = self.lease(source, read) else { return false; };
+        let ConfirmedTurn { message_reference, send_binding, message_key, turn,
+            after, before } = evidence;
+        if before <= after
+            || after.generation != read.generation || before.generation != read.generation {
+            return false;
+        }
+        let (approval, parent) = {
+            let Ok(entries) = self.entries.read() else { return false; };
+            let Some(entry) = entries.get(&message_reference) else { return false; };
+            if entry.generation != read.generation || entry.approval.binding != send_binding
+                || !entry.lease.current() || send_binding == read.binding { return false; }
+            (entry.approval.clone(), entry.lease.clone())
+        };
+        let Target::ChatSend { session, head, key } = approval.target else { return false; };
+        if session != read.session || key != message_key || head != after { return false; }
+        let Some(vault) = approval.vault else { return false; };
+        // Persist a one-to-one mapping across reconnects. A conflicting
+        // mapping must never authorize reading a different conversation.
+        let Ok(bytes) = serde_json::to_vec(&(&session, &turn, after, before, send_binding))
+            else { return false; };
+        let stamp = blake3::derive_key("harwness.app-adapter.turn.v1", &bytes);
+        if !vault.change(parent.as_ref(), |state| {
+            if !state.sent || state.turn.is_some_and(|prior| prior != stamp) { return false; }
+            state.turn = Some(stamp);
+            true
+        }) {
+            parent.revoked.store(true, Ordering::Release);
+            return false;
+        }
+        {
+            let Ok(mut entries) = self.entries.write() else { return false; };
+            let Some(entry) = entries.get_mut(&message_reference) else { return false; };
+            if !Arc::ptr_eq(&entry.lease, &parent) || !parent.current() { return false; }
+            if let Some(bound) = &entry.confirmed {
+                if bound != &(turn.clone(), after, before) {
+                    parent.revoked.store(true, Ordering::Release);
+                }
+                return false;
+            }
+            entry.confirmed = Some((turn.clone(), after, before));
+        }
+        let Some(child) = Arc::get_mut(&mut lease) else { return false; };
+        child.parent = Some(parent);
+        self.insert(reference, read, lease, Target::ChatRead {
+            session, turn, after, before,
+        }, true)
+    }
+}
+
+/// Provided by the trusted authenticated session observer, never UniFFI.
+/// Withhold registration when the owner has no exact durable correlation.
+pub struct ConfirmedTurn {
+    pub message_reference: u64,
+    pub send_binding: [u8; 32],
+    pub message_key: String,
+    pub turn: TurnId,
+    pub after: Cursor,
+    pub before: Cursor,
+}
+
+impl Enrollment for NodeEnrollment {
+    fn resolve(&self, reference: u64, _restore: bool) -> Option<Approval> {
+        let guard = self.entries.read().ok()?;
+        let entry = guard.get(&reference)?;
+        entry.lease.current().then(|| entry.approval.clone())
+    }
+    fn invalidate(&self) { self.disconnect(); }
+}
