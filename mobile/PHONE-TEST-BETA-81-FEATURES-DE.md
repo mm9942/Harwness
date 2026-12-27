@@ -456,6 +456,26 @@ können dort ebenfalls geschrieben haben.
    abrufen** den Stand desselben Laufs. Mit **Vorschläge prüfen** entscheidest
    du über die Einträge. Auch bei automatischem Lernen wartet diese Auswahl
    auf deine Entscheidung.
+6. Lass einen Cloud-Vorschlag offen und schließe seinen ursprünglichen Chat
+   vom Lernen aus. Öffne den Vorschlag noch einmal. Auch mit geändertem
+   Wortlaut darfst du ihn jetzt nicht mehr speichern. Du kannst ihn weiterhin
+   verwerfen. Ein anderer Chat mit demselben Satz ändert daran nichts.
+7. Öffne die Vorschläge bei langsamer Verbindung. Wechsle während des Ladens
+   in eine andere Unterhaltung und wieder zurück. Die verspätete Antwort
+   darf die aktuelle Liste nicht ersetzen.
+8. Füge einem normalen lokalen Chat ein Testbild hinzu. Wechsle das Modell
+   in einem zweiten Fenster. Der neue Modellname und das Ziel für das Bild
+   müssen zusammenpassen. Ändert sich das Modell während der Prüfung beim
+   Senden, muss das Bild im Entwurf bleiben.
+
+**Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
+Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
+Speicher einen Verweis auf ihre Quelle. Solange solche Vorschläge dort
+liegen, kann eine ältere Serverversion den Speicher nicht öffnen. Frühere
+Testversionen haben bei der manuellen Prüfung keinen solchen Verweis
+gespeichert. Ihre offenen Vorschläge laufen beim Wechsel ab. Für neue
+Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
+Erinnerungen bleiben erhalten.
 
 Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
 kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem

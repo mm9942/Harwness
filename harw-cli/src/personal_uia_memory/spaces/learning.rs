@@ -156,6 +156,29 @@ fn waits(start: Timestamp, now: Timestamp) -> bool {
     waits_until(start).is_some_and(|end| now < end)
 }
 
+impl Candidate {
+    /// Early manual rescans used the same origin as scheduled findings but
+    /// published only a batch receipt. Never infer the missing source from
+    /// editable text. A genuine scheduled finding has its own noted receipt,
+    /// even after an edit. If that receipt was retired, ask for a fresh pass.
+    fn pending(
+        &self,
+        namespace: &Namespace,
+        receipts: &std::collections::BTreeMap<String, model::Receipt>,
+        now: Timestamp,
+    ) -> bool {
+        waits(self.created, now)
+            && (!matches!(self.origin, Origin::LookBack)
+                || receipts.iter().any(|(key, row)| {
+                    row.record_revision == Some(NonZeroU64::MIN)
+                        && row.confirmation == *key
+                        && noted(namespace, &self.identity, &self.id, row.revision).is_ok_and(
+                            |expected| expected == row.request && expected.to_string() == *key,
+                        )
+                }))
+    }
+}
+
 /// The same message gives the same candidate, whoever asks.
 pub(super) fn message_id(
     namespace: &Namespace,
@@ -253,13 +276,16 @@ impl State {
 
     /// Whether a clean-up would remove a candidate or a saved row.
     pub(super) fn candidates_due(&self, now: Timestamp) -> bool {
-        self.candidates.values().any(|row| !waits(row.created, now))
+        self.candidates
+            .values()
+            .any(|row| !row.pending(&self.namespace, &self.receipts, now))
             || self.saved.values().any(|row| !waits(row.at, now))
     }
 
     /// The caller commits this together with its own change and one receipt.
     pub(super) fn expire_candidates(&mut self, now: Timestamp) {
-        self.candidates.retain(|_, row| waits(row.created, now));
+        self.candidates
+            .retain(|_, row| row.pending(&self.namespace, &self.receipts, now));
         self.saved.retain(|_, row| waits(row.at, now));
         self.prune_terms();
     }
@@ -422,9 +448,9 @@ impl State {
         id: &ContentDigest,
         now: Timestamp,
     ) -> Option<&Candidate> {
-        self.candidates
-            .get(&id.to_string())
-            .filter(|row| &row.identity == identity && waits(row.created, now))
+        self.candidates.get(&id.to_string()).filter(|row| {
+            &row.identity == identity && row.pending(&self.namespace, &self.receipts, now)
+        })
     }
 
     pub(super) fn saved_row(
@@ -1190,16 +1216,18 @@ pub(super) fn review_id(
     {
         return Ok(None);
     }
-    let id = digest(&(
-        "uia-chat-review-candidate/v1",
-        &state.namespace,
-        &context.identity,
-        space,
-        value,
-    ))?;
-    let seen = state.settled(&context.identity, &id)?
-        || state.waiting(&context.identity, &id, context.now).is_some();
-    Ok((!seen).then_some(id))
+    // A cached confirmation for an expired, unproven v1 candidate must not
+    // match a newly reviewed example. Keep respecting prior owner decisions.
+    let key = |version: &str| digest(&(version, &state.namespace, &context.identity, space, value));
+    let seen = |id: &ContentDigest| -> Result<bool, HostError> {
+        Ok(state.settled(&context.identity, id)?
+            || state.waiting(&context.identity, id, context.now).is_some())
+    };
+    let id = key("uia-chat-review-candidate/v2")?;
+    if seen(&id)? || seen(&key("uia-chat-review-candidate/v1")?)? {
+        return Ok(None);
+    }
+    Ok(Some(id))
 }
 
 fn hold_finding(
