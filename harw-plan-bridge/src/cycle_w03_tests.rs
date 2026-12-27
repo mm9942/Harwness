@@ -421,3 +421,68 @@ async fn spec_read_verify_complete_reaches_completion_proposed() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn compiled_read_uses_existing_driver_and_reopens_terminal() -> TestResult {
+    use std::collections::BTreeMap;
+    use crate::cycle_compiled::CompiledRead;
+    use crate::cycle_definition::{Builder, Descriptor, Phase, PhaseId};
+    use crate::cycle_runtime::CeilingReissuer;
+    use crate::cycle_spec::ReadOnlyCycleSpec;
+    use crate::cycle_verifier::{ContentCheck, ExplorerCycleExecutor};
+
+    let ws = Workspace::new()?;
+    ws.write("src/one.rs", FILE_ONE)?;
+    let authority = ws.authority()?;
+    let work = WorkId::from_str("job-compiled-cycle");
+    let spec = ReadOnlyCycleSpec::new(
+        "verify marker".into(),
+        BTreeMap::from([("source".into(), "src/one.rs".into())]),
+        BTreeMap::from([("check".into(), ContentCheck {
+            target: "source".into(),
+            must_contain: vec!["fn first_file_body_marker".into()],
+            must_not_contain: Vec::new(),
+        })]),
+        None,
+    );
+    let definition = Builder::new(&spec)
+        .phase(Phase {
+            id: PhaseId(1), after: vec![],
+            operation: Descriptor::Read { target: "source".into() },
+        })
+        .and_then(|b| b.phase(Phase {
+            id: PhaseId(2), after: vec![PhaseId(1)],
+            operation: Descriptor::Verify { read: PhaseId(1) },
+        }))
+        .and_then(Builder::build)
+        .map_err(|_| TestError::Missing("compiled graph"))?;
+    let digest = definition.digest();
+    assert_ne!(digest, spec.digest());
+    let (proposer, plan) = CompiledRead::bind(definition, work.clone(), digest)
+        .map_err(|_| TestError::Missing("bound graph"))?;
+    let temp = tempfile::tempdir().map_err(ctx("store dir"))?;
+    let records = RecordStore::create_ambient(&temp.path().join("cycles"))
+        .map_err(ctx("record store"))?;
+    let store = Arc::new(CycleStore::new(records));
+    let record = CycleRecord::new(
+        work.as_str(), work.clone(),
+        CycleCheckpoint::initial(&plan.admission, &authority, 0),
+    ).map_err(ctx("record"))?;
+    store.create(&record).map_err(ctx("create"))?;
+    let executor = ExplorerCycleExecutor::new(authority.clone(), plan.targets, plan.checks);
+    let mut driver = CycleDriver::new(
+        Arc::clone(&store), proposer, executor, Arc::new(CeilingReissuer::new(authority)),
+    );
+    for epoch in [1, 2] {
+        let token = LeaseToken { work_id: work.clone(), epoch, nonce: format!("lease-{epoch}") };
+        let outcome = driver.run(work.as_str(), &token, &plan.admission, &CancelToken::new())
+            .await.map_err(ctx("driver"))?;
+        let CycleRunOutcome::Terminal { terminal, checkpoint } = outcome else {
+            return Err(TestError::Missing("terminal"));
+        };
+        assert_eq!(terminal, CycleTerminal::CompletionProposed);
+        assert_eq!(checkpoint.intent_digest, digest);
+        assert_eq!(checkpoint.fence.epoch, epoch);
+        assert_eq!(checkpoint.fence.sequence, 3);
+    }
+}
