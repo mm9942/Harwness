@@ -16,6 +16,25 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+internal data class HarwInstallIdentity(val uid: Int, val installed: Long, val updated: Long)
+
+@Suppress("DEPRECATION")
+internal fun trustedHarwInstall(app: Context, expectedSigner: String): HarwInstallIdentity? {
+    if (!expectedSigner.isPin()) return null
+    return try {
+        val pm = app.packageManager
+        val info = pm.getPackageInfo("dev.harw.mobile", PackageManager.GET_SIGNING_CERTIFICATES)
+        val uid = info.applicationInfo?.uid ?: return null
+        if (uid == Process.myUid() || UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
+            info.sharedUserId != null || pm.getPackagesForUid(uid)?.singleOrNull() != "dev.harw.mobile"
+        ) return null
+        val signer = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
+        val sha = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        if (sha == expectedSigner) HarwInstallIdentity(uid, info.firstInstallTime, info.lastUpdateTime) else null
+    } catch (_: Exception) { null }
+}
+
 // Compile this file and OwnerWire.kt into each client. The app must declare
 // package visibility for dev.harw.mobile. expectedSigner is provisioned by
 // the app's trusted release configuration, never by the service it validates.
@@ -30,24 +49,7 @@ class PairedOwnerClient private constructor(
     private val busy = AtomicBoolean()
     private val target = ComponentName("dev.harw.mobile", "dev.harw.mobile.PairedOwnerService")
 
-    private data class Identity(val uid: Int, val installed: Long, val updated: Long)
-
-    @Suppress("DEPRECATION")
-    private fun identity(): Identity? {
-        if (!expectedSigner.isPin()) return null
-        return try {
-            val pm = app.packageManager
-            val info = pm.getPackageInfo(target.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            val uid = info.applicationInfo?.uid ?: return null
-            if (uid == Process.myUid() || UserHandle.getUserHandleForUid(uid) != Process.myUserHandle() ||
-                info.sharedUserId != null || pm.getPackagesForUid(uid)?.singleOrNull() != target.packageName
-            ) return null
-            val signer = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
-            val sha = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
-                .joinToString("") { "%02x".format(it.toInt() and 255) }
-            if (sha == expectedSigner) Identity(uid, info.firstInstallTime, info.lastUpdateTime) else null
-        } catch (_: Exception) { null }
-    }
+    private fun identity() = trustedHarwInstall(app, expectedSigner)
 
     private val pinned = identity()
     private val connection = object : ServiceConnection {

@@ -40,6 +40,14 @@ class VpnApprovedRouteTest {
         assertNull(report(lookup = { VpnAppIdentity(1234, other) }))
         assertNull(report(lookup = { VpnAppIdentity(1235, signer) }))
         assertNull(report(p = policy.copy(rules = policy.rules + policy.rules)))
+        // A newly configured certificate on the same UID is not the applied
+        // policy. Wait until the VPN has rebuilt with the new exact identity.
+        val resigned = policy.copy(rules = listOf(VpnAppRule(packageName, other, VpnRoute.InternetAndOnion)))
+        val newIdentity: (String) -> VpnAppIdentity? = { VpnAppIdentity(1234, other) }
+        assertNull(report(p = resigned, lookup = newIdentity))
+        assertEquals(other, report(p = resigned, a = resolveVpnSettings(resigned, newIdentity),
+            lookup = newIdentity)?.signer)
+
     }
 
     @Test fun deviceWideDefaultCannotAuthorizeObservation() {

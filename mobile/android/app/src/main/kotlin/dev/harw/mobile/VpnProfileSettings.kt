@@ -180,6 +180,8 @@ internal data class ResolvedVpnSettings(
     val mode: Int,
     val packages: Set<String>,
     val rules: Map<Int, VpnRoute>,
+    // Preserve the actual signer-pinned package identities in applied state.
+    val approvedApps: Map<String, VpnAppIdentity>,
     val dnsEndpoint: String,
 ) {
     fun nativeRules(): ByteArray {
@@ -210,18 +212,21 @@ internal fun resolveVpnSettings(
 ): ResolvedVpnSettings {
     val packages = mutableSetOf<String>()
     val rules = mutableMapOf<Int, VpnRoute>()
+    val approvedApps = mutableMapOf<String, VpnAppIdentity>()
     settings.rules.forEach { rule ->
         val app = identity(rule.packageName)
         if (app == null || app.signer != rule.signer) return@forEach
         val previous = rules.putIfAbsent(app.uid, rule.route)
         require(previous == null || previous == rule.route) { "Conflicting policies for one Android UID" }
         packages.add(rule.packageName)
+        approvedApps[rule.packageName] = app
     }
     return ResolvedVpnSettings(
         settings.deviceWide,
         if (settings.deviceWide) settings.defaultRoute.code else 0,
-        packages,
-        rules,
+        packages.toSet(),
+        rules.toMap(),
+        approvedApps.toMap(),
         requireNotNull(settings.dnsMode.endpoint(settings.customDns)) { "Invalid VPN DNS endpoint" },
     )
 }

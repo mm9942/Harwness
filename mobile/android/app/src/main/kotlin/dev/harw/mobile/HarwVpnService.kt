@@ -29,6 +29,10 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
+import dev.harw.paired.VpnRouteWire
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,6 +105,9 @@ internal class HarwVpnService : VpnService() {
     private var tunRecovery: Job? = null
     private val tunRetries = TunRetryBudget()
     private var workerReadyAt: Long? = null
+    private val routeObservationGeneration = AtomicReference<String?>()
+    private val latestNativeRouteState = AtomicReference<Pair<Long, Int>?>()
+    private val routeRevoked = AtomicBoolean()
     private var lastWorkerNetwork: Network? = null
     @Volatile private var relayNetwork: Network? = null
 
@@ -240,6 +247,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun releaseHub() {
+        invalidateRouteObservation()
         if (!hubClaimed) return
         nativeSetHubGate(hubToken, false, 0)
         if (hubOwner == hubToken) hubOwner = 0
@@ -273,6 +281,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun stopWorker() {
+        invalidateRouteObservation()
         mutablePublicInternetBlocked.value = false
         relayNetwork = null
         if (worker != 0L && !stoppingWorker) {
@@ -368,6 +377,12 @@ internal class HarwVpnService : VpnService() {
 
     @Keep
     private fun onNativeState(id: Long, code: Int) {
+        // Clear a retired/transitioning route before the native event waits
+        // for its main-thread state update. Ignore old worker callbacks.
+        if (id == worker || worker == 0L) {
+            latestNativeRouteState.set(id to code)
+            if (code != 2) invalidateRouteObservation()
+        }
         main.post {
             if (id != worker) return@post
             if (destroyed) {
@@ -447,7 +462,19 @@ internal class HarwVpnService : VpnService() {
         .setOngoing(true)
         .build()
 
+    private fun invalidateRouteObservation() {
+        routeObservationGeneration.set(null)
+        activeRouteObservation.updateAndGet { if (it?.first === this) null else it }
+    }
+
     private fun publish(state: VpnPhase) {
+        if (state == VpnPhase.TorReady && !destroyed && !stoppingWorker &&
+            tun != null && worker != 0L && desired == applied && chatOwner === this &&
+            !routeRevoked.get() && latestNativeRouteState.get() == (worker to 2)) {
+            val generation = UUID.randomUUID().toString().replace("-", "")
+            routeObservationGeneration.set(generation)
+            activeRouteObservation.set(this to generation)
+        } else invalidateRouteObservation()
         lockdownEnabled.value = isLockdownEnabled
         mutablePublicInternetBlocked.value = activeVpnBlocksPublicInternetForUid(
             applied = applied?.settings,
@@ -465,6 +492,8 @@ internal class HarwVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        routeRevoked.set(true)
+        invalidateRouteObservation()
         main.post {
             disableProfile()
             stopSelf()
@@ -472,6 +501,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        invalidateRouteObservation()
         destroyed = true
         jobs.cancel()
         if (hubClaimed) connection.disconnect()
@@ -514,7 +544,48 @@ internal class HarwVpnService : VpnService() {
         private var hubOwner = 0L
         private var chatOwner: HarwVpnService? = null
         private var requestedVisit: SessionProfileVisit? = null
+        private val activeRouteObservation = AtomicReference<Pair<HarwVpnService, String>?>()
+        fun observationCurrent(generation: String): Boolean {
+            val current = activeRouteObservation.get() ?: return false
+            val owner = current.first
+            return current.second == generation && !owner.routeRevoked.get() &&
+                owner.routeObservationGeneration.get() == generation &&
+                owner.latestNativeRouteState.get() == (owner.worker to 2) &&
+                owner.worker != 0L && activeRouteObservation.get() === current
+        }
         fun ownsHub(): Boolean = hubOwner != 0L
+
+        /** Main-thread observation of a live app-specific VPN route. This is
+         * a short-lived diagnostic, not authorization or proof of fail-closed egress. */
+        fun observeApprovedCaller(app: HarwApplication, caller: IncomingApp,
+                                  reviewedPolicyKey: String): VpnRouteWire.Observation? {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            val owner = chatOwner ?: return null
+            val applied = owner.applied ?: return null
+            val generation = owner.routeObservationGeneration.get() ?: return null
+            if (owner.application !== app || owner.hubToken != hubOwner || !owner.hubClaimed ||
+                owner.destroyed || owner.stoppingWorker || owner.tun == null || owner.worker == 0L ||
+                owner.relayNetwork == null || owner.desired != applied ||
+                phase.value != VpnPhase.TorReady || !observationCurrent(generation) || applied.key != reviewedPolicyKey ||
+                !caller.unchanged(app)) return null
+            val state = owner.connection.state.value
+            if (state.setupPending || state.forgetRequired) return null
+            val profile = state.profile?.takeUnless { it.onion.isNullOrBlank() } ?: return null
+            val currentKey = owner.store.policyKey(profile.routePreferenceKey()) ?: return null
+            if (currentKey != reviewedPolicyKey) return null
+            val policy = owner.store.read(currentKey)
+            val observation = approvedVpnCallerRoute(policy, applied.settings, caller.uid,
+                listOf(caller.packageName), sharedUid = false, ready = true,
+                lockdown = owner.isLockdownEnabled) { vpnAppIdentity(owner.packageManager, it) } ?: return null
+            if (observation.signer != caller.signer || !caller.unchanged(app) ||
+                !observationCurrent(generation)) return null
+            val now = SystemClock.elapsedRealtime()
+            return VpnRouteWire.Observation(
+                if (observation.route == VpnRoute.OnionOnly) VpnRouteWire.Mode.OnionOnly
+                else VpnRouteWire.Mode.InternetAndOnion,
+                generation, now, now + VpnRouteWire.MAX_AGE_MS, observation.lockdown,
+            )
+        }
 
         fun readyForChat(visit: SessionProfileVisit?): Boolean {
             val owner = chatOwner ?: return false

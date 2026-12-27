@@ -37,7 +37,8 @@ internal fun approvedVpnCallerRoute(
         current.signer.all { it == '0' }) return null
     val rule = policy.rules.singleOrNull { it.packageName == packageName &&
         it.signer == current.signer } ?: return null
-    if (packageName !in applied.packages || applied.rules[callerUid] != rule.route) return null
+    if (packageName !in applied.packages || applied.rules[callerUid] != rule.route ||
+        applied.approvedApps[packageName] != current) return null
     val fresh = runCatching { resolveVpnSettings(policy, identity) }.getOrNull() ?: return null
     if (fresh != applied) return null
     // Android lockdown and per-app allowlists cannot be combined by this service.
