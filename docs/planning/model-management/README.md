@@ -482,9 +482,12 @@ Dazu Tests für neues Verhalten:
 
 Ein vorhandener Test erwartet, dass eine Datei von einem anderen Anbieter überschrieben wird (`harw-cli/src/models.rs:1717`). Er muss bewusst auf das neue Verhalten geändert werden.
 
-## 9. Fragen an die Nutzer:in
+## 9. Entscheidungen
 
-1. **Sollen am Anfang alle Modelle sichtbar sein?** Empfehlung: ja. Die vorhandene kurze Liste als Regel zu übernehmen, würde beim gemessenen Anbieter 13 von 18 Modellen ausblenden.
-2. **Darf man ein benutztes Modell mit einem Zusatzschalter trotzdem löschen?** Empfehlung: nein. Erst die Rolle ändern oder das Modell ausblenden.
-3. **Soll eine Zusammenstellung auch Denkstufen und UIA-Worker umschalten?** Empfehlung: ja, alle Rollen zusammen und ab der nächsten Sitzung. DoD-Triage, Agenten und persönliche UIAs bleiben unberührt und werden in der Ausgabe genannt.
-4. **Soll die App Modelle auch ändern dürfen?** Empfehlung: zuerst nur ansehen. Die Freischaltung gilt zugleich für `/provider` und `/settings` und sollte deshalb ein eigener, getrennt geprüfter Schritt sein.
+Stand 2026-12-27, im Auftrag der Nutzer:in getroffen und jederzeit änderbar:
+
+1. **Am Anfang sind alle Modelle sichtbar.** Die vorhandene kurze Liste als Regel zu übernehmen, würde beim gemessenen Anbieter 13 von 18 Modellen ausblenden.
+2. **Ein benutztes Modell oder ein benutzter Anbieter lässt sich nicht löschen, auch nicht erzwungen.** Erst Ersatz wählen oder das Modell ausblenden.
+3. **Eine Zusammenstellung setzt alle Rollen samt Denkstufen und UIA-Workern, ab der nächsten Sitzung.** DoD-Triage, Agenten und persönliche UIAs bleiben unberührt und werden in der Ausgabe genannt.
+4. **Die App zeigt Modelle zuerst nur an.** Die Freischaltung zum Ändern gilt zugleich für `/provider` und `/settings` und ist deshalb ein eigener, getrennt geprüfter Schritt.
+5. **Standardmodell für Anthropic wird `claude-opus-5-6`,** sobald die Korrektur der Denkstufe (#187) geprüft im gemeinsamen Stand ist. Bis dahin bleibt `claude-opus-5-5`.
