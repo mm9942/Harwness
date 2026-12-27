@@ -444,8 +444,11 @@ mod tests {
     use crate::descriptor::{
         Modality, ModelLifecycle, Pricing, ReasoningSupport, ToolCallingSupport,
     };
+    use crate::lifecycle::{
+        LifecycleStatus, OffsetDateTime, bundled_lifecycles, lifecycle_vendor, lookup,
+    };
     use crate::observed::Score;
-    use crate::test_support::{TestError, TestResult};
+    use crate::test_support::{TestError, TestResult, ctx};
 
     #[test]
     fn test_anthropic_descriptors_required_models_present() {
@@ -809,6 +812,97 @@ mod tests {
             assert!(features.computer_use, "{id}");
             assert!(features.code_execution, "{id}");
         }
+        Ok(())
+    }
+
+    /// Fester Prüfzeitpunkt 2026-12-26T00:00Z (Stand der Katalogdaten); mit der
+    /// echten Uhr würden die Tests an einem Abschalttag ohne Codeänderung rot.
+    fn audit_instant() -> TestResult<OffsetDateTime> {
+        OffsetDateTime::from_unix_timestamp(1_798_243_200).map_err(ctx("valid audit instant"))
+    }
+
+    #[test]
+    fn test_retired_and_dated_deprecated_models_have_lifecycle_entries() -> TestResult {
+        // „Active (legacy)“ laut Doku: im Katalog Deprecated, aber ohne Datum.
+        // Eine neue Deprecated-Zeile braucht einen Eintrag hier oder in der Tabelle.
+        let undated_legacy = [
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+        ];
+        for id in undated_legacy {
+            assert_eq!(
+                descriptor(id)?.lifecycle,
+                ModelLifecycle::Deprecated,
+                "{id}"
+            );
+        }
+
+        let now = audit_instant()?;
+        let entries = bundled_lifecycles();
+        for d in anthropic_descriptors() {
+            let id = d.model.as_str();
+            let found = lookup(&entries, "anthropic", id).map(|entry| &entry.lifecycle);
+            let expected = match d.lifecycle {
+                ModelLifecycle::Retired => LifecycleStatus::Retired,
+                ModelLifecycle::Deprecated if !undated_legacy.contains(&id) => {
+                    LifecycleStatus::Deprecated
+                }
+                ModelLifecycle::Deprecated => {
+                    assert!(
+                        found.is_none_or(|l| l.deprecated_at.is_none() && l.retired_at.is_none()),
+                        "{id} hat ein Datum und gehört nicht in undated_legacy"
+                    );
+                    continue;
+                }
+                ModelLifecycle::Ga | ModelLifecycle::Preview => {
+                    assert!(found.is_none_or(|l| l.retired_at.is_none()), "{id}");
+                    continue;
+                }
+            };
+            let lifecycle = found.ok_or_else(|| {
+                TestError::Unexpected(format!("{id} fehlt in der Lebenszyklus-Tabelle"))
+            })?;
+            assert!(lifecycle.deprecated_at.is_some(), "{id}");
+            assert!(lifecycle.retired_at.is_some(), "{id}");
+            assert_eq!(lifecycle.status(now), expected, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_embedded_anthropic_providers_offer_no_retired_model() -> TestResult {
+        let now = audit_instant()?;
+        let entries = bundled_lifecycles();
+        let descriptors = anthropic_descriptors();
+        let mut checked = 0_usize;
+        for p in crate::embedded_catalog()
+            .iter()
+            .filter(|p| lifecycle_vendor(&p.id, &p.base_url) == "anthropic")
+        {
+            for id in p.models.iter().chain(p.default_model.iter()) {
+                let retired_by_date = lookup(&entries, "anthropic", id)
+                    .is_some_and(|entry| entry.lifecycle.status(now) == LifecycleStatus::Retired);
+                let retired_descriptor = descriptors
+                    .iter()
+                    .any(|d| d.model == id.as_str() && d.lifecycle == ModelLifecycle::Retired);
+                assert!(
+                    !retired_by_date && !retired_descriptor,
+                    "{}/{id} ist abgeschaltet und darf nicht angeboten werden",
+                    p.id
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "kein Anthropic-Modell geprüft");
         Ok(())
     }
 

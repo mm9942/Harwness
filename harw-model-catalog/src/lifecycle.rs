@@ -249,6 +249,8 @@ pub struct LifecycleEntry {
     pub provider: &'static str,
     /// Modell-ID beim Provider.
     pub model: &'static str,
+    /// Weitere IDs desselben Angebots, z. B. die ID ohne Datum.
+    pub aliases: &'static [&'static str],
     /// Lebenszyklus-Angaben.
     pub lifecycle: ProviderLifecycle,
 }
@@ -279,6 +281,7 @@ fn retired_entry(
     Some(LifecycleEntry {
         provider,
         model,
+        aliases: &[],
         lifecycle: ProviderLifecycle {
             retired_at: Some(date_only(retired.0, retired.1, retired.2)?),
             replacements: replacement_list(replacement),
@@ -287,10 +290,15 @@ fn retired_entry(
     })
 }
 
-/// Eingebettete Lebenszyklus-Tabelle (Stand: Audit 2026-10-14).
+/// Eingebettete Lebenszyklus-Tabelle.
 ///
-/// Quellen: `docs/research/models/*-2026-10-14.md` und
-/// `anthropic-lifecycle-2026-09-30.md`. Es gibt bewusst keine Z.AI-Einträge:
+/// Anthropic: Stand 2026-12-26 laut
+/// <https://platform.claude.com/docs/en/about-claude/model-deprecations>. Diese
+/// Daten gelten nur für von Anthropic betriebene Plattformen; Amazon Bedrock
+/// und die von Google betriebenen Claude-Modelle auf Google Cloud setzen eigene.
+///
+/// Übrige Anbieter: Stand Audit 2026-10-14, Quellen
+/// `docs/research/models/*-2026-10-14.md`. Es gibt bewusst keine Z.AI-Einträge:
 /// die Mistral-Daten gelten nur für das Mistral-Angebot.
 #[must_use]
 pub fn bundled_lifecycles() -> Vec<LifecycleEntry> {
@@ -308,10 +316,10 @@ pub fn bundled_lifecycles() -> Vec<LifecycleEntry> {
             (2026, 10, 31),
             Some("zai-glm-5-3"),
         ),
-        anthropic_sonnet_4_5(),
         anthropic_mythos_preview(),
         anthropic_haiku_5_5(),
     ];
+    entries.extend(anthropic_retirements());
     for model in [
         "gpt-4o-2024-08-06",
         "gpt-4o-2024-11-20",
@@ -329,18 +337,142 @@ pub fn bundled_lifecycles() -> Vec<LifecycleEntry> {
     entries.into_iter().flatten().collect()
 }
 
-/// Claude Sonnet 4.5: deprecated 2026-09-30, retired 2026-11-30.
-fn anthropic_sonnet_4_5() -> Option<LifecycleEntry> {
+/// Anthropic-Eintrag mit angekündigtem oder vollzogenem Retirement.
+///
+/// `aliases` nennt nur IDs, die die Anthropic-Doku selbst dem Modell zuordnet.
+fn anthropic_retirement(
+    model: &'static str,
+    aliases: &'static [&'static str],
+    deprecated: (i32, u8, u8),
+    retired: (i32, u8, u8),
+    replacements: &[&str],
+) -> Option<LifecycleEntry> {
     Some(LifecycleEntry {
         provider: "anthropic",
-        model: "claude-sonnet-4-5-20250929",
+        model,
+        aliases,
         lifecycle: ProviderLifecycle {
-            deprecated_at: Some(date_only(2026, 9, 30)?),
-            retired_at: Some(date_only(2026, 11, 30)?),
+            deprecated_at: Some(date_only(deprecated.0, deprecated.1, deprecated.2)?),
+            retired_at: Some(date_only(retired.0, retired.1, retired.2)?),
             earliest_retirement_at: None,
-            replacements: replacement_list(Some("claude-sonnet-5-5")),
+            replacements: replacements.iter().map(|id| ModelId::from(*id)).collect(),
         },
     })
+}
+
+/// Anthropic-Modelle mit Abkündigungs- und Abschaltdatum (Stand 2026-12-26).
+///
+/// Reihenfolge der Daten: abgekündigt, abgeschaltet.
+fn anthropic_retirements() -> Vec<Option<LifecycleEntry>> {
+    let mut entries = vec![
+        // Opus 5.5, falls die für Opus 5.6 verlangte Datenaufbewahrung nicht möglich ist.
+        anthropic_retirement(
+            "claude-opus-4-5-20251101",
+            &["claude-opus-4-5"],
+            (2026, 11, 23),
+            (2027, 1, 22),
+            &["claude-opus-5-6", "claude-opus-5-5"],
+        ),
+        anthropic_retirement(
+            "claude-sonnet-4-5-20250929",
+            &["claude-sonnet-4-5"],
+            (2026, 9, 30),
+            (2026, 11, 30),
+            &["claude-sonnet-5-6"],
+        ),
+        anthropic_retirement(
+            "claude-opus-4-1-20250805",
+            &["claude-opus-4-1"],
+            (2026, 6, 5),
+            (2026, 8, 5),
+            &["claude-opus-4-8"],
+        ),
+        anthropic_retirement(
+            "claude-opus-4-20250514",
+            &[],
+            (2026, 4, 14),
+            (2026, 6, 15),
+            &["claude-opus-4-8"],
+        ),
+        anthropic_retirement(
+            "claude-sonnet-4-20250514",
+            &[],
+            (2026, 4, 14),
+            (2026, 6, 15),
+            &["claude-sonnet-5-5"],
+        ),
+        anthropic_retirement(
+            "claude-3-haiku-20240307",
+            &[],
+            (2026, 2, 19),
+            (2026, 4, 20),
+            &["claude-haiku-4-5-20251001"],
+        ),
+        anthropic_retirement(
+            "claude-3-5-haiku-20241022",
+            &["claude-3-5-haiku-latest"],
+            (2025, 12, 19),
+            (2026, 2, 19),
+            &["claude-haiku-4-5-20251001"],
+        ),
+        anthropic_retirement(
+            "claude-3-7-sonnet-20250219",
+            &[],
+            (2025, 10, 28),
+            (2026, 2, 19),
+            &["claude-sonnet-5-5"],
+        ),
+        anthropic_retirement(
+            "claude-3-opus-20240229",
+            &[],
+            (2025, 6, 30),
+            (2026, 1, 5),
+            &["claude-opus-4-8"],
+        ),
+        anthropic_retirement(
+            "claude-3-sonnet-20240229",
+            &[],
+            (2025, 1, 21),
+            (2025, 7, 21),
+            &["claude-sonnet-5-5"],
+        ),
+    ];
+    for model in ["claude-3-5-sonnet-20240620", "claude-3-5-sonnet-20241022"] {
+        entries.push(anthropic_retirement(
+            model,
+            &[],
+            (2025, 8, 13),
+            (2025, 10, 28),
+            &["claude-sonnet-5-5"],
+        ));
+    }
+    for model in ["claude-2.0", "claude-2.1"] {
+        entries.push(anthropic_retirement(
+            model,
+            &[],
+            (2025, 1, 21),
+            (2025, 7, 21),
+            &["claude-opus-4-8"],
+        ));
+    }
+    for model in [
+        "claude-1.0",
+        "claude-1.1",
+        "claude-1.2",
+        "claude-1.3",
+        "claude-instant-1.0",
+        "claude-instant-1.1",
+        "claude-instant-1.2",
+    ] {
+        entries.push(anthropic_retirement(
+            model,
+            &[],
+            (2024, 9, 4),
+            (2024, 11, 6),
+            &["claude-haiku-4-5-20251001"],
+        ));
+    }
+    entries
 }
 
 /// Claude Mythos Preview: deprecated seit 2026-06-09, Retirement nicht angekündigt.
@@ -348,6 +480,7 @@ fn anthropic_mythos_preview() -> Option<LifecycleEntry> {
     Some(LifecycleEntry {
         provider: "anthropic",
         model: "claude-mythos-preview",
+        aliases: &[],
         lifecycle: ProviderLifecycle {
             deprecated_at: Some(date_only(2026, 6, 9)?),
             retired_at: None,
@@ -362,6 +495,7 @@ fn anthropic_haiku_5_5() -> Option<LifecycleEntry> {
     Some(LifecycleEntry {
         provider: "anthropic",
         model: "claude-haiku-5-5",
+        aliases: &[],
         lifecycle: ProviderLifecycle {
             deprecated_at: None,
             retired_at: None,
@@ -387,6 +521,16 @@ const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
 /// `api = "anthropic-messages"` allein genügt nicht, denn auch fremde Dienste
 /// sprechen dieses Format. Das Ergebnis ist nur ein Suchschlüssel, kein
 /// Anzeigename und keine Vertrauens- oder Zugangsdaten-Entscheidung.
+///
+/// # Name und Basis-URL
+/// - Ein Provider mit dem Namen `anthropic` übernimmt die offiziellen Daten bei
+///   jeder `base_url`, also auch ein so benanntes Gateway oder ein Proxy, selbst
+///   wenn dieser Dienst das Modell noch ausliefert.
+/// - Dasselbe Gateway unter einem anderen Namen übernimmt sie nicht; sein Status
+///   bleibt unbekannt.
+/// - Aufrufer müssen die tatsächlich konfigurierte Basis-URL übergeben, nie `""`
+///   als Platzhalter: Mit leerer URL wird ein umbenannter offizieller Provider
+///   nicht erkannt, und ein abgeschaltetes Modell käme ungeprüft durch.
 ///
 /// # Examples
 /// ```rust
@@ -427,15 +571,18 @@ fn is_official_anthropic_api(base_url: &str) -> bool {
 }
 
 /// Sucht den Eintrag für `provider`/`model` (exakter, providergebundener Treffer).
+///
+/// Ein Alias liefert den Eintrag der datierten ID; `entry.model` kann also vom
+/// angefragten Namen abweichen. Meldungen nennen weiter den angefragten Namen.
 #[must_use]
 pub fn lookup<'a>(
     entries: &'a [LifecycleEntry],
     provider: &str,
     model: &str,
 ) -> Option<&'a LifecycleEntry> {
-    entries
-        .iter()
-        .find(|entry| entry.provider == provider && entry.model == model)
+    entries.iter().find(|entry| {
+        entry.provider == provider && (entry.model == model || entry.aliases.contains(&model))
+    })
 }
 
 /// Formuliert die Warnung für ein abgekündigtes Angebot samt Ersatzmodellen.
@@ -650,6 +797,13 @@ mod tests {
                 entry.provider,
                 entry.model
             );
+            for alias in entry.aliases {
+                assert!(
+                    keys.insert((entry.provider, *alias)),
+                    "duplicate alias {}/{alias}",
+                    entry.provider
+                );
+            }
         }
         Ok(())
     }
@@ -664,6 +818,26 @@ mod tests {
             ("anthropic", "claude-sonnet-4-5-20250929"),
             ("anthropic", "claude-mythos-preview"),
             ("anthropic", "claude-haiku-5-5"),
+            ("anthropic", "claude-opus-4-5-20251101"),
+            ("anthropic", "claude-opus-4-1-20250805"),
+            ("anthropic", "claude-opus-4-20250514"),
+            ("anthropic", "claude-sonnet-4-20250514"),
+            ("anthropic", "claude-3-haiku-20240307"),
+            ("anthropic", "claude-3-5-haiku-20241022"),
+            ("anthropic", "claude-3-7-sonnet-20250219"),
+            ("anthropic", "claude-3-opus-20240229"),
+            ("anthropic", "claude-3-sonnet-20240229"),
+            ("anthropic", "claude-3-5-sonnet-20240620"),
+            ("anthropic", "claude-3-5-sonnet-20241022"),
+            ("anthropic", "claude-2.0"),
+            ("anthropic", "claude-2.1"),
+            ("anthropic", "claude-1.0"),
+            ("anthropic", "claude-1.1"),
+            ("anthropic", "claude-1.2"),
+            ("anthropic", "claude-1.3"),
+            ("anthropic", "claude-instant-1.0"),
+            ("anthropic", "claude-instant-1.1"),
+            ("anthropic", "claude-instant-1.2"),
             ("openai", "gpt-4o-2024-08-06"),
             ("openai", "gpt-4o-2024-11-20"),
             ("openai", "gpt-4o-mini-2024-07-18"),
@@ -785,11 +959,107 @@ mod tests {
             .ok_or(TestError::Missing("deprecation warning"))?;
 
         assert!(warning.contains("claude-sonnet-4-5-20250929"));
-        assert!(warning.contains("claude-sonnet-5-5"));
+        assert!(warning.contains("claude-sonnet-5-6"));
 
         let active = enforce_explicit("anthropic", "claude-haiku-5-5", now)
             .map_err(ctx("active model is allowed"))?;
         assert_eq!(active, None);
+        Ok(())
+    }
+
+    #[test]
+    fn undated_aliases_resolve_to_the_dated_entry() -> TestResult {
+        let entries = bundled_lifecycles();
+        for (alias, dated) in [
+            ("claude-opus-4-5", "claude-opus-4-5-20251101"),
+            ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"),
+        ] {
+            assert_eq!(entry(&entries, "anthropic", alias)?.model, dated);
+            for provider in ["openrouter", "claude-api"] {
+                assert!(
+                    lookup(&entries, provider, alias).is_none(),
+                    "{provider}/{alias}"
+                );
+            }
+        }
+
+        let now = utc(2026, 12, 26, 0)?;
+        let Err(error) = enforce_explicit("anthropic", "claude-sonnet-4-5", now) else {
+            return Err(TestError::Unexpected(
+                "retired alias must be rejected".to_owned(),
+            ));
+        };
+        // Der Fehler nennt den angefragten Namen, nicht die datierte ID.
+        assert_eq!(error.model, "claude-sonnet-4-5");
+        assert_eq!(error.replacements, vec![ModelId::from("claude-sonnet-5-6")]);
+        assert!(!implicitly_selectable_bundled(
+            "anthropic",
+            "claude-sonnet-4-5",
+            now
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn opus_4_5_is_deprecated_until_its_retirement() -> TestResult {
+        let entries = bundled_lifecycles();
+        let now = utc(2026, 12, 26, 0)?;
+        for model in ["claude-opus-4-5-20251101", "claude-opus-4-5"] {
+            let lifecycle = &entry(&entries, "anthropic", model)?.lifecycle;
+            for (at, expected) in [
+                (utc(2026, 11, 22, 23)?, LifecycleStatus::Active),
+                (now, LifecycleStatus::Deprecated),
+                (utc(2027, 1, 21, 10)?, LifecycleStatus::RetirementWindow),
+                (utc(2027, 1, 22, 12)?, LifecycleStatus::Retired),
+            ] {
+                assert_eq!(lifecycle.status(at), expected, "{model} at {at}");
+            }
+
+            let warning = enforce_explicit("anthropic", model, now)
+                .map_err(ctx("deprecated model stays selectable"))?
+                .ok_or(TestError::Missing("deprecation warning"))?;
+            assert!(warning.contains(model), "{warning}");
+            assert!(
+                warning.contains("claude-opus-5-6, claude-opus-5-5"),
+                "{warning}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn older_claude_4_models_carry_the_documented_dates() -> TestResult {
+        let entries = bundled_lifecycles();
+        for (model, deprecated, retired, replacement) in [
+            (
+                "claude-opus-4-1-20250805",
+                date_only(2026, 6, 5),
+                date_only(2026, 8, 5),
+                "claude-opus-4-8",
+            ),
+            (
+                "claude-opus-4-20250514",
+                date_only(2026, 4, 14),
+                date_only(2026, 6, 15),
+                "claude-opus-4-8",
+            ),
+            (
+                "claude-sonnet-4-20250514",
+                date_only(2026, 4, 14),
+                date_only(2026, 6, 15),
+                "claude-sonnet-5-5",
+            ),
+        ] {
+            let lifecycle = &entry(&entries, "anthropic", model)?.lifecycle;
+            assert!(deprecated.is_some() && retired.is_some(), "{model}");
+            assert_eq!(lifecycle.deprecated_at, deprecated, "{model}");
+            assert_eq!(lifecycle.retired_at, retired, "{model}");
+            assert_eq!(
+                lifecycle.replacements,
+                vec![ModelId::from(replacement)],
+                "{model}"
+            );
+        }
         Ok(())
     }
 
