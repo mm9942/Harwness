@@ -1,0 +1,15 @@
+<resources>
+    <string name="dod_chat_title">DoD-Assistent</string>
+    <string name="dod_chat_ask">DoD-Assistent öffnen</string>
+    <string name="dod_chat_ask_question">Antwort vorschlagen</string>
+    <string name="dod_chat_choose">Modell auswählen</string>
+    <string name="dod_chat_end">Chat schließen und leeren</string>
+    <string name="dod_chat_description">Ich erkläre offene Fragen und schlage eine Antwort vor. Du wählst und bestätigst sie selbst. Beim Schließen wird der Chat auf dem Handy gelöscht.</string>
+    <string name="dod_chat_suggest_response">Was würdest du empfehlen und warum?</string>
+    <string name="dod_chat_suggest_delayed">Was könnte fehlen und was sollte ich prüfen?</string>
+    <string name="dod_chat_suggest_inbox">Wie gehe ich mit offenen Fragen um?</string>
+    <string name="dod_chat_hint">Frage zu DoD</string>
+    <string name="dod_chat_external">Diesen Anbieter für den Chat verwenden?</string>
+    <string name="dod_chat_external_detail">Der Anbieter erhält deine Nachrichten, den Verlauf, diese Statushinweise und die Antwortoptionen. Harw fügt keine Rohberichte oder Kennungen hinzu. Lass private Details in deinen Fragen weg.</string>
+    <string name="dod_inbox_clear_search">Suche leeren</string>
+</resources>

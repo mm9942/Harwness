@@ -9,12 +9,15 @@
 
 mod assistants;
 mod candidates;
+mod chat_model;
+mod chat_sources;
 mod grants;
 mod mutation;
 mod project;
 mod projection;
 mod provider;
 mod releases;
+mod rescan;
 mod settings;
 #[cfg(test)]
 mod tests;

@@ -128,6 +128,45 @@ struct Target {
     origin: String,
     digest: String,
     revision: Option<ProviderRevision>,
+    review: Option<ReviewScope>,
+}
+
+/// Never part of model input or the external request.
+struct ReviewScope {
+    uia: String,
+    revision: String,
+    sources: Vec<crate::MobileLocalReviewSource>,
+}
+
+impl ReviewScope {
+    fn current(&self, home: &AppHome, target: &Target) -> bool {
+        use crate::uia::{RoomChoice, memory_review_revision, uia_room_choice};
+        if !memory_review_revision(home, &self.uia).is_ok_and(|value| value == self.revision)
+            || !crate::core::local_assistant_sessions::review_sources_current(
+                home,
+                &self.uia,
+                &self.sources,
+            )
+        {
+            return false;
+        }
+        match uia_room_choice(home, &self.uia, Some(&target.selection)) {
+            Ok(RoomChoice::Api(choice)) => {
+                !target.on_device && choice.selection == target.selection
+            }
+            Ok(RoomChoice::Local(model)) => target.on_device && model == target.model_id,
+            _ => {
+                target.on_device
+                    && matches!(
+                        uia_room_choice(home, &self.uia, None),
+                        Ok(RoomChoice::ActiveLocal)
+                    )
+                    && home
+                        .active_local_model()
+                        .is_ok_and(|id| id.as_ref() == Some(&target.model_id))
+            }
+        }
+    }
 }
 
 impl Target {
@@ -160,12 +199,17 @@ impl Target {
             origin,
             digest,
             revision,
+            review: None,
         })
     }
 
     fn unchanged(&self, home: &AppHome) -> bool {
         Self::resolve(home, &self.selection)
             .is_ok_and(|now| now.digest == self.digest && now.revision == self.revision)
+            && self
+                .review
+                .as_ref()
+                .is_none_or(|review| review.current(home, self))
     }
 
     fn history_bytes(&self) -> usize {
@@ -404,6 +448,37 @@ impl TemporaryChat {
         }))
     }
 
+    /// One review on the shown private-room model. No persona or prior messages.
+    /// A change to the source permissions invalidates even a confirmed request.
+    #[uniffi::constructor]
+    pub fn open_memory_review(
+        files_dir: String,
+        keystore: Arc<dyn PlatformKeystore>,
+        selection: String,
+        uia_id: String,
+        revision: String,
+        sources: Vec<crate::MobileLocalReviewSource>,
+    ) -> Result<Arc<Self>, MobileTemporaryChatError> {
+        let home =
+            AppHome::open(Path::new(&files_dir)).map_err(|_| MobileTemporaryChatError::NoModel)?;
+        let mut target = Target::resolve(&home, &selection)?;
+        let review = ReviewScope {
+            uia: uia_id,
+            revision,
+            sources,
+        };
+        if !review.current(&home, &target) {
+            return Err(MobileTemporaryChatError::DestinationChanged);
+        }
+        target.review = Some(review);
+        Ok(Arc::new(Self {
+            home,
+            keystore,
+            target: Arc::new(target),
+            state: Mutex::new(State::default()),
+        }))
+    }
+
     /// Fixed for the whole chat.
     pub fn destination(&self) -> MobileTemporaryChatDestination {
         let target = &self.target;
@@ -494,6 +569,13 @@ impl TemporaryChat {
         }
         if state.running.is_some() {
             return Err(MobileTemporaryChatError::Busy);
+        }
+        if self.target.review.is_some()
+            && (state.serial != 0
+                || !memories.is_empty()
+                || confirmed != Some(self.target.digest.as_str()))
+        {
+            return Err(MobileTemporaryChatError::MemoryRefused);
         }
         check_memories(&self.target, &memories, confirmed)?;
         state.trim(text.len(), self.target.history_bytes());
@@ -651,7 +733,9 @@ fn prepare(work: Work) -> Outcome<Prepared> {
         Vec::new(),
     )
     .with_data_block(data_block)
-    .with_max_output_tokens(Some(if target.on_device {
+    .with_max_output_tokens(Some(if target.review.is_some() {
+        256
+    } else if target.on_device {
         DEVICE_OUTPUT_TOKENS
     } else {
         API_OUTPUT_TOKENS
@@ -818,6 +902,9 @@ async fn ask_device(
         }
     };
     drop(runtime);
+    if target.review.is_some() && !target.unchanged(home) {
+        return Err(MobileTemporaryChatError::DestinationChanged);
+    }
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(MobileTemporaryChatError::Stopped),
@@ -1025,6 +1112,56 @@ mod tests {
         );
         assert!(chat.state().exchanges.is_empty());
         assert_eq!(fixture.requests().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_admission_binds_permissions_even_after_the_last_page() -> TestResult {
+        let fixture = Fixture::new("temporary-review", true).await?;
+        let uia = crate::home::PHONE_UIA_ID;
+        let store = crate::UiaStore::new(fixture.files_dir())?;
+        let selection = format!("{}/one", fixture.route);
+        let choice = store.check_uia_model(selection.clone())?;
+        store.set_uia_model(
+            uia.into(),
+            Some(selection.clone()),
+            None,
+            Some(choice.destination),
+        )?;
+        let revision = crate::uia::memory_review_revision(&fixture.home, uia)?;
+        let open = || {
+            TemporaryChat::open_memory_review(
+                fixture.files_dir(),
+                fixture.keystore.clone(),
+                selection.clone(),
+                uia.into(),
+                revision.clone(),
+                Vec::new(),
+            )
+        };
+        let chat = open()?;
+        let binding = Some(chat.destination().binding);
+        assert_eq!(
+            say(&chat, "Review").await.err(),
+            Some(MobileTemporaryChatError::MemoryRefused)
+        );
+        store.set_session_memory_profile(
+            "private-chat".into(),
+            crate::MobileLocalMemoryProfile::NoMemory,
+        )?;
+        assert!(!chat.target.unchanged(&fixture.home));
+        assert_eq!(
+            open().err(),
+            Some(MobileTemporaryChatError::DestinationChanged)
+        );
+        let refused = chat
+            .send("Review".into(), Vec::new(), binding, Arc::new(Silent))
+            .await;
+        assert_eq!(
+            refused.err(),
+            Some(MobileTemporaryChatError::DestinationChanged)
+        );
+        assert!(fixture.requests().is_empty());
         Ok(())
     }
 

@@ -17,7 +17,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.CloudCatalog
 import uniffi.harw_mobile_ffi.MobileImageInput
@@ -34,6 +36,19 @@ internal const val RejectedImagesNotice =
 /** Exact transcript text of harw-core (`REJECTED_TOOL_IMAGES_NOTICE`). It says nothing about the images of the prompt. */
 internal const val RejectedToolImagesNotice =
     "The provider rejected the request with the images opened by tools. These images are not sent again with later messages."
+
+/** harw-core ANSWERED_IMAGES_NOTICE applies to older images only. Keep the current prompt pending. */
+internal const val AnsweredImagesNotice =
+    "The provider refused the number or size of the images in this conversation. Older images that were already answered are not sent again with later messages."
+
+/** Both local and server chats persist the same fixed notices. A provider detail alone
+ * cannot tell the owner which images will be included in the next request. */
+internal fun imageFailureLabel(notice: String?, liveDiagnostic: String?): Int? = when (notice) {
+    AnsweredImagesNotice -> R.string.chat_answered_images_withheld
+    RejectedImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_image_send_rejected else null
+    RejectedToolImagesNotice -> if (liveDiagnostic.isNullOrBlank()) R.string.chat_tool_images_rejected else null
+    else -> null
+}
 
 /** The model the images of the next message go to; [label] is `null` while it is unknown. */
 internal data class ChatImageTarget(
@@ -88,6 +103,22 @@ internal fun newServerChatImageTarget(manage: ManageState, picked: String?): Cha
 internal fun ggufImageTarget(label: String?, seesImages: Boolean, direct: Boolean): ChatImageTarget =
     if (seesImages) ChatImageTarget(label, MobileImageInput.SUPPORTED, describedLocally = !direct, onDevice = true)
     else ChatImageTarget(label, MobileImageInput.UNSUPPORTED, onDevice = true)
+
+/** A lookup must still belong to the same model revision and chat before it can affect the UI or send. */
+internal suspend fun <T, R> withCurrentChatModelLookup(
+    revision: Long,
+    currentRevision: () -> Long,
+    current: () -> Boolean,
+    lookup: suspend () -> T,
+    accept: (T) -> R,
+): R? {
+    currentCoroutineContext().ensureActive()
+    if (revision != currentRevision() || !current()) return null
+    val target = lookup()
+    currentCoroutineContext().ensureActive()
+    if (revision != currentRevision() || !current()) return null
+    return accept(target)
+}
 
 /** Reads the saved model choice of a phone chat. Without [sessionId] it describes a new chat. */
 internal suspend fun readPhoneImageTarget(

@@ -89,6 +89,17 @@ fn checkpoint_next(n: u64) -> NonZeroU64 {
     NonZeroU64::new(n).expect("nonempty fixture journal")
 }
 
+/// The exported prefix alone. The source fence has neither `Debug` nor
+/// `PartialEq`, so the assertions compare the prefix or the error.
+fn export_prefix(
+    store: &TranscriptStore,
+    source: &SessionId,
+    checkpoint: &ArchivedCheckpointV1,
+    clicked: &ArchivedRowV1,
+) -> Result<ArchivedPrefixV1, ArchivedForkError> {
+    export_inclusive_guarded_v1(store, source, checkpoint, clicked).map(|(prefix, _)| prefix)
+}
+
 #[test]
 fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branches() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -145,7 +156,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
 
     let restarted = TranscriptStore::new(dir.path());
     let anchor: ArchivedCheckpointV1 = serde_json::from_slice(&stored_checkpoint)?;
-    let export = export_inclusive_v1(
+    let export = export_prefix(
         &restarted,
         &sid,
         &anchor,
@@ -187,7 +198,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
     }
 
     assert_eq!(
-        export_inclusive_v1(
+        export_prefix(
             &restarted,
             &sid,
             &anchor,
@@ -201,7 +212,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
     );
     let newer =
         capture_checkpoint_v1(&restarted, &sid, checkpoint_next(233)).expect("new revision");
-    let same_id = export_inclusive_v1(
+    let same_id = export_prefix(
         &restarted,
         &sid,
         &newer,
@@ -220,7 +231,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
     let latest =
         capture_checkpoint_v1(&restarted, &sid, checkpoint_next(236)).expect("latest revision");
     assert_eq!(
-        export_inclusive_v1(
+        export_prefix(
             &restarted,
             &sid,
             &latest,
@@ -232,7 +243,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
         Err(ArchivedForkError::ClickNotVisible)
     );
     assert_eq!(
-        export_inclusive_v1(
+        export_prefix(
             &restarted,
             &sid,
             &newer,
@@ -267,11 +278,11 @@ fn archive_prefix_rejects_wrong_scope_changed_records_truncation_and_wrong_row()
         id: id("first"),
     };
     assert_eq!(
-        export_inclusive_v1(&store, &other, &anchor, &row),
+        export_prefix(&store, &other, &anchor, &row),
         Err(ArchivedForkError::WrongSource)
     );
     assert_eq!(
-        export_inclusive_v1(
+        export_prefix(
             &store,
             &sid,
             &anchor,
@@ -284,19 +295,19 @@ fn archive_prefix_rejects_wrong_scope_changed_records_truncation_and_wrong_row()
     );
     store.rewrite(&sid, &seed("same ID and position, changed data"))?;
     assert_eq!(
-        export_inclusive_v1(&store, &sid, &anchor, &row),
+        export_prefix(&store, &sid, &anchor, &row),
         Err(ArchivedForkError::Changed)
     );
     let mut retimed = seed("original");
     retimed[1].recorded_at = time(99);
     store.rewrite(&sid, &retimed)?;
     assert_eq!(
-        export_inclusive_v1(&store, &sid, &anchor, &row),
+        export_prefix(&store, &sid, &anchor, &row),
         Err(ArchivedForkError::Changed)
     );
     store.rewrite(&sid, &seed("original")[..2])?;
     assert_eq!(
-        export_inclusive_v1(&store, &sid, &anchor, &row),
+        export_prefix(&store, &sid, &anchor, &row),
         Err(ArchivedForkError::Unavailable)
     );
     Ok(())
@@ -400,7 +411,7 @@ fn discovered_pre_edit_is_original_visible_version_not_rewritten_prefix() -> Tes
     assert_eq!(tail[3].locator.sequence, 221);
     assert_eq!(tail[3].recorded_at, time(221));
     assert_eq!(next, Some(218));
-    let seed = export_inclusive_v1(
+    let seed = export_prefix(
         &store,
         &sid,
         &proof,
@@ -413,7 +424,7 @@ fn discovered_pre_edit_is_original_visible_version_not_rewritten_prefix() -> Tes
     assert_eq!(seed.rows.len(), 222);
     assert_eq!(seed.media_refs().collect::<Vec<_>>(), vec![&a, &b]);
     assert_eq!(
-        export_inclusive_v1(
+        export_prefix(
             &store,
             &sid,
             &proof,

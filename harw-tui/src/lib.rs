@@ -79,6 +79,7 @@ pub(crate) mod markdown;
 pub(crate) mod matrix_view;
 pub(crate) mod mention;
 pub(crate) mod mention_popup;
+mod presentation;
 // PL-97 C2: Mission-Control-Fenster (Agenten, Jobs, Finished/Failed, LIVE).
 pub(crate) mod mission;
 pub(crate) mod mode_picker;

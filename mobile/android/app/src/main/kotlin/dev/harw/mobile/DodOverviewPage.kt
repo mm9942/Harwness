@@ -389,6 +389,6 @@ internal fun LazyListScope.dodOverviewServices(
     }
     // No card: these controls can also have nothing to show.
     wakeControls?.let { controls ->
-        item(key = "dod-wake") { Column(Modifier.padding(horizontal = 12.dp)) { controls() } }
+        item(key = "dod-wake") { Column(Modifier.padding(horizontal = pageInset)) { controls() } }
     }
 }

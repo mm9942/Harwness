@@ -1881,8 +1881,14 @@ impl TerminalAttachment {
         })
         .await
         .map_err(|_| Refusal::Unavailable)??;
+        // tokio deprecates the safe constructors (RUSTSEC-2026-0386) for an
+        // `inner` whose fd can change or close behind the reactor. This
+        // cloned `File` is owned by the `AsyncFd` for its whole lifetime, and
+        // the unsafe replacement is not allowed here.
+        #[allow(deprecated)]
+        let pty = pty.and_then(|pty| AsyncFd::with_interest(pty, Interest::READABLE).ok());
         Ok(TerminalOutputWatch {
-            pty: pty.and_then(|pty| AsyncFd::with_interest(pty, Interest::READABLE).ok()),
+            pty,
             buffered: Some(buffered),
         })
     }

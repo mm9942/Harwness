@@ -913,6 +913,7 @@ impl Submission {
                         committed.config_revision,
                         committed.user_message.clone(),
                         committed.assistant_message.clone(),
+                        expected_head.durable,
                     )
                     .await;
             }

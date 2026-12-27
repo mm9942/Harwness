@@ -334,7 +334,7 @@ internal fun ProvidersScreen(
                                     onClick = {
                                         run {
                                             withContext(Dispatchers.IO) {
-                                                store.activateRoute(route.id, route.defaultModel)
+                                                store.activateDeviceRoute(route.id, route.defaultModel)
                                             }
                                         }
                                     },
@@ -460,7 +460,9 @@ internal fun ProvidersScreen(
                     )
                     run(invalidateValidation = true) {
                         try {
-                            val v = withContext(Dispatchers.IO) { store.saveRoute(newRoute, bytes) }
+                            val v = withContext(Dispatchers.IO) {
+                                store.saveRoute(newRoute, bytes).also { if (it.saved) notifyRoomModelChange() }
+                            }
                             result = RouteValidation(newRoute, v, ProviderValidationAction.Save)
                         } finally {
                             bytes.fill(0)
@@ -507,7 +509,7 @@ internal fun ProvidersScreen(
                                 TextButton(
                                     enabled = !busy,
                                     onClick = {
-                                        run { withContext(Dispatchers.IO) { store.activateRoute(route.id, m) } }
+                                        run { withContext(Dispatchers.IO) { store.activateDeviceRoute(route.id, m) } }
                                     },
                                 ) { Text(m) }
                             }
@@ -528,7 +530,10 @@ internal fun ProvidersScreen(
                 TextButton(onClick = {
                     pendingDelete = null
                     run(invalidateValidation = true) {
-                        withContext(Dispatchers.IO) { store.deleteRoute(target.id) }
+                        withContext(Dispatchers.IO) {
+                            store.deleteRoute(target.id)
+                            notifyRoomModelChange()
+                        }
                         removeImportedRoute(context, target.id)
                     }
                 }) { Text(stringResource(R.string.provider_screen_delete)) }

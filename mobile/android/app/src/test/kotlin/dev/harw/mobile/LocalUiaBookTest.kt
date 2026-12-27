@@ -57,6 +57,41 @@ class LocalUiaBookTest {
 
     private val start = listOf(memory(1, "one"), note(2, "two", 5_000L), memory(3, "three"))
 
+    @Test fun reviewedExcerptsAppendOnceToTheSameBookWithoutTouchingNotesOrReminders() = runBlocking {
+        val port = FakePort(7L, start)
+        val editor = editor(port)
+        editor.load()
+        val seen = requireNotNull(editor.view.value.book)
+        assertFalse(editor.addReviewed(seen, port, emptyList()))
+        assertFalse(editor.addReviewed(seen, port, listOf("ONE!")))
+        assertFalse(editor.addReviewed(seen, port, listOf("Tea", "TEA.")))
+        assertFalse(editor.addReviewed(seen, FakePort(7L, start), listOf("Tea")))
+        assertTrue(port.writes.isEmpty())
+        assertTrue(editor.addReviewed(seen, port, listOf("I prefer tea.", "I speak German.")))
+        assertFalse(editor.addReviewed(seen, port, listOf("I read in English.")))
+        assertEquals(7L, port.writes.single().revision)
+        assertEquals(start, port.entries.take(3))
+        assertEquals(listOf("I prefer tea.", "I speak German."), port.entries.drop(3).map { it.text })
+        assertTrue(port.entries.drop(3).all { it.kind == LocalUiaBookKind.Memory && it.remindAtMs == null })
+        assertEquals(port.entries, scheduled.last())
+    }
+
+    @Test fun reviewedMemoryRejectsOverflowAndNeverRetriesARevisionConflict() = runBlocking {
+        val port = FakePort(1L, start)
+        val editor = editor(port)
+        editor.load()
+        val seen = requireNotNull(editor.view.value.book)
+        assertFalse(editor.addReviewed(seen, port, listOf("ä".repeat(2048), "a".repeat(4096))))
+        assertEquals(LocalUiaBookIssue.Limit, editor.view.value.issue)
+        assertTrue(port.writes.isEmpty())
+        port.commit(start + memory(9, "another change"))
+        assertFalse(editor.addReviewed(seen, port, listOf("I prefer coffee.")))
+        assertEquals(LocalUiaBookIssue.Changed, editor.view.value.issue)
+        assertEquals(1, port.writes.size)
+        assertEquals(port.entries, editor.view.value.entries)
+        assertEquals("another change", port.entries.last().text)
+    }
+
     @Test fun addEditAndDeleteKeepTheOtherEntriesAndPassTheReadRevision() = runBlocking {
         val port = FakePort(7L, start)
         val editor = editor(port, roomOnly = setOf(id(2)))

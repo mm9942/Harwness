@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -4001,7 +4003,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         val scope = withContext(Dispatchers.IO) {
             native.localAssistantSessionAccess()?.let { it to native.localAssistantCanRenameSession(it) }
         } ?: return null
-        if (core !== native || !canUseLocalUiaWork(generation) || !stillAuthorized()) return null
+        if (core !== native || !canUseLocalUiaWork(generation) || !stillAuthorized()) {
+            scope.first.close()
+            return null
+        }
         return LocalAssistantSearchTarget(generation, scope.first, scope.second)
     }
 
@@ -4012,6 +4017,29 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (!canUseLocalUiaWork(target.generation) || !stillAuthorized()) return false
         val current = withContext(Dispatchers.IO) { native.localAssistantSessionAccessCurrent(target.access) }
         return current && core === native && canUseLocalUiaWork(target.generation) && stillAuthorized()
+    }
+
+    /** A local review never follows a reconnect or a tab change to another host. */
+    suspend fun localMemoryPage(
+        target: LocalAssistantSearchTarget, cursor: String?, uiaId: String, saved: List<String>,
+        stillAuthorized: () -> Boolean,
+    ): uniffi.harw_mobile_ffi.MobileLocalMemoryPage {
+        val native = core ?: throw MobileException.Disconnected()
+        if (!canUseLocalUiaWork(target.generation) || !stillAuthorized()) throw MobileException.Disconnected()
+        val page = coroutineScope {
+            val read = async(Dispatchers.IO) { native.localAssistantMemoryPage(target.access, cursor, uiaId, saved) }
+            try {
+                read.await()
+            } finally {
+                // A blocking native read does not see coroutine cancellation.
+                // Signal this scan and let the scope join it before access.close().
+                if (!isActive) target.access.cancelMemoryReview()
+            }
+        }
+        if (core !== native || !canUseLocalUiaWork(target.generation) || !stillAuthorized()) {
+            throw MobileException.Disconnected()
+        }
+        return page
     }
 
     suspend fun changeLocalAssistantSession(

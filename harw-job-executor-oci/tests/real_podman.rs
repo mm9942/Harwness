@@ -14,6 +14,7 @@
 
 #![cfg(unix)]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use harw_job_core::{
     SandboxRequirement,
 };
 use harw_job_executor_oci::{GcPolicy, OciConfig, OciExecutor, PeerPolicy};
-use harw_job_runtime::coordinator::{AttemptContext, AttemptEvent, Executor, Probe};
+use harw_job_runtime::coordinator::{AttemptContext, AttemptEvent, Executor, Probe, StdioHandoff};
 use harw_placement_model::UnixMillis;
 use harw_types::WorkId;
 
@@ -88,6 +89,19 @@ async fn drain(
     (out, err, exit)
 }
 
+/// Removes the attempt's container on every way out of a test, also after a
+/// failed assertion or a timeout.
+struct RemoveOnDrop<'a> {
+    exec: &'a OciExecutor,
+    context: &'a AttemptContext,
+}
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        self.exec.finished(self.context);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a real engine socket and a local image (see module docs)"]
 async fn a_job_runs_in_a_real_container_with_the_read_back_report() -> R {
@@ -113,6 +127,50 @@ async fn a_job_runs_in_a_real_container_with_the_read_back_report() -> R {
     assert_eq!(exit, Some(ExitOutcome::Exited(3)));
     assert_eq!(exec.recorded_exit(&context), Some(ExitOutcome::Exited(3)));
     exec.finished(&context);
+    assert_eq!(exec.recorded_exit(&context), None, "finished removed it");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real engine socket and a local image (see module docs)"]
+async fn handed_over_stdin_reaches_a_real_container_and_ends() -> R {
+    const INPUT: &[u8] = b"first line\nsecond line\n";
+    let exec = executor()?;
+    let (handoff, mut handed) = StdioHandoff::new(true, false);
+    let mut context = ctx("real-stdin", 1)?;
+    context.stdio_handoff = Some(handoff);
+    let cleanup = RemoveOnDrop {
+        exec: &exec,
+        context: &context,
+    };
+    // `tee` returns only at the end of input. The byte count after it proves
+    // that the end arrived, and shows a lost last newline, which the
+    // line-based engine log could hide.
+    let script = "tee /tmp/input && wc -c < /tmp/input";
+    let started = exec.start(
+        &spec("sh", &["-c", script], SandboxRequirement::Required)?,
+        &context,
+    )?;
+    let identity = started.identity.clone().ok_or("no identity")?;
+    let mut stdin = handed.try_recv()?.stdin.ok_or("no stdin handed over")?;
+    stdin.write_all(INPUT)?;
+    assert_eq!(
+        exec.probe(&identity)?,
+        Probe::Alive,
+        "waits for the end of input"
+    );
+    // Closing the stream is the container's end of input.
+    drop(stdin);
+
+    let (out, err, exit) =
+        tokio::time::timeout(Duration::from_secs(40), drain(started.run)).await?;
+    let mut expected = INPUT.to_vec();
+    expected.extend(format!("{}\n", INPUT.len()).bytes());
+    assert_eq!(out, expected, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(exit, Some(ExitOutcome::Exited(0)));
+    assert_eq!(exec.recorded_exit(&context), Some(ExitOutcome::Exited(0)));
+    drop(cleanup);
     assert_eq!(exec.recorded_exit(&context), None, "finished removed it");
     Ok(())
 }

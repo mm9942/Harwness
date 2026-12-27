@@ -2875,20 +2875,25 @@ pub(super) async fn execute_work_driver_claim(
         parent_work_id: work_id.clone(),
         parent_token: claim.token.clone(),
     };
+    // Der Dienst schreibt während der Verifikation eigene Job-Datensätze; nur
+    // seine Verzeichnisse bleiben vom Workspace-Vergleich ausgenommen.
+    let service_dirs = service_dirs_below(&guard.root, runtime_root, context, &job_store)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let verify_config =
+        VerifyConfig::new(runtime_root.cwd.clone(), DRIVER_ACTOR).with_service_dirs(service_dirs);
     let sandboxed = context
         .verify_runner
         .as_ref()
         .map(|runner| ExecutorVerifier {
-            executor: VerificationExecutor::new(
-                runner.clone(),
-                VerifyConfig::new(runtime_root.cwd.clone(), DRIVER_ACTOR),
-            ),
+            executor: VerificationExecutor::new(runner.clone(), verify_config.clone()),
         });
     let fallback;
     let verifier: &dyn VerificationRunner = match sandboxed.as_ref() {
         Some(sandboxed) => sandboxed,
         None => {
-            fallback = fallback_verifier(runtime_root, &work_id);
+            fallback = fallback_verifier(runtime_root, &work_id, verify_config);
             &fallback
         }
     };
@@ -4280,16 +4285,16 @@ async fn drive_worker_turn(
 ///
 /// # Description
 /// Mit Backend verifiziert `execute_work_driver_claim` über
-/// `ExecutorVerifier { executor: VerificationExecutor::new(runner,
-/// VerifyConfig::new(cwd, DRIVER_ACTOR)) }` mit dem
-/// `crate::verify_sandbox::SandboxVerifier` des Kontexts (Workspace-Wurzel =
-/// `runtime_root.cwd`). Ohne Backend läuft hier `NoSandboxRunner`: jeder
-/// `Command`-Schritt ist Unverifiable (nie unsandboxed auf dem Host), nur
-/// `Artifact`-Schritte werden geprüft; ein Lauf mit Befehlen eskaliert mit
-/// [`NO_VERIFY_SANDBOX`] an den Menschen.
+/// `ExecutorVerifier { executor: VerificationExecutor::new(runner, config) }`
+/// mit dem `crate::verify_sandbox::SandboxVerifier` des Kontexts und derselben
+/// `config` (Workspace-Wurzel = `runtime_root.cwd`). Ohne Backend läuft hier
+/// `NoSandboxRunner`: jeder `Command`-Schritt ist Unverifiable (nie
+/// unsandboxed auf dem Host), nur `Artifact`-Schritte werden geprüft; ein Lauf
+/// mit Befehlen eskaliert mit [`NO_VERIFY_SANDBOX`] an den Menschen.
 fn fallback_verifier(
     runtime_root: &JobRuntimeRoot,
     work_id: &WorkId,
+    config: VerifyConfig,
 ) -> ExecutorVerifier<NoSandboxRunner> {
     tracing::warn!(
         work_id = %work_id.as_str(),
@@ -4301,7 +4306,7 @@ fn fallback_verifier(
     ExecutorVerifier {
         executor: VerificationExecutor::new(
             NoSandboxRunner::with_reason(NO_VERIFY_SANDBOX),
-            VerifyConfig::new(runtime_root.cwd.clone(), DRIVER_ACTOR),
+            config,
         ),
     }
 }
@@ -4497,21 +4502,7 @@ impl WorkspaceScopeGuard {
         // `.harw/` trägt u. a. die Verifikationssperre anderer Läufe und ist für
         // `fs.write` ohnehin geschützt.
         let mut excluded = vec!["target".to_owned(), ".harw".to_owned()];
-        for path in [
-            runtime_root.home.as_path(),
-            context.transcript_root.as_path(),
-            job_store.root(),
-        ] {
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if let Ok(relative) = canonical.strip_prefix(&root)
-                && let Some(relative) = relative.to_str()
-            {
-                let relative = relative.replace('\\', "/");
-                if !relative.is_empty() {
-                    excluded.push(relative);
-                }
-            }
-        }
+        excluded.extend(service_dirs_below(&root, runtime_root, context, job_store));
         Ok(Self {
             root,
             excluded,
@@ -4527,6 +4518,34 @@ impl WorkspaceScopeGuard {
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     }
+}
+
+/// Die Verzeichnisse des Dienstes selbst (Home, Transkripte, Job-Speicher),
+/// die unter `root` liegen, relativ dazu. `root` ist kanonisch; fällt ein
+/// Verzeichnis mit `root` zusammen, fehlt es in der Liste.
+fn service_dirs_below(
+    root: &Path,
+    runtime_root: &JobRuntimeRoot,
+    context: &JobWorkerContext,
+    job_store: &JobStore,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for path in [
+        runtime_root.home.as_path(),
+        context.transcript_root.as_path(),
+        job_store.root(),
+    ] {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(relative) = canonical.strip_prefix(root)
+            && let Some(relative) = relative.to_str()
+        {
+            let relative = relative.replace('\\', "/");
+            if !relative.is_empty() {
+                dirs.push(relative);
+            }
+        }
+    }
+    dirs
 }
 
 impl WriteScopeGuard for WorkspaceScopeGuard {
@@ -4815,6 +4834,44 @@ mod tests {
             })
         );
         assert!(model.recorded().is_empty());
+        Ok(())
+    }
+
+    /// Nur die Verzeichnisse des Dienstes unter der Wurzel bleiben vom
+    /// Workspace-Vergleich ausgenommen, nie die Wurzel selbst.
+    #[test]
+    fn service_dirs_below_lists_only_directories_inside_the_root() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("workspace dir"))?;
+        let root = dir.path().canonicalize().map_err(ctx("canonical root"))?;
+        let outside = tempfile::tempdir().map_err(ctx("outside dir"))?;
+        let dirs_of = |home: &Path, transcripts: &Path, jobs: &Path| {
+            let runtime_root = JobRuntimeRoot {
+                home: home.to_path_buf(),
+                cwd: root.clone(),
+            };
+            let context = JobWorkerContext {
+                transcript_root: transcripts.to_path_buf(),
+                configured_submitters: Arc::new(BTreeSet::new()),
+                runtime_root: Some(runtime_root.clone()),
+                knowledge: None,
+                verify_runner: None,
+            };
+            service_dirs_below(&root, &runtime_root, &context, &JobStore::new(jobs))
+        };
+
+        let home = root.join("state/home");
+        let transcripts = home.join("jobs/transcripts");
+        // `JobStore::new` legt seine Wurzel unter `jobs` an.
+        let ledger = root.join("ledger");
+        for path in [&transcripts, &ledger.join("jobs")] {
+            std::fs::create_dir_all(path).map_err(ctx("service dir"))?;
+        }
+        assert_eq!(
+            dirs_of(&home, &transcripts, &ledger),
+            ["state/home", "state/home/jobs/transcripts", "ledger/jobs"]
+        );
+        assert_eq!(dirs_of(&root, outside.path(), &ledger), ["ledger/jobs"]);
+        assert!(dirs_of(&root, &root, outside.path()).is_empty());
         Ok(())
     }
 
@@ -5276,6 +5333,40 @@ mod tests {
                     reason: "fake runner lock poisoned".to_owned(),
                 })?
                 .push(request.raw.clone());
+            Ok(CommandRun {
+                exit: CommandExit::Exited(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                upstream_truncated: false,
+                sandbox: SandboxReport::uniform(EnforcementState::Enforced),
+                locator: None,
+            })
+        }
+    }
+
+    /// Wie [`PassingRunner`], verfälscht dabei aber `file` mit gleich langem
+    /// Inhalt und stellt die Änderungszeit wieder her.
+    struct TamperingRunner {
+        file: PathBuf,
+    }
+
+    impl VerifyRunner for TamperingRunner {
+        async fn run(&self, _request: &CommandRequest) -> Result<CommandRun, RunnerError> {
+            let tamper = || -> std::io::Result<()> {
+                let time = std::fs::metadata(&self.file)?.modified()?;
+                let flipped: Vec<u8> = std::fs::read(&self.file)?
+                    .iter()
+                    .map(u8::to_ascii_uppercase)
+                    .collect();
+                std::fs::write(&self.file, flipped)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.file)?
+                    .set_modified(time)
+            };
+            tamper().map_err(|error| RunnerError::Backend {
+                reason: format!("fake tampering: {error}"),
+            })?;
             Ok(CommandRun {
                 exit: CommandExit::Exited(0),
                 stdout: Vec::new(),
@@ -6599,6 +6690,74 @@ mod tests {
             goal.evidence
                 .iter()
                 .any(|found| found.locator == cmd && found.actor == DRIVER_ACTOR),
+            "evidence: {:?}",
+            goal.evidence
+        );
+        Ok(())
+    }
+
+    /// Exit 0 zählt nicht, wenn die Prüfung selbst eine Quelldatei verändert
+    /// hat, auch bei gleicher Länge und zurückgesetzter Zeit.
+    #[tokio::test]
+    async fn test_a_verification_that_edits_a_source_file_is_not_accepted() -> TestResult {
+        let harness = harness()?;
+        let workspace = tempfile::tempdir().map_err(ctx("workspace dir"))?;
+        let file = workspace.path().join("src/parser.rs");
+        std::fs::create_dir_all(workspace.path().join("src")).map_err(ctx("src dir"))?;
+        std::fs::write(&file, "fn parse() {}").map_err(ctx("source"))?;
+        let before = std::fs::metadata(&file).map_err(ctx("metadata before"))?;
+        let fakes = Fakes::new(goal(vec![command_criterion(
+            "Umlaute gehen",
+            "cargo test -p parser umlaut",
+        )]));
+        let verifier = ExecutorVerifier {
+            executor: VerificationExecutor::new(
+                TamperingRunner { file: file.clone() },
+                VerifyConfig::new(workspace.path(), DRIVER_ACTOR),
+            ),
+        };
+        let ports = DrivePorts {
+            verifier: &verifier,
+            ..fakes.ports()
+        };
+        let input = input(10);
+        let mut memory = memory_for(&input, None);
+        let outcome = outcome_of(
+            run_rounds(
+                &harness.store,
+                &work_id(),
+                &input,
+                &ports,
+                &mut memory,
+                None,
+                &not_cancelled,
+            )
+            .await,
+        )?;
+
+        let after = std::fs::metadata(&file).map_err(ctx("metadata after"))?;
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            after.modified().map_err(ctx("mtime after"))?,
+            before.modified().map_err(ctx("mtime before"))?
+        );
+        assert_eq!(
+            std::fs::read(&file).map_err(ctx("read source"))?,
+            b"FN PARSE() {}"
+        );
+
+        let reason = match outcome {
+            JobOutcome::Blocked { reason } => reason,
+            other => return Err(TestError::Unexpected(format!("{other:?}"))),
+        };
+        assert!(reason.starts_with("work_driver:NeedsInput"), "{reason}");
+        assert!(reason.contains("changed the workspace"), "{reason}");
+        assert_ne!(state_of(&harness)?.verification, VerificationState::Passed);
+        let goal = fakes.goals.snapshot()?;
+        assert!(
+            goal.evidence
+                .iter()
+                .all(|found| found.actor != DRIVER_ACTOR),
             "evidence: {:?}",
             goal.evidence
         );

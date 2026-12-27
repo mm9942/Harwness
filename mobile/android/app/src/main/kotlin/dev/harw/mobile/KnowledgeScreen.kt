@@ -40,7 +40,7 @@ internal fun KnowledgeScreen(state: WorkspaceState, connection: HarwConnection, 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(title = stringResource(R.string.settings_hub_knowledge), onBack = onBack) {}
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = pageInset, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             DeviceMemorySection()

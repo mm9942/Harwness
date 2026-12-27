@@ -6,6 +6,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.QuestionAnswer
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -195,7 +199,8 @@ internal fun LazyListScope.dodInboxPage(
     confirmationError: String?, receiptRequested: String?, receiptNotice: Int?, ready: Boolean, after: MobileDodQuestionCursor?,
     onPage: (MobileDodQuestionCursor?) -> Unit, focused: MobileDodTicket?, search: String, onSearch: (String) -> Unit,
     filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
-    label: (Int) -> String, onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
+    label: (Int) -> String, onAsk: ((MobileDodTicket?) -> Unit)?,
+    onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
     val snapshot = page.snapshot
     val inbox = snapshot.inbox
@@ -225,8 +230,14 @@ internal fun LazyListScope.dodInboxPage(
 
     val pageBlock = dodAnswerBlock(page, answerSupported, ready)
     val plain = terms.isEmpty() && (chosen == DodInboxFilter.All || chosen == DodInboxFilter.Open)
+    item(key = "inbox-questions") {
+        DodQuestionIntro(if (questions.isEmpty() && plain) dodInboxEmpty(page, after) else null, onAsk)
+    }
+    // Search stays above the list even when the current filter has no matches.
+    if (inbox != null) item(key = "inbox-search") { DodCard {
+        DodInboxSearch(search, onSearch, DodInboxFilter.entries, filter, onFilter) { it.label }
+    } }
     if (questions.isNotEmpty()) {
-        item { DodSectionTitle(stringResource(R.string.dod_question_section)) }
         if (pageBlock?.lasting == true) item {
             val tone = if (pageBlock == DodAnswerBlock.NoRight) DodTone.Neutral else DodTone.Attention
             DodStatusLine(stringResource(pageBlock.text), tone)
@@ -235,15 +246,11 @@ internal fun LazyListScope.dodInboxPage(
             item { DodStatusLine(stringResource(text), DodTone.Neutral) }
         }
         items(questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
-            DodQuestionCard(page, question, dodQuestionBlock(question, pageBlock, answer, page.nowUnix)) { choice ->
+            DodQuestionCard(page, question, dodQuestionBlock(question, pageBlock, answer, page.nowUnix), onAsk) { choice ->
                 onAnswer(question, choice)
             }
         }
-    } else if (plain) {
-        item { DodSectionTitle(stringResource(R.string.dod_question_section)) }
-        val empty = dodInboxEmpty(page, after)
-        item { DodEmptyState(stringResource(empty.title), text = empty.text?.let { stringResource(it) }) }
-    } else if (unresolved.isEmpty() && receipts.isEmpty()) {
+    } else if (!plain && unresolved.isEmpty() && receipts.isEmpty()) {
         item { DodCard { Text(stringResource(R.string.dod_inbox_no_matches)) } }
     }
 
@@ -287,10 +294,6 @@ internal fun LazyListScope.dodInboxPage(
     }
     items(receipts, key = { "receipt:" + it.request.requestId }) { DodAnswerCard(it, page.nowUnix) }
 
-    // Always there, also without a match: otherwise a search could not be taken back.
-    item(key = "inbox-search") { DodCard {
-        DodInboxSearch(search, onSearch, DodInboxFilter.entries, filter, onFilter) { it.label }
-    } }
     item { DodCard { DodTechnicalDetails("inbox-counts") {
         val small = MaterialTheme.typography.bodySmall
         Text(
@@ -306,13 +309,30 @@ internal fun LazyListScope.dodInboxPage(
     } } }
 }
 
+@Composable
+internal fun DodQuestionIntro(empty: DodInboxEmpty?, onAsk: ((MobileDodTicket?) -> Unit)?) {
+    DodCard {
+        DodHeading(stringResource(R.string.dod_question_section))
+        if (empty != null) {
+            Text(stringResource(empty.title), style = MaterialTheme.typography.bodyMedium)
+            empty.text?.let {
+                Text(stringResource(it), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (onAsk != null) FilledTonalButton(onClick = { onAsk(null) }) {
+            Icon(Icons.Outlined.QuestionAnswer, null)
+            Text(stringResource(R.string.dod_chat_ask), Modifier.padding(start = 8.dp))
+        }
+    }
+}
+
 /** A section title with one sentence below it. Page level, like [DodSectionTitle]. */
 @Composable
 internal fun DodNotedSection(@StringRes title: Int, @StringRes note: Int) {
     Column(Modifier.fillMaxWidth()) {
         DodSectionTitle(stringResource(title))
         Text(
-            stringResource(note), Modifier.padding(horizontal = 12.dp),
+            stringResource(note), Modifier.padding(horizontal = pageInset),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -335,7 +355,8 @@ private fun DodAnswerFeedback(answer: DodAnswerStatus, confirmationError: String
 
 @Composable
 private fun DodQuestionCard(
-    page: DodPageContext, question: MobileDodQuestion, block: DodAnswerBlock?, onAnswer: (MobileDodAnswer) -> Unit,
+    page: DodPageContext, question: MobileDodQuestion, block: DodAnswerBlock?,
+    onAsk: ((MobileDodTicket?) -> Unit)?, onAnswer: (MobileDodAnswer) -> Unit,
 ) {
     val source = dodQuestionSource(page.snapshot, question)
     val finding = (source as? DodQuestionSource.Matched)?.finding
@@ -362,7 +383,10 @@ private fun DodQuestionCard(
         }
         DodFactRow(stringResource(R.string.dod_question_asked), dodWhenText(question.askedUnix, page.nowUnix))
         DodFactRow(stringResource(R.string.dod_question_until), dodUntilText(question.expiresUnix, page.nowUnix))
-        // Always one line, so the regular refresh does not move the buttons.
+        if (onAsk != null) FilledTonalButton(onClick = { onAsk(question.ticket) }) {
+            Icon(Icons.Outlined.QuestionAnswer, null)
+            Text(stringResource(R.string.dod_chat_ask_question), Modifier.padding(start = 8.dp))
+        }
         Text(
             stringResource(block?.text ?: R.string.dod_question_confirm_hint),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,

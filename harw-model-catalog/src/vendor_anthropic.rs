@@ -202,13 +202,13 @@ pub fn anthropic_descriptors() -> Vec<ModelDescriptor> {
         }),
         // Veröffentlicht 2026-10-07 (docs/research/models/anthropic-lifecycle-2026-10-14.md).
         // Preis $0.10/$0.50 gilt laut Doku nur bis 100k Prompt-Tokens (darüber
-        // $0.50/$2.50, hier nicht abgebildet). Kontext 200K ist unverifiziert;
-        // Max-Output 64K wie Haiku 4.5. Cache-Lesen $0.01 ist unverifiziert: die
-        // Doku nennt keinen Cache-Satz.
+        // $0.50/$2.50, hier nicht abgebildet). Kontext 1M, Max-Output 128K und
+        // Cache-Lesen $0.01 (10 % des Basispreises) laut
+        // https://platform.claude.com/docs/en/models/haiku-5-5/overview
         claude(ClaudeSpec {
             model: "claude-haiku-5-5",
-            context_window: CTX_200K,
-            max_output_tokens: OUT_64K,
+            context_window: CTX_1M,
+            max_output_tokens: OUT_128K,
             tool_calling: Native,
             computer_use: true,
             code_execution: true,
@@ -619,6 +619,15 @@ mod tests {
                 cached_input_per_mtoken_usd: Some(0.20),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_haiku_5_5_limits() -> TestResult {
+        let d = descriptor("claude-haiku-5-5")?;
+        assert_eq!(d.context_window, 1_000_000);
+        assert_eq!(d.max_output_tokens, Some(128_000));
+        assert_eq!(d.lifecycle, ModelLifecycle::Ga);
         Ok(())
     }
 

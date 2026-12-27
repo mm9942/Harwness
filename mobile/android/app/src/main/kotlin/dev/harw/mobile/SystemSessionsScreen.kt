@@ -139,7 +139,7 @@ internal fun SystemSessionsScreen(
 
     val selectedRow = rows.singleOrNull { it.sessionId == selected }
     val selectedGroup = group
-    Column(modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+    Column(modifier.fillMaxSize().padding(horizontal = pageInset)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = ::back) { Text(stringResource(R.string.internal_directory_back)) }
             Text(

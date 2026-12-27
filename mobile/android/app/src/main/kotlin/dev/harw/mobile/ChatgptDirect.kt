@@ -264,7 +264,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                             enabled = !busy,
                             onClick = {
                                 launchOp {
-                                    withContext(Dispatchers.IO) { providers.activateRoute(CHATGPT_ROUTE, id) }
+                                    withContext(Dispatchers.IO) { providers.activateDeviceRoute(CHATGPT_ROUTE, id) }
                                     notice = context.getString(R.string.provider_screen_model_is_active, id)
                                 }
                             },
@@ -278,7 +278,7 @@ internal fun ChatgptDirectCard(providers: ProviderStore) {
                         onClick = {
                             val id = modelQuery
                             launchOp {
-                                withContext(Dispatchers.IO) { providers.activateRoute(CHATGPT_ROUTE, id) }
+                                withContext(Dispatchers.IO) { providers.activateDeviceRoute(CHATGPT_ROUTE, id) }
                                 notice = context.getString(R.string.provider_screen_model_is_active, id)
                             }
                         },

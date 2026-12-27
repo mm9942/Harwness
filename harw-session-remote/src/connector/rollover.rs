@@ -590,11 +590,12 @@ impl ManagedOnionRollover {
         {
             *lease = Some(self.connector.channels.lease_unique(key.clone()));
         }
-        let mut isolation = b"harw:onion-rollover:carrier:v1\0".to_vec();
-        isolation.extend(enrollment.root_digest);
-        isolation.extend(snapshot.active_record());
-        isolation.extend(digest(purpose));
-        isolation.extend(label);
+        let isolation = carrier_isolation_label(
+            enrollment.root_digest,
+            snapshot.active_record(),
+            purpose,
+            label,
+        );
         let isolation =
             IsolationScope::from_label(&isolation).map_err(|_| RolloverError::Invalid)?;
         let connector = self.connector.clone();
@@ -1580,5 +1581,91 @@ fn transport_options(connector: &RolloverCarrier) -> ClientOptions {
     ClientOptions {
         handshake_timeout: connector.budgets.node_handshake,
         ..ClientOptions::default()
+    }
+}
+
+// Fixed-width fields come first and the role last, so no field can run into another.
+fn carrier_isolation_label(
+    root: Digest,
+    active_record: Digest,
+    purpose: &[u8],
+    role: &[u8],
+) -> Vec<u8> {
+    let mut isolation = b"harw:onion-rollover:carrier:v1\0".to_vec();
+    isolation.extend(root);
+    isolation.extend(active_record);
+    isolation.extend(digest(purpose));
+    isolation.extend(role);
+    isolation
+}
+
+#[cfg(test)]
+mod carrier_label_tests {
+    use super::*;
+
+    const ROOT: Digest = [1; 32];
+    const RECORD: Digest = [2; 32];
+
+    #[test]
+    fn same_visit_keeps_the_current_label() {
+        let mut expected = b"harw:onion-rollover:carrier:v1\0".to_vec();
+        expected.extend(ROOT);
+        expected.extend(RECORD);
+        expected.extend(digest(b"purpose"));
+        expected.extend(b"session");
+
+        for _ in 0..2 {
+            assert_eq!(
+                carrier_isolation_label(ROOT, RECORD, b"purpose", b"session"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn different_visits_get_different_labels() {
+        let base = carrier_isolation_label(ROOT, RECORD, b"purpose", b"session");
+        for other in [
+            carrier_isolation_label(ROOT, RECORD, b"other", b"session"),
+            carrier_isolation_label(ROOT, [3; 32], b"purpose", b"session"),
+            carrier_isolation_label([3; 32], RECORD, b"purpose", b"session"),
+        ] {
+            assert_ne!(base, other);
+        }
+
+        // Wake visits pair the caller's purpose with a fresh visit id.
+        let first = [digest(b"purpose"), digest(b"visit-a")].concat();
+        let second = [digest(b"purpose"), digest(b"visit-b")].concat();
+        let plain = carrier_isolation_label(ROOT, RECORD, b"purpose", b"dod-wake");
+        let first = carrier_isolation_label(ROOT, RECORD, &first, b"dod-wake");
+        let second = carrier_isolation_label(ROOT, RECORD, &second, b"dod-wake");
+        assert_ne!(first, second);
+        assert_ne!(first, plain);
+        assert_ne!(second, plain);
+    }
+
+    #[test]
+    fn different_roles_get_different_labels() {
+        let roles: [&[u8]; 12] = [
+            b"session",
+            b"files",
+            b"dod-wake",
+            b"dod",
+            b"assistant-presentation",
+            b"endpoint-diagnostics",
+            b"harw.session-query.v1",
+            b"harw.attachments.v1",
+            b"harw.job-control.v1",
+            b"harw.job-events.v1",
+            b"harw.library.v1",
+            b"harw.dod-action.v1",
+        ];
+        let labels = roles.map(|role| carrier_isolation_label(ROOT, RECORD, b"purpose", role));
+        for (index, label) in labels.iter().enumerate() {
+            assert!(IsolationScope::from_label(label).is_ok());
+            for other in labels.iter().skip(index + 1) {
+                assert_ne!(label, other);
+            }
+        }
     }
 }

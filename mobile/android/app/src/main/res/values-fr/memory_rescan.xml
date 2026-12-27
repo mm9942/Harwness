@@ -1,0 +1,24 @@
+<resources>
+    <string name="local_review_title">Enrichir la mémoire</string>
+    <string name="local_review_room">Local · %1$s</string>
+    <string name="local_review_scanning">Vérification des discussions autorisées sur ce téléphone…</string>
+    <string name="local_review_selecting">Le modèle choisi examine les extraits…</string>
+    <string name="local_review_source">Uniquement vos messages de ce salon privé et des discussions locales autorisées, archives comprises. Les projets, les discussions temporaires ou exclues et les pièces jointes sont ignorés.</string>
+    <string name="local_review_count">%1$d discussions vérifiées · %2$d ignorées · %3$d déjà en mémoire</string>
+    <string name="local_review_limited">Certaines discussions sont illisibles ou la limite des extraits est atteinte.</string>
+    <string name="local_review_empty">Aucune nouvelle suggestion. Rien n’a été enregistré.</string>
+    <string name="local_review_phone">Le modèle examinera les extraits sélectionnés (%1$d) sur cet appareil. Vous décidez quoi enregistrer.</string>
+    <string name="local_review_provider">Seuls les extraits sélectionnés (%1$d) seront transmis à ce fournisseur après confirmation. Le texte est limité à 8 Kio. Vous décidez quoi enregistrer.</string>
+    <string name="local_review_show">Voir les extraits</string>
+    <string name="local_review_hide">Masquer les extraits</string>
+    <string name="local_review_send">Envoyer les extraits pour examen</string>
+    <string name="local_review_run">Examiner sur ce téléphone</string>
+    <string name="local_review_choose">Choisissez ce que cet assistant doit retenir.</string>
+    <string name="local_review_save">Enregistrer la sélection (%1$d)</string>
+    <string name="local_review_invalid">La sélection du modèle est invalide. Rien n’a été enregistré.</string>
+    <string name="local_review_changed">Le salon, le modèle ou les autorisations ont changé. Relancez l’examen.</string>
+    <string name="local_review_offline">Démarrez le serveur local et attendez que la discussion privée soit prête.</string>
+    <string name="local_review_missing">Choisissez d’abord un modèle disponible dans cette discussion privée.</string>
+    <string name="local_review_failed">L’examen a échoué. Vérifiez le modèle choisi et rouvrez la mémoire.</string>
+    <string name="local_review_full">Choisissez moins de suggestions pour respecter l’espace disponible.</string>
+</resources>

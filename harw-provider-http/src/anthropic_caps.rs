@@ -2,7 +2,7 @@
 //! und Prompt-Caching (W4a/A-ANTH).
 //!
 //! ## Verantwortung
-//! Dieses Modul beantwortet für eine Modell-ID genau drei Fragen, die der
+//! Dieses Modul beantwortet für eine Modell-ID genau vier Fragen, die der
 //! Wire-Builder in [`crate::anthropic`] braucht:
 //! 1. Welcher `thinking`-Modus wird akzeptiert (`adaptive` oder nur das
 //!    Legacy-`enabled`+`budget_tokens`)?
@@ -10,11 +10,14 @@
 //!    `max`) kennt das Modell?
 //! 3. Wie viele Ausgabe-Tokens (`max_tokens`) erlaubt die synchrone
 //!    Messages-API höchstens?
+//! 4. Prüft die API bei signierten Thinking-Blöcken den Gesprächspräfix?
 //!
-//! Unbekannte IDs (Foundry-Deployment-Namen, Gateway-Aliase, zurückgezogene
-//! Modelle) liefern `None`: der Wire-Builder sendet dann **keine**
-//! Reasoning-Felder und klemmt `max_tokens` nicht (fail closed — ein
-//! falsches `thinking`-Feld erzeugt HTTP 400).
+//! IDs ohne Tabellenzeile (Foundry-Deployment-Namen, Gateway-Aliase,
+//! zurückgezogene Modelle) liefern `None`: der Wire-Builder sendet dann
+//! **keine** Reasoning-Felder (fail closed — ein falsches `thinking`-Feld
+//! erzeugt HTTP 400). Für einige neuere Modelle ist trotzdem das
+//! Ausgabe-Limit bekannt ([`output_limit`]); sonst bleibt `max_tokens`
+//! ungeklemmt.
 //!
 //! ## Quellen (Stand 2026-09-24, offizielle Anthropic-Doku)
 //! - Modelle, IDs, Aliase, Max-Output:
@@ -267,6 +270,44 @@ pub(crate) fn effort_wire_value(
     }
 }
 
+/// `true` für Modelle, die signierte Thinking-Blöcke an den davor gesendeten
+/// Gesprächspräfix binden und Abweichungen mit HTTP 400 ablehnen können.
+///
+/// # Description
+/// Nur vollständige IDs, nie ein Familienpräfix; Gateway- und
+/// Bedrock-Schreibweisen (`anthropic/…`, `global.anthropic.…`) zählen mit.
+/// Quelle:
+/// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+#[must_use]
+pub(crate) fn has_preserved_thinking(model: &str) -> bool {
+    matches!(
+        model.rsplit(['/', '.']).next().unwrap_or(model),
+        "claude-fable-5-2"
+            | "claude-mythos-5-2"
+            | "claude-fable-5-1"
+            | "claude-mythos-5-1"
+            | "claude-opus-5-6"
+            | "claude-opus-5-5"
+            | "claude-sonnet-5-6"
+            | "claude-sonnet-5-5"
+            | "claude-haiku-5-5"
+    )
+}
+
+/// Ausgabe-Limit eines Modells, auch ohne Zeile in der Capability-Tabelle.
+/// Diese reinen Limit-Einträge schalten keine Reasoning-Felder frei.
+/// Quelle: <https://platform.claude.com/docs/en/about-claude/models/overview>
+fn output_limit(model: &str) -> Option<u32> {
+    if let Some(caps) = lookup(model) {
+        return caps.max_output_tokens;
+    }
+    match model {
+        "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-6" | "claude-sonnet-5-5"
+        | "claude-sonnet-5-6" | "claude-haiku-5-5" => OUT_128K,
+        _ => None,
+    }
+}
+
 /// Klemmt eine gewünschte Ausgabe-Obergrenze auf das Modell-Limit.
 ///
 /// # Returns
@@ -276,7 +317,7 @@ pub(crate) fn effort_wire_value(
 #[must_use]
 pub(crate) fn clamp_max_tokens(model: &str, requested: u32) -> u32 {
     let requested = requested.max(1);
-    match lookup(model).and_then(|caps| caps.max_output_tokens) {
+    match output_limit(model) {
         Some(limit) => requested.min(limit),
         None => requested,
     }
@@ -410,7 +451,38 @@ mod tests {
     }
 
     #[test]
+    fn test_has_preserved_thinking_matches_documented_models_only() {
+        for id in [
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "anthropic/claude-opus-5-6",
+            "global.anthropic.claude-opus-5-6",
+        ] {
+            assert!(has_preserved_thinking(id), "{id}");
+        }
+        for id in [
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-5-custom",
+            "",
+        ] {
+            assert!(!has_preserved_thinking(id), "{id}");
+        }
+    }
+
+    #[test]
     fn test_clamp_max_tokens_respects_model_limits() {
+        assert_eq!(clamp_max_tokens("claude-mythos-5-2", 256_000), 128_000);
+        assert_eq!(clamp_max_tokens("claude-mythos-5-2", 4_096), 4_096);
+        assert_eq!(clamp_max_tokens("claude-opus-5-6", 136_192), 128_000);
+        assert_eq!(clamp_max_tokens("claude-opus-5-custom", 500_000), 500_000);
         assert_eq!(clamp_max_tokens("claude-opus-5-5", 500_000), 128_000);
         assert_eq!(clamp_max_tokens("claude-fable-5-1", 500_000), 128_000);
         assert_eq!(clamp_max_tokens("claude-opus-4-5", 500_000), 64_000);

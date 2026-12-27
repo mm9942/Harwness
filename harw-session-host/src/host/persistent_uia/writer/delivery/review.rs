@@ -2,7 +2,7 @@
 //! The grant only establishes who may reach the installed provider. Its own
 //! field, source or plan policy is mandatory on execution and again on release.
 
-use std::sync::Arc;
+use std::{sync::Arc, task::Poll};
 
 use harw_protocol::{
     ClientCaps, PortError,
@@ -42,17 +42,101 @@ struct ExpiringWitness {
     inner: Box<dyn AssistantNotebookWitness>,
 }
 
+impl ExpiringWitness {
+    fn check_expiry(&self) -> Result<(), PortError> {
+        if Timestamp::now() >= self.until {
+            return Err(PortError::Revoked);
+        }
+        Ok(())
+    }
+}
+
 impl AssistantNotebookWitness for ExpiringWitness {
     fn while_current(
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
         self.inner.while_current(&mut || {
-            if Timestamp::now() >= self.until {
-                return Err(PortError::Revoked);
-            }
+            self.check_expiry()?;
             transmit()
         })
+    }
+
+    fn poll_while_current(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<Poll<()>, PortError> {
+        let result = self.inner.poll_while_current(&mut || {
+            self.check_expiry()?;
+            transmit()
+        })?;
+        if result.is_pending() {
+            self.check_expiry()?;
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    struct Contended(AtomicBool);
+
+    impl AssistantNotebookWitness for Contended {
+        fn while_current(
+            &self,
+            transmit: &mut dyn FnMut() -> Result<(), PortError>,
+        ) -> Result<(), PortError> {
+            transmit()
+        }
+
+        fn poll_while_current(
+            &self,
+            transmit: &mut dyn FnMut() -> Result<(), PortError>,
+        ) -> Result<Poll<()>, PortError> {
+            if self.0.swap(false, Ordering::Relaxed) {
+                return Ok(Poll::Pending);
+            }
+            self.while_current(transmit).map(Poll::Ready)
+        }
+    }
+
+    #[test]
+    fn a_deferred_review_rechecks_its_expiration_before_sending() {
+        let live = ExpiringWitness {
+            until: Timestamp::MAX,
+            inner: Box::new(Contended(AtomicBool::new(true))),
+        };
+        let expired = ExpiringWitness {
+            until: Timestamp::UNIX_EPOCH,
+            inner: Box::new(Contended(AtomicBool::new(true))),
+        };
+        let calls = std::cell::Cell::new(0);
+        let mut transmit = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert_eq!(live.poll_while_current(&mut transmit), Ok(Poll::Pending));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(live.poll_while_current(&mut transmit), Ok(Poll::Ready(())));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            expired.poll_while_current(&mut transmit),
+            Err(PortError::Revoked)
+        );
+        assert_eq!(
+            expired.poll_while_current(&mut transmit),
+            Err(PortError::Revoked)
+        );
+        assert_eq!(calls.get(), 1);
+        let transport_busy = PortError::Busy("transport is busy".into());
+        assert_eq!(
+            live.poll_while_current(&mut || Err(transport_busy.clone())),
+            Err(transport_busy)
+        );
     }
 }
 

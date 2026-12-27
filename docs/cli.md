@@ -154,6 +154,13 @@ key is allowed only on a Hub service peer, never under `[local]`, its
 key. Keep that peer's `onion` as paired, also after a switch. Keep the state
 directory; missing or inconsistent state is refused.
 
+Both keys are optional and absent by default. A configuration without them
+keeps its earlier meaning, and the paired `onion` stays the only target.
+`public_key_hex` is an ML-DSA-87 public key in hexadecimal. Only whoever can
+edit the Fleet configuration file sets these keys: it must be a regular file
+of at most 256 KiB with a single hard link, owned by the service user with no
+access for group or others, in a directory that is private in the same way.
+
 1. Set up the key: on the phone, with the Hub service stopped, choose "Set up
    address key", then "Copy public enrollment details". From
    `hub_address_key` take only `version` and `public_key_hex`; any other field
@@ -252,6 +259,14 @@ retain their original language. User/model messages, historical transcript text,
 code, paths, command tokens, provider/model IDs and tool payloads are preserved.
 A language change redraws implemented live interface labels and affects future
 notices; it does not translate completed historical content.
+
+## Project memory read from another project
+
+A project with its own memory can release it for other projects to read. In a
+normal project, `/project memory` chooses which released projects its chat may
+read. An open terminal chat that has read one gets no further answer once that
+release ends. Open the chat again to continue. The model then no longer sees
+what the chat said from its first read of that project until you reopened it.
 
 ## Personal UIA (`harw uia`)
 
@@ -576,6 +591,8 @@ harw uia local --mode temporary
 - `temporary` stores nothing and ends when you close it.
 
 Every question is shown with its model, its memories and its destination before a separate key sends it. If the outcome is unknown, it is never sent again by itself. A device that does not host the assistant must have opened it once online with this version. On the machine that hosts it, allow the conversation once with `harw uia local-access enable`, or name your owner device with `--device`. An earlier version of Harw cannot read the chat state of a device after that.
+
+A device that does not host the assistant asks its own key service before it opens a local conversation, and for that it reads the configuration of the active profile. This happens in every mode. If that configuration cannot be loaded, `private` is blocked too: `harw uia local` stops and changes nothing. It reports that the local assistants of this device cannot be read, or names a `config.toml` that it cannot read or parse. No provider is looked up for this.
 
 ### Open the conversation directly on the server
 

@@ -317,8 +317,10 @@ Nimm dafür einen Testordner, in dem du ändern darfst.
    erneut verbinden**.
    Danach siehst du: denselben Stand wie vorher. Getipptes geht nicht doppelt
    hinaus.
-3. Beende alle Tabs mit dem **x** und **Dieses Terminal beenden**.
-   Danach siehst du: Alle sind weg.
+3. Halte einen inaktiven Tab gedrückt. Das Menü nennt genau diesen Tab.
+   Schließe das Menü wieder. Der vorher aktive Tab ist weiterhin ausgewählt.
+4. Halte zum Schluss jeden Testtab gedrückt. Wähle **Terminal beenden** und
+   bestätige mit **Dieses Terminal beenden**. Prüfe, dass die Tabs verschwinden.
 
 Steht dort „Das Ende ist nicht bestätigt. Die Sitzung läuft möglicherweise
 noch.“, dann schließt **Nur Ansicht schließen** nur den Tab. Sieh später nach,
@@ -426,6 +428,113 @@ Das ist so gewollt.
    markiert. Du kannst nur lesen.
 5. Tippe dort auf **Ausschalten und Kopie löschen**.
    Danach siehst du: Die Kopie ist weg.
+
+## 19 Modellwahl und Gedächtnis der persönlichen UIA
+
+Benutze ein Testprofil mit erfundenen Nachrichten. Ein externer Anbieter
+kann die freigegebenen Auszüge sehen. In Arbeitschats auf dem Server kann
+Harw nur die Person feststellen, die den Chat eröffnet hat. Andere Personen
+können dort ebenfalls geschrieben haben.
+
+1. Wähle im privaten Chat der UIA ein Modell. Schließe den Chat, öffne ihn
+   wieder und prüfe den Modellnamen. Ein gespeichertes API-Modell kann
+   noch auf deine Freigabe für diesen Raum warten. Prüfe das angezeigte
+   Ziel. Du solltest den Modellnamen dazu kein zweites Mal eingeben müssen.
+2. Schreib im lokalen Testchat „Ich bevorzuge grünen Tee. Ich mag Schach.“ und auf dem
+   Server „Ich spreche Spanisch.“ Verwende in einem Projekt und in einem
+   Chat ohne Gedächtnis jeweils eine andere Vorliebe.
+3. Öffne unter **Lokal** bei der entsperrten UIA **Gedächtnis → Gedächtnis
+   anreichern**. Prüfe Modell und Auszüge. Nur freigegebene lokale Chats
+   kommen infrage, auch aus dem Archiv. Wähle einen Auszug ab und brich
+   vor dem Senden ab. Die gespeicherten Einträge müssen gleich bleiben.
+4. Starte die Prüfung erneut. Bestätige das Ziel nur, wenn du die
+   markierten Auszüge dorthin schicken möchtest. Nach der Prüfung wählst
+   du selbst aus, welche Vorschläge du mit **Auswahl speichern** übernimmst.
+5. Öffne unter **Cloud** bei der UIA **Gedächtnis und Quellen**. Wähle
+   **Gedächtnis anreichern**. Prüfe Server, privaten Speicherbereich,
+   Anbieter und Modell. Nach deiner Bestätigung zeigt **Fortschritt
+   abrufen** den Stand desselben Laufs. Mit **Vorschläge prüfen** entscheidest
+   du über die Einträge. Auch bei automatischem Lernen wartet diese Auswahl
+   auf deine Entscheidung.
+6. Lass einen Cloud-Vorschlag offen und schließe seinen ursprünglichen Chat
+   vom Lernen aus. Öffne den Vorschlag noch einmal. Auch mit geändertem
+   Wortlaut darfst du ihn jetzt nicht mehr speichern. Du kannst ihn weiterhin
+   verwerfen. Ein anderer Chat mit demselben Satz ändert daran nichts.
+7. Öffne die Vorschläge bei langsamer Verbindung. Wechsle während des Ladens
+   in eine andere Unterhaltung und wieder zurück. Die verspätete Antwort
+   darf die aktuelle Liste nicht ersetzen.
+8. Füge einem normalen lokalen Chat ein Testbild hinzu. Wechsle das Modell
+   in einem zweiten Fenster. Der neue Modellname und das Ziel für das Bild
+   müssen zusammenpassen. Ändert sich das Modell während der Prüfung beim
+   Senden, muss das Bild im Entwurf bleiben.
+9. Öffne den allgemeinen Cloud-Assistenten mit demselben Profil in zwei
+   Fenstern. Wähle im zweiten Fenster ein anderes Modell. Das erste Fenster
+   soll die neue Auswahl anzeigen und einen noch offenen Auswahldialog
+   schließen. Wechsle im zweiten Fenster wieder zum Standardmodell.
+   Prüfe beide Fenster und öffne den Chat erneut. Ein anderes Serverprofil
+   muss seine eigene Auswahl behalten.
+10. Lass in beiden Fenstern dieselbe leere Warteschlange anzeigen. Stelle
+    in einem Fenster eine Testnachricht an, während der Assistent noch
+    antwortet. Versuche im zweiten Fenster, eine andere Nachricht anzustellen.
+    Der zweite Text muss im Eingabefeld bleiben. Tippe auf **Wartende
+    Nachrichten neu laden**. Prüfe, dass die erste Nachricht erhalten ist
+    und das zweite Fenster nichts von selbst sendet.
+11. Bietet das Test-Gateway bei zwei Anbietern ein Modell mit derselben ID
+    an, wähle im allgemeinen Cloud-Assistenten etwa `A/m`. Öffne den Chat
+    erneut. Auch wenn `B/m` jetzt zuerst erscheint, muss `A/m` ausgewählt
+    bleiben. Fehlt `A/m` in der Freigabeliste des Gateways, darfst du erst
+    nach einer neuen Auswahl wieder senden.
+12. Öffne den allgemeinen Cloud-Assistenten mit zwei wiederhergestellten,
+    pausierten Nachrichten. Wähle `A/m` und einen früheren Austausch.
+    Sende die pausierten Nachrichten. Wechsle während der ersten Antwort
+    auf `B/m` und ändere die Auswahl. Die zweite Nachricht muss weiterhin
+    `A/m` und die ursprüngliche Auswahl zeigen. Fehlt der Austausch vor
+    dem Versand, muss die Nachricht auf deine Entscheidung warten.
+    Beim Gateway-Standard legt der Server das Modell erst beim Versand fest.
+13. Öffne in zwei Fenstern dieselbe Liste mit einer Nachricht, deren
+    Zustellung unklar ist. Entferne sie im ersten Fenster. Tippe im zweiten
+    auf **Als neue Nachricht verwenden**. Das Eingabefeld muss leer bleiben.
+    Lade die Liste neu und prüfe, dass die Nachricht verschwunden ist.
+14. Lass eine Nachricht im Cloud-Assistenten warten. Entziehe mit einem
+    Testprofil den Zugriff und aktualisiere den Status im anderen Fenster.
+    Die wartende Nachricht darf auch nach einer erneuten Freigabe nicht
+    zurückkehren. Die Warteliste eines anderen Chats muss erhalten bleiben.
+    Kann das Handy die Löschung nicht bestätigen, bietet es die Löschung
+    erneut an, ohne den privaten Text anzuzeigen.
+15. Öffne den allgemeinen oder geteilten Cloud-Assistenten, während der
+    Server nicht erreichbar ist. Bis zur Bestätigung des Zugriffs erklärt
+    ein kurzer Hinweis, warum die Texte gerade ausgeblendet sind. Er darf
+    weder den Inhalt noch die Anzahl der Nachrichten verraten. Stelle die
+    Verbindung wieder her und aktualisiere den Status.
+16. Falls **Als neue Nachricht verwenden** scheitert und sich der Text
+    auch nicht zurück in die Warteliste schreiben lässt, bleib im Chat.
+    Wähle **Nachricht kopieren** und sichere den Text an einem privaten Ort.
+    Das Neuladen der Liste muss die Kopie erhalten, bis der ursprüngliche
+    Text dort wieder erscheint oder du **Kopie verwerfen** wählst. Die
+    Kopie geht beim Verlassen des Chats oder beim Verlust des Zugriffs verloren.
+
+**Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
+Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
+Speicher einen Verweis auf ihre Quelle. Solange solche Vorschläge dort
+liegen, kann eine ältere Serverversion den Speicher nicht öffnen.
+
+**Vor dem Wechsel zurück** mit der neuen Version noch einmal sichern.
+Die erste Sicherung enthält keine späteren Einträge oder Änderungen.
+Die frische Sicherung zuerst in einem getrennten, privaten Verzeichnis
+wiederherstellen und dort mit der vorgesehenen Serverversion prüfen.
+Offene Vorschläge, Freigaben und abgeleitete Einträge werden beim Sichern
+entfernt. Freigaben musst du nach der Wiederherstellung neu erteilen.
+
+Frühere Testversionen haben bei der manuellen Prüfung keinen Verweis
+auf die Quelle gespeichert. Ihre offenen Vorschläge laufen beim Update ab.
+Für neue Vorschläge kannst du die Prüfung erneut starten. Schon gespeicherte
+Erinnerungen bleiben beim Update erhalten.
+
+Das Modell erhält pro Durchlauf bis zu 24 vorab ausgewählte Auszüge. Es
+kann auch keine passenden Angaben finden. Ältere UIA-Beiträge auf dem
+Server ohne nachweisbare Lernfreigabe bleiben außen vor. Prüfe in beiden
+Ansichten, dass weder Projekttexte noch ausgeschlossene Nachrichten oder
+Texte von der jeweils anderen Seite in den Vorschlägen auftauchen.
 
 ## Ältere Prüfungen
 

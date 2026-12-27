@@ -39,6 +39,15 @@ pub trait AssistantNotebookWitness: Send + Sync {
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError>;
+
+    /// Defer a known, retryable authority check only before entering the
+    /// socket callback. The caller drops all locks before scheduling a retry.
+    fn poll_while_current(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<Poll<()>, PortError> {
+        self.while_current(transmit).map(Poll::Ready)
+    }
 }
 
 /// The redacted value and a local-only, non-transferable witness.
@@ -83,14 +92,14 @@ impl AssistantNotebookDeliveryGuard {
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<Poll<()>, PortError> {
         match self.guard.try_with_bound_authority(|| {
-            Ok(self.witness.while_current(&mut || {
+            Ok(self.witness.poll_while_current(&mut || {
                 if Timestamp::now() >= self.guard.admission.expires_at {
                     return Err(PortError::Revoked);
                 }
                 transmit()
             }))
         })? {
-            Poll::Ready(reply) => reply.map(Poll::Ready),
+            Poll::Ready(reply) => reply,
             Poll::Pending => Ok(Poll::Pending),
         }
     }

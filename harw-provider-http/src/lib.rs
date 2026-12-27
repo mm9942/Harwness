@@ -104,7 +104,10 @@ mod tool_call_ids;
 mod tool_names;
 pub mod url_guard;
 
-use error::{model_error_for_status, model_error_for_transport, retry_after_hint};
+use error::{
+    is_image_limit_code, is_image_limit_refusal, model_error_for_status, model_error_for_transport,
+    retry_after_hint,
+};
 use harw_core::envelope::render_tool_result;
 use harw_core::model::StopReason;
 use harw_core::{
@@ -3465,7 +3468,8 @@ fn extract_responses_refusal(body: &Value) -> Option<String> {
 ///
 /// # Errors
 /// `RequestFailed` for malformed tool calls in a completed response;
-/// `EmptyResponse` bei leerer, vollständiger Antwort.
+/// `ImageLimit` for a failed response without text whose code reports too many
+/// or too large images; `EmptyResponse` bei leerer, vollständiger Antwort.
 fn interpret_responses(
     body: &Value,
     provider: &str,
@@ -3509,6 +3513,15 @@ fn interpret_responses(
         extract_openai_tool_calls(body, Transport::Responses)
             .map_err(|error| ModelError::RequestFailed(error.to_string()))?
     };
+    if status == "failed"
+        && text.is_none()
+        && refusal.is_none()
+        && let Some(code) = stop_code.filter(|code| is_image_limit_code(code))
+    {
+        return Err(ModelError::ImageLimit {
+            message: format!("provider response failed: {code}"),
+        });
+    }
     let stop = match stop_code {
         Some("max_output_tokens") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::ContentFilter,
@@ -4925,6 +4938,17 @@ impl OpenAiResponsesProvider {
                     hint,
                     diagnostic_body,
                 );
+                // The plan route keeps the provider's text private, but not the
+                // kind of the refusal.
+                let error = match error {
+                    ModelError::RequestFailed(message)
+                        if self.chatgpt_plan.is_some()
+                            && is_image_limit_refusal(status.as_u16(), &body) =>
+                    {
+                        ModelError::ImageLimit { message }
+                    }
+                    other => other,
+                };
                 tracing::debug!(
                     status = status.as_u16(),
                     retryable = error.is_retryable(),
@@ -5400,6 +5424,32 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
+
+    #[test]
+    fn a_failed_response_types_a_picture_limit_only_without_text() -> TestResult {
+        let failed = |output: Value| {
+            serde_json::json!({
+                "status": "failed",
+                "error": { "code": "image_too_large", "message": "private detail" },
+                "output": output,
+            })
+        };
+        assert!(matches!(
+            interpret_responses(&failed(serde_json::json!([])), "openai", "gpt-test"),
+            Err(ModelError::ImageLimit { message })
+                if message == "provider response failed: image_too_large"
+        ));
+        let partial = failed(serde_json::json!([{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "partial" }],
+        }]));
+        let (response, _) = interpret_responses(&partial, "openai", "gpt-test")
+            .map_err(ctx("visible text is kept"))?;
+        assert_eq!(response.message.as_deref(), Some("partial"));
+        assert_eq!(response.stop, StopReason::Other("image_too_large".into()));
+        Ok(())
+    }
 
     #[test]
     fn background_result_keeps_its_guard_and_position_across_http_wires() -> TestResult {

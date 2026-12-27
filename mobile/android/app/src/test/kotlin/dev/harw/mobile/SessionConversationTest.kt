@@ -182,6 +182,17 @@ class SessionConversationTest {
     }
 
     @Test
+    fun withholdingOlderImagesExplainsWhatHappensToPendingImages() {
+        val expected = R.string.chat_answered_images_withheld
+        for (detail in listOf(null, "Too many images")) {
+            assertEquals(expected, imageFailureLabel(AnsweredImagesNotice, detail))
+            assertEquals(expected, localFailureLabel(AnsweredImagesNotice, detail))
+        }
+        assertNull(imageFailureLabel("Quoted: $AnsweredImagesNotice", null))
+        assertNull(localFailureLabel(null, AnsweredImagesNotice))
+    }
+
+    @Test
     fun rejectedImagesNoticeIsTranslatedUntilTheProviderMessageIsKnown() {
         assertEquals(R.string.chat_image_send_rejected, localFailureLabel(RejectedImagesNotice, null))
         assertEquals(R.string.chat_image_send_rejected, localFailureLabel(RejectedImagesNotice, ""))

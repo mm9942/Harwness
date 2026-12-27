@@ -1202,7 +1202,12 @@ pub(crate) fn responses_event(
         }
         Some("error") => {
             let code = responses_error_code(event).unwrap_or("unknown");
-            return Err(ModelError::RequestFailed(format!("stream error: {code}")));
+            let message = format!("stream error: {code}");
+            return Err(if crate::error::is_image_limit_code(code) {
+                ModelError::ImageLimit { message }
+            } else {
+                ModelError::RequestFailed(message)
+            });
         }
         _ => {}
     }
@@ -1899,6 +1904,25 @@ mod tests {
         assert_eq!(events[0], ModelStreamEvent::TextDelta("x".into()));
         Ok(())
     }
+
+    #[test]
+    fn responses_error_event_types_a_picture_limit_by_its_code_only() {
+        let limit = serde_json::json!({
+            "type":"error", "code":"image_too_large", "message":"private detail"
+        });
+        assert!(matches!(
+            responses_event(&limit, None),
+            Err(ModelError::ImageLimit { message }) if message == "stream error: image_too_large"
+        ));
+        let other = serde_json::json!({
+            "type":"error", "code":"invalid_prompt", "message":"too many images"
+        });
+        assert!(matches!(
+            responses_event(&other, None),
+            Err(ModelError::RequestFailed(message)) if message == "stream error: invalid_prompt"
+        ));
+    }
+
     #[test]
     fn native_thinking_stream_keeps_exact_reasoning_with_fragmented_retrieval_call() -> TestResult {
         let chunks = [

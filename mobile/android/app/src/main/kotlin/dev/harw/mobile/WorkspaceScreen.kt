@@ -24,7 +24,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -111,6 +110,7 @@ internal fun WorkspaceScreen(
             HarwHeader(
                 title = session?.displayName() ?: sessionId?.let { stringResource(R.string.small_screen_session_fallback, it.take(8)) } ?: stringResource(R.string.workspace_title),
                 onBack = if (sessionId != null && !split) ({ window.select(null) }) else null,
+                subtitle = archiveMenu.quickPickers.model.name.takeIf { sessionId != null },
             ) {
                 if (sessionId == null) {
                     ConnectionBadge(state)
@@ -118,8 +118,10 @@ internal fun WorkspaceScreen(
                     ChatRouteBadge(state)
                     if (state.local) LocalMemoryProfileBadge(sessionId, enabled = true)
                     AgentTreeButton(connection, state, sessionId)
-                    SessionChatSettings(state, window, sessionId, session, connection, agentVersion, archiveMenu) { agentVersion++ }
-                    IconButton(onClick = onOpenSettings) { Icon(Icons.Outlined.Settings, stringResource(R.string.directory_settings)) }
+                    SessionChatSettings(
+                        state, window, sessionId, session, connection, agentVersion, archiveMenu,
+                        onAppSettings = onOpenSettings,
+                    ) { agentVersion++ }
                 }
             }
             if (sessionId != null) ChatProjectLine(state, connection, sessionId, projectView)
@@ -272,7 +274,7 @@ private fun ChatProjectLine(
         listOfNotNull(learnedIn?.let { stringResource(R.string.project_memory_learned_in, it) })
     Text(
         parts.joinToString(" · "),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = pageInset, vertical = 4.dp),
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = if (learnedIn == null) 2 else 3,
@@ -292,9 +294,12 @@ private fun SessionDirectory(
     onNewWindow: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val inset = if (narrow) 12.dp else 18.dp
+    val inset = if (narrow) 12.dp else pageInset
     Column(modifier.fillMaxHeight().padding(top = 9.dp)) {
-        if (!narrow) BackendSwitch(local = state.local, enabled = !state.stopping, onSelect = onSwitchBackend)
+        if (!narrow) BackendSwitch(
+            local = state.local, enabled = !state.stopping, onSelect = onSwitchBackend,
+            modifier = Modifier.padding(horizontal = inset),
+        )
         Row(
             Modifier.fillMaxWidth().padding(horizontal = inset),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -323,7 +328,7 @@ private fun SessionDirectory(
             EmptySessionDirectory(state, inset, onRefresh)
         } else {
             LazyColumn(
-                contentPadding = PaddingValues(start = inset, end = inset, top = 9.dp, bottom = 14.dp),
+                contentPadding = PaddingValues(start = inset, end = inset, top = 12.dp, bottom = LocalHomeListBottom.current),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (!state.online) {
@@ -631,15 +636,15 @@ private fun ProjectSessionList(
             view.loading && view.rows.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
             }
-            view.error != null && view.rows.isEmpty() -> Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.Center) {
+            view.error != null && view.rows.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = pageInset, vertical = 14.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     StatusMessage(stringResource(R.string.workspace_session_load_error, view.error.orEmpty()), error = true)
                     TextButton(onClick = actions.onRefresh, enabled = online) { Text(stringResource(R.string.directory_retry)) }
                 }
             }
-            empty != null && !view.hasMore -> Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.Center) { DirectoryEmpty(empty) }
+            empty != null && !view.hasMore -> Box(Modifier.fillMaxSize().padding(horizontal = pageInset, vertical = 14.dp), contentAlignment = Alignment.Center) { DirectoryEmpty(empty) }
             else -> LazyColumn(
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 9.dp, bottom = 14.dp),
+                contentPadding = pageListPadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 view.error?.let { item { StatusMessage(stringResource(R.string.workspace_session_refresh_error, it), error = true) } }

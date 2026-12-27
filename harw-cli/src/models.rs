@@ -983,6 +983,10 @@ fn print_discovered_model(model: &DiscoveredModel) {
         .context_length
         .map(|ctx| format!(" ctx={ctx}"))
         .unwrap_or_default();
+    let output_limit = model
+        .max_output_tokens
+        .map(|limit| format!(" max_tokens={limit}"))
+        .unwrap_or_default();
     let price = match (model.input_price_per_mtok, model.output_price_per_mtok) {
         (Some(input), Some(output)) => format!(" in=${input:.2}/Mtok out=${output:.2}/Mtok"),
         _ => String::new(),
@@ -992,7 +996,7 @@ fn print_discovered_model(model: &DiscoveredModel) {
         Some(false) => " tools=nein",
         None => "",
     };
-    println!("  {}{context}{price}{tools}", model.id);
+    println!("  {}{context}{output_limit}{price}{tools}", model.id);
 }
 
 /// Synchronisiert die Modell-Dateien eines Providers mit dessen erfolgreicher
@@ -1105,9 +1109,11 @@ fn write_discovered_model_file(
     // Runde 7, Teil L3: Meldet der Server kein Kontextfenster (bzw. keine
     // Werkzeug-Auskunft), bleibt ein von Hand eingetragener Wert der
     // bisherigen Datei erhalten, statt beim erneuten Scan gelöscht zu werden.
+    // Das gilt nur für dasselbe Modell desselben Providers.
     let previous = fs::read_to_string(path)
         .ok()
-        .and_then(|content| toml::from_str::<harw_config::ModelToml>(&content).ok());
+        .and_then(|content| toml::from_str::<harw_config::ModelToml>(&content).ok())
+        .filter(|previous| previous.provider == provider_name && previous.id == model.id);
     let context_window = model.context_length.or_else(|| {
         previous
             .as_ref()
@@ -1118,6 +1124,14 @@ fn write_discovered_model_file(
             .as_ref()
             .and_then(|previous| previous.capabilities.tool_calling)
     });
+    // Ein erneuter Scan hebt ein engeres lokales Ausgabelimit nicht an.
+    let max_tokens = previous
+        .as_ref()
+        .and_then(|previous| previous.max_tokens)
+        .into_iter()
+        .chain(model.max_output_tokens)
+        .filter(|limit| *limit > 0)
+        .min();
     let toml_model = harw_config::ModelToml {
         stream: None,
         rate_limit: None,
@@ -1126,7 +1140,7 @@ fn write_discovered_model_file(
         provider: provider_name.to_owned(),
         aliases: Vec::new(),
         context_window,
-        max_tokens: None,
+        max_tokens,
         prompt_caching: None,
         reasoning: false,
         input_types: Vec::new(),
@@ -1648,7 +1662,7 @@ mod tests {
 
     /// Runde 7, Teil L3/L7: `harw provider scan` schreibt das gemeldete
     /// Kontextfenster und `tool_calling`; ohne neue Angabe bleibt ein
-    /// vorhandener Wert erhalten.
+    /// vorhandener Wert erhalten. Beim Ausgabelimit gewinnt der engere Wert.
     #[test]
     fn test_scan_writes_context_window_and_keeps_manual_value() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -1656,19 +1670,28 @@ mod tests {
         let scanned = DiscoveredModel {
             id: "qwen3-8b".to_owned(),
             context_length: Some(32_768),
+            max_output_tokens: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: Some(false),
         };
         write_discovered_model_file(&path, "lmstudio", &scanned).map_err(ctx("first scan"))?;
-        let written: harw_config::ModelToml =
+        let mut written: harw_config::ModelToml =
             toml::from_str(&fs::read_to_string(&path).map_err(ctx("read model"))?)
                 .map_err(ctx("parse model"))?;
         assert_eq!(written.context_window, Some(32_768));
         assert_eq!(written.capabilities.tool_calling, Some(false));
+        assert_eq!(written.max_tokens, None);
+        written.max_tokens = Some(4_096);
+        fs::write(
+            &path,
+            toml::to_string(&written).map_err(ctx("serialize model"))?,
+        )
+        .map_err(ctx("set manual max_tokens"))?;
 
         let rescanned = DiscoveredModel {
             context_length: None,
+            max_output_tokens: Some(8_192),
             supports_tools: None,
             ..scanned
         };
@@ -1678,6 +1701,27 @@ mod tests {
                 .map_err(ctx("reparse model"))?;
         assert_eq!(kept.context_window, Some(32_768));
         assert_eq!(kept.capabilities.tool_calling, Some(false));
+        assert_eq!(kept.max_tokens, Some(4_096));
+
+        for (reported, expected) in [(None, 4_096), (Some(2_048), 2_048)] {
+            let update = DiscoveredModel {
+                max_output_tokens: reported,
+                ..rescanned.clone()
+            };
+            write_discovered_model_file(&path, "lmstudio", &update).map_err(ctx("rescan"))?;
+            let saved: harw_config::ModelToml =
+                toml::from_str(&fs::read_to_string(&path).map_err(ctx("reread model"))?)
+                    .map_err(ctx("reparse model"))?;
+            assert_eq!(saved.max_tokens, Some(expected));
+        }
+
+        // Dieselbe Datei gehörte einem anderen Provider: dessen Limit gilt nicht.
+        write_discovered_model_file(&path, "vllm", &rescanned).map_err(ctx("other provider"))?;
+        let other: harw_config::ModelToml =
+            toml::from_str(&fs::read_to_string(&path).map_err(ctx("reread model"))?)
+                .map_err(ctx("reparse model"))?;
+        assert_eq!(other.provider, "vllm");
+        assert_eq!(other.max_tokens, Some(8_192));
         Ok(())
     }
 
@@ -1751,6 +1795,7 @@ mod tests {
         let free_suffix = DiscoveredModel {
             id: "nvidia/nemotron-3.5-lightning:free".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: None,
@@ -1760,6 +1805,7 @@ mod tests {
         let zero_price = DiscoveredModel {
             id: "acme/free-tier".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: Some(0.0),
             output_price_per_mtok: Some(0.0),
             supports_tools: None,
@@ -1769,6 +1815,7 @@ mod tests {
         let paid = DiscoveredModel {
             id: "acme/paid".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: Some(1.5),
             output_price_per_mtok: Some(3.0),
             supports_tools: None,
@@ -1816,6 +1863,7 @@ mod tests {
         let live = DiscoveredModel {
             id: "current".to_owned(),
             context_length: Some(262_144),
+            max_output_tokens: Some(128_000),
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: Some(true),
@@ -1832,6 +1880,7 @@ mod tests {
         .map_err(ctx("parse current"))?;
         assert_eq!(current.provider, "acme");
         assert_eq!(current.context_window, Some(262_144));
+        assert_eq!(current.max_tokens, Some(128_000));
         assert!(current.capabilities.tool_use);
         Ok(())
     }
@@ -1852,6 +1901,7 @@ mod tests {
             DiscoveredModel {
                 id: "zeta".to_owned(),
                 context_length: None,
+                max_output_tokens: None,
                 input_price_per_mtok: None,
                 output_price_per_mtok: None,
                 supports_tools: None,
@@ -1859,6 +1909,7 @@ mod tests {
             DiscoveredModel {
                 id: "alpha".to_owned(),
                 context_length: None,
+                max_output_tokens: None,
                 input_price_per_mtok: None,
                 output_price_per_mtok: None,
                 supports_tools: None,
@@ -1966,6 +2017,7 @@ mod tests {
         let live = [DiscoveredModel {
             id: "new-model".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: None,
@@ -2006,6 +2058,7 @@ mod tests {
         let live = [DiscoveredModel {
             id: "keep-alive".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: None,
@@ -2235,6 +2288,7 @@ mod tests {
         let live = [DiscoveredModel {
             id: "some-other-live-model".to_owned(),
             context_length: None,
+            max_output_tokens: None,
             input_price_per_mtok: None,
             output_price_per_mtok: None,
             supports_tools: None,

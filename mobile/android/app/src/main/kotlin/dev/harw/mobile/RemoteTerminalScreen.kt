@@ -38,16 +38,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.KeyboardHide
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +89,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -102,6 +114,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -130,6 +143,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileTerminalCursorKey
 import uniffi.harw_mobile_ffi.MobileTerminalPhase
+import uniffi.harw_mobile_ffi.MobileTerminalProfile
 import uniffi.harw_mobile_ffi.MobileTerminalRow
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
 import uniffi.harw_mobile_ffi.ServerProfile
@@ -153,7 +167,8 @@ internal fun RemoteTerminalScreen(
     // Measure the opening grid in the same window geometry as an attached PTY.
     TerminalSystemBars()
     BackHandler(enabled = tab == null, onBack = onBack)
-    Column(Modifier.fillMaxSize().imePadding().background(TerminalBackground)) {
+    val background = if (tab == null) MaterialTheme.colorScheme.background else TerminalBackground
+    Column(Modifier.fillMaxSize().imePadding().background(background)) {
         if (tab == null) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val glyph = rememberTextMeasurer().measure(TerminalGlyphSample, style = terminalTextStyle(TerminalDefaultZoom))
@@ -164,13 +179,16 @@ internal fun RemoteTerminalScreen(
                 Column(Modifier.fillMaxSize()) {
                     HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
                     TerminalTabRow(
-                        visit, current, onOpenFiles,
+                        visit, current,
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                     TerminalSources(visit, current, openingGrid, Modifier.weight(1f))
                 }
                 visit.plan?.let { plan -> TerminalOpenDialog(visit, current, plan, openingGrid) }
                 TerminalLaunchStart(visit, current, tab = null, openingGrid)
+            }
+            visit.tabMenu?.let { menuTab ->
+                TerminalTabMenu(visit, current, menuTab, active = false, onOpenFiles = onOpenFiles, onKeyboard = {})
             }
         } else {
             key(tab) {
@@ -200,7 +218,6 @@ internal fun RemoteTerminalScreen(
             confirmButton = { Button(onClick = { if (current()) visit.endTab(ending) }) { Text(stringResource(R.string.shell_end_this)) } },
         )
     }
-    visit.tabMenu?.let { TerminalTabMenu(visit, current, it, onOpenFiles) }
     visit.launch?.let { launch ->
         if (launch.failure != null || launch.detail || launch.choosesProfile || visit.choosesLaunchHost) {
             TerminalLaunchDialog(visit, current, launch)
@@ -225,43 +242,59 @@ private fun TerminalLaunchStart(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TerminalTabMenu(
     visit: RemoteTerminalVisit,
     current: () -> Boolean,
     tab: RemoteTerminalVisit.Tab,
+    active: Boolean,
     onOpenFiles: ((String, String?) -> Unit)?,
+    onKeyboard: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = { if (current()) visit.dismissTabMenu() },
-        title = { Text(terminalTabLabel(tab)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val folder = tab.status.startDirectory
-                Text(
-                    if (folder != null) stringResource(R.string.terminal_tab_folder, visibleOperatorCommandArgument(folder))
-                    else stringResource(R.string.terminal_tab_folder_unknown),
-                )
-                TextButton(onClick = {
-                    if (current()) {
-                        visit.dismissTabMenu()
-                        visit.duplicate(tab)
-                    }
-                }) { Text(stringResource(R.string.terminal_tab_duplicate)) }
-                if (onOpenFiles != null) {
-                    TextButton(onClick = {
-                        if (current()) {
-                            visit.dismissTabMenu()
-                            onOpenFiles(tab.source.pin.serverNodeId, tab.status.startDirectory)
-                        }
-                    }) { Text(stringResource(R.string.cloud_files_title)) }
+    val clipboard = LocalClipboardManager.current
+    val close = { if (current()) visit.dismissTabMenu() }
+    ModalBottomSheet(
+        onDismissRequest = close,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        TerminalTabMenuBody(
+            title = terminalTabLabel(tab),
+            target = tab.receiptTarget,
+            attached = active && tab.status.phase == MobileTerminalPhase.ATTACHED && tab.end == null,
+            copyAllowed = active && tab.screen != null && visit.canRead(tab),
+            filesAvailable = onOpenFiles != null,
+            onClose = close,
+            onAction = action@{ action ->
+                if (!current() || visit.tabMenu !== tab) return@action
+                visit.dismissTabMenu()
+                when (action) {
+                    TerminalMenuAction.Keyboard -> onKeyboard()
+                    TerminalMenuAction.Detach -> visit.detach(tab)
+                    TerminalMenuAction.Copy -> visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) }
+                    TerminalMenuAction.Duplicate -> visit.duplicate(tab)
+                    TerminalMenuAction.Files -> onOpenFiles?.invoke(tab.source.pin.serverNodeId, tab.status.startDirectory)
+                    TerminalMenuAction.Disconnect -> visit.disconnect(tab)
+                    TerminalMenuAction.End -> visit.requestTabEnd(tab)
                 }
+            },
+        ) {
+            TerminalReceipt(tab.status)
+            tab.screen?.let { screen ->
+                if (screen.scrollback > 0u) Text(stringResource(R.string.shell_scrollback, screen.scrollback.toString()))
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { if (current()) visit.dismissTabMenu() }) { Text(stringResource(R.string.review_close)) }
-        },
-    )
+            if (tab.status.outputStart > 0uL) {
+                Text(stringResource(R.string.remote_terminal_output_truncated, tab.status.outputStart.toString()))
+            }
+            displayedTerminalNotice(tab)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            val folder = tab.status.startDirectory
+            Text(
+                if (folder != null) stringResource(R.string.terminal_tab_folder, visibleOperatorCommandArgument(folder))
+                else stringResource(R.string.terminal_tab_folder_unknown),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
 }
 
 @Composable
@@ -286,12 +319,13 @@ private fun TerminalLaunchDialog(visit: RemoteTerminalVisit, current: () -> Bool
                     launch.choosesProfile -> {
                         Text(stringResource(R.string.shell_profiles), style = MaterialTheme.typography.titleSmall)
                         for (profile in launch.profiles) {
-                            OutlinedButton(onClick = { if (current()) visit.chooseProfile(launch, profile) }) {
-                                Text("${profile.id} · ${visibleOperatorCommandArgument(profile.account)}")
+                            TerminalProfileButton(profile, enabled = true, connecting = false) {
+                                if (current()) visit.chooseProfile(launch, profile)
                             }
                         }
                     }
-                    else -> TerminalProgress(stringResource(R.string.terminal_tab_opening))
+                    else -> launch.connectionLabel()?.let { TerminalConnectingProfile(it) }
+                        ?: TerminalProgress(stringResource(R.string.terminal_tab_opening))
                 }
             }
         },
@@ -314,8 +348,20 @@ private fun TerminalProgress(label: String) {
 private fun terminalPinLabel(pin: ServerProfile) =
     "${visibleOperatorCommandArgument(serverProfileLabel(pin.label))} · ${pin.serverNodeId}"
 
-private fun terminalTabLabel(tab: RemoteTerminalVisit.Tab) =
-    "${tab.number} · ${visibleOperatorCommandArgument(tab.key.node)}"
+private fun RemoteTerminalVisit.Launch.connectionLabel(): String? {
+    if (failure != null || choosesProfile) return null
+    return profile?.let { "${it.id} · ${visibleOperatorCommandArgument(it.account)}" }
+        ?: pin?.let(::terminalPinLabel)
+}
+
+@Composable
+private fun terminalTabLabel(tab: RemoteTerminalVisit.Tab): String {
+    val node = visibleOperatorCommandArgument(tab.key.node)
+    val target = if (tab.receiptTarget.account == "root" && tab.receiptTarget.profile == "owner-root") {
+        stringResource(R.string.terminal_tab_root_target, node)
+    } else node
+    return "${tab.number} · $target"
+}
 
 @Composable
 private fun TerminalOpenDialog(visit: RemoteTerminalVisit, current: () -> Boolean, plan: RemoteTerminalVisit.Plan, viewport: TerminalGrid?) {
@@ -400,16 +446,16 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
         Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
         for (pin in visit.pins) {
             val label = terminalPinLabel(pin)
-            if (visit.selectedPin === pin) Text(label, style = MaterialTheme.typography.titleSmall)
+            if (visit.selectedPin === pin && visit.connectingSource) TerminalConnectingProfile(label)
+            else if (visit.selectedPin === pin) Text(label, style = MaterialTheme.typography.titleSmall)
             else OutlinedButton(onClick = { if (current()) visit.selectSource(pin) }, enabled = !visit.busy) { Text(label) }
         }
         if (visit.selectedPin != null) {
-            if (visit.busy) Text(stringResource(R.string.shell_wait), style = MaterialTheme.typography.bodyMedium)
-            else TextButton(onClick = { if (current()) visit.refresh() }) { Text(stringResource(R.string.shell_refresh)) }
-        }
-        visit.launch?.let {
-            if (it.failure == null && !it.choosesProfile && !visit.choosesLaunchHost) {
-                Text(stringResource(R.string.terminal_tab_opening), style = MaterialTheme.typography.bodyMedium)
+            if (!visit.connectingSource) TextButton(
+                enabled = !visit.busy, onClick = { if (current()) visit.refresh() },
+            ) { Text(stringResource(R.string.shell_refresh)) }
+            if (visit.busy && !visit.connectingSource && visit.openingProfile == null) {
+                Text(stringResource(R.string.shell_wait), style = MaterialTheme.typography.bodyMedium)
             }
         }
         visit.notice?.let { Text(stringResource(it)) }
@@ -427,12 +473,12 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
             HorizontalDivider()
             Text(stringResource(R.string.shell_profiles), style = MaterialTheme.typography.titleMedium)
             for (profile in visit.profiles) {
-                OutlinedButton(
+                TerminalProfileButton(
+                    profile = profile, connecting = visit.openingProfile === profile,
                     enabled = !visit.busy && visit.hasTabRoom && openingGrid != null,
-                    onClick = {
-                        if (current()) openingGrid?.let { visit.requestOpen(profile, it) }
-                    },
-                ) { Text("${profile.id} · ${visibleOperatorCommandArgument(profile.account)}") }
+                ) {
+                    if (current()) openingGrid?.let { visit.requestOpen(profile, it) }
+                }
             }
         }
         if (currentChoices.isNotEmpty()) {
@@ -458,6 +504,60 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
             }
         }
         if (visit.tabs.size >= TerminalMaxTabs) Text(stringResource(R.string.shell_limit))
+    }
+}
+
+@Composable
+internal fun TerminalProfileButton(
+    profile: MobileTerminalProfile, enabled: Boolean, connecting: Boolean, onClick: () -> Unit,
+) {
+    val target = "${profile.id} · ${visibleOperatorCommandArgument(profile.account)}"
+    val width = Modifier.fillMaxWidth()
+    if (connecting) {
+        TerminalConnectingProfile(target, width)
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = width, onClick = onClick, enabled = enabled, shape = RoundedCornerShape(12.dp),
+        color = colors.harwAccentButtonContainer(enabled), contentColor = colors.harwAccentButtonContent(enabled),
+    ) {
+        Row(
+            Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+            Text(target, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+internal fun TerminalConnectingProfile(target: String, modifier: Modifier = Modifier, compact: Boolean = false) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.harwAccentButtonContainer(true),
+        contentColor = MaterialTheme.colorScheme.harwAccentButtonContent(true),
+    ) {
+        Row(
+            (if (compact) Modifier.height(TerminalButtonHeight) else Modifier.heightIn(min = 48.dp))
+                .padding(horizontal = 14.dp, vertical = if (compact) 0.dp else 9.dp)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp), strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.harwAccentButtonContent(true),
+            )
+            Text(
+                stringResource(R.string.terminal_tab_connecting) + " · " + target,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = if (compact) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -521,35 +621,63 @@ private fun TerminalReceipt(
 private fun TerminalTabRow(
     visit: RemoteTerminalVisit,
     current: () -> Boolean,
-    onOpenFiles: ((String, String?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TerminalTabButtons(visit, current, onOpenFiles)
+    val launch = visit.launch?.takeIf { it.failure == null }
+    val starting = launch?.connectionLabel()
+    TerminalTabStrip(
+        modifier = modifier, showingSources = visit.active == null, opening = launch != null, starting = starting,
+        onSources = { if (current()) visit.showSources() }, onNew = { if (current()) visit.requestNew() },
+    ) { tabWidth ->
+        for (tab in visit.tabs) key(tab) {
+            TerminalTabControl(visit, current, tab, tabWidth)
+        }
     }
 }
 
 @Composable
-private fun TerminalTabButtons(
-    visit: RemoteTerminalVisit,
-    current: () -> Boolean,
-    onOpenFiles: ((String, String?) -> Unit)?,
+internal fun TerminalTabStrip(
+    modifier: Modifier, showingSources: Boolean, opening: Boolean, starting: String?,
+    onSources: () -> Unit, onNew: () -> Unit, tabs: @Composable (Dp) -> Unit,
 ) {
-    TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = {
-        if (current()) visit.showSources()
-    })
-    for (tab in visit.tabs) key(tab) {
-        TerminalTabControl(visit, current, tab, onOpenFiles)
+    BoxWithConstraints(modifier) {
+        // Fit a single session between Sources and New. More sessions scroll
+        // independently of Back and the keyboard, with the selected tab revealed.
+        // Two 48 dp buttons and two 6 dp gaps. Reserve a usable tab even
+        // in a split window where the strip has to scroll.
+        val tabWidth = (maxWidth - 108.dp).coerceIn(88.dp, 215.dp)
+        val stripWidth = maxWidth
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val sources = stringResource(R.string.remote_terminal_sources)
+            TerminalControl(
+                sources, description = sources, selected = showingSources,
+                icon = if (showingSources) null else Icons.Outlined.Dns, onClick = onSources,
+            )
+            tabs(tabWidth)
+            if (starting != null) {
+                val reveal = remember { BringIntoViewRequester() }
+                LaunchedEffect(starting) {
+                    withFrameNanos { }
+                    reveal.bringIntoView()
+                }
+                TerminalConnectingProfile(
+                    starting,
+                    Modifier.widthIn(max = stripWidth).bringIntoViewRequester(reveal)
+                        .clickable(onClick = onNew, role = Role.Button),
+                    compact = true,
+                )
+            } else TerminalControl(
+                if (opening) "…" else "+",
+                description = stringResource(if (opening) R.string.terminal_tab_opening else R.string.terminal_tab_new),
+                icon = if (opening) null else Icons.Outlined.Add,
+                onClick = onNew,
+            )
+        }
     }
-    val opening = visit.launch?.let { it.failure == null } == true
-    TerminalControl(
-        if (opening) "…" else "+",
-        description = stringResource(if (opening) R.string.terminal_tab_opening else R.string.terminal_tab_new),
-    ) { if (current()) visit.requestNew() }
 }
 
-private val TerminalButtonHeight = 48.dp
-private val TerminalRowPadding = 4.dp
+private val TerminalButtonHeight = 40.dp
+private val TerminalRowPadding = 3.dp
 
 /** One tab. Its label opens the tab, or its menu on a long press. The open tab also has the button that ends its session. */
 @Composable
@@ -557,57 +685,90 @@ private fun TerminalTabControl(
     visit: RemoteTerminalVisit,
     current: () -> Boolean,
     tab: RemoteTerminalVisit.Tab,
-    onOpenFiles: ((String, String?) -> Unit)?,
+    tabWidth: Dp,
 ) {
     val selected = visit.active === tab
     val selectedLabel = stringResource(if (selected) R.string.shell_selected else R.string.shell_unselected)
     val menuLabel = stringResource(R.string.terminal_tab_menu)
-    val duplicateLabel = stringResource(R.string.terminal_tab_duplicate)
-    val filesLabel = stringResource(R.string.cloud_files_title)
+    TerminalTabChip(
+        label = terminalTabLabel(tab),
+        tabWidth = tabWidth,
+        selected = selected,
+        ending = tab.end === TerminalEnd.Running,
+        menuLabel = menuLabel,
+        selectedLabel = selectedLabel,
+        onClick = { if (current() && visit.active !== tab) visit.focus(tab) },
+        onEnd = { if (current()) visit.requestTabEnd(tab) },
+        onMenu = { if (current()) visit.showTabMenu(tab) },
+    )
+}
+
+@Composable
+internal fun TerminalTabChip(
+    label: String,
+    selected: Boolean,
+    ending: Boolean,
+    menuLabel: String,
+    selectedLabel: String,
+    onClick: () -> Unit,
+    onEnd: () -> Unit,
+    onMenu: () -> Unit,
+    tabWidth: Dp = 215.dp,
+) {
+    val colors = MaterialTheme.colorScheme
+    // Keep New reachable on a narrow phone. Ending a session is always
+    // available through the tab's long-press and accessibility menu.
+    val showEnd = selected && (ending || tabWidth >= 139.dp)
+    val labelWidth = (tabWidth - if (showEnd) 55.dp else 22.dp).coerceIn(32.dp, 160.dp)
+    val reveal = remember { BringIntoViewRequester() }
+    LaunchedEffect(selected, tabWidth, showEnd) {
+        if (selected) {
+            withFrameNanos { }
+            reveal.bringIntoView()
+        }
+    }
     Surface(
-        modifier = Modifier.height(TerminalButtonHeight),
-        border = if (selected) androidx.compose.foundation.BorderStroke(
-            2.dp, MaterialTheme.colorScheme.onPrimaryContainer,
-        ) else null,
+        modifier = Modifier.height(TerminalButtonHeight).bringIntoViewRequester(reveal),
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = if (selected) colors.harwAccentButtonContainer(true) else colors.surfaceContainerHigh,
+        contentColor = if (selected) colors.harwAccentButtonContent(true) else colors.onSurface,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 Modifier.height(TerminalButtonHeight).widthIn(min = 48.dp).combinedClickable(
+                    role = Role.Tab,
                     onLongClickLabel = menuLabel,
-                    onLongClick = { if (current()) visit.showTabMenu(tab) },
-                    onClick = { if (current() && visit.active !== tab) visit.focus(tab) },
-                ).semantics {
+                    onLongClick = onMenu,
+                    onClick = onClick,
+                ).semantics(mergeDescendants = true) {
+                    this.selected = selected
                     stateDescription = selectedLabel
-                    customActions = buildList {
-                        add(CustomAccessibilityAction(duplicateLabel) { if (current()) visit.duplicate(tab); true })
-                        if (onOpenFiles != null) add(CustomAccessibilityAction(filesLabel) {
-                            if (current()) onOpenFiles(tab.source.pin.serverNodeId, tab.status.startDirectory)
-                            true
-                        })
-                    }
-                }.padding(horizontal = 10.dp),
+                    customActions = listOf(CustomAccessibilityAction(menuLabel) { onMenu(); true })
+                }.padding(start = 11.dp, end = if (showEnd) 4.dp else 11.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                // A long name must not push the end button out of reach.
                 Text(
-                    terminalTabLabel(tab), Modifier.widthIn(max = 160.dp), style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    label, Modifier.widthIn(max = labelWidth), style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                 )
             }
-            if (selected) {
-                val ending = tab.end === TerminalEnd.Running
+            if (showEnd) {
                 val endLabel = stringResource(if (ending) R.string.terminal_tab_ending else R.string.shell_end)
-                Box(
-                    Modifier.size(TerminalButtonHeight)
-                        .clickable(enabled = !ending, role = Role.Button) { if (current()) visit.requestTabEnd(tab) }
-                        .semantics { contentDescription = endLabel }
-                        .padding(end = 8.dp),
-                    contentAlignment = Alignment.CenterEnd,
+                Surface(
+                    onClick = onEnd,
+                    enabled = !ending,
+                    modifier = Modifier.size(TerminalButtonHeight).semantics {
+                        contentDescription = endLabel
+                    },
+                    color = Color.Transparent,
+                    contentColor = colors.harwAccentButtonContent(true),
                 ) {
-                    if (ending) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    else Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Box(contentAlignment = Alignment.Center) {
+                        if (ending) CircularProgressIndicator(modifier = Modifier.size(17.dp), strokeWidth = 2.dp,
+                            color = colors.harwAccentButtonContent(true))
+                        else Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(17.dp))
+                    }
                 }
             }
         }
@@ -620,8 +781,10 @@ internal fun TerminalControl(
     description: String? = null,
     selected: Boolean? = null,
     interactionSource: MutableInteractionSource? = null,
+    icon: ImageVector? = null,
     onClick: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     val selectedLabel = selected?.let { stringResource(if (it) R.string.shell_selected else R.string.shell_unselected) }
     Surface(
         onClick = onClick,
@@ -629,15 +792,14 @@ internal fun TerminalControl(
             if (description != null) contentDescription = description
             if (selectedLabel != null) stateDescription = selectedLabel
         },
-        border = if (selected == true) androidx.compose.foundation.BorderStroke(
-            2.dp, MaterialTheme.colorScheme.onPrimaryContainer,
-        ) else null,
         shape = RoundedCornerShape(12.dp),
-        color = if (selected == true) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = if (selected == true) colors.harwAccentButtonContainer(true) else colors.surfaceContainerHigh,
+        contentColor = if (selected == true) colors.harwAccentButtonContent(true) else colors.primary,
         interactionSource = interactionSource,
     ) {
         Box(Modifier.padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
-            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            if (icon != null) Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+            else Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -658,14 +820,7 @@ private fun TerminalWindow(
     val attached by remember(tab) {
         derivedStateOf(structuralEqualityPolicy()) { tab.status.phase == MobileTerminalPhase.ATTACHED }
     }
-    val retainedOutputStart by remember(tab) {
-        derivedStateOf(structuralEqualityPolicy()) { tab.status.outputStart }
-    }
-    val historyNotice = if (retainedOutputStart > 0uL) {
-        stringResource(R.string.remote_terminal_output_truncated, retainedOutputStart.toString())
-    } else null
     var controls by remember { mutableStateOf(false) }
-    var info by remember { mutableStateOf(false) }
     var pendingKeyboard by remember { mutableStateOf(false) }
     val keyboardInsets = WindowInsets.ime
     val density = LocalDensity.current
@@ -694,14 +849,13 @@ private fun TerminalWindow(
     val systemConfiguration = LocalViewConfiguration.current
     val tapConfiguration = remember(systemConfiguration) { TerminalTapConfiguration(systemConfiguration) }
     fun writerCanFocus(): Boolean =
-        current() && ticket != null && !info && visit.writer === ticket && visit.inputReady
+        current() && ticket != null && visit.writer === ticket && visit.inputReady
     fun openTerminalKeyboard(): Boolean = ime?.openKeyboard(::writerCanFocus) == true
     LaunchedEffect(pendingKeyboard, ticket, visit.inputReady, ime) {
         if (pendingKeyboard && openTerminalKeyboard()) pendingKeyboard = false
     }
     BackHandler {
         when {
-            info -> info = false
             controls -> controls = false
             else -> {
                 ime?.closeKeyboard()
@@ -711,7 +865,6 @@ private fun TerminalWindow(
     }
     fun toggleControls() {
         controls = !controls
-        if (!controls) info = false
     }
     fun send(bytes: ByteArray?): Boolean {
         if (bytes == null) return false
@@ -750,29 +903,31 @@ private fun TerminalWindow(
         onDispose { onVolumeHandler(null) }
     }
 
-    val actions: @Composable RowScope.(Boolean) -> Unit = { compact ->
-        TerminalControl("←", description = stringResource(R.string.shell_leave)) { ime?.closeKeyboard(); onBack() }
-        if (compact) TerminalTabButtons(visit, current, onOpenFiles)
-        else TerminalTabRow(visit, current, onOpenFiles, Modifier.weight(1f))
-        if (ticket != null && visit.inputReady && !keyboardVisible) {
-            TerminalControl("⌨", description = stringResource(R.string.shell_show_keyboard)) { openTerminalKeyboard() }
+    val actions: @Composable RowScope.() -> Unit = {
+        TerminalControl("", description = stringResource(R.string.shell_leave), icon = Icons.AutoMirrored.Outlined.ArrowBack) {
+            ime?.closeKeyboard()
+            onBack()
         }
-        TerminalControl("ⓘ", description = stringResource(R.string.shell_details), selected = info) { info = !info }
-        Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
-            style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        TerminalTabRow(visit, current, Modifier.weight(1f))
+        if (ticket != null && visit.inputReady && !keyboardVisible) {
+            TerminalControl("", description = stringResource(R.string.shell_show_keyboard), icon = Icons.Outlined.Keyboard) {
+                openTerminalKeyboard()
+            }
+        }
     }
     val compactActions: @Composable (Modifier, Boolean) -> Unit = { row, offerHideKeyboard ->
         Row(
-            row.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+            row.padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (offerHideKeyboard) {
-                TerminalControl(stringResource(R.string.remote_terminal_hide_keyboard)) {
+                TerminalControl("", description = stringResource(R.string.remote_terminal_hide_keyboard),
+                    icon = Icons.Outlined.KeyboardHide) {
                     if (writerCanFocus()) ime?.closeKeyboard()
                 }
             }
-            actions(true)
+            actions()
         }
     }
     BoxWithConstraints(modifier.fillMaxWidth().background(TerminalBackground)) {
@@ -834,12 +989,18 @@ private fun TerminalWindow(
             tab.end?.let { end ->
                 TerminalEndPanel(visit, current, tab, end, Modifier.align(Alignment.Center).padding(start = sideWidth))
             }
-            if (ticket != null) {
-                TerminalTargetBadge(
-                    visit, ticket,
-                    Modifier.align(Alignment.TopEnd).padding(start = sideWidth, top = inset + 4.dp, end = 4.dp),
-                    historyNotice = historyNotice,
-                )
+            if (ticket != null && visit.inputReady && attached) {
+                val target by remember(ticket) {
+                    derivedStateOf(structuralEqualityPolicy()) { visit.displayedTarget(ticket) }
+                }
+                val retained by remember(tab) { derivedStateOf(structuralEqualityPolicy()) { tab.status.outputStart } }
+                target?.let {
+                    TerminalWriterLine(
+                        it, retained,
+                        Modifier.align(Alignment.TopStart).padding(start = sideWidth, top = inset)
+                            .fillMaxWidth().height(targetBand),
+                    )
+                }
             }
             if (ticket != null && visit.inputReady && attached) {
                 val compositionRejected = R.string.remote_terminal_ime_composition_rejected
@@ -890,7 +1051,7 @@ private fun TerminalWindow(
                     Modifier.fillMaxWidth().heightIn(max = inset).padding(horizontal = 6.dp, vertical = padding),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) { actions(false) }
+                ) { actions() }
             }
         }
         if (ticket != null && hasKeys) {
@@ -915,39 +1076,45 @@ private fun TerminalWindow(
             }
         }
     }
-    if (info) {
-        AlertDialog(
-            onDismissRequest = { info = false },
-            title = { Text(stringResource(if (attached) R.string.shell_pty else R.string.shell_detail_title)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    val snapshot = tab.screen
-                    TerminalReceipt(tab.status)
-                    if (attached && historyNotice != null) Text(historyNotice)
-                    displayedTerminalNotice(tab)?.let { Text(it) }
-                    val scrollback = snapshot?.scrollback ?: 0u.toUShort()
-                    if (scrollback > 0u) Text(stringResource(R.string.shell_scrollback, scrollback.toString()))
-                    if (attached) {
-                        TextButton(onClick = {
-                            info = false
-                            if (current()) pendingKeyboard = true
-                        }) { Text(stringResource(R.string.shell_keyboard)) }
-                    }
-                    if (attached && tab.end == null) {
-                        TextButton(onClick = { info = false; if (current()) visit.detach(tab) }) { Text(stringResource(R.string.shell_detach)) }
-                    }
-                    TextButton(onClick = { info = false; if (current()) visit.disconnect(tab) }) { Text(stringResource(R.string.shell_disconnect)) }
-                    if (snapshot != null) {
-                        TextButton(onClick = {
-                            if (current()) visit.copyText(tab)?.let { clipboard.setText(AnnotatedString(it)) }
-                        }) {
-                            Text(stringResource(R.string.shell_copy))
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { info = false }) { Text(stringResource(R.string.review_close)) } },
+    visit.tabMenu?.let { menuTab ->
+        TerminalTabMenu(
+            visit, current, menuTab, active = menuTab === tab, onOpenFiles = onOpenFiles,
+            // The dialog temporarily owns window focus. Open only when the
+            // freshly bound writer for this same tab has regained it.
+            onKeyboard = { if (menuTab === tab && current()) pendingKeyboard = true },
         )
+    }
+
+}
+
+/** The live writer keeps its own reserved line, even with the controls folded. */
+@Composable
+internal fun TerminalWriterLine(
+    target: RemoteTerminalVisit.TerminalTarget, retained: ULong, modifier: Modifier = Modifier,
+) {
+    val account = visibleOperatorCommandArgument(target.account)
+    val host = visibleOperatorCommandArgument(target.node)
+    val profile = visibleOperatorCommandArgument(target.profile)
+    val terminal = visibleOperatorCommandArgument(target.terminal)
+    val notice = if (retained > 0uL) stringResource(R.string.remote_terminal_output_truncated, retained.toString()) else null
+    val identity = "$account · $host · $profile · $terminal"
+    Row(
+        modifier.padding(horizontal = 10.dp).clearAndSetSemantics {
+            contentDescription = if (notice == null) identity else "$identity. $notice"
+            if (notice != null) liveRegion = LiveRegionMode.Polite
+        },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+        Text(
+            "$account@$host", Modifier.weight(1f), color = TerminalForeground, style = style,
+            maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+        )
+        if (notice != null) {
+            Icon(Icons.Outlined.Warning, contentDescription = null, modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.harwAccentButtonContainer(true))
+        }
+        Text("#${terminal.takeLast(8)}", color = TerminalForeground.copy(alpha = 0.72f), style = style, maxLines = 1)
     }
 }
 
@@ -1044,48 +1211,6 @@ private fun TerminalAttachReceipt(visit: RemoteTerminalVisit, current: () -> Boo
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun TerminalTargetBadge(
-    visit: RemoteTerminalVisit,
-    ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>,
-    modifier: Modifier,
-    historyNotice: String?,
-) {
-    // The status also carries the output counters. Only another target may redraw the badge.
-    val displayed by remember(visit, ticket) {
-        derivedStateOf(structuralEqualityPolicy()) { visit.displayedTarget(ticket) }
-    }
-    val target = displayed ?: return
-    val node = visibleOperatorCommandArgument(target.node)
-    val account = visibleOperatorCommandArgument(target.account)
-    val profile = visibleOperatorCommandArgument(target.profile)
-    val terminal = visibleOperatorCommandArgument(target.terminal)
-    val identity = "$node · $account · $profile · $terminal"
-    Row(
-        modifier.widthIn(max = 320.dp)
-            .background(Color.Black.copy(alpha = 0.9f), RoundedCornerShape(6.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp)
-            .clearAndSetSemantics {
-                contentDescription = if (historyNotice != null) "$identity. $historyNotice" else identity
-                if (historyNotice != null) liveRegion = LiveRegionMode.Polite
-            },
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val style = MaterialTheme.typography.labelSmall
-        Text(account, Modifier.weight(0.4f, fill = false), color = TerminalForeground, style = style,
-            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-        Text("·", color = TerminalForeground, style = style)
-        Text(node, Modifier.weight(0.6f, fill = false), color = TerminalForeground, style = style,
-            maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-        Text("#${terminal.takeLast(8)}", color = TerminalForeground, style = style, maxLines = 1)
-        if (historyNotice != null) {
-            Icon(Icons.Outlined.Warning, contentDescription = null, modifier = Modifier.size(12.dp),
-                tint = TerminalForeground)
         }
     }
 }

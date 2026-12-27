@@ -1,0 +1,8 @@
+<resources>
+    <string name="settings_hide_gesture">Ocultar barra de gestos</string>
+    <string name="settings_hide_gesture_note">Solo en Harw. Desliza desde el borde inferior para verla un momento.</string>
+    <string name="chat_tools_open">Abrir herramientas del chat</string>
+    <string name="chat_tools_close">Cerrar herramientas del chat</string>
+    <string name="chat_project_auto">Según el primer mensaje</string>
+    <string name="chat_message_hint">Mensaje a Harw</string>
+</resources>

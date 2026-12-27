@@ -880,6 +880,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
 
+    use harw_protocol::agent_tree::{AgentGraphParams, AgentRunKind};
     use harw_protocol::approvals::ApprovalKind;
     use harw_protocol::project_memory::{
         ProjectFolderDecision, ProjectId, ProjectMemoryChoice, ProjectMemorySettings,
@@ -1941,6 +1942,82 @@ mod tests {
                 .map(|entry| entry.attached)
                 .sum();
             assert_eq!(attached, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_agent_graph_of_a_bound_chat_needs_the_feature() -> TestResult {
+        let fx = fixture(ShareMode::Continue)?;
+        // Without an overview no hello grants the graph.
+        fx.host
+            .install_overview(Arc::new(Overview::new(None, None)))?;
+        let visible = fx.host.connect(fx.owner())?;
+        let hidden = fx.host.connect(fx.owner())?;
+        // Both know the graph; only one knows projects with their own memory.
+        let all = [
+            features::OVERVIEW,
+            features::AGENT_GRAPH_V1,
+            features::PROJECT_MEMORY_V1,
+        ];
+        for (connection, names) in [(&visible, &all[..]), (&hidden, &all[..2])] {
+            let ack = connection
+                .hello(HelloParams {
+                    client_label: "project memory test".into(),
+                    wire_minor: SESSION_WIRE_MINOR,
+                    features: names.iter().map(|name| (*name).to_owned()).collect(),
+                    requested_caps: None,
+                })
+                .await?;
+            for name in names {
+                assert!(ack.features.iter().any(|granted| granted == name), "{name}");
+            }
+        }
+        assert!(visible.project_memory_granted());
+        assert!(!hidden.project_memory_granted());
+
+        let id = fx.bound_chat(&visible).await?;
+        fx.driver
+            .live
+            .lock()
+            .map_err(|_| "poisoned")?
+            .push(LiveAgent {
+                agent_id: "agent-1".into(),
+                session_id: id.clone(),
+                parent: Some(id.as_str().to_owned()),
+                role: "worker".into(),
+                model: None,
+                state: "running".into(),
+                current_tool: None,
+                started_ms: 0,
+                tool_calls: 0,
+                tokens: None,
+            });
+        let asked = |session_id: &SessionId, after: Option<String>| AgentGraphParams {
+            session_id: session_id.clone(),
+            after,
+        };
+
+        let graph = visible.agent_graph(asked(&id, None)).await?;
+        graph.validate(&asked(&id, None))?;
+        let tree = graph.tree.as_ref().ok_or("missing tree")?;
+        let [root, child] = tree.nodes.as_slice() else {
+            return Err("expected the chat and its agent".into());
+        };
+        assert_eq!(root.id, id.as_str());
+        assert_eq!((child.id.as_str(), child.depth), ("agent-1", 1));
+        assert_eq!(child.kind, AgentRunKind::Unknown);
+        // Unknown, which is not the same as no jobs.
+        assert!(graph.jobs.is_none());
+        assert!(!graph.jobs_truncated);
+
+        // Not even a known revision tells the chat from one that never existed.
+        let missing = SessionId::new();
+        for after in [None, Some(graph.revision.clone())] {
+            for session_id in [&id, &missing] {
+                let answer = hidden.agent_graph(asked(session_id, after.clone())).await;
+                not_found("agent_graph", answer);
+            }
         }
         Ok(())
     }
