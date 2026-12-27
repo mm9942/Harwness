@@ -29,6 +29,7 @@ struct Permit {
     generation: u32,
     host_epoch: u64,
     workspace: WorkspaceId,
+    workbench_revision: harw_types::ContentDigest,
     approval: [u8; 32],
     recipient: [u8; 32],
     issued: Timestamp,
@@ -113,6 +114,19 @@ impl Index {
             || harw_home::active_profile_name(&self.home) != self.profile
             || active_device(&self.remote, member)?.tier != PermissionTier::Owner
         {
+            return Err(HostError::Revoked);
+        }
+        // A snapshot is a freshness fence only. Notes and hypotheses cannot
+        // issue grants. The reviewed effect independently binds all inputs.
+        let profile = harw_home::profile_dir(&self.home, &self.profile)
+            .map_err(|_| HostError::Revoked)?;
+        let knowledge = harw_knowledge::KnowledgeStore::new(&harw_home::knowledge_dir(&profile));
+        let scope = harw_knowledge::workbench::WorkbenchScope::Session(
+            permit.session.as_str().to_owned(),
+        );
+        let snapshot = harw_knowledge::workbench::read_context_snapshot(&knowledge, &scope)
+            .map_err(|_| HostError::Revoked)?;
+        if snapshot.revision() != permit.workbench_revision {
             return Err(HostError::Revoked);
         }
         let row = harw_session_host::record::RecordStore::new(&self.remote.join("host"))
@@ -213,6 +227,7 @@ pub(crate) struct ReviewedInstallation {
     pub generation: u32,
     pub workspace: WorkspaceId,
     pub installation_key: [u8; 32],
+    pub workbench_revision: harw_types::ContentDigest,
     pub approval: [u8; 32],
     pub recipient: [u8; 32],
     pub expires: Timestamp,
@@ -248,6 +263,7 @@ impl Issuer {
             installation_key: reviewed.installation_key,
             membership_revision: member.issued_revision, session: reviewed.session,
             generation: reviewed.generation, host_epoch: index.epoch,
+            workbench_revision: reviewed.workbench_revision,
             workspace: reviewed.workspace, approval: reviewed.approval,
             recipient: reviewed.recipient, issued: now, expires: reviewed.expires,
             tokens: reviewed.tokens, submit: true, status: true,
