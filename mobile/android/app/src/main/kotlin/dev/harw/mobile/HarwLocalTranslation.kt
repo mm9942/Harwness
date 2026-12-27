@@ -142,6 +142,7 @@ class HarwLocalChat private constructor(private val permit:uniffi.harw_mobile_ff
 class HarwLocalDocumentTranslation private constructor(private val permit:uniffi.harw_mobile_ffi.LocalDocumentPermit):AutoCloseable {
     val review:uniffi.harw_mobile_ffi.LocalDocumentReview=permit.review()
     private val closed=AtomicBoolean(false)
+    fun progress():uniffi.harw_mobile_ffi.DocumentProgress?=if(closed.get())null else permit.progress()
     suspend fun executeConfirmed(fresh:uniffi.harw_mobile_ffi.LocalPageFrame):uniffi.harw_mobile_ffi.LocalPageCandidate=
         withContext(Dispatchers.IO){permit.executeConfirmed(fresh)}
     fun cancel(){if(!closed.get())permit.cancel()}
@@ -172,6 +173,7 @@ class HarwExternalDocumentTranslation private constructor(
 ):AutoCloseable {
     val review:uniffi.harw_mobile_ffi.ExternalDocumentReview=permit.review()
     private val closed=AtomicBoolean(false)
+    fun progress():uniffi.harw_mobile_ffi.DocumentProgress?=if(closed.get())null else permit.progress()
     fun isCurrent(frame:uniffi.harw_mobile_ffi.LocalPageFrame)=!closed.get() && permit.isCurrent(frame)
     suspend fun takeConfirmedBatch(frame:uniffi.harw_mobile_ffi.LocalPageFrame,index:UInt)=
         withContext(Dispatchers.IO){permit.takeConfirmedBatch(frame,index)}

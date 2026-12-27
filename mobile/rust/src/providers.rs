@@ -13,7 +13,7 @@ mod local_chat;
 #[cfg(feature = "app-provider-management")]
 mod local_document;
 #[cfg(feature = "app-provider-management")]
-pub use local_document::{LocalDocumentPermit,LocalDocumentReview,ExternalDocumentPermit,ExternalDocumentReview,ExternalDocumentBatch};
+pub use local_document::{LocalDocumentPermit,LocalDocumentReview,ExternalDocumentPermit,ExternalDocumentReview,ExternalDocumentBatch,DocumentProgress,DocumentPhase,DocumentTaskProgress,DocumentTaskPhase};
 #[cfg(feature = "app-provider-management")]
 pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit,ExternalChatReview,ExternalChatRequest,ExternalChatPermit};
 #[cfg(feature = "app-provider-management")]
@@ -2216,12 +2216,16 @@ mod tests {
         assert!(store.prepare_external_document_translation(provider.clone(),"b".repeat(64),model.clone(),"und".into(),"de".into(),frame()).is_err());
         let permit=prepare()?;
         assert_eq!(permit.review().planned_requests,1);
+        assert_eq!(permit.progress().phase,DocumentPhase::Prepared);
         let batch=permit.take_confirmed_batch(frame(),0)?;
+        assert_eq!(permit.progress().tasks[0].phase,DocumentTaskPhase::Running);
         assert_eq!(batch.count,80);
         assert!(batch.input_json.contains("Synthetic 1") && !batch.input_json.contains("fixture-tab") && !batch.input_json.contains(&account));
         let answer=serde_json::json!({"values":(1..=80).map(|i|format!("Text {i}")).collect::<Vec<_>>()}).to_string();
         permit.accept_batch(frame(),0,answer.clone(),100)?;
+        assert_eq!(permit.progress().tasks[0].phase,DocumentTaskPhase::Validated);
         assert_eq!(permit.finish_confirmed(frame())?.len(),80);
+        assert_eq!(permit.progress().phase,DocumentPhase::Compiled);
         assert!(permit.finish_confirmed(frame()).is_err());
         let stale=prepare()?;
         store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Disabled)?;

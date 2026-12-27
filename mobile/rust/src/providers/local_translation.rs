@@ -391,6 +391,8 @@ mod tests {
             literals:(1..=8).map(|id|LocalPageLiteral{id,group:id,role:LocalPageRole::Prose,text:format!("Text {id:02}")}).collect()};
         let approved=store.prepare_local_document_translation("und".into(),"de".into(),frame())?;
         assert_eq!(approved.review().planned_requests,4);assert_eq!(approved.review().parallelism,2);
+        assert_eq!(approved.progress().phase,crate::providers::DocumentPhase::Prepared);
+        let observed=Arc::clone(&approved);
         let server=std::thread::spawn(move||->Result<(),Box<dyn std::error::Error+Send+Sync>>{
             let deadline=Instant::now()+Duration::from_secs(8);
             let accept=||->Result<_,Box<dyn std::error::Error+Send+Sync>>{
@@ -419,6 +421,7 @@ mod tests {
                 // Both requests must reach the real HTTP listener before either
                 // gets a response; a third may not pass the two-lane limit.
                 let first=accept()?;let second=accept()?;
+                assert_eq!(observed.progress().tasks.iter().filter(|t|t.phase==crate::providers::DocumentTaskPhase::Running).count(),2);
                 assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
                 for (mut socket,body) in [second,first]{
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)?;
@@ -430,6 +433,8 @@ mod tests {
         assert_eq!(result.patches.iter().map(|p|p.value.as_str()).collect::<Vec<_>>(),
             ["Deutsch 01","Deutsch 02","Deutsch 03","Deutsch 04","Deutsch 05","Deutsch 06","Deutsch 07","Deutsch 08"]);
         assert_eq!((result.input_tokens,result.output_tokens),(80,48));
+        assert_eq!(approved.progress().phase,crate::providers::DocumentPhase::Compiled);
+        assert!(approved.progress().tasks.iter().all(|t|t.phase==crate::providers::DocumentTaskPhase::Validated));
         server.join().map_err(|_|"fixture thread")??;
         Ok(())
     }

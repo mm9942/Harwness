@@ -6,7 +6,7 @@ use super::{ProviderStore, ensure_outside_runtime, internal, ROUTE_WRITES,app_mo
 use crate::{secrets::KeystoreSecretResolver,types::MobileError};
 use harw_config::app_models::{AppModelRole,AppModelSelection};
 use harw_frontend_ir::{document::{self,DocumentPlan,Limits,Measure},
-    execution::{DocumentExecution,bounded_parallelism}};
+    execution::{DocumentExecution,TaskPhase,bounded_parallelism}};
 use harw_types::cancel::{CancelReason,CancelToken};
 use std::{collections::VecDeque,sync::{Arc,Mutex},time::{Duration,Instant}};
 use zeroize::Zeroizing;
@@ -22,11 +22,59 @@ pub struct LocalDocumentReview {
     pub source_locale:String,pub target_locale:String,
     pub values_count:u32,pub planned_requests:u32,pub parallelism:u32,pub total_input_bytes:u32,pub reserved_output_tokens:u32,
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq,uniffi::Enum)]
+pub enum DocumentPhase{Prepared,Running,Compiled,Cancelled,Failed}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,uniffi::Enum)]
+pub enum DocumentTaskPhase{Pending,Running,Validated,Retired}
+#[derive(Clone,uniffi::Record)]
+pub struct DocumentTaskProgress{
+    pub index:u32,pub first_literal:u32,pub last_literal:u32,pub phase:DocumentTaskPhase,
+}
+#[derive(Clone,uniffi::Record)]
+pub struct DocumentProgress{
+    pub phase:DocumentPhase,pub tasks:Vec<DocumentTaskProgress>,
+}
+struct ProgressState(Mutex<DocumentProgress>);
+impl ProgressState{
+    fn new(plan:&DocumentPlan)->Self{
+        Self(Mutex::new(DocumentProgress{phase:DocumentPhase::Prepared,tasks:plan.batches().iter().enumerate()
+            .map(|(i,b)|DocumentTaskProgress{index:i as u32,first_literal:b.range.start as u32+1,
+                last_literal:b.range.end as u32,phase:DocumentTaskPhase::Pending}).collect()}))
+    }
+    fn read(&self)->DocumentProgress{self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()}
+    fn active(phase:DocumentPhase)->bool{matches!(phase,DocumentPhase::Prepared|DocumentPhase::Running)}
+    fn sync(&self,graph:&DocumentExecution){
+        let mut p=self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Self::active(p.phase){return;}
+        p.phase=DocumentPhase::Running;
+        for (task,phase)in p.tasks.iter_mut().zip(graph.task_phases()){
+            task.phase=match phase{TaskPhase::Pending=>DocumentTaskPhase::Pending,TaskPhase::Running=>DocumentTaskPhase::Running,
+                TaskPhase::Complete=>DocumentTaskPhase::Validated,TaskPhase::Retired=>DocumentTaskPhase::Retired};
+        }
+    }
+    fn task(&self,index:u32,phase:DocumentTaskPhase){
+        let mut p=self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Self::active(p.phase){return;}
+        p.phase=DocumentPhase::Running;
+        if let Some(task)=p.tasks.get_mut(index as usize){task.phase=phase;}
+    }
+    fn terminal(&self,phase:DocumentPhase){
+        let mut p=self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Self::active(p.phase){return;}
+        p.phase=phase;
+        if phase!=DocumentPhase::Compiled{for task in &mut p.tasks{task.phase=DocumentTaskPhase::Retired;}}
+    }
+}
+/// If a claimed effect exits without a validated candidate, make that visible,
+/// including errors before dispatch. Never turn a completed replay into a new failure.
+struct ProgressGuard<'a>{progress:&'a ProgressState,done:bool}
+impl Drop for ProgressGuard<'_>{fn drop(&mut self){if !self.done{self.progress.terminal(DocumentPhase::Failed);}}}
+
 struct Payload {text:Zeroizing<String>,output:u32,count:usize}
 #[derive(uniffi::Object)]
 pub struct LocalDocumentPermit {
     pin:Pin,secrets:KeystoreSecretResolver,review:LocalDocumentReview,plan:DocumentPlan,
-    payloads:Mutex<Option<Vec<Payload>>>,created:Instant,cancel:CancelToken,
+    payloads:Mutex<Option<Vec<Payload>>>,created:Instant,cancel:CancelToken,progress:ProgressState,
 }
 fn valid_locale(s:&str)->bool {s.len()<=35&&s.split('-').all(|p|!p.is_empty()&&p.len()<=8&&p.bytes().all(|b|b.is_ascii_alphanumeric()))}
 fn valid_literal(s:&str)->bool {!s.trim().is_empty()&&s.len()<=4096&&!s.contains(['<','>'])&&!s.chars().any(|c|c.is_control())}
@@ -78,16 +126,19 @@ impl ProviderStore {
             model.rate_limit.as_ref().and_then(|r|r.max_concurrent).map(|v|v as usize)).map_err(|_|unavailable())?;
         let review=LocalDocumentReview{provider:pin.target.provider.clone(),model:pin.target.id.clone(),endpoint:pin.endpoint.clone(),source_locale,target_locale,
             values_count:frame.literals.len() as u32,planned_requests:payloads.len() as u32,parallelism:parallelism as u32,total_input_bytes:payloads.iter().map(|p|p.text.len() as u32).sum(),reserved_output_tokens:reserved};
-        Ok(Arc::new(LocalDocumentPermit{pin,secrets:self.secrets.clone(),review,plan,payloads:Mutex::new(Some(payloads)),created:Instant::now(),cancel:CancelToken::new()}))
+        let progress=ProgressState::new(&plan);
+        Ok(Arc::new(LocalDocumentPermit{pin,secrets:self.secrets.clone(),review,plan,payloads:Mutex::new(Some(payloads)),created:Instant::now(),cancel:CancelToken::new(),progress}))
     }
 }
 #[uniffi::export]
 impl LocalDocumentPermit {
     pub fn review(&self)->LocalDocumentReview{self.review.clone()}
-    pub fn cancel(&self){self.cancel.cancel(CancelReason::User);if let Ok(mut p)=self.payloads.lock(){p.take();}}
+    pub fn progress(&self)->DocumentProgress{self.progress.read()}
+    pub fn cancel(&self){self.progress.terminal(DocumentPhase::Cancelled);self.cancel.cancel(CancelReason::User);if let Ok(mut p)=self.payloads.lock(){p.take();}}
     pub fn execute_confirmed(&self,fresh:LocalPageFrame)->Result<LocalPageCandidate,MobileError>{
         ensure_outside_runtime()?;
         let payloads=self.payloads.lock().map_err(|_|unavailable())?.take().ok_or_else(unavailable)?;
+        let mut status=ProgressGuard{progress:&self.progress,done:false};
         let fresh=fresh.snapshot();
         if self.plan.snapshot()!=&fresh||self.created.elapsed()>DOCUMENT_TTL||self.cancel.is_cancelled(){return Err(unavailable());}
         let mut graph=DocumentExecution::new(self.plan.clone(),self.review.parallelism as usize).map_err(|_|unavailable())?;
@@ -102,7 +153,9 @@ impl LocalDocumentPermit {
             let execution=async{
                 loop{
                     if self.created.elapsed()>DOCUMENT_TTL||graph_cancel.is_cancelled(){return Err(unavailable());}
-                    for task in graph.issue_ready(){
+                    let ready=graph.issue_ready();
+                    self.progress.sync(&graph);
+                    for task in ready{
                         let payload=payloads.get_mut(task.index()).and_then(Option::take).ok_or_else(unavailable)?;
                         let backend=Arc::clone(&backend);let pin=self.pin.clone();let secrets=self.secrets.clone();
                         let created=self.created;let token=graph_cancel.child();
@@ -119,6 +172,7 @@ impl LocalDocumentPermit {
                     if graph.progress().completed==graph.progress().planned{break;}
                     let next=workers.join_next().await.ok_or_else(unavailable)?.map_err(|_|unavailable())??;
                     graph.accept(&next.0,&fresh,next.1).map_err(|_|unavailable())?;
+                    self.progress.sync(&graph);
                     input_tokens=input_tokens.checked_add(next.2).ok_or_else(unavailable)?;
                     output_tokens=output_tokens.checked_add(next.3).ok_or_else(unavailable)?;
                 }
@@ -134,6 +188,7 @@ impl LocalDocumentPermit {
         })?;
         if self.cancel.is_cancelled()||!self.pin.current(&self.secrets){return Err(unavailable());}
         let patch=graph.finish(&fresh).map_err(|_|unavailable())?;
+        self.progress.terminal(DocumentPhase::Compiled);status.done=true;
         Ok(LocalPageCandidate{patches:patch.literals.into_iter().map(|p|LocalPagePatch{id:p.slot.id,group:p.slot.group,role:p.slot.role.into(),value:p.value}).collect(),input_tokens,output_tokens})
     }
 }
@@ -160,7 +215,7 @@ struct ExternalState{payloads:VecDeque<Payload>,awaiting:Option<Awaiting>,next:u
 #[derive(uniffi::Object)]
 pub struct ExternalDocumentPermit{
     pin:ExternalRolePin,review:ExternalDocumentReview,
-    plan:DocumentPlan,created:Instant,state:Mutex<Option<ExternalState>>,
+    plan:DocumentPlan,created:Instant,state:Mutex<Option<ExternalState>>,progress:ProgressState,
 }
 impl ExternalDocumentPermit{
     fn current(&self,fresh:&LocalPageFrame)->bool{
@@ -184,18 +239,20 @@ impl ProviderStore{
         let review=ExternalDocumentReview{provider,account,model,source_locale,target_locale,
             values_count:frame.literals.len() as u32,planned_requests:payloads.len() as u32,parallelism:1,
             total_input_bytes:payloads.iter().map(|p|p.text.len() as u32).sum(),reserved_output_tokens:reserved};
+        let progress=ProgressState::new(&plan);
         Ok(Arc::new(ExternalDocumentPermit{pin,review,plan,created:Instant::now(),state:Mutex::new(Some(ExternalState{payloads:payloads.into(),
-            awaiting:None,next:0,values:Vec::new()}))}))
+            awaiting:None,next:0,values:Vec::new()})),progress}))
     }
 }
 #[uniffi::export]
 impl ExternalDocumentPermit{
     pub fn review(&self)->ExternalDocumentReview{self.review.clone()}
+    pub fn progress(&self)->DocumentProgress{self.progress.read()}
     /// Recheck immediately before the app-owned provider performs its effect.
     pub fn is_current(&self,fresh:LocalPageFrame)->bool{
         self.current(&fresh)&&self.state.lock().is_ok_and(|s|s.is_some())
     }
-    pub fn cancel(&self){if let Ok(mut state)=self.state.lock(){state.take();}}
+    pub fn cancel(&self){self.progress.terminal(DocumentPhase::Cancelled);if let Ok(mut state)=self.state.lock(){state.take();}}
     /// Called only following an explicit user confirmation and fresh local
     /// document probe. Each batch can be taken once and in plan order.
     pub fn take_confirmed_batch(&self,fresh:LocalPageFrame,index:u32)->Result<ExternalDocumentBatch,MobileError>{
@@ -203,12 +260,14 @@ impl ExternalDocumentPermit{
         if !self.current(&fresh){self.cancel();return Err(unavailable());}
         let mut guard=self.state.lock().map_err(|_|unavailable())?;
         let mut state=guard.take().ok_or_else(unavailable)?;
+        let mut status=ProgressGuard{progress:&self.progress,done:false};
         if state.awaiting.is_some()||index!=state.next{return Err(unavailable());}
         let payload=state.payloads.pop_front().ok_or_else(unavailable)?;
         state.awaiting=Some(Awaiting{index,output:payload.output,count:payload.count});
         let batch=ExternalDocumentBatch{index,input_json:payload.text.to_string(),instruction:INSTRUCTION.into(),
             output_limit:payload.output,count:payload.count as u32};
         *guard=Some(state);
+        self.progress.task(index,DocumentTaskPhase::Running);status.done=true;
         Ok(batch)
     }
     /// Only a complete, validated provider response can advance the compiler.
@@ -218,6 +277,7 @@ impl ExternalDocumentPermit{
         if !self.current(&fresh){self.cancel();return Err(unavailable());}
         let mut guard=self.state.lock().map_err(|_|unavailable())?;
         let mut state=guard.take().ok_or_else(unavailable)?;
+        let mut status=ProgressGuard{progress:&self.progress,done:false};
         let awaiting=state.awaiting.take().ok_or_else(unavailable)?;
         let response=Zeroizing::new(response_json);
         if awaiting.index!=index||index!=state.next||output_tokens==0||output_tokens>u64::from(awaiting.output)||
@@ -227,6 +287,7 @@ impl ExternalDocumentPermit{
         state.values.extend(answer.values);
         state.next=state.next.checked_add(1).ok_or_else(unavailable)?;
         *guard=Some(state);
+        self.progress.task(index,DocumentTaskPhase::Validated);status.done=true;
         Ok(())
     }
     /// One final exact candidate; the renderer still owns authorization and
@@ -235,8 +296,10 @@ impl ExternalDocumentPermit{
         ensure_outside_runtime()?;
         if !self.current(&fresh){self.cancel();return Err(unavailable());}
         let state=self.state.lock().map_err(|_|unavailable())?.take().ok_or_else(unavailable)?;
+        let mut status=ProgressGuard{progress:&self.progress,done:false};
         if state.awaiting.is_some()||!state.payloads.is_empty()||state.next!=self.review.planned_requests{return Err(unavailable());}
         let patch=self.plan.compile(&fresh.snapshot(),state.values).map_err(|_|unavailable())?;
+        self.progress.terminal(DocumentPhase::Compiled);status.done=true;
         Ok(patch.literals.into_iter().map(|p|LocalPagePatch{id:p.slot.id,group:p.slot.group,role:p.slot.role.into(),value:p.value}).collect())
     }
 }

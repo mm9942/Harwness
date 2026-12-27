@@ -32,9 +32,11 @@ impl TaskRef{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Progress{
-    pub planned:usize,pub pending:usize,pub running:usize,pub completed:usize,pub failed:bool,
+    pub planned:usize,pub pending:usize,pub running:usize,pub completed:usize,pub retired:usize,pub failed:bool,
 }
-enum TaskState{Pending,Running,Complete(Vec<String>)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TaskPhase{Pending,Running,Complete,Retired}
+enum TaskState{Pending,Running,Complete(Vec<String>),Retired}
 
 /// A local use-only graph over a single frozen document plan. Each worker
 /// receives only its exact contiguous task and returns ordered text values.
@@ -49,10 +51,18 @@ impl DocumentExecution{
         Ok(Self{plan,owner:Arc::new(()),tasks,width,failed:false})
     }
     pub fn progress(&self)->Progress{
-        let(mut pending,mut running,mut completed)=(0,0,0);
+        let(mut pending,mut running,mut completed,mut retired)=(0,0,0,0);
         for state in &self.tasks{match state{TaskState::Pending=>pending+=1,TaskState::Running=>running+=1,
-            TaskState::Complete(_)=>completed+=1}}
-        Progress{planned:self.tasks.len(),pending,running,completed,failed:self.failed}
+            TaskState::Complete(_)=>completed+=1,TaskState::Retired=>retired+=1}}
+        Progress{planned:self.tasks.len(),pending,running,completed,retired,failed:self.failed}
+    }
+    /// Read-only, coordinate-free task status for orchestration UI; no literal
+    /// strings or renderer identifiers in the progress projection.
+    pub fn task_phases(&self)->Vec<TaskPhase>{
+        self.tasks.iter().map(|state|match state{
+            TaskState::Pending=>TaskPhase::Pending,TaskState::Running=>TaskPhase::Running,
+            TaskState::Complete(_)=>TaskPhase::Complete,TaskState::Retired=>TaskPhase::Retired,
+        }).collect()
     }
     pub fn issue_ready(&mut self)->Vec<TaskRef>{
         if self.failed{return Vec::new();}
@@ -82,7 +92,7 @@ impl DocumentExecution{
     pub fn abort(&mut self){
         self.failed=true;
         // Retire all staged results and prohibit further task admissions.
-        self.tasks.iter_mut().for_each(|state|*state=TaskState::Pending);
+        self.tasks.iter_mut().for_each(|state|*state=TaskState::Retired);
     }
     /// The caller still supplies a fresh renderer snapshot and an independent
     /// apply authority. Only the complete graph may become a compiler patch.
@@ -140,7 +150,7 @@ mod tests{
         let mut other=DocumentExecution::new(p.clone(),2).unwrap();
         let foreign=other.issue_ready().remove(0);let _=graph.issue_ready();
         assert!(graph.accept(&foreign,&snapshot,vec!["x".into();2]).is_err());
-        assert!(graph.issue_ready().is_empty());assert!(graph.finish(&snapshot).is_err());
+        assert!(graph.issue_ready().is_empty());assert_eq!(graph.progress().retired,2);assert!(graph.finish(&snapshot).is_err());
         let mut graph=DocumentExecution::new(p.clone(),2).unwrap();let tasks=graph.issue_ready();
         graph.accept(&tasks[0],&snapshot,vec!["a".into();2]).unwrap();
         assert!(graph.accept(&tasks[0],&snapshot,vec!["a".into();2]).is_err());
