@@ -145,6 +145,13 @@ pub(in crate::session_serve_remote) fn mount(
 
 impl Index {
     fn live(&self, member: &VerifiedUserMembership, permit: &Permit) -> Result<(), HostError> {
+        self.live_session(member, &permit.session, permit.generation, permit.workbench_revision)
+    }
+
+    fn live_session(
+        &self, member: &VerifiedUserMembership, session: &SessionId, generation: u32,
+        revision: harw_types::ContentDigest,
+    ) -> Result<(), HostError> {
         let meta = open_private(&self.remote.join(DIRECTORY))
             .and_then(|file| file.metadata()).map_err(|_| HostError::Revoked)?;
         if self.root != (meta.dev(), meta.ino())
@@ -161,17 +168,17 @@ impl Index {
             .map_err(|_| HostError::Revoked)?;
         let knowledge = harw_knowledge::KnowledgeStore::new(&harw_home::knowledge_dir(&profile));
         let scope = harw_knowledge::workbench::WorkbenchScope::Session(
-            permit.session.as_str().to_owned(),
+            session.as_str().to_owned(),
         );
         let snapshot = harw_knowledge::workbench::read_context_snapshot(&knowledge, &scope)
             .map_err(|_| HostError::Revoked)?;
-        if snapshot.revision() != permit.workbench_revision {
+        if snapshot.revision() != revision {
             return Err(HostError::Revoked);
         }
         let row = harw_session_host::record::RecordStore::new(&self.remote.join("host"))
-            .load(&permit.session)?.ok_or(HostError::Revoked)?;
-        if row.session_id != permit.session || row.state.is_terminal()
-            || row.host_epoch != self.epoch || row.generation != permit.generation
+            .load(session)?.ok_or(HostError::Revoked)?;
+        if &row.session_id != session || row.state.is_terminal()
+            || row.host_epoch != self.epoch || row.generation != generation
             || !Sessions::review_owner(&row, member)
         {
             return Err(HostError::Revoked);
@@ -310,6 +317,8 @@ impl GrantIndex for Index {
         reply.ok_or(HostError::Revoked)?
     }
 }
+
+mod chat;
 
 /// Held only by the local Workbench approval executor, never by a client.
 pub(in crate::session_serve_remote) struct Issuer(Index, SessionHost);
