@@ -122,25 +122,13 @@ impl ApprovedJob {
         &self,
         store: &FsJobRecordStore,
         claim: &JobClaim,
-    ) -> Result<(), HostError> {
+    ) -> Result<Timestamp, HostError> {
         let row = self.load(store)?;
-        let lease = row.lease.as_ref().ok_or(HostError::Revoked)?;
-        if row.job.state != JobState::Running
-            || row.job.id != claim.job.id
-            || row.job.attempts != claim.job.attempts
-            || row.scope != claim.scope
-            || row.completion.is_some()
-            || row.cancellation.is_some()
-            || row.lease_epoch == 0
-            || row.lease_epoch != claim.token.epoch
-            || lease.holder != claim.lease.holder
-            || !lease.matches_token(&claim.token)
-            || !claim.lease.matches_token(&claim.token)
-            || lease.is_expired(Timestamp::now())
-        {
-            return Err(HostError::Revoked);
-        }
-        Ok(())
+        let now = Timestamp::now();
+        let until = harw_app_adapter_worker::delivery::live_until(&row, claim, self.binding, now)
+            .map_err(|_| HostError::Revoked)?;
+        self.check(now)?;
+        Ok(until.min(self.expires))
     }
 
     /// Compare the exact revision again under the same lock as the worker.

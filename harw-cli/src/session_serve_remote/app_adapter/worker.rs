@@ -19,7 +19,7 @@ impl ManagedClaim {
     }
 
     pub(super) fn begin(&mut self, binding: [u8; 32]) -> Result<&JobClaim, ExecutionError> {
-        if self.started || binding != self.binding || self.claim.lease.is_expired(Timestamp::now()) {
+        if self.started || binding != self.binding || !self.claim.lease.matches_token(&self.claim.token) {
             return Err(ExecutionError::Revoked);
         }
         self.started = true;
@@ -29,7 +29,10 @@ impl ManagedClaim {
     pub(super) fn matches(&self, binding: [u8; 32], claim: &JobClaim) -> bool {
         self.started && self.binding == binding && self.claim.token == claim.token
             && self.claim.scope == claim.scope && self.claim.job.id == claim.job.id
-            && self.claim.lease == claim.lease
+            && self.claim.job.attempts == claim.job.attempts
+            && self.claim.lease.holder == claim.lease.holder
+            && self.claim.lease.acquired_at == claim.lease.acquired_at
+            && claim.lease.matches_token(&self.claim.token)
     }
 }
 
@@ -107,7 +110,9 @@ fn fail_unstarted(
             if row.job.id != claim.job.id || row.scope != claim.scope
                 || row.job.kind != JobKind::Custom(KIND.into())
                 || row.job.state != JobState::Running || row.lease_epoch != claim.token.epoch
-                || row.lease.as_ref() != Some(&claim.lease)
+                || row.lease.as_ref().is_none_or(|lease| {
+                    lease.holder != claim.lease.holder || !lease.matches_token(&claim.token)
+                })
                 || !claim.lease.matches_token(&claim.token)
                 || row.input != serde_json::json!({ "adapter_binding_v1": binding })
                 || row.completion.is_some() || row.cancellation.is_some()
@@ -115,7 +120,7 @@ fn fail_unstarted(
                 return Err(Refused);
             }
             let now = Timestamp::now();
-            if claim.lease.is_expired(now) {
+            if row.lease.as_ref().is_some_and(|lease| lease.is_expired(now)) {
                 let _ = mechanics::expire_if_due(row, now, harw_job_store::LEASE_EXPIRED_EXHAUSTED_REASON)?;
                 if row.job.state != JobState::Failed {
                     return Err(Refused);

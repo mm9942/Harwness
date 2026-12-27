@@ -14,20 +14,21 @@ struct Pinned<'a, 's, A, F> {
     live: F,
 }
 
-impl<A: Authority, F: FnMut() -> Result<(), Error>> Pinned<'_, '_, A, F> {
+impl<A: Authority, F: FnMut() -> Result<Timestamp, Error>> Pinned<'_, '_, A, F> {
     fn check(&mut self, admission: &Admission) -> Result<(), Error> {
         if admission != self.stage.admission || self.claim.token.epoch != self.stage.claim_epoch
             || !self.claim.lease.matches_token(&self.claim.token)
-            || self.claim.lease.is_expired(Timestamp::now())
         {
             return Err(Error::Revoked);
         }
         self.stage.check_translation(self.owner.now()).map_err(|_| Error::Denied)?;
-        (self.live)()
+        let until = (self.live)()?;
+        if Timestamp::now() >= until { return Err(Error::Revoked); }
+        Ok(())
     }
 }
 
-impl<A: Authority, F: FnMut() -> Result<(), Error>> Authority for Pinned<'_, '_, A, F> {
+impl<A: Authority, F: FnMut() -> Result<Timestamp, Error>> Authority for Pinned<'_, '_, A, F> {
     type Caller = A::Caller;
     type Grant = A::Grant;
 
@@ -65,11 +66,11 @@ impl<A: Authority, F: FnMut() -> Result<(), Error>> Authority for Pinned<'_, '_,
 
 impl Stage<'_> {
     /// The caller rechecks the exact approval binding, current membership and
-    /// stored claim in live(). Never hold those locks over model invocation.
+    /// stored claim in live(), returning the current bounded expiry. Never hold those locks over model invocation.
     /// AckUnknown requires owner journal reconciliation, never another call.
     pub fn execute_claim<A: Authority>(
         &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
-        live: impl FnMut() -> Result<(), Error>,
+        live: impl FnMut() -> Result<Timestamp, Error>,
     ) -> Result<Outcome, Error> {
         let pinned = Pinned { owner, stage: self, claim, live };
         Bridge::attach(pinned, caller)?.translate(caller, grant)
