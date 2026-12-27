@@ -233,7 +233,7 @@ Mehrere Dateien lassen sich nicht in einem Schritt speichern. Bei einem Teilfehl
 - **Ebene:** Geändert wird nur das aktive Profil. Steht ein Anbieter nur in Home, gehen Bearbeiten, Ausblenden und Reihenfolge, weil sie in `model-prefs.toml` liegen. Änderungen an seiner Zulassungsliste werden wie heute abgelehnt (`harw-ops/src/models.rs:1700`). `open_locked` legt bei fehlender Datei ein leeres Dokument an, deshalb prüft `plan` das vorher.
 - **Hinzufügen:** legt bei Bedarf die Modelldatei an. Hat der Anbieter eine nicht leere Zulassungsliste, kommt das Modell ans **Ende**, sonst lehnen Worker es ab. Eine leere Liste bleibt leer.
 - **Entfernen:** behält die Reihenfolge der Liste. Fällt der erste Eintrag weg, nennt die Vorschau das neue Vorgabemodell des Anbieters. Der letzte Eintrag lässt sich nicht entfernen (Schutzregel 5).
-- **Entfernen und Scan:** Meldet der Anbieter ein entferntes Modell weiter, taucht es beim nächsten Scan als "neu" wieder auf. Wer es nicht sehen will, blendet es aus. Die Vorschau sagt das.
+- **Entfernen und Scan:** Meldet der Anbieter ein entferntes Modell weiter, nimmt ein Scan es nicht wieder auf, sondern nennt es nur. Dafür bleibt in `model-prefs.toml` ein Eintrag ohne eigene Werte stehen. Ausdrückliches Hinzufügen holt das Modell zurück. Die Vorschau sagt das.
 - **Scan mit null Modellen:** ändert keine Datei. Katalogmodelle werden nur als Vorschlag genannt.
 - **Standardmodell:** `harw model default` nimmt `<anbieter>/<modell>` und setzt beide Schlüssel zusammen. Eine ID allein gilt nur, wenn sie eindeutig ist, sonst kommt ein Fehler mit den möglichen Paaren.
 - **Testen:** eine sehr kurze echte Anfrage mit Zeitgrenze, nur auf ausdrücklichen Befehl, sie kann Geld kosten. Ohne Angabe gilt das Testmodell des Anbieters. Ist keines gesetzt, wird nicht geraten, sondern danach gefragt.
@@ -276,7 +276,7 @@ Vorschau: claude-api/claude-opus-4-6 entfernen
   providers/claude-api.toml   Eintrag aus "models" entfernen
   models/claude-opus-4-6.toml Datei löschen
   model-prefs.toml            eigene Werte löschen (Name, Alias)
-Hinweis: Meldet der Anbieter das Modell weiter, erscheint es beim nächsten Scan als neu.
+Hinweis: Ein Scan nimmt das Modell nicht wieder auf, ausdrückliches Hinzufügen schon.
 Entfernen? [j/N]
 ```
 
@@ -389,7 +389,7 @@ Die Modelle und Werte in den Skizzen sind Beispiele. Öffnen mit `/models manage
 1. **Löschen nur mit Anbieter und ID.** Beide müssen in der Datei stehen. Fremde Dateien und Symlinks werden nie gelöscht.
 2. **Benutzte Modelle werden nicht gelöscht**, auch nicht mit `--yes`. Geprüft werden: alle Rollen, `[uia_worker_models]`, `[internal_models]`, Sitzungstitel, `[dod.triage]`, das feste Schnellmodell, Agenten samt Ersatzmodellen, Routen persönlicher UIAs, Zulassungslisten anderer Anbieter, Zusammenstellungen, Testmodell und die eigene laufende Sitzung. Aliase werden vorher aufgelöst.
 3. **Grenze:** Andere laufende Prozesse und andere Profile sieht diese Prüfung nicht sicher. Die Vorschau sagt das. Modelldateien der Home-Ebene werden nicht gelöscht, weil alle Profile sie nutzen. Die App legt ihre lokalen Modelle genau dort ab (`mobile/rust/src/providers.rs:1882`) und verwaltet sie weiter selbst.
-4. **Ausblenden ändert nur `model-prefs.toml`.** Nie die Zulassungsliste, nie eine Modelldatei.
+4. **Ausblenden ändert nur `model-prefs.toml`.** Nie die Zulassungsliste, nie eine Modelldatei. Ein benutztes Modell bleibt mit Vermerk sichtbar, bis es niemand mehr benutzt.
 5. **Eine Zulassungsliste wird nie leer.** Leer hieße "alles erlaubt". Der letzte Eintrag wird nicht entfernt, auch nicht durch `--prune`. Die Meldung rät, erst ein anderes Modell hinzuzufügen oder den Anbieter auszuschalten.
 6. **`--prune` nutzt dieselbe Prüfung.** Der Abgleich läuft immer gegen die vollständige Antwort. `--free-only` filtert nur, was neu dazukommt. Bei null gemeldeten Modellen wird nichts entfernt und nichts hinzugefügt.
 7. **Ganze Anbieter:** Ein benutzter Anbieter lässt sich nicht entfernen. Ausschalten ist umkehrbar und bleibt möglich, aber erst nach einer Vorschau der betroffenen Rollen, ohne Terminal nur mit `--yes`. Fällt der Start trotzdem auf ein anderes Modell zurück, steht das sichtbar in der Sitzung und nicht nur im Log.
