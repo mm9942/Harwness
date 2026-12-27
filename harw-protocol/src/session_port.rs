@@ -192,6 +192,14 @@ pub trait SessionPort: Send + Sync {
     ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL)
     }
+    /// An attributed call cannot fall back to a bare job operation.
+    fn app_adapter_companion(
+        &self,
+        _call: crate::app_adapter::companion::Call,
+    ) -> PortFuture<'_, crate::app_adapter::companion::Response> {
+        unsupported(crate::app_adapter::METHOD)
+    }
+
     /// Requires an independently mounted, paired application service.
     fn app_adapter_job(
         &self,
