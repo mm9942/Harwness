@@ -31,6 +31,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -52,6 +53,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import uniffi.harw_mobile_ffi.MobileTerminalProfile
+import uniffi.harw_mobile_ffi.ServerProfile
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [35], qualifiers = "en-w412dp-h892dp-mdpi")
@@ -105,6 +107,46 @@ class RemoteTerminalTabLayoutTest {
         assertEquals(before.right, after.right, 1f)
         assertTrue(after.right < ui.onRoot().fetchSemanticsNode().boundsInRoot.right)
         capture("remote-terminal-connecting")
+    }
+
+    @Test
+    @Config(qualifiers = "de-w320dp-h720dp-mdpi")
+    fun newTabKeepsConnectingOnTheChosenHostThenOnTheChosenProfile() {
+        val pins = listOf("first", "second").map { node ->
+            ServerProfile(
+                version = 1U, label = "Harw Tor", endpoint = "", serverNodeId = node,
+                serverPublicKeyHex = "01", onion = "$node.onion:443",
+            )
+        }
+        val launch = RemoteTerminalVisit.Launch(null)
+        val connecting = label(R.string.terminal_tab_connecting)
+        ui.setContent {
+            HarwTheme(dark = true) {
+                Column(Modifier.fillMaxWidth().padding(pageInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TerminalLaunchChoices(
+                        launch, pins, choosingHost = launch.pin == null,
+                        onHost = { launch.selectHost(it, fromPicker = true) },
+                        onProfile = launch::selectProfile,
+                    )
+                }
+            }
+        }
+        ui.onNodeWithText("Harw Tor · second").performClick()
+        ui.onNodeWithText("$connecting · Harw Tor · second").assertIsDisplayed().assertHasNoClickAction()
+        ui.onNodeWithText("Harw Tor · first").assertIsNotEnabled()
+        ui.runOnIdle {
+            assertTrue(launch.pin === pins.last() && launch.detail)
+            launch.profiles = listOf(MobileTerminalProfile("shell", "operator"), MobileTerminalProfile("owner-root", "root"))
+        }
+        ui.onNodeWithText("shell · operator").performClick()
+        ui.onNodeWithText("$connecting · shell · operator").assertIsDisplayed().assertHasNoClickAction()
+        ui.onNodeWithText("owner-root · root").assertIsNotEnabled()
+        ui.runOnIdle {
+            launch.selectProfile(launch.profiles.last())
+            assertTrue(launch.profile === launch.profiles.first())
+            assertTrue(launch.claimStart())
+            assertTrue(!launch.claimStart())
+        }
     }
 
     @Test

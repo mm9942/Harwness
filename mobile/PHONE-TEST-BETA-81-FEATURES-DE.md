@@ -310,16 +310,21 @@ Nimm dafür einen Testordner, in dem du ändern darfst.
 
 ## 13 Terminal, mehr
 
-1. Öffne vier Tabs und dann einen fünften.
+1. Öffne über **+** eine neue Sitzung. Sind mehrere Hosts oder Profile
+   verfügbar, tippe auf den zweiten Eintrag. Bei langsamer Verbindung steht
+   **Verbinde…** mit dem Namen direkt in dieser Zeile. Tippe erneut darauf und
+   prüfe, dass nur ein Tab entsteht. Probiere das auch über **Quellen** mit
+   einem Terminalprofil nach der Bestätigung.
+2. Öffne insgesamt vier Tabs und dann einen fünften.
    Danach siehst du: „Vier Terminal-Tabs sind offen.“ Die vier bleiben, wie
    sie sind.
-2. Schalte kurz den Flugmodus ein und wieder aus. Tippe dann auf **Terminal
+3. Schalte kurz den Flugmodus ein und wieder aus. Tippe dann auf **Terminal
    erneut verbinden**.
    Danach siehst du: denselben Stand wie vorher. Getipptes geht nicht doppelt
    hinaus.
-3. Halte einen inaktiven Tab gedrückt. Das Menü nennt genau diesen Tab.
+4. Halte einen inaktiven Tab gedrückt. Das Menü nennt genau diesen Tab.
    Schließe das Menü wieder. Der vorher aktive Tab ist weiterhin ausgewählt.
-4. Halte zum Schluss jeden Testtab gedrückt. Wähle **Terminal beenden** und
+5. Halte zum Schluss jeden Testtab gedrückt. Wähle **Terminal beenden** und
    bestätige mit **Dieses Terminal beenden**. Prüfe, dass die Tabs verschwinden.
 
 Steht dort „Das Ende ist nicht bestätigt. Die Sitzung läuft möglicherweise

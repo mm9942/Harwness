@@ -308,25 +308,12 @@ private fun TerminalLaunchDialog(visit: RemoteTerminalVisit, current: () -> Bool
                 launch.directory?.let {
                     Text(stringResource(R.string.terminal_tab_folder, visibleOperatorCommandArgument(it)))
                 }
-                when {
-                    failure != null -> Text(stringResource(failure), color = MaterialTheme.colorScheme.error)
-                    visit.choosesLaunchHost -> {
-                        Text(stringResource(R.string.terminal_tab_choose_host), style = MaterialTheme.typography.titleSmall)
-                        for (pin in visit.pins) {
-                            OutlinedButton(onClick = { if (current()) visit.chooseHost(launch, pin) }) { Text(terminalPinLabel(pin)) }
-                        }
-                    }
-                    launch.choosesProfile -> {
-                        Text(stringResource(R.string.shell_profiles), style = MaterialTheme.typography.titleSmall)
-                        for (profile in launch.profiles) {
-                            TerminalProfileButton(profile, enabled = true, connecting = false) {
-                                if (current()) visit.chooseProfile(launch, profile)
-                            }
-                        }
-                    }
-                    else -> launch.connectionLabel()?.let { TerminalConnectingProfile(it) }
-                        ?: TerminalProgress(stringResource(R.string.terminal_tab_opening))
-                }
+                if (failure != null) Text(stringResource(failure), color = MaterialTheme.colorScheme.error)
+                else TerminalLaunchChoices(
+                    launch, visit.pins, visit.choosesLaunchHost,
+                    onHost = { if (current()) visit.chooseHost(launch, it, fromPicker = true) },
+                    onProfile = { if (current()) visit.chooseProfile(launch, it) },
+                )
             }
         },
         confirmButton = {
@@ -335,6 +322,39 @@ private fun TerminalLaunchDialog(visit: RemoteTerminalVisit, current: () -> Bool
             }
         },
     )
+}
+
+@Composable
+internal fun TerminalLaunchChoices(
+    launch: RemoteTerminalVisit.Launch,
+    pins: List<ServerProfile>,
+    choosingHost: Boolean,
+    onHost: (ServerProfile) -> Unit,
+    onProfile: (MobileTerminalProfile) -> Unit,
+) {
+    // Keep progress on the exact row that was tapped. A stale/replaced pin
+    // can never inherit a launch, even when it has the same display label.
+    when {
+        launch.profiles.size > 1 -> {
+            Text(stringResource(R.string.shell_profiles), style = MaterialTheme.typography.titleSmall)
+            for (profile in launch.profiles) {
+                TerminalProfileButton(profile, enabled = launch.choosesProfile, connecting = launch.profile === profile) {
+                    onProfile(profile)
+                }
+            }
+        }
+        choosingHost || (launch.sourceId == null && launch.wanted == null &&
+            pins.size > 1 && pins.any { it === launch.pin }) -> {
+            Text(stringResource(R.string.terminal_tab_choose_host), style = MaterialTheme.typography.titleSmall)
+            for (pin in pins) {
+                TerminalTargetButton(terminalPinLabel(pin), Icons.Outlined.Dns, choosingHost, launch.pin === pin) {
+                    onHost(pin)
+                }
+            }
+        }
+        else -> launch.connectionLabel()?.let { TerminalConnectingProfile(it) }
+            ?: TerminalProgress(stringResource(R.string.terminal_tab_opening))
+    }
 }
 
 @Composable
@@ -446,9 +466,10 @@ private fun TerminalSources(visit: RemoteTerminalVisit, current: () -> Boolean, 
         Text(stringResource(R.string.shell_source), style = MaterialTheme.typography.titleMedium)
         for (pin in visit.pins) {
             val label = terminalPinLabel(pin)
-            if (visit.selectedPin === pin && visit.connectingSource) TerminalConnectingProfile(label)
-            else if (visit.selectedPin === pin) Text(label, style = MaterialTheme.typography.titleSmall)
-            else OutlinedButton(onClick = { if (current()) visit.selectSource(pin) }, enabled = !visit.busy) { Text(label) }
+            if (visit.selectedPin === pin && !visit.connectingSource) Text(label, style = MaterialTheme.typography.titleSmall)
+            else TerminalTargetButton(label, Icons.Outlined.Dns, enabled = !visit.busy, connecting = visit.selectedPin === pin) {
+                if (current()) visit.selectSource(pin)
+            }
         }
         if (visit.selectedPin != null) {
             if (!visit.connectingSource) TextButton(
@@ -512,6 +533,13 @@ internal fun TerminalProfileButton(
     profile: MobileTerminalProfile, enabled: Boolean, connecting: Boolean, onClick: () -> Unit,
 ) {
     val target = "${profile.id} · ${visibleOperatorCommandArgument(profile.account)}"
+    TerminalTargetButton(target, Icons.Outlined.Terminal, enabled, connecting, onClick)
+}
+
+@Composable
+private fun TerminalTargetButton(
+    target: String, icon: ImageVector, enabled: Boolean, connecting: Boolean, onClick: () -> Unit,
+) {
     val width = Modifier.fillMaxWidth()
     if (connecting) {
         TerminalConnectingProfile(target, width)
@@ -526,7 +554,7 @@ internal fun TerminalProfileButton(
             Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
             Text(target, style = MaterialTheme.typography.labelLarge)
         }
     }

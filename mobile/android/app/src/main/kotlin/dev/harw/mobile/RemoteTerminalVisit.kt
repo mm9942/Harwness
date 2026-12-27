@@ -281,7 +281,7 @@ internal class RemoteTerminalVisit(
         internal val wanted: MobileTerminalProfile? = null,
     ) {
         var pin by mutableStateOf<ServerProfile?>(null)
-            internal set
+            private set
         var profiles by mutableStateOf<List<MobileTerminalProfile>>(emptyList())
             internal set
         var profile by mutableStateOf<MobileTerminalProfile?>(null)
@@ -290,13 +290,26 @@ internal class RemoteTerminalVisit(
             internal set
         var failure by mutableStateOf<Int?>(null)
             internal set
-        /** The user asked to see the progress. */
+        /** The user opened progress or is still in the picker that started this session. */
         var detail by mutableStateOf(false)
             internal set
         val choosesProfile: Boolean get() = profile == null && failure == null && profiles.size > 1
         internal var source: Source? = null
         internal var listing: MobileTerminalDirectory? = null
         internal var job: Job? = null
+
+        fun selectHost(chosen: ServerProfile, fromPicker: Boolean): Boolean {
+            if (pin != null || failure != null) return false
+            if (fromPicker) detail = true
+            pin = chosen
+            return true
+        }
+
+        fun selectProfile(chosen: MobileTerminalProfile) {
+            if (!choosesProfile || profiles.none { it === chosen }) return
+            detail = true
+            profile = chosen
+        }
 
         /** True exactly once. */
         internal fun claimStart(): Boolean {
@@ -1533,13 +1546,13 @@ internal class RemoteTerminalVisit(
         if (pin == null) failLaunch(pending, R.string.terminal_tab_host_missing) else chooseHost(pending, pin)
     }
 
-    fun chooseHost(expected: Launch, pin: ServerProfile) {
+    fun chooseHost(expected: Launch, pin: ServerProfile, fromPicker: Boolean = false) {
         if (launch !== expected || expected.pin != null || expected.failure != null || !visible()) return
         if (pins.none { it === pin } || !access.current(pin)) {
             failLaunch(expected, R.string.shell_source_changed)
             return
         }
-        expected.pin = pin
+        if (!expected.selectHost(pin, fromPicker)) return
         expected.job = scope.launch {
             try {
                 val source = sourceFor(pin) ?: throw MobileTerminalException.SourceChanged()
@@ -1572,8 +1585,7 @@ internal class RemoteTerminalVisit(
     }
 
     fun chooseProfile(expected: Launch, profile: MobileTerminalProfile) {
-        if (launch !== expected || !expected.choosesProfile || expected.profiles.none { it === profile }) return
-        expected.profile = profile
+        if (launch === expected) expected.selectProfile(profile)
     }
 
     /** Starts a resolved launch. An uncertain start is reported and never repeated. */

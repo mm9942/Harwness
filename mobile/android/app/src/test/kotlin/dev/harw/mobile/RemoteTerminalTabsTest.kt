@@ -13,6 +13,7 @@ import uniffi.harw_mobile_ffi.MobileTerminalException
 import uniffi.harw_mobile_ffi.MobileTerminalPhase
 import uniffi.harw_mobile_ffi.MobileTerminalProfile
 import uniffi.harw_mobile_ffi.MobileTerminalStatus
+import uniffi.harw_mobile_ffi.ServerProfile
 
 class RemoteTerminalTabsTest {
     private class Item(val name: String) {
@@ -121,6 +122,26 @@ class RemoteTerminalTabsTest {
         failed.profile = MobileTerminalProfile("shell", "operator")
         failed.failure = R.string.shell_outcome_unknown
         assertFalse(failed.claimStart())
+    }
+
+    @Test
+    fun anAutomaticLaunchStaysCompactUntilAProfileIsActuallyChosen() {
+        val pin = ServerProfile(
+            version = 1U, label = "host", endpoint = "", serverNodeId = "node",
+            serverPublicKeyHex = "01", onion = "node.onion:443",
+        )
+        val launch = RemoteTerminalVisit.Launch(null)
+        assertTrue(launch.selectHost(pin, fromPicker = false))
+        assertFalse(launch.selectHost(pin, fromPicker = true))
+        assertSame(pin, launch.pin)
+        assertFalse(launch.detail)
+        launch.profiles = listOf(MobileTerminalProfile("shell", "operator"), MobileTerminalProfile("owner-root", "root"))
+        launch.selectProfile(MobileTerminalProfile("shell", "operator"))
+        assertNull(launch.profile)
+        assertFalse(launch.detail)
+        launch.selectProfile(launch.profiles.last())
+        assertTrue(launch.detail)
+        assertSame(launch.profiles.last(), launch.profile)
     }
 
     @Test
