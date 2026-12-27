@@ -1895,6 +1895,10 @@ pub struct ProviderPlan {
 #[derive(Clone)]
 struct UsesGuard {
     check: UsesCheck,
+    /// Geprüfter Anbieter; der öffentliche Name im Plan muss dazu passen.
+    provider: String,
+    /// Geprüftes Home samt Profil; nur dort darf angewendet werden.
+    home: Arc<harw_home::ResolvedHomeContext>,
     /// Vollständige Zeilen, auch die im Text gekürzten.
     lines: Vec<String>,
 }
@@ -1912,10 +1916,7 @@ impl std::fmt::Debug for UsesGuard {
 /// Baut die Nachprüfung. Sie hält nur die Dienste, die die Aufzählung braucht,
 /// nicht den ganzen Kontext: sonst hielte ein geparkter Plan seine eigene
 /// Step-up-Ablage fest. Scheitert die Aufzählung, gilt sie als nicht lesbar.
-fn uses_check(ctx: &OpContext, name: &str) -> Option<UsesCheck> {
-    let home = ctx
-        .service::<Arc<harw_home::ResolvedHomeContext>>()?
-        .clone();
+fn uses_check(ctx: &OpContext, home: Arc<harw_home::ResolvedHomeContext>, name: &str) -> UsesCheck {
     let source = ctx.service::<SharedModelUseSource>().cloned();
     let controller = ctx.service::<SharedSessionController>().cloned();
     let principal = ctx.service::<harw_types::Principal>().cloned();
@@ -1923,7 +1924,7 @@ fn uses_check(ctx: &OpContext, name: &str) -> Option<UsesCheck> {
     let turn_id = ctx.turn_id().clone();
     let sandbox = ctx.sandbox().clone();
     let name = name.to_owned();
-    Some(Arc::new(move || {
+    Arc::new(move || {
         let mut services = harw_operations::context::ServiceMap::new();
         services.insert(Arc::clone(&home));
         if let Some(source) = &source {
@@ -1946,7 +1947,7 @@ fn uses_check(ctx: &OpContext, name: &str) -> Option<UsesCheck> {
             implied: Vec::new(),
             unreadable: vec!["uses".to_owned()],
         })
-    }))
+    })
 }
 
 /// Eine Zeile je Verwendung und nicht lesbarer Quelle, sortiert, damit der
@@ -2775,10 +2776,17 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
         .unwrap_or_else(|| "-".to_owned());
     let guard = match change {
         ProviderChange::Remove { .. } | ProviderChange::Disable { .. } => {
-            let check = env
-                .ctx
-                .and_then(|ctx| uses_check(ctx, name))
-                .ok_or_else(|| unchecked_uses_error(name))?;
+            let ctx = env.ctx.ok_or_else(|| unchecked_uses_error(name))?;
+            let home = ctx
+                .service::<Arc<harw_home::ResolvedHomeContext>>()
+                .ok_or_else(|| unchecked_uses_error(name))?
+                .clone();
+            // Die Nachpruefung liest das gebundene Home; es muss dasselbe
+            // Profil sein, dessen Datei geaendert wird.
+            if home.profile_dir != env.profile_dir {
+                return Err(guard_mismatch_error());
+            }
+            let check = uses_check(ctx, Arc::clone(&home), name);
             let uses = check();
             if matches!(change, ProviderChange::Remove { .. }) && uses.blocks() {
                 return Err(provider_in_use_error(name, &uses));
@@ -2786,6 +2794,8 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
             Some(UsesGuard {
                 lines: use_lines(&uses),
                 check,
+                provider: name.clone(),
+                home,
             })
         }
         _ => None,
@@ -2812,6 +2822,56 @@ fn unchecked_uses_error(name: &str) -> OpError {
     OpError::NotAvailable(format!(
         "Die Verwendungen von Provider {name} koennen hier nicht geprueft werden; nichts geaendert"
     ))
+}
+
+fn guard_mismatch_error() -> OpError {
+    OpError::InvalidArguments(
+        "Die Vorschau gilt fuer einen anderen Provider oder ein anderes Profil; \
+         nichts geaendert, neu anfragen"
+            .to_owned(),
+    )
+}
+
+/// Die Nachpruefung des Plans, aber nur fuer genau den Provider und das
+/// Profil, die sie geprueft hat.
+fn bound_guard<'p>(
+    profile_dir: &std::path::Path,
+    plan: &'p ProviderPlan,
+) -> Result<&'p UsesGuard, OpError> {
+    let guard = plan
+        .guard
+        .as_ref()
+        .ok_or_else(|| unchecked_uses_error(&plan.name))?;
+    if guard.provider != plan.name || guard.home.profile_dir != profile_dir {
+        return Err(guard_mismatch_error());
+    }
+    Ok(guard)
+}
+
+/// Sperrt die Dateien mit Rollenwahlen, solange die Writer leben: zuerst die
+/// `config.toml` des Profils (dieselbe erste Sperre wie `model_admin`), dann
+/// die des Homes. Die Sperre wartet nie, sondern meldet "belegt". Die Writer
+/// werden nie gespeichert.
+fn lock_role_files(
+    home: &harw_home::ResolvedHomeContext,
+) -> Result<[harw_config::ConfigWriter; 2], OpError> {
+    // Fehlertexte ohne Pfad und TOML-Auszug: sie koennen ans Telefon gehen.
+    let lock = |dir: &std::path::Path| {
+        harw_config::ConfigWriter::open_locked(&dir.join("config.toml")).map_err(|error| {
+            let busy = matches!(&error, harw_config::ConfigError::Invalid(message)
+                if message == "configuration busy: another writer holds the lock; retry");
+            OpError::Execution(if busy {
+                "Die Konfiguration wird gerade geaendert; nichts geaendert, bitte erneut versuchen"
+                    .to_owned()
+            } else {
+                "Die Konfiguration ist nicht lesbar oder nicht sperrbar; nichts geaendert"
+                    .to_owned()
+            })
+        })
+    };
+    let profile = lock(&home.profile_dir)?;
+    let base = lock(&home.home)?;
+    Ok([profile, base])
 }
 
 /// Nennt jede Verwendung und jede nicht lesbare Quelle. Uebergehen laesst sich
@@ -3041,11 +3101,14 @@ fn apply_add(
 /// ueberschrieben). `remove`/`enable`/`disable`: Datei muss existieren. Danach `live.update`.
 ///
 /// `remove`/`disable` rechnen die Verwendungen vorher neu: `remove` lehnt bei
-/// jeder ab, `disable`, sobald sie nicht mehr zur Vorschau passen.
+/// jeder ab, `disable`, sobald sie nicht mehr zur Vorschau passen. Nachpruefung
+/// und Aenderung laufen unter den Sperren der `config.toml` von Profil und
+/// Home. Beide gelten nur fuer den Provider und das Profil der Vorschau.
 ///
 /// # Errors
 /// [`OpError::InvalidArguments`] (Datei existiert/fehlt, Provider benutzt,
-/// Vorschau veraltet), [`OpError::Execution`] (I/O,
+/// Vorschau veraltet oder fuer anderen Provider/anderes Profil),
+/// [`OpError::Execution`] (Konfiguration belegt oder nicht sperrbar, I/O,
 /// Siegeln); bei Schreibfehler nach dem Siegeln wird der Schluessel zurueckgerollt.
 pub fn apply_plan(
     profile_dir: &std::path::Path,
@@ -3059,10 +3122,10 @@ pub fn apply_plan(
             apply_add(profile_dir, plan, secrets, live)
         }
         ProviderChange::Remove { .. } => {
-            let guard = plan
-                .guard
-                .as_ref()
-                .ok_or_else(|| unchecked_uses_error(&plan.name))?;
+            // Bindung vor dem Sperren: ein fremdes Profil wird nicht angefasst.
+            let guard = bound_guard(profile_dir, plan)?;
+            // Bis nach Loeschen und `live.update` halten.
+            let _locks = lock_role_files(&guard.home)?;
             let uses = (guard.check)();
             if uses.blocks() {
                 return Err(provider_in_use_error(&plan.name, &uses));
@@ -3089,11 +3152,12 @@ pub fn apply_plan(
         }
         ProviderChange::Enable { .. } | ProviderChange::Disable { .. } => {
             let enabled = matches!(plan.change, ProviderChange::Enable { .. });
-            if !enabled {
-                let guard = plan
-                    .guard
-                    .as_ref()
-                    .ok_or_else(|| unchecked_uses_error(&plan.name))?;
+            // Die Sperren gelten bis nach `live.update`.
+            let _locks = if enabled {
+                None
+            } else {
+                let guard = bound_guard(profile_dir, plan)?;
+                let locks = lock_role_files(&guard.home)?;
                 let lines = use_lines(&(guard.check)());
                 if lines != guard.lines {
                     return Err(OpError::InvalidArguments(format!(
@@ -3102,7 +3166,8 @@ pub fn apply_plan(
                         plan.name
                     )));
                 }
-            }
+                Some(locks)
+            };
             set_enabled_in_file(&provider_file(profile_dir, &plan.name), enabled)?;
             if let Some(live) = live {
                 let name = plan.name.clone();
@@ -5412,10 +5477,19 @@ mod manage_tests {
     struct FakeUses {
         uses: Mutex<Vec<harw_config::ExternalUse>>,
         broken: bool,
+        /// Dateien, deren Sperre waehrend `uses` probiert wird.
+        probe: Mutex<Vec<std::path::PathBuf>>,
+        /// Wie oft eine davon belegt war.
+        busy: AtomicUsize,
     }
 
     impl ModelUseSource for FakeUses {
         fn uses(&self) -> Result<Vec<harw_config::ExternalUse>, String> {
+            for path in self.probe.lock().map_err(|error| error.to_string())?.iter() {
+                if harw_config::ConfigWriter::open(path).is_err() {
+                    self.busy.fetch_add(1, Ordering::SeqCst);
+                }
+            }
             if self.broken {
                 return Err("nicht lesbar".to_owned());
             }
@@ -5598,6 +5672,122 @@ mod manage_tests {
             assert!(matches!(result, Err(OpError::NotAvailable(_))), "{sub}");
         }
         assert!(read_provider(tmp.path(), "b")?.enabled);
+        Ok(())
+    }
+
+    fn read_bytes(path: &Path) -> TestResult<Vec<u8>> {
+        std::fs::read(path).map_err(ctx("read"))
+    }
+
+    #[test]
+    fn a_role_chosen_after_the_preview_stops_the_removal() -> TestResult {
+        for in_home in [false, true] {
+            let tmp = tempdir()?;
+            let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+            write_provider(&profile, "b")?;
+            let plan = plan_in(&op_ctx, &profile, "remove", "b")?.map_err(ctx("plan"))?;
+            let dir = if in_home { tmp.path() } else { &profile };
+            std::fs::write(dir.join("config.toml"), "default_provider = \"b\"\n")
+                .map_err(ctx("write config"))?;
+            let result = apply_plan(&profile, &plan, None, None);
+            assert!(
+                matches!(result, Err(OpError::InvalidArguments(_))),
+                "{in_home}"
+            );
+            assert!(file(&profile, "b").exists(), "{in_home}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uses_are_rechecked_while_both_config_locks_are_held() -> TestResult {
+        for sub in ["remove", "disable"] {
+            let tmp = tempdir()?;
+            let source = Arc::new(FakeUses::default());
+            let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::clone(&source))?;
+            write_provider(&profile, "b")?;
+            let plan = plan_in(&op_ctx, &profile, sub, "b")?.map_err(ctx("plan"))?;
+            source
+                .probe
+                .lock()
+                .map_err(|error| TestError::Unexpected(error.to_string()))?
+                .extend([profile.join("config.toml"), tmp.path().join("config.toml")]);
+            apply_plan(&profile, &plan, None, None).map_err(ctx("apply"))?;
+            assert_eq!(source.busy.load(Ordering::SeqCst), 2, "{sub}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_for_one_profile_is_not_applied_to_another() -> TestResult {
+        for sub in ["remove", "disable"] {
+            let tmp = tempdir()?;
+            let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+            let other = tmp.path().join("profiles").join("other");
+            write_provider_dir(&other)?;
+            write_provider(&profile, "b")?;
+            write_provider(&other, "b")?;
+            let before = read_bytes(&file(&profile, "b"))?;
+            let other_before = read_bytes(&file(&other, "b"))?;
+            let plan = plan_in(&op_ctx, &profile, sub, "b")?.map_err(ctx("plan"))?;
+            let result = apply_plan(&other, &plan, None, None);
+            assert!(matches!(result, Err(OpError::InvalidArguments(_))), "{sub}");
+            assert!(matches!(
+                plan_in(&op_ctx, &other, sub, "b")?,
+                Err(OpError::InvalidArguments(_))
+            ));
+            assert_eq!(read_bytes(&file(&profile, "b"))?, before, "{sub}");
+            assert_eq!(read_bytes(&file(&other, "b"))?, other_before, "{sub}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_plan_is_refused() -> TestResult {
+        for sub in ["remove", "disable"] {
+            let tmp = tempdir()?;
+            let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+            write_provider(&profile, "b")?;
+            write_provider(&profile, "c")?;
+            let before_b = read_bytes(&file(&profile, "b"))?;
+            let before_c = read_bytes(&file(&profile, "c"))?;
+            let mut plan = plan_in(&op_ctx, &profile, sub, "b")?.map_err(ctx("plan"))?;
+            plan.name = "c".to_owned();
+            let result = apply_plan(&profile, &plan, None, None);
+            assert!(matches!(result, Err(OpError::InvalidArguments(_))), "{sub}");
+            assert_eq!(read_bytes(&file(&profile, "b"))?, before_b, "{sub}");
+            assert_eq!(read_bytes(&file(&profile, "c"))?, before_c, "{sub}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_config_lock_stops_the_change() -> TestResult {
+        for sub in ["remove", "disable"] {
+            for in_home in [false, true] {
+                let tmp = tempdir()?;
+                let (op_ctx, profile) = uses_ctx(tmp.path(), Arc::new(FakeUses::default()))?;
+                write_provider(&profile, "b")?;
+                let before = read_bytes(&file(&profile, "b"))?;
+                let plan = plan_in(&op_ctx, &profile, sub, "b")?.map_err(ctx("plan"))?;
+                let dir = if in_home { tmp.path() } else { &profile };
+                let held = harw_config::ConfigWriter::open_locked(&dir.join("config.toml"))
+                    .map_err(ctx("lock"))?;
+                let result = apply_plan(&profile, &plan, None, None);
+                assert!(
+                    matches!(result, Err(OpError::Execution(_))),
+                    "{sub} {in_home}"
+                );
+                assert_eq!(read_bytes(&file(&profile, "b"))?, before, "{sub} {in_home}");
+                drop(held);
+                apply_plan(&profile, &plan, None, None).map_err(ctx("apply"))?;
+                if sub == "remove" {
+                    assert!(!file(&profile, "b").exists());
+                } else {
+                    assert!(!read_provider(&profile, "b")?.enabled);
+                }
+            }
+        }
         Ok(())
     }
 
