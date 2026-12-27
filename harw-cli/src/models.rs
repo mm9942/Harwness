@@ -58,7 +58,7 @@ use harw_model_catalog::lifecycle::{
 };
 use harw_operations::{OpContext, OpError, OpOutput, ServiceMap};
 use harw_ops::model_admin::{
-    self, Blocked, ChangePlan, ModelChange, ScanCoverage, SharedModelTestBackend,
+    self, Blocked, ChangePlan, ModelChange, OwnValues, ScanCoverage, SharedModelTestBackend,
     SharedModelUseSource,
 };
 use harw_provider_http::discovery::{self, DiscoveredModel};
@@ -73,10 +73,6 @@ use crate::output::{OutputFormat, Printer};
 #[path = "model_use_source.rs"]
 pub(crate) mod model_use_source;
 
-// Die Befehle sind noch nicht an clap angebunden; bis dahin laufen nur ihre
-// Tests.
-#[cfg(test)]
-#[allow(dead_code)]
 #[path = "model_admin_cmd.rs"]
 mod model_admin_cmd;
 
@@ -233,11 +229,57 @@ pub fn run(global: &GlobalArgs, action: Option<ModelsAction>) -> Result<(), Stri
         Some(ModelsAction::Catalog { refresh }) => {
             return crate::lifecycle::catalog(global.home.clone(), refresh);
         }
+        Some(ModelsAction::Admin(action)) => return model_admin_cmd::run(global, action),
+        None => return run_list_view(global, None, false),
+        Some(ModelsAction::List { provider, all }) => {
+            return run_list_view(global, provider.as_deref(), all);
+        }
+        Some(ModelsAction::Add {
+            target: Some(target),
+            name,
+            context,
+        }) => {
+            let target = parse_target(&target).map_err(|error| error.to_string())?;
+            let values = OwnValues {
+                name,
+                context_window: context,
+                ..OwnValues::default()
+            };
+            let options = ChangeOptions {
+                output: global.output(),
+                ..ChangeOptions::default()
+            };
+            return model_admin_cmd::add(&cli_context(global)?, target, values, options);
+        }
+        Some(ModelsAction::Remove {
+            target,
+            yes,
+            dry_run,
+        }) => {
+            let target = parse_target(&target).map_err(|error| error.to_string())?;
+            let options = ChangeOptions {
+                yes,
+                dry_run,
+                output: global.output(),
+            };
+            return remove_model(&cli_context(global)?, &target, options, &mut ask_terminal);
+        }
         legacy => legacy,
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     crate::home::ensure_home(&home).map_err(|error| error.to_string())?;
     execute(&home, action).map_err(|error| error.to_string())
+}
+
+/// Kontext der Modellverwaltung für einen Befehl aus dem Terminal.
+fn cli_context(global: &GlobalArgs) -> Result<OpContext, String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    crate::home::ensure_home(&home)?;
+    admin_context(&home, &current_dir()?)
+}
+
+fn run_list_view(global: &GlobalArgs, provider: Option<&str>, all: bool) -> Result<(), String> {
+    model_admin_cmd::list(&cli_context(global)?, provider, all, global.output())
 }
 
 fn model_token(value: String) -> Result<String, String> {
@@ -330,7 +372,7 @@ fn run_profile_model_operation(
 /// Testbarer Kern von [`run`]: nimmt einen bereits aufgelösten Root-Space.
 fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError> {
     match action {
-        None | Some(ModelsAction::List) => run_list(home),
+        None | Some(ModelsAction::List { .. }) => run_list(home),
         Some(ModelsAction::Scan {
             provider,
             add,
@@ -339,8 +381,9 @@ fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError>
         }) => run_scan(home, provider, add, free_only, prune),
         Some(ModelsAction::Add {
             target: Some(target),
+            ..
         }) => add_model(home, &target),
-        Some(ModelsAction::Add { target: None }) => run_model_picker(home),
+        Some(ModelsAction::Add { target: None, .. }) => run_model_picker(home),
         Some(ModelsAction::Remove { target, .. }) => run_remove(home, &target),
         Some(ModelsAction::Internal { action }) => run_internal(home, action),
         Some(ModelsAction::Default { id }) => {
@@ -353,7 +396,7 @@ fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError>
         }
         // The local command bridge requires the original profile/cwd/output
         // context; never stand it up through the legacy discovery path.
-        Some(ModelsAction::Roles { .. } | ModelsAction::Image { .. }) => {
+        Some(ModelsAction::Roles { .. } | ModelsAction::Image { .. } | ModelsAction::Admin(_)) => {
             Err(ModelsError::ProfileOperation {
                 reason: "Profil-Modellwahl muss über die lokale Befehlsbrücke laufen.".into(),
             })

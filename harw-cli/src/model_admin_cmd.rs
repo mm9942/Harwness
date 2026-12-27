@@ -2,9 +2,9 @@
 //! (`docs/planning/model-management/README.md`) als einfache Funktionen mit
 //! getypten Argumenten.
 //!
-//! Noch nicht erreichbar: die clap-Definitionen und die Verteilung fehlen,
-//! gebaut werden bisher nur die Tests. Jede Änderung läuft über [`crate::models::run_change`], also erst
-//! planen, dann genau diesen Plan einmal anwenden.
+//! [`run`] verteilt die Unterbefehle aus [`ModelAdminAction`] darauf. Jede
+//! Änderung läuft über [`crate::models::run_change`], also erst planen, dann
+//! genau diesen Plan einmal anwenden.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,11 +19,125 @@ use harw_ops::model_admin::{
 use harw_types::ReasoningEffort;
 use serde_json::{Value, json};
 
+use crate::cli::{GlobalArgs, ModelAdminAction, ModelPresetAction};
 use crate::models::{
-    ChangeOptions, admin_context_with, admin_message, blocked_message, load_config_and_profile,
-    parse_target, personal_uses, run_change,
+    ChangeOptions, admin_context, admin_context_with, admin_message, blocked_message, current_dir,
+    load_config_and_profile, parse_target, personal_uses, run_change,
 };
 use crate::output::{OutputFormat, Printer, render_table};
+
+// ---------------------------------------------------------------------
+// Verteilung
+// ---------------------------------------------------------------------
+
+/// Führt einen verwaltenden Unterbefehl von `harw model` aus.
+///
+/// `-C` ist beim Start schon angewendet, deshalb zählt das Arbeitsverzeichnis
+/// des Prozesses.
+///
+/// # Errors
+/// Home, Projekt, Argumente, Schutzregel, Speichern, Test oder Ausgabe.
+pub(crate) fn run(g: &GlobalArgs, action: ModelAdminAction) -> Result<(), String> {
+    let home = crate::home::resolve_home(g.home.clone())?;
+    crate::home::ensure_home(&home)?;
+    dispatch(&home, &current_dir()?, g.output(), action)
+}
+
+fn target_ref(target: &str) -> Result<ModelRef, String> {
+    parse_target(target).map_err(|error| error.to_string())
+}
+
+fn target_refs(targets: &[String]) -> Result<Vec<ModelRef>, String> {
+    targets.iter().map(|target| target_ref(target)).collect()
+}
+
+/// Testbarer Kern von [`run`]. Die Argumente werden vor dem Kontext gelesen.
+fn dispatch(
+    home: &Path,
+    cwd: &Path,
+    output: OutputFormat,
+    action: ModelAdminAction,
+) -> Result<(), String> {
+    let context = || admin_context(home, cwd);
+    let options = ChangeOptions {
+        output,
+        ..ChangeOptions::default()
+    };
+    match action {
+        ModelAdminAction::Info { target } => {
+            let target = target_ref(&target)?;
+            info(&context()?, &target, output)
+        }
+        ModelAdminAction::Edit {
+            target,
+            name,
+            aliases,
+            context: context_window,
+            max_output,
+            image,
+            tools,
+            reasoning,
+            effort,
+        } => {
+            let target = target_ref(&target)?;
+            let edits = OwnEdits {
+                name: name.as_deref().map(own_text).transpose()?,
+                aliases: own_aliases(aliases),
+                context_window: context_window.as_deref().map(own_number).transpose()?,
+                max_tokens: max_output.as_deref().map(own_number).transpose()?,
+                image_input: image.as_deref().map(own_flag).transpose()?,
+                tool_calling: tools.as_deref().map(own_flag).transpose()?,
+                reasoning: reasoning.as_deref().map(own_flag).transpose()?,
+                effort: effort.as_deref().map(own_effort).transpose()?,
+            };
+            edit(&context()?, target, edits, options)
+        }
+        ModelAdminAction::Hide { targets } => {
+            let targets = target_refs(&targets)?;
+            hide(&context()?, &targets, options)
+        }
+        ModelAdminAction::Unhide { targets } => {
+            let targets = target_refs(&targets)?;
+            unhide(&context()?, &targets, options)
+        }
+        ModelAdminAction::Seen { provider, models } => {
+            seen(&context()?, &provider, models, options)
+        }
+        ModelAdminAction::Visibility {
+            provider,
+            rule: kind,
+            models,
+        } => {
+            let visibility = rule_from(&kind, models)?;
+            rule(&context()?, &provider, visibility, options)
+        }
+        ModelAdminAction::Favorite { target, off } => {
+            let target = target_ref(&target)?;
+            favorite(&context()?, target, !off, options)
+        }
+        ModelAdminAction::Move { target, place } => {
+            let target = target_ref(&target)?;
+            move_model(&context()?, target, place, options)
+        }
+        ModelAdminAction::Test {
+            target,
+            set_default,
+        } => test(&test_context(home, cwd)?, &target, set_default, output),
+        ModelAdminAction::Preset { action } => match action {
+            ModelPresetAction::List => {
+                let (config, _profile) =
+                    load_config_and_profile(home).map_err(|error| error.to_string())?;
+                preset_list(&config, output)
+            }
+            ModelPresetAction::Show { name } => preset_show(&context()?, &name, output),
+            ModelPresetAction::Use { name } => preset_use(&context()?, &name, options),
+            ModelPresetAction::Delete { name } => preset_delete(&context()?, &name, options),
+            ModelPresetAction::Save { name, label } => {
+                preset_save(&context()?, &name, label.as_deref(), options)
+            }
+        },
+    }
+}
 
 // ---------------------------------------------------------------------
 // Ansehen
@@ -514,7 +628,7 @@ pub(crate) fn seen(
     change(ctx, "seen", &seen, options)
 }
 
-/// Liest die Regel von `harw model rule`.
+/// Liest die Regel von `harw model visibility`.
 pub(crate) fn rule_from(kind: &str, models: Vec<String>) -> Result<VisibilityRule, String> {
     match kind {
         "all" if models.is_empty() => Ok(VisibilityRule::All),
@@ -528,7 +642,7 @@ pub(crate) fn rule_from(kind: &str, models: Vec<String>) -> Result<VisibilityRul
     }
 }
 
-/// `harw model rule <provider> all|only|except`.
+/// `harw model visibility <provider> all|only|except`.
 pub(crate) fn rule(
     ctx: &OpContext,
     provider: &str,
@@ -542,7 +656,7 @@ pub(crate) fn rule(
     change(ctx, "rule", &rule, options)
 }
 
-/// `harw model favorite <provider/modell> on|off`.
+/// `harw model favorite <provider/modell> [--off]`.
 pub(crate) fn favorite(
     ctx: &OpContext,
     target: ModelRef,
@@ -729,6 +843,20 @@ pub(crate) fn preset_save(
         label: label.map(str::to_owned),
     };
     change(ctx, "preset save", &save, options)
+}
+
+/// `harw model preset show <name>`: die Vorschau des Umschaltens. Speichert
+/// nichts.
+pub(crate) fn preset_show(ctx: &OpContext, name: &str, output: OutputFormat) -> Result<(), String> {
+    let activate = ModelChange::UsePreset {
+        name: name.to_owned(),
+    };
+    let options = ChangeOptions {
+        dry_run: true,
+        output,
+        ..ChangeOptions::default()
+    };
+    change(ctx, "preset show", &activate, options)
 }
 
 /// `harw model preset use <name>`.
@@ -934,6 +1062,216 @@ mod tests {
         refused(test(&context, "a/old", true, OutputFormat::Text))?;
         assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    fn send(fixture: &Fixture, action: ModelAdminAction) -> Result<(), String> {
+        let home = fixture.home();
+        dispatch(
+            &home,
+            &home.with_file_name("project"),
+            OutputFormat::Text,
+            action,
+        )
+    }
+
+    fn text(value: &str) -> String {
+        value.to_owned()
+    }
+
+    #[test]
+    fn dispatch_reaches_the_view_and_the_own_values() -> TestResult {
+        let fixture = Fixture::new()?;
+        send(
+            &fixture,
+            ModelAdminAction::Info {
+                target: text("a/old"),
+            },
+        )
+        .map_err(ctx("info"))?;
+        refused(send(
+            &fixture,
+            ModelAdminAction::Info {
+                target: text("a/fehlt"),
+            },
+        ))?;
+        send(
+            &fixture,
+            ModelAdminAction::Edit {
+                target: text("a/old"),
+                name: Some(text("Mein Modell")),
+                aliases: Vec::new(),
+                context: None,
+                max_output: None,
+                image: None,
+                tools: None,
+                reasoning: None,
+                effort: None,
+            },
+        )
+        .map_err(ctx("edit"))?;
+        let view =
+            model_admin::view(&fixture.context()?, Some("a"), true).map_err(ctx("Ansicht"))?;
+        let provider = some_or(view.providers.first(), "Anbieter")?;
+        let model = provider
+            .models
+            .iter()
+            .find(|model| model.target.id == "old");
+        assert_eq!(
+            some_or(model, "Modell")?.name.as_deref(),
+            Some("Mein Modell")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_reaches_visibility_and_order() -> TestResult {
+        let fixture = Fixture::new()?;
+        let view = |fixture: &Fixture| -> TestResult<ProviderView> {
+            let view =
+                model_admin::view(&fixture.context()?, Some("a"), true).map_err(ctx("Ansicht"))?;
+            some_or(view.providers.into_iter().next(), "Anbieter")
+        };
+        send(
+            &fixture,
+            ModelAdminAction::Hide {
+                targets: vec![text("a/old")],
+            },
+        )
+        .map_err(ctx("hide"))?;
+        assert_eq!(view(&fixture)?.hidden(), 1);
+        send(
+            &fixture,
+            ModelAdminAction::Unhide {
+                targets: vec![text("a/old")],
+            },
+        )
+        .map_err(ctx("unhide"))?;
+        assert_eq!(view(&fixture)?.hidden(), 0);
+        send(
+            &fixture,
+            ModelAdminAction::Visibility {
+                provider: text("a"),
+                rule: text("only"),
+                models: vec![text("main")],
+            },
+        )
+        .map_err(ctx("visibility"))?;
+        assert_eq!(view(&fixture)?.hidden(), 1);
+        send(
+            &fixture,
+            ModelAdminAction::Favorite {
+                target: text("a/main"),
+                off: false,
+            },
+        )
+        .map_err(ctx("favorite"))?;
+        let favorites = |fixture: &Fixture| -> TestResult<Vec<String>> {
+            Ok(view(fixture)?
+                .models
+                .into_iter()
+                .filter(|model| model.favorite)
+                .map(|model| model.target.id)
+                .collect())
+        };
+        assert_eq!(favorites(&fixture)?, ["main"]);
+        send(
+            &fixture,
+            ModelAdminAction::Move {
+                target: text("a/old"),
+                place: 1,
+            },
+        )
+        .map_err(ctx("move"))?;
+        send(
+            &fixture,
+            ModelAdminAction::Favorite {
+                target: text("a/main"),
+                off: true,
+            },
+        )
+        .map_err(ctx("favorite --off"))?;
+        assert!(favorites(&fixture)?.is_empty());
+        send(
+            &fixture,
+            ModelAdminAction::Seen {
+                provider: text("a"),
+                models: Vec::new(),
+            },
+        )
+        .map_err(ctx("seen"))?;
+
+        let before = fixture.snapshot()?;
+        refused(send(
+            &fixture,
+            ModelAdminAction::Visibility {
+                provider: text("a"),
+                rule: text("except"),
+                models: Vec::new(),
+            },
+        ))?;
+        refused(send(
+            &fixture,
+            ModelAdminAction::Hide {
+                targets: vec![text("ohne-anbieter")],
+            },
+        ))?;
+        assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_test_without_a_test_model_sends_nothing() -> TestResult {
+        let fixture = Fixture::new()?;
+        let before = fixture.snapshot()?;
+        let message = refused(send(
+            &fixture,
+            ModelAdminAction::Test {
+                target: text("a"),
+                set_default: true,
+            },
+        ))?;
+        assert!(message.contains("kein Testmodell"), "{message}");
+        assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_show_changes_nothing_and_presets_work() -> TestResult {
+        let fixture = Fixture::new()?;
+        let preset = |action| ModelAdminAction::Preset { action };
+        send(
+            &fixture,
+            preset(ModelPresetAction::Save {
+                name: text("alltag"),
+                label: None,
+            }),
+        )
+        .map_err(ctx("speichern"))?;
+        let before = fixture.snapshot()?;
+        send(&fixture, preset(ModelPresetAction::List)).map_err(ctx("Liste"))?;
+        send(
+            &fixture,
+            preset(ModelPresetAction::Show {
+                name: text("alltag"),
+            }),
+        )
+        .map_err(ctx("Vorschau"))?;
+        assert_eq!(fixture.snapshot()?, before);
+        send(
+            &fixture,
+            preset(ModelPresetAction::Use {
+                name: text("alltag"),
+            }),
+        )
+        .map_err(ctx("nutzen"))?;
+        send(
+            &fixture,
+            preset(ModelPresetAction::Delete {
+                name: text("alltag"),
+            }),
+        )
+        .map_err(ctx("löschen"))?;
         Ok(())
     }
 

@@ -18,9 +18,6 @@
 //! gar nicht; ein eigener Wert bleibt deshalb „unverändert“, bis man ihn
 //! ändert.
 
-// Die Ansicht, die das Formular öffnet, entsteht getrennt.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

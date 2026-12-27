@@ -83,7 +83,14 @@ mod presentation;
 // PL-97 C2: Mission-Control-Fenster (Agenten, Jobs, Finished/Failed, LIVE).
 pub(crate) mod mission;
 pub(crate) mod mode_picker;
+// Noch nicht aus der Oberfläche erreichbar; bis dahin laufen nur ihre Tests.
+#[allow(dead_code)]
+pub(crate) mod model_admin_form;
+#[allow(dead_code)]
+pub(crate) mod model_admin_view;
 pub mod model_picker;
+#[allow(dead_code)]
+pub(crate) mod model_presets_view;
 pub(crate) mod model_roles_view;
 pub(crate) mod model_switch_picker;
 pub(crate) mod overlay_view;

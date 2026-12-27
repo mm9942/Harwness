@@ -3,6 +3,7 @@
 
 use clap::{Subcommand, ValueHint};
 
+use super::model_admin::ModelAdminAction;
 use super::values::OnOff;
 
 /// Aktionen des `harw model`-Subcommands.
@@ -11,9 +12,15 @@ use super::values::OnOff;
 /// `list`-Zweig (siehe `crate::models::run`).
 #[derive(Debug, Subcommand)]
 pub enum ModelsAction {
-    /// Listet aktivierte Provider, konfigurierte Modelle (mit markiertem
-    /// Standardmodell) und die internen Modellstellen samt Auflösung.
-    List,
+    /// Listet die Modelle je Anbieter mit Werten und Verwendungen.
+    List {
+        /// Nur diesen Anbieter zeigen.
+        #[arg(value_hint = ValueHint::Other)]
+        provider: Option<String>,
+        /// Auch ausgeblendete Modelle zeigen.
+        #[arg(long)]
+        all: bool,
+    },
     /// Fragt die verfügbaren Modelle der konfigurierten Anbieter ab.
     ///
     /// Remote-Aufrufe prüfen die Adresse mit dem URL-Guard (https, keine
@@ -41,11 +48,22 @@ pub enum ModelsAction {
         #[arg(long)]
         prune: bool,
     },
-    /// Fügt ein live entdecktes Modell zur sichtbaren Auswahl hinzu.
+    /// Fügt ein Modell hinzu, auch eines, das ein Scan nicht meldet.
     Add {
         /// `provider/modell`; ohne Angabe öffnet sich der Auswahl-Picker.
         #[arg(value_hint = ValueHint::Other)]
         target: Option<String>,
+        /// Anzeigename.
+        #[arg(long, requires = "target")]
+        name: Option<String>,
+        /// Kontextfenster in Tokens.
+        #[arg(
+            long,
+            value_name = "TOKENS",
+            requires = "target",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        context: Option<u64>,
     },
     /// Entfernt ein Modell aus der sichtbaren Auswahl und dem lokalen Cache.
     #[command(alias = "delete")]
@@ -53,6 +71,12 @@ pub enum ModelsAction {
         /// `provider/modell`.
         #[arg(value_hint = ValueHint::Other)]
         target: String,
+        /// Nicht nachfragen; ein benutztes Modell bleibt trotzdem stehen.
+        #[arg(long)]
+        yes: bool,
+        /// Nur die Vorschau zeigen.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Interne Modellstellen verwalten (Session-Titel, Kompaktierungs-
     /// Zusammenfassung, Speicher-Konsolidierung, Traumreflexion, Explorer,
@@ -83,6 +107,9 @@ pub enum ModelsAction {
         #[arg(long)]
         refresh: bool,
     },
+    /// Ansehen, ändern, testen und Zusammenstellungen.
+    #[command(flatten)]
+    Admin(ModelAdminAction),
 }
 
 /// Feste Argumentstruktur für die profilweite Rollenwahl.
@@ -208,7 +235,7 @@ mod tests {
     #[test]
     fn remove_alias_delete_parses() -> TestResult {
         let parsed = action(&["harw", "models", "delete", "openrouter/some-model"])?;
-        let Some(ModelsAction::Remove { target }) = parsed else {
+        let Some(ModelsAction::Remove { target, .. }) = parsed else {
             return Err(TestError::Unexpected("erwartete Remove".into()));
         };
         assert_eq!(target, "openrouter/some-model");
@@ -218,7 +245,7 @@ mod tests {
     #[test]
     fn add_without_target_parses() -> TestResult {
         let parsed = action(&["harw", "models", "add"])?;
-        let Some(ModelsAction::Add { target }) = parsed else {
+        let Some(ModelsAction::Add { target, .. }) = parsed else {
             return Err(TestError::Unexpected("erwartete Add".into()));
         };
         assert_eq!(target, None);
