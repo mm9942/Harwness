@@ -74,6 +74,13 @@ pub enum Change<'a> {
     Settle(&'a PieceReceipt, &'a VerifiedOutput, Opened),
 }
 
+/// SDK OwnerLedger::readback uses this assignment's last write revision.
+/// The independent Head still fences the entire balance book on every call.
+pub struct Snapshot {
+    pub revision: u64,
+    pub allocation: Allocation,
+}
+
 pub enum Allocation {
     Available,
     Reserved,
@@ -92,6 +99,7 @@ struct Book {
 
 #[derive(Serialize, Deserialize)]
 struct Row {
+    revision: u64,
     job: Digest,
     operation: u64,
     reservation: u64,
@@ -179,8 +187,14 @@ impl Book {
         Ok(())
     }
 
-    fn transition(&mut self, a: &Assignment<'_>, change: Change<'_>) -> Result<(), Error> {
+    fn transition(
+        &mut self, a: &Assignment<'_>, prior: u64, change: Change<'_>,
+    ) -> Result<(), Error> {
         let i = self.position(a)?;
+        if prior == 0 || prior > self.revision || self.rows[i].revision != prior {
+            return Err(Error::Stale);
+        }
+        let next = self.revision.checked_add(1).ok_or(Error::Conflict)?;
         let status = match (&self.rows[i].state, change) {
             (Status::Available, Change::Reserve) => {
                 self.charge(a, None)?;
@@ -199,6 +213,7 @@ impl Book {
             }
             _ => return Err(Error::Conflict),
         };
+        self.rows[i].revision = next;
         self.rows[i].state = status;
         Ok(())
     }

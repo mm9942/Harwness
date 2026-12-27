@@ -121,7 +121,9 @@ impl Ledger<'_> {
             return Err(Error::Denied);
         }
         let assignment = a.pin(self.domain)?;
+        let revision = book.revision.checked_add(1).ok_or(Error::Conflict)?;
         book.rows.push(Row {
+            revision,
             job, operation: r.operation_id, reservation: r.budget_reservation.id,
             assignment, state: Status::Available,
         });
@@ -133,12 +135,15 @@ impl Ledger<'_> {
     /// The owner holds authenticated caller, grant, assignment and authority
     /// guards through commit. Recheck them inside current without taking job
     /// or mirror locks. The returned checkpoint is provisional until commit.
+    /// Supply the last observed Snapshot revision for this assignment.
+    /// On success the new assignment revision equals the returned Head revision.
     pub fn compare_exchange(
-        &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>, change: Change<'_>,
+        &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
+        prior: u64, change: Change<'_>,
         current: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<Head, Error> {
         let mut book = self.load(tx, expected)?;
-        book.transition(a, change)?;
+        book.transition(a, prior, change)?;
         self.save(tx, Some(expected), book, || {
             a.stage.check_translation(current()?).map_err(|_| Error::Revoked)
         })
@@ -149,16 +154,18 @@ impl Ledger<'_> {
     pub fn readback(
         &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
         current: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Allocation, Error> {
+    ) -> Result<Snapshot, Error> {
         let book = self.load(tx, expected)?;
         let row = &book.rows[book.position(a)?];
         a.stage.check_translation(current()?).map_err(|_| Error::Revoked)?;
-        Ok(match &row.state {
+        if row.revision == 0 || row.revision > book.revision { return Err(Error::Stale); }
+        let allocation = match &row.state {
             Status::Available => Allocation::Available,
             Status::Reserved => Allocation::Reserved,
             Status::Unknown => Allocation::Unknown,
             Status::Settled(batch) => Allocation::Settled(Box::new(batch.open(a.stage)?)),
-        })
+        };
+        Ok(Snapshot { revision: row.revision, allocation })
     }
 
     /// Supply run_managed with an actual settled row. Keep the authoritative
@@ -167,7 +174,7 @@ impl Ledger<'_> {
         &self, tx: &Transaction<'_>, expected: Head, a: &Assignment<'_>,
         current: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<Reopened, Error> {
-        let Allocation::Settled(row) = self.readback(tx, expected, a, current)? else {
+        let Allocation::Settled(row) = self.readback(tx, expected, a, current)?.allocation else {
             return Err(Error::Stale);
         };
         Ok(Reopened {

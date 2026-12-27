@@ -76,21 +76,21 @@ fn unknown_keeps_every_hold_and_a_changed_assignment_cannot_resume() -> Result<(
     let other = fixture(&replacement, &plan, &scope, false);
     assert!(matches!(ledger.assign(&tx, head, &assignment(&other, &claim), || Ok(1)),
         Err(Error::Conflict)));
-    assert!(ledger.compare_exchange(&tx, head, &a, Change::Reserve,
+    assert!(ledger.compare_exchange(&tx, head, &a, head.revision, Change::Reserve,
         || Err(Error::Revoked)).is_err());
-    assert!(ledger.compare_exchange(&tx, head, &a, Change::Reserve, || Ok(50)).is_err());
-    let held = ledger.compare_exchange(&tx, head, &a, Change::Reserve, || Ok(1))?;
-    assert!(ledger.compare_exchange(&tx, head, &a, Change::Reserve, || Ok(1)).is_err());
-    assert!(ledger.compare_exchange(&tx, held, &a, Change::Reserve, || Ok(1)).is_err());
+    assert!(ledger.compare_exchange(&tx, head, &a, head.revision, Change::Reserve, || Ok(50)).is_err());
+    let held = ledger.compare_exchange(&tx, head, &a, head.revision, Change::Reserve, || Ok(1))?;
+    assert!(ledger.compare_exchange(&tx, head, &a, head.revision, Change::Reserve, || Ok(1)).is_err());
+    assert!(ledger.compare_exchange(&tx, held, &a, held.revision, Change::Reserve, || Ok(1)).is_err());
     a.recipient[0] ^= 1;
     assert!(ledger.readback(&tx, held, &a, || Ok(1)).is_err());
     a.recipient[0] ^= 1;
-    let unknown = ledger.compare_exchange(&tx, held, &a, Change::Unknown, || Ok(2))?;
+    let unknown = ledger.compare_exchange(&tx, held, &a, held.revision, Change::Unknown, || Ok(2))?;
     tx.commit().map_err(|_| Error::Unknown)?;
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
     assert!(ledger.reopen(&tx, unknown, &a, || Ok(3)).is_err());
-    assert!(matches!(ledger.readback(&tx, unknown, &a, || Ok(3))?, Allocation::Unknown));
-    assert!(ledger.compare_exchange(&tx, unknown, &a, Change::Reserve, || Ok(3)).is_err());
+    assert!(matches!(ledger.readback(&tx, unknown, &a, || Ok(3))?.allocation, Allocation::Unknown));
+    assert!(ledger.compare_exchange(&tx, unknown, &a, unknown.revision, Change::Reserve, || Ok(3)).is_err());
     let book = ledger.load(&tx, unknown)?;
     assert!(book.balances.iter().all(|b| (b.tokens, b.micros, b.admissions) == (36, 30, 1)));
     Ok(())
@@ -106,7 +106,7 @@ fn the_last_exhausted_limit_prevents_all_debits() -> Result<(), Error> {
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
     let mut book = ledger(&key).load(&tx, head)?;
     book.balances.last_mut().ok_or(Error::Invalid)?.micros = 9;
-    assert!(book.transition(&a, Change::Reserve).is_err());
+    assert!(book.transition(&a, head.revision, Change::Reserve).is_err());
     assert!(book.balances.iter().all(|b| b.tokens == 100 && b.admissions == 2));
     assert!(matches!(&book.rows[book.position(&a)?].state, Status::Available));
     Ok(())
@@ -122,7 +122,7 @@ fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> R
     let ledger = ledger(&key);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
-    let held = ledger.compare_exchange(&tx, head, &a, Change::Reserve, || Ok(1))?;
+    let held = ledger.compare_exchange(&tx, head, &a, head.revision, Change::Reserve, || Ok(1))?;
     tx.commit().map_err(|_| Error::Unknown)?;
     let r = &admission.request;
     let output = VerifiedOutput {
@@ -147,17 +147,17 @@ fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> R
         Opened::Literal(Zeroizing::new(text.to_owned())));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
-    assert!(ledger.compare_exchange(&tx, held, &a, settle("other"), || Ok(2)).is_err());
-    let aborted = ledger.compare_exchange(&tx, held, &a, settle("fixture literal"), || Ok(2))?;
+    assert!(ledger.compare_exchange(&tx, held, &a, held.revision, settle("other"), || Ok(2)).is_err());
+    let aborted = ledger.compare_exchange(&tx, held, &a, held.revision, settle("fixture literal"), || Ok(2))?;
     tx.rollback().map_err(|_| Error::Unknown)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| Error::Invalid)?;
     assert!(ledger.readback(&tx, aborted, &a, || Ok(2)).is_err());
-    assert!(matches!(ledger.readback(&tx, held, &a, || Ok(2))?, Allocation::Reserved));
-    let done = ledger.compare_exchange(&tx, held, &a, settle("fixture literal"), || Ok(2))?;
+    assert!(matches!(ledger.readback(&tx, held, &a, || Ok(2))?.allocation, Allocation::Reserved));
+    let done = ledger.compare_exchange(&tx, held, &a, held.revision, settle("fixture literal"), || Ok(2))?;
     tx.commit().map_err(|_| Error::Unknown)?;
     let tx = db.transaction().map_err(|_| Error::Invalid)?;
-    assert!(ledger.compare_exchange(&tx, done, &a, settle("fixture literal"), || Ok(3)).is_err());
+    assert!(ledger.compare_exchange(&tx, done, &a, done.revision, settle("fixture literal"), || Ok(3)).is_err());
     let book = ledger.load(&tx, done)?;
     assert!(book.balances.iter().all(|b| (b.tokens, b.micros, b.admissions) == (98, 39, 1)));
     let sealed = ledger.reopen(&tx, done, &a, || Ok(3))?;
@@ -165,10 +165,65 @@ fn settlement_and_refund_are_one_commit_and_only_the_exact_result_reopens() -> R
     assert!(!sealed.matches(&stage, &claim, [9; 32], a.recipient));
     assert!(!sealed.matches(&stage, &claim, a.binding, [9; 32]));
     assert!(!sealed.matches(&stage, &fresh_claim()?, a.binding, a.recipient));
-    let Allocation::Settled(row) = ledger.readback(&tx, done, &a, || Ok(3))? else {
+    let Allocation::Settled(row) = ledger.readback(&tx, done, &a, || Ok(3))?.allocation else {
         return Err(Error::Stale);
     };
     assert!(row.output.actual == output.actual && row.receipt.result_digest == output.digest);
     assert!(matches!(&row.value, Opened::Literal(text) if text.as_str() == "fixture literal"));
+    Ok(())
+}
+
+#[test]
+fn another_assignment_moves_the_book_but_does_not_invalidate_a_hold() -> Result<(), Error> {
+    let (admission, plan, scope) = inputs();
+    let stage = fixture(&admission, &plan, &scope, false);
+    let claim = fresh_claim()?;
+    let first = assignment(&stage, &claim);
+    let (mut db, key, head) = setup(&first)?;
+    let ledger = ledger(&key);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Invalid)?;
+    let held = ledger.compare_exchange(
+        &tx, head, &first, head.revision, Change::Reserve, || Ok(1),
+    )?;
+    tx.commit().map_err(|_| Error::Unknown)?;
+
+    let mut second = admission.clone();
+    second.request.operation_id += 1;
+    second.request.budget_reservation.operation_id += 1;
+    second.request.budget_reservation.id += 1;
+    let other_stage = fixture(&second, &plan, &scope, false);
+    let other_claim = fresh_claim()?;
+    let mut other = assignment(&other_stage, &other_claim);
+    other.binding = [7; 32];
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Invalid)?;
+    let advanced = ledger.assign(&tx, held, &other, || Ok(2))?;
+    tx.commit().map_err(|_| Error::Unknown)?;
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Invalid)?;
+    assert!(ledger.readback(&tx, held, &first, || Ok(3)).is_err());
+    let observed = ledger.readback(&tx, advanced, &first, || Ok(3))?;
+    assert!(matches!(observed.allocation, Allocation::Reserved));
+    assert_eq!(observed.revision, held.revision);
+    assert!(observed.revision < advanced.revision);
+    // A later book checkpoint cannot stand in for the first row's revision.
+    assert!(matches!(ledger.compare_exchange(
+        &tx, advanced, &first, advanced.revision, Change::Unknown, || Ok(3),
+    ), Err(Error::Stale)));
+    // Both jobs draw from the same 100-token balance. Only 36 remain.
+    assert!(matches!(ledger.compare_exchange(
+        &tx, advanced, &other, advanced.revision, Change::Reserve, || Ok(3),
+    ), Err(Error::Busy)));
+    let done = ledger.compare_exchange(
+        &tx, advanced, &first, observed.revision, Change::Unknown, || Ok(3),
+    )?;
+    let old = ledger.readback(&tx, done, &first, || Ok(3))?;
+    assert!(matches!(old.allocation, Allocation::Unknown));
+    assert_eq!(old.revision, done.revision);
+    let untouched = ledger.readback(&tx, done, &other, || Ok(3))?;
+    assert!(matches!(untouched.allocation, Allocation::Available));
+    assert_eq!(untouched.revision, advanced.revision);
     Ok(())
 }
