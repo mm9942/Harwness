@@ -170,48 +170,90 @@ impl NodeEnrollment {
             deadline: Instant::now().checked_add(ttl)?, expires: issued.expires, parent: None }))
     }
 
-    fn insert(&self, reference: u64, issued: &Issued, lease: Arc<Lease>, target: Target) -> bool {
-        if reference == 0 { return false; }
+    fn insert(&self, reference: u64, issued: &Issued, lease: Arc<Lease>, target: Target,
+              restore_only: bool) -> bool {
+        if reference == 0 || !lease.current() { return false; }
+        let Ok(entries) = self.entries.read() else { return false; };
+        if entries.len() >= 1024 || entries.contains_key(&reference) { return false; }
+        drop(entries);
+        // Only native issuance can initialize intent custody. A foreign
+        // lookup cannot recreate a deleted file or upgrade a restored grant.
+        let locator = match &target {
+            Target::Job { job, rights } => Some((job.as_str().to_owned(), 1, rights.literal_slot)),
+            Target::ChatSend { session, key, .. } =>
+                Some((format!("{}:{}:{}", session.as_str().len(), session.as_str(), key), 2, None)),
+            Target::ChatRead { .. } => None,
+        };
+        let vault = if let Some((operation, kind, slot)) = locator {
+            let Some(vault) = Vault::open(&self.custody.directory, self.custody.intent.clone(),
+                self.installation.partition, operation, issued.binding, kind, slot,
+                !restore_only, lease.as_ref()) else { return false; };
+            Some(Arc::new(vault))
+        } else { None };
         let port = Arc::clone(&lease.port);
-        let approval = Approval { port, grant: lease.clone(), partition: self.installation.partition,
-            binding: issued.binding, directory: self.custody.directory.clone(),
-            keys: self.custody.intent.clone(), target };
+        let approval = Approval { port, grant: lease.clone(), binding: issued.binding,
+            vault, restore_only, target };
         let Ok(mut entries) = self.entries.write() else { return false; };
         if !lease.current() || entries.len() >= 1024 || entries.contains_key(&reference) { return false; }
         entries.insert(reference, Entry { approval, lease, generation: issued.generation, confirmed: None });
         true
     }
 
-    /// Issuer grants submit/status. Other permissions are independent.
+    /// The mounted server requires submit, status and result for publication.
     pub fn register_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
                         issued: &Issued, rights: JobPermissions) -> bool {
+        self.bind_job(source, reference, issued, rights, false)
+    }
+
+    /// Requires fresh authenticated owner evidence for an existing operation.
+    /// The original send can never be repeated through this registration.
+    pub fn restore_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                            issued: &Issued, rights: JobPermissions) -> bool {
+        self.bind_job(source, reference, issued, rights, true)
+    }
+
+    fn bind_job<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                    issued: &Issued, rights: JobPermissions, restore_only: bool) -> bool {
         let Some(lease) = self.lease(source, issued) else { return false; };
-        if rights.resolve && !rights.result || rights.recipient == [0; 32]
+        if !rights.result || rights.recipient == [0; 32] || rights.single_literal_slot == Some(0)
             || recipient(self.custody.recipient.as_ref()) != Some(rights.recipient) { return false; }
         let right = |enabled: bool| -> Option<Arc<dyn CurrentGrant>> {
             if enabled { Some(lease.clone()) } else { None }
         };
         let resolve = rights.resolve && rights.single_literal_slot.is_some_and(|id| id != 0);
         let rights = JobRights {
-            submit: right(true), status: right(true), result: right(rights.result),
+            literal_slot: rights.single_literal_slot.filter(|id| *id != 0),
+            submit: right(!restore_only), status: right(true), result: right(rights.result),
             resolve: right(resolve), pause: right(rights.pause),
             resume: right(rights.resume), cancel: right(rights.cancel),
             recipient_pin: Some(rights.recipient),
             recipient: resolve.then(|| self.custody.recipient.clone()),
         };
-        self.insert(reference, issued, lease, Target::Job { job: issued.job.clone(), rights })
+        self.insert(reference, issued, lease, Target::Job { job: issued.job.clone(), rights }, restore_only)
     }
 
     /// Separate native chat approval, never derived from job rights.
     pub fn register_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
                             issued: &Issued, head: Cursor, key: String) -> bool {
+        self.bind_message(source, reference, issued, head, key, false)
+    }
+
+    /// Requires fresh authenticated owner evidence for an existing operation.
+    /// The original send can never be repeated through this registration.
+    pub fn restore_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                            issued: &Issued, head: Cursor, key: String) -> bool {
+        self.bind_message(source, reference, issued, head, key, true)
+    }
+
+    fn bind_message<'a>(&self, source: impl Into<Origin<'a>>, reference: u64,
+                    issued: &Issued, head: Cursor, key: String, restore_only: bool) -> bool {
         let Some(lease) = self.lease(source, issued) else { return false; };
         if head.generation != issued.generation || key.trim().is_empty() || key.len() > 128 {
             return false;
         }
         self.insert(reference, issued, lease, Target::ChatSend {
             session: issued.session.clone(), head, key,
-        })
+        }, restore_only)
     }
 
     /// Native ledger handoff only. A submit acknowledgment, queue position
@@ -234,9 +276,7 @@ impl NodeEnrollment {
         };
         let Target::ChatSend { session, head, key } = approval.target else { return false; };
         if session != read.session || key != message_key || head != after { return false; }
-        let operation = format!("{}:{}:{}", session.as_str().len(), session.as_str(), key);
-        let Some(vault) = Vault::open(&approval.directory, approval.keys, approval.partition,
-            operation, send_binding, 2, false, parent.as_ref()) else { return false; };
+        let Some(vault) = approval.vault else { return false; };
         // Persist a one-to-one mapping across reconnects. A conflicting
         // mapping must never authorize reading a different conversation.
         let Ok(bytes) = serde_json::to_vec(&(&session, &turn, after, before, send_binding))
@@ -266,7 +306,7 @@ impl NodeEnrollment {
         child.parent = Some(parent);
         self.insert(reference, read, lease, Target::ChatRead {
             session, turn, after, before,
-        })
+        }, true)
     }
 }
 

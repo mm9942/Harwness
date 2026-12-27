@@ -11,6 +11,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+harw-node-transport = { path = "../../harw-node-transport" }
 harw-session-remote = { path = "../../harw-session-remote" }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

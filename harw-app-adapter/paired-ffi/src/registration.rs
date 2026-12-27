@@ -2,9 +2,8 @@
 //! installs a resolver. Android sees scoped handles, never a signer or port.
 use super::*;
 use harw_protocol::{ContentPart, SessionFrame, TurnEvent, TurnItem, session_wire::HistoryParams};
-use harw_secrets::DekWrapper;
 use harw_types::{MessagePhase, TurnId};
-use std::{path::PathBuf, sync::RwLock};
+use std::sync::RwLock;
 
 /// Resolve inside the authenticated app process on every lookup. The owner
 /// checks UID/package/signer, device, tenant, installed instance, profile,
@@ -18,12 +17,9 @@ pub(super) trait Enrollment: Send + Sync {
 pub(super) struct Approval {
     pub port: Arc<PairedAppPort>,
     pub grant: Arc<dyn CurrentGrant>,
-    /// Stable per owner/device/app installation and profile across reconnects.
-    pub partition: [u8; 32],
-    /// Immutable owner commitment to the exact app grant and target.
+    pub vault: Option<Arc<Vault>>,
+    pub restore_only: bool,
     pub binding: [u8; 32],
-    pub directory: PathBuf,
-    pub keys: Arc<dyn DekWrapper + Send + Sync>,
     pub target: Target,
 }
 #[derive(Clone)]
@@ -74,14 +70,15 @@ pub fn restore_registered_app(reference: u64) -> Option<Arc<RegisteredApp>> {
 }
 fn resolve(reference: u64, restore: bool) -> Option<Arc<RegisteredApp>> {
     if reference == 0 { return None; }
-    let Approval { port, grant, partition, binding, directory, keys, target } =
+    let Approval { port, grant, binding, vault, restore_only, target } =
         OWNER.read().ok()?.as_ref()?.resolve(reference, restore)?;
-    if !grant.current() || binding == [0; 32] || partition == [0; 32] { return None; }
+    if !grant.current() || binding == [0; 32] { return None; }
+    let restore = restore || restore_only;
     let mut app = RegisteredApp { job: None, chat: None, read: None };
     match target {
         Target::Job { job, rights } => {
-            let vault = Arc::new(Vault::open(&directory, keys, partition, job.as_str().to_owned(),
-                binding, 1, !restore, grant.as_ref())?);
+            let vault = vault?;
+            if vault.slot() != rights.literal_slot { return None; }
             let state = vault.read()?;
             app.job = Some(Arc::new(PairedJob {
                 port, grant: grant.clone(), job, binding, vault, rights,
@@ -91,10 +88,8 @@ fn resolve(reference: u64, restore: bool) -> Option<Arc<RegisteredApp>> {
         }
         Target::ChatSend { session, head, key } => {
             if key.trim().is_empty() || key.len() > 128 { return None; }
-            let operation = format!("{}:{}:{}", session.as_str().len(), session.as_str(), key);
-            let vault = Arc::new(Vault::open(&directory, keys, partition, operation,
-                binding, 2, !restore, grant.as_ref())?);
-            let sent = restore || vault.read()?.sent;
+            let vault = vault?;
+            let sent = vault.read()?.sent || restore;
             app.chat = Some(Arc::new(PairedChatMessage {
                 port, grant: grant.clone(), session, head, key, vault, sent: AtomicBool::new(sent),
             }));

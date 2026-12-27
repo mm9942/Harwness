@@ -1,6 +1,6 @@
 # Paired app integration
 
-Source baseline: 189 server branch at 4f5d37bce896dd6744efbd751f94e6d3e245083d. This standalone leaf supersedes the commitment-only and raw-port versions. It consumes RemoteHarwness::paired_app_port, PairedAppPort::current and bounded history. No new connection is opened.
+Source baseline: 189 server branch at 570f7f2903b16ec57eb6de0d0fbc2e5093efe60d. This standalone leaf supersedes the commitment-only and raw-port versions. It consumes RemoteHarwness::paired_app_port, PairedAppPort::current and bounded history. No new connection is opened.
 
 ## Composition in the trusted native app process
 
@@ -8,11 +8,15 @@ Source baseline: 189 server branch at 4f5d37bce896dd6744efbd751f94e6d3e245083d. 
 2. For register_job(source, reference, issued, permissions), the native owner supplies the exact binding returned by Issuer::issue under the server membership guard. Never derive it from reserialized data. The owner delivers the matching WorkId, session, expiry, membership revision, installation key, actions and recipient pin over its authenticated approval path. Source identity and the 15-minute ceiling are checked at registration. Wrong or replaced ports fail closed. No grant creation RPC, arbitrary job selector, token or signer is available in Kotlin.
 3. Pass single_literal_slot only for a compiler-reviewed unprotected single slot. The current delivery schema supports one UTF-8 value. A protected or multi-slot projection must omit the slot and cannot resolve text. Use the existing compiler's private slot binding when applying results. Never split a string to fit several slots or interpret markup.
 4. register_message is a distinct owner decision with its own session, expected cursor, binding and message key. register_response requires another grant and an independently authenticated ConfirmedTurn from the owner's message ledger. The send binding, sent intent, key, session, generation and cursor range must match. A conflicting mapping invalidates the parent. Do not construct ConfirmedTurn from queue position, visible text, latest turn or model output. Where no authenticated mapping exists, withhold the response handle. Only matching final assistant text is returned from bounded history pages.
-5. The native owner must retain the resolver and re-register from current authenticated state after process death. Keep the custody directory and quarantine evidence private and persistent. Any missing or rolled-back state requires owner reconciliation. A local commitment cannot substitute for server budget settlement.
+5. The native owner must retain the resolver and re-register from current authenticated state after process death. Use restore_job or restore_message for every re-enrollment of an existing operation.
+   The native first-issuance path creates the encrypted record before exposing
+   a reference. The restore path can only open an existing compatible record
+   and cannot send again, even through lookupRegisteredApp. A new operation
+   requires result permission as enforced by the server. Keep the custody directory and quarantine evidence private and persistent. Any missing or rolled-back state requires owner reconciliation. A local commitment cannot substitute for server budget settlement.
 
 ## Kotlin entry points after binding generation
 
-Use lookupRegisteredApp(reference) once for fresh issuance. Use restoreRegisteredApp(reference) after authenticated restoration; restored write handles never resend. A missing handle means no access. job() exposes submitOnce, status, resultCommitment, canControl, control and resolveText. Persisted commitment and independent recipient approval are mandatory for resolveText. After ambiguous delivery, observe status. Do not retry a mutation. Control requires the last observed revision. message() exposes submitTextOnce. responses().page(0, 0) starts the approved history window. Use the returned cursor to request older entries.
+Use lookupRegisteredApp(reference) after fresh issuance. Repeated lookups share the same durable intent fence. Use restoreRegisteredApp(reference) after authenticated restoration; restored write handles never resend. A missing handle means no access. job() exposes submitOnce, status, resultCommitment, canControl, control, resolveSlot and the legacy resolveText. resolveSlot returns one Literal(slotId, text, epoch, digest) after verifying the receipt. Match it against the live compiler revision and private slot mapping before applying. Slot identity is bound locally at issuance, not an additional server assertion. Legacy records missing the slot cannot be upgraded in place. Persisted commitment and independent recipient approval are mandatory for resolveText. After ambiguous delivery, observe status. Do not retry a mutation. Control requires the last observed revision. message() exposes submitTextOnce. responses().page(0, 0) starts the approved history window. Use the returned cursor to request older entries.
 
 The session owner and generated bindings must share one native library instance. No Android device or live provider validation is implied by this source.
 
@@ -32,8 +36,11 @@ inside its native link lifecycle, outside the public Kotlin ABI.
 1. Obtain the reviewed Installation and verified gateway fingerprint from
    authenticated native enrollment. Capture a weak reference to the exact
    active Link. Call MobileVisit::capture(&remote, link.stop.clone(),
-   runtime.handle().clone(), installation.clone(), verified_pin, resolve).
-   The nonblocking resolve callback must check current Arc::ptr_eq on Link,
+   runtime.handle().clone(), installation.clone(), &local, &member.node,
+   &profile, resolve).
+   Use the existing LocalNode and SDK ConnectionProfile from the original
+   transport plus the authenticated owner membership node. Their fingerprints
+   must match the dedicated installation and gateway pins. The nonblocking resolve callback must check current Arc::ptr_eq on Link,
    verified package/signing identity, profile epoch and membership revision,
    returning that Link's remote.clone() only while authorized. Fail closed
    on lock contention. Do not hold the state lock across capture or registration.

@@ -20,6 +20,10 @@ struct Identity {
     owner: [u8; 32],
     operation: String,
     kind: u8,
+    // Kept inside the encrypted identity and outside the record locator.
+    // Rebinding a slot must never create a second spendable operation.
+    #[serde(default)]
+    slot: Option<u64>,
     binding: [u8; 32],
 }
 #[derive(Serialize, Deserialize)]
@@ -47,7 +51,7 @@ impl From<StoreError> for Lost {
 impl Vault {
     pub(super) fn open(root: &Path, keys: Arc<dyn DekWrapper + Send + Sync>,
         owner: [u8; 32], operation: String, binding: [u8; 32], kind: u8,
-        fresh: bool, grant: &dyn CurrentGrant) -> Option<Self> {
+        slot: Option<u64>, fresh: bool, grant: &dyn CurrentGrant) -> Option<Self> {
         if !grant.current() || owner == [0; 32] || binding == [0; 32]
             || operation.is_empty() || operation.len() > 512 { return None; }
         // Deliberately independent of grant epoch/binding: a changed grant
@@ -58,7 +62,7 @@ impl Vault {
         h.update([kind]);
         h.update(operation.as_bytes());
         let id = format!("{:x}", h.finalize());
-        let identity = Identity { owner, operation, binding, kind };
+        let identity = Identity { owner, operation, binding, kind, slot };
         let store = if fresh {
             RecordStore::create_ambient(root).ok()?
         } else {
@@ -86,6 +90,7 @@ impl Vault {
         let s: State = serde_json::from_slice(plaintext.expose_secret()).ok()?;
         (s.identity == self.identity).then_some(s)
     }
+    pub(super) fn slot(&self) -> Option<u64> { self.identity.slot }
     pub(super) fn read(&self) -> Option<State> {
         self.decode(&self.store.load(&self.id).ok()?)
     }
@@ -105,5 +110,27 @@ impl Vault {
             s.sent = true;
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_identity_cannot_promote_an_old_or_different_slot() {
+        let expected = Identity {
+            owner: [1; 32], operation: "fixture".into(), kind: 1,
+            slot: Some(4), binding: [2; 32],
+        };
+        let mut prior = serde_json::to_value(&expected).unwrap();
+        prior.as_object_mut().unwrap().remove("slot");
+        let old: Identity = serde_json::from_value(prior).unwrap();
+        assert!(old.slot.is_none());
+        assert!(old != expected);
+        let different = Identity { slot: Some(3), ..expected.clone() };
+        assert!(different != expected);
+        let exact: Identity = serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert!(exact == expected);
     }
 }

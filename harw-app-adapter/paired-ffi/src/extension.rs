@@ -7,6 +7,7 @@ type Right = Option<Arc<dyn CurrentGrant>>;
 
 #[derive(Clone, Default)]
 pub struct JobRights {
+    pub(super) literal_slot: Option<u64>,
     pub submit: Right,
     pub status: Right,
     pub result: Right,
@@ -25,6 +26,14 @@ pub enum JobControl { Pause, Resume, Cancel }
 #[derive(uniffi::Enum)]
 pub enum TextProjection {
     PlainText { text: String }, Denied, Revoked, Unavailable, Stale, Invalid,
+}
+
+/// The slot comes only from authenticated native compiler custody.
+/// The worker returns one literal and never controls its destination.
+#[derive(uniffi::Enum)]
+pub enum SlotProjection {
+    Literal { slot_id: u64, text: String, epoch: u64, digest: Vec<u8> },
+    Denied, Revoked, Unavailable, Stale, Invalid,
 }
 
 #[derive(Deserialize)]
@@ -81,50 +90,66 @@ impl PairedJob {
         result
     }
 
+    /// Compatibility for the existing single-literal ABI.
     pub async fn resolve_text(&self) -> TextProjection {
+        match self.resolve_slot().await {
+            SlotProjection::Literal { text, .. } => TextProjection::PlainText { text },
+            SlotProjection::Denied => TextProjection::Denied,
+            SlotProjection::Revoked => TextProjection::Revoked,
+            SlotProjection::Unavailable => TextProjection::Unavailable,
+            SlotProjection::Stale => TextProjection::Stale,
+            SlotProjection::Invalid => TextProjection::Invalid,
+        }
+    }
+
+    pub async fn resolve_slot(&self) -> SlotProjection {
+        let Some(slot_id) = self.vault.slot().filter(|id| *id != 0) else {
+            return SlotProjection::Denied;
+        };
+        if self.rights.literal_slot != Some(slot_id) { return SlotProjection::Stale; }
         let right = &self.rights.resolve;
-        if !self.allowed(right) { return TextProjection::Denied; }
-        let Some(keys) = &self.rights.recipient else { return TextProjection::Unavailable; };
+        if !self.allowed(right) { return SlotProjection::Denied; }
+        let Some(keys) = &self.rights.recipient else { return SlotProjection::Unavailable; };
         let Some((epoch, digest)) = self.vault.read().and_then(|s| s.commitment)
-            else { return TextProjection::Stale; };
-        let Some(pin) = self.rights.recipient_pin else { return TextProjection::Denied; };
+            else { return SlotProjection::Stale; };
+        let Some(pin) = self.rights.recipient_pin else { return SlotProjection::Denied; };
         let Ok(identity) = serde_json::to_vec(&(keys.profile_id(), keys.key_id(), keys.key_generation()))
-            else { return TextProjection::Invalid; };
+            else { return SlotProjection::Invalid; };
         if pin != blake3::derive_key("harwness.app-adapter.recipient.v1", &identity) {
-            return TextProjection::Denied;
+            return SlotProjection::Denied;
         }
         let request = Request::Resolve { job: self.job.clone(), epoch, digest };
         let Ok(Reply::Encrypted { receipt, envelope: bytes }) = self.port.app_adapter_job(request).await
-            else { return TextProjection::Unavailable; };
-        if !self.allowed(right) { return TextProjection::Revoked; }
+            else { return SlotProjection::Unavailable; };
+        if !self.allowed(right) { return SlotProjection::Revoked; }
         if receipt.job != self.job || receipt.binding != self.binding || receipt.epoch != epoch
             || receipt.digest != digest || bytes.is_empty() || bytes.len() > 65536
-            || blake3::hash(&bytes).as_bytes() != &digest { return TextProjection::Invalid; }
+            || blake3::hash(&bytes).as_bytes() != &digest { return SlotProjection::Invalid; }
         let Ok(record) = serde_json::from_slice::<SecretRecord>(&bytes)
-            else { return TextProjection::Invalid; };
+            else { return SlotProjection::Invalid; };
         if record.envelope_format != harw_secrets::SecretEnvelopeFormat::KmsWrappedV3
-            || record.key_generation.is_none() { return TextProjection::Invalid; }
+            || record.key_generation.is_none() { return SlotProjection::Invalid; }
         let (Some(profile), Some(key)) = (record.crypto_profile_id.as_deref(), record.key_id.as_deref())
-            else { return TextProjection::Invalid; };
+            else { return SlotProjection::Invalid; };
         let Ok(address) = serde_json::to_vec(&(profile, key, record.key_generation))
-            else { return TextProjection::Invalid; };
+            else { return SlotProjection::Invalid; };
         if blake3::derive_key("harwness.app-adapter.recipient.v1", &address) != pin {
-            return TextProjection::Denied;
+            return SlotProjection::Denied;
         }
         let Ok(clear) = envelope::open_v3(keys.as_ref(), &record)
-            else { return TextProjection::Denied; };
-        if clear.expose_secret().len() > 65536 { return TextProjection::Invalid; }
+            else { return SlotProjection::Denied; };
+        if clear.expose_secret().len() > 65536 { return SlotProjection::Invalid; }
         let Ok(text) = serde_json::from_slice::<Plain>(clear.expose_secret())
-            else { return TextProjection::Invalid; };
+            else { return SlotProjection::Invalid; };
         if text.job != self.job || text.binding != self.binding || text.epoch != epoch
             || text.text.len() > 8192 || text.text.trim().is_empty()
             || text.text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
-            return TextProjection::Invalid;
+            return SlotProjection::Invalid;
         }
         if self.vault.read().and_then(|s| s.commitment) != Some((epoch, digest)) {
-            return TextProjection::Stale;
+            return SlotProjection::Stale;
         }
-        if !self.allowed(right) { return TextProjection::Revoked; }
-        TextProjection::PlainText { text: text.text }
+        if !self.allowed(right) { return SlotProjection::Revoked; }
+        SlotProjection::Literal { slot_id, text: text.text, epoch, digest: digest.to_vec() }
     }
 }

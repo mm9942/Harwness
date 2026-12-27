@@ -1,7 +1,10 @@
 //! Native visit pin. No foreign constructor and no port getter.
 use super::*;
 use harw_protocol::{SessionPort, session_wire::{FrameEnvelope, HistoryParams}};
+use harw_node_transport::{LocalNode, node_key_fingerprint};
 use harw_session_remote::RemotePort;
+use harwness_sdk::ConnectionProfile;
+use harw_types::NodeId;
 use std::{future::{Future, poll_fn}, sync::Weak, time::Duration};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -15,14 +18,22 @@ pub struct MobileVisit {
 }
 
 impl MobileVisit {
-    /// Owner supplies the verified profile pin and a nonblocking resolver.
+    /// Borrow the same enrolled signer and authenticated profile used to
+    /// create this link. member_node comes from current owner membership.
+    /// No private key or signer is retained by the adapter.
     /// Resolver must upgrade a weak Link, check exact active Link pointer,
     /// profile epoch and live installation under owner state, or return None.
     pub fn capture(port: &Arc<RemotePort>, stop: CancellationToken, runtime: Handle,
-                   installation: node::Installation, verified_profile_pin: [u8; 32],
+                   installation: node::Installation, local: &LocalNode,
+                   member_node: &NodeId, profile: &ConnectionProfile,
                    current_link: impl Fn(&node::Installation) -> Option<Arc<RemotePort>>
                        + Send + Sync + 'static) -> Option<Arc<Self>> {
-        if verified_profile_pin != installation.gateway_key || verified_profile_pin == [0; 32] {
+        if local.node_id() != member_node
+            || node_key_fingerprint(&local.identity.public_key)? != installation.installation_key
+            || profile.node_id() != installation.gateway.as_str()
+            || node_key_fingerprint(profile.public_key())? != installation.gateway_key
+            || installation.gateway_key == installation.installation_key
+        {
             return None;
         }
         let visit = Arc::new(Self { port: Arc::downgrade(port), stop, runtime,
