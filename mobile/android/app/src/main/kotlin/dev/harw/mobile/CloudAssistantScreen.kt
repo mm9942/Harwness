@@ -517,12 +517,11 @@ private fun cloudTurnBytes(turns: List<MobileCloudAssistantTurn>): Map<String, I
         it.clientMessageId to (it.text.toByteArray(Charsets.UTF_8).size + it.answer.toByteArray(Charsets.UTF_8).size)
     }
 
-/** Checked again before each delivery: a waiting message can outlive its model or its exchanges. */
-internal fun cloudModelConfirmed(model: String?, models: List<String>?, supported: Boolean): Boolean =
-    model == null || (supported && models?.contains(model) == true)
-
-internal fun cloudChoiceValid(choice: AssistantSendChoice, models: List<String>?, turnBytes: Map<String, Int>): Boolean =
-    (choice.model == null || models?.contains(choice.model) == true) &&
+/** A waiting message can outlive its model or its exchanges. */
+internal fun cloudChoiceValid(
+    choice: AssistantSendChoice, models: List<String>?, turnBytes: Map<String, Int>, supported: Boolean = true,
+): Boolean =
+    cloudModelConfirmed(choice.model, models, supported) &&
         choice.recallIds.size <= AssistantRecallTurns && choice.recallIds.all(turnBytes::containsKey) &&
         choice.recallIds.sumOf { turnBytes[it] ?: 0 } <= AssistantRecallBytes
 
@@ -885,7 +884,7 @@ internal fun CloudAssistantScreen(
     LaunchedEffect(owner, snapshot?.status, modelReload) {
         if (owner.modelsSupported && snapshot?.status == MobileCloudAssistantStatus.READY) {
             try {
-                availableModels = connection.cloudAssistantModels(owner)
+                availableModels = cloudModelOptions(connection.cloudAssistantModels(owner))
                 modelError = null
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -989,7 +988,7 @@ internal fun CloudAssistantScreen(
         val item = followUps.item(id)?.takeIf { it.state == FollowUpState.Waiting } ?: return
         val current = snapshot?.takeIf { it.status == MobileCloudAssistantStatus.READY } ?: return
         val choice = followUps.choice(id) ?: shownChoice()
-        if (choice == null || !cloudChoiceValid(choice, availableModels, cloudTurnBytes(current.turns))) {
+        if (choice == null || !cloudChoiceValid(choice, availableModels, cloudTurnBytes(current.turns), owner.modelsSupported)) {
             followUps.refused(id, R.string.assistant_follow_up_choice_invalid)
             return
         }

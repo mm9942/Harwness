@@ -108,9 +108,25 @@ internal class CloudAssistantModelPreference(context: Context, private val owner
     }
 }
 
-internal fun validCloudAssistantModel(model: String): Boolean =
-    model.isNotBlank() && model.toByteArray(Charsets.UTF_8).size <= 4096 && model.none { it.isISOControl() }
+/** Mirrors valid_cloud_assistant_model_route in harw-protocol. Only the first slash separates
+ * provider and model. All allowed characters are ASCII, so lengths here are also byte lengths. */
+internal fun validCloudAssistantModel(model: String): Boolean {
+    val separator = model.indexOf('/')
+    if (model.length > 384 || separator !in 1..128 || separator == model.lastIndex) return false
+    return model.take(separator).all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "-_." } &&
+        model.drop(separator + 1).all { it in '!'..'~' && it != ',' }
+}
+
+/** Recheck the exact route for restored selections and queued messages, even after a refresh. */
+internal fun cloudModelConfirmed(model: String?, models: List<String>?, supported: Boolean): Boolean =
+    model == null || (supported && validCloudAssistantModel(model) && models?.count { it == model } == 1)
+
+internal fun cloudModelOptions(models: List<String>): List<String> {
+    val occurrences = models.groupingBy { it }.eachCount()
+    return models.filter { validCloudAssistantModel(it) && occurrences[it] == 1 }
+}
 
 /** A missing catalog is still loading or needs a refresh. It cannot revoke a choice. */
 internal fun cloudModelMissing(model: String?, models: List<String>?, supported: Boolean): Boolean =
-    model != null && (!supported || models?.contains(model) == false)
+    model != null && (!supported || !validCloudAssistantModel(model) ||
+        (models != null && !cloudModelConfirmed(model, models, supported)))

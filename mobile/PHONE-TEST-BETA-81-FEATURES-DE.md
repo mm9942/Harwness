@@ -479,6 +479,11 @@ können dort ebenfalls geschrieben haben.
     Der zweite Text muss im Eingabefeld bleiben. Tippe auf **Wartende
     Nachrichten neu laden**. Prüfe, dass die erste Nachricht erhalten ist
     und das zweite Fenster nichts von selbst sendet.
+11. Bietet das Test-Gateway bei zwei Anbietern ein Modell mit derselben ID
+    an, wähle im allgemeinen Cloud-Assistenten etwa `A/m`. Öffne den Chat
+    erneut. Auch wenn `B/m` jetzt zuerst erscheint, muss `A/m` ausgewählt
+    bleiben. Fehlt `A/m` in der Freigabeliste des Gateways, darfst du erst
+    nach einer neuen Auswahl wieder senden.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

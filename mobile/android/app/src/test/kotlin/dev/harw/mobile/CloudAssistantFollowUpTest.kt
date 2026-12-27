@@ -264,11 +264,13 @@ class CloudAssistantFollowUpTest {
     @Test fun aChoiceMustStillBeAvailable() {
         val bytes = mapOf("a" to 10, "b" to 8 * 1024, "c" to 1, "d" to 1, "e" to 1)
         fun valid(model: String?, vararg ids: String) =
-            cloudChoiceValid(AssistantSendChoice(model, ids.toList()), listOf("one"), bytes)
+            cloudChoiceValid(AssistantSendChoice(model, ids.toList()), listOf("A/one", "B/one", "one"), bytes)
         assertTrue(valid(null))
-        assertTrue(valid("one", "a"))
-        assertFalse(valid("gone"))
-        assertFalse(cloudChoiceValid(AssistantSendChoice("one", emptyList()), null, bytes))
+        assertTrue(valid("A/one", "a"))
+        assertFalse(valid("one"))
+        assertFalse(valid("C/one"))
+        assertFalse(cloudChoiceValid(AssistantSendChoice("A/one", emptyList()), listOf("A/one"), bytes, supported = false))
+        assertFalse(cloudChoiceValid(AssistantSendChoice("A/one", emptyList()), null, bytes))
         assertFalse(valid(null, "missing"))
         assertFalse("too long together", valid(null, "a", "b"))
         assertFalse("too many", valid(null, "a", "c", "d", "e", "a"))

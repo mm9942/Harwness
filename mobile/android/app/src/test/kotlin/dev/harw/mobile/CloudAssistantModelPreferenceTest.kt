@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import java.io.DataOutputStream
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -86,7 +87,7 @@ class CloudAssistantModelPreferenceTest {
     }
 
     @Test fun savedProfileServerAndDeviceAreIsolated() {
-        preference.write("model-a")
+        preference.write("provider/model-a")
         val others = listOf(owner.copy(profileId = "profile-b"), owner.copy(serverId = "other"),
             owner.copy(serverKey = "other-key"), owner.copy(deviceId = "other-device"))
         others.forEach {
@@ -96,15 +97,43 @@ class CloudAssistantModelPreferenceTest {
     }
 
     @Test fun restoredModelRequiresCurrentCatalogConfirmation() {
-        assertFalse(cloudModelMissing("model-a", null, true))
-        assertFalse(cloudModelMissing("model-a", listOf("model-a"), true))
-        assertTrue(cloudModelMissing("model-a", emptyList(), true))
-        assertTrue(cloudModelMissing("model-a", null, false))
-        assertFalse(cloudModelConfirmed("model-a", null, true))
-        assertFalse(cloudModelConfirmed("model-a", listOf("other"), true))
-        assertFalse(cloudModelConfirmed("model-a", listOf("model-a"), false))
-        assertTrue(cloudModelConfirmed("model-a", listOf("model-a"), true))
+        val selected = "A/m"
+        assertFalse(cloudModelMissing(selected, null, true))
+        assertFalse(cloudModelMissing(selected, listOf("B/m", selected), true))
+        assertTrue(cloudModelMissing(selected, emptyList(), true))
+        assertTrue(cloudModelMissing(selected, null, false))
+        assertFalse(cloudModelConfirmed(selected, null, true))
+        assertFalse(cloudModelConfirmed(selected, listOf("B/m"), true))
+        assertFalse(cloudModelConfirmed(selected, listOf(selected), false))
+        assertFalse(cloudModelConfirmed(selected, listOf(selected, selected), true))
+        assertTrue(cloudModelConfirmed(selected, listOf("B/m", selected), true))
         assertTrue(cloudModelConfirmed(null, null, false))
+    }
+
+    @Test fun bareLegacyModelNeedsAChoiceEvenIfItAppearsInTheCatalog() {
+        val file = context.noBackupFilesDir.resolve("cloud-assistant-model-${owner.key()}")
+        DataOutputStream(file.outputStream()).use { it.writeInt(1); it.writeUTF("m") }
+        val catalog = listOf("m", "A/m", "B/m")
+        assertEquals(listOf("A/m", "B/m"), cloudModelOptions(catalog))
+        assertEquals(listOf("B/m"), cloudModelOptions(catalog + "A/m"))
+        assertThrows(IllegalStateException::class.java) { preference.read() }
+        assertThrows(IllegalArgumentException::class.java) { preference.write("m") }
+        assertFalse(cloudModelConfirmed("m", catalog, true))
+        assertTrue(cloudModelMissing("m", catalog, true))
+        preference.write("A/m")
+        val saved = CloudAssistantModelPreference(context, owner).read()
+        assertEquals("A/m", saved)
+        assertTrue(cloudModelConfirmed(saved, catalog.reversed(), true))
+        assertFalse(cloudModelConfirmed(saved, listOf("B/m"), true))
+    }
+
+    @Test fun routeValidationKeepsNestedModelIdsAndMatchesWireLimits() {
+        assertTrue(validCloudAssistantModel("api_1.eu-test/publisher/model:tag"))
+        assertTrue(validCloudAssistantModel("a".repeat(128) + "/" + "m".repeat(255)))
+        for (invalid in listOf("m", "/m", "api/", "api name/m", "api/m,n", "api/m n", "ä/m", "api/é",
+            "a".repeat(129) + "/m", "a/" + "m".repeat(383))) {
+            assertFalse(invalid, validCloudAssistantModel(invalid))
+        }
     }
 
     @Test fun corruptSelectionDoesNotBecomeDefault() {
