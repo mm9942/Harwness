@@ -2,6 +2,12 @@ package dev.harw.mobile
 
 import android.content.Context
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -112,9 +118,9 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
             if (state.routes.isEmpty()) Text("Noch keine lokalen Anbieter eingerichtet.")
             state.routes.filter { it.kind != ProviderKind.LOCAL_GGUF }.forEach { route ->
                 val models = state.catalogue.firstOrNull { it.provider == route.id }
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(route.id, style = MaterialTheme.typography.titleMedium)
+                Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(route.id, style = MaterialTheme.typography.titleLarge)
                         Text("${route.kind.label()} · ${models?.models?.size ?: 0} Modelle" +
                             if (models?.enabled == false) " · deaktiviert" else "")
                         Text(if (route.hasSecret) "Schlüssel im Gerätespeicher" else "Kein API-Schlüssel",
@@ -137,21 +143,30 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
             }
             HorizontalDivider()
             Text("Modell je Funktion", style = MaterialTheme.typography.titleLarge)
-            AppFunction.entries.forEach { role ->
-                val assignment = state.assignments.getValue(role)
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(), enabled = !busy,
-                    onClick = { editingRole = role },
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(role.label(), style = MaterialTheme.typography.labelLarge)
-                        Text(assignment.selection.label(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (assignment.unavailable) Text("Nicht verfügbar", color = MaterialTheme.colorScheme.error)
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column {
+                    AppFunction.entries.forEachIndexed { index, role ->
+                        val assignment = state.assignments.getValue(role)
+                        if (index != 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
+                        Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { editingRole = role }
+                            .heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(role.label(), style = MaterialTheme.typography.titleSmall)
+                                Text(assignment.selection.label(), style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (assignment.unavailable) Text("Nicht verfügbar", color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                            Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
-            Text("Lokale Modellkonfiguration. Remote-Zugang und Ausführung benötigen eine eigene Harwness-Verbindung.",
-                style = MaterialTheme.typography.bodySmall)
+            Text("Jede Funktion erhält ihr eigenes Modell. UIA und Hoststandard brauchen eine getrennte Verbindung.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
     if (editing) ProviderEditor(selectedRoute, { editing = false }) { route, secret ->
@@ -197,9 +212,9 @@ private fun ProviderEditor(original: ProviderRoute?, dismiss: () -> Unit,
         onDismissRequest = { key = ""; dismiss() },
         title = { Text(if (original == null) "Neuer Anbieter" else "Anbieter ändern") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { selectingKind = !selectingKind }, enabled = original == null) {
-                    Text(kind.label())
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FilledTonalButton(onClick = { selectingKind = !selectingKind }, enabled = original == null, modifier = Modifier.fillMaxWidth()) {
+                    Text(kind.label(), Modifier.weight(1f)); if(original==null) Text("⌄")
                 }
                 DropdownMenu(expanded = selectingKind, onDismissRequest = { selectingKind = false }) {
                     ProviderKind.entries.filter { it != ProviderKind.LOCAL_GGUF }.forEach { choice ->
@@ -209,13 +224,11 @@ private fun ProviderEditor(original: ProviderRoute?, dismiss: () -> Unit,
                         })
                     }
                 }
-                OutlinedTextField(id, { id = it }, singleLine = true, enabled = original == null,
-                    label = { Text("Name (a-z, Zahlen, -)") })
-                OutlinedTextField(endpoint, { endpoint = it }, singleLine = true, label = { Text("API-Adresse") })
-                OutlinedTextField(model, { model = it }, singleLine = true, label = { Text("Standardmodell (optional)") })
-                OutlinedTextField(key, { key = it }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    label = { Text(if (original?.hasSecret == true) "Neuer Schlüssel (optional)" else "API-Schlüssel") })
+                ProviderField("Name", id, { id = it }, "z. B. anthropic", enabled = original == null)
+                ProviderField("API-Adresse", endpoint, { endpoint = it }, "https://…", keyboardType = KeyboardType.Uri)
+                ProviderField("Standardmodell · optional", model, { model = it }, "Modell-ID")
+                ProviderField(if (original?.hasSecret == true) "Neuer Schlüssel · optional" else "API-Schlüssel",
+                    key, { key = it }, "Schlüssel eingeben", secret = true, keyboardType = KeyboardType.Password)
                 Text("Speichern lädt die Modelle vom eingegebenen Anbieter.", style = MaterialTheme.typography.bodySmall)
             }
         },
@@ -228,6 +241,24 @@ private fun ProviderEditor(original: ProviderRoute?, dismiss: () -> Unit,
         },
         dismissButton = { TextButton(onClick = { key = ""; dismiss() }) { Text("Abbrechen") } }
     )
+}
+
+@Composable
+private fun ProviderField(label: String, value: String, change: (String) -> Unit, placeholder: String,
+                          enabled: Boolean = true, secret: Boolean = false, keyboardType: KeyboardType = KeyboardType.Text) {
+    val c = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = c.onSurfaceVariant)
+        TextField(value, change, modifier = Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+            placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            shape = RoundedCornerShape(18.dp),
+            colors = TextFieldDefaults.colors(focusedContainerColor = c.surfaceContainerHighest,
+                unfocusedContainerColor = c.surfaceContainerHigh, disabledContainerColor = c.surfaceContainerLow,
+                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                disabledIndicatorColor = Color.Transparent),
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType, autoCorrectEnabled = false),
+            visualTransformation = if(secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None)
+    }
 }
 
 @Composable
@@ -248,7 +279,7 @@ private fun ModelChooser(role: AppFunction, catalogue: List<AppModelProvider>, d
                 } else {
                     val entry = requireNotNull(provider)
                     TextButton(onClick = { provider = null; query = "" }) { Text("‹ Anbieter") }
-                    OutlinedTextField(query, { query = it }, singleLine = true, label = { Text("Modell suchen") })
+                    ProviderField("Modell suchen", query, { query = it }, "Name oder Modell-ID")
                     androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 300.dp)) {
                         val models = entry.models.filter { it.contains(query, ignoreCase = true) }
                         items(models.size) { i ->
