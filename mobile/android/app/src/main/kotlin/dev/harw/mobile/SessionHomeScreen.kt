@@ -299,12 +299,20 @@ internal fun SessionHomeScreen(
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
         val listNotice = error?.let { stringResource(it) }
+        val projectNotice = state.projectsError.takeUnless { grouping != HomeGrouping.Projects }
+        val cachedNotices = listOfNotNull(
+            listNotice.takeIf { rows.isNotEmpty() },
+            projectNotice.takeIf { state.projectsLoaded },
+        ).distinct()
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = pageListPadding(top = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listNotice?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
+            if (cachedNotices.isNotEmpty()) item(key = "cached-refresh-status") {
+                CachedDirectoryRefreshStatus(cachedNotices)
+            }
+            listNotice?.takeIf { rows.isEmpty() }?.let { message -> item(key = "refresh-error") { StatusMessage(message, error = true) } }
             pinNotice?.let { note -> item(key = "pin-notice") { StatusMessage(note, error = true) } }
             if (legacy) item(key = "legacy-note") {
                 Text(stringResource(R.string.unified_home_warning), style = MaterialTheme.typography.bodySmall)
@@ -332,7 +340,7 @@ internal fun SessionHomeScreen(
                     TextButton(enabled = state.online, onClick = projectLinks.create) { Text(stringResource(R.string.unified_home_new_project)) }
                 }
                 // Both lists usually fail for the same reason; say it once.
-                state.projectsError?.takeUnless { it == listNotice }?.let { message ->
+                projectNotice?.takeUnless { state.projectsLoaded || it == listNotice }?.let { message ->
                     item(key = "project-error") { StatusMessage(message, error = true) }
                 }
                 projectLinks.suggestion?.let { suggestion ->
@@ -380,6 +388,27 @@ internal fun SessionHomeScreen(
             if (grouping == HomeGrouping.Sessions && canLoadMore) item(key = "more") {
                 TextButton(onClick = ::browseMore, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.unified_home_load_more)) }
             }
+        }
+    }
+}
+
+@Composable
+private fun CachedDirectoryRefreshStatus(messages: List<String>) {
+    var expanded by remember(messages) { mutableStateOf(false) }
+    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.mission_snapshot_refresh_failed),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(stringResource(if (expanded) R.string.mission_hide_details else R.string.mission_show_details))
+                }
+            }
+            if (expanded) messages.forEach { StatusMessage(it, error = true) }
         }
     }
 }
