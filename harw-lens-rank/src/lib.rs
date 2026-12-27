@@ -12,6 +12,9 @@
 //! `harw-lens-index::Bm25Index` und `harw-knowledge::KeywordRanker`, liegt
 //! ab jetzt einmal hier; siehe `bm25.rs` für die Herkunftsbegründung.
 //!
+//! [`occurrence::rrf_fuse_occurrences`] erhält Herkunft und Revision. Ungültige
+//! Eingaben ergeben dort `None`, eine gültige leere Liste ergibt `Some(vec![])`.
+//!
 //! # Nebenläufigkeit
 //! Alle Funktionen sind zustandslos und frei von innerer Veränderlichkeit;
 //! sie sind aus jedem Thread parallel aufrufbar, solange die Eingaben nicht
@@ -45,6 +48,7 @@ mod bm25;
 mod collapse;
 mod fuse;
 mod mmr;
+pub mod occurrence;
 mod pack;
 #[cfg(test)]
 mod test_support;
