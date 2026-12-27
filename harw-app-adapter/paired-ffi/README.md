@@ -1,0 +1,104 @@
+# Paired app integration
+
+Source baseline: 189 server branch at 836fa6d8f46e646e599e56f382d85bf1dc684e68. This standalone leaf supersedes the commitment-only and raw-port versions. It consumes RemoteHarwness::paired_app_port, PairedAppPort::current and bounded history. No new connection is opened.
+
+## Composition in the trusted native app process
+
+1. Keep the existing enrolled Arc<RemoteHarwness> and the authenticated RemoteSource that received the owner decision. NodeEnrollment::from_existing(client, installation, custody) checks the gateway and key pin. Supply installation facts from platform package/signature checks and the membership registry. The stable partition must distinguish tenant, user, app installation, profile and server. Keep intent custody separate from the installation recipient key. Install the resulting Arc with install(). Invalidate on logout, package, membership, session or key changes via revoke(reference) or disconnect(). Installing a replacement invalidates outstanding handles.
+2. For register_job(source, reference, issued, permissions), the native owner supplies the exact binding returned by Issuer::issue under the server membership guard. Never derive it from reserialized data. The owner delivers the matching WorkId, session, expiry, membership revision, installation key, actions and recipient pin over its authenticated approval path. Source identity and the 15-minute ceiling are checked at registration. Wrong or replaced ports fail closed. No grant creation RPC, arbitrary job selector, token or signer is available in Kotlin.
+3. Pass single_literal_slot only for a compiler-reviewed unprotected single slot. Legacy delivery supports one UTF-8 value. A reviewed browser group must omit single_literal_slot and use the separate page path below. Use the existing compiler's private slot binding when applying results. Never split a string to fit several slots or interpret markup.
+4. register_message is a distinct owner decision with its own session, expected cursor, binding and message key. register_response requires another grant and an independently authenticated ConfirmedTurn from the owner's message ledger. The send binding, sent intent, key, session, generation and cursor range must match. A conflicting mapping invalidates the parent. Do not construct ConfirmedTurn from queue position, visible text, latest turn or model output. Where no authenticated mapping exists, withhold the response handle. Only matching final assistant text is returned from bounded history pages.
+5. The native owner must retain the resolver and re-register from current authenticated state after process death. Use restore_job or restore_message for every re-enrollment of an existing operation.
+   The native first-issuance path creates the encrypted record before exposing
+   a reference. The restore path can only open an existing compatible record
+   and cannot send again, even through lookupRegisteredApp. A new operation
+   requires result permission as enforced by the server. Keep the custody directory and quarantine evidence private and persistent. Any missing or rolled-back state requires owner reconciliation. A local commitment cannot substitute for server budget settlement.
+
+## Kotlin entry points after binding generation
+
+Use lookupRegisteredApp(reference) after fresh issuance. Repeated lookups share the same durable intent fence. Use restoreRegisteredApp(reference) after authenticated restoration; restored write handles never resend. A missing handle means no access. job() exposes submitOnce, status, resultCommitment, canControl, control, resolveSlot and the legacy resolveText. resolveSlot returns one Literal(slotId, text, epoch, digest) after verifying the receipt. Match it against the live compiler revision and private slot mapping before applying. Slot identity is bound locally at issuance, not an additional server assertion. Legacy records missing the slot cannot be upgraded in place. Persisted commitment and independent recipient approval are mandatory for resolveText. After ambiguous delivery, observe status. Do not retry a mutation. Control requires the last observed revision. message() exposes submitTextOnce. responses().page(0, 0) starts the approved history window. Use the returned cursor to request older entries.
+
+The session owner and generated bindings must share one native library instance. No Android device or live provider validation is implied by this source.
+
+## Ordered in-place page results
+
+For an authenticated IssuedRegistration.page, construct PageApproval::from_issued
+with the exact owner binding, issued PageProjection and a nonblocking native
+observer of the live PageProjection and approved Snapshot on that visit. The
+observer must derive the current route, group, source, model and context from
+the owning compiler. Return None when the epoch changes, the data is unavailable
+or user consent is revoked. Never replay captured values as current state.
+
+Use register_page for first_issue only, otherwise restore_page. Require Result
+and Resolve and no single_literal_slot. Encrypted local intent pins the page.
+After resultCommitment, call resolvePage(). Only PageResult.Ready contains
+ordered literal IDs and values. Verify document, revision, receipt and exact
+private source mappings again on the UI commit thread. Apply the whole group
+to existing text nodes. Preserve anchors, navigation handlers, attributes and
+inline structure. Roles such as navigation, menu, prose and footnotes, their
+distinct scopes, original values and undo state belong to the compiler. Drop
+a stale group and re-observe. Never route a page through resolveText, invent
+missing slots, render model markup, or use the browser dialect for a reader.
+The shared protocol limits the canonical escaped batch JSON to 10 KiB,
+including metadata, and the sealed record to 64 KiB. Form smaller reviewed
+groups upstream as necessary. Do not truncate results or retry an execution.
+The current worker accepts Browser snapshots only. Reader groups await
+separate authorized worker support.
+
+## MobileCore native link composition
+
+The trusted native package owner links this crate as an rlib into the same
+cdylib that owns MobileCore. Generate the Kotlin namespace from that final
+library with UniFFI 0.32.2, mapping its library name to the package's actual
+soname. Do not load another copy of the enrollment registry.
+
+MobileCore::new restores the LocalNode (mobile/rust/src/identity.rs).
+core/route.rs and core/route/managed.rs construct the exact RemotePort held
+by backend.rs. NodeContext::from_transport_node only binds identity and
+profile. It cannot recover this connection. The owner must wire the following
+inside its native link lifecycle, outside the public Kotlin ABI.
+
+1. Bind registry::CallerRegistry::bind(&local, &custody, inspect, membership, decision)
+   from the trusted owner. inspect reads the current OS package, UID,
+   Android user, install instance and current signing certificate for the
+   authenticated caller. Reject shared UID, package replacement, certificate
+   rotation and IPC death before returning the snapshot. membership reads the
+   independently reviewed Association including the host signing lineage,
+   key roles, companion member key and caller installation key. decision
+   reads one immutable Decision from the authenticated owner ledger by
+   exact binding. No method is a foreign constructor. Never reconstruct
+   owner decisions from app data or the receipt being checked. Capture a weak reference to the exact
+   active Link. Call MobileVisit::capture(&remote, link.stop.clone(),
+   runtime.handle().clone(), installation.clone(), &local, registry,
+   &profile, resolve).
+   Use the existing LocalNode and SDK ConnectionProfile from the original
+   transport plus the authenticated owner membership node. Their fingerprints
+   must match the dedicated installation and gateway pins. The nonblocking resolve callback must check current Arc::ptr_eq on Link,
+   verified package/signing identity, profile epoch and membership revision,
+   returning that Link's remote.clone() only while authorized. Fail closed
+   on lock contention. Do not hold the state lock across capture or registration.
+   same_link alone accepts replacement. Never capture a constant port.
+2. NodeEnrollment::from_mobile(visit.clone(), installation, custody) checks
+   that binding and both existing custody keys. Call admit_mobile(reference,
+   &binding, observer) then install. Pass Some(Box::new(live_capture)) only
+   for an issued page. All other operations require None. Keep callbacks
+   nonblocking, backed by weak references to live owner state. Recheck owner
+   state on every disclosure and revoke affected references before grant changes.
+   Cancel the visit and disconnect before replacement or runtime shutdown.
+3. Independent processes require their own verified enrollment or a reviewed
+   typed companion boundary. No native pointer, bearer or key crosses IPC.
+
+This leaf provides the receiving API. MobileCore's private state callback,
+package validation, authenticated issuance delivery and app-specific key
+custody must be supplied by the owning package. No default enrollment exists.
+
+The registry matches the whole decision for each mobile grant, including
+the operation, exact binding, generation, expiry, rights, recipient, first
+issuance and target. Revocation is sticky for an existing handle. A dropped
+acknowledgment requires a new authenticated restore decision. CallerRegistry
+is an in-process view of existing owner state and never provisions a grant.
+
+The dedicated-peer path checks the local transport key against installation_key.
+It is not a companion grant. Do not substitute the companion key, equate the
+current certificate to a signing lineage, or open an unverified IPC path.
+Separate caller association and server-side revocation evidence are required.
