@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mission_history_count">Abgeschlossene Jobs (%1$d)</string>
+    <string name="mission_hide_completed">Angezeigte abgeschlossene Jobs ausblenden</string>
+    <string name="mission_restore_hidden">Ausgeblendete Jobs wieder anzeigen (%1$d)</string>
+    <string name="mission_no_active_jobs">Keine aktiven Jobs</string>
+    <string name="mission_snapshot_refresh_failed">Letzter bekannter Stand · Aktualisierung fehlgeschlagen</string>
+    <string name="mission_show_details">Details anzeigen</string>
+    <string name="mission_hide_details">Details ausblenden</string>
+</resources>
