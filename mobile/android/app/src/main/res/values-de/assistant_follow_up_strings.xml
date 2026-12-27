@@ -41,4 +41,9 @@
     <string name="assistant_follow_up_reload_queue">Wartende Nachrichten neu laden</string>
     <string name="assistant_follow_up_clear_failed">Der Zugriff ist beendet. Das Handy konnte nicht bestätigen, dass die wartenden Nachrichten dieses Chats gelöscht wurden.</string>
     <string name="assistant_follow_up_retry_clear">Wartende Nachrichten vom Handy löschen</string>
+    <string name="assistant_follow_up_access_pending">Wartende Nachrichten und gestoppte Texte siehst du wieder, sobald der Server den Zugriff bestätigt.</string>
+    <string name="assistant_follow_up_recover">Diese Nachricht ist vielleicht nur noch hier verfügbar. Kopiere sie, bevor du den Chat verlässt.</string>
+    <string name="assistant_follow_up_copy">Nachricht kopieren</string>
+    <string name="assistant_follow_up_copy_failed">Kopieren fehlgeschlagen. Lass den Chat geöffnet und versuche es erneut.</string>
+    <string name="assistant_follow_up_discard_copy">Kopie verwerfen</string>
 </resources>

@@ -41,4 +41,9 @@
     <string name="assistant_follow_up_reload_queue">Recargar mensajes pendientes</string>
     <string name="assistant_follow_up_clear_failed">El acceso ha terminado. Este teléfono no pudo confirmar que se borraran los mensajes pendientes de este chat.</string>
     <string name="assistant_follow_up_retry_clear">Borrar los mensajes pendientes de este teléfono</string>
+    <string name="assistant_follow_up_access_pending">Los mensajes pendientes y los textos detenidos volverán a mostrarse cuando el servidor confirme el acceso.</string>
+    <string name="assistant_follow_up_recover">Es posible que este mensaje solo esté disponible aquí. Cópialo antes de salir del chat.</string>
+    <string name="assistant_follow_up_copy">Copiar mensaje</string>
+    <string name="assistant_follow_up_copy_failed">No se pudo copiar el mensaje. Mantén este chat abierto e inténtalo de nuevo.</string>
+    <string name="assistant_follow_up_discard_copy">Descartar copia</string>
 </resources>

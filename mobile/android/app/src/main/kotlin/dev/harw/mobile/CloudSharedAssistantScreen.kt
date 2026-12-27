@@ -366,19 +366,20 @@ internal fun CloudSharedAssistantScreen(
                         }
                     }
                     MobileCloudAssistantSharedStatus.REVOKED -> item { Text(stringResource(R.string.cloud_shared_assistant_revoked)) }
-                    null -> if (idle) item { Text(stringResource(R.string.cloud_shared_assistant_no_status)) }
+                    null -> if (idle) item {
+                        Text(stringResource(R.string.cloud_shared_assistant_no_status))
+                        if (!followUps.clearFailed) AssistantQueueAccessNote()
+                    }
                 }
             }
         }
         notice?.let { id ->
             Text(stringResource(id), Modifier.padding(horizontal = pageInset, vertical = 6.dp), color = MaterialTheme.colorScheme.error)
         }
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = pageInset),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) waiting@{
+        ChatExtras(Modifier.padding(horizontal = pageInset)) waiting@{
             if (followUps.clearFailed) AssistantQueueWarning(followUps)
             if (!canRead) return@waiting
+            if (!followUps.clearFailed) AssistantQueueWarning(followUps) { canReadSharedHistory(snapshot?.status) }
             val writing = page == SharedPage.Conversation
             AssistantStoppedNotice(
                 followUps.stoppedText, canUse = draft.isBlank() && writing,
@@ -418,7 +419,6 @@ internal fun CloudSharedAssistantScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(stringResource(R.string.cloud_shared_assistant_recipient_disclosure), style = MaterialTheme.typography.bodySmall)
-                if (!followUps.clearFailed) AssistantQueueWarning(followUps)
                 ChatInput(
                     value = draft,
                     readOnly = followUps.adding,

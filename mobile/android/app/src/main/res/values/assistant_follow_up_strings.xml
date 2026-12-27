@@ -41,4 +41,9 @@
     <string name="assistant_follow_up_reload_queue">Reload waiting messages</string>
     <string name="assistant_follow_up_clear_failed">Access ended. This phone could not confirm deletion of the waiting messages for this chat.</string>
     <string name="assistant_follow_up_retry_clear">Delete waiting messages from this phone</string>
+    <string name="assistant_follow_up_access_pending">Waiting messages and stopped text reappear once the server confirms access.</string>
+    <string name="assistant_follow_up_recover">This message may only be available here. Copy it before leaving this chat.</string>
+    <string name="assistant_follow_up_copy">Copy message</string>
+    <string name="assistant_follow_up_copy_failed">Could not copy the message. Keep this chat open and try again.</string>
+    <string name="assistant_follow_up_discard_copy">Discard copy</string>
 </resources>
