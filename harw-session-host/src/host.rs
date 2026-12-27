@@ -1040,6 +1040,7 @@ impl SessionHost {
             identity,
             ordinary_presence,
             app_visit: Arc::new(AtomicBool::new(false)),
+            app_closed: None,
             transport_admission: None,
             hello_observer: None,
             client_domain: None,
@@ -2968,6 +2969,7 @@ pub struct HostConnection {
     identity: ClientIdentity,
     // Retirement is shared by every visit captured on this transport.
     app_visit: Arc<AtomicBool>,
+    app_closed: Option<tokio::sync::watch::Receiver<bool>>,
     transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     hello_observer: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     client_domain: Option<Arc<client_domains::Visit>>,
@@ -3145,7 +3147,18 @@ impl HostConnection {
     pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
         self.app_visit.store(true, Ordering::Release);
         self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = None;
         self.transport_admission = Some(current);
+    }
+
+    /// Bind only the exact authenticated client Onion session. Its live-table
+    /// sender disappears when the upgrade fails or the socket task exits,
+    /// even if a pending dispatch still owns the port.
+    #[doc(hidden)]
+    pub fn bind_app_job_carrier(&mut self, closed: tokio::sync::watch::Receiver<bool>) {
+        self.app_visit.store(true, Ordering::Release);
+        self.app_visit = Arc::new(AtomicBool::new(false));
+        self.app_closed = Some(closed);
     }
 
     /// Report the features a client offered, once, after its hello succeeded.
@@ -3239,6 +3252,7 @@ impl HostConnection {
             member,
             host: Arc::downgrade(&self.host),
             connection: Arc::downgrade(&self.app_visit),
+            closed: self.app_closed.clone().ok_or(HostError::Revoked)?,
             admitted: Arc::downgrade(admitted),
         };
         if !visit.current() {
@@ -8886,6 +8900,7 @@ pub struct AppJobVisit {
     member: crate::membership::VerifiedUserMembership,
     host: Weak<HostInner>,
     connection: Weak<AtomicBool>,
+    closed: tokio::sync::watch::Receiver<bool>,
     admitted: Weak<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -8916,7 +8931,9 @@ impl AppJobVisit {
         if retired.load(Ordering::Acquire) { return false; }
         if !self.host.upgrade().is_some_and(|host| {
             !host.is_draining() && !host.is_revoked(&self.identity)
-        }) || !self.admitted.upgrade().is_some_and(|current| current()) {
+        }) || !self.admitted.upgrade().is_some_and(|current| current())
+            || self.closed.has_changed().is_err() || *self.closed.borrow()
+        {
             retired.store(true, Ordering::Release);
             return false;
         }

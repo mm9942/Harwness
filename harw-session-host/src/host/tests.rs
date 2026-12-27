@@ -7302,6 +7302,11 @@ async fn app_job_visit_is_bound_to_the_exact_live_owner_transport() -> TestResul
     let flag = Arc::clone(&online);
     first.bind_transport_admission(Arc::new(move || flag.load(Ordering::Acquire)));
     second.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (_sender, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let (close, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
     let issued = first.app_job_visit().await?;
     let repeated = first.app_job_visit().await?;
     let parallel = second.app_job_visit().await?;
@@ -7314,11 +7319,25 @@ async fn app_job_visit_is_bound_to_the_exact_live_owner_transport() -> TestResul
     online.store(true, Ordering::Release);
     assert!(!repeated.current() && first.app_job_visit().await.is_err());
     first.bind_transport_admission(Arc::new(|| true));
+    assert!(first.app_job_visit().await.is_err());
+    let (socket, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
     let rebound = first.app_job_visit().await?;
     assert!(rebound.current() && !issued.same_connection(&rebound));
-    drop(first);
-    assert!(!rebound.current() && parallel.current());
-    fx.host.revoke_connection(identity(42).connection);
+    drop(socket);
+    assert!(!rebound.current() && first.app_job_visit().await.is_err());
+    assert!(parallel.current());
+    close.send_replace(true);
     assert!(!parallel.current());
+    let (_live, closed) = tokio::sync::watch::channel(false);
+    first.bind_app_job_carrier(closed);
+    let last = first.app_job_visit().await?;
+    drop(first);
+    assert!(!last.current());
+    let (_active, closed) = tokio::sync::watch::channel(false);
+    second.bind_app_job_carrier(closed);
+    let revoked = second.app_job_visit().await?;
+    fx.host.revoke_connection(identity(42).connection);
+    assert!(!revoked.current());
     Ok(())
 }
