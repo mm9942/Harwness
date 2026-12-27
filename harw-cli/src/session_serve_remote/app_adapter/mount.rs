@@ -216,12 +216,12 @@ impl GrantIndex for Index {
 }
 
 /// Held only by the local Workbench approval executor, never by a client.
-pub(crate) struct Issuer(Index);
+pub(in crate::session_serve_remote) struct Issuer(Index);
 
 /// Construct inside the reviewed effect with its budget reservation held.
 /// The approval digest covers app identity/lineage, route, input, memory
 /// choice, recipient, operation set and the scoped allocation.
-pub(crate) struct ReviewedInstallation {
+struct ReviewedInstallation {
     pub job: WorkId,
     pub session: SessionId,
     pub generation: u32,
@@ -242,7 +242,9 @@ pub(crate) struct ReviewedInstallation {
 impl Issuer {
     /// Return the binding only after durable publication. An uncertain
     /// acknowledgement can be reconciled with the identical reviewed effect.
-    pub(crate) fn issue(
+    // Private until the typed Workbench approval callback can call this
+    // under its live owner reservation. No crate-wide issuance entry.
+    fn issue(
         &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation,
     ) -> Result<[u8; 32], HostError> {
         let index = &self.0;
