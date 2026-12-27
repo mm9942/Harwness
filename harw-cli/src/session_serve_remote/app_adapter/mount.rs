@@ -149,6 +149,20 @@ impl Index {
     }
 }
 
+pub(super) fn read_grant(
+    store: &FsJobRecordStore,
+    job: &WorkId,
+) -> Result<(harw_job_store::RecordLock, Vec<u8>), PortError> {
+    let records = store.records();
+    let name = format!("grant-{}", job.as_str());
+    let read = || records.read_control(&name, 8192)
+        .map_err(|_| PortError::Revoked)?.ok_or(PortError::Revoked);
+    // Do not create a lock file for each unknown remote ID.
+    read()?;
+    let hold = records.lock_shared(&name).map_err(|_| PortError::Revoked)?;
+    Ok((hold, read()?))
+}
+
 impl GrantIndex for Index {
     fn with_current<T>(
         &self,
@@ -159,15 +173,7 @@ impl GrantIndex for Index {
         let mut effect = Some(effect);
         let mut reply = None;
         self.members.with_endpoint_members(std::slice::from_ref(member), &mut || {
-            let records = self.records.records();
-            let name = format!("grant-{}", request.job().as_str());
-            // Unknown remote IDs must not allocate lock files.
-            if records.read_control(&name, 8192).map_err(|_| PortError::Revoked)?.is_none() {
-                return Err(PortError::Revoked);
-            }
-            let _hold = records.lock_shared(&name).map_err(|_| PortError::Revoked)?;
-            let bytes = records.read_control(&name, 8192).map_err(|_| PortError::Revoked)?
-                .ok_or(PortError::Revoked)?;
+            let (_hold, bytes) = read_grant(&self.records, request.job())?;
             let (permit, job) = self.resolve(member, request, &bytes).map_err(|_| PortError::Revoked)?;
             self.live(member, &permit).map_err(|_| PortError::Revoked)?;
             reply = Some(effect.take().ok_or(PortError::Revoked)?(&job));

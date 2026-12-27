@@ -146,6 +146,16 @@ impl ApprovedJob {
             self.submit(store)?;
         }
         let row = self.load(store)?;
+        if row.job.state == JobState::Running {
+            let lease = row.lease.clone().ok_or(HostError::Revoked)?;
+            let claim = JobClaim {
+                job: row.job.clone(),
+                scope: row.scope.clone(),
+                token: lease.token(),
+                lease,
+            };
+            self.check_claim(store, &claim)?;
+        }
         if matches!(request, Request::Submit { .. })
             && (row.cancellation.is_some() || row.job.state == JobState::Cancelled)
         {
@@ -205,3 +215,6 @@ impl<I: GrantIndex + Send + Sync> harw_session_host::host::AppJobService for Ser
         })
     }
 }
+
+#[cfg(test)]
+mod tests;
