@@ -6,6 +6,7 @@ mod reader;
 mod roots;
 mod sandbox;
 #[cfg(test)]
+#[path = "metadata/vm_tests.rs"]
 mod vm;
 
 use std::{

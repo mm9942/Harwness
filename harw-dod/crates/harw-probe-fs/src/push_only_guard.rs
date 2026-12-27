@@ -38,7 +38,7 @@
 #[cfg(test)]
 mod tests {
     /// Alle Produktivmodule und die bisherigen Adapter. Der reine
-    /// VM-Testlistener in metadata/vm.rs ist die Gegenstelle der Sonde.
+    /// VM-Testlistener in metadata/vm_tests.rs ist die Gegenstelle der Sonde.
     const SOURCE_FILES: &[(&str, &str)] = &[
         ("main.rs", include_str!("main.rs")),
         ("cli.rs", include_str!("cli.rs")),
