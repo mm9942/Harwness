@@ -415,6 +415,9 @@ fn models_intercept(args: &str, ctx: &LocalCommandContext<'_>) -> Option<LocalIn
             })
         }
         Some("session") if words.next().is_none() => intercept(ctx.live_model_command, ctx),
+        Some("manage") if words.next().is_none() => Some(LocalIntercept::OpenOverlay(Box::new(
+            crate::model_admin_screen::ModelAdminScreen::new(),
+        ))),
         Some("uia") if words.next().is_none() => intercept("/uia-model", ctx),
         None | Some("show") if words.clone().next().is_none() => {
             let view = match ctx.config {

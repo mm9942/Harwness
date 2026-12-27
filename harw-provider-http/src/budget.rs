@@ -1108,15 +1108,28 @@ impl ProviderBudgetRegistry {
     ///
     /// # Description
     /// Provider-Bucket aus `provider.rate_limit`, Modell-Buckets aus
-    /// `rate_limit` jedes `config.models`-Eintrags mit `provider ==
-    /// provider_id` (unter ID und Aliasen). Modell-Buckets dieses Providers,
-    /// die nicht mehr konfiguriert sind, werden aus der Registry entfernt.
+    /// `rate_limit` jedes Modells aus `ResolvedConfig::models_of(provider_id)`
+    /// (unter ID und Aliasen). Modell-Buckets dieses Providers, die nicht mehr
+    /// konfiguriert sind, werden aus der Registry entfernt.
+    ///
+    /// # Errors
+    /// [`crate::HttpProviderError::Decode`], wenn das `rate_limit` eines
+    /// Modells ungültig ist; die Registry bleibt dann unverändert.
     pub fn configure_provider(
         &self,
         provider_id: &str,
         provider: &harw_config::ProviderToml,
         config: &harw_config::ResolvedConfig,
-    ) -> ProviderBudgets {
+    ) -> crate::HttpProviderResult<ProviderBudgets> {
+        // `ResolvedConfig::validate` prüft nur die alte Map; ein dort
+        // verdeckter Eintrag wird deshalb hier geprüft, bevor sich ein Bucket
+        // ändert.
+        let models = config.models_of(provider_id);
+        for model in &models {
+            model
+                .validate()
+                .map_err(|error| crate::HttpProviderError::Decode(error.to_string()))?;
+        }
         let provider_limits = provider
             .rate_limit
             .as_ref()
@@ -1126,12 +1139,6 @@ impl ProviderBudgetRegistry {
             provider: self.configure(provider_id, None, provider_limits),
             ..ProviderBudgets::default()
         };
-        let mut models: Vec<&harw_config::ModelToml> = config
-            .models
-            .values()
-            .filter(|model| model.provider == provider_id)
-            .collect();
-        models.sort_by(|left, right| left.id.cmp(&right.id));
         let mut configured: BTreeSet<String> = BTreeSet::new();
         for model in models {
             let limits = model
@@ -1150,7 +1157,7 @@ impl ProviderBudgetRegistry {
                     .as_ref()
                     .is_none_or(|model| configured.contains(model))
         });
-        budgets
+        Ok(budgets)
     }
 
     /// Momentaufnahmen aller Buckets, sortiert nach Schlüssel.
@@ -1555,7 +1562,7 @@ mod tests {
             .models
             .insert("gpt-mini".to_owned(), model_toml("gpt-mini", &[], None)?);
 
-        let budgets = registry.configure_provider("openai", &provider, &config);
+        let budgets = registry.configure_provider("openai", &provider, &config)?;
         assert!(!budgets.is_empty());
         assert_eq!(budgets.snapshot().len(), 2);
 
@@ -1582,10 +1589,101 @@ mod tests {
         config
             .models
             .insert("gpt-5".to_owned(), model_toml("gpt-5", &[], None)?);
-        let budgets = registry.configure_provider("openai", &provider, &config);
+        let budgets = registry.configure_provider("openai", &provider, &config)?;
         assert_eq!(budgets.snapshot().len(), 1);
         assert!(registry.get("openai", Some("gpt-5")).is_none());
         assert_eq!(registry.snapshots().len(), 1);
+        Ok(())
+    }
+
+    /// Legt `provider/m` nur im Index ab, wie es die Discovery für jedes
+    /// gelesene Modell tut.
+    fn insert_indexed(
+        config: &mut harw_config::ResolvedConfig,
+        provider: &str,
+        aliases: &[&str],
+        context_window: u64,
+        tokens_per_minute: u64,
+    ) -> TestResult<harw_config::ModelToml> {
+        let mut model = model_toml(
+            "m",
+            aliases,
+            Some(harw_config::RateLimitToml {
+                tokens_per_minute: Some(tokens_per_minute),
+                ..harw_config::RateLimitToml::default()
+            }),
+        )?;
+        model.provider = provider.to_owned();
+        model.context_window = Some(context_window);
+        config.model_index.insert(
+            harw_config::ModelRef::new(provider, "m"),
+            harw_config::ModelEntry {
+                effective: model.clone(),
+                reported: model.clone(),
+                own_fields: BTreeSet::new(),
+                file: None,
+            },
+        );
+        Ok(model)
+    }
+
+    #[tokio::test]
+    async fn two_providers_with_one_model_id_get_their_own_budgets() -> TestResult {
+        // Stehende Uhr, damit zwischen Belegen und Prüfen nichts nachläuft.
+        let registry = ProviderBudgetRegistry::with_clock(ManualClock::new());
+        let provider = provider_toml(None)?;
+        let mut config = harw_config::ResolvedConfig::default();
+        insert_indexed(&mut config, "a", &["kurz-a"], 1000, 1_000)?;
+        // Die alte Map behält nur den zuletzt gelesenen Eintrag.
+        let last = insert_indexed(&mut config, "b", &[], 2000, 5_000)?;
+        config.models.insert("m".to_owned(), last);
+
+        let a = registry.configure_provider("a", &provider, &config)?;
+        let b = registry.configure_provider("b", &provider, &config)?;
+        for (name, tokens, context) in [("a", 1_000, 1000), ("b", 5_000, 2000)] {
+            let bucket = registry.get(name, Some("m")).ok_or("model bucket")?;
+            assert_eq!(bucket.limits().tokens_per_minute, Some(tokens), "{name}");
+            assert_eq!(
+                config
+                    .find_model(&harw_config::ModelRef::new(name, "m"))
+                    .and_then(|model| model.context_window),
+                Some(context),
+                "{name}"
+            );
+        }
+
+        let _permit = a.acquire("kurz-a", 400, 0).await?;
+        assert_eq!(a.snapshot()[0].tokens_available, Some(600));
+        assert_eq!(b.snapshot()[0].tokens_available, Some(5_000));
+        Ok(())
+    }
+
+    #[test]
+    fn an_invalid_shadowed_rate_limit_is_refused_without_changing_a_bucket() -> TestResult {
+        let registry = ProviderBudgetRegistry::new();
+        let provider = provider_toml(Some(harw_config::RateLimitToml {
+            tokens_per_minute: Some(10_000),
+            ..harw_config::RateLimitToml::default()
+        }))?;
+        let mut config = harw_config::ResolvedConfig::default();
+        insert_indexed(&mut config, "a", &[], 1000, 0)?;
+        let last = insert_indexed(&mut config, "b", &[], 2000, 5_000)?;
+        config.models.insert("m".to_owned(), last);
+        assert!(
+            config.validate().is_ok(),
+            "the old check does not see the shadowed entry"
+        );
+
+        let Err(error) = registry.configure_provider("a", &provider, &config) else {
+            return Err("a zero limit must be refused".into());
+        };
+        let text = error.to_string();
+        assert!(text.contains("model 'm' (provider 'a')"), "{text}");
+        assert!(text.contains("tokens_per_minute"), "{text}");
+        assert!(registry.snapshots().is_empty());
+
+        registry.configure_provider("b", &provider, &config)?;
+        assert!(registry.get("b", Some("m")).is_some());
         Ok(())
     }
 

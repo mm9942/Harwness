@@ -82,6 +82,7 @@ impl ApprovedRoute {
             || config.harness.default_model.as_ref() != Some(&self.model.id)
             || !config.providers.is_empty()
             || !config.models.is_empty()
+            || !config.model_index.is_empty()
         {
             return None;
         }
@@ -360,6 +361,19 @@ mod tests {
         route.install(&mut config).ok_or("configuration")?;
         assert_eq!(config.providers.len(), 1);
         assert_eq!(config.models.len(), 1);
+        assert!(route.install(&mut config).is_none());
+        // A leftover index entry would shadow the signed model.
+        config.providers.clear();
+        config.models.clear();
+        config.model_index.insert(
+            harw_config::ModelRef::new("approved", "exact"),
+            harw_config::ModelEntry {
+                effective: model.clone(),
+                reported: model.clone(),
+                own_fields: std::collections::BTreeSet::new(),
+                file: None,
+            },
+        );
         assert!(route.install(&mut config).is_none());
         signed.model = Some("different".into());
         assert!(ApprovedRoute::select("agent", &signed, &provider, &model).is_none());

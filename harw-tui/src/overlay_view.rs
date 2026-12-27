@@ -86,6 +86,17 @@ pub(crate) trait OverlayView: std::fmt::Debug {
     /// Übernimmt eine Fehlermeldung des [`Self::refresh_command`]-Befehls.
     fn apply_error(&mut self, _text: &str) {}
 
+    /// Folgeabruf, der aus der letzten Antwort entsteht. Er läuft wie
+    /// [`OverlayOutcome::Fetch`].
+    fn take_followup(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Eingefügter Text; `true`: verbraucht, nichts geht in die Eingabezeile.
+    fn handle_paste(&mut self, _text: &str) -> bool {
+        false
+    }
+
     /// Report a typed command completion separately from a later data refresh.
     fn apply_command_result(
         &mut self,

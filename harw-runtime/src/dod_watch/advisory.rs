@@ -184,7 +184,10 @@ impl SecurityProcessor {
             .values()
             .filter(|row| row.id == model_id && row.provider == provider_id)
             .count();
-        if rows > 1 || (rows == 0 && !provider.models.iter().any(|id| id == model_id)) {
+        let known = config
+            .find_model(&harw_config::ModelRef::new(provider_id, model_id))
+            .is_some();
+        if rows > 1 || (!known && !provider.models.iter().any(|id| id == model_id)) {
             return Err(AssessmentError::Unavailable);
         }
         let mut exact = config.clone();
@@ -286,7 +289,10 @@ pub async fn assess(
     request.model_id = Some(processor.model_id.clone());
     let tokens = u64::from(budget.tokens);
     let output = tokens
-        .checked_sub(estimate_request_tokens(&request, &TokenCalibration::default()))
+        .checked_sub(estimate_request_tokens(
+            &request,
+            &TokenCalibration::default(),
+        ))
         .filter(|room| *room > 0)
         .and_then(|room| u32::try_from(room).ok())
         .ok_or(AssessmentError::Budget)?;
@@ -372,10 +378,7 @@ mod tests {
             assert!(request.stream.is_none() && request.cancel.is_some());
             assert_eq!(request.system_prompt, ASSESSOR);
             assert_eq!(request.history.items().len(), 1);
-            assert_eq!(
-                request.history.last_user_text(),
-                Some(r#"{"rule":"exec"}"#)
-            );
+            assert_eq!(request.history.last_user_text(), Some(r#"{"rule":"exec"}"#));
             assert!(
                 request
                     .max_output_tokens
@@ -413,6 +416,56 @@ mod tests {
             Err(error) => Err(error),
         };
         (result, calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_route_known_only_by_its_provider_and_model_pair_is_accepted() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let mut config = ResolvedConfig::default();
+        for name in ["security", "other"] {
+            config.providers.insert(
+                name.to_owned(),
+                toml::from_str(&format!(
+                    "name = \"{name}\"\napi = \"openai-chat\"\n\
+                     base_url = \"https://{name}.example/v1\"\nauth_header = \"none\"\n"
+                ))?,
+            );
+        }
+        let entry = |provider: &str| {
+            toml::from_str::<harw_config::ModelToml>(&format!(
+                "id = \"small\"\nprovider = \"{provider}\"\n"
+            ))
+        };
+        // The old map holds only the entry of the other provider.
+        config.models.insert("small".to_owned(), entry("other")?);
+        let row = entry("security")?;
+        config.model_index.insert(
+            harw_config::ModelRef::new("security", "small"),
+            harw_config::ModelEntry {
+                effective: row.clone(),
+                reported: row,
+                own_fields: std::collections::BTreeSet::new(),
+                file: None,
+            },
+        );
+        let build = |provider: &str, model: &str| {
+            SecurityProcessor::from_config(
+                &config,
+                home.path(),
+                None,
+                provider,
+                model,
+                ExactRequestAdmission::new(|| true),
+            )
+            .map(|processor| processor.provider_id.as_str().to_owned())
+        };
+        assert_eq!(build("security", "small"), Ok("security".to_owned()));
+        assert_eq!(
+            build("security", "unknown"),
+            Err(AssessmentError::Unavailable)
+        );
+        assert_eq!(build("missing", "small"), Err(AssessmentError::Unavailable));
+        Ok(())
     }
 
     #[tokio::test]

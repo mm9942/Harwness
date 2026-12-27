@@ -34,8 +34,12 @@ Configuration
            | remove NAME | enable NAME | disable NAME
            | scan [NAME] [--free-only] [--prune]
   model                                         List models (alias: models)
-  model list | scan [NAME] [--free-only] [--prune] | add [PROVIDER/MODEL]
-        | remove PROVIDER/MODEL | default ID | internal … | catalog [--refresh]
+  model list | info PROVIDER/MODEL | add [PROVIDER/MODEL] | edit PROVIDER/MODEL …
+        | remove PROVIDER/MODEL | hide|unhide PROVIDER/MODEL… | seen PROVIDER [MODEL…]
+        | visibility PROVIDER all|only|except [MODEL…] | favorite PROVIDER/MODEL [--off]
+        | move PROVIDER/MODEL PLACE | test PROVIDER[/MODEL] [--set-default]
+        | preset list|show|use|save|delete … | scan [NAME] [--free-only] [--prune]
+        | roles … | image … | internal … | default ID | catalog [--refresh]
   auth login | token | import | status | prune [PROVIDER]
   project trust | untrust | status [DIR]
 
@@ -94,6 +98,9 @@ System
 forward all following arguments unchanged, including ones with a leading
 hyphen. They correspond to the chat commands `/skills`, `/plugins`,
 `/memory` and `/context-proposal`.
+
+The `model` commands and the `/models manage` view in the chat are described in
+[Manage models](setup/model-management.md).
 
 `dod install --print-systemd [UNIT]` (formerly `harw install
 --print-systemd`) prints the systemd system units that are embedded from

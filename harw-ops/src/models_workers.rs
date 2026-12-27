@@ -152,7 +152,7 @@ pub(crate) fn handle_worker(
             // Lebenszyklus der ausdrücklichen Wahl vor jeder Persistenz: ein
             // abgeschaltetes Modell wird abgelehnt, ein abgekündigtes nur
             // mit Warnung gespeichert.
-            lifecycle_warning = crate::live_model::enforce_lifecycle(&provider, &model)?;
+            lifecycle_warning = crate::live_model::enforce_lifecycle(config, &provider, &model)?;
             UiaWorkerModelChoice::Fixed { provider, model }
         }
     };

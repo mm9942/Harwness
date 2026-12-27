@@ -14,6 +14,7 @@ const CATALOG_SOURCES: &[(&str, &str)] = &[
     ("agents", include_str!("locales/agents.json")),
     ("mission", include_str!("locales/mission.json")),
     ("history", include_str!("locales/history.json")),
+    ("model_admin", include_str!("locales/model_admin.json")),
     ("personal", include_str!("locales/personal.json")),
     ("outreach", include_str!("locales/outreach.json")),
     ("uia_live", include_str!("locales/assistant/uia_live.json")),
