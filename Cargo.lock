@@ -5241,6 +5241,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-python-core"
+version = "0.11.0"
+dependencies = [
+ "harw-digest",
+ "harw-macros",
+ "harw-test-support",
+ "harw-untrusted-text",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-registry-defaults"
 version = "0.11.0"
 dependencies = [
