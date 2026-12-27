@@ -96,5 +96,10 @@ fn external_account_reference_is_persisted_per_role_but_never_native_authority()
     let invalid=AppModelSelection::External{provider:"chatgpt-plan".into(),account:"raw-secret-token".into(),model:"gpt-fixture".into()};
     assert!(super::profile::set(root.path(),&config,AppModelRole::Chat,invalid).is_err());
     assert_eq!(super::profile::load(root.path()).map_err(ctx("verify earlier selection"))?,saved);
+    let mut tampered=saved.clone();
+    tampered.set(AppModelRole::Chat,AppModelSelection::External{provider:"chatgpt-plan".into(),account:"a".repeat(64),model:"SK-like-secret".into()});
+    std::fs::write(root.path().join(super::profile::FILE_NAME),toml::to_string(&tampered).map_err(ctx("tampered fixture"))?)
+        .map_err(ctx("fixture write"))?;
+    assert!(super::profile::load(root.path()).is_err());
     Ok(())
 }

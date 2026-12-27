@@ -39,7 +39,7 @@ impl AppModelSelection {
         let Self::External{provider,account,model}=self else{return false};
         !provider.is_empty()&&provider.len()<=64&&provider.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||matches!(c,b'-'|b'_'|b'.'))&&
             account.len()==64&&account.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&
-            !model.is_empty()&&model.len()<=128&& !model.starts_with("sk-")&&model.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'|b':'|b'/'))
+            !model.is_empty()&&model.len()<=128&& !model.get(..3).is_some_and(|p|p.eq_ignore_ascii_case("sk-"))&&model.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'|b':'|b'/'))
     }
 }
 
@@ -89,6 +89,9 @@ pub fn catalog(config: &ResolvedConfig) -> Vec<AppProviderModels> {
 }
 
 impl AppModelBindings {
+    pub(super) fn valid_external_references(&self)->bool {
+        self.roles.values().all(|selection|!matches!(selection,AppModelSelection::External{..})||selection.valid_external_reference())
+    }
     #[must_use]
     pub fn selection(&self, role: AppModelRole) -> AppModelSelection {
         self.roles.get(&role).cloned().unwrap_or_default()

@@ -205,3 +205,32 @@ class HarwExternalDocumentTranslation private constructor(
         }
     }
 }
+
+/** One exact external Chat role and user-reviewed draft. Account transport
+ * remains with the owning app. No page, implicit conversation history or tool
+ * capability enters this native permit. */
+class HarwExternalChat private constructor(private val permit:uniffi.harw_mobile_ffi.ExternalChatPermit):AutoCloseable {
+    val review:uniffi.harw_mobile_ffi.ExternalChatReview=permit.review()
+    private val closed=AtomicBoolean(false)
+    fun isCurrent(prompt:String)=!closed.get() && permit.isCurrent(prompt)
+    suspend fun takeConfirmed(prompt:String)=withContext(Dispatchers.IO){permit.takeConfirmed(prompt)}
+    suspend fun finishConfirmed(prompt:String,text:String,tokens:ULong)=
+        withContext(Dispatchers.IO){permit.finishConfirmed(prompt,text,tokens)}
+    fun cancel(){if(!closed.get())permit.cancel()}
+    override fun close(){if(closed.compareAndSet(false,true))try{permit.cancel()}finally{permit.close()}}
+    companion object{
+        suspend fun prepare(context:Context,choice:HarwExternalDocumentTranslation.Companion.Choice,prompt:String):HarwExternalChat{
+            val retained=AtomicReference<HarwExternalChat?>()
+            try{
+                val result=withContext(Dispatchers.IO){
+                    val app=context.applicationContext
+                    ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use {store->
+                        val permit=store.prepareExternalChat(choice.provider,choice.accountRef,choice.model,prompt)
+                        try{HarwExternalChat(permit).also{retained.set(it)}}catch(e:Throwable){permit.close();throw e}
+                    }
+                }
+                retained.set(null);return result
+            }finally{retained.getAndSet(null)?.close()}
+        }
+    }
+}

@@ -1,10 +1,10 @@
 //! One reviewed, frozen live document, compiled into the fewest consecutive
 //! protected-group requests that fit the selected model's measured budget.
 //! No browser URL, node ID, selector, navigation or fetching is sent to the model.
-use super::{ProviderStore, ensure_outside_runtime, internal, ROUTE_WRITES,
+use super::{ProviderStore, ensure_outside_runtime, internal, ROUTE_WRITES,app_models::ExternalRolePin,
     local_translation::{Pin, unavailable, LocalPageFrame,LocalPageCandidate,LocalPagePatch}};
-use crate::{home::AppHome,secrets::KeystoreSecretResolver,types::MobileError};
-use harw_config::app_models::{AppModelRole,AppModelSelection,profile};
+use crate::{secrets::KeystoreSecretResolver,types::MobileError};
+use harw_config::app_models::{AppModelRole,AppModelSelection};
 use harw_frontend_ir::document::{self,DocumentPlan,Limits,Measure};
 use harw_types::cancel::{CancelReason,CancelToken};
 use std::{collections::VecDeque,sync::{Arc,Mutex},time::{Duration,Instant}};
@@ -123,17 +123,13 @@ struct Awaiting{index:u32,output:u32,count:usize}
 struct ExternalState{payloads:VecDeque<Payload>,awaiting:Option<Awaiting>,next:u32,values:Vec<String>}
 #[derive(uniffi::Object)]
 pub struct ExternalDocumentPermit{
-    home:AppHome,selection:AppModelSelection,assignment_epoch:u64,review:ExternalDocumentReview,
+    pin:ExternalRolePin,review:ExternalDocumentReview,
     plan:DocumentPlan,created:Instant,state:Mutex<Option<ExternalState>>,
 }
 impl ExternalDocumentPermit{
     fn current(&self,fresh:&LocalPageFrame)->bool{
         if self.created.elapsed()>DOCUMENT_TTL||self.plan.snapshot()!=&fresh.snapshot(){return false;}
-        let Ok(_lock)=ROUTE_WRITES.lock() else{return false;};
-        let active=harw_home::active_profile_name(self.home.home());
-        harw_home::profile_dir(self.home.home(),&active).is_ok_and(|p|p==self.home.profile_dir())&&
-            super::app_models::assignment_epoch(self.home.profile_dir(),AppModelRole::Translation)==self.assignment_epoch&&
-            profile::load(self.home.profile_dir()).is_ok_and(|s|s.selection(AppModelRole::Translation)==self.selection)
+        self.pin.current()
     }
 }
 #[uniffi::export]
@@ -144,21 +140,15 @@ impl ProviderStore{
         source_locale:String,target_locale:String,frame:LocalPageFrame)->Result<Arc<ExternalDocumentPermit>,MobileError>{
         ensure_outside_runtime()?;
         let selection=AppModelSelection::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
-        if !selection.valid_external_reference(){return Err(unavailable());}
         let _lock=ROUTE_WRITES.lock().map_err(|_|unavailable())?;
-        let active=harw_home::active_profile_name(self.home.home());
-        if harw_home::profile_dir(self.home.home(),&active).map_err(|_|unavailable())?!=self.home.profile_dir()||
-            profile::load(self.home.profile_dir()).map_err(|_|unavailable())?.selection(AppModelRole::Translation)!=selection{
-            return Err(unavailable());}
+        let pin=ExternalRolePin::capture(&self.home,AppModelRole::Translation,selection)?;
         // The authorized external catalogue currently supplies IDs, not model
         // limits. Use bounded conservative defaults rather than invented metadata.
         let(plan,payloads,reserved)=compile_payloads(&source_locale,&target_locale,&frame,Limits::from_model(None,None))?;
         let review=ExternalDocumentReview{provider,account,model,source_locale,target_locale,
             values_count:frame.literals.len() as u32,planned_requests:payloads.len() as u32,
             total_input_bytes:payloads.iter().map(|p|p.text.len() as u32).sum(),reserved_output_tokens:reserved};
-        Ok(Arc::new(ExternalDocumentPermit{home:self.home.clone(),selection,
-            assignment_epoch:super::app_models::assignment_epoch(self.home.profile_dir(),AppModelRole::Translation),
-            review,plan,created:Instant::now(),state:Mutex::new(Some(ExternalState{payloads:payloads.into(),
+        Ok(Arc::new(ExternalDocumentPermit{pin,review,plan,created:Instant::now(),state:Mutex::new(Some(ExternalState{payloads:payloads.into(),
             awaiting:None,next:0,values:Vec::new()}))}))
     }
 }

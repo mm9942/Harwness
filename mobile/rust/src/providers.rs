@@ -15,7 +15,7 @@ mod local_document;
 #[cfg(feature = "app-provider-management")]
 pub use local_document::{LocalDocumentPermit,LocalDocumentReview,ExternalDocumentPermit,ExternalDocumentReview,ExternalDocumentBatch};
 #[cfg(feature = "app-provider-management")]
-pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit};
+pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit,ExternalChatReview,ExternalChatRequest,ExternalChatPermit};
 #[cfg(feature = "app-provider-management")]
 pub use local_translation::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit, LocalPageRole, LocalPageLiteral, LocalPageFrame, LocalPagePatch, LocalPageCandidate, LocalPagePermit};
 pub use app_models::{AppFunction, AppModelAssignment, AppModelChoice, AppModelProvider};
@@ -2234,6 +2234,31 @@ mod tests {
         malformed.take_confirmed_batch(frame(),0)?;
         assert!(malformed.accept_batch(frame(),0,"{\"values\":[\"one\"]}".into(),1).is_err());
         assert!(malformed.accept_batch(frame(),0,answer,100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn external_chat_is_exact_role_pinned_one_shot_and_no_native_route()->TestResult{
+        let(_dir,_keys,store)=store()?;
+        let provider="chatgpt-plan".to_owned();let account="b".repeat(64);let model="fixture".to_owned();
+        let selection=AppModelChoice::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
+        let prepare=||store.prepare_external_chat(provider.clone(),account.clone(),model.clone(),"hello".into());
+        store.set_app_model_assignment(AppFunction::Translation,selection.clone())?;
+        assert!(prepare().is_err());
+        store.set_app_model_assignment(AppFunction::Chat,selection.clone())?;
+        assert!(store.prepare_local_chat("hello".into()).is_err());
+        let approved=prepare()?;
+        assert!(!approved.is_current("hello".into()));
+        let request=approved.take_confirmed("hello".into())?;
+        assert_eq!(request.prompt,"hello");
+        assert!(approved.is_current("hello".into()));
+        assert!(!approved.is_current("different".into()));
+        assert_eq!(approved.finish_confirmed("hello".into(),"reply".into(),10)?,"reply");
+        assert!(approved.finish_confirmed("hello".into(),"reply".into(),10).is_err());
+        let stale=prepare()?;
+        store.set_app_model_assignment(AppFunction::Chat,AppModelChoice::Disabled)?;
+        store.set_app_model_assignment(AppFunction::Chat,selection)?;
+        assert!(stale.take_confirmed("hello".into()).is_err());
         Ok(())
     }
 

@@ -16,6 +16,31 @@ fn advance_assignment(profile:&Path,role:AppModelRole) {
     let epoch=epochs.entry((profile.to_path_buf(),role)).or_default();*epoch=epoch.wrapping_add(1);
 }
 
+/// Shared typed external reference pin; never grants native network authority.
+#[cfg(feature="app-provider-management")]
+pub(super) struct ExternalRolePin{
+    home:crate::home::AppHome,role:AppModelRole,selection:AppModelSelection,epoch:u64,
+}
+#[cfg(feature="app-provider-management")]
+impl ExternalRolePin{
+    /// Called under the common provider write lock.
+    pub(super) fn capture(home:&crate::home::AppHome,role:AppModelRole,selection:AppModelSelection)->Result<Self,MobileError>{
+        let fail=super::local_translation::unavailable;
+        let active=harw_home::active_profile_name(home.home());
+        if !selection.valid_external_reference()||
+            harw_home::profile_dir(home.home(),&active).map_err(|_|fail())?!=home.profile_dir()||
+            profile::load(home.profile_dir()).map_err(|_|fail())?.selection(role)!=selection{return Err(fail());}
+        Ok(Self{home:home.clone(),role,selection,epoch:assignment_epoch(home.profile_dir(),role)})
+    }
+    pub(super) fn current(&self)->bool{
+        let Ok(_lock)=super::ROUTE_WRITES.lock() else{return false;};
+        let active=harw_home::active_profile_name(self.home.home());
+        harw_home::profile_dir(self.home.home(),&active).is_ok_and(|p|p==self.home.profile_dir())&&
+            assignment_epoch(self.home.profile_dir(),self.role)==self.epoch&&
+            profile::load(self.home.profile_dir()).is_ok_and(|s|s.selection(self.role)==self.selection)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppFunction {
     Chat,

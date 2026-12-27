@@ -13,7 +13,9 @@ fn invalid() -> ConfigError {
 
 fn parse(text: &str) -> ConfigResult<AppModelBindings> {
     if text.len() > MAX_BYTES { return Err(invalid()); }
-    toml::from_str(text).map_err(|_| invalid())
+    let saved:AppModelBindings=toml::from_str(text).map_err(|_|invalid())?;
+    if !saved.valid_external_references(){return Err(invalid());}
+    Ok(saved)
 }
 
 /// The caller supplies its already authenticated, resolved profile folder.
