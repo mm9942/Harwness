@@ -3,6 +3,10 @@
 //! The optional `proxy` feature exposes a fail-closed Pingora proxy placeholder;
 //! forwarding is not implemented.
 
+// Fleet composes the same nested Onion futures as mobile/CLI; allow their
+// layout queries during Android release code generation without changing runtime behavior.
+#![recursion_limit = "256"]
+
 pub mod config;
 #[cfg(all(unix, feature = "hub-fleet"))]
 pub mod fleet;
