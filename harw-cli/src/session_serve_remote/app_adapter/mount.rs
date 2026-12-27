@@ -12,7 +12,7 @@ use super::super::{PeerPolicyGate, RemoteServeConfig, remote_state_dir};
 
 /// Local data only. A dedicated installation key must have been verified
 /// during pairing. A package label or general owner key alone is insufficient.
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Permit {
     job: WorkId,
@@ -47,6 +47,7 @@ struct Permit {
     resolve: bool,
 }
 
+#[derive(Clone)]
 struct Index {
     home: PathBuf,
     remote: PathBuf,
@@ -69,17 +70,17 @@ pub(in crate::session_serve_remote) fn mount(
     pins: Arc<PeerPolicyGate>,
     gateway: &NodeId,
     public_key: &[u8],
-) -> Result<(), HostError> {
+) -> Result<Option<Issuer>, HostError> {
     let remote = config.remote_dir();
     if config.private_remote_writer || !pins.bound() || !pins.current()
         || remote_state_dir(&config.home).ok().as_ref() != Some(&remote)
     {
-        return Ok(());
+        return Ok(None);
     }
     let directory = remote.join(DIRECTORY);
     let anchor = match open_private(&directory) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(HostError::Revoked),
     };
     let meta = anchor.metadata().map_err(|_| unavailable())?;
@@ -97,7 +98,9 @@ pub(in crate::session_serve_remote) fn mount(
         epoch: host.epoch(), pins, members, root: (meta.dev(), meta.ino()),
         records: Arc::clone(&store),
     };
-    host.install_app_jobs(Arc::new(Server { index, store }))
+    let issuer = Issuer(index.clone());
+    host.install_app_jobs(Arc::new(Server { index, store }))?;
+    Ok(Some(issuer))
 }
 
 impl Index {
@@ -195,5 +198,85 @@ impl GrantIndex for Index {
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
         reply.ok_or(HostError::Revoked)?
+    }
+}
+
+/// Held only by the local Workbench approval executor, never by a client.
+pub(crate) struct Issuer(Index);
+
+/// Construct inside the reviewed effect with its budget reservation held.
+/// The approval digest covers app identity/lineage, route, input, memory
+/// choice, recipient, operation set and the scoped allocation.
+pub(crate) struct ReviewedInstallation {
+    pub job: WorkId,
+    pub session: SessionId,
+    pub generation: u32,
+    pub workspace: WorkspaceId,
+    pub installation_key: [u8; 32],
+    pub approval: [u8; 32],
+    pub recipient: [u8; 32],
+    pub expires: Timestamp,
+    pub tokens: u64,
+    pub result: bool,
+    pub resolve: bool,
+    pub pause: bool,
+    pub resume: bool,
+    pub cancel: bool,
+}
+
+impl Issuer {
+    /// Return the binding only after durable publication. An uncertain
+    /// acknowledgement can be reconciled with the identical reviewed effect.
+    pub(crate) fn issue(
+        &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation,
+    ) -> Result<[u8; 32], HostError> {
+        let index = &self.0;
+        let now = Timestamp::now();
+        if reviewed.installation_key == [0; 32]
+            || reviewed.installation_key != member.key_fingerprint
+            || reviewed.resolve && !reviewed.result
+            || reviewed.expires <= now
+            || now.duration_until(reviewed.expires) > SignedDuration::from_secs(900)
+        {
+            return Err(HostError::Revoked);
+        }
+        let mut permit = Permit {
+            job: reviewed.job, profile: index.profile.clone(),
+            gateway: index.gateway.clone(), gateway_key: index.gateway_key,
+            tenant: member.tenant.clone(), user: member.user_id.clone(),
+            device: member.device.clone(), node: member.node.clone(),
+            installation_key: reviewed.installation_key,
+            membership_revision: member.issued_revision, session: reviewed.session,
+            generation: reviewed.generation, host_epoch: index.epoch,
+            workspace: reviewed.workspace, approval: reviewed.approval,
+            recipient: reviewed.recipient, issued: now, expires: reviewed.expires,
+            tokens: reviewed.tokens, submit: true, status: true,
+            result: reviewed.result, resolve: reviewed.resolve, pause: reviewed.pause,
+            resume: reviewed.resume, cancel: reviewed.cancel,
+        };
+        let name = format!("grant-{}", permit.job.as_str());
+        let request = Request::Submit { job: permit.job.clone() };
+        let mut binding = None;
+        index.members.with_endpoint_members(std::slice::from_ref(member), &mut || {
+            let records = index.records.records();
+            let _lock = records.lock(&name).map_err(|_| PortError::Revoked)?;
+            let previous = records.read_control(&name, 8192).map_err(|_| PortError::Revoked)?;
+            if let Some(bytes) = previous.as_ref() {
+                let old: Permit = serde_json::from_slice(bytes).map_err(|_| PortError::Revoked)?;
+                permit.issued = old.issued;
+            }
+            let bytes = serde_json::to_vec(&permit).map_err(|_| PortError::Revoked)?;
+            if bytes.len() > 8192 || previous.as_ref().is_some_and(|old| old != &bytes) {
+                return Err(PortError::Revoked);
+            }
+            let (_, job) = index.resolve(member, &request, &bytes).map_err(|_| PortError::Revoked)?;
+            index.live(member, &permit).map_err(|_| PortError::Revoked)?;
+            if previous.is_none() {
+                records.write_control(&name, &bytes).map_err(|_| PortError::Revoked)?;
+            }
+            binding = Some(job.binding);
+            Ok(())
+        }).map_err(|_| HostError::Revoked)?;
+        binding.ok_or(HostError::Revoked)
     }
 }

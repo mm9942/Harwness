@@ -9,7 +9,7 @@ use harw_session_host::{HostError, membership::VerifiedUserMembership};
 use jiff::{SignedDuration, Timestamp};
 use harw_protocol::app_adapter::{Reply, Request, SealedReceipt, Status};
 
-mod mount;
+pub(crate) mod mount;
 pub(super) use mount::mount;
 
 const KIND: &str = "app-adapter.private-translate.v1";
