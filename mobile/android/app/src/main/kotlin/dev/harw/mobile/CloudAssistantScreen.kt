@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -713,53 +714,52 @@ internal fun CloudAssistantScreen(
         else CloudAssistantModelOwner(profileId, owner.profile.serverNodeId, owner.profile.serverPublicKeyHex, device)
     }
     val currentModelOwner by rememberUpdatedState(modelOwner)
-    var selectedModel by remember(owner) { mutableStateOf<String?>(null) }
-    var loadedOwner by remember(owner) { mutableStateOf<CloudAssistantModelOwner?>(null) }
+    val modelRevision = modelOwner?.revision?.collectAsState()?.value
+    var loadedModel by remember(owner) { mutableStateOf<CloudAssistantModelSnapshot?>(null) }
     var modelPreferenceError by remember(owner) { mutableStateOf(false) }
     var modelSaving by remember(owner) { mutableStateOf(false) }
     var choosingModel by remember(owner) { mutableStateOf(false) }
-    val modelChoiceLoaded = modelOwner != null && modelOwner == loadedOwner && !modelSaving
-    LaunchedEffect(owner, modelOwner) {
-        loadedOwner = null
-        selectedModel = null
+    val shownModel = loadedModel?.takeIf { it.revision == modelRevision && it.current(modelOwner) }
+    val selectedModel = shownModel?.model
+    val modelChoiceLoaded = shownModel != null && !modelSaving
+    LaunchedEffect(owner, modelOwner, modelRevision) {
+        loadedModel = null
         choosingModel = false
         modelPreferenceError = false
-        if (modelOwner == null) return@LaunchedEffect
+        if (modelOwner == null || modelRevision == null) return@LaunchedEffect
         try {
             val stored = withContext(Dispatchers.IO) {
-                SharedStorageLock.withLock { CloudAssistantModelPreference(context, modelOwner).read() }
+                SharedStorageLock.withLock {
+                    if (modelRevision != modelOwner.revision.value) return@withLock null
+                    val model = CloudAssistantModelPreference(context, modelOwner).read()
+                    CloudAssistantModelSnapshot(modelOwner, modelRevision, model)
+                }
             }
-            if (modelOwner.matches(connection.state.value, owner)) {
-                selectedModel = stored
-                loadedOwner = modelOwner
+            if (stored?.current(currentModelOwner) == true && modelOwner.matches(connection.state.value, owner)) {
+                loadedModel = stored
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            modelPreferenceError = true
+            if (currentModelOwner == modelOwner && modelOwner.revision.value == modelRevision) modelPreferenceError = true
         }
     }
     fun chooseModel(model: String?) {
-        if (modelOwner == null || modelSaving || (!modelChoiceLoaded && !modelPreferenceError)) return
+        if (modelOwner == null || modelRevision == null || modelSaving || (!modelChoiceLoaded && !modelPreferenceError)) return
         modelSaving = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     SharedStorageLock.withLock {
                         check(modelOwner.matches(connection.state.value, owner))
-                        CloudAssistantModelPreference(context, modelOwner).write(model)
+                        CloudAssistantModelPreference(context, modelOwner).write(model, modelRevision)
                     }
                 }
-                if (modelOwner.matches(connection.state.value, owner) && currentModelOwner == modelOwner) {
-                    selectedModel = model
-                    loadedOwner = modelOwner
-                    modelPreferenceError = false
-                    choosingModel = false
-                }
+                // Every window, including this one, reloads the committed revision.
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (currentModelOwner == modelOwner) modelPreferenceError = true
+                if (currentModelOwner == modelOwner && modelOwner.revision.value == modelRevision) modelPreferenceError = true
             } finally {
                 modelSaving = false
             }
@@ -796,11 +796,12 @@ internal fun CloudAssistantScreen(
     }
 
     /** The model and exchanges shown in the composer; null while exchanges are being chosen but none fits. */
-    fun shownChoice(): AssistantSendChoice? {
-        if (loadedOwner == null || loadedOwner != currentModelOwner || modelSaving || modelPreferenceError) return null
-        if (!recallMode) return AssistantSendChoice(selectedModel, emptyList())
+    fun shownChoice(displayed: CloudAssistantModelSnapshot? = loadedModel): AssistantSendChoice? {
+        if (displayed == null || displayed !== loadedModel || !displayed.current(currentModelOwner) ||
+            modelSaving || modelPreferenceError) return null
+        if (!recallMode) return AssistantSendChoice(displayed.model, emptyList())
         val ids = snapshot?.turns.orEmpty().mapNotNull { it.clientMessageId.takeIf(selectedRecall::contains) }
-        return if (ids.isEmpty()) null else AssistantSendChoice(selectedModel, ids)
+        return if (ids.isEmpty()) null else AssistantSendChoice(displayed.model, ids)
     }
 
     suspend fun show(result: MobileCloudAssistantSnapshot) {
@@ -951,9 +952,9 @@ internal fun CloudAssistantScreen(
         dispatchFollowUps(
             followUps,
             ready = {
-                management == null && sendingId == null && edit == null && loadedOwner != null &&
-                    loadedOwner == currentModelOwner && !modelSaving && !modelPreferenceError &&
-                    (selectedModel == null || availableModels != null) &&
+                management == null && sendingId == null && edit == null &&
+                    loadedModel?.current(currentModelOwner) == true && !modelSaving && !modelPreferenceError &&
+                    (loadedModel?.model == null || availableModels != null) &&
                     snapshot?.status == MobileCloudAssistantStatus.READY
             },
             deliver = { deliver(it) },
@@ -1188,7 +1189,7 @@ internal fun CloudAssistantScreen(
                     FilledIconButton(
                         enabled = canSubmitNew,
                         onClick = {
-                            val choice = shownChoice()
+                            val choice = shownChoice(shownModel)
                             // Selection mode can never silently send a plain prompt.
                             if (canSubmitNew && choice != null) {
                                 val text = draft

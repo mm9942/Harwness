@@ -6,12 +6,37 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FileNotFoundException
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+// Two windows can hold distinct owner objects for the same saved profile.
+// Share only a revision under the opaque file key, never models or credentials.
+private val modelRevisions = ConcurrentHashMap<String, MutableStateFlow<CloudAssistantModelRevision>>()
+
+/** Identity changes on every attempt, including an uncertain commit or a switch back. */
+internal class CloudAssistantModelRevision(val verified: Boolean)
 
 /** A preference belongs to one saved profile, server identity and enrolled device. */
 internal data class CloudAssistantModelOwner(
     val profileId: String, val serverId: String, val serverKey: String, val deviceId: String,
 ) {
     init { require(listOf(profileId, serverId, serverKey, deviceId).all { it.isNotBlank() }) }
+
+    private val changes = modelRevisions.getOrPut(key()) { MutableStateFlow(CloudAssistantModelRevision(true)) }
+    val revision = changes.asStateFlow()
+
+    /** Caller holds SharedStorageLock. An I/O error can happen after the file was replaced. */
+    fun change(expected: CloudAssistantModelRevision, save: () -> Unit) {
+        check(expected === changes.value)
+        var verified = false
+        try {
+            save()
+            verified = true
+        } finally {
+            changes.value = CloudAssistantModelRevision(verified)
+        }
+    }
 
     fun matches(current: WorkspaceState, target: CloudAssistantTarget): Boolean =
         current.generation == target.generation && current.profile == target.profile &&
@@ -27,12 +52,30 @@ internal data class CloudAssistantModelOwner(
     }
 }
 
+/** A tap must still refer to the selection that the composer actually showed. */
+internal class CloudAssistantModelSnapshot(
+    private val owner: CloudAssistantModelOwner,
+    val revision: CloudAssistantModelRevision,
+    val model: String?,
+) {
+    fun current(active: CloudAssistantModelOwner?): Boolean =
+        active == owner && revision.verified && owner.revision.value === revision
+}
+
 /** Stores only the explicitly selected model identifier, never messages or credentials. */
-internal class CloudAssistantModelPreference(context: Context, owner: CloudAssistantModelOwner) {
+internal class CloudAssistantModelPreference(context: Context, private val owner: CloudAssistantModelOwner) {
     private val file = AtomicFile(context.noBackupFilesDir.resolve("cloud-assistant-model-${owner.key()}"))
 
     fun read(): String? {
-        val stream = try { file.openRead() } catch (_: FileNotFoundException) { return null }
+        check(owner.revision.value.verified)
+        return readStored()
+    }
+
+    private fun readStored(): String? {
+        val stream = try { file.openRead() } catch (missing: FileNotFoundException) {
+            if (atomicFileExists(file.baseFile)) throw missing
+            return null
+        }
         return DataInputStream(stream).use { input ->
             check(input.readInt() == 1)
             val model = input.readUTF()
@@ -41,13 +84,18 @@ internal class CloudAssistantModelPreference(context: Context, owner: CloudAssis
         }
     }
 
-    fun write(model: String?) {
+    /** Called under SharedStorageLock. A stale picker cannot undo another window's choice. */
+    fun write(model: String?, expectedRevision: CloudAssistantModelRevision = owner.revision.value) {
+        require(model == null || validCloudAssistantModel(model))
+        owner.change(expectedRevision) { replace(model) }
+    }
+
+    private fun replace(model: String?) {
         if (model == null) {
             file.delete()
-            check(!file.baseFile.exists())
+            check(!atomicFileExists(file.baseFile))
             return
         }
-        require(validCloudAssistantModel(model))
         val stream = file.startWrite()
         try {
             DataOutputStream(stream).apply { writeInt(1); writeUTF(model); flush() }
@@ -56,6 +104,7 @@ internal class CloudAssistantModelPreference(context: Context, owner: CloudAssis
             file.failWrite(stream)
             throw error
         }
+        check(readStored() == model)
     }
 }
 

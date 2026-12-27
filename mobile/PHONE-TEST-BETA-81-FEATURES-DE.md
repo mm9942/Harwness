@@ -467,6 +467,12 @@ können dort ebenfalls geschrieben haben.
    in einem zweiten Fenster. Der neue Modellname und das Ziel für das Bild
    müssen zusammenpassen. Ändert sich das Modell während der Prüfung beim
    Senden, muss das Bild im Entwurf bleiben.
+9. Öffne den allgemeinen Cloud-Assistenten mit demselben Profil in zwei
+   Fenstern. Wähle im zweiten Fenster ein anderes Modell. Das erste Fenster
+   soll die neue Auswahl anzeigen und einen noch offenen Auswahldialog
+   schließen. Wechsle im zweiten Fenster wieder zum Standardmodell.
+   Prüfe beide Fenster und öffne den Chat erneut. Ein anderes Serverprofil
+   muss seine eigene Auswahl behalten.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten

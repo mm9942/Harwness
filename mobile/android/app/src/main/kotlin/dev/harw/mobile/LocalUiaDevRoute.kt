@@ -1277,7 +1277,7 @@ internal fun LocalUiaDevScreen(
                         }
                     }
                 }
-                var choosingModel by remember(showing.chat, lease) { mutableStateOf(false) }
+                var choosingModel by remember(showing.chat, lease, roomModelRevision) { mutableStateOf(false) }
                 fun chooseAnonymousModel(id: String?) {
                     if (modelSaving || !ownerStillCurrent() || !session.allowsLocalAction()) return
                     modelSaving = true
@@ -1286,8 +1286,7 @@ internal fun LocalUiaDevScreen(
                         try {
                             if (!ownerStillCurrent() || !session.allowsLocalAction()) return@launch
                             withContext(Dispatchers.IO) {
-                                anonymousPreference.write(id, modelEpoch)
-                                notifyRoomModelChange()
+                                anonymousPreference.write(id, modelEpoch, roomModelRevision)
                             }
                             chosenModel = null
                             choosingModel = false
@@ -1390,7 +1389,7 @@ internal fun LocalUiaDevScreen(
                         uia == null -> {
                             val picked = chosenModel?.getOrNull()
                             if (modelSaving || chosenModel == null) false
-                            else if (picked?.second == null) {
+                            else if (modelSaveFailed || picked?.second == null) {
                                 choosingModel = true
                                 false
                             } else showing.chat.submit(request, activity, session.profile, picked.first, followUp)
@@ -1433,6 +1432,9 @@ internal fun LocalUiaDevScreen(
                     workOpen = workAreaOpen,
                     onWork = if (uia == null) null else ({ workAreaOpen = !workAreaOpen }),
                 )
+                if (uia == null && modelSaveFailed && !choosingModel) {
+                    Text(stringResource(R.string.local_uia_room_model_save_failed), color = MaterialTheme.colorScheme.error)
+                }
                 if (uia == null || openRoom == null || book == null) PrivateRoomToolbar(roomTools)
                 if (uia != null) {
                     if (setup?.missing == true) {
