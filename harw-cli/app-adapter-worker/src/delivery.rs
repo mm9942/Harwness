@@ -190,7 +190,8 @@ pub fn live_until(
         || claim.token.work_id != row.job.id || !lease.matches_token(&claim.token)
         || !claim.lease.matches_token(&claim.token) || lease.holder != claim.lease.holder
         || lease.acquired_at != claim.lease.acquired_at || lease.ttl != claim.lease.ttl
-        || lease.heartbeat_at < claim.lease.heartbeat_at || now < lease.acquired_at
+        || lease.heartbeat_at < claim.lease.heartbeat_at || lease.heartbeat_at < lease.acquired_at
+        || now < lease.heartbeat_at
     {
         return Err(Error::Stale);
     }
@@ -211,19 +212,22 @@ fn commit_delivery(
         fn from(_: StoreError) -> Self { Self }
     }
     // Both callbacks run under the same record lock. complete removes the
-    // lease from the staged row, so retain its verified deadline for commit.
-    let until = std::cell::Cell::new(None);
+    // lease from the staged row. Never persist a future completion timestamp
+    // if the host clock rolls back while checking the owner checkpoint.
+    let window = std::cell::Cell::new(None);
     store.records().update_locked_checked(
         claim.job.id.as_str(),
         |row| {
             let now = clock();
-            until.set(Some(live_until(row, claim, binding, now).map_err(|_| Refused)?));
+            let until = live_until(row, claim, binding, now).map_err(|_| Refused)?;
+            window.set(Some((now, until)));
             mechanics::complete(row, &claim.token, now, JobOutcome::Succeeded { result })?;
             Ok(())
         },
         || {
             current().map_err(|_| Refused)?;
-            if until.get().is_none_or(|deadline| clock() >= deadline) {
+            let (completed_at, deadline) = window.get().ok_or(Refused)?;
+            if !(completed_at..deadline).contains(&clock()) {
                 return Err(Refused);
             }
             Ok(())
@@ -268,6 +272,8 @@ mod tests {
         let now = at(111)?;
         assert!(claim.lease.is_expired(now));
         assert_eq!(renewed.token(), claim.token);
+        assert!(live_until(&row, &claim, binding, at(108)?).is_err());
+        assert_eq!(live_until(&row, &claim, binding, at(109)?), Ok(at(119)?));
         assert_eq!(live_until(&row, &claim, binding, now), Ok(at(119)?));
         assert!(live_until(&row, &claim, binding, at(119)?).is_err());
         let mut other = row.clone();
@@ -313,11 +319,15 @@ mod tests {
             assert!(checked.get());
             assert_eq!(store.load(&claim.job.id)?, row);
         }
-        let clock = std::cell::Cell::new(now);
-        let expired = at(119)?;
-        assert!(commit_delivery(&store, &claim, binding, serde_json::Value::Null,
-            || clock.get(), || { clock.set(expired); Ok(()) }).is_err());
-        assert_eq!(store.load(&claim.job.id)?, row);
+        // Both samples at 110 and 111 would individually satisfy the renewed
+        // lease. The final sample must also be at least the staged time.
+        for final_time in [at(110)?, at(119)?] {
+            let clock = std::cell::Cell::new(now);
+            assert!(commit_delivery(&store, &claim, binding, serde_json::Value::Null,
+                || clock.get(), || { clock.set(final_time); Ok(()) }).is_err());
+            assert_eq!(clock.get(), final_time);
+            assert_eq!(store.load(&claim.job.id)?, row);
+        }
         let publish = || {
             let sealed = SealedDelivery {
                 claim: &claim, binding, window: shorter.clone(), result: serde_json::Value::Null,
