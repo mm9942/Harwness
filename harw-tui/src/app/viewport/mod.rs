@@ -669,73 +669,8 @@ pub(super) fn render_viewport_scoped(
     }
 
     // ── History ──────────────────────────────────────────────────────
-    // Alle Zellen zu einem flachen Zeilen-Vec zusammenführen. PL-97 C5: die
-    // kanonischen Zellen unverändert, dazwischen die virtuellen Live-Zellen
-    // der Hintergrund-Läufe (`app/live_slots.rs`).
-    let width = history_area.width;
     let live_projection = app.live_slot_projection(Instant::now(), history_area.height);
-    let segments = app.history_segments(&live_projection, width, theme, history_area.height);
-    // Identitätsanker nur beim Hochscrollen (die Messung kostet einen Umbruch
-    // je Segment).
-    let geometry = (!app.viewport.scroll.is_following())
-        .then(|| live_slots::SegmentGeometry::measure(&segments, width));
-    let mut all_lines: Vec<Line<'static>> = segments
-        .into_iter()
-        .flat_map(|segment| segment.lines)
-        .collect();
-    // Transient: live gestreamtes Reasoning/Text der laufenden Runde.
-    if !app.conversation.live_reasoning.is_empty() {
-        all_lines.extend(live_reasoning_lines(
-            &app.conversation.live_reasoning,
-            width,
-            theme,
-            app.conversation.reasoning_mode,
-        ));
-    }
-    if !app.conversation.live_stream.is_empty() {
-        for (index, text) in app.conversation.live_stream.lines().enumerate() {
-            let prefix = if index == 0 { "● " } else { "  " };
-            all_lines.push(Line::styled(
-                format!("{prefix}{}", crate::sanitize::sanitize_inline(text)),
-                style::assistant_style(theme),
-            ));
-        }
-        all_lines.push(Line::styled("  ▍", style::dim_style(theme)));
-    }
-
-    // Scroll-Offset: 0 = ganz unten; wächst nach oben.
-    // Gesamtzeilen → sichtbaren Bereich berechnen → Paragraph.scroll() aufrufen.
-    // Die gerenderte Zeilenzahl ist nicht die Zahl der `Line`-Objekte:
-    // `Wrap` bricht lange Zeilen zusätzlich um. Würde der Scroll-Offset
-    // gegen die ungewrappte Zahl geclamped, bliebe der obere Teil langer
-    // Ausgaben (etwa `/help`) unerreichbar.
-    let history_widget = Paragraph::new(all_lines).wrap(Wrap { trim: false });
-    let total_lines = u16::try_from(history_widget.line_count(width)).unwrap_or(u16::MAX);
-    let visible_rows = history_area.height;
-    // Für PageUp/PageDown/Home/End außerhalb des Draw-Closures cachen
-    // (`handle_key` hat keinen Zugriff auf `frame.area()`).
-    let back = app
-        .viewport
-        .measure_history(total_lines, visible_rows, width);
-    let back = match geometry.as_ref() {
-        Some(geometry) => app.viewport.scroll.sync_anchor(
-            usize::from(total_lines),
-            usize::from(visible_rows),
-            |anchor| geometry.resolve(anchor),
-            |top| geometry.locate(top),
-        ),
-        None => back,
-    };
-    let scroll_from_top: u16 = if total_lines > visible_rows {
-        let max_offset = total_lines - visible_rows;
-        // Offset zählt vom Ende → in „von oben" umrechnen.
-        max_offset.saturating_sub(u16::try_from(back).unwrap_or(u16::MAX))
-    } else {
-        0
-    };
-
-    frame.render_widget(history_widget.scroll((scroll_from_top, 0)), history_area);
-
+    history_projection::paint(frame, history_area, app, &live_projection, theme);
     // Hinweis, solange die Ansicht nicht folgt (unterste Verlaufszeile,
     // rechtsbündig; ein offenes Popup zeichnet danach darüber).
     if let Some(text) = scroll_indicator_text(&app.viewport.scroll, "Ctrl+End")

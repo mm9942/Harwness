@@ -1,7 +1,9 @@
-//! First App-dialect slice. Compile one immutable text snapshot into a
+//! Compile one immutable text snapshot into a
 //! borrowed sequence of semantic blocks in reading order. Input remains
 //! untrusted. The renderer owns escaping, inline styles, geometry and paint.
 //! No terminal types, effects, actions or model-supplied component IDs.
+
+pub(crate) mod runtime;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Block<'a> {
