@@ -4,6 +4,25 @@ use super::Stage;
 use harw_app_adapter::private_job::{Access, Digest, Purpose, Role};
 use harw_translation_memory::{Error, Result};
 
+/// permits_prior uses manifest positions, while check_stage only verifies
+/// membership. Bind every piece in order, including pieces other than the
+/// target. Fixed-width fields avoid allocating a second copy of the book.
+fn piece_order(pieces: &[harw_app_adapter::private_job::PieceRef]) -> Digest {
+    let mut hash = blake3::Hasher::new_derive_key("harwness.app-adapter.piece-order.v1");
+    for piece in pieces {
+        hash.update(&piece.source_revision.to_le_bytes());
+        hash.update(&piece.edition_or_work.to_le_bytes());
+        hash.update(&piece.chapter_or_spine_occurrence.to_le_bytes());
+        hash.update(&piece.paragraph.to_le_bytes());
+        hash.update(&piece.utf8_range.0.to_le_bytes());
+        hash.update(&piece.utf8_range.1.to_le_bytes());
+        hash.update(&piece.protected_group_digest);
+        hash.update(&piece.source_hash);
+        hash.update(&piece.chunker_version.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 impl Stage<'_> {
     /// The authenticated owner freezes this digest when the user reviews one
     /// assertion. An approval for the stage alone cannot authorize a fact.
@@ -80,6 +99,7 @@ impl Stage<'_> {
                 s.paragraph, s.utf8_range, s.protected_group_digest, s.source_hash,
                 s.chunker_version),
             (b.id, b.resolution, b.attempt, b.capacity, a.ceiling.tokens, a.ceiling.micros),
+            piece_order(&plan.ordered_piece_refs),
             (access, plan.graph_revision, plan.limits, plan.expires_at,
                 plan.retention.curated, plan.retention.sidecar),
             (g.scope, g.opted_in, g.subject, g.sense, g.expires_at),
@@ -87,7 +107,7 @@ impl Stage<'_> {
         let bytes = zeroize::Zeroizing::new(
             serde_json::to_vec(&reviewed).map_err(|_| Error::Invalid)?,
         );
-        Ok(blake3::derive_key("harwness.app-adapter.reviewed-translation.v1", &bytes))
+        Ok(blake3::derive_key("harwness.app-adapter.reviewed-translation.v2", &bytes))
     }
 }
 
@@ -156,6 +176,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn review_binds_prior_context_even_with_unchanged_manifest_and_graph() -> Result<()> {
+        use harw_app_adapter::private_job::Frontier;
+        let (mut admission, mut plan, scope) = inputs();
+        admission.request.piece_ref.paragraph = 2;
+        let target = admission.request.piece_ref;
+        plan.ordered_piece_refs[0] = target;
+        let other = PieceRef { paragraph: 1, source_hash: [20; 32], ..target };
+        plan.ordered_piece_refs.push(other);
+        let prior = |plan: &JobPlan| plan.permits_prior(
+            Purpose::TranslationOnly, &other, &target, Frontier::Reader { confirmed: 1 },
+        );
+        let digest = |plan: &JobPlan| {
+            let stage = fixture(&admission, plan, &scope, true);
+            stage.check_translation(1)?;
+            stage.review_commitment()
+        };
+        let original = digest(&plan)?;
+        assert!(!prior(&plan));
+        plan.ordered_piece_refs.swap(0, 1);
+        assert!(prior(&plan));
+        assert_ne!(original, digest(&plan)?);
+        plan.ordered_piece_refs.swap(0, 1);
+        assert_eq!(original, digest(&plan)?);
+        // Even with the same positions and target, another source at the
+        // same paragraph must not inherit this approval.
+        plan.ordered_piece_refs[1].source_hash = [21; 32];
+        assert_ne!(original, digest(&plan)?);
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_facts_share_the_settled_graph_and_source_order() -> Result<()> {
+        let (admission, mut root_plan, scope) = inputs();
+        let (_, mut plan, _) = inputs();
+        let other = PieceRef { paragraph: 2, ..admission.request.piece_ref };
+        root_plan.ordered_piece_refs.push(other);
+        plan.ordered_piece_refs.push(other);
+        let root = fixture(&admission, &root_plan, &scope, true);
+        root.check(1)?;
+        let check = |plan: &JobPlan| {
+            let mut fact = fixture(&admission, plan, &scope, true);
+            fact.grant.graph_revision = plan.graph_revision;
+            fact.grant.subject = 2;
+            fact.grant.sense = 3;
+            fact.grant.expires_at = 60;
+            // Each fact is valid on its own, including under the other
+            // graph. Only the association with the root can reject it.
+            assert_eq!(fact.check(1), Ok(()));
+            root.check_fact_stage(&fact, 1)
+        };
+        check(&plan)?;
+        plan.graph_revision += 1;
+        assert_eq!(check(&plan), Err(Error::Denied));
+        plan.graph_revision -= 1;
+        plan.ordered_piece_refs.swap(0, 1);
+        assert_eq!(check(&plan), Err(Error::Denied));
+        plan.ordered_piece_refs.swap(0, 1);
+        check(&plan)
+    }
+
+    #[test]
     fn reviewed_values_cannot_be_replaced_under_a_live_claim() -> Result<()> {
         let (mut admission, plan, scope) = inputs();
         let digest = |a: &Admission, opted_in| fixture(a, &plan, &scope, opted_in).review_commitment();
@@ -191,6 +272,7 @@ pub(crate) mod tests {
 
         struct Owner<'a> {
             approved: &'a Admission,
+            tick: &'a Cell<u64>,
             reserved: &'a Cell<bool>,
             calls: &'a Cell<u8>,
             settlements: u8,
@@ -198,7 +280,7 @@ pub(crate) mod tests {
         impl Authority for Owner<'_> {
             type Caller = ();
             type Grant = ();
-            fn now(&self) -> u64 { 1 }
+            fn now(&self) -> u64 { self.tick.get() }
             fn bind(&mut self, _: &()) -> Call<(Principal, JobRef, Cost)> {
                 let a = self.approved;
                 Ok((a.principal.clone(), a.request.job_ref, a.ceiling))
@@ -232,11 +314,18 @@ pub(crate) mod tests {
         }
 
         let (admission, plan, scope) = inputs();
-        let stage = fixture(&admission, &plan, &scope, false);
-        for (lose_after_reserve, owner_current, change) in [
+        let mut stage = fixture(&admission, &plan, &scope, false);
+        stage.grant.expires_at = 30; // Before the request and plan deadlines.
+        let ordinary = [
             (true, true, 0), (false, false, 0), (false, true, 0),
             (false, true, 1), (false, true, 2), (false, true, 3), (false, true, 4), (false, true, 5), (false, true, 6),
-        ] {
+        ];
+        // Dispatch checks 2 and 4 are the final reserve and invoke guards.
+        // The host lease remains valid even when the owner clock changes.
+        let interrupted = [(2, 30), (4, 30), (4, 0)];
+        let cases = ordinary.into_iter().map(|case| (case, None))
+            .chain(interrupted.into_iter().map(|at| ((false, true, 0), Some(at))));
+        for ((lose_after_reserve, owner_current, change), interrupt) in cases {
             let now = Timestamp::now();
             let mut job = Job::new(
                 WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -259,14 +348,22 @@ pub(crate) mod tests {
             ).map_err(|_| Error::Invalid)?;
             let reserved = Cell::new(false);
             let calls = Cell::new(0);
+            let tick = Cell::new(1);
+            let mut dispatch_checks = 0;
             let mut owner = Owner {
-                approved: stage.admission, reserved: &reserved, calls: &calls, settlements: 0,
+                approved: stage.admission, tick: &tick, reserved: &reserved, calls: &calls, settlements: 0,
             };
             let mut settlement_checks = 0;
             let outcome = stage.execute_managed(&claim, &mut owner, &(), &(), |boundary| {
                 let connected = calls.get() == 0 && !(lose_after_reserve && reserved.get());
                 match boundary {
-                    Boundary::Dispatch if connected => Ok(Timestamp::MAX),
+                    Boundary::Dispatch if connected => {
+                        dispatch_checks += 1;
+                        if let Some((at, value)) = interrupt {
+                            if at == dispatch_checks { tick.set(value); }
+                        }
+                        Ok(Timestamp::MAX)
+                    }
                     Boundary::Settlement if owner_current && calls.get() == 1 => {
                         // Reauthorization after the provider, at settlement,
                         // and once more after the owner has committed.
@@ -279,6 +376,18 @@ pub(crate) mod tests {
                     _ => Err(AppError::Revoked),
                 }
             });
+            if let Some((at, _)) = interrupt {
+                assert_eq!(dispatch_checks, at);
+                assert_eq!(calls.get(), 0);
+                assert_eq!(owner.settlements, 0);
+                assert_eq!(reserved.get(), at == 4);
+                if reserved.get() {
+                    assert!(matches!(outcome, Dispatch::Reconcile));
+                } else {
+                    assert!(matches!(outcome, Dispatch::Refused));
+                }
+                continue;
+            }
             assert_eq!(calls.get(), u8::from(!lose_after_reserve));
             let committed = !lose_after_reserve && owner_current;
             assert_eq!(owner.settlements, u8::from(committed));

@@ -58,17 +58,64 @@ pub(super) fn check_receipt(admission: &Admission, receipt: &PieceReceipt) -> Re
     Ok(())
 }
 
+/// An opaque, single-use publication prepared outside the host's epoch
+/// lock. Keep the approved owner time window separate from the job lease.
+pub struct SealedDelivery<'a> {
+    claim: &'a JobClaim,
+    binding: [u8; 32],
+    window: std::ops::Range<u64>,
+    result: serde_json::Value,
+}
+
+impl SealedDelivery<'_> {
+    /// The caller holds the current grant and host epoch through this write.
+    /// Recheck the independent checkpoint inside the final job fence and
+    /// return the fresh owner clock sample from that check.
+    pub fn commit(
+        self,
+        store: &FsJobRecordStore,
+        current: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
+        self.commit_at(store, Timestamp::now, current)
+    }
+
+    fn commit_at(
+        self,
+        store: &FsJobRecordStore,
+        clock: impl Fn() -> Timestamp,
+        current: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
+        let Self { claim, binding, window, result } = self;
+        commit_delivery(store, claim, binding, result, clock, || {
+            if !window.contains(&current()?) { return Err(Error::Stale); }
+            Ok(())
+        })
+    }
+}
+
 impl Stage<'_> {
     /// The caller holds the current assignment and app grant, after settling
-    /// the charge. The last check must not re-enter the job store.
+    /// the charge. The last check returns fresh owner time and must not
+    /// re-enter the job store.
     pub fn publish(
         &self,
         store: &FsJobRecordStore,
         output: Delivery<'_>,
         wrapper: &dyn DekWrapper,
         now: u64,
-        current: impl FnOnce() -> Result<()>,
+        current: impl FnOnce() -> Result<u64>,
     ) -> Result<()> {
+        self.seal_delivery(output, wrapper, now)?.commit(store, current)
+    }
+
+    /// Seal the checked result without changing the job. Revalidate the
+    /// host, membership, assignment and recipient before committing it.
+    pub fn seal_delivery<'a>(
+        &self,
+        output: Delivery<'a>,
+        wrapper: &dyn DekWrapper,
+        now: u64,
+    ) -> Result<SealedDelivery<'a>> {
         self.check_translation(now)?;
         let r = output.receipt;
         check_receipt(self.admission, r)?;
@@ -115,7 +162,17 @@ impl Stage<'_> {
             digest: *blake3::hash(&envelope).as_bytes(),
         };
         let result = serde_json::json!({ "receipt": receipt, "envelope": envelope });
-        commit_delivery(store, claim, output.binding, result, Timestamp::now, current)
+        Ok(SealedDelivery {
+            claim, binding: output.binding, window: self.owner_window(now), result,
+        })
+    }
+
+    // Use the same half-open owner time interval for dispatch and delivery.
+    pub(super) fn owner_window(&self, opened: u64) -> std::ops::Range<u64> {
+        let last = self.admission.request.deadline
+            .min(self.grant.expires_at)
+            .min(self.grant.plan.expires_at);
+        opened..last
     }
 }
 
@@ -134,7 +191,8 @@ pub fn live_until(
         || claim.token.work_id != row.job.id || !lease.matches_token(&claim.token)
         || !claim.lease.matches_token(&claim.token) || lease.holder != claim.lease.holder
         || lease.acquired_at != claim.lease.acquired_at || lease.ttl != claim.lease.ttl
-        || lease.heartbeat_at < claim.lease.heartbeat_at || now < lease.acquired_at
+        || lease.heartbeat_at < claim.lease.heartbeat_at || lease.heartbeat_at < lease.acquired_at
+        || now < lease.heartbeat_at
     {
         return Err(Error::Stale);
     }
@@ -155,19 +213,22 @@ fn commit_delivery(
         fn from(_: StoreError) -> Self { Self }
     }
     // Both callbacks run under the same record lock. complete removes the
-    // lease from the staged row, so retain its verified deadline for commit.
-    let until = std::cell::Cell::new(None);
+    // lease from the staged row. Never persist a future completion timestamp
+    // if the host clock rolls back while checking the owner checkpoint.
+    let window = std::cell::Cell::new(None);
     store.records().update_locked_checked(
         claim.job.id.as_str(),
         |row| {
             let now = clock();
-            until.set(Some(live_until(row, claim, binding, now).map_err(|_| Refused)?));
+            let until = live_until(row, claim, binding, now).map_err(|_| Refused)?;
+            window.set(Some((now, until)));
             mechanics::complete(row, &claim.token, now, JobOutcome::Succeeded { result })?;
             Ok(())
         },
         || {
             current().map_err(|_| Refused)?;
-            if until.get().is_none_or(|deadline| clock() >= deadline) {
+            let (completed_at, deadline) = window.get().ok_or(Refused)?;
+            if !(completed_at..deadline).contains(&clock()) {
                 return Err(Refused);
             }
             Ok(())
@@ -212,6 +273,8 @@ mod tests {
         let now = at(111)?;
         assert!(claim.lease.is_expired(now));
         assert_eq!(renewed.token(), claim.token);
+        assert!(live_until(&row, &claim, binding, at(108)?).is_err());
+        assert_eq!(live_until(&row, &claim, binding, at(109)?), Ok(at(119)?));
         assert_eq!(live_until(&row, &claim, binding, now), Ok(at(119)?));
         assert!(live_until(&row, &claim, binding, at(119)?).is_err());
         let mut other = row.clone();
@@ -231,13 +294,47 @@ mod tests {
         assert!(live_until(&extended, &claim, binding, at(130)?).is_err());
 
         store.records().create_once(&row)?;
-        let clock = std::cell::Cell::new(now);
-        let expired = at(119)?;
-        assert!(commit_delivery(&store, &claim, binding, serde_json::Value::Null,
-            || clock.get(), || { clock.set(expired); Ok(()) }).is_err());
-        assert_eq!(store.load(&claim.job.id)?, row);
-        let publish = || commit_delivery(&store, &claim, binding, serde_json::Value::Null,
-            || now, || Ok(()));
+        // The lease is still valid. A wrap that outlives the approved
+        // request or a backwards owner clock must leave the row untouched.
+        let (a, plan, scope) = crate::review::tests::inputs();
+        let mut stage = crate::review::tests::fixture(&a, &plan, &scope, false);
+        let start_tick = 1;
+        let window = stage.owner_window(start_tick);
+        assert_eq!(window.end, a.request.deadline);
+        stage.grant.expires_at = a.request.deadline - 1;
+        let shorter = stage.owner_window(start_tick);
+        assert_eq!(shorter.end, stage.grant.expires_at);
+        for (window, sample) in [
+            (window.clone(), start_tick - 1),
+            (window.clone(), window.end),
+            (shorter.clone(), shorter.end),
+        ] {
+            let sealed = SealedDelivery {
+                claim: &claim, binding, window, result: serde_json::Value::Null,
+            };
+            let checked = std::cell::Cell::new(false);
+            assert!(sealed.commit_at(&store, || now, || {
+                checked.set(true);
+                Ok(sample)
+            }).is_err());
+            assert!(checked.get());
+            assert_eq!(store.load(&claim.job.id)?, row);
+        }
+        // Both samples at 110 and 111 would individually satisfy the renewed
+        // lease. The final sample must also be at least the staged time.
+        for final_time in [at(110)?, at(119)?] {
+            let clock = std::cell::Cell::new(now);
+            assert!(commit_delivery(&store, &claim, binding, serde_json::Value::Null,
+                || clock.get(), || { clock.set(final_time); Ok(()) }).is_err());
+            assert_eq!(clock.get(), final_time);
+            assert_eq!(store.load(&claim.job.id)?, row);
+        }
+        let publish = || {
+            let sealed = SealedDelivery {
+                claim: &claim, binding, window: shorter.clone(), result: serde_json::Value::Null,
+            };
+            sealed.commit_at(&store, || now, || Ok(shorter.end - 1))
+        };
         assert!(publish().is_ok());
         assert!(publish().is_err());
         assert_eq!(store.load(&claim.job.id)?.job.state, JobState::Completed);

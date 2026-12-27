@@ -36,6 +36,7 @@ struct Pinned<'a, 's, A, F> {
     claim: &'a JobClaim,
     live: F,
     phase: Phase,
+    last_tick: u64,
     attempt: &'a mut Attempt,
 }
 
@@ -46,9 +47,17 @@ impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Pinned<'_, '_
         {
             return Err(Error::Revoked);
         }
-        self.stage.check_translation(self.owner.now()).map_err(|_| Error::Denied)?;
+        let opened = self.owner.now();
+        if opened < self.last_tick { return Err(Error::Revoked); }
+        self.stage.check_translation(opened).map_err(|_| Error::Denied)?;
         let until = (self.live)(boundary)?;
-        if Timestamp::now() >= until { return Err(Error::Revoked); }
+        // Membership and lease validation may wait on storage. Their wall
+        // deadline cannot extend the owner's independent translation grant.
+        let checked = self.owner.now();
+        if !self.stage.owner_window(opened).contains(&checked) || Timestamp::now() >= until {
+            return Err(Error::Revoked);
+        }
+        self.last_tick = checked;
         Ok(())
     }
 }
@@ -136,7 +145,9 @@ impl Stage<'_> {
         &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
         live: impl FnMut(Boundary) -> Result<Timestamp, Error>, attempt: &mut Attempt,
     ) -> Result<Outcome, Error> {
-        let pinned = Pinned { owner, stage: self, claim, live, phase: Phase::Initial, attempt };
+        let pinned = Pinned {
+            owner, stage: self, claim, live, phase: Phase::Initial, last_tick: 0, attempt,
+        };
         Bridge::attach(pinned, caller)?.translate(caller, grant)
     }
 }

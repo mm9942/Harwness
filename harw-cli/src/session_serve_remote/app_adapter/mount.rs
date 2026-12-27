@@ -135,12 +135,24 @@ pub(in crate::session_serve_remote) fn mount(
     // The ordinary profile worker never opens an app record by work ID.
     let profile_dir = harw_home::profile_dir(&index.home, &index.profile)
         .map_err(|_| HostError::Revoked)?;
-    harw_job_runtime::lanes::profile::ProfileAdmission::reconcile_paired(
-        &profile_dir.join("jobs"), store.records(),
-    ).map_err(|_| unavailable())?;
-    let issuer = Issuer(index.clone(), host.clone());
-    host.install_app_jobs(Arc::new(Server { index, store }))?;
-    Ok(Some(issuer))
+    // Reconciliation can expire a stale claim and change the profile
+    // charge. It skips busy lane locks, unlike a new lane reservation.
+    mounted_epoch(host, index.epoch, || {
+        let current = open_private(&index.remote.join(DIRECTORY))
+            .and_then(|dir| dir.metadata()).map_err(|_| HostError::Revoked)?;
+        if !index.pins.current()
+            || remote_state_dir(&index.home).ok().as_ref() != Some(&index.remote)
+            || (current.dev(), current.ino()) != index.root
+        {
+            return Err(HostError::Revoked);
+        }
+        harw_job_runtime::lanes::profile::ProfileAdmission::reconcile_paired(
+            &profile_dir.join("jobs"), store.records(),
+        ).map_err(|_| unavailable())?;
+        let issuer = Issuer(index.clone(), host.clone());
+        host.install_app_jobs(Arc::new(Server { index, store }))?;
+        Ok(Some(issuer))
+    })
 }
 
 impl Index {
@@ -314,6 +326,29 @@ impl GrantIndex for Index {
 /// Held only by the local Workbench approval executor, never by a client.
 pub(in crate::session_serve_remote) struct Issuer(Index, SessionHost);
 
+// Local owner operations do not enter through SessionPort::app_call.
+// Order them against both durable restart and drain, before membership,
+// grant and job locks. Never enter from an already fenced RPC.
+fn mounted_epoch<T>(
+    host: &SessionHost,
+    epoch: u64,
+    effect: impl FnOnce() -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let expected = std::num::NonZeroU64::new(epoch).ok_or(HostError::Revoked)?;
+    host.with_live_owner_epoch(expected, effect).ok_or(HostError::Revoked)?
+}
+
+impl Issuer {
+    fn local_job<T>(
+        &self,
+        origin: Origin<'_>,
+        request: &Request,
+        effect: impl FnOnce(&ApprovedJob) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        mounted_epoch(&self.1, self.0.epoch, || self.0.with_current(origin, request, effect))
+    }
+}
+
 /// Construct inside the reviewed effect with its budget reservation held.
 /// The approval digest covers app identity/lineage, route, input, memory
 /// choice, recipient, operation set and the scoped allocation.
@@ -392,7 +427,7 @@ impl Issuer {
         let name = format!("grant-{}", permit.job.as_str());
         let request = Request::Submit { job: permit.job.clone() };
         let mut registration = None;
-        index.members.with_endpoint_members(std::slice::from_ref(member), &mut || {
+        let mut persist = || {
             let records = index.records.records();
             let _lock = records.lock(&name).map_err(|_| PortError::Revoked)?;
             let previous = records.read_control(&name, 8192).map_err(|_| PortError::Revoked)?;
@@ -417,7 +452,11 @@ impl Issuer {
             if !reviewed.visit.current() { return Err(PortError::Revoked); }
             registration = Some((job.binding, previous.is_none(), original));
             Ok(())
-        }).map_err(|_| HostError::Revoked)?;
+        };
+        mounted_epoch(&self.1, index.epoch, || {
+            index.members.with_endpoint_members(std::slice::from_ref(member), &mut persist)
+                .map_err(|_| HostError::Revoked)
+        })?;
         let (binding, first_issue, original) = registration.ok_or(HostError::Revoked)?;
         Ok(IssuedRegistration {
             binding, first_issue, job: permit.job, session: permit.session, generation: permit.generation,
@@ -488,7 +527,7 @@ impl Issuer {
                 Boundary::Dispatch => Origin::Dispatch(member),
                 Boundary::Settlement => Origin::Settlement(member),
             };
-            self.0.with_current(origin, &request, |job| {
+            self.local_job(origin, &request, |job| {
                 if job.binding != binding || job.reviewed_stage != commitment
                     || stage.admission.ceiling.tokens != job.tokens
                 {
@@ -513,25 +552,36 @@ impl Issuer {
         output: harw_app_adapter_worker::delivery::Delivery<'_>,
         key: &dyn harw_secrets::DekWrapper,
         now: u64,
-        owner_current: impl FnOnce() -> bool,
+        owner_current: impl FnOnce() -> Option<u64>,
     ) -> Result<(), HostError> {
         if !admitted.matches(output.binding, output.claim) {
             return Err(HostError::Revoked);
         }
         let request = Request::Result { job: output.claim.job.id.clone() };
-        self.0.with_current(Origin::Settlement(member), &request, |job| {
-            if job.binding != output.binding || job.recipient != output.recipient
+        let claim = output.claim;
+        let binding = output.binding;
+        let recipient = output.recipient;
+        let check = |job: &ApprovedJob| {
+            if job.binding != binding || job.recipient != recipient
                 || stage.admission.ceiling.tokens != job.tokens
                 || stage.review_commitment().map_err(|_| HostError::Revoked)? != job.reviewed_stage
             {
                 return Err(HostError::Revoked);
             }
-            job.check_claim(&self.0.records, output.claim)?;
-            stage.publish(&self.0.records, output, key, now, || {
-                if Timestamp::now() >= job.expires || !owner_current() {
+            job.check_claim(&self.0.records, claim).map(|_| ())
+        };
+        self.local_job(Origin::Settlement(member), &request, &check)?;
+        // Key custody can block. No epoch, membership, grant or job lock
+        // spans encryption. A retired host must discard the sealed result.
+        let sealed = stage.seal_delivery(output, key, now).map_err(|_| unavailable())?;
+        self.local_job(Origin::Settlement(member), &request, |job| {
+            check(job)?;
+            sealed.commit(&self.0.records, || {
+                let observed = owner_current().ok_or(harw_app_adapter_worker::MemoryError::Denied)?;
+                if Timestamp::now() >= job.expires {
                     return Err(harw_app_adapter_worker::MemoryError::Denied);
                 }
-                Ok(())
+                Ok(observed)
             }).map_err(|_| unavailable())
         })
     }
@@ -549,7 +599,7 @@ impl Issuer {
         runner: &harw_job_runtime::RunnerId,
     ) -> Result<Option<worker::ManagedClaim>, HostError> {
         let request = Request::Submit { job: job.clone() };
-        let before = self.0.with_current(Origin::Dispatch(member), &request, |approved| {
+        let before = self.local_job(Origin::Dispatch(member), &request, |approved| {
             worker::ready(&self.0.records, approved, binding, revision)
         })?;
         let Some(seat) = crate::job_worker::JobWorkerOptions::reserve_paired(
@@ -557,15 +607,54 @@ impl Issuer {
         ).map_err(|_| unavailable())? else {
             return Ok(None);
         };
-        worker::activate(
-            &self.0, member, &self.0.records, &before, runner, seat, binding,
-        ).map(Some)
+        mounted_epoch(&self.1, self.0.epoch, || {
+            worker::activate(&self.0, member, &self.0.records, &before, runner, seat, binding)
+        }).map(Some)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_effect_rejects_replaced_and_draining_hosts()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("host");
+        let sessions = root.path().join("sessions");
+        harw_local_host::private_dir(&state)?;
+        harw_local_host::private_dir(&sessions)?;
+        let stores = harw_local_host::open_durable_stores(&sessions, &state)?;
+        let open = || SessionHost::open(
+            harw_session_host::HostConfig::new(state.clone()),
+            Arc::new(crate::session_serve_remote::tests::NoopDriver),
+            stores.transcripts.clone(),
+            stores.approvals.clone(),
+        );
+        let first = open()?;
+        let epoch = first.epoch();
+        let calls = std::cell::Cell::new(0);
+        let effect = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(mounted_epoch(&first, 0, effect).is_err());
+        mounted_epoch(&first, epoch, effect)?;
+        // A replacement has advanced durable state without draining the
+        // old process. Its in-memory epoch still matches the old permit.
+        let second = open()?;
+        assert_ne!(epoch, second.epoch());
+        assert!(!first.is_draining());
+        assert!(mounted_epoch(&first, epoch, effect).is_err());
+        assert!(mounted_epoch(&second, epoch, effect).is_err());
+        mounted_epoch(&second, second.epoch(), effect)?;
+        second.drain(0);
+        assert!(mounted_epoch(&second, second.epoch(), effect).is_err());
+        assert_eq!(calls.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn replacement_can_recover_or_cancel_but_cannot_requeue() {

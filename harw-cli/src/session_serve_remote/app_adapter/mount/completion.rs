@@ -19,7 +19,8 @@ impl Issuer {
     /// The owner constructs its transaction with admitted.claim() before
     /// entering. open reads the exact settled output and returns a short
     /// owner revision fence. Neither operation can grant a new invocation.
-    /// The fence must not re-enter membership, grant or job storage.
+    /// The fence and final owner clock read must be nonblocking and must
+    /// not re-enter the host, membership, grant or job storage.
     pub(in crate::session_serve_remote) fn run_managed<A, F>(
         &self,
         member: &VerifiedUserMembership,
@@ -41,7 +42,9 @@ impl Issuer {
             return Completion::Reconcile;
         };
         let refuse = || {
-            if worker::fail_unstarted(&self.0.records, claim, binding).is_ok() {
+            if mounted_epoch(&self.1, self.0.epoch, || {
+                worker::fail_unstarted(&self.0.records, claim, binding)
+            }).is_ok() {
                 Completion::Refused
             } else {
                 Completion::Reconcile
@@ -52,7 +55,7 @@ impl Issuer {
         };
         let request = Request::Result { job: claim.job.id.clone() };
         let check = |origin| {
-            self.0.with_current(origin, &request, |job| {
+            self.local_job(origin, &request, |job| {
                 if job.recipient != recipient || job.binding != binding
                     || stage.review_commitment().map_err(|_| HostError::Revoked)? != job.reviewed_stage
                 {
@@ -79,7 +82,7 @@ impl Issuer {
         let published = row.deliver(
             *committed, stage, claim, binding, recipient, |output, domain, checkpoint| {
                 self.publish_settled(member, stage, admitted, output, key, owner.now(), || {
-                    current(domain, checkpoint)
+                    current(domain, checkpoint).then(|| owner.now())
                 }).map_err(|_| ExecutionError::Unknown)
             },
         );
