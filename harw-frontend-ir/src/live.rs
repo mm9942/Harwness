@@ -29,20 +29,23 @@ pub enum Error { Identity, Coverage, Group, Value, Stale }
 
 /// Opaque compiled projection. Does not retain plaintext source literals.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Plan { source: Snapshot }
+pub struct Plan { source: Snapshot, output_bytes:usize }
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiteralPatch { pub slot: Slot, pub value: String }
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Patch { pub document: DocumentRevision, pub literals: Vec<LiteralPatch> }
 
-pub fn lower(snapshot: Snapshot) -> Result<Plan, Error> {
+pub fn lower(snapshot: Snapshot) -> Result<Plan, Error> { lower_bounded(snapshot,64,32768) }
+/// Whole-document capture: independently bounded from the small legacy dialect.
+pub fn lower_document(snapshot:Snapshot)->Result<Plan,Error> {lower_bounded(snapshot,512,256*1024)}
+fn lower_bounded(snapshot: Snapshot,max_slots:usize,output_bytes:usize) -> Result<Plan, Error> {
     let d = &snapshot.document;
     if d.surface.is_empty() || d.surface.len() > 128 || d.navigation.is_empty()
         || d.navigation.len() > 128 || d.epoch == 0 || d.revision == 0
         || d.surface.chars().chain(d.navigation.chars()).any(char::is_control) {
         return Err(Error::Identity);
     }
-    if !(1..=64).contains(&snapshot.slots.len()) { return Err(Error::Coverage); }
+    if !(1..=max_slots).contains(&snapshot.slots.len()) { return Err(Error::Coverage); }
     let mut previous = 0;
     let mut parent = 0;
     let mut role = None;
@@ -57,7 +60,7 @@ pub fn lower(snapshot: Snapshot) -> Result<Plan, Error> {
             || !matches!(slot.role, Role::Heading | Role::Prose) { return Err(Error::Group); }
         previous = slot.id;
     }
-    Ok(Plan { source: snapshot })
+    Ok(Plan { source: snapshot, output_bytes })
 }
 
 impl Plan {
@@ -72,7 +75,7 @@ impl Plan {
         let mut literals=Vec::with_capacity(ordered.len());
         for (slot,value) in self.source.slots.iter().copied().zip(ordered) {
             bytes=bytes.checked_add(value.len()).ok_or(Error::Value)?;
-            if bytes>32768 || !super::safe(&value) || value.contains(['<','>']) { return Err(Error::Value); }
+            if bytes>self.output_bytes || !super::safe(&value) || value.contains(['<','>']) { return Err(Error::Value); }
             literals.push(LiteralPatch {slot,value});
         }
         Ok(Patch { document: self.source.document.clone(), literals })

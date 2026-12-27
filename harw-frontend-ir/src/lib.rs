@@ -4,6 +4,7 @@
 mod parse;
 pub mod bundle;
 pub mod live;
+pub mod document;
 
 use std::collections::BTreeSet;
 

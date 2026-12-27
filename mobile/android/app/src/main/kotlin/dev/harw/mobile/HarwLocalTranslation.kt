@@ -137,3 +137,28 @@ class HarwLocalChat private constructor(private val permit:uniffi.harw_mobile_ff
         }
     }
 }
+
+/** A whole frozen renderer document and its model-aware planned request count. */
+class HarwLocalDocumentTranslation private constructor(private val permit:uniffi.harw_mobile_ffi.LocalDocumentPermit):AutoCloseable {
+    val review:uniffi.harw_mobile_ffi.LocalDocumentReview=permit.review()
+    private val closed=AtomicBoolean(false)
+    suspend fun executeConfirmed(fresh:uniffi.harw_mobile_ffi.LocalPageFrame):uniffi.harw_mobile_ffi.LocalPageCandidate=
+        withContext(Dispatchers.IO){permit.executeConfirmed(fresh)}
+    fun cancel(){if(!closed.get())permit.cancel()}
+    override fun close(){if(closed.compareAndSet(false,true))try{permit.cancel()}finally{permit.close()}}
+    companion object {
+        suspend fun prepare(context:Context,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwLocalDocumentTranslation {
+            val retained=AtomicReference<HarwLocalDocumentTranslation?>()
+            try {
+                val result=withContext(Dispatchers.IO){
+                    val app=context.applicationContext
+                    ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use {store->
+                        val permit=store.prepareLocalDocumentTranslation(source,target,frame)
+                        try {HarwLocalDocumentTranslation(permit).also{retained.set(it)}}catch(error:Throwable){permit.close();throw error}
+                    }
+                }
+                retained.set(null);return result
+            }finally{retained.getAndSet(null)?.close()}
+        }
+    }
+}

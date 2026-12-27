@@ -46,7 +46,7 @@ pub struct LocalTranslationCandidate {
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum LocalPageRole { Navigation, Menu, Button, Label, Heading, Prose, Footnote }
 impl LocalPageRole {
-    fn name(self)->&'static str { match self {
+    pub(super) fn name(self)->&'static str { match self {
         Self::Navigation=>"navigation",Self::Menu=>"menu",Self::Button=>"button",Self::Label=>"label",
         Self::Heading=>"heading",Self::Prose=>"prose",Self::Footnote=>"footnote",
     }}
@@ -77,7 +77,7 @@ pub struct LocalPageFrame {
     pub literals:Vec<LocalPageLiteral>,
 }
 impl LocalPageFrame {
-    fn snapshot(&self)->harw_frontend_ir::live::Snapshot {
+    pub(super) fn snapshot(&self)->harw_frontend_ir::live::Snapshot {
         use harw_frontend_ir::live::{Snapshot,DocumentRevision,Slot};
         Snapshot {document:DocumentRevision{surface:self.surface.clone(),navigation:self.navigation.clone(),
             epoch:self.epoch,revision:self.revision},slots:self.literals.iter().map(|lit| Slot{
@@ -199,7 +199,7 @@ impl Pin {
             && self.route_revision == fresh.route_revision && self.config_digest == fresh.config_digest
             && self.credential_epoch == fresh.credential_epoch
     }
-    fn current(&self, secrets: &KeystoreSecretResolver) -> bool {
+    pub(super) fn current(&self, secrets: &KeystoreSecretResolver) -> bool {
         let Ok(_lock) = ROUTE_WRITES.lock() else { return false; };
         Self::capture(&self.home, secrets,self.role).is_ok_and(|(fresh, _)| self.matches(&fresh))
     }
@@ -210,6 +210,11 @@ impl Pin {
     /// generation and assignment generation are rechecked before network I/O.
     pub(super) fn respond(&self,secrets:&KeystoreSecretResolver,created:Instant,cancel:&CancelToken,
         input:&str,instruction:&str)->Result<ModelResponse,MobileError> {
+        self.respond_with_limit(secrets,created,cancel,input,instruction,MAX_OUTPUT,REVIEW_TTL,SEND_TTL)
+    }
+    pub(super) fn respond_with_limit(&self,secrets:&KeystoreSecretResolver,created:Instant,cancel:&CancelToken,
+        input:&str,instruction:&str,output:u32,review_ttl:Duration,send_ttl:Duration)->Result<ModelResponse,MobileError> {
+        if output==0||output>65536{return Err(unavailable());}
         let mut config = {
             let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
             let (fresh, config) = Pin::capture(&self.home, secrets,self.role)?;
@@ -230,7 +235,7 @@ impl Pin {
             system_prompt: instruction.into(), fragments: Vec::new(),
         }, Vec::new(), history, Vec::new())
             .with_provider_id(Some(provider)).with_model_id(Some(model))
-            .with_max_output_tokens(Some(MAX_OUTPUT)).with_cancel_token(cancel.clone());
+            .with_max_output_tokens(Some(output)).with_cancel_token(cancel.clone());
         let pin = self.clone();
         let dispatch_secrets = secrets.clone();
         let stop = cancel.clone();
@@ -239,9 +244,9 @@ impl Pin {
         let dispatched = sent.clone();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
             .map_err(|_| internal("Could not start local app-model runtime"))?;
-        let response = runtime.block_on(async { tokio::time::timeout(SEND_TTL,
+        let response = runtime.block_on(async { tokio::time::timeout(send_ttl,
             ExactRequestAdmission::with_scope(move || {
-                !stop.is_cancelled() && created.elapsed() <= REVIEW_TTL && pin.current(&dispatch_secrets)
+                !stop.is_cancelled() && created.elapsed() <= review_ttl && pin.current(&dispatch_secrets)
                     && dispatched.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
             }, backend.respond(request))).await })
             .map_err(|_| internal("Local app-model request timed out; no automatic retry"))?
@@ -250,7 +255,7 @@ impl Pin {
             || !self.current(secrets)
             || response.stop != StopReason::EndTurn || !response.tool_calls.is_empty()
             || response.usage.prompt_tokens() == 0 || response.usage.output_tokens == 0
-            || response.usage.output_tokens > u64::from(MAX_OUTPUT) {
+            || response.usage.output_tokens > u64::from(output) {
             return Err(unavailable());
         }
         Ok(response)
@@ -334,6 +339,33 @@ mod tests {
     use crate::{providers::{AppFunction, AppModelChoice}, secrets::test_support::MemoryKeystore,
         types::{ProviderKind, ProviderRoute}};
     use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener};
+
+    #[test]
+    fn actual_local_api_document_uses_one_request_for_many_slots()->Result<(),Box<dyn std::error::Error+Send+Sync>> {
+        let listener=TcpListener::bind("127.0.0.1:0")?;listener.set_nonblocking(true)?;
+        let dir=tempfile::tempdir()?;let store=ProviderStore::new(dir.path().to_str().ok_or("path")?.into(),MemoryKeystore::new())?;
+        let route=ProviderRoute{id:"document-fixture".into(),kind:ProviderKind::OpenAiCompatible,base_url:format!("http://127.0.0.1:{}/v1",listener.local_addr()?.port()),default_model:"doc-test".into(),has_secret:false,active:false};
+        {let _guard=ROUTE_WRITES.lock().map_err(|_|"lock")?;let mut prepared=store.prepare(&route,b"synthetic-document-key",&[])?;prepared.provider.stream=Some(false);prepared.text=toml::to_string(&prepared.provider)?;store.persist_prepared(prepared)?;}
+        store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Exact{provider:route.id.clone(),model:route.default_model.clone()})?;
+        let frame=||LocalPageFrame{surface:"private-tab".into(),navigation:"private-visit".into(),epoch:1,revision:1,literals:(1..=80).map(|id|LocalPageLiteral{id,group:id,role:if id<6 {LocalPageRole::Navigation}else{LocalPageRole::Prose},text:format!("Text {id}")}).collect()};
+        let stale=store.prepare_local_document_translation("und".into(),"de".into(),frame())?;let mut changed=frame();changed.literals[79].text="Changed".into();assert!(stale.execute_confirmed(changed).is_err());
+        let approved=store.prepare_local_document_translation("und".into(),"de".into(),frame())?;
+        assert_eq!(approved.review().planned_requests,1);assert_eq!(approved.review().values_count,80);
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        let server=std::thread::spawn(move||->Result<_,Box<dyn std::error::Error+Send+Sync>>{
+            let end=Instant::now()+Duration::from_secs(8);let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<end=>std::thread::sleep(Duration::from_millis(10)),Err(e)=>return Err(e.into())}};
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;let mut reader=BufReader::new(&mut socket);let(mut length,mut auth,mut total)=(None,false,0);
+            loop{let mut line=String::new();let n=reader.read_line(&mut line)?;total+=n;if n==0||total>16384{return Err("headers".into())}if line=="\r\n"{break}if let Some((name,value))=line.split_once(':'){if name.eq_ignore_ascii_case("content-length"){length=value.trim().parse::<usize>().ok()}if name.eq_ignore_ascii_case("authorization"){auth=value.trim()=="Bearer synthetic-document-key";}}}
+            assert!(auth);let mut bytes=vec![0;length.filter(|n|*n<=65536).ok_or("length")?];reader.read_exact(&mut bytes)?;let request:serde_json::Value=serde_json::from_slice(&bytes)?;
+            let values=(1..=80).map(|i|format!("Deutsch {i}")).collect::<Vec<_>>();let content=serde_json::json!({"values":values}).to_string();let body=serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"doc-test","choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":240,"completion_tokens":220,"total_tokens":460}}).to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)?;drop(socket);
+            std::thread::sleep(Duration::from_millis(100));assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);Ok(request)
+        });
+        let translated=approved.execute_confirmed(frame())?;assert_eq!(translated.patches.len(),80);assert_eq!(translated.patches[79].value,"Deutsch 80");assert_eq!(translated.patches[79].id,80);assert!(approved.execute_confirmed(frame()).is_err());
+        let request=server.join().map_err(|_|"fixture thread")??;let text=request.to_string();assert!(!text.contains("private-tab")&&!text.contains("private-visit")&&!text.contains("synthetic-document-key"));
+        let user=request["messages"].as_array().unwrap().iter().find(|msg|msg["role"]=="user").unwrap();let payload:serde_json::Value=serde_json::from_str(user["content"].as_str().unwrap())?;assert_eq!(payload["groups"].as_array().unwrap().len(),80);assert_eq!(payload["groups"][0],serde_json::json!(["navigation",["Text 1"]]));
+        Ok(())
+    }
 
     #[test]
     fn actual_local_api_chat_is_role_pinned_and_single_use() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

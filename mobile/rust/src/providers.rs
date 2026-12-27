@@ -11,6 +11,10 @@ mod local_translation;
 #[cfg(feature = "app-provider-management")]
 mod local_chat;
 #[cfg(feature = "app-provider-management")]
+mod local_document;
+#[cfg(feature = "app-provider-management")]
+pub use local_document::{LocalDocumentPermit,LocalDocumentReview};
+#[cfg(feature = "app-provider-management")]
 pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit};
 #[cfg(feature = "app-provider-management")]
 pub use local_translation::{LocalTranslationReview, LocalTranslationCandidate, LocalTranslationPermit, LocalPageRole, LocalPageLiteral, LocalPageFrame, LocalPagePatch, LocalPageCandidate, LocalPagePermit};
