@@ -12,4 +12,7 @@
     <string name="dod_chat_external">¿Usar este proveedor en este chat?</string>
     <string name="dod_chat_external_detail">El proveedor recibe tus mensajes, el historial, estas notas de estado y las opciones de respuesta. Harw no añade informes sin procesar ni identificadores. Omite los datos privados en tus preguntas.</string>
     <string name="dod_inbox_clear_search">Borrar búsqueda</string>
+    <string name="dod_chat_question_context">Preguntas abiertas de esta lista</string>
+    <string name="dod_chat_question_entry">Pregunta</string>
+    <string name="dod_chat_question_context_truncated">Lista abreviada · Mostradas / total</string>
 </resources>

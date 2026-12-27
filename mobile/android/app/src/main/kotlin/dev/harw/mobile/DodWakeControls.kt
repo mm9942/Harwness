@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -98,7 +97,7 @@ internal fun DodWakeControls(connection: HarwConnection, scope: DodAlertScope? =
     }
     val expected = prompt
     if (expected != null && expected === status && visit != null && canChange) {
-        AlertDialog(
+        HarwAlertDialog(
             onDismissRequest = { prompt = null },
             title = { Text(stringResource(R.string.dod_overview_wake_label)) },
             text = {

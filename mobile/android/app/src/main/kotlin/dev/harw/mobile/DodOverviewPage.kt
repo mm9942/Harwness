@@ -171,12 +171,17 @@ internal fun LazyListScope.dodOverviewPage(
     val sensorOverview = dodSensorOverview(snapshot)
     val questions = dodQuestionOverview(snapshot, page.nowUnix, current)
     val reports = dodReportOverview(snapshot, page.nowUnix)
+    val sourceStates = dodSourceStates(snapshot, page.nowUnix)
     val state = dodOverallState(
-        dodSourceStates(snapshot, page.nowUnix), sensorOverview, questions, reports, refreshing = !page.fresh,
+        sourceStates, sensorOverview, questions, reports, refreshing = !page.fresh,
     )
     item(key = "dod-overall") {
         // Some reasons are headlines without a full stop, so the advice gets its own line.
-        val detail = listOfNotNull(stringResource(state.reason), state.advice?.let { stringResource(it) })
+        val repeatedHeadline = sourceStates.any { it.title == state.reason }
+        val detail = listOfNotNull(
+            state.reason.takeUnless { repeatedHeadline }?.let { stringResource(it) },
+            state.advice?.let { stringResource(it) },
+        )
         DodStatusSentence(stringResource(state.overall.sentence), state.overall.tone, detail = detail.joinToString("\n"))
     }
     item(key = "dod-overview-rows") {

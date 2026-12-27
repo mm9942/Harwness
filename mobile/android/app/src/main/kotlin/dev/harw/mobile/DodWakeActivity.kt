@@ -88,7 +88,7 @@ internal fun DodWakeDestination(
                 checked || visit != active -> R.string.dod_alert_expired
                 else -> R.string.dod_status_loading
             }
-            Text(stringResource(message), Modifier.padding(16.dp))
+            Text(stringResource(message), Modifier.padding(horizontal = pageInset, vertical = 16.dp))
         }
     }
 }

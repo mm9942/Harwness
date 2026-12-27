@@ -79,6 +79,51 @@ class DodQuestionsPageTest {
     }
 
     @Test
+    fun wholeListHelpUsesOnlyBoundedEligibleQuestionFactsAndFencesChanges() {
+        val first = question
+        val secondTicket = ticket.copy(findingId = "two", revision = 5uL)
+        val second = question.copy(ticket = secondTicket, severity = "critical")
+        val listed = listOf(first.ticket, second.ticket)
+        val target = DodHelpTarget(null, listed, dodHelpListKey("egress", DodInboxFilter.Open))
+        val base = snapshot.copy(inbox = inbox.copy(questions = listOf(first, second)))
+        val facts = requireNotNull(dodHelpFacts(base,
+            target, null, 12L, true, loaded))
+        val message = facts.message("Explain these") { "resource-$it" }
+        assertFalse(facts.specific)
+        assertEquals(2, facts.questions.size)
+        assertTrue(message.contains("resource-${R.string.dod_question_found_title}"))
+        assertTrue(message.contains("resource-${R.string.dod_question_found_meaning}"))
+        assertTrue(message.contains("resource-${R.string.dod_status_critical}"))
+        assertFalse(message.contains(digest))
+        assertFalse(message.contains("epoch"))
+        assertFalse(message.contains("cpu-0"))
+
+        val nine = (1..9).map { index -> question.copy(ticket = ticket.copy(revision = index.toULong())) }
+        val capped = requireNotNull(dodHelpFacts(snapshot.copy(inbox = inbox.copy(questions = nine)),
+            DodHelpTarget(null, nine.map { it.ticket }, target.listKey), null, 12L, true, loaded))
+        assertEquals(9, capped.questionTotal)
+        assertEquals(8, capped.questions.size)
+        assertTrue(capped.summary { "resource-$it" }.contains("8 / 9"))
+        val lines = capped.summary { "resource-$it" }.lines()
+        assertEquals(8, lines.count { it.startsWith("resource-${R.string.dod_question_severity} · ") })
+        assertEquals(8, lines.count { it == "resource-${R.string.dod_question_found_meaning}" })
+        assertEquals(null, dodHelpFacts(base.copy(inbox = base.inbox?.copy(ownerEpoch = "other")),
+            target, null, 12L, true, loaded))
+
+        val changedStatus = requireNotNull(dodHelpFacts(base.copy(inbox = inbox.copy(questions = listOf(first.copy(severity = "low"), second))),
+            target, null, 12L, true, loaded))
+        assertNotEquals(facts.fence, changedStatus.fence)
+        val changedAuthorization = requireNotNull(dodHelpFacts(base, target, null, 12L, false, loaded))
+        assertNotEquals(facts.fence, changedAuthorization.fence)
+        val changedListTarget = DodHelpTarget(null, listed, dodHelpListKey("different", DodInboxFilter.Open))
+        val changedList = requireNotNull(dodHelpFacts(base, changedListTarget, null, 12L, true, loaded))
+        assertNotEquals(facts.fence, changedList.fence)
+        assertNotEquals(target.listKey, dodHelpListKey("different", DodInboxFilter.Open))
+        assertNotEquals(target.listKey, dodHelpListKey("egress", DodInboxFilter.All))
+        assertEquals(null, dodHelpFacts(snapshot, DodHelpTarget(null, listed), null, 12L, true, loaded))
+    }
+
+    @Test
     fun questionHelpCannotFollowAnotherOwnerRevisionOrAmbiguousEntry() {
         fun help(value: MobileDodInbox?) = dodHelpFacts(snapshot.copy(inbox = value), DodHelpTarget(ticket), null, 12L, true, loaded)
         assertEquals(null, help(null))

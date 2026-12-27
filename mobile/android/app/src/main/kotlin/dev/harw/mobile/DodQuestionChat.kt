@@ -23,7 +23,6 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -43,7 +42,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,7 +52,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -77,9 +74,12 @@ internal fun DodQuestionChat(
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val jobs = rememberCoroutineScope()
-    val latest by rememberUpdatedState(facts)
+    val frozenPrompt = remember { java.util.concurrent.atomic.AtomicReference(facts) }
+    val openedFence = remember { facts.fence }
+    LaunchedEffect(facts.fence) { if (facts.fence != openedFence) onClose() }
+    val fencedCurrent = { facts.fence == openedFence && current() }
     val visit = remember {
-        TemporaryChatVisit(context, jobs, modelInput = { text -> latest.message(text) { context.getString(it) } })
+        TemporaryChatVisit(context, jobs, modelInput = { text -> frozenPrompt.get().message(text) { context.getString(it) } })
     }
     var confirmLeaving by remember(visit) { mutableStateOf(false) }
     DisposableEffect(visit, owner) {
@@ -96,7 +96,7 @@ internal fun DodQuestionChat(
             visit.end()
         }
     }
-    Dialog(
+    HarwDialog(
         onDismissRequest = {
             requestDodChatDismiss(visit.hasContent, { confirmLeaving = true }, onClose)
         },
@@ -111,7 +111,7 @@ internal fun DodQuestionChat(
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 DodChatPanel(
-                    visit, facts, current, startLocal, confirmLeaving, { confirmLeaving = it }, onClose,
+                    visit, facts, fencedCurrent, startLocal, confirmLeaving, { confirmLeaving = it }, onClose, frozenPrompt::set,
                 )
             }
         }
@@ -128,9 +128,10 @@ internal fun DodChatPanel(
     confirmLeaving: Boolean,
     onConfirmLeaving: (Boolean) -> Unit,
     onClose: () -> Unit,
+    freezePrompt: (DodHelpFacts) -> Unit = {},
 ) {
     var models by remember(visit) { mutableStateOf(false) }
-    var consent by remember(visit) { mutableStateOf<MobileTemporaryChatDestination?>(null) }
+    var consent by remember(visit) { mutableStateOf<Pair<MobileTemporaryChatDestination, DodHelpFacts>?>(null) }
     var approved by remember(visit) { mutableStateOf<String?>(null) }
     val place = visit.destination
     val context = LocalContext.current
@@ -140,7 +141,7 @@ internal fun DodChatPanel(
     fun send() {
         val selected = visit.destination ?: return
         if (!fits || !visit.canSend || !current() || selected != place) return
-        if (selected.onDevice || selected.binding == approved) visit.requestSend() else consent = selected
+        if (selected.onDevice || selected.binding == approved) { freezePrompt(facts); visit.requestSend() } else consent = selected to facts
     }
     Surface(
         modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().heightIn(max = 700.dp).fillMaxHeight(0.9f),
@@ -232,6 +233,7 @@ internal fun DodChatPanel(
         onDismissRequest = { models = false },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
+        HarwDialogGestureBar()
         LocalModelSheet(
             onChanged = {}, canChange = { !visit.locked && current() }, newChat = true,
             pendingSelection = place?.selection ?: visit.selection,
@@ -244,7 +246,7 @@ internal fun DodChatPanel(
             },
         )
     }
-    if (confirmLeaving) AlertDialog(
+    if (confirmLeaving) HarwAlertDialog(
         onDismissRequest = { onConfirmLeaving(false) },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(stringResource(R.string.temporary_chat_end_title)) },
@@ -256,8 +258,8 @@ internal fun DodChatPanel(
             TextButton(onClick = { onConfirmLeaving(false) }) { Text(stringResource(R.string.common_cancel)) }
         },
     )
-    consent?.let { destination ->
-        AlertDialog(
+    consent?.let { (destination, consentFacts) ->
+        HarwAlertDialog(
             onDismissRequest = { consent = null },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(stringResource(R.string.dod_chat_external)) },
@@ -265,15 +267,17 @@ internal fun DodChatPanel(
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.temporary_chat_card_api, destination.provider, destination.model, destination.origin))
                     Text(stringResource(R.string.dod_chat_external_detail))
-                    Text(summary)
+                    Text(consentFacts.summary { context.getString(it) })
                     Text(stringResource(R.string.temporary_chat_card_retention), style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     consent = null
-                    if (visit.destination == destination && current() && fits && visit.canSend) {
+                    if (visit.destination == destination && current() && consentFacts.fence == facts.fence &&
+                        consentFacts.fits(visit.draft) { context.getString(it) } && visit.canSend) {
                         approved = destination.binding
+                        freezePrompt(consentFacts)
                         visit.requestSend()
                     }
                 }) { Text(stringResource(R.string.temporary_chat_send)) }

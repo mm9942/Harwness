@@ -31,7 +31,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -123,7 +122,7 @@ internal fun DodMultiNodeOverview(
             batch = null
         }
     }
-    Dialog(
+    HarwDialog(
         onDismissRequest = ::back,
         properties = DialogProperties(
             securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false, dismissOnClickOutside = false,

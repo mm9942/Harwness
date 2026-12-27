@@ -2,14 +2,53 @@ package dev.harw.mobile
 
 import androidx.annotation.StringRes
 import uniffi.harw_mobile_ffi.MobileDodAnswer
+import uniffi.harw_mobile_ffi.MobileDodDispatcher
+import uniffi.harw_mobile_ffi.MobileDodQuestion
 import uniffi.harw_mobile_ffi.MobileDodQuestionCursor
 import uniffi.harw_mobile_ffi.MobileDodSnapshot
 import uniffi.harw_mobile_ffi.MobileDodTicket
 
-/** The ticket stays in the view. Only app-owned explanations may become model context. */
-internal class DodHelpTarget(val ticket: MobileDodTicket?)
+/** The general request carries only the tickets from the currently displayed eligible list. */
+internal data class DodHelpRequest(
+    val ticket: MobileDodTicket?,
+    val listedTickets: List<MobileDodTicket> = emptyList(),
+    val listKey: String = "",
+)
 
-/** Resource identifiers only. No raw report, host, user, ticket, sensor or process identifiers. */
+/** Tickets stay in the view for exact status fencing and never become model context. */
+internal class DodHelpTarget(
+    val ticket: MobileDodTicket?,
+    val listedTickets: List<MobileDodTicket> = emptyList(),
+    val listKey: String = "",
+)
+
+internal data class DodHelpQuestionFact(
+    val ticket: MobileDodTicket,
+    @StringRes val title: Int,
+    @StringRes val meaning: Int?,
+    @StringRes val severity: Int,
+)
+
+/** Internal fence material is compared locally and is never passed to the model or provider consent. */
+internal data class DodHelpFence(
+    val source: String,
+    val installed: Boolean,
+    val healthStale: Boolean?,
+    val ownerStatus: String?,
+    val dispatcher: MobileDodDispatcher?,
+    val inboxOwnerEpoch: String?,
+    val inboxAsOfUnix: Long?,
+    val inboxSourceCurrent: Boolean?,
+    val inboxCoverageGap: Boolean?,
+    val inboxQuestionGap: Boolean?,
+    val pendingTotal: UInt?,
+    val inboxQuestions: List<MobileDodQuestion>,
+    val answerSupported: Boolean,
+    val answer: DodAnswerStatus,
+    val listKey: String,
+)
+
+/** Only localized app-owned facts become model context. */
 internal data class DodHelpFacts(
     @StringRes val title: Int,
     @StringRes val explanation: Int?,
@@ -17,12 +56,30 @@ internal data class DodHelpFacts(
     val notices: List<Int>,
     val specific: Boolean,
     val uncertain: Boolean,
+    val questions: List<DodHelpQuestionFact> = emptyList(),
+    val questionTotal: Int = 0,
+    val fence: DodHelpFence? = null,
 ) {
     fun summary(label: (Int) -> String): String = buildList {
         add(label(title))
         explanation?.let { add(label(it)) }
         severity?.let { add(label(R.string.dod_question_severity) + " · " + label(it)) }
         notices.forEach { add(label(it)) }
+        if (questionTotal > 0) {
+            add(label(R.string.dod_chat_question_context))
+            questions.forEachIndexed { index, question ->
+                // Deduplicate notices, but keep severity and meaning with each
+                // numbered question even when consecutive rules share them.
+                add(buildString {
+                    appendLine(label(R.string.dod_chat_question_entry) + " ${index + 1} · " + label(question.title))
+                    question.meaning?.let { appendLine(label(it)) }
+                    append(label(R.string.dod_question_severity) + " · " + label(question.severity))
+                })
+            }
+            if (questions.size < questionTotal) {
+                add(label(R.string.dod_chat_question_context_truncated) + " ${questions.size} / $questionTotal")
+            }
+        }
     }.distinct().joinToString("\n")
 
     /** The native temporary chat caps the complete UTF-8 message at 8 KiB, including our context. */
@@ -39,7 +96,8 @@ internal data class DodHelpFacts(
             "Do not recommend skipping or downgrading the check.")
         if (specific) appendLine("Explain the selected question. If asked, suggest a response with reasons and " +
             "state what is unknown. A connection to the same computer alone does not establish safety.")
-        else appendLine("No individual question is selected. Explain the list and the options in general.")
+        else appendLine("Explain only the eligible open questions listed below and their response options. " +
+            "Do not infer details about unlisted questions.")
         appendLine(summary(label))
         for (answer in MobileDodAnswer.entries) {
             appendLine(label(dodAnswerLabel(answer)) + " — " + label(dodAnswerEffect(answer)))
@@ -82,23 +140,66 @@ internal fun dodHelpFacts(
     if (snapshot.healthStale == true) notices += R.string.dod_question_block_stale
     val uncertain = notices.isNotEmpty()
     val ticket = target.ticket
+    val fence = DodHelpFence(
+        source = snapshot.source,
+        installed = snapshot.installed,
+        healthStale = snapshot.healthStale,
+        ownerStatus = snapshot.ownerStatus,
+        dispatcher = snapshot.dispatcher,
+        inboxOwnerEpoch = inbox?.ownerEpoch,
+        inboxAsOfUnix = inbox?.asOfUnix,
+        inboxSourceCurrent = inbox?.sourceCurrent,
+        inboxCoverageGap = inbox?.coverageGap,
+        inboxQuestionGap = inbox?.questionGap,
+        pendingTotal = inbox?.pendingTotal,
+        inboxQuestions = inbox?.questions.orEmpty(),
+        answerSupported = answerSupported,
+        answer = answer,
+        listKey = target.listKey,
+    )
     if (ticket == null) {
-        val empty = inbox != null && !uncertain && inbox.questions.isEmpty() && inbox.pendingTotal == 0u
+        if (target.listedTickets.distinct().size != target.listedTickets.size) return null
+        val selected = target.listedTickets.map { requested ->
+            if (inbox == null || requested.ownerEpoch != inbox.ownerEpoch) return null
+            inbox.questions.singleOrNull { it.ticket == requested } ?: return null
+        }
+        if (selected.any { it.expiresUnix <= now }) return null
+        val eligible = selected.map { question -> helpQuestionFact(snapshot, question) }
+        val maxQuestions = DodHelpMaxListQuestions
         return DodHelpFacts(
-            if (empty) R.string.dod_question_empty_none else R.string.dod_question_section,
-            if (empty) dodNotifyOnlyText(snapshot.ownerStatus) else null, null, notices.distinct(), false, uncertain,
+            if (inbox != null && !uncertain && inbox.questions.isEmpty() && inbox.pendingTotal == 0u) {
+                R.string.dod_question_empty_none
+            } else R.string.dod_question_section,
+            if (eligible.isEmpty() && inbox != null && !uncertain && inbox.questions.isEmpty() && inbox.pendingTotal == 0u) {
+                dodNotifyOnlyText(snapshot.ownerStatus)
+            } else null,
+            null, notices.distinct(), false, uncertain,
+            questions = eligible.take(maxQuestions), questionTotal = eligible.size, fence = fence,
         )
     }
     if (inbox == null || inbox.ownerEpoch != ticket.ownerEpoch) return null
     val question = inbox.questions.singleOrNull { it.ticket == ticket } ?: return null
     val block = dodQuestionBlock(question, if (!answerSupported) DodAnswerBlock.NoRight else null, answer, now)
     block?.let { notices += it.text }
-    val finding = (dodQuestionSource(snapshot, question) as? DodQuestionSource.Matched)?.finding
-    val level = question.severity.takeIf { it in setOf("info", "low", "medium", "high", "critical") }
-    val title = dodQuestionTitle(finding?.rule)
+    val questionFact = helpQuestionFact(snapshot, question)
     return DodHelpFacts(
-        title ?: R.string.dod_question_section, dodQuestionMeaning(finding?.rule),
-        level?.let(::dodStatusLabel) ?: R.string.dod_status_unknown,
-        notices.distinct(), true, uncertain || block != null || finding == null || title == null || level == null,
+        questionFact.title, questionFact.meaning,
+        questionFact.severity,
+        notices.distinct(), true, uncertain || block != null, fence = fence,
     )
 }
+
+private const val DodHelpMaxListQuestions = 8
+
+private fun helpQuestionFact(snapshot: MobileDodSnapshot, question: MobileDodQuestion): DodHelpQuestionFact {
+    val finding = (dodQuestionSource(snapshot, question) as? DodQuestionSource.Matched)?.finding
+    val level = question.severity.takeIf { it in setOf("info", "low", "medium", "high", "critical") }
+    return DodHelpQuestionFact(
+        ticket = question.ticket,
+        title = dodQuestionTitle(finding?.rule) ?: R.string.dod_question_section,
+        meaning = dodQuestionMeaning(finding?.rule),
+        severity = level?.let(::dodStatusLabel) ?: R.string.dod_status_unknown,
+    )
+}
+
+internal fun dodHelpListKey(search: String, filter: DodInboxFilter): String = filter.name + "\u0000" + search

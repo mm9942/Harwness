@@ -69,6 +69,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -433,7 +434,8 @@ internal fun DodScreen(
     fun canAsk() = section == DodSection.Inbox && scope != null && ready != null && read === ready &&
         current() && unlocked() && !checkingAnswer && !authorization.busy && !answer.sending
     help?.let { target ->
-        val facts = if (ready != null && shown != null && snapshot != null && section == DodSection.Inbox && scope != null) {
+        val facts = if (ready != null && shown != null && snapshot != null && section == DodSection.Inbox && scope != null &&
+            target.listKey == dodHelpListKey(inboxSearch, inboxFilter)) {
             val age = (android.os.SystemClock.elapsedRealtime() - shown.page.requestedAt).coerceAtLeast(0L)
             dodHelpFacts(snapshot, target, questionAfter, snapshot.asOfUnix + age / 1000,
                 ready.value.answerSupported && shownActor != null, shownAnswer)
@@ -767,8 +769,8 @@ internal fun DodScreen(
                                 onFilter = { inboxFilter = it },
                                 onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
                                 label = { context.getString(it) },
-                                onAsk = if (ready == null) null else { ticket ->
-                                    if (canAsk()) help = DodHelpTarget(ticket)
+                                onAsk = if (ready == null) null else { request ->
+                                    if (canAsk()) help = DodHelpTarget(request.ticket, request.listedTickets, request.listKey)
                                 },
                                 onAnswer = ::submit,
                             )
@@ -1163,9 +1165,11 @@ internal fun DodFindingAction(label: Int, findingId: String) {
 }
 
 @Composable
-internal fun DodCard(content: @Composable () -> Unit) {
+internal fun DodCard(stateDescription: String? = null, content: @Composable () -> Unit) {
     Surface(
-        Modifier.fillMaxWidth().padding(horizontal = pageInset),
+        Modifier.fillMaxWidth().padding(horizontal = pageInset).then(
+            if (stateDescription == null) Modifier else Modifier.semantics { this.stateDescription = stateDescription }
+        ),
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {

@@ -11,7 +11,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -1047,7 +1046,7 @@ internal fun DodAssistantAssignmentDialog(
     val outcome = session.outcome
     // Compose dialogs install their own saveable registry. No entry of this form is ever saved.
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             properties = assignmentDialog,
             onDismissRequest = ::dismiss,
             title = {

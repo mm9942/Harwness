@@ -199,7 +199,7 @@ internal fun LazyListScope.dodInboxPage(
     confirmationError: String?, receiptRequested: String?, receiptNotice: Int?, ready: Boolean, after: MobileDodQuestionCursor?,
     onPage: (MobileDodQuestionCursor?) -> Unit, focused: MobileDodTicket?, search: String, onSearch: (String) -> Unit,
     filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
-    label: (Int) -> String, onAsk: ((MobileDodTicket?) -> Unit)?,
+    label: (Int) -> String, onAsk: ((DodHelpRequest) -> Unit)?,
     onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
     val snapshot = page.snapshot
@@ -229,9 +229,11 @@ internal fun LazyListScope.dodInboxPage(
     }
 
     val pageBlock = dodAnswerBlock(page, answerSupported, ready)
+    val listKey = dodHelpListKey(search, chosen)
+    val eligibleTickets = questions.filter { dodQuestionBlock(it, pageBlock, answer, page.nowUnix) == null }.map { it.ticket }
     val plain = terms.isEmpty() && (chosen == DodInboxFilter.All || chosen == DodInboxFilter.Open)
     item(key = "inbox-questions") {
-        DodQuestionIntro(if (questions.isEmpty() && plain) dodInboxEmpty(page, after) else null, onAsk)
+        DodQuestionIntro(if (questions.isEmpty() && plain) dodInboxEmpty(page, after) else null, onAsk, eligibleTickets, listKey)
     }
     // Search stays above the list even when the current filter has no matches.
     if (inbox != null) item(key = "inbox-search") { DodCard {
@@ -246,7 +248,7 @@ internal fun LazyListScope.dodInboxPage(
             item { DodStatusLine(stringResource(text), DodTone.Neutral) }
         }
         items(questions, key = { "question:" + it.ticket.ownerEpoch + ":" + it.ticket.revision }) { question ->
-            DodQuestionCard(page, question, dodQuestionBlock(question, pageBlock, answer, page.nowUnix), onAsk) { choice ->
+            DodQuestionCard(page, question, dodQuestionBlock(question, pageBlock, answer, page.nowUnix), onAsk, listKey, pageBlock?.lasting == true) { choice ->
                 onAnswer(question, choice)
             }
         }
@@ -310,7 +312,7 @@ internal fun LazyListScope.dodInboxPage(
 }
 
 @Composable
-internal fun DodQuestionIntro(empty: DodInboxEmpty?, onAsk: ((MobileDodTicket?) -> Unit)?) {
+internal fun DodQuestionIntro(empty: DodInboxEmpty?, onAsk: ((DodHelpRequest) -> Unit)?, eligibleTickets: List<MobileDodTicket> = emptyList(), listKey: String = "") {
     DodCard {
         DodHeading(stringResource(R.string.dod_question_section))
         if (empty != null) {
@@ -319,7 +321,7 @@ internal fun DodQuestionIntro(empty: DodInboxEmpty?, onAsk: ((MobileDodTicket?) 
                 Text(stringResource(it), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        if (onAsk != null) FilledTonalButton(onClick = { onAsk(null) }) {
+        if (onAsk != null) FilledTonalButton(onClick = { onAsk(DodHelpRequest(null, eligibleTickets, listKey)) }) {
             Icon(Icons.Outlined.QuestionAnswer, null)
             Text(stringResource(R.string.dod_chat_ask), Modifier.padding(start = 8.dp))
         }
@@ -356,11 +358,11 @@ private fun DodAnswerFeedback(answer: DodAnswerStatus, confirmationError: String
 @Composable
 private fun DodQuestionCard(
     page: DodPageContext, question: MobileDodQuestion, block: DodAnswerBlock?,
-    onAsk: ((MobileDodTicket?) -> Unit)?, onAnswer: (MobileDodAnswer) -> Unit,
+    onAsk: ((DodHelpRequest) -> Unit)?, listKey: String, repeatedPageBlock: Boolean, onAnswer: (MobileDodAnswer) -> Unit,
 ) {
     val source = dodQuestionSource(page.snapshot, question)
     val finding = (source as? DodQuestionSource.Matched)?.finding
-    DodCard {
+    DodCard(stateDescription = block?.takeIf { repeatedPageBlock }?.let { stringResource(it.text) }) {
         DodHeading(
             dodQuestionTitle(finding?.rule)?.let { stringResource(it) } ?: dodVisibleText(finding?.rule.orEmpty()),
         )
@@ -383,11 +385,11 @@ private fun DodQuestionCard(
         }
         DodFactRow(stringResource(R.string.dod_question_asked), dodWhenText(question.askedUnix, page.nowUnix))
         DodFactRow(stringResource(R.string.dod_question_until), dodUntilText(question.expiresUnix, page.nowUnix))
-        if (onAsk != null) FilledTonalButton(onClick = { onAsk(question.ticket) }) {
+        if (onAsk != null) FilledTonalButton(onClick = { onAsk(DodHelpRequest(question.ticket, listKey = listKey)) }) {
             Icon(Icons.Outlined.QuestionAnswer, null)
             Text(stringResource(R.string.dod_chat_ask_question), Modifier.padding(start = 8.dp))
         }
-        Text(
+        if (!(block != null && repeatedPageBlock)) Text(
             stringResource(block?.text ?: R.string.dod_question_confirm_hint),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
