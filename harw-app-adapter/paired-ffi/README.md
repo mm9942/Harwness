@@ -28,9 +28,56 @@ evidence for a prior operation. Drop the old enrollment and cancel its
 visit token before installing the replacement. A stable RemoteSource is
 insufficient to authorize an operation.
 
+## Android packaging with one owner library
+
+Use UniFFI 0.32.2 and the exact Android shared library containing the installed
+`NodeEnrollment`. Each separately loaded copy owns its own process-local
+`OWNER`. In a combined owner crate, link this component as an rlib and retain
+the UniFFI exports at the owning crate root once under the integration feature.
+
+```rust
+harw_app_paired_ffi::uniffi_reexport_scaffolding!();
+```
+
+Generate from the final, unrenamed owner library. From this directory, use
+the existing pinned bindgen executable built with Cargo metadata support.
+Use absolute paths and an empty staging directory. Generation invokes
+Cargo metadata and belongs to the coordinated build step.
+
+```sh
+CARGO_NET_OFFLINE=true "$BINDGEN" generate --library "$OWNER_SO" \
+  --language kotlin --crate harw_app_paired_ffi --metadata-no-deps \
+  --no-format --out-dir "$STAGING"
+```
+
+The per-crate `uniffi.toml` enables Android cleanup and leaves the library
+name to the input filename. UniFFI strips the leading `lib` and file suffix.
+For a combined `libharw_mobile_ffi.so`, verify the resulting
+`uniffi/harw_app_paired_ffi/harw_app_paired_ffi.kt` loads `harw_mobile_ffi`.
+Keep the existing mobile binding alongside it. With metadata limited to
+the current crate, invoking from the mobile directory alone cannot be
+relied upon to find this component's configuration. Do not pass the flat
+per-crate TOML as a global `--config` file.
+
+The mobile baseline at `8be54c4a` stages only
+`uniffi/harw_mobile_ffi/harw_mobile_ffi.kt` in `mobile/scripts/build-native`.
+Its owner must explicitly include and attest the paired Kotlin output too.
+The mobile manifest at that pin still lacks the paired dependency.
+For a separate native app owner, use its own enrolled library and matching
+loader. Never ship a detached paired library to access a different process.
+
+Release checks include both generated files and the owner ELF in provenance,
+exported paired lookup and restore symbols, the generated UniFFI checksums,
+Android SDK 34+ at compile time for SystemCleaner, AndroidX annotations,
+Kotlin coroutines and one compatible Android JNA AAR containing
+`com.sun.jna.internal.Cleaner`. Preserve native JNI exports and verify 16 KiB
+ELF and APK alignment. Exercise native installation → Kotlin lookup → revoke
+on the same owner with controlled fixtures. A successful host check alone
+does not prove Android loading or enrollment.
+
 ## Kotlin entry points after binding generation
 
-Use lookupRegisteredApp(reference) after fresh issuance. Repeated lookups share the same durable intent fence. Use restoreRegisteredApp(reference) after authenticated restoration; restored write handles never resend. A missing handle means no access. job() exposes submitOnce, status, resultCommitment, canControl, control, resolveSlot and the legacy resolveText. resolveSlot returns one Literal(slotId, text, epoch, digest) after verifying the receipt. Match it against the live compiler revision and private slot mapping before applying. Slot identity is bound locally at issuance, not an additional server assertion. Legacy records missing the slot cannot be upgraded in place. Persisted commitment and independent recipient approval are mandatory for resolveText. After ambiguous delivery, observe status. Do not retry a mutation. Control requires the last observed revision. message() exposes submitTextOnce. responses().page(0, 0) starts the approved history window. Use the returned cursor to request older entries.
+Use lookupRegisteredApp(reference) after fresh issuance. Repeated lookups share the same durable intent fence. Use restoreRegisteredApp(reference) after authenticated restoration; restored write handles never resend. A missing handle means no access. job() exposes submitOnce, status, resultCommitment, canControl, control, resolveSlot and the legacy resolveText. resolveSlot returns one Literal(slotId, text, epoch, digest) after verifying the receipt. Match it against the live compiler revision and private slot mapping before applying. Slot identity is bound locally at issuance, not an additional server assertion. Legacy records missing the slot cannot be upgraded in place. Persisted commitment and independent recipient approval are mandatory for resolveText. After ambiguous delivery, observe status. Do not retry a mutation. Control requires the last observed revision. message() exposes submitTextOnce. responses().page(0, 0) starts the approved history window. Pass both returned cursor fields unchanged until End. The cursor is opaque, including the local terminal pair (0, 1). The registered turn ID must be the exact durable ItemAdded ID confirmed by the owner. The server reconstructs ordinary item IDs during replay, so a live turn identifier alone is insufficient.
 
 The session owner and generated bindings must share one native library instance. No Android device or live provider validation is implied by this source.
 

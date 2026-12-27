@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "uniffi.harw_app_paired_ffi"
+android = true
+# Infer the actual owner library from the input ELF. Pinning a second
+# component library here would give Kotlin an independent OWNER registry.
