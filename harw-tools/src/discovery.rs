@@ -2,10 +2,20 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ToolSpec;
+use crate::spec::TOOL_DESCRIBE_NAME;
+use crate::{CONTEXT_LOAD_TOOL_NAME, ToolSpec};
 
 /// Name of the read-only, session-bound catalog operation.
 pub const TOOL_DISCOVER_NAME: &str = "tool.discover";
+
+/// Tools that are always part of the model surface while the schemas of the
+/// others are loaded progressively. The names do not carry authority.
+pub const RESIDENT_TOOL_NAMES: &[&str] = &[
+    TOOL_DISCOVER_NAME,
+    TOOL_DESCRIBE_NAME,
+    CONTEXT_LOAD_TOOL_NAME,
+    "ask_user",
+];
 
 /// Search only the names in the caller's currently admitted registry.
 #[derive(Debug, Deserialize)]
