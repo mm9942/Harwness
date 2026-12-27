@@ -13,6 +13,17 @@ pub enum Boundary {
     Settlement,
 }
 
+// Bridge re-authorizes after invoke and after settlement. Once a verified
+// output exists those lookups are accounting checks, never new dispatches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Initial,
+    Reserved,
+    Uncertain,
+    Returned,
+    Settled,
+}
+
 /// The underlying owner retains atomic reservation, provider custody and
 /// settlement. The extra guard pins every boundary to the same reviewed stage.
 struct Pinned<'a, 's, A, F> {
@@ -20,6 +31,7 @@ struct Pinned<'a, 's, A, F> {
     stage: &'a Stage<'s>,
     claim: &'a JobClaim,
     live: F,
+    phase: Phase,
 }
 
 impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Pinned<'_, '_, A, F> {
@@ -52,23 +64,40 @@ impl<A: Authority, F: FnMut(Boundary) -> Result<Timestamp, Error>> Authority for
 
     fn authorize(&mut self, caller: &A::Caller, grant: &A::Grant) -> Result<Admission, Error> {
         let admission = self.owner.authorize(caller, grant)?;
-        self.check(&admission, Boundary::Dispatch)?;
+        let boundary = match self.phase {
+            Phase::Initial | Phase::Reserved => Boundary::Dispatch,
+            Phase::Returned | Phase::Settled => Boundary::Settlement,
+            Phase::Uncertain => return Err(Error::Unknown),
+        };
+        self.check(&admission, boundary)?;
         Ok(admission)
     }
 
     fn reserve(&mut self, a: &Admission) -> Result<(), Error> {
+        if self.phase != Phase::Initial { return Err(Error::Conflict); }
         self.check(a, Boundary::Dispatch)?;
-        self.owner.reserve(a)
+        self.phase = Phase::Uncertain;
+        self.owner.reserve(a)?;
+        self.phase = Phase::Reserved;
+        Ok(())
     }
 
     fn invoke_once(&mut self, a: &Admission) -> Result<VerifiedOutput, Error> {
+        if self.phase != Phase::Reserved { return Err(Error::Conflict); }
         self.check(a, Boundary::Dispatch)?;
-        self.owner.invoke_once(a)
+        self.phase = Phase::Uncertain;
+        let output = self.owner.invoke_once(a)?;
+        self.phase = Phase::Returned;
+        Ok(output)
     }
 
     fn settle(&mut self, a: &Admission, r: &PieceReceipt, v: &VerifiedOutput) -> Result<(), Error> {
+        if self.phase != Phase::Returned { return Err(Error::Conflict); }
         self.check(a, Boundary::Settlement)?;
-        self.owner.settle(a, r, v)
+        self.phase = Phase::Uncertain;
+        self.owner.settle(a, r, v)?;
+        self.phase = Phase::Settled;
+        Ok(())
     }
 }
 
@@ -80,7 +109,7 @@ impl Stage<'_> {
         &self, claim: &JobClaim, owner: &mut A, caller: &A::Caller, grant: &A::Grant,
         live: impl FnMut(Boundary) -> Result<Timestamp, Error>,
     ) -> Result<Outcome, Error> {
-        let pinned = Pinned { owner, stage: self, claim, live };
+        let pinned = Pinned { owner, stage: self, claim, live, phase: Phase::Initial };
         Bridge::attach(pinned, caller)?.translate(caller, grant)
     }
 }

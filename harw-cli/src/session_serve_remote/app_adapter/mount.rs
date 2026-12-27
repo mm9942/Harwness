@@ -62,6 +62,13 @@ struct Attachment {
     original: bool,
 }
 
+// Reattaching a different reviewed connection restores observation, delivery
+// and cancellation only. A replacement cannot put the old job back in Ready.
+fn allowed_on_visit(original: bool, request: &Request) -> bool {
+    original || matches!(request, Request::Status { .. } | Request::Result { .. }
+        | Request::Resolve { .. } | Request::Cancel { .. })
+}
+
 type Visits = std::sync::Mutex<std::collections::BTreeMap<[u8; 32], Attachment>>;
 
 #[derive(Clone)]
@@ -228,7 +235,7 @@ impl Index {
     // No transport callback or disk operation runs under the visits mutex.
     fn attach(
         &self, job: &ApprovedJob, visit: &AppJobVisit, first: bool,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         let previous = self.visits.lock().map_err(|_| PortError::Revoked)?
             .get(&job.binding).cloned();
         let original = match previous {
@@ -248,7 +255,7 @@ impl Index {
         visits.insert(job.binding, Attachment {
             visit: visit.clone(), expires: job.expires, original,
         });
-        Ok(())
+        Ok(original)
     }
 
     fn check_origin(
@@ -262,7 +269,7 @@ impl Index {
         if attached.expires != job.expires || attached.expires <= Timestamp::now()
             || attached.visit.member() != &job.member || !attached.visit.current()
             || matches!(origin, Origin::Remote(v) if !attached.visit.same_connection(v))
-            || matches!(request, Request::Submit { .. }) && !attached.original
+            || !allowed_on_visit(attached.original, request)
         {
             return Err(PortError::Revoked);
         }
@@ -395,16 +402,16 @@ impl Issuer {
             if !reviewed.visit.current() { return Err(PortError::Revoked); }
             // Reserve bounded capacity first. Readers cannot use the attachment
             // until they can read the complete permit under this grant lock.
-            index.attach(&job, reviewed.visit, previous.is_none())?;
+            let original = index.attach(&job, reviewed.visit, previous.is_none())?;
             if previous.is_none() && records.write_control(&name, &bytes).is_err() {
                 index.visits.lock().map_err(|_| PortError::Revoked)?.remove(&job.binding);
                 return Err(PortError::Revoked);
             }
             if !reviewed.visit.current() { return Err(PortError::Revoked); }
-            registration = Some((job.binding, previous.is_none()));
+            registration = Some((job.binding, previous.is_none(), original));
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
-        let (binding, first_issue) = registration.ok_or(HostError::Revoked)?;
+        let (binding, first_issue, original) = registration.ok_or(HostError::Revoked)?;
         Ok(IssuedRegistration {
             binding, first_issue, job: permit.job, session: permit.session, generation: permit.generation,
             expires: permit.expires, partition: permit.partition, signer: permit.signer,
@@ -412,8 +419,8 @@ impl Issuer {
             tenant: permit.tenant, profile: permit.profile, gateway: permit.gateway,
             gateway_key: permit.gateway_key, membership_revision: permit.membership_revision,
             host_epoch: permit.host_epoch, recipient: permit.recipient,
-            result: permit.result, resolve: permit.resolve, pause: permit.pause,
-            resume: permit.resume, cancel: permit.cancel,
+            result: permit.result, resolve: permit.resolve, pause: original && permit.pause,
+            resume: original && permit.resume, cancel: permit.cancel,
             single_literal_slot: permit.single_literal_slot, page: permit.page,
         })
     }
@@ -546,5 +553,31 @@ impl Issuer {
         worker::activate(
             &self.0, member, &self.0.records, &before, runner, seat, binding,
         ).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_can_recover_or_cancel_but_cannot_requeue() {
+        let id = WorkId::new();
+        for request in [
+            Request::Submit { job: id.clone() },
+            Request::Pause { job: id.clone(), revision: 1 },
+            Request::Resume { job: id.clone(), revision: 2 },
+        ] {
+            assert!(allowed_on_visit(true, &request));
+            assert!(!allowed_on_visit(false, &request));
+        }
+        for request in [
+            Request::Status { job: id.clone() },
+            Request::Result { job: id.clone() },
+            Request::Resolve { job: id.clone(), epoch: 1, digest: [7; 32] },
+            Request::Cancel { job: id, revision: 3 },
+        ] {
+            assert!(allowed_on_visit(false, &request));
+        }
     }
 }

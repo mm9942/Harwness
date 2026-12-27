@@ -63,8 +63,7 @@ mod tests {
     use harw_app_adapter_host::{Admission, Cost, Principal};
     use harw_translation_memory::{Grant, Scope};
 
-    #[test]
-    fn reviewed_values_cannot_be_replaced_under_a_live_claim() -> Result<()> {
+    fn inputs() -> (Admission, JobPlan, Scope) {
         let job = JobRef { owner: 1, job: 2, manifest: [3; 32] };
         let piece = PieceRef {
             source_revision: 4, edition_or_work: 5, chapter_or_spine_occurrence: 1,
@@ -83,7 +82,7 @@ mod tests {
             permissions: Access::VerifiedImport,
             retention: Retention { curated: true, sidecar: false }, expires_at: 100,
         };
-        let mut admission = Admission {
+        let admission = Admission {
             principal: Principal {
                 package: "test.reader".into(), signing_lineage: [13; 32], uid: 1,
                 tenant: 1, workspace: 1, device: 8, installation: 1, profile: 9,
@@ -100,16 +99,29 @@ mod tests {
             },
             projection: [16; 32], grant_epoch: 1, ceiling: Cost { tokens: 64, micros: 10 },
         };
-        let digest = |a: &Admission, opted_in| Stage {
-            page: None, admission: a, job, claim_epoch: 1, scope: &scope,
+        (admission, plan, scope)
+    }
+
+    fn fixture<'a>(
+        a: &'a Admission, plan: &'a JobPlan, scope: &'a Scope, opted_in: bool,
+    ) -> Stage<'a> {
+        let job = a.request.job_ref;
+        Stage {
+            page: None, admission: a, job, claim_epoch: 1, scope,
             grant: Grant {
-                plan: &plan, job, scope: &scope, target: piece, graph_revision: 1,
+                plan, job, scope, target: a.request.piece_ref, graph_revision: 1,
                 expires_at: 80, opted_in, subject: 1, sense: 1,
                 evidence: Evidence {
                     host_jobs: true, encrypted_store: true, key_lifecycle: true, approved: true,
                 },
             },
-        }.review_commitment();
+        }
+    }
+
+    #[test]
+    fn reviewed_values_cannot_be_replaced_under_a_live_claim() -> Result<()> {
+        let (mut admission, plan, scope) = inputs();
+        let digest = |a: &Admission, opted_in| fixture(a, &plan, &scope, opted_in).review_commitment();
         check_settlement_guards(&admission)?;
         check_page_result(&admission, &scope)?;
         let reviewed = digest(&admission, false)?;
@@ -122,6 +134,106 @@ mod tests {
         admission.projection = [16; 32];
         admission.request.budget_reservation.resolution = [18; 32];
         assert_eq!(digest(&admission, false), Err(Error::Denied));
+        Ok(())
+    }
+
+    // Exercise the real Bridge, including both re-authorizations after the
+    // owner's invocation. The fixture has no transport or provider.
+    #[test]
+    fn disconnect_prevents_invoke_but_preserves_authorized_settlement() -> Result<()> {
+        use crate::execution::Boundary;
+        use harw_app_adapter::Error as AppError;
+        use harw_app_adapter::private_job::{Charge, PieceReceipt, StageResult, State, Value};
+        use harw_app_adapter_host::{Authority, Outcome, VerifiedOutput};
+        use harw_job_core::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob, WorkId};
+        use harw_types::{ApprovalActor, TenantId, WorkspaceId};
+        use jiff::{SignedDuration, Timestamp};
+        use std::cell::Cell;
+        type Call<T> = std::result::Result<T, AppError>;
+
+        struct Owner<'a> {
+            approved: &'a Admission,
+            reserved: &'a Cell<bool>,
+            calls: &'a Cell<u8>,
+            settlements: u8,
+        }
+        impl Authority for Owner<'_> {
+            type Caller = ();
+            type Grant = ();
+            fn now(&self) -> u64 { 1 }
+            fn bind(&mut self, _: &()) -> Call<(Principal, JobRef, Cost)> {
+                let a = self.approved;
+                Ok((a.principal.clone(), a.request.job_ref, a.ceiling))
+            }
+            fn authorize(&mut self, _: &(), _: &()) -> Call<Admission> {
+                Ok(self.approved.clone())
+            }
+            fn reserve(&mut self, _: &Admission) -> Call<()> {
+                assert!(!self.reserved.replace(true));
+                Ok(())
+            }
+            fn invoke_once(&mut self, a: &Admission) -> Call<VerifiedOutput> {
+                assert!(self.reserved.get());
+                self.calls.set(self.calls.get() + 1);
+                Ok(VerifiedOutput {
+                    actual: Cost { tokens: 2, micros: 1 }, digest: [19; 32],
+                    result: StageResult {
+                        operation_id: a.request.operation_id, status: State::Verified,
+                        bounded_value: Value::ValidatedBatchRef(42),
+                        witnesses: vec![a.request.piece_ref],
+                        actual_resolution_stamp: Some(a.request.budget_reservation.resolution),
+                        usage: Some(2), charge_state: Charge::Reported,
+                    },
+                })
+            }
+            fn settle(&mut self, _: &Admission, r: &PieceReceipt, _: &VerifiedOutput) -> Call<()> {
+                assert_eq!(r.usage, Some(2));
+                self.settlements += 1;
+                Ok(())
+            }
+        }
+
+        let (admission, plan, scope) = inputs();
+        let stage = fixture(&admission, &plan, &scope, false);
+        for (lose_after_reserve, owner_current) in [(true, true), (false, true), (false, false)] {
+            let now = Timestamp::now();
+            let mut job = Job::new(
+                WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
+                Budget { max_tokens: Some(64), max_tool_calls: Some(0),
+                    max_wall: Some(SignedDuration::from_secs(30)) },
+                RetryPolicy::try_new(1, SignedDuration::ZERO, 1.0, SignedDuration::ZERO)
+                    .map_err(|_| Error::Invalid)?, now,
+            );
+            job.mark_ready(now).map_err(|_| Error::Invalid)?;
+            let mut row = StoredJob {
+                job,
+                scope: JobScope::new(TenantId::from_str("tenant"), WorkspaceId::from_str("work"),
+                    ApprovalActor::Operator { id: "device:phone".into() }),
+                input: serde_json::json!({}), submitted_at: now, not_before: now,
+                lease: None, lease_epoch: 0, completion: None, cancellation: None,
+                revision: 1, trace: None,
+            };
+            let claim = harw_job_store::mechanics::claim(
+                &mut row, "worker", SignedDuration::from_secs(10), now, "one".into(),
+            ).map_err(|_| Error::Invalid)?;
+            let reserved = Cell::new(false);
+            let calls = Cell::new(0);
+            let mut owner = Owner {
+                approved: stage.admission, reserved: &reserved, calls: &calls, settlements: 0,
+            };
+            let outcome = stage.execute_claim(&claim, &mut owner, &(), &(), |boundary| {
+                let connected = calls.get() == 0 && !(lose_after_reserve && reserved.get());
+                match boundary {
+                    Boundary::Dispatch if connected => Ok(Timestamp::MAX),
+                    Boundary::Settlement if owner_current && calls.get() == 1 => Ok(Timestamp::MAX),
+                    _ => Err(AppError::Revoked),
+                }
+            }).map_err(|_| Error::Denied)?;
+            assert_eq!(calls.get(), u8::from(!lose_after_reserve));
+            let committed = !lose_after_reserve && owner_current;
+            assert_eq!(owner.settlements, u8::from(committed));
+            assert_eq!(matches!(outcome, Outcome::Committed(_)), committed);
+        }
         Ok(())
     }
 
