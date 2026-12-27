@@ -1,7 +1,6 @@
 use super::*;
 
 mod attachments;
-mod discovery_guidance;
 mod personal;
 mod retrieval;
 
@@ -938,6 +937,9 @@ async fn context_provider_skips_only_when_all_declared_labels_are_disabled() -> 
     }
     Ok(())
 }
+
+// Compare complete requests built with this workflow fixture across reveals.
+mod discovery_guidance;
 
 async fn workflow_request(session: &AgentSession) -> TestResult<ModelRequest> {
     Ok(workflow_request_inspected(session).await?.0)
