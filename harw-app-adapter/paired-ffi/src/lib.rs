@@ -48,7 +48,7 @@ fn failure(e: PortError) -> JobResponse {
 #[derive(uniffi::Object)]
 pub struct PairedJob {
     port: Arc<PairedAppPort>,
-    grant: Arc<dyn CurrentGrant>,
+    grant: Arc<node::Lease>,
     job: WorkId,
     rights: JobRights,
     binding: [u8; 32],
@@ -61,7 +61,11 @@ impl PairedJob {
     async fn request(&self, request: Request) -> JobResponse {
         if !self.grant.current() { return JobResponse::Revoked; }
         let result = matches!(&request, Request::Result { .. });
-        let reply = self.port.app_adapter_job(request).await;
+        let page = if matches!(&request, Request::Submit { .. }) {
+            self.rights.page.as_deref()
+        } else { None };
+        let reply = self.port.app_adapter_job(&self.grant, page, request).await;
+        if page.is_some_and(|p| !p.current()) { return JobResponse::Stale; }
         let Ok(mut seen) = self.seen.lock() else { return JobResponse::AckUnknown; };
         if !self.grant.current() { return JobResponse::Revoked; }
         match reply {
@@ -139,7 +143,7 @@ pub enum ChatResponse {
 #[derive(uniffi::Object)]
 pub struct PairedChatMessage {
     port: Arc<PairedAppPort>,
-    grant: Arc<dyn CurrentGrant>,
+    grant: Arc<node::Lease>,
     session: SessionId,
     head: Cursor,
     key: String,
@@ -152,7 +156,7 @@ impl PairedChatMessage {
         if text.trim().is_empty() || text.len() > 16384 { return ChatResponse::Denied; }
         if !self.grant.current() { return ChatResponse::Revoked; }
         if self.sent.swap(true, Ordering::AcqRel) || !self.vault.consume(self.grant.as_ref()) { return ChatResponse::AckUnknown; }
-        let reply = self.port.submit(SubmitParams {
+        let reply = self.port.submit(&self.grant, SubmitParams {
             session_id: self.session.clone(), text, expect_head: self.head.clone(),
             client_msg_id: self.key.clone(), force: false, images: Vec::new(),
             files: Vec::new(), rewind_before: None,

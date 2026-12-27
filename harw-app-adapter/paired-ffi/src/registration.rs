@@ -16,7 +16,7 @@ pub(super) trait Enrollment: Send + Sync {
 #[derive(Clone)]
 pub(super) struct Approval {
     pub port: Arc<PairedAppPort>,
-    pub grant: Arc<dyn CurrentGrant>,
+    pub grant: Arc<node::Lease>,
     pub vault: Option<Arc<Vault>>,
     pub restore_only: bool,
     pub binding: [u8; 32],
@@ -95,7 +95,7 @@ fn resolve(reference: u64, restore: bool) -> Option<Arc<RegisteredApp>> {
             }));
         }
         Target::ChatRead { session, turn, after, before } => {
-            if after.generation != before.generation || after >= before { return None; }
+            if after.generation != before.generation || after.durable >= before.durable { return None; }
             app.read = Some(Arc::new(PairedChatRead {
                 port, grant: grant.clone(), session, turn, after, before,
             }));
@@ -107,7 +107,7 @@ fn resolve(reference: u64, restore: bool) -> Option<Arc<RegisteredApp>> {
 #[derive(uniffi::Object)]
 pub struct PairedChatRead {
     port: Arc<PairedAppPort>,
-    grant: Arc<dyn CurrentGrant>,
+    grant: Arc<node::Lease>,
     session: SessionId,
     turn: TurnId,
     after: Cursor,
@@ -121,25 +121,31 @@ pub enum ChatPage {
 #[uniffi::export]
 impl PairedChatRead {
     /// Read at most 32 frames backwards. Render returned values as plain text.
+    /// Start at (0, 0), then pass both returned cursor fields unchanged until End.
     pub async fn page(&self, before_durable: u64, before_live: u32) -> ChatPage {
         if !self.grant.current() { return ChatPage::Revoked; }
-        let before = if (before_durable, before_live) == (0, 0) { self.before }
-            else { Cursor { generation: self.before.generation, durable: before_durable, live: before_live } };
-        if before > self.before || before <= self.after { return ChatPage::End; }
-        let Ok(mut frames) = self.port.history(HistoryParams {
+        let Some(before) = history_bound(self.after, self.before, before_durable, before_live)
+            else { return ChatPage::End; };
+        let frames = match self.port.history(&self.grant, HistoryParams {
             session_id: self.session.clone(), before, limit: 32,
-        }).await else { return ChatPage::Unavailable; };
+        }).await {
+            Ok(frames) => frames,
+            Err(PortError::Revoked) => return ChatPage::Revoked,
+            Err(_) => return ChatPage::Unavailable,
+        };
         if !self.grant.current() { return ChatPage::Revoked; }
         if frames.is_empty() { return ChatPage::End; }
         if frames.len() > 32 { return ChatPage::Unavailable; }
-        frames.sort_by_key(|f| f.cursor);
-        let next = frames[0].cursor;
+        let Some(next) = continuation(self.after, before, frames.iter().map(|f| f.cursor))
+            else { return ChatPage::Unavailable; };
         let mut values = Vec::new();
         let mut size = 0usize;
         for f in frames {
-            if f.session_id != self.session || f.cursor.generation != self.after.generation
-                || f.cursor >= before { return ChatPage::Unavailable; }
-            if f.cursor <= self.after { continue; }
+            if f.session_id != self.session { return ChatPage::Unavailable; }
+            if f.cursor.durable <= self.after.durable { continue; }
+            if matches!(&f.frame, SessionFrame::HistoryReplaced { .. }) {
+                return ChatPage::Unavailable;
+            }
             if let SessionFrame::Turn(TurnEvent::ItemAdded {
                 turn_id, item: TurnItem::AssistantMessage(message),
             }) = f.frame {
@@ -156,7 +162,61 @@ impl PairedChatRead {
             }
         }
         if !self.grant.current() { return ChatPage::Revoked; }
-        if values.is_empty() && next <= self.after { return ChatPage::End; }
+        if values.is_empty() && next.durable <= self.after.durable { return ChatPage::End; }
         ChatPage::Text { values, generation: next.generation, durable: next.durable, live: next.live }
+    }
+}
+
+// Session history reads sequence < before.durable, but its envelopes carry
+// sequence + 1. (0, 0) starts the first page. (0, 1) is a local end marker
+// that is never sent to the host. A durable lower bound is inclusive here
+// because it is the first sequence *after* the approved submit head.
+fn history_bound(after: Cursor, head: Cursor, durable: u64, live: u32) -> Option<Cursor> {
+    if live != 0 || after.generation != head.generation { return None; }
+    let durable = if durable == 0 { head.durable } else { durable };
+    (durable > after.durable && durable <= head.durable)
+        .then_some(Cursor { generation: head.generation, durable, live: 0 })
+}
+
+fn continuation(after: Cursor, before: Cursor,
+    cursors: impl Iterator<Item = Cursor>) -> Option<Cursor> {
+    let mut previous = 0;
+    let mut oldest = None;
+    for c in cursors {
+        if c.generation != before.generation || c.live != 0
+            || c.durable <= previous || c.durable > before.durable { return None; }
+        previous = c.durable;
+        oldest.get_or_insert(c.durable);
+    }
+    let durable = oldest?.checked_sub(1)?.max(after.durable);
+    Some(Cursor { generation: before.generation, durable, live: u32::from(durable == 0) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(durable: u64) -> Cursor { Cursor { generation: 4, durable, live: 0 } }
+
+    #[test]
+    fn history_uses_exclusive_sequence_and_next_unseen_cursor() {
+        // Same two pages as harw-session-host replay::history_before_pages_backwards.
+        let high = history_bound(at(0), at(5), 0, 0).unwrap();
+        let older = continuation(at(0), high, [at(4), at(5)].into_iter()).unwrap();
+        assert!(older == at(3));
+        let terminal = continuation(at(0), older, [at(1), at(2)].into_iter()).unwrap();
+        assert!(history_bound(at(0), high, terminal.durable, terminal.live).is_none());
+        assert!(continuation(at(2), high, [at(1), at(4)].into_iter()) == Some(at(2)));
+        assert!(history_bound(at(2), high, 2, 0).is_none());
+        assert!(history_bound(at(2), high, 6, 0).is_none());
+    }
+
+    #[test]
+    fn malformed_history_never_advances() {
+        for bad in [vec![at(0)], vec![at(6)], vec![at(2), at(2)], vec![at(3), at(2)],
+            vec![Cursor { generation: 3, ..at(1) }], vec![Cursor { live: 1, ..at(2) }]]
+        {
+            assert!(continuation(at(0), at(5), bad.into_iter()).is_none());
+        }
     }
 }

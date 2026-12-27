@@ -146,8 +146,14 @@ impl PairedJob {
             return Err(SlotProjection::Denied);
         }
         let request = Request::Resolve { job: self.job.clone(), epoch, digest };
-        let Ok(Reply::Encrypted { receipt, envelope: bytes }) = self.port.app_adapter_job(request).await
-            else { return Err(SlotProjection::Unavailable); };
+        let page = self.rights.page.as_deref();
+        let reply = self.port.app_adapter_job(&self.grant, page, request).await;
+        if page.is_some_and(|p| !p.current()) { return Err(SlotProjection::Stale); }
+        let (receipt, bytes) = match reply {
+            Ok(Reply::Encrypted { receipt, envelope }) => (receipt, envelope),
+            Err(PortError::Revoked) => return Err(SlotProjection::Revoked),
+            _ => return Err(SlotProjection::Unavailable),
+        };
         if !self.allowed(right) { return Err(SlotProjection::Revoked); }
         if receipt.job != self.job || receipt.binding != self.binding || receipt.epoch != epoch
             || receipt.digest != digest || bytes.is_empty() || bytes.len() > 65536

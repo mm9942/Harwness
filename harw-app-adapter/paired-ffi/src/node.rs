@@ -58,19 +58,23 @@ pub struct JobPermissions {
     pub single_literal_slot: Option<u64>,
 }
 
-struct Lease {
+pub(super) struct Lease {
     port: Arc<PairedAppPort>,
-    active: Arc<AtomicBool>,
-    revoked: AtomicBool,
-    deadline: Instant,
+    pub(super) cancel: CancellationToken,
+    pub(super) deadline: Instant,
     expires: SystemTime,
     parent: Option<Arc<Lease>>,
 }
+impl Lease {
+    pub(super) fn for_port(&self, port: &PairedAppPort) -> bool {
+        std::ptr::eq(self.port.as_ref(), port) && self.current()
+    }
+}
 impl CurrentGrant for Lease {
     fn current(&self) -> bool {
-        self.port.current().is_ok() && self.active.load(Ordering::Acquire) && !self.revoked.load(Ordering::Acquire)
+        !self.cancel.is_cancelled() && self.port.current().is_ok()
             && Instant::now() < self.deadline && SystemTime::now() < self.expires
-            && self.parent.as_ref().is_none_or(|p| p.current())
+            && self.parent.as_ref().is_none_or(|p| p.current()) && !self.cancel.is_cancelled()
     }
 }
 struct Entry {
@@ -126,7 +130,7 @@ pub struct NodeEnrollment {
     client: Client,
     installation: Installation,
     custody: Custody,
-    active: Arc<AtomicBool>,
+    stop: CancellationToken,
     entries: RwLock<BTreeMap<u64, Entry>>,
 }
 
@@ -182,7 +186,7 @@ impl NodeEnrollment {
             return None;
         }
         Some(Arc::new(Self { client, installation, custody,
-            active: Arc::new(AtomicBool::new(true)), entries: RwLock::new(BTreeMap::new()) }))
+            stop: CancellationToken::new(), entries: RwLock::new(BTreeMap::new()) }))
     }
 
     pub fn install(self: &Arc<Self>) -> bool {
@@ -192,18 +196,18 @@ impl NodeEnrollment {
     /// Call from the native connection, membership, package, enrollment and
     /// key-rotation observers before publishing the replacement.
     pub fn disconnect(&self) {
-        self.active.store(false, Ordering::Release);
+        self.stop.cancel();
         if let Ok(mut entries) = self.entries.write() { entries.clear(); }
     }
 
     pub fn revoke(&self, reference: u64) {
-        if let Ok(entries) = self.entries.read() {
-            if let Some(entry) = entries.get(&reference) {
-                entry.lease.revoked.store(true, Ordering::Release);
-            }
-        } else {
-            self.active.store(false, Ordering::Release);
-        }
+        let Ok(entries) = self.entries.read() else {
+            self.stop.cancel();
+            return;
+        };
+        let cancellation = entries.get(&reference).map(|entry| entry.lease.cancel.clone());
+        drop(entries);
+        if let Some(token) = cancellation { token.cancel(); }
     }
 
     fn lease<'a>(&self, source: impl Into<Origin<'a>>, issued: &Issued,
@@ -211,7 +215,7 @@ impl NodeEnrollment {
         let ttl = issued.expires.duration_since(SystemTime::now()).ok()?;
         if issued.installation != self.installation
             || issued.binding == [0; 32] || ttl.is_zero() || ttl > Duration::from_secs(900)
-            || !self.active.load(Ordering::Acquire) { return None; }
+            || self.stop.is_cancelled() { return None; }
         let port = Arc::new(match (&self.client, source.into()) {
             (Client::Sdk(sdk), Origin::Sdk(s)) if sdk.client.source() == s => {
                 let (_, pinned) = sdk.targets.iter().find(|(target, _)| target.matches(issued))?;
@@ -224,7 +228,7 @@ impl NodeEnrollment {
             _ => return None,
         });
         port.current().ok()?;
-        Some(Arc::new(Lease { port, active: self.active.clone(), revoked: AtomicBool::new(false),
+        Some(Arc::new(Lease { port, cancel: self.stop.child_token(),
             deadline: Instant::now().checked_add(ttl)?, expires: issued.expires, parent: None }))
     }
 
@@ -236,21 +240,19 @@ impl NodeEnrollment {
         drop(entries);
         // Only native issuance can initialize intent custody. A foreign
         // lookup cannot recreate a deleted file or upgrade a restored grant.
-        let locator = match &target {
-            Target::Job { job, rights } => Some((job.as_str().to_owned(), 1, rights.literal_slot)),
+        let (operation, kind, slot) = match &target {
+            Target::Job { job, rights } => (job.as_str().to_owned(), 1, rights.literal_slot),
             Target::ChatSend { session, key, .. } =>
-                Some((format!("{}:{}:{}", session.as_str().len(), session.as_str(), key), 2, None)),
-            Target::ChatRead { .. } => None,
+                (format!("{}:{}:{}", session.as_str().len(), session.as_str(), key), 2, None),
+            Target::ChatRead { .. } => return false,
         };
-        let vault = if let Some((operation, kind, slot)) = locator {
-            let Some(vault) = Vault::open(&self.custody.directory, self.custody.intent.clone(),
+        let Some(vault) = Vault::open(&self.custody.directory, self.custody.intent.clone(),
                 self.installation.partition, operation, issued.binding, kind, slot,
                 match &target {
                     Target::Job { rights, .. } => rights.page.as_ref().map(|p| p.reviewed.clone()),
                     _ => None,
                 }, !restore_only, lease.as_ref()) else { return false; };
-            Some(Arc::new(vault))
-        } else { None };
+        let vault = Some(Arc::new(vault));
         let port = Arc::clone(&lease.port);
         let approval = Approval { port, grant: lease.clone(), binding: issued.binding,
             vault, restore_only, target };
@@ -368,12 +370,13 @@ impl NodeEnrollment {
         let Some(mut lease) = self.lease(source, read, ApprovedAction::Response(evidence.clone())) else { return false; };
         let ConfirmedTurn { message_reference, send_binding, message_key, turn,
             after, before } = evidence;
-        if before <= after
+        if reference == 0 || before.durable <= after.durable
             || after.generation != read.generation || before.generation != read.generation {
             return false;
         }
         let (approval, parent) = {
             let Ok(entries) = self.entries.read() else { return false; };
+            if entries.len() >= 1024 || entries.contains_key(&reference) { return false; }
             let Some(entry) = entries.get(&message_reference) else { return false; };
             if entry.generation != read.generation || entry.approval.binding != send_binding
                 || !entry.lease.current() || send_binding == read.binding { return false; }
@@ -387,31 +390,59 @@ impl NodeEnrollment {
         let Ok(bytes) = serde_json::to_vec(&(&session, &turn, after, before, send_binding))
             else { return false; };
         let stamp = blake3::derive_key("harwness.app-adapter.turn.v1", &bytes);
-        if !vault.change(parent.as_ref(), |state| {
-            if !state.sent || state.turn.is_some_and(|prior| prior != stamp) { return false; }
+        let Some(child) = Arc::get_mut(&mut lease) else { return false; };
+        child.cancel = parent.cancel.child_token();
+        child.deadline = child.deadline.min(parent.deadline);
+        child.parent = Some(parent.clone());
+
+        // The encrypted record is authoritative across reconnects. Never
+        // promote an uncertain write or a locally inferred turn. Re-reading a
+        // matching stamp permits a retry of publication, never a second send.
+        let Some(prior) = vault.read() else { return false; };
+        if !prior.sent || !lease.current() { return false; }
+        if prior.turn.is_some_and(|v| v != stamp) {
+            parent.cancel.cancel();
+            return false;
+        }
+        if prior.turn.is_none() && !vault.change(lease.as_ref(), |state| {
+            if !state.sent || state.turn.is_some_and(|v| v != stamp) { return false; }
             state.turn = Some(stamp);
             true
         }) {
-            parent.revoked.store(true, Ordering::Release);
+            if vault.read().is_some_and(|s| s.turn.is_some_and(|v| v != stamp)) {
+                parent.cancel.cancel();
+            }
             return false;
         }
-        {
-            let Ok(mut entries) = self.entries.write() else { return false; };
-            let Some(entry) = entries.get_mut(&message_reference) else { return false; };
-            if !Arc::ptr_eq(&entry.lease, &parent) || !parent.current() { return false; }
-            if let Some(bound) = &entry.confirmed {
-                if bound != &(turn.clone(), after, before) {
-                    parent.revoked.store(true, Ordering::Release);
-                }
-                return false;
-            }
-            entry.confirmed = Some((turn.clone(), after, before));
+        let Some(saved) = vault.read() else { return false; };
+        if saved.turn.is_some_and(|v| v != stamp) {
+            parent.cancel.cancel();
+            return false;
         }
-        let Some(child) = Arc::get_mut(&mut lease) else { return false; };
-        child.parent = Some(parent);
-        self.insert(reference, read, lease, Target::ChatRead {
-            session, turn, after, before,
-        }, true)
+        if !saved.sent || saved.turn != Some(stamp) || !lease.current() { return false; }
+
+        let approval = Approval {
+            port: lease.port.clone(), grant: lease.clone(), binding: read.binding,
+            vault: None, restore_only: true,
+            target: Target::ChatRead { session, turn: turn.clone(), after, before },
+        };
+        // Commit both in-memory facts under one lock. A full table, a
+        // conflicting handle or a revoked lease must not consume confirmation.
+        let Ok(mut entries) = self.entries.write() else { return false; };
+        if entries.len() >= 1024 || entries.contains_key(&reference) || !lease.current() {
+            return false;
+        }
+        let Some(entry) = entries.get_mut(&message_reference) else { return false; };
+        if !Arc::ptr_eq(&entry.lease, &parent) { return false; }
+        if let Some(bound) = &entry.confirmed {
+            let conflict = bound != &(turn.clone(), after, before);
+            drop(entries);
+            if conflict { parent.cancel.cancel(); }
+            return false;
+        }
+        entry.confirmed = Some((turn, after, before));
+        entries.insert(reference, Entry { approval, lease, generation: read.generation, confirmed: None });
+        true
     }
 }
 
@@ -422,6 +453,8 @@ pub struct ConfirmedTurn {
     pub message_reference: u64,
     pub send_binding: [u8; 32],
     pub message_key: String,
+    /// Exact history ItemAdded ID attested by the owner for this message.
+    /// A live turn ID, latest frame or guessed replay sequence is insufficient.
     pub turn: TurnId,
     pub after: Cursor,
     pub before: Cursor,

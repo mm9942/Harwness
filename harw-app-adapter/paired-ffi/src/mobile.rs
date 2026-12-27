@@ -67,7 +67,17 @@ pub(super) enum PairedAppPort {
 impl PairedAppPort {
     // Enter the existing owner reactor per foreign poll. No detached work
     // or reconnect on cancellation, timeout, changed grant or carrier.
-    async fn bounded<T>(&self, call: impl Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
+    async fn bounded<T>(&self, lease: &node::Lease, page: Option<&PageApproval>,
+        call: impl Future<Output = Result<T, PortError>>) -> Result<T, PortError> {
+        // The carrier can remain healthy after local revocation. Check the
+        // exact lease on every wake, including before the first send. Scope
+        // the observation fence to submit/resolve, never to cancellation.
+        let live = || {
+            if !lease.for_port(self) || page.is_some_and(|p| !p.current()) {
+                return Err(PortError::Revoked);
+            }
+            Ok(())
+        };
         let (runtime, stop) = match self {
             Self::Sdk(_, _, runtime, stop) => (runtime, stop),
             Self::Mobile(v, ..) => (&v.runtime, &v.stop),
@@ -76,18 +86,20 @@ impl PairedAppPort {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(PortError::Revoked),
+                _ = lease.cancel.cancelled() => Err(PortError::Revoked),
+                _ = tokio::time::sleep_until(lease.deadline.into()) => Err(PortError::Revoked),
                 result = tokio::time::timeout(Duration::from_secs(30), call) =>
                     result.map_err(|_| PortError::Protocol("paired outcome unknown".into()))?,
             }
         });
         let reply = poll_fn(|cx| {
             let _entered = runtime.enter();
-            match self.current() {
+            match live() {
                 Ok(()) => pending.as_mut().poll(cx),
                 Err(e) => std::task::Poll::Ready(Err(e)),
             }
         }).await;
-        self.current()?;
+        live()?;
         reply
     }
 
@@ -100,39 +112,39 @@ impl PairedAppPort {
         }
     }
 
-    pub(super) async fn app_adapter_job(&self, r: Request) -> Result<Reply, PortError> {
+    pub(super) async fn app_adapter_job(&self, lease: &node::Lease, page: Option<&PageApproval>, r: Request) -> Result<Reply, PortError> {
         match self {
-            Self::Sdk(p, ..) => self.bounded(p.app_adapter_job(r)).await,
+            Self::Sdk(p, ..) => self.bounded(lease, page, p.app_adapter_job(r)).await,
             Self::Mobile(v, j, _, _) if r.job() == j => {
                 let p = v.live()?;
-                self.bounded(p.app_adapter_job(r)).await
+                self.bounded(lease, page, p.app_adapter_job(r)).await
             }
             _ => Err(PortError::Revoked),
         }
     }
 
-    pub(super) async fn submit(&self, r: SubmitParams) -> Result<SubmitResult, PortError> {
+    pub(super) async fn submit(&self, lease: &node::Lease, r: SubmitParams) -> Result<SubmitResult, PortError> {
         match self {
-            Self::Sdk(p, ..) => self.bounded(p.submit(r)).await,
+            Self::Sdk(p, ..) => self.bounded(lease, None, p.submit(r)).await,
             Self::Mobile(v, _, s, _) if &r.session_id == s && !r.force && r.rewind_before.is_none()
                 && r.files.is_empty() && r.images.is_empty() => {
                 let p = v.live()?;
                 if !p.connection().hello_ack().granted.steer { return Err(PortError::Revoked); }
-                self.bounded(p.submit(r)).await
+                self.bounded(lease, None, p.submit(r)).await
             }
             _ => Err(PortError::Revoked),
         }
     }
 
-    pub(super) async fn history(&self, r: HistoryParams) -> Result<Vec<FrameEnvelope>, PortError> {
+    pub(super) async fn history(&self, lease: &node::Lease, r: HistoryParams) -> Result<Vec<FrameEnvelope>, PortError> {
         match self {
-            Self::Sdk(p, ..) => self.bounded(p.history(r)).await,
+            Self::Sdk(p, ..) => self.bounded(lease, None, p.history(r)).await,
             Self::Mobile(v, _, s, _) if &r.session_id == s && (1..=32).contains(&r.limit) => {
                 let p = v.live()?;
                 if !p.connection().hello_ack().granted.observe { return Err(PortError::Revoked); }
                 let limit = r.limit as usize;
                 let generation = r.before.generation;
-                let frames = self.bounded(p.history(r)).await?;
+                let frames = self.bounded(lease, None, p.history(r)).await?;
                 if frames.len() > limit || frames.iter().any(|f|
                     &f.session_id != s || f.cursor.generation != generation)
                 { return Err(PortError::Revoked); }
