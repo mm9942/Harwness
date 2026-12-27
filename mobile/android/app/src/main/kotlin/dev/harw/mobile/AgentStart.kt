@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -318,28 +320,30 @@ private fun AgentChoiceRow(
     }
 }
 
-/** Null while reading or unknown. Unknown must not block anything, the host refuses by itself. */
+/** A new chat or model starts with no device warning. The host checks the route on use. */
 @Composable
-internal fun rememberRunsOnDevice(local: Boolean, sessionId: String?, refresh: Int): Boolean? {
+internal fun rememberRunsOnDevice(
+    local: Boolean, sessionId: String?, refresh: Int,
+    lookup: suspend (Context, String?) -> Boolean? = ::readRunsOnDevice,
+): Boolean? {
+    if (!local) return false
     val context = LocalContext.current
-    val runs by produceState<Boolean?>(if (local) null else false, local, sessionId, refresh, chatModelRevision(local)) {
-        if (!local) {
-            value = false
-            return@produceState
-        }
-        value = null
-        value = withContext(Dispatchers.IO) {
-            try {
-                ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
-                    effectiveLocalModel(it, sessionId, newChat = sessionId == null)
-                }.first == "local-gguf"
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                null
-            }
-        }
+    // Key the state itself. Restarting only the producer would expose the
+    // previous chat's value until the new producer gets its first turn.
+    return key(context, sessionId, refresh, chatModelRevision()) {
+        produceState<Boolean?>(null) { value = lookup(context, sessionId) }.value
     }
-    return runs
+}
+
+private suspend fun readRunsOnDevice(context: Context, sessionId: String?): Boolean? = withContext(Dispatchers.IO) {
+    try {
+        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+            effectiveLocalModel(it, sessionId, newChat = sessionId == null)
+        }.first == "local-gguf"
+    } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        null
+    }
 }
 
 // ---------------------------------------------------------------------------
