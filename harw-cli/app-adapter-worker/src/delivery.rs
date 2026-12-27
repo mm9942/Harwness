@@ -58,6 +58,26 @@ pub(super) fn check_receipt(admission: &Admission, receipt: &PieceReceipt) -> Re
     Ok(())
 }
 
+/// An opaque, single-use publication prepared outside the host's epoch
+/// lock. Only the recipient envelope and the exact original claim survive.
+pub struct SealedDelivery<'a> {
+    claim: &'a JobClaim,
+    binding: [u8; 32],
+    result: serde_json::Value,
+}
+
+impl SealedDelivery<'_> {
+    /// The caller holds the current grant and host epoch through this write.
+    /// Recheck the independent owner checkpoint inside the final job fence.
+    pub fn commit(
+        self,
+        store: &FsJobRecordStore,
+        current: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        commit_delivery(store, self.claim, self.binding, self.result, Timestamp::now, current)
+    }
+}
+
 impl Stage<'_> {
     /// The caller holds the current assignment and app grant, after settling
     /// the charge. The last check must not re-enter the job store.
@@ -69,6 +89,17 @@ impl Stage<'_> {
         now: u64,
         current: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.seal_delivery(output, wrapper, now)?.commit(store, current)
+    }
+
+    /// Seal the checked result without changing the job. Revalidate the
+    /// host, membership, assignment and recipient before committing it.
+    pub fn seal_delivery<'a>(
+        &self,
+        output: Delivery<'a>,
+        wrapper: &dyn DekWrapper,
+        now: u64,
+    ) -> Result<SealedDelivery<'a>> {
         self.check_translation(now)?;
         let r = output.receipt;
         check_receipt(self.admission, r)?;
@@ -115,7 +146,7 @@ impl Stage<'_> {
             digest: *blake3::hash(&envelope).as_bytes(),
         };
         let result = serde_json::json!({ "receipt": receipt, "envelope": envelope });
-        commit_delivery(store, claim, output.binding, result, Timestamp::now, current)
+        Ok(SealedDelivery { claim, binding: output.binding, result })
     }
 }
 
