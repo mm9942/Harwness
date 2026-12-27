@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod delivery;
+pub mod execution;
 
 use harw_app_adapter::private_job::{Digest, Frontier, JobRef, Purpose, Role};
 use harw_app_adapter_host::Admission;
