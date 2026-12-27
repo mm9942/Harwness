@@ -32,14 +32,9 @@ const INSPECT: Fact = Fact::Profile {
     action: ProfileAction::Inspect,
 };
 
-fn target_scope(action: &Fact) -> Option<Scope<'_>> {
-    Some(match action {
-        // The general memory view has no destination confirmation or single-use
-        // proof dialog. Never send these actions on an ordinary memory review.
-        Fact::PreviewRescan { .. } | Fact::Rescan { .. } | Fact::RescanStatus { .. } => {
-            return None;
-        }
-        // Every change of the last six also names an exact revision or
+fn target_scope(action: &Fact) -> Scope<'_> {
+    match action {
+        // Every change of the last nine also names an exact revision or
         // preview proof.
         Fact::Overview
         | Fact::Search { .. }
@@ -48,7 +43,10 @@ fn target_scope(action: &Fact) -> Option<Scope<'_>> {
         | Fact::Rights { .. }
         | Fact::Settings { .. }
         | Fact::Candidates { .. }
-        | Fact::Release { .. } => Scope::Memory,
+        | Fact::Release { .. }
+        | Fact::PreviewRescan { .. }
+        | Fact::Rescan { .. }
+        | Fact::RescanStatus { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..
@@ -71,7 +69,13 @@ fn target_scope(action: &Fact) -> Option<Scope<'_>> {
             expected,
             right,
         } => Scope::MemoryRight(space, fact, *expected, *right),
-    })
+    }
+}
+
+/// This view has no destination confirmation or single-use proof dialog.
+/// A shared review scope alone cannot authorize an attached terminal to rescan.
+fn attached_scope(action: &Fact) -> Option<Scope<'_>> {
+    (!action.requires_rescan()).then(|| target_scope(action))
 }
 
 /// The choice of a profile change. None inside follows the device.
@@ -218,7 +222,7 @@ impl Chat {
         token: Option<&str>,
         approval: Approval<'_>,
     ) -> Result<Report, String> {
-        let scope = target_scope(&action).ok_or_else(|| self.invalid_review())?;
+        let scope = attached_scope(&action).ok_or_else(|| self.invalid_review())?;
         let access = self.review_authority(token, scope)?;
         self.memory_visit(action, access, token, approval).await
     }
@@ -1049,10 +1053,13 @@ mod tests {
             },
             Fact::RescanStatus { proof },
         ] {
-            assert!(target_scope(&action).is_none());
+            assert!(attached_scope(&action).is_none());
         }
-        assert!(matches!(target_scope(&Fact::Overview), Some(Scope::Memory)));
-        assert!(matches!(target_scope(&INSPECT), Some(Scope::Memory)));
+        assert!(matches!(
+            attached_scope(&Fact::Overview),
+            Some(Scope::Memory)
+        ));
+        assert!(matches!(attached_scope(&INSPECT), Some(Scope::Memory)));
     }
 
     #[test]

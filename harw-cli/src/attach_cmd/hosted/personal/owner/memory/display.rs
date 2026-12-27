@@ -182,16 +182,16 @@ impl Chat {
             ),
             Outcome::Profile { profile } => menu.profile(&mut report, profile, reply.partial)?,
             // The shared view, the rights, the settings and the suggestions
-            // have own reports. Releases and rescan proofs stay in the
-            // dedicated phone views and never appear in a general report.
+            // have own reports. A release belongs to a chat on the phone, and
+            // the terminal offers no rescan.
             Outcome::Shared { .. }
             | Outcome::Rights { .. }
             | Outcome::Settings { .. }
             | Outcome::Candidates { .. }
+            | Outcome::Release { .. }
             | Outcome::RescanPreview { .. }
             | Outcome::RescanPending { .. }
-            | Outcome::Rescanned { .. }
-            | Outcome::Release { .. } => {
+            | Outcome::Rescanned { .. } => {
                 return Err(CHANGED.into());
             }
         }
