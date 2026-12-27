@@ -8,7 +8,7 @@
 //! ohne Unterbefehl. Es schreibt **ausschließlich** über
 //! [`harw_config::ConfigWriter`] (Kommentare bleiben erhalten, `.bak.<n>`,
 //! atomar) — mit Ausnahme von Provider-Dateien (`providers/<name>.toml`),
-//! die als ganze [`harw_config::ProviderToml`]-Dokumente per `serde`
+//! die beim Anlegen als ganze [`harw_config::ProviderToml`]-Dokumente per `serde`
 //! neu geschrieben werden, exakt wie im Onboarding-Wizard
 //! (`crate::onboarding::persist_outcome`). Die dortigen Hilfsfunktionen
 //! (`validate_provider_name`, das atomare Schreiben) sind **hier minimal
@@ -43,7 +43,8 @@
 //!
 //! # Concurrency
 //! Generisches Setzen und Löschen halten die kooperative Writer-Sperre der
-//! Zieldatei bis zum Commit. Andere Konfigurationsebenen bleiben unabhängig.
+//! Zieldatei bis zum Commit. Projektänderungen sperren vor der Zieldatei
+//! die Profilkonfiguration, damit die Verwendungsprüfung stabil bleibt.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -84,6 +85,8 @@ pub enum SettingsError {
     InvalidProviderName { name: String },
     /// Der angegebene Provider existiert nicht.
     ProviderNotFound { name: String },
+    /// Prüfung oder Veröffentlichung der Provider-Änderung fehlgeschlagen.
+    ProviderChange,
     /// Die angegebene API wird von keinem bekannten Adapter unterstützt.
     UnsupportedApi { api: String },
     /// Die Basis-URL ist keine gültige `http(s)`-Adresse.
@@ -123,6 +126,9 @@ impl fmt::Display for SettingsError {
             Self::ProviderNotFound { name } => {
                 write!(f, "Provider {name:?} ist nicht konfiguriert")
             }
+            Self::ProviderChange => f.write_str(
+                "Provider-Änderung fehlgeschlagen. Bitte Verwendungen, Konfiguration und Schreibsperren prüfen.",
+            ),
             Self::UnsupportedApi { api } => write!(
                 f,
                 "nicht unterstützte Provider-API {api:?} (erwartet: openai-chat, openai-responses, anthropic-messages, ollama)"
@@ -416,7 +422,10 @@ fn read_provider(home: &Path, name: &str) -> Result<ProviderToml, SettingsError>
 }
 
 fn write_provider(home: &Path, provider: &ProviderToml) -> Result<(), SettingsError> {
-    let path = provider_path(home, &provider.name)?;
+    validate_provider_name(&provider.name)?;
+    let profile = active_profile_dir(home)?;
+    let _guard = ConfigWriter::open_locked(&profile.join("config.toml"))?;
+    let path = profile.join("providers").join(format!("{}.toml", provider.name));
     let rendered = toml::to_string_pretty(provider).map_err(|error| SettingsError::Toml {
         path: path.clone(),
         reason: error.to_string(),
@@ -555,28 +564,36 @@ fn parse_auth_ref(
 }
 
 fn remove_provider(home: &Path, name: &str) -> Result<(), SettingsError> {
-    let path = provider_path(home, name)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            Err(SettingsError::ProviderNotFound {
-                name: name.to_owned(),
-            })
-        }
-        Err(source) => Err(SettingsError::Io { path, source }),
-    }
+    change_provider(home, name, harw_ops::provider::ProviderChange::Remove { name: name.into() })
 }
 
 fn set_provider_enabled(home: &Path, name: &str, enabled: bool) -> Result<(), SettingsError> {
-    let path = provider_path(home, name)?;
-    if !path.exists() {
-        return Err(SettingsError::ProviderNotFound {
-            name: name.to_owned(),
-        });
+    use harw_ops::provider::ProviderChange;
+    let change = if enabled {
+        ProviderChange::Enable { name: name.into() }
+    } else {
+        ProviderChange::Disable { name: name.into() }
+    };
+    change_provider(home, name, change)
+}
+
+fn change_provider(
+    home: &Path,
+    name: &str,
+    change: harw_ops::provider::ProviderChange,
+) -> Result<(), SettingsError> {
+    validate_provider_name(name)?;
+    let profile = std::path::absolute(active_profile_dir(home)?)
+        .map_err(|source| SettingsError::Io { path: home.to_owned(), source })?;
+    let path = profile.join("providers").join(format!("{name}.toml"));
+    if !path.try_exists().map_err(|source| SettingsError::Io { path: path.clone(), source })? {
+        return Err(SettingsError::ProviderNotFound { name: name.to_owned() });
     }
-    let mut provider = read_provider(home, name)?;
-    provider.enabled = enabled;
-    write_provider(home, &provider)
+    let cwd = crate::models::current_dir().map_err(|_| SettingsError::ProviderChange)?;
+    let context = crate::models::admin_context(home, &cwd).map_err(|_| SettingsError::ProviderChange)?;
+    harw_ops::provider::apply_cli_lifecycle(&context, &profile, change)
+        .map(|_| ())
+        .map_err(|_| SettingsError::ProviderChange)
 }
 
 /// Validiert einen Provider-Namen, bevor er als Datei-Komponente verwendet
@@ -640,7 +657,20 @@ fn run_set(
     new_value: Option<String>,
     scope: SettingScope,
 ) -> Result<(), SettingsError> {
+    // Serialize creation of a project's first settings file with a provider
+    // recount too. Use the profile gate before the destination writer.
     let path = config_path_for_scope(home, scope)?;
+    let _profile = if matches!(scope, SettingScope::Project) {
+        let profile = active_profile_dir(home)?;
+        if !path.starts_with(profile.join("projects")) {
+            return Err(SettingsError::Config(harw_config::ConfigError::Invalid(
+                "Das aktive Profil hat sich geändert.".to_owned(),
+            )));
+        }
+        Some(ConfigWriter::open_locked(&profile.join("config.toml"))?)
+    } else {
+        None
+    };
     let Some(new_value) = new_value else {
         return run_unset(home, key, &path, scope);
     };
@@ -1541,6 +1571,28 @@ mod tests {
                 .map_err(ctx("list after remove"))?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_removal_respects_profile_uses_and_writers() -> TestResult {
+        let (_guard, home) = temp_home()?;
+        add_provider(
+            &home, "acme", "openai-chat", "https://acme.example.test/v1",
+            Some("env:ACME_KEY"), Vec::new(), &ProviderAddOptions::default(),
+        ).map_err(ctx("add provider"))?;
+        let path = provider_path(&home, "acme").map_err(ctx("provider path"))?;
+        let before = std::fs::read(&path).map_err(ctx("provider bytes"))?;
+        let config = global_config_path(&home).map_err(ctx("config path"))?;
+        {
+            let _lock = ConfigWriter::open_locked(&config).map_err(ctx("hold profile"))?;
+            assert!(remove_provider(&home, "acme").is_err());
+            assert!(set_provider_enabled(&home, "acme", false).is_err());
+            assert!(run_set(&home, "default_provider", Some("acme".into()), SettingScope::Project).is_err());
+        }
+        std::fs::write(&config, "default_provider = 'acme'\n").map_err(ctx("bind provider"))?;
+        assert!(run_provider(&home, SettingsProviderAction::Remove { name: "acme".into() }).is_err());
+        assert_eq!(std::fs::read(&path).map_err(ctx("unchanged"))?, before);
         Ok(())
     }
 

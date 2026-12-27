@@ -1226,6 +1226,15 @@ fn context_on(
 ) -> OpContext {
     let mut services = ServiceMap::new();
     services.insert(Arc::clone(home));
+    // Preserve the authenticated actor, including non-human callers. A
+    // narrowed session must never inherit the identity's higher tier.
+    let principal = &caller.identity.principal;
+    services.insert::<harw_types::Principal>(harw_types::Principal::trusted_ingress(
+        principal.kind(),
+        principal.id(),
+        principal.surface(),
+        principal.tier().min(caller.tier),
+    ));
     // Without it, removals would not see the models of personal UIAs.
     services.insert::<harw_ops::model_admin::SharedModelUseSource>(
         crate::models::model_use_source::shared(home),
@@ -1614,6 +1623,39 @@ mod tests {
             stepup_id: challenge.stepup_id.clone(),
             hash: challenge.hash.clone(),
         })
+    }
+
+    #[tokio::test]
+    async fn remote_operations_keep_the_actor_and_only_the_narrower_tier() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let ops = ops(dir.path())?;
+        for (kind, identity_tier, effective) in [
+            (PrincipalKind::Human, PermissionTier::Owner, PermissionTier::Operator),
+            (PrincipalKind::Model, PermissionTier::Operator, PermissionTier::Owner),
+            (PrincipalKind::Operation, PermissionTier::Owner, PermissionTier::Owner),
+        ] {
+            let mut source = caller(OWNER_CAPS);
+            source.tier = effective;
+            source.identity.principal = Principal::trusted_ingress(
+                kind,
+                "authenticated-test-actor",
+                IngressSurface::Gateway,
+                identity_tier,
+            );
+            let op = ops.op_context(&source, None, None, None);
+            let bound = op.service::<Principal>().ok_or(TestError::Missing("principal"))?;
+            assert_eq!(bound.kind(), kind);
+            assert_eq!(bound.id(), source.identity.principal.id());
+            assert_eq!(bound.surface(), IngressSurface::Gateway);
+            assert_eq!(bound.tier(), identity_tier.min(effective));
+            if kind != PrincipalKind::Human {
+                assert!(matches!(
+                    harw_ops::model_admin::provider_uses(&op, "unused"),
+                    Err(OpError::NotAvailable(_))
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

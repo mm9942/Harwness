@@ -1894,6 +1894,7 @@ pub struct ProviderPlan {
 /// Step-up geparkter Plan geprüft wird.
 #[derive(Clone)]
 struct UsesGuard {
+    source: Option<SharedModelUseSource>,
     check: UsesCheck,
     /// Geprüfter Anbieter; der öffentliche Name im Plan muss dazu passen.
     provider: String,
@@ -2792,6 +2793,7 @@ fn plan_simple(env: &PlanEnv<'_>, change: &ProviderChange) -> Result<ProviderPla
                 return Err(provider_in_use_error(name, &uses));
             }
             Some(UsesGuard {
+                source: ctx.service::<SharedModelUseSource>().cloned(),
                 lines: use_lines(&uses),
                 check,
                 provider: name.clone(),
@@ -2902,6 +2904,47 @@ pub fn plan_change(
     secrets: Option<&dyn StagedSecretPort>,
 ) -> Result<ProviderPlan, OpError> {
     plan_change_with(None, config, profile_dir, change, origin, secrets)
+}
+
+/// Run a settings lifecycle command with the same usage checks as /provider.
+/// The local CLI context is constructed by the trusted process entry point.
+/// Remote callers must continue through handle_manage and its step-up flow.
+///
+/// # Errors
+/// Refuse a mismatched profile, any remote context, non-operator caller,
+/// unsupported change, or an unavailable source of usage information.
+pub fn apply_cli_lifecycle(
+    ctx: &OpContext,
+    expected_profile: &std::path::Path,
+    change: ProviderChange,
+) -> Result<ProviderApplied, OpError> {
+    use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+    if ctx.tenant().is_some()
+        || ctx.service::<RemoteInvocation>().is_some()
+        || ctx.service::<Arc<RemoteManage>>().is_some()
+        || !ctx.service::<Principal>().is_some_and(|actor| {
+            actor.kind() == PrincipalKind::Human && actor.surface() == IngressSurface::Cli
+                && actor.tier() >= PermissionTier::Operator
+        })
+        || !matches!(&change, ProviderChange::Remove { .. } | ProviderChange::Disable { .. }
+            | ProviderChange::Enable { .. })
+    {
+        return Err(OpError::NotAvailable("Lokaler CLI-Aufruf erforderlich".into()));
+    }
+    let home = crate::config_util::bound_home(ctx)?;
+    if home.profile_dir != expected_profile {
+        return Err(guard_mismatch_error());
+    }
+    let config = resolved_config(ctx)?;
+    let plan = plan_change_with(
+        Some(ctx), &config, expected_profile, change, PlanOrigin::Local, None,
+    )?;
+    let _enable = if matches!(plan.change, ProviderChange::Enable { .. }) {
+        Some(lock_role_files(home)?)
+    } else {
+        None
+    };
+    apply_plan(expected_profile, &plan, None, ctx.service::<crate::live_config::SharedLiveConfig>())
 }
 
 fn plan_change_with(
@@ -3117,15 +3160,28 @@ pub fn apply_plan(
     live: Option<&crate::live_config::SharedLiveConfig>,
 ) -> Result<ProviderApplied, OpError> {
     validate_provider_name(&plan.name, plan.origin)?;
+    if matches!(&plan.change, ProviderChange::Remove { .. } | ProviderChange::Disable { .. }) {
+        let guard = bound_guard(profile_dir, plan)?;
+        let _locks = lock_role_files(&guard.home)?;
+        return model_admin::with_stable_uses(guard.source.as_ref(), &guard.home, || {
+            apply_locked_plan(profile_dir, plan, secrets, live)
+        });
+    }
+    apply_locked_plan(profile_dir, plan, secrets, live)
+}
+
+fn apply_locked_plan(
+    profile_dir: &std::path::Path,
+    plan: &ProviderPlan,
+    secrets: Option<&dyn StagedSecretPort>,
+    live: Option<&crate::live_config::SharedLiveConfig>,
+) -> Result<ProviderApplied, OpError> {
     match &plan.change {
         ProviderChange::AddKnown { .. } | ProviderChange::AddCustom { .. } => {
             apply_add(profile_dir, plan, secrets, live)
         }
         ProviderChange::Remove { .. } => {
-            // Bindung vor dem Sperren: ein fremdes Profil wird nicht angefasst.
             let guard = bound_guard(profile_dir, plan)?;
-            // Bis nach Loeschen und `live.update` halten.
-            let _locks = lock_role_files(&guard.home)?;
             let uses = (guard.check)();
             if uses.blocks() {
                 return Err(provider_in_use_error(&plan.name, &uses));
@@ -3152,12 +3208,8 @@ pub fn apply_plan(
         }
         ProviderChange::Enable { .. } | ProviderChange::Disable { .. } => {
             let enabled = matches!(plan.change, ProviderChange::Enable { .. });
-            // Die Sperren gelten bis nach `live.update`.
-            let _locks = if enabled {
-                None
-            } else {
+            if !enabled {
                 let guard = bound_guard(profile_dir, plan)?;
-                let locks = lock_role_files(&guard.home)?;
                 let lines = use_lines(&(guard.check)());
                 if lines != guard.lines {
                     return Err(OpError::InvalidArguments(format!(
@@ -3166,8 +3218,7 @@ pub fn apply_plan(
                         plan.name
                     )));
                 }
-                Some(locks)
-            };
+            }
             set_enabled_in_file(&provider_file(profile_dir, &plan.name), enabled)?;
             if let Some(live) = live {
                 let name = plan.name.clone();
@@ -5484,6 +5535,15 @@ mod manage_tests {
     }
 
     impl ModelUseSource for FakeUses {
+        fn with_stable_uses(
+            &self,
+            _: &harw_home::ResolvedHomeContext,
+            action: &mut dyn FnMut(),
+        ) -> Result<(), String> {
+            action();
+            Ok(())
+        }
+
         fn uses(&self) -> Result<Vec<harw_config::ExternalUse>, String> {
             for path in self.probe.lock().map_err(|error| error.to_string())?.iter() {
                 if harw_config::ConfigWriter::open(path).is_err() {

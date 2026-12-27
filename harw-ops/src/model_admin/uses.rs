@@ -25,6 +25,49 @@ pub trait ModelUseSource: Send + Sync {
     /// Ein Grund ohne Dateiinhalt. Er wird nicht angezeigt; die Quelle gilt
     /// dann als nicht lesbar und verhindert jedes Entfernen.
     fn uses(&self) -> Result<Vec<ExternalUse>, String>;
+
+    /// Hold the bound profile's changing sources from the final recount
+    /// through publication. Call the synchronous action exactly once.
+    /// Preview-only sources cannot authorize a destructive commit.
+    ///
+    /// # Errors
+    /// Return a redacted refusal without invoking the action on contention,
+    /// unavailable custody or a different profile.
+    fn with_stable_uses(
+        &self,
+        _home: &harw_home::ResolvedHomeContext,
+        _action: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        Err("Keine Schreibsperre für Modellverwendungen".to_owned())
+    }
+}
+
+/// Keep the effect one-shot even for a source supplied by an embedding.
+pub(crate) fn with_stable_uses<T>(
+    source: Option<&SharedModelUseSource>,
+    home: &harw_home::ResolvedHomeContext,
+    action: impl FnOnce() -> Result<T, OpError>,
+) -> Result<T, OpError> {
+    let unavailable = || OpError::Execution(
+        "Modellverwendungen sind belegt oder nicht sicher prüfbar.".to_owned(),
+    );
+    let source = source.ok_or_else(unavailable)?;
+    let mut pending = Some(action);
+    let mut result = None;
+    let guarded = source.with_stable_uses(home, &mut || {
+        if let Some(action) = pending.take() {
+            result = Some(action());
+        }
+    });
+    // Preserve an actual commit result. In particular, do not invite a retry
+    // after a partial write if a source reports a late failure.
+    match result {
+        Some(result) => result,
+        None => {
+            guarded.map_err(|_| unavailable())?;
+            Err(unavailable())
+        }
+    }
 }
 
 /// Form, in der eine [`ModelUseSource`] in der `ServiceMap` steht. Fehlt der

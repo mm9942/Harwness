@@ -25,6 +25,15 @@ const MARKER: &str = "geheimer-dateiinhalt";
 struct Uses(Result<Vec<ExternalUse>, String>);
 
 impl ModelUseSource for Uses {
+    fn with_stable_uses(
+        &self,
+        _: &harw_home::ResolvedHomeContext,
+        action: &mut dyn FnMut(),
+    ) -> Result<(), String> {
+        action();
+        Ok(())
+    }
+
     fn uses(&self) -> Result<Vec<ExternalUse>, String> {
         self.0.clone()
     }
@@ -381,6 +390,28 @@ fn a_merely_implied_use_is_listed_but_does_not_block() -> TestResult {
     assert!(planned.blocked_by.is_empty(), "{}", planned.to_text());
     assert!(!planned.implied_uses.is_empty());
     assert!(planned.implied_uses.iter().all(|usage| usage.implied));
+    Ok(())
+}
+
+#[test]
+fn a_preview_only_source_cannot_authorize_removal() -> TestResult {
+    struct PreviewOnly;
+
+    impl ModelUseSource for PreviewOnly {
+        fn uses(&self) -> Result<Vec<ExternalUse>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let mut services = fixture.bare_services()?;
+    services.insert::<SharedModelUseSource>(Arc::new(PreviewOnly));
+    let context = context(services)?;
+    let planned = plan(&context, &remove("a", "old")).map_err(ctx("planen"))?;
+    assert!(planned.blocked_by.is_empty(), "{}", planned.to_text());
+    let before = fixture.snapshot()?;
+    assert!(apply(&context, &planned).is_err());
+    assert_eq!(fixture.snapshot()?, before);
     Ok(())
 }
 
