@@ -155,6 +155,8 @@ mod writer_namespace;
 mod writer_creation;
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod app_adapter;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod device_join;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod dod_wake;
