@@ -3,6 +3,7 @@
 //! per-incarnation key. This library never starts a worker or opens a database.
 #![forbid(unsafe_code)]
 
+mod review;
 pub mod delivery;
 pub use harw_translation_memory::Error as MemoryError;
 pub mod execution;
@@ -50,6 +51,10 @@ impl Stage<'_> {
         let request = &self.admission.request;
         let grant = &self.grant;
         if grant.plan.purpose != Purpose::TranslationOnly
+            || grant.graph_revision != grant.plan.graph_revision
+            || grant.scope.source_revision != request.piece_ref.source_revision
+            || grant.scope.edition != request.piece_ref.edition_or_work
+            || principal.owner != self.job.owner
             || grant.job != self.job || grant.target != request.piece_ref
             || grant.scope != self.scope || grant.scope.owner != principal.owner
             || grant.scope.device != principal.device || grant.scope.profile != principal.profile

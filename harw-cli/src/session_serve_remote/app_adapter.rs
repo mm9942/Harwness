@@ -25,6 +25,7 @@ pub(super) struct ApprovedJob {
     pub(super) binding: [u8; 32],
     pub(super) expires: Timestamp,
     pub(super) tokens: u64,
+    pub(super) reviewed_stage: [u8; 32],
     pub(super) recipient: [u8; 32],
 }
 
@@ -56,6 +57,7 @@ impl ApprovedJob {
     fn check(&self, now: Timestamp) -> Result<(), HostError> {
         if now >= self.expires
             || self.binding == [0; 32]
+            || self.reviewed_stage == [0; 32]
             || self.recipient == [0; 32]
             || self.scope.tenant() != &self.member.tenant
             || !(1..=4000).contains(&self.tokens)

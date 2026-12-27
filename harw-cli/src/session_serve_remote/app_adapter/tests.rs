@@ -25,6 +25,7 @@ fn approved() -> ApprovedJob {
         binding: [2; 32],
         expires: Timestamp::MAX,
         tokens: 512,
+        reviewed_stage: [3; 32],
         recipient: [4; 32],
     }
 }
@@ -104,5 +105,16 @@ fn controls_require_the_observed_revision_and_never_resurrect() -> TestResult {
     let cancelled = job.handle(&store, &Request::Cancel { job: id(), revision })?;
     assert!(matches!(cancelled, Reply::Status { state: Status::Cancelled, .. }));
     assert!(job.handle(&store, &stale).is_err());
+    Ok(())
+}
+
+#[test]
+fn missing_reviewed_stage_denies_submission_before_creation() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = FsJobRecordStore::create_ambient(tmp.path())?;
+    let mut job = approved();
+    job.reviewed_stage = [0; 32];
+    assert!(matches!(job.submit(&store), Err(HostError::Revoked)));
+    assert!(store.load(&job.id).is_err());
     Ok(())
 }

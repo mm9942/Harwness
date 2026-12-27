@@ -31,6 +31,7 @@ struct Permit {
     workspace: WorkspaceId,
     workbench_revision: harw_types::ContentDigest,
     approval: [u8; 32],
+    reviewed_stage: [u8; 32],
     recipient: [u8; 32],
     issued: Timestamp,
     expires: Timestamp,
@@ -87,6 +88,13 @@ pub(in crate::session_serve_remote) fn mount(
     let meta = anchor.metadata().map_err(|_| unavailable())?;
     let records = harw_job_store::RecordStore::<StoredJob>::open_existing_ambient(&directory)
         .map_err(|_| unavailable())?.ok_or(HostError::Revoked)?;
+    // Both opens must designate the same private directory. Compare the actual
+    // store handle, never a second stat of the pathname.
+    let opened = records.root_dir().try_clone().map_err(|_| unavailable())?
+        .into_std_file().metadata().map_err(|_| unavailable())?;
+    if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        return Err(HostError::Revoked);
+    }
     let store = Arc::new(FsJobRecordStore::from_dir(
         records.root_dir().try_clone().map_err(|_| unavailable())?,
     ).map_err(|_| unavailable())?);
@@ -154,7 +162,7 @@ impl Index {
             Request::Cancel { .. } => p.cancel,
         };
         let now = Timestamp::now();
-        if !allowed || request.job() != &p.job || p.profile != self.profile
+        if !allowed || !p.result || request.job() != &p.job || p.profile != self.profile
             || p.gateway != self.gateway || p.gateway_key != self.gateway_key
             || p.tenant != member.tenant || p.user != member.user_id
             || p.device != member.device || p.node != member.node
@@ -173,6 +181,7 @@ impl Index {
             binding: blake3::derive_key("harwness.app-adapter.approval.v1", bytes),
             expires: p.expires,
             tokens: p.tokens,
+            reviewed_stage: p.reviewed_stage,
             recipient: p.recipient,
         };
         job.check(now)?;
@@ -221,7 +230,9 @@ pub(in crate::session_serve_remote) struct Issuer(Index);
 /// Construct inside the reviewed effect with its budget reservation held.
 /// The approval digest covers app identity/lineage, route, input, memory
 /// choice, recipient, operation set and the scoped allocation.
-struct ReviewedInstallation {
+struct ReviewedInstallation<'a> {
+    // Exact assignment supplied by the guarded local owner effect.
+    pub stage: &'a Stage<'a>,
     pub job: WorkId,
     pub session: SessionId,
     pub generation: u32,
@@ -245,13 +256,15 @@ impl Issuer {
     // Private until the typed Workbench approval callback can call this
     // under its live owner reservation. No crate-wide issuance entry.
     fn issue(
-        &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation,
+        &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation<'_>,
     ) -> Result<[u8; 32], HostError> {
         let index = &self.0;
         let now = Timestamp::now();
         if reviewed.installation_key == [0; 32]
             || reviewed.installation_key != member.key_fingerprint
-            || reviewed.resolve && !reviewed.result
+            // Publication requires Result. Never start an unfinishable job.
+            || !reviewed.result
+            || reviewed.stage.admission.ceiling.tokens != reviewed.tokens
             || reviewed.expires <= now
             || now.duration_until(reviewed.expires) > SignedDuration::from_secs(900)
         {
@@ -267,6 +280,7 @@ impl Issuer {
             generation: reviewed.generation, host_epoch: index.epoch,
             workbench_revision: reviewed.workbench_revision,
             workspace: reviewed.workspace, approval: reviewed.approval,
+            reviewed_stage: reviewed.stage.review_commitment().map_err(|_| HostError::Revoked)?,
             recipient: reviewed.recipient, issued: now, expires: reviewed.expires,
             tokens: reviewed.tokens, submit: true, status: true,
             result: reviewed.result, resolve: reviewed.resolve, pause: reviewed.pause,
@@ -315,8 +329,11 @@ impl Issuer {
         grant: &A::Grant,
     ) -> Result<Outcome, ExecutionError> {
         let request = Request::Submit { job: claim.job.id.clone() };
+        let commitment = stage.review_commitment().map_err(|_| ExecutionError::Denied)?;
         let live = || self.0.with_current(member, &request, |job| {
-            if job.binding != binding || stage.admission.ceiling.tokens > job.tokens {
+            if job.binding != binding || job.reviewed_stage != commitment
+                || stage.admission.ceiling.tokens != job.tokens
+            {
                 return Err(HostError::Revoked);
             }
             job.check_claim(&self.0.records, claim)
@@ -341,7 +358,8 @@ impl Issuer {
         let request = Request::Result { job: output.claim.job.id.clone() };
         self.0.with_current(member, &request, |job| {
             if job.binding != output.binding || job.recipient != output.recipient
-                || stage.admission.ceiling.tokens > job.tokens
+                || stage.admission.ceiling.tokens != job.tokens
+                || stage.review_commitment().map_err(|_| HostError::Revoked)? != job.reviewed_stage
             {
                 return Err(HostError::Revoked);
             }
