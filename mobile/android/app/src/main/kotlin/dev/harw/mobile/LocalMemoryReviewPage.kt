@@ -101,9 +101,11 @@ internal fun LocalMemoryReviewPage(
                 scope.launch {
                     attempt {
                         review.recheck(shown)
-                        // The book reports a conflicting revision or an uncertain write on return.
-                        editor.addReviewed(book, extras.book, selected)
-                        onClose()
+                        if (editor.addReviewed(book, extras.book, selected)) {
+                            onClose()
+                        } else {
+                            issue = R.string.local_review_save_unconfirmed
+                        }
                     }
                 }
             }
@@ -133,13 +135,14 @@ internal fun LocalMemoryReviewContent(
                 style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary,
             )
         }
+        if (issue != null) item {
+            Text(
+                stringResource(issue), color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
         when {
-            issue != null -> item {
-                Text(
-                    stringResource(issue), color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
+            issue != null && issue != R.string.local_review_save_unconfirmed -> Unit
             busy != null -> item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -214,7 +217,7 @@ internal fun LocalMemoryReviewContent(
                     else -> {
                         item { Text(stringResource(R.string.local_review_choose)) }
                         itemsIndexed(result) { index, text ->
-                            ReviewChoice(text, index in checked) { save ->
+                            ReviewChoice(text, index in checked, enabled = issue == null) { save ->
                                 checked = if (save) checked + index else checked - index
                             }
                         }
@@ -223,7 +226,7 @@ internal fun LocalMemoryReviewContent(
                             val fits = used <= MaxLocalUiaMemoryBytes && book.entries.size + checked.size <= MaxBookEntries
                             if (!fits) Text(stringResource(R.string.local_review_full), color = MaterialTheme.colorScheme.error)
                             Button(
-                                onClick = { onSave(checked) }, enabled = fits && checked.isNotEmpty(),
+                                onClick = { onSave(checked) }, enabled = issue == null && fits && checked.isNotEmpty(),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(stringResource(R.string.local_review_save, checked.size))
@@ -244,10 +247,10 @@ internal fun LocalMemoryReviewContent(
 }
 
 @Composable
-private fun ReviewChoice(text: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
+private fun ReviewChoice(text: String, checked: Boolean, enabled: Boolean = true, onChecked: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().toggleable(
-            value = checked, role = Role.Checkbox, onValueChange = onChecked,
+            value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChecked,
         ).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -76,6 +76,39 @@ class LocalUiaBookTest {
         assertEquals(port.entries, scheduled.last())
     }
 
+    @Test fun lostReviewReplyIsConfirmedOnlyByReadingBackTheExactNewEntries() = runBlocking {
+        for (committed in listOf(true, false)) {
+            val port = FakePort(7L, start)
+            val editor = editor(port)
+            editor.load()
+            val seen = requireNotNull(editor.view.value.book)
+            port.writeAnswer = { write ->
+                // Another window might have added the same text under a different id.
+                port.commit(if (committed) write.entries else start + memory(9, "I prefer tea."))
+                LocalUiaBookResult.Unavailable
+            }
+            assertEquals(committed, editor.addReviewed(seen, port, listOf("I prefer tea.")))
+            assertEquals(2, port.reads)
+            assertEquals(port.entries, editor.view.value.entries)
+            assertFalse(editor.addReviewed(seen, port, listOf("I prefer tea.")))
+            assertEquals(1, port.writes.size)
+        }
+    }
+
+    @Test fun unavailableReviewReadbackBlocksAnyResubmission() = runBlocking {
+        val port = FakePort(7L, start)
+        val editor = editor(port)
+        editor.load()
+        val seen = requireNotNull(editor.view.value.book)
+        port.writeAnswer = { LocalUiaBookResult.Unavailable }
+        port.readAnswer = { LocalUiaBookResult.Locked }
+        assertFalse(editor.addReviewed(seen, port, listOf("I prefer tea.")))
+        assertTrue(editor.view.value.needsRead)
+        assertFalse(editor.addReviewed(seen, port, listOf("I prefer tea.")))
+        assertEquals(2, port.reads)
+        assertEquals(1, port.writes.size)
+    }
+
     @Test fun reviewedMemoryRejectsOverflowAndNeverRetriesARevisionConflict() = runBlocking {
         val port = FakePort(1L, start)
         val editor = editor(port)

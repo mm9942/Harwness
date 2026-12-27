@@ -233,6 +233,37 @@ class ChatLayoutTest {
     }
 
     @Test
+    fun unconfirmedMemorySaveKeepsTheSelectionVisibleAndDisablesResubmission() {
+        val excerpts = listOf("I prefer to take the train.")
+        val preview = LocalMemoryPreview(
+            LocalReviewModel("example/test", false, "approved"),
+            MobileTemporaryChatDestination(false, "example/test", "example", "test",
+                "https://example.test", "binding", null),
+            LocalMemoryBatch(excerpts, scanned = 1L, skipped = 0L, existing = 0, limited = false),
+        )
+        val book = LocalUiaBookResult.Book(2L, emptyList())
+        val application = RuntimeEnvironment.getApplication()
+        val save = application.getString(R.string.local_review_save, 1)
+        var closed = false
+        render {
+            var failure by remember { mutableStateOf<Int?>(null) }
+            LocalMemoryReviewContent(
+                "Ari", book, preview, excerpts, busy = null, issue = failure,
+                onConfirm = {}, onSave = { failure = R.string.local_review_save_unconfirmed },
+                onClose = { closed = true },
+            )
+        }
+        ui.onNodeWithText(excerpts.single()).performClick()
+        ui.onNodeWithText(save).performClick()
+        text(R.string.local_review_save_unconfirmed).assertIsDisplayed()
+        ui.onNodeWithText(excerpts.single()).assertIsDisplayed()
+        ui.onNodeWithText(save).assertIsNotEnabled()
+        assertTrue(!closed)
+        text(R.string.common_back).performClick()
+        assertTrue(closed)
+    }
+
+    @Test
     fun newChatKeepsTheEditorClearAndCollapsesToolsWhenTyping() {
         var sent = ""
         render {

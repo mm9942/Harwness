@@ -21,4 +21,5 @@
     <string name="local_review_missing">Choisissez d’abord un modèle disponible dans cette discussion privée.</string>
     <string name="local_review_failed">L’examen a échoué. Vérifiez le modèle choisi et rouvrez la mémoire.</string>
     <string name="local_review_full">Choisissez moins de suggestions pour respecter l’espace disponible.</string>
+    <string name="local_review_save_unconfirmed">Enregistrement non confirmé. Ta sélection reste visible ci-dessous. Reviens en arrière et vérifie ta mémoire avant une nouvelle analyse.</string>
 </resources>

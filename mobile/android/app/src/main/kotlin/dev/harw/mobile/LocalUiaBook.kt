@@ -303,7 +303,16 @@ internal class LocalUiaBookEditor(
             change { it.next(issue = LocalUiaBookIssue.Limit) }
             return false
         }
-        return replace(book, entries, expected)
+        if (replace(book, entries, expected)) return true
+
+        // A lost reply can follow a successful replacement. Read once from the same
+        // port and verify the exact entries (including our fresh ids). Never write twice.
+        val failed = mutable.value
+        if (!failed.needsRead || failed.book !== book || port() !== expected) return false
+        load()
+        val readBack = mutable.value
+        return port() === expected && readBack.writable && readBack.book?.revision != book.revision &&
+            readBack.entries == entries
     }
 
     private suspend fun replace(
@@ -555,7 +564,10 @@ private fun BookDialog(
     onDelete: (String) -> Unit, onClose: () -> Unit,
 ) {
     val answers = extras.turns
-    var reviewing by remember(extras.review, view.book) { mutableStateOf(false) }
+    // Keep the reviewed revision until explicit dismissal or a confirmed write.
+    // A conflicting write refreshes view.book while the owner is still reviewing.
+    var reviewBook by remember(extras.review, extras.book) { mutableStateOf<LocalUiaBookResult.Book?>(null) }
+    val reviewed = reviewBook
     var choosing by remember { mutableStateOf(false) }
     var discarding by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<LocalUiaBookEntry?>(null) }
@@ -563,7 +575,7 @@ private fun BookDialog(
     fun back() {
         when {
             view.busy -> Unit
-            reviewing -> reviewing = false
+            reviewed != null -> reviewBook = null
             draft != null -> if (view.draftChanged) discarding = true else editor.discard()
             choosing -> choosing = false
             else -> onClose()
@@ -581,14 +593,14 @@ private fun BookDialog(
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                     HarwHeader(
                         stringResource(
-                            if (reviewing) R.string.local_review_title
+                            if (reviewed != null) R.string.local_review_title
                             else if (kind == LocalUiaBookKind.Memory) R.string.local_uia_book_memory_title
                             else R.string.local_uia_book_notes_title,
                         ),
                         onBack = ::back,
                     ) {}
-                    if (reviewing && view.book != null) {
-                        LocalMemoryReviewPage(extras, view.book, editor, onClose = { reviewing = false })
+                    if (reviewed != null) {
+                        LocalMemoryReviewPage(extras, reviewed, editor, onClose = { reviewBook = null })
                     } else LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = pageListPadding(top = 16.dp),
@@ -639,7 +651,7 @@ private fun BookDialog(
                                 item(key = "actions") {
                                     BookActions(
                                         kind, view, editor, notifications,
-                                        onReview = { reviewing = true }, onChoose = { choosing = true },
+                                        onReview = { reviewBook = view.book }, onChoose = { choosing = true },
                                     )
                                 }
                                 if (entries.isEmpty()) item(key = "empty") {

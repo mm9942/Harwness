@@ -21,4 +21,5 @@
     <string name="local_review_missing">Wähle zuerst ein verfügbares Modell in diesem privaten Chat.</string>
     <string name="local_review_failed">Die Prüfung konnte nicht abgeschlossen werden. Prüfe das gewählte Modell und öffne das Gedächtnis erneut.</string>
     <string name="local_review_full">Wähle weniger Vorschläge, damit sie in den freien Speicher passen.</string>
+    <string name="local_review_save_unconfirmed">Speichern nicht bestätigt. Unten siehst du deine Auswahl. Geh zurück und prüfe vor einem neuen Durchlauf deinen Speicher.</string>
 </resources>
