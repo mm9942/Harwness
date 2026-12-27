@@ -1,0 +1,196 @@
+//! Atomic storage for the native owner's existing transaction. The caller
+//! holds the owner policy guard and an IMMEDIATE SQLite transaction, checks
+//! the independent checkpoint, and advances it before acknowledging a write.
+//! No SQL row, checkpoint or worker result authorizes a provider invocation.
+use super::settlement::{Opened, Readback};
+use crate::Stage;
+use harw_app_adapter::{Error, private_job::{Charge, Digest, PieceReceipt, StageResult, State, Value}};
+use harw_app_adapter_host::{Cost, VerifiedOutput};
+use harw_job_core::{JobClaim, JobKind, JobState};
+use harw_secrets::DekWrapper;
+use rusqlite::Transaction;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+mod store;
+mod result;
+#[cfg(test)]
+mod tests;
+
+/// Supplied by the owner checkpoint service. Never discover these from SQLite.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Domain {
+    pub owner: u64,
+    pub incarnation: Digest,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub revision: u64,
+    pub digest: Digest,
+}
+
+/// Opaque keys for the five independent owner quotas. Reuse account, route,
+/// model and role keys across jobs sharing that limit. No app-supplied IDs.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Bucket {
+    Job(u64),
+    Account(Digest),
+    Route(Digest),
+    Model(Digest),
+    Translate,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Limit {
+    pub bucket: Bucket,
+    pub tokens: u64,
+    pub micros: u64,
+    pub admissions: u32,
+}
+
+pub struct Ledger<'a> {
+    pub domain: Domain,
+    pub key: &'a dyn DekWrapper,
+}
+
+/// The live, already reviewed assignment. Retain the original lease token
+/// across heartbeats. No client request is decoded into this structure.
+pub struct Assignment<'a> {
+    pub stage: &'a Stage<'a>,
+    pub claim: &'a JobClaim,
+    pub binding: Digest,
+    pub recipient: Digest,
+    pub account: Digest,
+    pub route: Digest,
+    pub model: Digest,
+}
+
+pub enum Change<'a> {
+    Reserve,
+    Unknown,
+    Settle(&'a PieceReceipt, &'a VerifiedOutput, Opened),
+}
+
+pub enum Allocation {
+    Available,
+    Reserved,
+    Unknown,
+    Settled(Box<Readback>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Book {
+    domain: Domain,
+    revision: u64,
+    balances: Vec<Limit>,
+    rows: Vec<Row>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row {
+    operation: u64,
+    reservation: u64,
+    assignment: Digest,
+    state: Status,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Status {
+    Available,
+    Reserved,
+    Unknown,
+    Settled(result::Batch),
+}
+
+impl Assignment<'_> {
+    fn buckets(&self) -> [Bucket; 5] {
+        [Bucket::Job(self.stage.job.job), Bucket::Account(self.account),
+            Bucket::Route(self.route), Bucket::Model(self.model), Bucket::Translate]
+    }
+
+    fn pin(&self, domain: Domain) -> Result<Digest, Error> {
+        let stage = self.stage;
+        let claim = self.claim;
+        let a = stage.admission;
+        if domain.owner != stage.job.owner || stage.claim_epoch != claim.token.epoch
+            || claim.job.state != JobState::Running || claim.job.attempts != 0
+            || claim.job.budget.max_wall != Some(jiff::SignedDuration::from_secs(30))
+            || a.request.claim_epoch != stage.claim_epoch
+            || claim.job.id != claim.token.work_id || !claim.lease.matches_token(&claim.token)
+            || claim.job.kind != JobKind::Custom("app-adapter.private-translate.v1".into())
+            || claim.job.budget.max_tokens != Some(a.ceiling.tokens)
+            || claim.job.budget.max_tool_calls != Some(0)
+            || a.ceiling.tokens > 4000 || a.ceiling.tokens == 0
+            || [self.binding, self.recipient, self.account, self.route, self.model].contains(&[0; 32])
+        {
+            return Err(Error::Denied);
+        }
+        let stage_id = stage.review_commitment().map_err(|_| Error::Denied)?;
+        let data = Zeroizing::new(serde_json::to_vec(&(
+            domain, stage_id, self.binding, self.recipient, self.buckets(), claim,
+        )).map_err(|_| Error::Invalid)?);
+        Ok(blake3::derive_key("harwness.paired.owner.assignment.v1", &data))
+    }
+}
+
+impl Book {
+    fn position(&self, a: &Assignment<'_>) -> Result<usize, Error> {
+        let pin = a.pin(self.domain)?;
+        let r = &a.stage.admission.request;
+        self.rows.iter().position(|row| row.operation == r.operation_id
+            && row.reservation == r.budget_reservation.id && row.assignment == pin)
+            .ok_or(Error::Stale)
+    }
+
+    // Work on a copy until every dimension succeeds. Failed operations
+    // never leave a partial debit, even within the caller's transaction.
+    fn charge(&mut self, a: &Assignment<'_>, refund: Option<Cost>) -> Result<(), Error> {
+        let mut balances = self.balances.clone();
+        let ceiling = a.stage.admission.ceiling;
+        let capacity = a.stage.admission.request.budget_reservation.capacity;
+        for (i, key) in a.buckets().into_iter().enumerate() {
+            let b = balances.iter_mut().find(|b| b.bucket == key).ok_or(Error::Denied)?;
+            if let Some(actual) = refund {
+                let tokens = ceiling.tokens.checked_sub(actual.tokens).ok_or(Error::Denied)?;
+                let micros = ceiling.micros.checked_sub(actual.micros).ok_or(Error::Denied)?;
+                b.tokens = b.tokens.checked_add(tokens).ok_or(Error::Conflict)?;
+                b.micros = b.micros.checked_add(micros).ok_or(Error::Conflict)?;
+                // The invocation consumed its admission even when free.
+            } else {
+                if capacity[i] == 0 || capacity[i] > b.admissions { return Err(Error::Busy); }
+                b.admissions = b.admissions.checked_sub(1).ok_or(Error::Busy)?;
+                b.tokens = b.tokens.checked_sub(ceiling.tokens).ok_or(Error::Busy)?;
+                b.micros = b.micros.checked_sub(ceiling.micros).ok_or(Error::Busy)?;
+            }
+        }
+        self.balances = balances;
+        Ok(())
+    }
+
+    fn transition(&mut self, a: &Assignment<'_>, change: Change<'_>) -> Result<(), Error> {
+        let i = self.position(a)?;
+        let status = match (&self.rows[i].state, change) {
+            (Status::Available, Change::Reserve) => {
+                self.charge(a, None)?;
+                Status::Reserved
+            }
+            (Status::Reserved, Change::Unknown) => Status::Unknown,
+            (Status::Reserved, Change::Settle(receipt, output, value)) => {
+                let batch = result::Batch::checked(a.stage, receipt, output, value)?;
+                if self.rows.iter().any(|row| matches!(&row.state,
+                    Status::Settled(prior) if prior.id == batch.id))
+                {
+                    return Err(Error::Conflict);
+                }
+                self.charge(a, Some(output.actual))?;
+                Status::Settled(batch)
+            }
+            _ => return Err(Error::Conflict),
+        };
+        self.rows[i].state = status;
+        Ok(())
+    }
+}

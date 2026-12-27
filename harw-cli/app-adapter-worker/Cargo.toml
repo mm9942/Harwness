@@ -18,6 +18,7 @@ rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 harw-job-core = { path = "../../harw-job-core" }
 harw-job-store = { path = "../../harw-job-store" }
 harw-protocol = { path = "../../harw-protocol" }
+secrecy = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 blake3.workspace = true

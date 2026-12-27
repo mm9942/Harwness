@@ -92,7 +92,7 @@ impl Stage<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use harw_app_adapter::private_job::{
         Evidence, JobPlan, JobRef, PieceRef, Reservation, Retention, StageRequest,
@@ -100,7 +100,7 @@ mod tests {
     use harw_app_adapter_host::{Admission, Cost, Principal};
     use harw_translation_memory::{Grant, Scope};
 
-    fn inputs() -> (Admission, JobPlan, Scope) {
+    pub(crate) fn inputs() -> (Admission, JobPlan, Scope) {
         let job = JobRef { owner: 1, job: 2, manifest: [3; 32] };
         let piece = PieceRef {
             source_revision: 4, edition_or_work: 5, chapter_or_spine_occurrence: 1,
@@ -139,7 +139,7 @@ mod tests {
         (admission, plan, scope)
     }
 
-    fn fixture<'a>(
+    pub(crate) fn fixture<'a>(
         a: &'a Admission, plan: &'a JobPlan, scope: &'a Scope, opted_in: bool,
     ) -> Stage<'a> {
         let job = a.request.job_ref;

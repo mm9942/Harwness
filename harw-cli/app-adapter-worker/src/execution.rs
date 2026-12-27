@@ -5,6 +5,7 @@ use harw_app_adapter_host::{Admission, Authority, Bridge, Cost, Outcome, Princip
 use harw_job_core::JobClaim;
 use jiff::Timestamp;
 
+pub mod owner;
 pub mod settlement;
 use settlement::{Attempt, Dispatch};
 
