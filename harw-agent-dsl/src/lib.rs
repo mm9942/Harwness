@@ -76,6 +76,7 @@ pub mod authority;
 pub mod bind;
 pub mod classify;
 pub mod context_program;
+pub mod cycle;
 pub mod diagnostics;
 pub mod error;
 pub mod executable;
