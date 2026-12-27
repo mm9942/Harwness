@@ -1058,7 +1058,9 @@ fn file_outcome(outcome: &PersonalForegroundOutcome) -> (bool, bool) {
             matches!(
                 end,
                 Err(CoreError::Model(
-                    ModelError::RequestFailed(_) | ModelError::ContextLength { .. }
+                    ModelError::RequestFailed(_)
+                        | ModelError::ContextLength { .. }
+                        | ModelError::ImageLimit { .. }
                 ))
             ),
         ),
@@ -1115,6 +1117,7 @@ fn provider_answer(error: ModelError) -> (Option<u16>, Option<u64>, Option<Strin
         } => (Some(status), retry_after_secs, Some(message)),
         ModelError::QuotaExceeded { message }
         | ModelError::ContextLength { message }
+        | ModelError::ImageLimit { message }
         | ModelError::RequestFailed(message) => (None, None, Some(message)),
         ModelError::Refusal { detail } => (None, None, detail),
         _ => (None, None, None),
@@ -1265,6 +1268,14 @@ mod tests {
                 (true, true),
             ),
             (
+                unanswered(Some("user-1"), ModelError::ImageLimit { message: text() }),
+                (true, true),
+            ),
+            (
+                unanswered(None, ModelError::ImageLimit { message: text() }),
+                (false, true),
+            ),
+            (
                 unanswered(Some("user-1"), ModelError::Timeout { message: text() }),
                 (true, false),
             ),
@@ -1304,6 +1315,13 @@ mod tests {
             error.provider == "fixture"
                 && error.status == Some(429)
                 && error.retry_after_secs == Some(0)
+                && error.message.as_deref() == Some("limit reached")
+        }));
+        let images = failed(ModelError::ImageLimit { message: text() });
+        assert!(images.is_some_and(|error| {
+            error.provider == "fixture"
+                && error.status.is_none()
+                && error.retry_after_secs.is_none()
                 && error.message.as_deref() == Some("limit reached")
         }));
         let overloaded = failed(ModelError::Transient {

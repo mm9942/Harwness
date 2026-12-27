@@ -2601,6 +2601,7 @@ fn leg_error(error: CoreError) -> DriverBridgeError {
         ModelError::Auth { message } => (FailureCause::ProviderAuth, Some(message)),
         ModelError::QuotaExceeded { .. } => (FailureCause::Quota, None),
         ModelError::ContextLength { .. } => (FailureCause::ContextLength, None),
+        ModelError::ImageLimit { message } => (FailureCause::Refusal, Some(message)),
         ModelError::Refusal { detail } => (FailureCause::Refusal, detail.as_ref()),
         ModelError::RequestFailed(message) => (FailureCause::RequestFailed, Some(message)),
         _ => (FailureCause::RequestFailed, None),
@@ -5144,7 +5145,7 @@ mod live_events {
     #[tokio::test]
     async fn a_model_error_keeps_its_cause_and_the_provider_text() -> TestResult {
         let provider_text = "p".repeat(512);
-        let cases: [(fn() -> ModelError, FailureCause, &str); 5] = [
+        let cases: [(fn() -> ModelError, FailureCause, &str); 6] = [
             (
                 || ModelError::RequestFailed("p".repeat(512)),
                 FailureCause::RequestFailed,
@@ -5169,6 +5170,13 @@ mod live_events {
                 },
                 FailureCause::Refusal,
                 "policy",
+            ),
+            (
+                || ModelError::ImageLimit {
+                    message: "too many images".to_owned(),
+                },
+                FailureCause::Refusal,
+                "too many images",
             ),
             (
                 || ModelError::Refusal { detail: None },
