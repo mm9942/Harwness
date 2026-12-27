@@ -1,0 +1,24 @@
+[package]
+name = "harw-tool-frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+harw-job-core = { path = "../harw-job-core" }
+harw-protocol = { path = "../harw-protocol" }
+harw-session-store = { path = "../harw-session-store" }
+jiff.workspace = true
+harw-browser = { path = "../harw-browser" }
+harw-knowledge = { path = "../harw-knowledge" }
+harw-tools = { path = "../harw-tools" }
+harw-extension-api = { path = "../harw-extension-api" }
+harw-types = { path = "../harw-types" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
