@@ -35,4 +35,7 @@
     <string name="assistant_follow_up_ram_only">These messages are kept only while this conversation is open.</string>
     <string name="assistant_follow_up_photo_wait">A photo can only be sent after the running reply has finished.</string>
     <string name="assistant_follow_up_full">%1$d messages are waiting. More can be added after one was sent or removed.</string>
+    <string name="assistant_follow_up_queue_changed">Could not update waiting messages. Reload the list to check what is saved.</string>
+    <string name="assistant_follow_up_queue_unconfirmed">This phone could not confirm the save. Check the list before sending again.</string>
+    <string name="assistant_follow_up_reload_queue">Reload waiting messages</string>
 </resources>

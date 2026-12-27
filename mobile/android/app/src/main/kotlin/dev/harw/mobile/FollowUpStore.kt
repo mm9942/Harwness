@@ -49,6 +49,9 @@ internal sealed interface FollowUpLoad {
     data object Unreadable : FollowUpLoad
 }
 
+/** A replaced file can already contain the item even if syncing its directory failed. */
+internal enum class QueueWrite { Saved, Rejected, Unconfirmed }
+
 /**
  * Waiting messages of all chats, one encrypted file per chat below one directory per profile.
  * File names are digests. Each file is bound to its owner, device and session.
@@ -59,17 +62,57 @@ internal class FollowUpStore(
     private val syncDirectory: (File) -> Unit,
     private val maxBytes: Long = promptImageBudget(),
 ) {
-    fun load(target: FollowUpKey): FollowUpLoad = synchronized(Lock) {
-        try {
-            val path = file(target).toPath()
-            val found = try {
-                Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-            } catch (_: NoSuchFileException) {
-                return@synchronized FollowUpLoad.Missing
+    private fun sealedBytes(target: FollowUpKey): ByteArray? {
+        val path = file(target).toPath()
+        val found = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return null
+        }
+        require(found.isRegularFile && found.size() > HeaderBytes + TagBytes && found.size() <= maxBytes)
+        return Files.readAllBytes(path).also { require(it[0] == FormatVersion) }
+    }
+
+    /**
+     * An independent assistant composer may replace only the exact file it last read or saved.
+     * Comparing restored messages would conflate waiting with paused and sending with uncertain.
+     * A digest of sealed bytes keeps no extra copy of the message text. Empty means absent.
+     */
+    inner class QueueWindow(private val target: FollowUpKey) {
+        private var expected: String? = null
+
+        private fun revision(): String = sealedBytes(target)?.let(::sha256Hex).orEmpty()
+
+        fun load(): FollowUpLoad = synchronized(Lock) {
+            expected = null
+            readLocked(target) { bytes -> expected = bytes?.let(::sha256Hex).orEmpty() }
+        }
+
+        fun save(queue: FollowUpQueue): QueueWrite = synchronized(Lock) {
+            var replaced = false
+            try {
+                if (expected == null || expected != revision()) return@synchronized QueueWrite.Rejected
+                saveLocked(target, queue) { replaced = true }
+                expected = revision()
+                QueueWrite.Saved
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!replaced) return@synchronized QueueWrite.Rejected
+                // Require a fresh read before another change, including the start of delivery.
+                expected = null
+                QueueWrite.Unconfirmed
             }
-            require(found.isRegularFile && found.size() > HeaderBytes + TagBytes && found.size() <= maxBytes)
-            val bytes = Files.readAllBytes(path)
-            require(bytes[0] == FormatVersion)
+        }
+    }
+
+    fun load(target: FollowUpKey): FollowUpLoad = synchronized(Lock) {
+        readLocked(target) {}
+    }
+
+    private fun readLocked(target: FollowUpKey, observed: (ByteArray?) -> Unit): FollowUpLoad {
+        return try {
+            val bytes = sealedBytes(target) ?: return FollowUpLoad.Missing.also { observed(null) }
             val plain = withKey(create = false) { secret ->
                 Cipher.getInstance(Transformation).run {
                     init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(TagBytes * 8, bytes, 1, IvBytes))
@@ -78,7 +121,7 @@ internal class FollowUpStore(
                 }
             }
             try {
-                FollowUpLoad.Found(decode(plain).restored())
+                FollowUpLoad.Found(decode(plain).restored()).also { observed(bytes) }
             } finally {
                 plain.fill(0)
             }
@@ -91,7 +134,11 @@ internal class FollowUpStore(
 
     /** Returns only after the queue is durably on the disk. */
     fun save(target: FollowUpKey, queue: FollowUpQueue): Unit = synchronized(Lock) {
-        if (queue.items.isEmpty()) return@synchronized delete(target)
+        saveLocked(target, queue) {}
+    }
+
+    private fun saveLocked(target: FollowUpKey, queue: FollowUpQueue, replaced: () -> Unit) {
+        if (queue.items.isEmpty()) return deleteLocked(target, replaced)
         val file = file(target)
         val directory = requireNotNull(file.parentFile)
         val plain = encode(queue)
@@ -125,13 +172,20 @@ internal class FollowUpStore(
             discardAfter(error, next)
             throw error
         }
+        replaced()
         syncDirectory(directory)
     }
 
     fun delete(target: FollowUpKey): Unit = synchronized(Lock) {
+        deleteLocked(target) {}
+    }
+
+    private fun deleteLocked(target: FollowUpKey, replaced: () -> Unit) {
         val file = file(target)
-        val removed = listOf(file, pending(file)).count { Files.deleteIfExists(it.toPath()) }
-        if (removed > 0) syncDirectory(requireNotNull(file.parentFile))
+        val removed = Files.deleteIfExists(file.toPath())
+        if (removed) replaced()
+        val removedPending = Files.deleteIfExists(pending(file).toPath())
+        if (removed || removedPending) syncDirectory(requireNotNull(file.parentFile))
     }
 
     /** Works with the saved id alone, also when the profile document cannot be read any more. */

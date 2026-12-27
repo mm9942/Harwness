@@ -1,5 +1,8 @@
 package dev.harw.mobile
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,10 +16,20 @@ class CloudAssistantFollowUpTest {
     private class Disk(var queue: FollowUpQueue? = null) : AssistantFollowUpStorage {
         var works = true
         var clears = 0
+        var gate: CompletableDeferred<Unit>? = null
+        var afterReplace = false
+        var refuseClear = false
+
+        override suspend fun writeQueue(queue: FollowUpQueue): QueueWrite {
+            if (refuseClear && queue.items.isEmpty()) return QueueWrite.Rejected
+            val result = super<AssistantFollowUpStorage>.writeQueue(queue)
+            return if (afterReplace && result == QueueWrite.Saved) QueueWrite.Unconfirmed else result
+        }
 
         override suspend fun load(): FollowUpQueue? = queue
 
         override suspend fun save(queue: FollowUpQueue): Boolean {
+            gate?.await()
             if (works) this.queue = queue
             return works
         }
@@ -36,6 +49,112 @@ class CloudAssistantFollowUpTest {
         }
 
     private fun AssistantFollowUps.states() = items.map { it.state }
+
+    @Test fun failedAdditionLeavesNoSendableCopyAndRejectsLateEdits() = runBlocking {
+        val disk = Disk()
+        val followUps = followUps(disk)
+        disk.works = false
+        assertFalse(followUps.add("keep in composer"))
+        assertEquals(R.string.assistant_follow_up_queue_changed, followUps.storageWarning)
+        assertFalse(followUps.adding)
+        assertTrue(followUps.items.isEmpty())
+        assertNull(followUps.next())
+        disk.works = true
+        assertFalse(followUps.canAdd)
+        followUps.reload()
+        assertTrue(followUps.add("keep in composer"))
+        assertNull(followUps.storageWarning)
+        val saved = followUps.items.single()
+        disk.works = false
+        assertFalse(followUps.edit(saved.id, "could not save"))
+        assertEquals(saved, followUps.items.single())
+        assertEquals(saved, disk.queue?.items?.single())
+    }
+
+    @Test fun anUnconfirmedReplacementKeepsExactlyOnePausedCopyUntilReview() = runBlocking {
+        val disk = Disk().also { it.afterReplace = true }
+        val followUps = followUps(disk)
+        val choice = AssistantSendChoice("chosen", emptyList())
+        assertTrue(followUps.add("once", choice))
+        val original = followUps.items.single()
+        assertEquals(FollowUpState.Paused, original.state)
+        assertEquals(original.id, disk.queue?.items?.single()?.id)
+        assertEquals(R.string.assistant_follow_up_queue_unconfirmed, followUps.storageWarning)
+        assertNull(followUps.next())
+        assertFalse(followUps.add("once", choice))
+        disk.afterReplace = false
+        followUps.reload()
+        assertEquals(original, followUps.items.single())
+        assertEquals(choice, followUps.choice(original.id))
+        assertNull(followUps.next())
+        followUps.resume()
+        assertEquals(original.id, followUps.next()?.id)
+    }
+
+    @Test fun rejectedClearRetainsTheOldItemUntilTheOwnerReloads() = runBlocking {
+        val disk = Disk()
+        val followUps = followUps(disk, "first")
+        val item = followUps.items.single()
+        disk.refuseClear = true
+        disk.queue = FollowUpQueue(listOf(FollowUp("other", "other window")))
+        followUps.remove(item.id)
+        assertEquals(item, followUps.items.single())
+        assertTrue(followUps.canReload)
+        assertNull(followUps.next())
+        followUps.reload()
+        assertEquals("other window", followUps.items.single().text)
+        assertNull(followUps.choice(item.id))
+        assertNull(followUps.next())
+        assertNull(followUps.storageWarning)
+    }
+
+    @Test fun aSlowSaveCannotReleaseAProvisionalMessage() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val disk = Disk().also { it.gate = gate }
+        val followUps = followUps(disk)
+        val saving = async(start = CoroutineStart.UNDISPATCHED) { followUps.add("one") }
+        try {
+            assertTrue(followUps.adding)
+            assertTrue(followUps.items.isEmpty())
+            assertNull(followUps.next())
+            assertFalse(followUps.add("second tap"))
+        } finally {
+            gate.complete(Unit)
+        }
+        assertTrue(saving.await())
+        assertEquals("one", followUps.next()?.text)
+        assertEquals(followUps.items, disk.queue?.items)
+    }
+
+    @Test fun confirmationDuringAnAdditionDoesNotResurrectThePreviousMessage() = runBlocking {
+        val disk = Disk()
+        val followUps = followUps(disk, "first")
+        val id = followUps.items.single().id
+        assertTrue(followUps.begin(id))
+        val gate = CompletableDeferred<Unit>()
+        disk.gate = gate
+        val adding = async(start = CoroutineStart.UNDISPATCHED) { followUps.add("second") }
+        val reply = async(start = CoroutineStart.UNDISPATCHED) { followUps.confirmed(id) }
+        gate.complete(Unit)
+        assertTrue(adding.await())
+        reply.await()
+        assertEquals("second", followUps.items.single().text)
+        assertEquals(followUps.items, disk.queue?.items)
+    }
+
+    @Test fun clearingWhileAnAdditionIsBeingSavedKeepsTheQueueEmpty() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val disk = Disk().also { it.gate = gate }
+        val followUps = followUps(disk)
+        val saving = async(start = CoroutineStart.UNDISPATCHED) { followUps.add("retired") }
+        val clearing = async(start = CoroutineStart.UNDISPATCHED) { followUps.clear() }
+        gate.complete(Unit)
+        assertFalse(saving.await())
+        clearing.await()
+        assertTrue(followUps.items.isEmpty())
+        assertNull(disk.queue)
+        assertNull(followUps.next())
+    }
 
     @Test fun theNextMessageWaitsForTheConfirmation() = runBlocking {
         val followUps = followUps(Disk(), "eins", "zwei")

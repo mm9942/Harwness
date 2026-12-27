@@ -35,4 +35,7 @@
     <string name="assistant_follow_up_ram_only">Ces messages sont conservés uniquement tant que cette conversation est ouverte.</string>
     <string name="assistant_follow_up_photo_wait">Une photo ne peut être envoyée qu’une fois la réponse en cours terminée.</string>
     <string name="assistant_follow_up_full">%1$d messages sont en attente. Vous pourrez en ajouter d’autres quand l’un d’eux aura été envoyé ou supprimé.</string>
+    <string name="assistant_follow_up_queue_changed">Impossible de mettre à jour les messages en attente. Rechargez la liste pour vérifier les messages enregistrés.</string>
+    <string name="assistant_follow_up_queue_unconfirmed">Le téléphone n’a pas pu confirmer l’enregistrement. Vérifiez la liste avant de renvoyer le message.</string>
+    <string name="assistant_follow_up_reload_queue">Recharger les messages en attente</string>
 </resources>

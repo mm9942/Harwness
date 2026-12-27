@@ -413,18 +413,19 @@ internal fun CloudSharedAssistantScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(stringResource(R.string.cloud_shared_assistant_recipient_disclosure), style = MaterialTheme.typography.bodySmall)
+                AssistantQueueWarning(followUps)
                 ChatInput(
                     value = draft,
+                    readOnly = followUps.adding,
                     onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= SharedPromptBytes) draft = it },
                     hint = stringResource(R.string.cloud_shared_assistant_prompt),
                 ) {
                     FilledIconButton(
-                        enabled = draft.isNotBlank() && followUps.loaded && !followUps.full,
+                        enabled = draft.isNotBlank() && followUps.canAdd,
                         onClick = {
                             val text = draft
-                            draft = ""
                             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                if (!followUps.add(text) && draft.isBlank()) draft = text
+                                if (followUps.add(text) && draft == text) draft = ""
                             }
                         },
                     ) {

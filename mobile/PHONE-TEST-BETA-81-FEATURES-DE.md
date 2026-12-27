@@ -473,6 +473,12 @@ können dort ebenfalls geschrieben haben.
    schließen. Wechsle im zweiten Fenster wieder zum Standardmodell.
    Prüfe beide Fenster und öffne den Chat erneut. Ein anderes Serverprofil
    muss seine eigene Auswahl behalten.
+10. Lass in beiden Fenstern dieselbe leere Warteschlange anzeigen. Stelle
+    in einem Fenster eine Testnachricht an, während der Assistent noch
+    antwortet. Versuche im zweiten Fenster, eine andere Nachricht anzustellen.
+    Der zweite Text muss im Eingabefeld bleiben. Tippe auf **Wartende
+    Nachrichten neu laden**. Prüfe, dass die erste Nachricht erhalten ist
+    und das zweite Fenster nichts von selbst sendet.
 
 **Vor einem Serverupdate** sollte die Person, die den Server betreibt, eine
 Sicherung anlegen. Neue Cloud-Vorschläge enthalten im verschlüsselten
