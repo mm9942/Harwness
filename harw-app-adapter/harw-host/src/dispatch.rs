@@ -31,6 +31,10 @@ impl Assignment<'_> {
 // linearization points. No blanket implementation for arbitrary runners.
 pub(super) trait ManagedWorker: RunnerAuthority {
     fn check_assignment(&mut self, assignment: &Assignment<'_>) -> Result<(), Error>;
+
+    /// Read the authenticated owner's committed allocation and result under
+    /// the current lease. Never reconstruct this from the local journal.
+    fn owner_settlement(&mut self, assignment: &Assignment<'_>) -> Result<Status, Error>;
 }
 
 pub(super) fn run_one<A: ManagedWorker>(
@@ -49,7 +53,7 @@ pub(super) fn run_one<A: ManagedWorker>(
     if a.ceiling.tokens > 4000 {
         return Err(Error::Busy);
     }
-    let read = |host: &mut A| journal.recover_for(host, store, caller, grant, Some(&pin));
+    let read = |host: &mut A| journal.recover_for(host, store, caller, grant, &pin);
     match journal.record_for(host, store, caller, grant, Mutation::Reserve, Some(&pin)) {
         Ok(()) => {}
         Err(Error::Conflict) => return match read(host) {
@@ -87,9 +91,12 @@ pub(super) fn run_one<A: ManagedWorker>(
             charge_state: Charge::Reported,
             state: State::Committed,
         };
-        Journal::validated_status(&a, &receipt, &output).map_err(|_| Error::Denied)?;
+        let expected = Journal::validated_status(&a, &receipt, &output).map_err(|_| Error::Denied)?;
         refresh(host)?;
         host.settle(&a, &receipt, &output)?;
+        if host.owner_settlement(&pin)? != expected {
+            return Err(Error::Stale);
+        }
         journal.record_for(host, store, caller, grant,
             Mutation::Settle { receipt: &receipt, output: &output }, Some(&pin))
     };

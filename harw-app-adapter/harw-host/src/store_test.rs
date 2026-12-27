@@ -114,6 +114,21 @@ impl dispatch::ManagedWorker for Fixture {
     fn check_assignment(&mut self, pin: &dispatch::Assignment<'_>) -> Result<(), Error> {
         pin.check(&self.a, &self.claim)
     }
+
+    fn owner_settlement(&mut self, pin: &dispatch::Assignment<'_>) -> Result<journal::Status, Error> {
+        pin.check(&self.a, &self.claim)?;
+        if self.commits != 1 {
+            return Err(Error::Unknown);
+        }
+        Ok(journal::Status::Settled {
+            result: [2; 32],
+            batch_ref: if self.fault == 16 { 74 } else { 73 },
+            tokens: 4,
+            micros: 1,
+            unused_tokens: 6,
+            unused_micros: 4,
+        })
+    }
 }
 
 fn fixture_runner() -> (tempfile::TempDir, FsJobRecordStore, Fixture) {
@@ -194,7 +209,8 @@ fn fenced_entrypoint() {
         secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
     )
     .unwrap();
-    let journal = journal::Journal::open(private.path(), &wrapper).unwrap();
+    journal::Journal::provision_fixture(&private.path().join("v3"), &wrapper).unwrap();
+    let journal = journal::Journal::open(&private.path().join("v3"), &wrapper).unwrap();
     host.fault = 3;
     assert_eq!(
         journal.record(&mut host, &store, &Peer, &Permit, journal::Mutation::Reserve),
@@ -233,10 +249,10 @@ fn fenced_entrypoint() {
         Ok(())
     );
     drop(journal);
-    let journal = journal::Journal::open(private.path(), &wrapper).unwrap();
+    let journal = journal::Journal::open(&private.path().join("v3"), &wrapper).unwrap();
     assert!(matches!(
         journal.recover(&mut host, &store, &Peer, &Permit),
-        Ok(journal::Status::AckUnknown)
+        Err(Error::Unsupported)
     ));
     assert_eq!(
         journal.record(
@@ -288,7 +304,7 @@ fn fenced_entrypoint() {
     );
     assert!(matches!(
         journal.recover(&mut host, &store, &Peer, &Permit),
-        Ok(journal::Status::Settled { batch_ref: 73, tokens: 4, micros: 1, .. })
+        Err(Error::Unsupported)
     ));
     host.claim.token.nonce.push('x');
     assert_eq!(
@@ -373,7 +389,9 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
+    let root = dir.path().join("v3");
+    let path = root.as_path();
+    Journal::provision_fixture(path, &wrapper).unwrap();
     let id = "op-work-1-0000000000000001";
     let a = fixture_admission(1);
     let barrier = std::sync::Barrier::new(2);
@@ -432,6 +450,7 @@ fn journal_fences_duplicates_and_ambiguous_delivery() {
     let unknown = "op-work-1-0000000000000002";
     other.request.operation_id = 2;
     other.request.budget_reservation.operation_id = 2;
+    other.request.budget_reservation.id = 2;
     j.reserve(unknown, &other).unwrap();
     j.unknown(unknown, &other).unwrap();
     assert_eq!(j.reserve(unknown, &other), Err(Failure::Occupied));
@@ -490,9 +509,10 @@ fn managed_dispatch_is_fenced_and_never_replayed() {
     for fault in 10..=15 {
         let (_dir, store, mut host) = fixture_runner();
         let private = tempfile::tempdir().unwrap();
+        journal::Journal::provision_fixture(&private.path().join("v3"), &wrapper).unwrap();
         let assigned = host.claim.clone();
         let run = |host: &mut Fixture, claim: &JobClaim| {
-            let journal = Journal::open(private.path(), &wrapper).unwrap();
+            let journal = Journal::open(&private.path().join("v3"), &wrapper).unwrap();
             dispatch::run_one(host, &store, &journal, &Peer, &Permit, claim)
         };
         let mut stale = assigned.clone();
@@ -520,4 +540,51 @@ fn managed_dispatch_is_fenced_and_never_replayed() {
         assert_eq!(host.calls.get(), if fault == 12 { 0 } else { 1 });
         assert_eq!(host.commits, if fault == 10 { 1 } else { 0 });
     }
+}
+
+
+#[test]
+fn allocation_cannot_fund_two_operations_or_disclose_a_divergent_receipt() {
+    let (_dir, store, mut host) = fixture_runner();
+    let private = tempfile::tempdir().unwrap();
+    let wrapper = harw_secrets::LocalHpkeDekWrapper::new(
+        "fixture/operation", 1, harw_secrets::CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
+    ).unwrap();
+    journal::Journal::provision_fixture(&private.path().join("v3"), &wrapper).unwrap();
+    let assigned = host.claim.clone();
+    let run = |host: &mut Fixture| {
+        let j = journal::Journal::open(&private.path().join("v3"), &wrapper).unwrap();
+        dispatch::run_one(host, &store, &j, &Peer, &Permit, &assigned)
+    };
+    host.fault = 10;
+    assert!(matches!(run(&mut host), Ok(journal::Status::Settled {
+        unused_tokens: 6, unused_micros: 4, ..
+    })));
+    host.fault = 16;
+    assert!(matches!(run(&mut host), Err(Error::Stale)));
+    host.fault = 10;
+    host.a.request.operation_id = 2;
+    host.a.request.budget_reservation.operation_id = 2;
+    assert!(matches!(run(&mut host), Ok(journal::Status::AckUnknown)));
+    assert_eq!((host.reservations, host.calls.get(), host.commits), (1, 1, 1));
+}
+
+
+#[test]
+fn legacy_history_without_allocation_proof_is_preserved_and_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = harw_secrets::LocalHpkeDekWrapper::new(
+        "fixture/legacy", 1, harw_secrets::CryptoPolicy::strongest(),
+        secrecy::SecretBox::new(vec![7; 32].into_boxed_slice()),
+    ).unwrap();
+    let records = dir.path().join("records");
+    std::fs::create_dir(&records).unwrap();
+    let old = records.join("used-op-work-1-0000000000000001.json");
+    let sentinel = b"legacy operation marker without allocation index";
+    std::fs::write(&old, sentinel).unwrap();
+    assert!(matches!(journal::Journal::open(dir.path(), &wrapper), Err(journal::Failure::Invalid)));
+    assert!(journal::Journal::provision_fixture(dir.path(), &wrapper).is_err());
+    assert_eq!(std::fs::read(old).unwrap().as_slice(), sentinel);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
