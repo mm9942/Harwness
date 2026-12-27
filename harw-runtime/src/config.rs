@@ -176,18 +176,21 @@ fn load_config_with_agents_for_profile(
     let settings_dir = project_settings_dir(&spec.home, profile, &project_key(&project.root))
         .map_err(map_home_error)?;
     let settings_path = settings_dir.join("settings.toml");
-    if settings_path.is_file() || settings_dir.join("config.toml").is_file() {
+    // Ohne Projekt-Layer wäre die zweite Discovery eine Wiederholung der
+    // ersten; bei vielen Anbieter- und Modelldateien verzögert sie den Start.
+    let mut config = if settings_path.is_file() || settings_dir.join("config.toml").is_file() {
         layers.push(settings_dir);
-    }
-
-    let mut config = harw_config::discover_config_with_restricted_and_project_settings(
-        &layers,
-        untrusted_repo.as_deref(),
-        settings_path.is_file().then_some(settings_path.as_path()),
-    )
-    .map_err(|error| RuntimeError::Config {
-        detail: error.to_string(),
-    })?;
+        harw_config::discover_config_with_restricted_and_project_settings(
+            &layers,
+            untrusted_repo.as_deref(),
+            settings_path.is_file().then_some(settings_path.as_path()),
+        )
+        .map_err(|error| RuntimeError::Config {
+            detail: error.to_string(),
+        })?
+    } else {
+        base_config
+    };
     let agents = ConfigAgents::from_config(&config).map_err(|error| RuntimeError::Config {
         detail: error.to_string(),
     })?;
