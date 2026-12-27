@@ -241,7 +241,7 @@ mod tests {
             prepared.text = toml::to_string(&prepared.provider)?;
             store.persist_prepared(prepared)?;
         }
-        let prepare = || store.prepare_local_translation("ja".into(), "de".into(),
+        let prepare = || store.prepare_local_translation("und".into(), "es".into(),
             vec!["こんにちは".into(), "Café".into()]);
         let choice = AppModelChoice::Exact { provider: route.id.clone(), model: route.default_model.clone() };
         assert!(prepare().is_err()); // Disabled by default.
@@ -270,6 +270,8 @@ mod tests {
         assert_eq!(review.model, route.default_model);
         assert_eq!(review.endpoint, route.base_url);
         assert_eq!(review.values_count, 2);
+        assert_eq!(review.source_locale, "und");
+        assert_eq!(review.target_locale, "es");
         // All preparations and denials are local: no TCP connection so far.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         let server = std::thread::spawn(move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
@@ -306,7 +308,7 @@ mod tests {
             assert_eq!(request["model"], "literal-test");
             let body = serde_json::json!({"id":"fixture","object":"chat.completion","created":0,
                 "model":"literal-test","choices":[{"index":0,"message":{"role":"assistant",
-                    "content":r#"{"values":["Hallo","Kaffee"]}"#},"finish_reason":"stop"}],
+                    "content":r#"{"values":["Hola","Café"]}"#},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}
             }).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -314,12 +316,19 @@ mod tests {
             Ok(request)
         });
         let result = approved.execute_confirmed()?;
-        assert_eq!(result.values, ["Hallo", "Kaffee"]);
+        assert_eq!(result.values, ["Hola", "Café"]);
         assert_eq!((result.input_tokens, result.output_tokens), (12, 8));
         assert!(approved.execute_confirmed().is_err());
         let request = server.join().map_err(|_| "fixture thread")??;
         let text = request.to_string();
         assert!(text.contains("こんにちは") && text.contains("Café"));
+        assert!(request["messages"].as_array().unwrap().iter().any(|message|
+            message["role"] == "system" && message["content"].to_string().contains("automatically detect")));
+        let user = request["messages"].as_array().unwrap().iter().find(|message| message["role"] == "user").unwrap();
+        let payload: serde_json::Value = serde_json::from_str(user["content"].as_str().unwrap())?;
+        assert_eq!(payload["source_locale"], "und");
+        assert_eq!(payload["target_locale"], "es");
+        assert_eq!(payload["values"], serde_json::json!(["こんにちは", "Café"]));
         assert!(!text.contains("synthetic-fixture-key"));
         Ok(())
     }
