@@ -7,7 +7,7 @@
 use super::{ProviderStore, internal, route_config, route_revision, ensure_outside_runtime, ROUTE_WRITES};
 use crate::{home::AppHome, secrets::{KeystoreSecretResolver, route_credential_epoch, route_secret_slot, route_target_slot}, types::MobileError};
 use harw_config::{ResolvedConfig, ModelRef, SecretRef, app_models::{AppModelRole, AppModelSelection, profile}};
-use harw_core::{ConversationHistory, ModelRequest, ModelResponse, model::StopReason};
+use harw_core::{ConversationHistory, ModelProvider, ModelRequest, ModelResponse, model::StopReason};
 use harw_extension_api::LoadedInstructions;
 use harw_protocol::app_adapter::page::literal_translation;
 use harw_provider_http::{ExactRequestAdmission, build_exact_backend_with_admission};
@@ -212,50 +212,54 @@ impl Pin {
         input:&str,instruction:&str)->Result<ModelResponse,MobileError> {
         self.respond_with_limit(secrets,created,cancel,input,instruction,MAX_OUTPUT,REVIEW_TTL,SEND_TTL)
     }
-    pub(super) fn respond_with_limit(&self,secrets:&KeystoreSecretResolver,created:Instant,cancel:&CancelToken,
-        input:&str,instruction:&str,output:u32,review_ttl:Duration,send_ttl:Duration)->Result<ModelResponse,MobileError> {
-        if output==0||output>65536{return Err(unavailable());}
-        let mut config = {
-            let _lock = ROUTE_WRITES.lock().map_err(|_| unavailable())?;
-            let (fresh, config) = Pin::capture(&self.home, secrets,self.role)?;
-            if !self.matches(&fresh) { return Err(unavailable()); }
+    pub(super) fn prepare_backend(&self,secrets:&KeystoreSecretResolver)->Result<Arc<dyn ModelProvider>,MobileError>{
+        let mut config={
+            let _lock=ROUTE_WRITES.lock().map_err(|_|unavailable())?;
+            let(fresh,config)=Pin::capture(&self.home,secrets,self.role)?;
+            if !self.matches(&fresh){return Err(unavailable());}
             config
         };
-        config.harness.default_provider = Some(self.target.provider.clone());
-        config.harness.default_model = Some(self.target.id.clone());
+        config.harness.default_provider=Some(self.target.provider.clone());
+        config.harness.default_model=Some(self.target.id.clone());
         config.env_layer.clear();
-        let backend = build_exact_backend_with_admission(&config, &self.target.provider,
-            self.home.home(), Some(secrets), None, Some(ExactRequestAdmission::require_scope()))
-            .map_err(|_| unavailable())?;
-        let provider = ProviderId::try_from_str(self.target.provider.as_str()).map_err(|_| unavailable())?;
-        let model = ModelId::try_from_str(self.target.id.as_str()).map_err(|_| unavailable())?;
-        let mut history = ConversationHistory::new();
-        history.push_user_text(input);
-        let request = ModelRequest::new(LoadedInstructions {
-            system_prompt: instruction.into(), fragments: Vec::new(),
-        }, Vec::new(), history, Vec::new())
+        let backend=build_exact_backend_with_admission(&config,&self.target.provider,self.home.home(),Some(secrets),
+            None,Some(ExactRequestAdmission::require_scope())).map_err(|_|unavailable())?;
+        Ok(Arc::from(backend))
+    }
+
+    pub(super) fn respond_with_limit(&self,secrets:&KeystoreSecretResolver,created:Instant,cancel:&CancelToken,
+        input:&str,instruction:&str,output:u32,review_ttl:Duration,send_ttl:Duration)->Result<ModelResponse,MobileError>{
+        let backend=self.prepare_backend(secrets)?;
+        let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|_|internal("Could not start local app-model runtime"))?;
+        runtime.block_on(self.respond_prepared(backend.as_ref(),secrets,created,cancel,input,instruction,output,review_ttl,send_ttl))
+    }
+
+    /// One exact request under a caller-supplied shared backend. Every task has
+    /// its own task-local admission scope; the shared backend keeps one provider
+    /// concurrency gate and the existing process-wide budget registry.
+    pub(super) async fn respond_prepared(&self,backend:&dyn ModelProvider,secrets:&KeystoreSecretResolver,
+        created:Instant,cancel:&CancelToken,input:&str,instruction:&str,output:u32,
+        review_ttl:Duration,send_ttl:Duration)->Result<ModelResponse,MobileError>{
+        if output==0||output>65536||cancel.is_cancelled()||created.elapsed()>review_ttl{return Err(unavailable());}
+        let provider=ProviderId::try_from_str(self.target.provider.as_str()).map_err(|_|unavailable())?;
+        let model=ModelId::try_from_str(self.target.id.as_str()).map_err(|_|unavailable())?;
+        let mut history=ConversationHistory::new();history.push_user_text(input);
+        let request=ModelRequest::new(LoadedInstructions{system_prompt:instruction.into(),fragments:Vec::new()},
+            Vec::new(),history,Vec::new())
             .with_provider_id(Some(provider)).with_model_id(Some(model))
             .with_max_output_tokens(Some(output)).with_cancel_token(cancel.clone());
-        let pin = self.clone();
-        let dispatch_secrets = secrets.clone();
-        let stop = cancel.clone();
-        
-        let sent = Arc::new(AtomicBool::new(false));
-        let dispatched = sent.clone();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            .map_err(|_| internal("Could not start local app-model runtime"))?;
-        let response = runtime.block_on(async { tokio::time::timeout(send_ttl,
-            ExactRequestAdmission::with_scope(move || {
-                !stop.is_cancelled() && created.elapsed() <= review_ttl && pin.current(&dispatch_secrets)
-                    && dispatched.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-            }, backend.respond(request))).await })
-            .map_err(|_| internal("Local app-model request timed out; no automatic retry"))?
-            .map_err(|_| internal("Local app-model request failed; no automatic retry"))?;
-        if !sent.load(Ordering::SeqCst) || cancel.is_cancelled()
-            || !self.current(secrets)
-            || response.stop != StopReason::EndTurn || !response.tool_calls.is_empty()
-            || response.usage.prompt_tokens() == 0 || response.usage.output_tokens == 0
-            || response.usage.output_tokens > u64::from(output) {
+        let pin=self.clone();let dispatch_secrets=secrets.clone();let stop=cancel.clone();
+        let sent=Arc::new(AtomicBool::new(false));let dispatched=sent.clone();
+        let response=tokio::time::timeout(send_ttl,ExactRequestAdmission::with_scope(move||{
+            !stop.is_cancelled()&&created.elapsed()<=review_ttl&&pin.current(&dispatch_secrets)&&
+                dispatched.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_ok()
+        },backend.respond(request))).await
+            .map_err(|_|internal("Local app-model request timed out; no automatic retry"))?
+            .map_err(|_|internal("Local app-model request failed; no automatic retry"))?;
+        if !sent.load(Ordering::SeqCst)||cancel.is_cancelled()||!self.current(secrets)||
+            response.stop!=StopReason::EndTurn||!response.tool_calls.is_empty()||
+            response.usage.prompt_tokens()==0||response.usage.output_tokens==0||response.usage.output_tokens>u64::from(output){
             return Err(unavailable());
         }
         Ok(response)
@@ -364,6 +368,69 @@ mod tests {
         let translated=approved.execute_confirmed(frame())?;assert_eq!(translated.patches.len(),80);assert_eq!(translated.patches[79].value,"Deutsch 80");assert_eq!(translated.patches[79].id,80);assert!(approved.execute_confirmed(frame()).is_err());
         let request=server.join().map_err(|_|"fixture thread")??;let text=request.to_string();assert!(!text.contains("private-tab")&&!text.contains("private-visit")&&!text.contains("synthetic-document-key"));
         let user=request["messages"].as_array().unwrap().iter().find(|msg|msg["role"]=="user").unwrap();let payload:serde_json::Value=serde_json::from_str(user["content"].as_str().unwrap())?;assert_eq!(payload["groups"].as_array().unwrap().len(),80);assert_eq!(payload["groups"][0],serde_json::json!(["navigation",["Text 1"]]));
+        Ok(())
+    }
+
+    #[test]
+    fn actual_local_api_document_parallel_batches_reassemble_in_source_order()->Result<(),Box<dyn std::error::Error+Send+Sync>>{
+        let listener=TcpListener::bind("127.0.0.1:0")?;listener.set_nonblocking(true)?;
+        let dir=tempfile::tempdir()?;let store=ProviderStore::new(dir.path().to_str().ok_or("path")?.into(),MemoryKeystore::new())?;
+        let route=ProviderRoute{id:"parallel-doc-fixture".into(),kind:ProviderKind::OpenAiCompatible,
+            base_url:format!("http://127.0.0.1:{}/v1",listener.local_addr()?.port()),default_model:"doc-parallel".into(),has_secret:false,active:false};
+        {let _guard=ROUTE_WRITES.lock().map_err(|_|"lock")?;
+            let mut prepared=store.prepare(&route,b"synthetic-parallel-key",&[])?;
+            prepared.provider.stream=Some(false);prepared.provider.max_concurrency=Some(2);
+            prepared.text=toml::to_string(&prepared.provider)?;store.persist_prepared(prepared)?;}
+        store.set_route_models(route.id.clone(),vec![route.default_model.clone()])?;
+        let model_path=store.model_file(&route.id,&route.default_model);
+        let source=std::fs::read_to_string(&model_path)?;
+        let mut model:harw_config::ModelToml=toml::from_str(&source)?;
+        model.context_window=Some(4096);model.max_tokens=Some(129);std::fs::write(&model_path,toml::to_string(&model)?)?;
+        store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Exact{provider:route.id.clone(),model:route.default_model.clone()})?;
+        let frame=||LocalPageFrame{surface:"fixture-tab".into(),navigation:"fixture-visit".into(),epoch:1,revision:1,
+            literals:(1..=8).map(|id|LocalPageLiteral{id,group:id,role:LocalPageRole::Prose,text:format!("Text {id:02}")}).collect()};
+        let approved=store.prepare_local_document_translation("und".into(),"de".into(),frame())?;
+        assert_eq!(approved.review().planned_requests,4);assert_eq!(approved.review().parallelism,2);
+        let server=std::thread::spawn(move||->Result<(),Box<dyn std::error::Error+Send+Sync>>{
+            let deadline=Instant::now()+Duration::from_secs(8);
+            let accept=||->Result<_,Box<dyn std::error::Error+Send+Sync>>{
+                let mut socket=loop{match listener.accept(){Ok((s,_))=>break s,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(5)),Err(e)=>return Err(e.into())}};
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut reader=BufReader::new(&mut socket);let mut length=None;
+                loop{let mut line=String::new();if reader.read_line(&mut line)?==0{return Err("header ended".into());}
+                    if line=="\r\n"{break}if let Some((name,value))=line.split_once(':'){
+                        if name.eq_ignore_ascii_case("content-length"){length=value.trim().parse::<usize>().ok();}
+                    }}
+                let mut bytes=vec![0;length.filter(|n|*n<=65536).ok_or("length")?];reader.read_exact(&mut bytes)?;
+                let request:serde_json::Value=serde_json::from_slice(&bytes)?;
+                let user=request["messages"].as_array().ok_or("messages")?.iter().find(|msg|msg["role"]=="user").ok_or("user")?;
+                let content:serde_json::Value=serde_json::from_str(user["content"].as_str().ok_or("input")?)?;
+                let mut values=Vec::new();
+                for group in content["groups"].as_array().ok_or("groups")?{
+                    for literal in group[1].as_array().ok_or("literals")?{
+                        values.push(format!("Deutsch {}",literal.as_str().ok_or("literal")?.strip_prefix("Text ").ok_or("text")?));
+                    }
+                }
+                let body=serde_json::json!({"id":"fixture","object":"chat.completion","created":0,"model":"doc-parallel","choices":[{"index":0,"message":{"role":"assistant","content":serde_json::json!({"values":values}).to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":12,"total_tokens":32}}).to_string();
+                Ok((socket,body))
+            };
+            for _ in 0..2{
+                // Both requests must reach the real HTTP listener before either
+                // gets a response; a third may not pass the two-lane limit.
+                let first=accept()?;let second=accept()?;
+                assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+                for (mut socket,body) in [second,first]{
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)?;
+                }
+            }
+            Ok(())
+        });
+        let result=approved.execute_confirmed(frame())?;
+        assert_eq!(result.patches.iter().map(|p|p.value.as_str()).collect::<Vec<_>>(),
+            ["Deutsch 01","Deutsch 02","Deutsch 03","Deutsch 04","Deutsch 05","Deutsch 06","Deutsch 07","Deutsch 08"]);
+        assert_eq!((result.input_tokens,result.output_tokens),(80,48));
+        server.join().map_err(|_|"fixture thread")??;
         Ok(())
     }
 
