@@ -1,6 +1,7 @@
 use super::*;
 
 mod attachments;
+mod cancelled_reply;
 mod personal;
 mod retrieval;
 
@@ -5956,6 +5957,14 @@ async fn model_call_cancelled_mid_flight_ends_the_turn_quickly() -> TestResult {
         matches!(session.state(), crate::session::SessionState::Idle),
         "a cancelled turn returns the session to Idle, exactly like Completed"
     );
+    let saved = store
+        .load_history(session.id())
+        .await
+        .map_err(ctx("reload stop"))?;
+    assert!(matches!(
+        saved.items().last(),
+        Some(TurnItem::Error(item)) if item.message == crate::history::CANCELLED_TURN_NOTICE
+    ));
     Ok(())
 }
 
