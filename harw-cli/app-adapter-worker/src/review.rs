@@ -32,7 +32,7 @@ impl Stage<'_> {
             return Err(Error::Denied);
         }
         // Fixed-order tuples avoid hashing Rust layout, map order or Debug strings.
-        if let Some(page) = self.page { page.check(a)?; }
+        if let Some(page) = self.page { page.check_scope(a, self.scope)?; }
         let reviewed = (
             self.page.map(|p| p.projection()),
             (&p.package, p.signing_lineage, p.uid, p.tenant, p.workspace, p.device,
@@ -111,7 +111,7 @@ mod tests {
             },
         }.review_commitment();
         check_settlement_guards(&admission)?;
-        check_page_result(&admission)?;
+        check_page_result(&admission, &scope)?;
         let reviewed = digest(&admission, false)?;
         assert_ne!(reviewed, digest(&admission, true)?);
         admission.ceiling.micros += 1;
@@ -153,7 +153,7 @@ mod tests {
         Ok(())
     }
 
-    fn check_page_result(a: &Admission) -> Result<()> {
+    fn check_page_result(a: &Admission, memory: &Scope) -> Result<()> {
         use crate::page::ReviewedPage;
         use harw_app_adapter::{Dialect, Snapshot, SourceRef, TextSlot,
             private_job::{Charge, StageResult, State, Value}};
@@ -209,8 +209,38 @@ mod tests {
         snapshot.source.revision += 1;
         assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
         snapshot.source.revision -= 1;
+        use harw_app_adapter::translation::Scope as SourceScope;
+        use harw_protocol::app_adapter::page::{ReaderPiece, reader_source_digest};
+        let scope = SourceScope::Reader { series: 9, work: 10, edition: 5 };
+        let piece = ReaderPiece {
+            series: 9, work: 10, edition: 5, spine_occurrence: 1, paragraph: 1,
+            utf8_range: (0, 8), chunker_version: 1,
+        };
+        let reader = PageProjection {
+            originals: reader_source_digest(&piece, 7, 4, [(77, "Yes"), (18, "Yes")])
+                .ok_or(Error::Invalid)?,
+            ..approved.clone()
+        };
+        assert!(ReviewedPage::capture_reader(&snapshot, a, &reader, scope).is_err());
         snapshot.source.dialect = Dialect::Reader;
         assert!(ReviewedPage::capture(&snapshot, a, &approved).is_err());
+        assert!(ReviewedPage::capture_reader(&snapshot, a, &approved, scope).is_err());
+        let capture = ReviewedPage::capture_reader(&snapshot, a, &reader, scope)?;
+        capture.check_scope(a, memory)?;
+        let mut changed = memory.clone();
+        changed.work += 1;
+        assert!(capture.check_scope(a, &changed).is_err());
+        assert!(ReviewedPage::capture_reader(&snapshot, a, &reader,
+            SourceScope::Reader { series: 9, work: 10, edition: 6 }).is_err());
+        let batch = capture.bind_literals(vec!["Ja".into(), "Doch".into()])?;
+        assert!(capture.open_settled(a, &output, |_| Ok(batch)).is_err());
+        let batch = capture.bind_literals(vec!["Ja".into(), "Doch".into()])?;
+        let reader_output = VerifiedOutput {
+            digest: batch.digest().ok_or(Error::Invalid)?, ..output
+        };
+        let _settled = capture.open_settled(a, &reader_output, |_| Ok(batch))?;
+        snapshot.slots.swap(0, 1);
+        assert!(ReviewedPage::capture_reader(&snapshot, a, &reader, scope).is_err());
         Ok(())
     }
 }

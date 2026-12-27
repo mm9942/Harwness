@@ -62,7 +62,7 @@ impl Stage<'_> {
     }
 
     fn check_translation(&self, now: u64) -> Result<()> {
-        if let Some(page) = self.page { page.check(self.admission)?; }
+        if let Some(page) = self.page { page.check_scope(self.admission, self.scope)?; }
         let principal = &self.admission.principal;
         let request = &self.admission.request;
         let grant = &self.grant;

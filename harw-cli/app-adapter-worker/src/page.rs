@@ -1,12 +1,12 @@
-//! Adapter projection for one approved browser page piece. No URL, DOM
+//! Adapter projection for one approved Browser or Reader piece. No URL, DOM
 //! selector, markup or app-selected target enters model output.
-use harw_app_adapter::{Dialect, Snapshot, private_job::{Charge, Role, Value}};
+use harw_app_adapter::{Dialect, Snapshot, private_job::{Charge, Role, Value}, translation::Scope};
 use harw_app_adapter_host::{Admission, VerifiedOutput};
-use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection};
+use harw_protocol::app_adapter::page::{Literal, PageBatch, PageProjection, ReaderPiece};
 use harw_translation_memory::{Error, Result};
 
 #[derive(PartialEq, Eq)]
-pub struct ReviewedPage(PageProjection);
+pub struct ReviewedPage(PageProjection, Option<ReaderPiece>);
 
 impl ReviewedPage {
     /// The owner supplies the independently frozen compiler projection.
@@ -21,9 +21,49 @@ impl ReviewedPage {
         {
             return Err(Error::Denied);
         }
-        let page = Self(approved.clone());
+        let page = Self(approved.clone(), None);
         page.check(admission)?;
         Ok(page)
+    }
+
+    /// The owner freezes the native Reader projection independently. The
+    /// reviewed admission identifies the exact imported piece, not a DOM node.
+    pub fn capture_reader(
+        snapshot: &Snapshot, admission: &Admission, approved: &PageProjection, scope: Scope,
+    ) -> Result<Self> {
+        let Scope::Reader { series, work, edition } = scope else { return Err(Error::Denied); };
+        let source = snapshot.source;
+        let r = admission.request.piece_ref;
+        let piece = ReaderPiece {
+            series, work, edition, spine_occurrence: r.chapter_or_spine_occurrence,
+            paragraph: r.paragraph, utf8_range: r.utf8_range, chunker_version: r.chunker_version,
+        };
+        if source.dialect != Dialect::Reader
+            || !approved.matches_reader_source(&piece, source.document, source.revision,
+                snapshot.slots.iter().map(|s| (s.id, s.text.as_str())))
+        {
+            return Err(Error::Denied);
+        }
+        let page = Self(approved.clone(), Some(piece));
+        page.check(admission)?;
+        Ok(page)
+    }
+
+    pub(super) fn check_scope(
+        &self, admission: &Admission, scope: &harw_translation_memory::Scope,
+    ) -> Result<()> {
+        self.check(admission)?;
+        // Work-only memory remains work-only. A series association, when
+        // granted separately, must agree with the approved Reader scope.
+        if let Some(piece) = self.1 {
+            if scope.work != piece.work || scope.edition != piece.edition
+                || scope.source_revision != self.0.revision
+                || scope.series.is_some_and(|id| id != piece.series)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -32,6 +72,16 @@ impl ReviewedPage {
     pub(super) fn check(&self, admission: &Admission) -> Result<()> {
         let p = &self.0;
         let r = &admission.request;
+        if let Some(piece) = self.1 {
+            let current = r.piece_ref;
+            if piece.edition != current.edition_or_work
+                || piece.spine_occurrence != current.chapter_or_spine_occurrence
+                || piece.paragraph != current.paragraph || piece.utf8_range != current.utf8_range
+                || piece.chunker_version != current.chunker_version
+            {
+                return Err(Error::Stale);
+            }
+        }
         if !p.valid() || r.role != Role::Translate || p.revision != r.piece_ref.source_revision
             || p.manifest != r.job_ref.manifest || p.source_hash != r.piece_ref.source_hash
             || p.protected_group != r.piece_ref.protected_group_digest

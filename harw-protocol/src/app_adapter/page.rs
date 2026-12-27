@@ -51,6 +51,43 @@ pub fn source_digest<'a>(
     (!ids.is_empty()).then(|| *h.finalize().as_bytes())
 }
 
+/// Coordinates from the approved EPUB manifest. Spine and paragraph indices
+/// may be zero-based. The native compiler must supply them independently of
+/// any received batch. These local references never authorize a read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReaderPiece {
+    pub series: u64,
+    pub work: u64,
+    pub edition: u64,
+    pub spine_occurrence: u64,
+    pub paragraph: u64,
+    pub utf8_range: (u32, u32),
+    pub chunker_version: u16,
+}
+
+/// Same literal constraints as Browser, with a distinct commitment so a
+/// Browser capture cannot satisfy a Reader approval (or vice versa).
+pub fn reader_source_digest<'a>(
+    piece: &ReaderPiece, document: u64, revision: u64,
+    slots: impl IntoIterator<Item = (u64, &'a str)>,
+) -> Option<Digest> {
+    if [piece.series, piece.work, piece.edition].contains(&0)
+        || piece.utf8_range.0 >= piece.utf8_range.1 || piece.chunker_version == 0
+    {
+        return None;
+    }
+    let originals = source_digest(document, revision, slots)?;
+    let mut h = blake3::Hasher::new_derive_key("harwness.app-adapter.reader-source.v1");
+    for id in [piece.series, piece.work, piece.edition, piece.spine_occurrence, piece.paragraph] {
+        h.update(&id.to_be_bytes());
+    }
+    h.update(&piece.utf8_range.0.to_be_bytes());
+    h.update(&piece.utf8_range.1.to_be_bytes());
+    h.update(&piece.chunker_version.to_be_bytes());
+    h.update(&originals);
+    Some(*h.finalize().as_bytes())
+}
+
 impl PageProjection {
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -61,7 +98,21 @@ impl PageProjection {
                 self.input, self.projection, self.route].contains(&[0; 32])
     }
 
-    /// Use a fresh snapshot from the same native visit just before applying.
+    /// Check a fresh Reader capture, including the exact occurrence of a
+    /// repeated spine resource and its original protected inline text slots.
+    pub fn matches_reader_source<'a>(
+        &self, piece: &ReaderPiece, document: u64, revision: u64,
+        slots: impl IntoIterator<Item = (u64, &'a str)>,
+    ) -> bool {
+        if !self.valid() || document != self.document || revision != self.revision {
+            return false;
+        }
+        let current: Vec<_> = slots.into_iter().take(65).collect();
+        self.slot_ids.iter().copied().eq(current.iter().map(|s| s.0))
+            && reader_source_digest(piece, document, revision, current) == Some(self.originals)
+    }
+
+    /// Use a fresh Browser snapshot from the same native visit before applying.
     pub fn matches_source<'a>(
         &self, document: u64, revision: u64,
         slots: impl IntoIterator<Item = (u64, &'a str)>,
@@ -177,6 +228,35 @@ mod tests {
         assert!(!page.matches_source(23, 3, [(5, "A"), (9, "B")]));
         assert!(!page.matches_source(23, 4, [(5, "A"), (9, "A")]));
         assert!(!page.matches_source(24, 3, [(5, "A"), (9, "A")]));
+    }
+
+    #[test]
+    fn reader_receipt_cannot_move_between_editions_or_repeated_spine_items() {
+        let mut batch = sample();
+        let browser = batch.digest();
+        let piece = ReaderPiece {
+            series: 3, work: 1, edition: 2, spine_occurrence: 0, paragraph: 0,
+            utf8_range: (0, 2), chunker_version: 1,
+        };
+        let slots = [(5, "A"), (9, "A")];
+        assert!(!batch.page.matches_reader_source(&piece, 23, 3, slots));
+        batch.page.originals = reader_source_digest(&piece, 23, 3, slots).unwrap_or_default();
+        assert!(batch.page.matches_reader_source(&piece, 23, 3, slots));
+        assert!(!batch.page.matches_source(23, 3, slots));
+        assert!(!batch.page.matches_reader_source(&piece, 23, 3, [(9, "A"), (5, "A")]));
+        assert!(!batch.page.matches_reader_source(&piece, 23, 3, [(5, "B"), (9, "A")]));
+        assert!(batch.digest().is_some() && batch.digest() != browser);
+        for stale in [
+            ReaderPiece { series: 4, ..piece }, ReaderPiece { work: 2, ..piece },
+            ReaderPiece { edition: 3, ..piece }, ReaderPiece { spine_occurrence: 1, ..piece },
+            ReaderPiece { paragraph: 1, ..piece }, ReaderPiece { utf8_range: (2, 4), ..piece },
+            ReaderPiece { chunker_version: 2, ..piece },
+        ] {
+            assert!(!batch.page.matches_reader_source(&stale, 23, 3, slots));
+        }
+        assert!(reader_source_digest(
+            &ReaderPiece { utf8_range: (2, 2), ..piece }, 23, 3, slots,
+        ).is_none());
     }
 
     #[test]
