@@ -65,12 +65,12 @@
 use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use harw_agent_dsl::roles::AgentRoleId;
-use harw_config::ResolvedConfig;
+use harw_config::{ExternalUse, ResolvedConfig};
 use harw_core::{
     ApprovalResolution, InteractionMode, ManagedAgentSpawner, ModelMessage, StateStore, TurnInput,
     TurnOutcome, resume_after_approval, run_turn,
@@ -78,6 +78,7 @@ use harw_core::{
 use harw_extension_api::{ApprovalMode, ContextProvider};
 use harw_home::{ProjectMemoryState, ResolvedHomeContext};
 use harw_memory::facts::FactStore;
+use harw_ops::model_admin::{ModelUseSource, SharedModelUseSource};
 use harw_protocol::{SessionEvent, TurnEvent};
 use harw_registry_defaults::ConfigAgents;
 use harw_runtime::memory_wiring::{SessionFactStores, open_session_fact_stores};
@@ -1145,12 +1146,43 @@ fn bind_follow_ups(home: &Path, assembly: &RuntimeAssembly) {
 #[cfg(not(all(target_os = "linux", feature = "onion")))]
 fn bind_follow_ups(_home: &Path, _assembly: &RuntimeAssembly) {}
 
+// Modellverweise der persönlichen UIAs für die Slash-Kommandos einer Montage.
+// Ihr Profil-Home steht erst nach dem Bau fest; bis dahin ist die Quelle nicht
+// lesbar, und es wird nichts entfernt.
+#[derive(Default)]
+struct AssemblyModelUses(OnceLock<SharedModelUseSource>);
+
+impl AssemblyModelUses {
+    fn bind(&self, home: &ResolvedHomeContext) {
+        if self
+            .0
+            .set(crate::models::model_use_source::shared(home))
+            .is_err()
+        {
+            tracing::warn!("chat.model_uses.already_bound");
+        }
+    }
+}
+
+impl ModelUseSource for AssemblyModelUses {
+    fn uses(&self) -> Result<Vec<ExternalUse>, String> {
+        self.0.get().map_or_else(
+            || Err("model use source is not bound".to_owned()),
+            |source| source.uses(),
+        )
+    }
+}
+
 impl TuiAssemblyFactory for ChatTuiFactory {
     fn assemble(
         &self,
         root_session_id: Option<SessionId>,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
         let first_folder = self.take_first_folder();
+        // Nur der interaktive lokale Chat; One-shot und die persönliche
+        // Arbeitsspur gehen nicht durch diese Methode.
+        let model_uses = Arc::new(AssemblyModelUses::default());
+        let shared_uses: SharedModelUseSource = model_uses.clone();
         #[cfg(all(unix, feature = "onion-agent-tools-client"))]
         {
             use harw_local_host::remote_folder::{RemoteFolderChoice, RemoteFolderTools};
@@ -1160,8 +1192,11 @@ impl TuiAssemblyFactory for ChatTuiFactory {
             // Je Montage eine eigene Auswahl: ein Sitzungswechsel beendet sie.
             let tools = RemoteFolderTools::new(RemoteFolderChoice::default());
             let (assembly, wiring) = self.assemble_with(root_session_id, |builder| {
-                builder.contributor(tools.contributor())
+                builder
+                    .with_model_use_source(shared_uses)
+                    .contributor(tools.contributor())
             })?;
+            model_uses.bind(assembly.home_context());
             tools.bind(&assembly);
             bind_follow_ups(&self.inputs.spec.home, &assembly);
             let home = self.inputs.spec.home.clone();
@@ -1178,7 +1213,10 @@ impl TuiAssemblyFactory for ChatTuiFactory {
             if first_folder.is_some() {
                 return Err("this build cannot read remote workspaces".to_owned());
             }
-            let (assembly, wiring) = self.assemble_with(root_session_id, |builder| builder)?;
+            let (assembly, wiring) = self.assemble_with(root_session_id, |builder| {
+                builder.with_model_use_source(shared_uses)
+            })?;
+            model_uses.bind(assembly.home_context());
             bind_follow_ups(&self.inputs.spec.home, &assembly);
             Ok((assembly, wiring))
         }
@@ -3328,6 +3366,38 @@ mod tests {
             Some("changed-model")
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_the_interactive_chat_gets_the_model_use_source() -> TestResult {
+        let fixture = chat_fixture()?;
+        configure_fixture_model(&fixture)?;
+        let factory = handing_over_factory(&fixture, startup(InteractionMode::Chat), || Ok(()))?;
+        let source = |assembly: &RuntimeAssembly, surface| {
+            assembly
+                .services()
+                .service_map(surface)
+                .get::<SharedModelUseSource>()
+                .cloned()
+        };
+
+        let (chat, _wiring) = factory.assemble(None).map_err(ctx("chat assembly"))?;
+        let bound = source(&chat, harw_runtime::ServiceSurface::Slash)
+            .ok_or(TestError::Missing("model use source"))?;
+        // Gebunden und lesbar: ohne Speicher gibt es keine Verweise.
+        assert_eq!(bound.uses(), Ok(Vec::new()));
+        assert!(source(&chat, harw_runtime::ServiceSurface::ModelTool).is_none());
+
+        let (other, _wiring) = factory
+            .assemble_with(None, |builder| builder)
+            .map_err(ctx("assembly without the source"))?;
+        assert!(source(&other, harw_runtime::ServiceSurface::Slash).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unbound_model_use_source_is_unreadable() {
+        assert!(AssemblyModelUses::default().uses().is_err());
     }
 
     #[test]

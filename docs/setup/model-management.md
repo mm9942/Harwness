@@ -39,6 +39,65 @@ betroffene Datei, jeden Hinderungsgrund und eine Prüfsumme. Erst `/models manag
 geändert. `/models remove` nennt den Befehl zum Anwenden. `/models add` wirkt ohne
 Vorschau.
 
+## Die Ansicht `/models manage`
+
+`/models manage` öffnet die Modellverwaltung im Terminal. Solange sie offen ist, gehen alle
+Tasten an diese Ansicht. Eingereihte Befehle warten, solange eine Ansicht offen ist. Es läuft
+immer nur eine Anfrage. Während sie läuft, steht „Warte auf die Antwort…“ unten, und neue
+Aktionen werden nicht angenommen.
+
+Die Liste:
+
+- `↑` und `↓` (oder `k` und `j`) wählen ein Modell. `Bild↑` und `Bild↓` blättern. `Pos1`
+  und `Ende` springen an den Anfang und das Ende.
+- `←` und `→` wechseln den Anbieter. Ab 120 Spalten Breite wechselt `Tab` zwischen
+  Anbieter- und Modellliste.
+- `/` startet die Suche. `Enter` beendet das Tippen und behält den Filter. `Esc` löscht
+  die Suche. Ohne Suche schließt `Esc` die Ansicht.
+- `Enter` öffnet das Formular für das gewählte Modell. `n` legt ein neues Modell beim
+  gewählten Anbieter an.
+- `Leertaste` blendet ein Modell aus oder wieder ein. `f` setzt oder löscht den Favoriten.
+- `Umschalt`+`↑` und `Umschalt`+`↓` verschieben das Modell in seiner Gruppe (Favoriten
+  oder übrige).
+- `g` markiert die neuen Modelle eines Anbieters als gesehen. Gibt es keine, passiert
+  nichts.
+- `v` wechselt die Sichtbarkeitsregel des Anbieters. `T` setzt das Testmodell des
+  Anbieters.
+- `t` testet das gewählte Modell. Siehe unten.
+- `Entf` fragt die Vorschau zum Entfernen an. Wird das Modell noch verwendet, zeigt die
+  Ansicht stattdessen die Verwendungen.
+- `p` öffnet die Zusammenstellungen.
+- `F5` lädt die Liste neu.
+
+**Änderungen prüfen.** Eine Änderung zeigt zuerst den Plan unter „Änderung prüfen“. Sie
+lesen ihn mit `↑`, `↓`, `Bild↑`, `Bild↓` und `Pos1`. `Enter` wendet ihn erst an, wenn Sie
+das Ende des Plans gesehen haben. `Esc` verwirft den Plan, dann ändert sich nichts. Ein
+blockierter Plan lässt sich nicht anwenden.
+
+Direkte Änderungen wenden ohne Rückfrage an: `Leertaste`, `f`, `Umschalt`+Pfeile und `g`.
+Das gilt nur, wenn die Vorschau nichts blockiert. Blockiert sie, zeigt die Ansicht den
+Plan, und er lässt sich nicht anwenden. Alle anderen Änderungen zeigen den Plan zuerst.
+
+**Formular** (`Enter` auf einem Modell oder `n`): `Tab` und `↓` gehen zum nächsten Feld,
+`↑` und `Umschalt`+`Tab` zum vorigen. Bei Feldern mit Auswahl wählen `←`, `→` oder
+`Leertaste`. Ein unverändertes Feld wird nicht geschickt. Ein geleertes Feld und `auto`
+setzen den eigenen Wert zurück. `Enter` prüft die Eingaben und zeigt den Plan. `Esc`
+verlässt das Formular. Ein Plan, der noch unterwegs ist, wird verworfen.
+
+**Modell testen** (`t`): Die Ansicht fragt zuerst „Modell testen“. `y` oder `Enter` schickt
+eine kurze Testanfrage. `n` oder `Esc` bricht ab. Ein Test kann Geld kosten, darum fragt
+die Ansicht vorher. Das Ergebnis steht in einem eigenen Fenster. `Esc` oder `Enter` schließt es.
+
+**Zusammenstellungen** (`p`): `↑` und `↓` wählen eine Zusammenstellung. `Enter` oder `u`
+verwendet sie. `s` speichert den aktuellen Stand unter einem Namen. `Tab` wechselt zur
+Bezeichnung, `Enter` legt sie an. `d` oder `Entf` löscht. `y` bestätigt das Löschen, `n`
+oder `Esc` bricht ab. `q` oder `Esc` bringt Sie zur Modellliste zurück. Ist `model-prefs.toml`
+nicht lesbar, lässt sich nichts verwenden, speichern oder löschen. Eine einzelne abgelehnte
+oder unbrauchbare Zusammenstellung lässt sich nicht verwenden.
+
+Hat eine Änderung keine klare Antwort, sendet harw sie nicht noch einmal. Die Ansicht lädt
+dann nur den aktuellen Stand neu. Gespeicherte Änderungen gelten ab der nächsten Sitzung.
+
 ## Ausblenden oder entfernen
 
 - **Ausblenden** verbirgt das Modell in Listen und Auswahlfenstern. Es ändert nur

@@ -1580,6 +1580,8 @@ pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
     /// Siehe [`Self::with_loaded_config`].
     loaded_config: Option<Box<LoadedConfig>>,
+    /// Siehe [`Self::with_model_use_source`].
+    model_use_source: Option<harw_ops::model_admin::SharedModelUseSource>,
     #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
     remote_child_dispatch: Option<crate::deployment::network::RemoteChildDispatch>,
     personal_selection: Option<PersonalAssemblySelection>,
@@ -1652,6 +1654,7 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
             .field("entry", &self.spec.entry)
             // Nie der Inhalt der Konfiguration.
             .field("loaded_config", &self.loaded_config.is_some())
+            .field("model_use_source", &self.model_use_source.is_some())
             .field("model", &self.model)
             .field("stores", &self.stores)
             .field("agent_job_store", &self.agent_job_store.is_some())
@@ -1713,6 +1716,21 @@ impl RuntimeAssemblyBuilder {
             agents,
             trust,
         }));
+        self
+    }
+
+    /// Gibt der Modellverwaltung der Slash-Kommandos die Modellverweise, die
+    /// außerhalb der Konfiguration liegen
+    /// ([`crate::RuntimeServices::with_model_use_source`]). Ohne sie wird
+    /// jedes Entfernen abgelehnt.
+    ///
+    /// Die Quelle muss zum Profil-Home dieser Montage gehören.
+    #[must_use]
+    pub fn with_model_use_source(
+        mut self,
+        source: harw_ops::model_admin::SharedModelUseSource,
+    ) -> Self {
+        self.model_use_source = Some(source);
         self
     }
 
@@ -2150,6 +2168,7 @@ impl RuntimeAssemblyBuilder {
         let Self {
             spec,
             loaded_config,
+            model_use_source,
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             remote_child_dispatch,
             mut personal_selection,
@@ -4180,6 +4199,11 @@ impl RuntimeAssemblyBuilder {
         let services = match &released_reads {
             Some(reads) => services.with_released_delivery(Arc::clone(reads)
                 as Arc<dyn harw_registry_defaults::memory_tools::ReleasedDelivery>),
+            None => services,
+        };
+        // Modellverweise der persönlichen UIAs für das Entfernen (nur Slash).
+        let services = match model_use_source {
+            Some(source) => services.with_model_use_source(source),
             None => services,
         };
         // Live-Modellwechsel: `/model switch` & Co. bauen darüber einen
@@ -9396,6 +9420,7 @@ impl RuntimeAssembly {
         RuntimeAssemblyBuilder {
             spec,
             loaded_config: None,
+            model_use_source: None,
             #[cfg(all(target_os = "linux", feature = "eop-dual-plane"))]
             remote_child_dispatch: None,
             personal_selection: None,
