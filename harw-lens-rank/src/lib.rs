@@ -29,6 +29,9 @@
 //! Moduldokumentation von [`collapse::collapse`] für eine Vertragslücke
 //! gegenüber Abschnitt C (`EdgeIndex`-Methoden).
 //!
+//! Use [`rerank_prefix`] on a local copy before [`pack::pack`] when
+//! a complete, authorized reranking response is available.
+//!
 //! # Examples
 //! ```rust
 //! use harw_lens_rank::{collapse, mmr, pack, rrf_fuse};
@@ -46,6 +49,7 @@ mod collapse;
 mod fuse;
 mod mmr;
 mod pack;
+mod rerank;
 #[cfg(test)]
 mod test_support;
 
@@ -54,3 +58,4 @@ pub use collapse::collapse;
 pub use fuse::rrf_fuse;
 pub use mmr::mmr;
 pub use pack::pack;
+pub use rerank::{MAX_RERANK_PREFIX, rerank_prefix};
