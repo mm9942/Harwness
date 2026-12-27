@@ -1,5 +1,9 @@
 //! Native client for Harw's Android phone-test app.
 
+// The onion transport's nested async futures exceed the default query depth
+// when computing their layouts, as in the CLI and TUI crates.
+#![recursion_limit = "256"]
+
 #[cfg(all(feature = "android-vpn", unix))]
 mod android_vpn_jni;
 mod backend;
