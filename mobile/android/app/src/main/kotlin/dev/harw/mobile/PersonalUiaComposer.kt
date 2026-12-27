@@ -110,7 +110,20 @@ internal class PersonalUiaComposerPermit(
 
     var invalidated by mutableStateOf(false)
         private set
-    var draft by mutableStateOf("")
+    private var draftValue by mutableStateOf("")
+    var voiceEditRevision = 0L
+        private set
+
+    fun voiceSelectionChanged() {
+        if (voiceEditRevision == Long.MAX_VALUE) invalidate() else voiceEditRevision++
+    }
+
+    var draft: String
+        get() = draftValue
+        set(value) {
+            if (draftValue != value) voiceSelectionChanged()
+            draftValue = value
+        }
 
     fun invalidate() {
         invalidated = true
@@ -300,11 +313,27 @@ internal fun PersonalUiaComposer(
     val field = if (typed.text == permit.draft) typed
     else TextFieldValue(permit.draft, TextRange(permit.draft.length))
     val invalid = permit.draft.isNotBlank() && (!valid || tooLong)
-    ChatInput(
+    BoundVoiceInput(
+        route = VoiceRoute(VoiceSlot.PERSONAL, permit, {
+            !permit.used && !permit.invalidated && !paused() && currentProof() && files?.busy != true
+        }, ::validPersonalUiaMessage, allowDirect = permit.draft.isEmpty() && files?.outgoing() == null &&
+            files?.sendable(permit) != false && picks?.rows.isNullOrEmpty() && sendable && !unasked,
+            personal = PersonalVoiceEditor(permit, { inserted, cursor ->
+                typed = TextFieldValue(inserted, TextRange(cursor))
+                tools = false
+            }, { inserted ->
+                if (!permit.used && !permit.invalidated && !paused() && currentProof() &&
+                    inserted == permit.draft && validPersonalUiaMessage(inserted) &&
+                    !inserted.trimStart().startsWith("/") && !isSetupQuestion(inserted) &&
+                    files?.outgoing() == null && files?.sendable(permit) != false &&
+                    picks?.rows.isNullOrEmpty() && choice?.sendable(permit) != false
+                ) dispatch()
+            })),
         value = field,
         onValueChange = {
             if (!permit.invalidated && it.text.length <= MaxPersonalUiaMessageBytes) {
                 if (it.text != permit.draft) tools = false
+                else if (it.selection != field.selection) permit.voiceSelectionChanged()
                 typed = it
                 permit.draft = it.text
             }
@@ -505,10 +534,13 @@ internal fun PersonalUiaFollowUpComposer(
     stop: AssistantStop?,
     stopSupported: Boolean,
     onStop: () -> Unit,
+    voiceVisit: Any? = null,
+    voiceCurrent: () -> Boolean = { false },
 ) {
     val valid = validPersonalUiaMessage(draft)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        ChatInput(
+        BoundVoiceInput(
+            route = VoiceRoute(VoiceSlot.PERSONAL_QUEUE, voiceVisit, voiceCurrent, ::validPersonalUiaMessage),
             value = draft, onValueChange = { if (it.length <= MaxPersonalUiaMessageBytes) onDraft(it) },
             hint = label,
         ) {}

@@ -214,9 +214,17 @@ internal fun DodChatPanel(
                         }
                     }
                 }
-                if (visit.closed == null) ChatInput(
+                if (visit.closed == null) BoundVoiceInput(
+                    VoiceRoute(VoiceSlot.ADVICE, listOf(visit, place, facts),
+                        { current() && visit.shown && visit.closed == null && visit.destination == place },
+                        { proposed -> facts.fits(proposed) { context.getString(it) } }),
                     visit.draft, { visit.draft = it },
-                    stringResource(R.string.dod_chat_hint), maxLines = if (short) 1 else 3,
+                    stringResource(R.string.dod_chat_hint),
+                    duringCapture = {
+                        if (running) FilledIconButton(onClick = visit::stop) {
+                            Icon(Icons.Outlined.Stop, stringResource(R.string.temporary_chat_stop))
+                        }
+                    },
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                 ) {
                     if (running) FilledIconButton(onClick = visit::stop) {

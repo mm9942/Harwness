@@ -980,11 +980,10 @@ private fun SessionsActions(
     if (row.canInstruct) {
         val text = window.text
         val valid = validSessionInstruction(text)
-        OutlinedTextField(
-            value = text, onValueChange = { window.text = it }, minLines = 2, maxLines = 8,
-            label = { Text(stringResource(R.string.uia_sessions_instruction)) },
-            isError = text.isNotEmpty() && !valid, modifier = Modifier.fillMaxWidth(),
-        )
+        BoundVoiceInput(
+            VoiceRoute(VoiceSlot.INSTRUCTION, listOf(window, row), { row.canInstruct && enabled }, ::validSessionInstruction),
+            text, { window.text = it }, stringResource(R.string.uia_sessions_instruction),
+        ) {}
         if (text.isNotEmpty() && !valid) Text(stringResource(R.string.uia_sessions_instruction_invalid))
         OutlinedButton(enabled = enabled && valid, onClick = { onPreview(SessionsChange.Instruct(text)) }) {
             Text(stringResource(R.string.uia_sessions_review))

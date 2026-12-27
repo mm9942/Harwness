@@ -1,0 +1,30 @@
+<resources>
+    <string name="voice_mic">Sprache aufnehmen</string>
+    <string name="voice_expand">Entwurf vergrößern</string>
+    <string name="voice_collapse">Entwurf verkleinern</string>
+    <string name="voice_resume">Weiter diktieren</string>
+    <string name="voice_pause">Pausieren und diesen Teil transkribieren</string>
+    <string name="voice_dismiss">Schließen und Zustellung prüfen</string>
+    <string name="voice_cancel">Spracheingabe abbrechen</string>
+    <string name="voice_transcribe">Stoppen und als Entwurf transkribieren</string>
+    <string name="voice_send">Transkribieren und Text senden</string>
+    <string name="voice_disabled">Transkript vor dem Senden prüfen</string>
+    <string name="voice_pause_play">Wiedergabe pausieren</string>
+    <string name="voice_play">Sprachnachricht abspielen</string>
+    <string name="voice_time">%1$s / %2$s</string>
+    <string name="voice_starting">Mikrofon startet…</string>
+    <string name="voice_live">Aufnahme läuft</string>
+    <string name="voice_working">Wird transkribiert…</string>
+    <string name="voice_sending">Text wird gesendet…</string>
+    <string name="voice_allow">Zum Aufnehmen erneut auf das Mikrofon tippen.</string>
+    <string name="voice_denied">Kein Mikrofonzugriff. Texteingabe bleibt möglich.</string>
+    <string name="voice_unavailable">Spracheingabe nicht verfügbar. Mikrofon und Verbindung prüfen.</string>
+    <string name="voice_invalid">Einfügen fehlgeschlagen. Entwurf prüfen und erneut versuchen.</string>
+    <string name="voice_uncertain">Vor erneutem Senden die Zustellung prüfen.</string>
+    <string name="voice_inserted">Transkript zum Bearbeiten bereit</string>
+    <string name="voice_sent">Transkript gesendet</string>
+    <string name="voice_silent">Kein Ton erkannt. Mikrofonzugriff prüfen.</string>
+    <string name="voice_expired">Zeit für Spracheingabe abgelaufen. Entwurf unverändert.</string>
+    <string name="voice_handoff">Übergeben. Bestätigung steht aus.</string>
+    <string name="voice_continue">Teil eingefügt. Zum Fortsetzen auf das Mikrofon tippen.</string>
+</resources>

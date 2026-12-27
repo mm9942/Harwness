@@ -647,7 +647,14 @@ private fun TemporaryChatComposer(visit: TemporaryChatVisit, onStartLocalHost: (
             }
         }
         if (visit.closed != null) return@Column
-        ChatInput(
+        BoundVoiceInput(
+            route = VoiceRoute(VoiceSlot.TEMPORARY, listOf(visit, visit.slot, destination),
+                { visit.shown && visit.closed == null && visit.destination == destination }),
+            duringCapture = {
+                if (running) IconButton(onClick = visit::stop) {
+                    Icon(Icons.Outlined.Stop, stringResource(R.string.temporary_chat_stop))
+                }
+            },
             value = visit.draft, onValueChange = { visit.draft = it; tools = false },
             hint = stringResource(R.string.temporary_chat_hint),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),

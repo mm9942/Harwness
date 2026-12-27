@@ -271,6 +271,11 @@ class ChatLayoutTest {
         val editor = button(R.string.chat_message_hint)
         val frame = ui.onRoot().fetchSemanticsNode().boundsInRoot
         assertTrue(editor.fetchSemanticsNode().boundsInRoot.width > frame.width * 0.53f)
+        button(R.string.voice_mic).assertIsDisplayed().performClick()
+        text(R.string.voice_unavailable).assertIsDisplayed()
+        assertEquals("", sent.orEmpty())
+        button(R.string.voice_expand).performClick()
+        button(R.string.voice_collapse).assertIsDisplayed().performClick()
         assertTrue(editor.fetchSemanticsNode().boundsInRoot.bottom < frame.bottom - 8)
         capture("new-chat")
         button(R.string.chat_tools_open).performClick()
@@ -432,7 +437,10 @@ class ChatLayoutTest {
         assertTrue(bounds.height < 60 && (bounds.bottom <= tools.top || bounds.right <= tools.left))
         val send = button(R.string.personal_uia_submit_send).fetchSemanticsNode().boundsInRoot
         val input = button(R.string.chat_message_hint).fetchSemanticsNode().boundsInRoot
-        assertTrue(send.left >= input.right && input.width > 145f)
+        val mic = button(R.string.voice_mic).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(input.width > 145f && input.bottom <= mic.top && mic.right <= send.left)
+        assertTrue(mic.width >= 48f && mic.height >= 48f)
+        assertTrue(input.bottom <= send.top)
         capture("narrow-large-text")
     }
 

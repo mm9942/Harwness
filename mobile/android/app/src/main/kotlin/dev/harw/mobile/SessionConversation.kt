@@ -2018,6 +2018,8 @@ private fun ConversationFeed(
                 MessageBlock(
                     label, if (entry.kind == TranscriptKind.USER) userMessageText(shownText) else shownText, entry.kind,
                     imageCount = count,
+                    voiceMessage = if (canAct && exactRow && viewingIdx == null)
+                        LocalVoiceScope.current?.playback(entry.id) else null,
                     fileStrip = if (entry.files.isEmpty()) null else ({
                         ChatFileLinks(entry.files, if (onSaveFile != null && canAct && exactRow && isDurableRewriteItemId(entry.id)) {
                             { ordinal, file -> onSaveFile(ChatFileDownload(entry.id, ordinal.toUInt(), file)) }
@@ -2109,6 +2111,7 @@ internal fun MessageBlock(
     nav: VersionNav? = null,
     oldVersion: Boolean = false,
     replyLabel: Int? = null,
+    voiceMessage: VoiceMessage? = null,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -2139,7 +2142,11 @@ internal fun MessageBlock(
         ChatTurn(user, label) {
             if (imageCount > 0) mediaStrip?.invoke()
             fileStrip?.invoke()
-            if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
+            if (voiceMessage != null) key(voiceMessage.identity) {
+                VoicePlayback(voiceMessage.peaks, voiceMessage.positionMs, voiceMessage.durationMs,
+                    voiceMessage.playing, voiceMessage.available, voiceMessage::toggle, voiceMessage::stop)
+            }
+            if (text.isNotBlank() || (voiceMessage == null && fileStrip == null && imageCount == 0)) SelectionContainer {
                 if (rendersMarkdown(kind)) MarkdownText(text = text, modifier = Modifier.fillMaxWidth())
                 else Text(text, style = MaterialTheme.typography.bodyLarge)
             }
@@ -2151,9 +2158,10 @@ internal fun MessageBlock(
             Text(stringResource(R.string.follow_up_rewrite_wait), style = MaterialTheme.typography.labelSmall)
         }
         if (editing && onEdit != null) {
-            ChatInput(
+            BoundVoiceInput(
+                VoiceRoute(VoiceSlot.REWRITE, text, { editing && onEdit != null }),
                 draftText, { draftText = it }, stringResource(R.string.live_chat_edit),
-                modifier = Modifier.padding(top = 8.dp), maxLines = 6,
+                modifier = Modifier.padding(top = 8.dp),
                 leading = { IconButton(onClick = { editing = false; draftText = text }) {
                     Icon(Icons.Outlined.Close, stringResource(R.string.common_cancel))
                 } },
@@ -2472,7 +2480,6 @@ internal fun PromptComposer(
     BackHandler(enabled = toolsOpen && !chooseImageSource) { toolsOpen = false }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = pageInset).chatBottomInset().padding(top = 6.dp)) {
         // Use the space actually left by system bars, the keyboard and any session warnings.
-        val compact = maxHeight < 300.dp
         val trayHeight = chatTrayHeight(maxHeight)
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             // Keep launchers, consent and progress in the composition even when the tool tray is closed.
@@ -2519,14 +2526,26 @@ internal fun PromptComposer(
                     }
                 }
             }
-            ChatInput(
+            BoundVoiceInput(
+                route = VoiceRoute(
+                    if (files?.slot?.newChat == true) VoiceSlot.NEW else VoiceSlot.SESSION,
+                    attachmentIdentity,
+                    current = { enabled && !busy && !draft.uncertain && !draft.sending &&
+                        preparingImages == 0 && galleryRequest == null && galleryOwnerCurrent() },
+                    allowDirect = files != null && !showStop && !hasContent && canSend && files.canSend,
+                ),
+                duringCapture = {
+                    if (showStop) IconButton(onClick = { onInterrupt?.invoke() },
+                        enabled = onInterrupt != null && !stopping) {
+                        Icon(Icons.Filled.Stop, stringResource(R.string.chat_reply_stop))
+                    }
+                },
                 value = draft.text,
                 onValueChange = { value ->
                     if (value != draft.text) toolsOpen = false
                     onEdit(value)
                 },
                 hint = hint, readOnly = !enabled || draft.uncertain,
-                maxLines = if (compact) 2 else 4,
                 leading = if (hasTools) { {
                     ChatToolsButton(toolsOpen) { toolsOpen = !toolsOpen }
                 } } else null,
@@ -2642,7 +2661,10 @@ private fun FollowUpList(
             title = { Text(stringResource(R.string.follow_up_edit)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = text, onValueChange = { text = it }, maxLines = 8)
+                    BoundVoiceInput(
+                        VoiceRoute(VoiceSlot.QUEUE_EDIT, item.id, { editing === item && !late }),
+                        text, { text = it }, stringResource(R.string.follow_up_edit),
+                    ) {}
                     // The text stays here, so it can still be copied.
                     if (late) Text(stringResource(R.string.follow_up_edit_too_late), color = MaterialTheme.colorScheme.error)
                 }

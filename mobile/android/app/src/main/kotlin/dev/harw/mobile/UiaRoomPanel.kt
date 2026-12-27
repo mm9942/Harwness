@@ -633,7 +633,11 @@ private fun RoomConversation(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        ChatInput(
+        BoundVoiceInput(
+            route = VoiceRoute(VoiceSlot.ROOM, listOf(state.snapshot.lease, state.snapshot.revision, answerer),
+                { showingState.snapshot.lease === state.snapshot.lease &&
+                    showingState.work !== UiaRoomWork.Continuing }, ::uiaRoomAcceptsDraft,
+                allowDirect = !queueing && !partFull && !settledCommit && image == null && state.permitsSend),
             value = draft, onValueChange = { if (it.length <= 8 * 1024) draft = it },
             // Stays enabled at the end of a reply, so the keyboard does not close while typing.
             enabled = state.work !== UiaRoomWork.Continuing,
