@@ -2904,6 +2904,47 @@ pub fn plan_change(
     plan_change_with(None, config, profile_dir, change, origin, secrets)
 }
 
+/// Run a settings lifecycle command with the same usage checks as /provider.
+/// The local CLI context is constructed by the trusted process entry point.
+/// Remote callers must continue through handle_manage and its step-up flow.
+///
+/// # Errors
+/// Refuse a mismatched profile, any remote context, non-operator caller,
+/// unsupported change, or an unavailable source of usage information.
+pub fn apply_cli_lifecycle(
+    ctx: &OpContext,
+    expected_profile: &std::path::Path,
+    change: ProviderChange,
+) -> Result<ProviderApplied, OpError> {
+    use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
+    if ctx.tenant().is_some()
+        || ctx.service::<RemoteInvocation>().is_some()
+        || ctx.service::<Arc<RemoteManage>>().is_some()
+        || !ctx.service::<Principal>().is_some_and(|actor| {
+            actor.kind() == PrincipalKind::Human && actor.surface() == IngressSurface::Cli
+                && actor.tier() >= PermissionTier::Operator
+        })
+        || !matches!(&change, ProviderChange::Remove { .. } | ProviderChange::Disable { .. }
+            | ProviderChange::Enable { .. })
+    {
+        return Err(OpError::NotAvailable("Lokaler CLI-Aufruf erforderlich".into()));
+    }
+    let home = crate::config_util::bound_home(ctx)?;
+    if home.profile_dir != expected_profile {
+        return Err(guard_mismatch_error());
+    }
+    let config = resolved_config(ctx)?;
+    let plan = plan_change_with(
+        Some(ctx), &config, expected_profile, change, PlanOrigin::Local, None,
+    )?;
+    let _enable = if matches!(plan.change, ProviderChange::Enable { .. }) {
+        Some(lock_role_files(home)?)
+    } else {
+        None
+    };
+    apply_plan(expected_profile, &plan, None, ctx.service::<crate::live_config::SharedLiveConfig>())
+}
+
 fn plan_change_with(
     ctx: Option<&OpContext>,
     config: &harw_config::ResolvedConfig,
