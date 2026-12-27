@@ -101,3 +101,39 @@ class HarwLocalPageTranslation private constructor(private val permit: uniffi.ha
         }
     }
 }
+
+/** Shared role-specific local chat. A read-only review precedes the explicit
+ * send action, and only the exact frozen draft is transmitted. */
+class HarwLocalChat private constructor(private val permit:uniffi.harw_mobile_ffi.LocalChatPermit):AutoCloseable {
+    val review:uniffi.harw_mobile_ffi.LocalChatReview=permit.review()
+    private val closed=AtomicBoolean(false)
+    suspend fun executeConfirmed(freshPrompt:String):uniffi.harw_mobile_ffi.LocalChatCandidate=
+        withContext(Dispatchers.IO){permit.executeConfirmed(freshPrompt)}
+    fun cancel(){if(!closed.get())permit.cancel()}
+    override fun close(){if(closed.compareAndSet(false,true))try{permit.cancel()}finally{permit.close()}}
+    companion object {
+        data class Choice(val provider:String,val model:String)
+        suspend fun selected(context:Context):Choice?=withContext(Dispatchers.IO){
+            val app=context.applicationContext
+            ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use {store->
+                val assignment=store.appModelAssignment(AppFunction.CHAT)
+                val exact=assignment.selection as? AppModelChoice.Exact
+                if(exact==null||assignment.unavailable||assignment.provider!=exact.provider||assignment.model!=exact.model)null
+                else Choice(exact.provider,exact.model)
+            }
+        }
+        suspend fun prepare(context:Context,prompt:String):HarwLocalChat {
+            val retained=AtomicReference<HarwLocalChat?>()
+            try {
+                val result=withContext(Dispatchers.IO){
+                    val app=context.applicationContext
+                    ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use{store->
+                        val permit=store.prepareLocalChat(prompt)
+                        try{HarwLocalChat(permit).also{retained.set(it)}}catch(error:Throwable){permit.close();throw error}
+                    }
+                }
+                retained.set(null);return result
+            }finally{retained.getAndSet(null)?.close()}
+        }
+    }
+}

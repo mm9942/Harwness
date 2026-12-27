@@ -3,7 +3,18 @@
 use super::{ProviderStore, internal, route_config};
 use crate::types::MobileError;
 use harw_config::app_models::{self, AppModelBindings, AppModelRole, AppModelSelection, profile};
-use std::sync::PoisonError;
+use std::{collections::BTreeMap,path::{Path,PathBuf},sync::{LazyLock,Mutex,PoisonError}};
+
+// Cooperating local writes retire same-profile, same-role permits even when
+// switching away and back. Independent role/profile assignments do not collide.
+static ASSIGNMENT_EPOCHS:LazyLock<Mutex<BTreeMap<(PathBuf,AppModelRole),u64>>>=LazyLock::new(||Mutex::new(BTreeMap::new()));
+pub(super) fn assignment_epoch(profile:&Path,role:AppModelRole)->u64 {
+    *ASSIGNMENT_EPOCHS.lock().unwrap_or_else(PoisonError::into_inner).get(&(profile.to_path_buf(),role)).unwrap_or(&0)
+}
+fn advance_assignment(profile:&Path,role:AppModelRole) {
+    let mut epochs=ASSIGNMENT_EPOCHS.lock().unwrap_or_else(PoisonError::into_inner);
+    let epoch=epochs.entry((profile.to_path_buf(),role)).or_default();*epoch=epoch.wrapping_add(1);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppFunction {
@@ -121,6 +132,7 @@ impl ProviderStore {
         let role = role.into();
         let outcome = profile::set(self.home.profile_dir(), &config, role, choice.into())
             .map_err(|_| internal("Could not save the selected app model"))?;
+        advance_assignment(self.home.profile_dir(),role);
         // A post-commit durability warning is not an uncommitted write.
         // Do not falsely claim success; caller can read the stored state.
         if !matches!(outcome, harw_config::writer::ConfigSaveOutcome::Committed) {
