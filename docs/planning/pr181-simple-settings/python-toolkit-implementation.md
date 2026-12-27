@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: use superpowers:subagent-driven-development
 > or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox
-> syntax. This document remains **PLANNED ONLY** in draft PR #181; do not begin code or
-> merge without owner direction. Rebase after #180 and revalidate source paths first.
-> The owner requested this separate plan on 24 December 2026.
+> syntax. The owner requested this separate plan on 24 December 2026 and has since released
+> the build: #180 is merged. Q is reviewed below, R is in progress, S to AB are not started.
+> Merging still needs owner direction.
 
 **Goal:** Give agents a typed, composable internal Python toolkit with meaningful approvals
 and Workbench-owned plans executed by the existing managed Job System.
@@ -18,7 +18,8 @@ identity, lifecycle, resources, cancellation, events and receipts remain Harw's.
 authority/macros/knowledge/CLI/TUI; separately packaged CPython, optional matched
 PyO3 + pyo3-async-runtimes Tokio backend (Tokio feature), vetted Python package tooling.
 **Spec:** [python-toolkit.md](python-toolkit.md).
-**Baseline:** dev 60d06a42fc31d2f1d3f497e2be05458fea0bdb5f source inspected only.
+**Baseline:** dev 60d06a42fc31d2f1d3f497e2be05458fea0bdb5f source inspected only;
+revalidated by Q at ff84666646a435c1dfa7e832a13ab354bf30aade.
 **Branch:** feature/pr181-simple-settings; add to existing scope without overwriting S1–S7.
 S7 uses J–P; S8 uses Q–AB. No automatic rebase or execution is authorized by this plan.
 
@@ -59,8 +60,8 @@ S7 uses J–P; S8 uses Q–AB. No automatic rebase or execution is authorized by
 
 | Package | Deliverable | Depends on | Status |
 |---|---|---|---|
-| Q | Rebase review, architecture and capability contracts | #180 merged; explicit execution direction | Planned |
-| R | Pure IR, value types, canonical digest and validator | Q | Planned |
+| Q | Rebase review, architecture and capability contracts | #180 merged; explicit execution direction | Reviewed; baseline test snapshot open |
+| R | Pure IR, value types, canonical digest and validator | Q | In progress |
 | S | Macro-generated operations + fluent Rust/model builders | R | Planned |
 | T | Workbench draft/freeze/artifact store + scoped provider/discovery | R, S | Planned |
 | U | Review renderer, exact approval binding, registry/authority | T | Planned |
@@ -95,13 +96,347 @@ edges rather than relying on filenames alone.
   compute cargo metadata graph and default/no-feature trees for host, compiler,
   SDK, mobile and DoD/Warden. Inventory exact command-port seam, actual sandbox
   reports, workspace access and approval binding.
-- [ ] Define shared boundary contracts: no generic job dependency on Python,
+- [x] Define shared boundary contracts: no generic job dependency on Python,
   optional worker packaging, typed artifact store/service port use, host approval
   and job composition ownership.
 - [ ] Snapshot existing baseline tests, architecture gates and no Python availability
   behavior (including no interpreter found).
-- [ ] Record all discrepancies, exact CI commands/platform/toolchain and
+- [x] Record all discrepancies, exact CI commands/platform/toolchain and
   resolved paths in ledger. Gate: no premature crate implementation before review.
+
+### Task Q results — seam review at ff8466664
+
+Reviewed on 27 December 2026 against `coop/harwness-next` at
+ff84666646a435c1dfa7e832a13ab354bf30aade. The old design baseline 60d06a42 is an
+ancestor of that commit. Everything below comes from reading source, `cargo tree`,
+`cargo metadata` and the repository gates. No test suite was run for this review.
+Line numbers refer to ff8466664.
+
+#### Section 2 of the design, row by row
+
+"Holds" means true today. "Lines moved" means the cited code is at other lines than at
+60d06a42. "Imprecise" means the design text already did not match the code at 60d06a42.
+Nothing that section 2 names has been removed.
+
+| Row | Result | Evidence and consequence |
+|---|---|---|
+| fs.edit and shell help | Holds | `harw-tool-fs/src/edit.rs:66-73` and `harw-tool-shell/src/exec.rs:2217`, `:2268`. The text names two reasons: such edits skip the workspace path checks and give no reviewable diff. |
+| deps, explorer, fsread, gitread | Holds | Five `deps.*` tools (`harw-tool-deps/src/provider.rs:38`), four `explore.*` (`harw-tool-explorer/src/provider.rs:45`), sixteen `fsread.*` (`harw-tool-fsread/src/provider.rs:23`), six `git.*` (`harw-tool-gitread/src/tools.rs:710`; that crate has no `provider.rs`). "Low-token" is a design property: output is bounded, but no measurement was found. |
+| harw-macros | Holds | `Tool` derive `harw-macros/src/lib.rs:166`, `#[tool]` `:329`, `#[operation]` `:548`, `permission_request!` `:1407`, `Redact` `:830`, `#[traced]` `:935`. Schema inference is in `harw-macros/src/schema.rs:22` and rejects every type except strings, numbers, bool, `Vec` and `Option` (`:69-74`). |
+| tool_provider! and PlanToolProvider | Holds, imprecise | State form `harw-tools/src/provider_macro.rs:668`, `impl for` form `:706`, example `harw-tool-plan/src/provider.rs:140`. The `impl for` form takes an existing type and writes its `ToolProvider` implementation; it does not wrap an existing one, and it does not forward `model_tool_spec`. |
+| Registry discovery | Imprecise, lines moved | `harw-registry-defaults/src/profile.rs:1113`. `tool.index` lists every tool the binary knows (`harw-ops/src/tool_index_op.rs:33`); only `tool.describe` and `tool.discover` follow the session catalog (`harw-core/src/turn_loop/discovery.rs:244`). Families exist only in the static index. Unknown roles and `NoTools` still get nothing (`profile.rs:2759`, `:2097`). |
+| Workbench | Holds, lines moved | Scopes `harw-knowledge/src/workbench.rs:132`, lock `:89`, atomic replace `harw-knowledge/src/store.rs:437`, notifier `harw-registry-defaults/src/workbench_tools.rs:103`, mount `harw-runtime/src/assembly.rs:4362`. Model tools write the caller's session only; project scope is read-only for them and pins belong to the operator command (`harw-ops/src/workbench.rs:39`). There is no revision or compare-and-swap for writers and no share function. |
+| JobSpec and command port | Holds | `harw-job-core/src/spec.rs:665`, `harw-command/src/port.rs:179`, `:213`, `:624`. Two properties the design might suggest do not exist: the port does not deduplicate by idempotency key (`port.rs:17-31`, `:1464`), and its answers carry no sandbox report (`:332`, `:391`). |
+| job.start, launcher, manager | Holds, lines moved | `harw-tool-job/src/tools.rs:1098-1143`, `launcher.rs:78`; the start code is now `manager.rs:2218-2354`. Most of the change in `manager.rs` is record retention. `job.start` with `argv` still ends in a shell (`tools.rs:796`, `:874`). A typed seam below it already exists, see the interfaces. |
+| Coordinator and job_wiring | Holds | `start_existing` `harw-job-runtime/src/coordinator/runner.rs:749` has callers only in tests; `start_reviewed_existing` `:766` has one production caller (`harw-runtime/src/deployment/cloud_compile_handoff/owner.rs:900`). Routing is at `harw-runtime/src/job_wiring.rs:195`. |
+| Authority, mapping, prefilter | Holds, lines moved | `harw-authority/src/lib.rs:34` has eight permissions, the design names five. `tool_permission` is now `harw-registry-defaults/src/authority.rs:721` and returns one permission per name. The prefilter (`harw-runtime/src/auto_classifier.rs:324`) also checks top-level network arguments of all other tools (`:375`). Nothing knows `py3.*` yet. |
+| Approval wire, durable approvals, activity | Holds, imprecise | `harw-protocol/src/approvals.rs:79`, `harw-session-store/src/approval.rs:95`, `harw-activity/src/descriptor.rs:114`. No record has a plan digest, so plan binding is still to be built. The server-side review text hook already exists: `harw-tools/src/executor.rs:395`, carried by `harw-session-driver/src/bridge.rs:3069`. |
+| Paragraph below the table | Holds | Version 0.11.0 (`Cargo.toml:241`), no py3 provider, no PyO3 among the 805 packages of `cargo metadata --locked`. No test covers a Python flow. |
+
+#### Exact interfaces for S to V
+
+**Macros and schemas (S, T).** `py_operation!` needs a private module, a thin
+`#[proc_macro]` entry and `syn::Error` diagnostics; `retention_classes!`
+(`harw-macros/src/lib.rs:775`) is the closest pattern.
+`action_variant_schema` (`harw-macros/src/warden_actions.rs:573`) is the closest
+pattern for a strict tagged schema. Generated paths are plain text and resolve in the
+calling crate. Emitting `::harw_tools` would pull a layer I crate into the pure core,
+so the tool schema should stay optional, as `tool_schema` in `warden_actions!` does.
+`#[derive(Tool)]` always yields `strict: false`; strict specs go through `schema_from`
+or an explicit spec. New compile-fail cases start at number 48 in
+`harw-macros/tests/compile_fail/`.
+
+**Provider (T).**
+
+```rust
+pub trait ToolProvider: Send + Sync {
+    fn tools(&self) -> Vec<ToolSpec>;
+    fn model_tool_spec(&self, _name: &ToolName) -> Option<ToolSpec> { None }
+    fn activation_name(&self, _name: &ToolName) -> Option<&str> { None }
+    fn tool_source_is_current(&self) -> bool { true }
+    fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>>;
+    fn parallel_safe(&self, _name: &ToolName) -> bool { false }
+} // harw-extension-api/src/contributors.rs:91
+```
+
+No macro form supports a tool set that depends on runtime state. "Do not advertise
+unavailable exec" therefore needs a second provider, conditional mounting or a
+handwritten implementation.
+
+**Workbench access (T).**
+
+```rust
+pub enum WorkbenchScope { Session(String), Project(String) } // harw-knowledge/src/workbench.rs:132
+pub fn project_for_path(path: &Path) -> Option<Self>         // :222
+pub fn workbench_dir(&self, scope_id: &str) -> PathBuf       // harw-knowledge/src/store.rs:159
+pub fn acquire(lock_path: &Path) -> KnowledgeResult<Self>    // harw-knowledge/src/lock.rs:63, blocks up to 5 s
+pub fn knowledge_store(&self) -> Option<&Arc<KnowledgeStore>> // harw-runtime/src/services.rs:843
+```
+
+The scope lock is private to `workbench.rs` and its child modules. The session scope
+comes from the tool context (`harw-tools/src/executor.rs:279`), never from an argument.
+`knowledge_store()` applies no profile filter; the mount has to gate itself, as
+`workbench_allowed` does. A revision check can follow the personal notebook
+(`harw-knowledge/src/workbench/assistant.rs:250`), without sharing its store.
+
+**Typed command path with program and argv (V).**
+
+```rust
+pub fn new(program: impl Into<String>, cwd: impl Into<PathBuf>, timeout: Duration) -> Self // harw-command/src/port.rs:213
+pub enum CommandSandbox { Host, Profile(SandboxProfileName, SandboxRequirement), Workspace(Box<WorkspaceSandbox>) } // :70
+pub struct PreparedJob { pub command: TokioCommand, pub executed_on_host: bool, pub env_cleared: bool } // harw-tool-job/src/launcher.rs:46
+pub struct PreparedLaunch { pub job: PreparedJob, pub warnings: Vec<String>, pub sandboxed: Option<SandboxedLaunch> } // :63
+pub fn isolated_worker_launch(manager: &crate::JobManager, mut job: PreparedJob, workspace_root: &Path) -> Result<PreparedLaunch, String> // :262, Linux
+pub async fn start_launch_with_origin(self: &Arc<Self>, request: StartRequest, launch: PreparedLaunch, origin: JobOrigin) -> Result<JobStatus, JobError> // manager.rs:2218
+pub async fn start_piped_launch_with_origin(self: &Arc<Self>, request: StartRequest, launch: PreparedLaunch, max_line_bytes: usize, origin: JobOrigin) -> Result<PipedJob, JobError> // :2428
+```
+
+V needs a small typed request and launcher on this seam, not a second job path.
+`JobLauncher` itself takes shell text and does not fit. The caller sets sandbox,
+requirement, profile, limits, scope and a complete environment itself, and performs the
+permission check before the start, as `job.start` does. `isolated_worker_launch` is the
+closest precedent (caller: `harw-agent-runner/src/brokered_child.rs:485`), but it does not
+fit a system Python: it has an empty write scope, passes no limits, and accepts only a
+program that is an owner-private file (mode 0500) directly in its read-only workspace
+(`harw-job-runtime/src/coordinator/linux.rs:721-750`). V needs its own launcher with a
+cleared environment, no network, `Required` and a staging directory outside `/tmp`.
+
+**Job manager and Coordinator (V).**
+
+- The manager owns capacity, ids, logs, owner, origin and notifications. Its starts are
+  always ephemeral, so the Coordinator record holds no job spec and cannot be started
+  again. V chooses between the manager path with its own receipt, and a durable
+  Coordinator record without the manager's owner and notification handling.
+- The manager passes its own fixed deadline as the timeout (`manager.rs:790`, `:833`),
+  which replaces `limits.wall_timeout` (`harw-command/src/port.rs:288`). V needs its own
+  wall deadline.
+- `start_reviewed_existing` runs a last review under the store lock before the claim and
+  fits an approval that is bound to one exact job.
+- The attempt id reaches the caller only through `StartedCommand.cgroup`, that is, only
+  when a cgroup was created. A receipt cannot rely on it.
+- With `[retention.job_logs]` set, directories of finished jobs are deleted
+  (`manager.rs:1849`). X must keep results in a store of their own.
+- Session jobs are opened for the TUI entry only (`harw-runtime/src/assembly.rs:3317`).
+  V must state what happens in other entries. `JobManager::with_command_port`
+  (`manager.rs:1637`) is the seam for fixtures.
+
+**Sandbox reports (V).**
+
+```rust
+pub struct SandboxReport {
+    pub filesystem: EnforcementState,
+    pub network: EnforcementState,
+    pub no_new_privs: EnforcementState,
+    pub capabilities: EnforcementState,
+    pub resource_limits: EnforcementState,
+} // harw-job-core/src/enforcement.rs:50
+pub fn satisfies(&self, requirement: SandboxRequirement) -> bool // :132
+```
+
+`Required` needs all five `Enforced`. The report of the trampoline backends exists only
+after the job ended, in `JobResult.sandbox` (`runner.rs:226`); the start frame carries
+`None` there. It does not reach the command port or the manager's records, so V has to
+build that passage.
+
+| Backend | Can it meet `Required` without network? |
+|---|---|
+| Bubblewrap alone | No. Filesystem is `Partial`; refused at `harw-job-runtime/src/coordinator/linux.rs:1671`. |
+| Landlock trampoline | No. A restricted network is at best `Partial` (`harw-job-linux/src/sandbox.rs:400`). |
+| Bubblewrap plus trampoline | Yes, with trusted bwrap, user namespaces, Landlock ABI 5 or later, `harw-job-exec`, and a plan directory outside `/tmp` (`harw-job-runtime/src/host.rs:563`, `:702`). |
+| Darwin | No. Refused before the spawn (`harw-job-runtime/src/coordinator/darwin.rs:161`). |
+
+Memory, pids and CPU job limits need a delegated cgroup v2 (`linux.rs:2256`).
+Per-process limits (`harw-job-core/src/spec.rs:404`) do not. `requires_job_cgroup`
+requires the no-network profile and an explicit, empty write scope; a missing or
+non-empty scope is refused (`linux.rs:549-567`). Staged output files can use `Required`,
+no network and a non-empty write scope without that flag.
+
+**Interpreter and network access (Y).** The sandbox always binds `/usr`, `/bin`, `/lib`
+and `/lib64` read-only (`harw-job-executor-bwrap/src/executor.rs:98`). `WorkspaceSandbox`
+has no field for other read-only mounts, except the directories of a host `PATH` binding.
+An environment outside those trees needs a new, typed mount. `with_proxy_relay`
+(`executor.rs:187`) is called only in tests, so no limited network path exists yet.
+
+**Approval binding (U).**
+
+```rust
+DynamicTool { turn_id: TurnId, tool_name: String, arguments: serde_json::Value } // harw-protocol/src/approvals.rs:79
+pub struct ApprovalRecord { pub request: ItemId, pub session: SessionId, pub call_id: ToolCallId,
+    pub actor: ApprovalActor, pub issued_at: Timestamp, pub tenant: Option<TenantId> } // harw-session-store/src/approval.rs:95
+fn approval_question<'a>(&'a self, _call: &'a ToolCall) -> Option<ApprovalQuestionFuture<'a>> // harw-tools/src/executor.rs:395
+```
+
+`ApprovalRequest` denies unknown fields, so digest and effects travel inside
+`arguments` and `summary`; a new field or kind would be unreadable for existing clients.
+The stored record keeps the whole request as payload, so a digest in `arguments` is
+stored without a schema change. `approval_question` sees only the call, waits at most
+20 s and is limited to 64 KiB (`bridge.rs:1018-1030`). After a timeout or with a longer
+text the request is shown without the text; an `Err` from the executor is shown as the
+text, and the request stays approvable. A mandatory review therefore needs a separate
+check, and the executor has to refuse when the review could not be rendered. The resumed call runs
+at `harw-core/src/turn_loop/mod.rs:4035`; the executor has to verify the plan digest.
+
+#### Shared boundary contracts
+
+1. `harw-command`, `harw-job-*` and `harw-tool-job` learn nothing about Python. Python
+   crates depend on them, never the other way round.
+2. `harw-python-core` stays pure. It has no dependency on tools, jobs or knowledge.
+3. The worker is a separate executable. No other workspace package depends on it, not
+   even optionally, because the arch gate also follows optional edges.
+4. `harw-knowledge` stores typed plan data and gets no execution types. A child module
+   of `workbench.rs` can use the scope lock and extend retention; an adapter outside
+   can use only the public lock, `write_atomic` and `workbench_dir`. T decides.
+5. The host owns approval, and `harw-runtime` composes Workbench, jobs and provider from
+   the same objects (`assembly.rs:3321`, `:4362`).
+6. `harw-macros` gets no normal dependency on a Python crate: `harw-warden` depends on it.
+
+#### Architecture rules and gates
+
+Every workspace package must be classified in `xtask/arch-policy.toml`
+(`xtask/src/gate_arch.rs:938`). Layer rules are at `arch-policy.toml:44-53`.
+
+| Planned crate | Layer | Reason |
+|---|---|---|
+| harw-python-core | F | Only F dependencies |
+| harw-python-env | I, or A once it starts commands | `harw-command` is J |
+| harw-python-runtime | A recommended | J may not depend on `harw-tool-job` or `harw-knowledge` (both A) |
+| harw-python-worker | A | The only package that may carry PyO3 |
+| harw-tool-python | A | As every `harw-tool-*` crate |
+
+- No gate forbids PyO3 in host, SDK, mobile, compiler or Warden today. V needs
+  `[[forbidden_crates]]` rows (`arch-policy.toml:622`) before PyO3 enters the lock file.
+- A new `Command::new(` needs an entry in `xtask/spawn-policy.toml`; a new socket needs
+  one in `xtask/connection-inventory.toml`. The typed seam above needs neither.
+- `cargo deny` resolves all features (`deny.toml:14`). PyO3's licenses and transitive
+  packages are undetermined, because it is not in the lock file.
+
+#### Dependency trees
+
+`cargo tree --locked -e normal --prefix none -p <package>`, with and without
+`--no-default-features`, counting distinct packages:
+
+| Package | Default / no default features | Reaches harw-registry-defaults | Reaches harw-runtime |
+|---|---|---|---|
+| harw | 466 / 466 | yes | no |
+| harw-cli | 575 / 575 | yes | yes |
+| harw-local-host | 486 / 486 | yes | yes |
+| harwness-sdk | 509 / 487 | yes | yes |
+| harw-agent-compiler | 75 / 75 | no | no |
+| harw-mobile-core | 40 / 40 | no | no |
+| harw-warden | 76 / 76 | no | no |
+
+No tree contains PyO3 or a Python crate. Three consequences:
+
+- `harwness-sdk` depends on `harw-runtime` without an option (`harwness-sdk/Cargo.toml:62`).
+  A plain `harw-tool-python` edge there lands in the SDK, so T needs a feature.
+- `harw-agent-runner` reaches both crates. A provider feature also has to be mirrored in
+  its `Cargo.toml` and in `src/capabilities.rs:76`.
+- `mobile/rust` is its own workspace and can reach both crates through optional
+  dependencies (`mobile/rust/Cargo.toml:82`, `:102`). A check of `harw-mobile-core`
+  alone does not cover the phone library.
+
+#### Files that S to V have to change, and who holds them
+
+"Free" means: not on the list of held areas on 27 December 2026. Ask again before
+editing. New files of a package are left out unless they are held.
+
+| File | Package | Holder |
+|---|---|---|
+| `harw-macros/src/py_operation.rs` (new), one line in `harw-macros/src/lib.rs` | S | Codex, for S |
+| `harw-macros/tests/py_operation_contract.rs` (new) | S | Codex, for S |
+| `harw-python-core/src/{builder,operation,expr}.rs`, `tests/{operation,builder}_contract.rs` (new) | S | the holder of R, as a second package |
+| `harw-python-core/src/lib.rs` (modules and re-exports) | S | the holder of R, with the row above |
+| other `harw-macros` files: `tests/compile_fail/*`, `Cargo.toml` dev-dependencies | S | held, `harw-macros` |
+| root `Cargo.toml`, `Cargo.lock`, `xtask/arch-policy.toml` | R, T, V; S only `Cargo.lock`, if it adds a dev-dependency | shared; one small commit per package |
+| `harw-knowledge/src/workbench.rs`, `src/workbench/python.rs` (new) | T | held, `workbench*` |
+| `harw-registry-defaults/src/{profile,capability_catalog,authority,activity_map,provider_golden}.rs`, `Cargo.toml`, `tests/golden*` | T, U | partly held |
+| `harw-registry-defaults/src/lib.rs` (approval lists `:185`, `:553`, `:614`) | U | partly held |
+| `harw-ops/src/tool_index_op.rs` (`WITHOUT_SUMMARY`, `:1002`) | T | crate partly held (models, providers, rights) |
+| `harw-agent-runner/{Cargo.toml,src/capabilities.rs}` | T | free |
+| `harw-cli/src/lifecycle.rs` (exact root tool list, `:2044`) | T | free |
+| `harw-runtime/Cargo.toml`, `src/assembly.rs` | T, V | free |
+| `harw-runtime/src/{approval,auto_classifier,permission_rules,children}.rs` | U | free |
+| `harw-extension-api/src/allow_rules.rs` (rule matching, `:259`) | U | free |
+| `harw-session-driver/src/children.rs` (`wire_request`, `:348`) | U | free; ask the holder of `driver.rs` and `bridge.rs` |
+| `harw-protocol/src/approvals.rs`, `harw-session-host/src/{durable_approvals,tool_host}.rs`, `harw-tools/src/sandbox_guard.rs` | U, only if needed | free |
+| `harw-session-driver/src/bridge.rs` | U, only if needed | held |
+| `harw-core/src/session.rs`, `src/turn_loop/*` | U, only if needed | held |
+| `harw-runtime/src/job_wiring.rs` | V | free |
+| `harw-tool-job/src/{launcher,manager}.rs`, `harw-command/src/port.rs` | V | free |
+| `harw-cli/src/chat.rs` (installs the command port, `:221`) | V | free |
+| `harw-tui/src/approval_dialog.rs`, `src/app/{mod,hosted}.rs`, `src/jobs_panel.rs`, `src/app/jobs_glue.rs`, `src/locales/*` (new text); `src/{workbench_pane,history_cell}.rs` only if needed | V | held, `harw-tui` |
+
+#### Discrepancies the later packages have to resolve
+
+1. **S:** the design example `args: FilterExpr` does not pass schema inference. S needs an
+   explicit schema for compound types. `JsonSchema` (`harw-tools/src/schema.rs:24`) has no
+   recursion, length or range keywords, so the validator enforces those bounds. In
+   `harw-python-core` the trait `PlanArg` links each Rust argument type to its declared
+   type, so the macro does not have to infer it from the spelling.
+2. **T:** registering a tool already requires a catalog row, a permission mapping and, if
+   the root gets it, the exact root list in `lifecycle.rs`. Without an entry in
+   `tool_permission` (`authority.rs:721`) a tool drops out without a message. An activity
+   descriptor and a provider golden are not enforced, but T should add both. The plan lists
+   catalog and authority only under U. Either they move to T, or registration waits for U.
+   `tool_index.rs` needs no edit; the index is derived.
+3. **T:** `tool.discover` hides new tools only for entries with model tools at the root.
+   Deferral cannot be assumed for children.
+4. **T:** `WorkbenchScope` has no tenant or user. `share_does_not_grant_exec` has no share
+   function to exercise until sharing is designed.
+5. **T:** maintenance removes a session scope after 14 days without activity in the three
+   known files (`workbench.rs:990`, `:1118`). Plans need their own activity rule or root.
+6. **T:** the project memory guards are `pub(crate)` in `harw-registry-defaults`
+   (`memory_tools.rs:944-958`). A separate crate cannot call them without an API change.
+7. **U:** one static permission per tool cannot express plan effects. The executor checks
+   the rest. `require_permission` for `WriteWorkspace` also demands a whole-workspace
+   write scope (`harw-tools/src/sandbox_guard.rs:94`). `require_file_write` (`:124`) is the
+   target-aware check, but it refuses every file-scoped write until an isolated writer
+   backend exists. The sandboxed job therefore stages outputs and the host publishes them.
+8. **U:** rule matching is in `allow_rules.rs`, not in `permission_rules.rs`, and patterns
+   work only for shell, `job.start` and `fs.*`.
+9. **U:** actor, session and call are bound in the stored record, not in the wire request.
+   The driver's own record has no tenant (`bridge.rs:809`). Gateway tools use a second
+   approval path (`harw-session-host/src/tool_host.rs:1051`).
+10. **V:** `duplicate_submit_does_not_spawn_again` needs its own receipt or a durable
+    record; no layer below deduplicates.
+11. **V:** the "harw-cli/src concrete adapter" is `chat.rs:221`. `runtime_jobs.rs` serves the
+    prompt and plan-node worker.
+12. **V:** fixtures with a state directory below `/tmp` lose both trampoline backends.
+13. **U:** approvals of child agents are built in `harw-session-driver/src/children.rs:348`
+    without `approval_question`. The plan does not list that file; without it a plan
+    started by a child has no rendered review.
+14. **U, before R's schema version 1 is used:** the output policy (target must be absent, or
+    may replace a named version) is not part of `ResolvedBindings` or the plan digest. U
+    either binds it next to the digest or R gets a field; a later field changes the digest.
+
+#### Commands, toolchain and baseline
+
+rustc and cargo 1.98.1 from `rust-toolchain.toml`; this review ran on Linux x86_64. The CI
+job `check` runs on Linux x64 and arm64 (`.github/workflows/ci.yml:105-112`):
+`cargo fmt --all -- --check` (`:150`), `python3 -m unittest discover -s scripts/tests -v`
+(`:153`), `cargo clippy --workspace --tests -- -D warnings` (`:156`),
+`cargo run -q -p xtask -- gates` (`:162`), `cargo nextest run --workspace` (`:167`) and
+`cargo test --workspace --doc` (`:170`). Separate jobs are `dod` (`:172`), `cargo-deny`
+(`:247`), `actionlint` (`:268`), `macos` (`:287`) and `native-agent` (`:328`).
+
+| Command on the unchanged commit | Result |
+|---|---|
+| `cargo fetch --locked` | exit 0 |
+| `cargo run -q -p xtask -- gates` | exit 1. Green: edges, privileges, warden-dependency-budget, warden-no-c-build, arch, operator-decision. Red: spawn (5 findings), connections (2) |
+| `cargo fmt --all -- --check` | exit 1; 269 places in 120 files across 24 top-level directories, most of them in `harw-cli` |
+| `cargo metadata --locked --format-version 1` | exit 0; 186 members, 805 packages |
+| the 14 `cargo tree` runs above | exit 0 each |
+
+The red gates exist without any S8 change. spawn: `harw-cli/src/personal_uia_team.rs`,
+`personal_uia_team/contribution.rs`, `personal_uia_team/peer/worker.rs`,
+`update_cmd/services.rs` and `harw-dod/crates/harw-probe-fs/src/metadata/vm.rs`.
+connections: `harw-cli/src/connect.rs#fetch` is missing from the inventory, and
+`connect.rs#telegram_request` is a stale entry.
+
+Still open for Q: the rebase of #181 onto dev (first box; graph, trees and seams are
+reviewed at ff8466664), baseline test suites of the crates that T to V touch, and a recorded
+behavior for hosts without a Python interpreter. No code looks for one today, so there
+is nothing to snapshot before T.
 
 ## Task R — Pure IR, validation and typed values
 
