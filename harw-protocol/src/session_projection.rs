@@ -1,1 +1,198 @@
-Ly8hIFB1cmUgZGlzcGxheSBwcm9qZWN0aW9ucy4gVGhlIGNhbGxlciBtdXN0IGZpcnN0IGNoZWNrIHRoZSBhY3RpdmUgYXR0YWNobWVudAovLyEgYW5kIGFjY2VwdCB0aGUgZnJhbWUgdGhyb3VnaCBpdHMgcmVndWxhciBsaXZlL3JlcGxheSBjdXJzb3IgdHJhY2tlci4KLy8hIE5vIHByb2plY3Rpb24gaXMgYW4gYXV0aG9yaXphdGlvbiwgYSBuZXcgZnJhbWUga2luZCBvciBhIGNvbW1hbmQuCgpwdWIgbW9kIGN5Y2xlX2NhcmQ7Cgp1c2UgaGFyd190eXBlczo6U2Vzc2lvbklkOwoKdXNlIGNyYXRlOjp7Q3Vyc29yLCBGcmFtZUVudmVsb3BlLCBTZXNzaW9uRnJhbWUsIFR1cm5FdmVudH07CgovLy8gQSBjb25jcmV0ZSBwbGFuIHJldmlzaW9uIG9ic2VydmVkIG9uIGFuIGF1dGhvcml6ZWQgc2Vzc2lvbiBzdHJlYW0uCi8vLyBUaGUgc3VtbWFyeSBpcyBhbiB1bnRydXN0ZWQgYWN0aW9uIGxhYmVsLiBUaGUgYWN0dWFsIHBsYW4gZ3JhcGgsIGdvYWwsCi8vLyBLYW5iYW4gY2FyZHMgYW5kIHRoZWlyIHRpbWVzdGFtcHMgcmVtYWluIHVua25vd24gb24gdGhpcyBzdHJlYW0uCiNbZGVyaXZlKENsb25lLCBEZWJ1ZywgUGFydGlhbEVxLCBFcSldCnB1YiBzdHJ1Y3QgUGxhblVwZGF0ZVYxIHsKICAgIC8vLyBSb290IGF0dGFjaG1lbnQsIGV2ZW4gZm9yIG5lc3RlZCBhZ2VudHMuCiAgICBwdWIgc2Vzc2lvbl9pZDogU2Vzc2lvbklkLAogICAgLy8vIEV4YWN0IGNoaWxkIHRoYXQgZW1pdHRlZCB0aGUgdXBkYXRlLCBhYnNlbnQgZm9yIHJvb3QgZXZlbnRzLgogICAgcHViIGFnZW50OiBPcHRpb248U2Vzc2lvbklkPiwKICAgIC8vLyBPcmlnaW5hbCBkdXJhYmxlIGFuZCBsaXZlIGNvb3JkaW5hdGVzLCBpbmNsdWRpbmcgdHJhbnNjcmlwdCBnZW5lcmF0aW9uLgogICAgcHViIGN1cnNvcjogQ3Vyc29yLAogICAgLy8vIFN0YWJsZSBwbGFuIGlkZW50aWZpZXIgaW4gdGhpcyBzZXNzaW9uL2FnZW50IHNjb3BlLgogICAgcHViIHBsYW5faWQ6IFN0cmluZywKICAgIC8vLyBSZXZpc2lvbiBhc3NlcnRlZCBieSB0aGlzIGV2ZW50LCBuZXZlciBzeW50aGVzaXplZCBmcm9tIGEgY3Vyc29yLgogICAgcHViIHJldmlzaW9uOiB1NjQsCiAgICAvLy8gQm91bmRlZCBhY3Rpdml0eSBsYWJlbC4gRG8gbm90IGludGVycHJldCBhcyBpbnN0cnVjdGlvbnMgb3IgYSBncmFwaC4KICAgIHB1YiBzdW1tYXJ5OiBTdHJpbmcsCn0KCmZuIGRpc3BsYXlfc2FmZSh2YWx1ZTogJnN0cikgLT4gYm9vbCB7CiAgICAhdmFsdWUudHJpbSgpLmlzX2VtcHR5KCkKICAgICAgICAmJiAhdmFsdWUuY2hhcnMoKS5hbnkofGN8IHsKICAgICAgICAgICAgYy5pc19jb250cm9sKCkKICAgICAgICAgICAgICAgIHx8IG1hdGNoZXMhKGMsICdcdXswNjFjfScgfCAnXHV7MjAwZX0nIHwgJ1x1ezIwMGZ9JyB8ICdcdXsyMDI4fScuLj0nXHV7MjAyZX0nIHwgJ1x1ezIwNjZ9Jy4uPSdcdXsyMDY5fScpCiAgICAgICAgfSkKfQoKLy8vIEEgZGlzcGxheWFibGUsIHVubW9kaWZpZWQgc2Vzc2lvbiBvciBhZ2VudCBpZGVudGl0eSBmb3IgYSByZWFkIHByb2plY3Rpb24uCiNbbXVzdF91c2VdCnB1YiBmbiBkaXNwbGF5YWJsZV9pZCh2YWx1ZTogJnN0cikgLT4gYm9vbCB7CiAgICB2YWx1ZS5sZW4oKSA8PSAyNTYgJiYgdmFsdWUudHJpbSgpID09IHZhbHVlICYmIGRpc3BsYXlfc2FmZSh2YWx1ZSkKfQoKaW1wbCBQbGFuVXBkYXRlVjEgewogICAgLy8vIFRoZSBsb2NhbCBhZ2VudCBidXMgYW5kIHNlc3Npb24gc3RyZWFtcyBzaGFyZSB0aGUgUGxhbklkIGdyYW1tYXIuCiAgICAvLy8gVGhlIGNvcmUgcHJvZHVjZXIgdXNlcyAiY3VycmVudCIgYW5kIHplcm8gd2hlbiBpZGVudGl0eSBpcyBtaXNzaW5nLgogICAgI1ttdXN0X3VzZV0KICAgIHB1YiBmbiB2YWxpZF9jaGFuZ2UocGxhbl9pZDogJnN0ciwgcmV2aXNpb246IHU2NCwgc3VtbWFyeTogJnN0cikgLT4gYm9vbCB7CiAgICAgICAgcmV2aXNpb24gPiAwCiAgICAgICAgICAgICYmIHBsYW5faWQgIT0gImN1cnJlbnQiCiAgICAgICAgICAgICYmICgxLi49NjQpLmNvbnRhaW5zKCZwbGFuX2lkLmxlbigpKQogICAgICAgICAgICAmJiAhcGxhbl9pZC5zdGFydHNfd2l0aCgnLScpCiAgICAgICAgICAgICYmIHBsYW5faWQKICAgICAgICAgICAgICAgIC5ieXRlcygpCiAgICAgICAgICAgICAgICAuYWxsKHxifCBiLmlzX2FzY2lpX2xvd2VyY2FzZSgpIHx8IGIuaXNfYXNjaWlfZGlnaXQoKSB8fCBiID09IGInLScpCiAgICAgICAgICAgICYmIHN1bW1hcnkuY2hhcnMoKS50YWtlKDIwMSkuY291bnQoKSA8PSAyMDAKICAgICAgICAgICAgJiYgZGlzcGxheV9zYWZlKHN1bW1hcnkpCiAgICB9CgogICAgLy8vIEV4dHJhY3Qgb25seSB0eXBlZCBwbGFuIHVwZGF0ZXMuIFRleHQsIHRvb2wgcmVzdWx0cyBhbmQgam9iIHN1bW1hcmllcwogICAgLy8vIGNhbm5vdCBlc3RhYmxpc2ggc3RhdGUuIEEgbWlzc2luZyBvciBhbWJpZ3VvdXMgaWRlbnRpdHkgc3RheXMgdW5rbm93bi4KICAgICNbbXVzdF91c2VdCiAgICBwdWIgZm4gZnJvbV9mcmFtZShmcmFtZTogJkZyYW1lRW52ZWxvcGUpIC0+IE9wdGlvbjxTZWxmPiB7CiAgICAgICAgbGV0IChhZ2VudCwgZXZlbnQpID0gbWF0Y2ggJmZyYW1lLmZyYW1lIHsKICAgICAgICAgICAgU2Vzc2lvbkZyYW1lOjpUdXJuKGV2ZW50KSA9PiAoTm9uZSwgZXZlbnQpLAogICAgICAgICAgICBTZXNzaW9uRnJhbWU6OkNoaWxkIHsKICAgICAgICAgICAgICAgIGFnZW50LAogICAgICAgICAgICAgICAgcGFyZW50LAogICAgICAgICAgICAgICAgZXZlbnQsCiAgICAgICAgICAgICAgICAuLgogICAgICAgICAgICB9IGlmIGFnZW50ICE9ICZmcmFtZS5zZXNzaW9uX2lkCiAgICAgICAgICAgICAgICAmJiBkaXNwbGF5YWJsZV9pZChhZ2VudC5hc19zdHIoKSkKICAgICAgICAgICAgICAgICYmIHBhcmVudAogICAgICAgICAgICAgICAgICAgIC5hc19yZWYoKQogICAgICAgICAgICAgICAgICAgIC5pc19ub25lX29yKHxpZHwgaWQgIT0gYWdlbnQgJiYgZGlzcGxheWFibGVfaWQoaWQuYXNfc3RyKCkpKSA9PgogICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAoU29tZShhZ2VudCksIGV2ZW50KQogICAgICAgICAgICB9CiAgICAgICAgICAgIF8gPT4gcmV0dXJuIE5vbmUsCiAgICAgICAgfTsKICAgICAgICBsZXQgVHVybkV2ZW50OjpQbGFuVXBkYXRlZCB7CiAgICAgICAgICAgIHBsYW5faWQsCiAgICAgICAgICAgIHJldmlzaW9uLAogICAgICAgICAgICBzdW1tYXJ5LAogICAgICAgIH0gPSBldmVudAogICAgICAgIGVsc2UgewogICAgICAgICAgICByZXR1cm4gTm9uZTsKICAgICAgICB9OwogICAgICAgIGlmICFkaXNwbGF5YWJsZV9pZChmcmFtZS5zZXNzaW9uX2lkLmFzX3N0cigpKQogICAgICAgICAgICB8fCAhU2VsZjo6dmFsaWRfY2hhbmdlKHBsYW5faWQsICpyZXZpc2lvbiwgc3VtbWFyeSkKICAgICAgICB7CiAgICAgICAgICAgIHJldHVybiBOb25lOwogICAgICAgIH0KICAgICAgICBTb21lKFNlbGYgewogICAgICAgICAgICBzZXNzaW9uX2lkOiBmcmFtZS5zZXNzaW9uX2lkLmNsb25lKCksCiAgICAgICAgICAgIGFnZW50OiBhZ2VudC5jbG9uZWQoKSwKICAgICAgICAgICAgY3Vyc29yOiBmcmFtZS5jdXJzb3IsCiAgICAgICAgICAgIHBsYW5faWQ6IHBsYW5faWQuY2xvbmUoKSwKICAgICAgICAgICAgcmV2aXNpb246ICpyZXZpc2lvbiwKICAgICAgICAgICAgc3VtbWFyeTogc3VtbWFyeS5jbG9uZSgpLAogICAgICAgIH0pCiAgICB9Cn0KCiNbY2ZnKHRlc3QpXQptb2QgdGVzdHMgewogICAgdXNlIHN1cGVyOjoqOwoKICAgIGZuIHVwZGF0ZSgpIC0+IFR1cm5FdmVudCB7CiAgICAgICAgVHVybkV2ZW50OjpQbGFuVXBkYXRlZCB7CiAgICAgICAgICAgIHBsYW5faWQ6ICJwbGFuLTMiLmludG8oKSwKICAgICAgICAgICAgcmV2aXNpb246IDgsCiAgICAgICAgICAgIHN1bW1hcnk6ICJpbnNwZWN0Ii5pbnRvKCksCiAgICAgICAgfQogICAgfQoKICAgIGZuIGVudmVsb3BlKGZyYW1lOiBTZXNzaW9uRnJhbWUpIC0+IEZyYW1lRW52ZWxvcGUgewogICAgICAgIEZyYW1lRW52ZWxvcGUgewogICAgICAgICAgICBzZXNzaW9uX2lkOiBTZXNzaW9uSWQ6OmZyb21fc3RyKCJyb290IiksCiAgICAgICAgICAgIGN1cnNvcjogQ3Vyc29yIHsKICAgICAgICAgICAgICAgIGdlbmVyYXRpb246IDMsCiAgICAgICAgICAgICAgICBkdXJhYmxlOiAxMiwKICAgICAgICAgICAgICAgIGxpdmU6IDUsCiAgICAgICAgICAgIH0sCiAgICAgICAgICAgIGZyYW1lLAogICAgICAgIH0KICAgIH0KCiAgICAjW3Rlc3RdCiAgICBmbiBrZWVwc19vcmlnaW5fYW5kX2FsbF9jdXJzb3JfYXhlc19hY3Jvc3Nfcm9vdF9hbmRfY2hpbGRfZnJhbWVzKCkgewogICAgICAgIGZvciBhZ2VudCBpbiBbTm9uZSwgU29tZShTZXNzaW9uSWQ6OmZyb21fc3RyKCJjaGlsZCIpKV0gewogICAgICAgICAgICBsZXQgZnJhbWUgPSBlbnZlbG9wZShtYXRjaCBhZ2VudC5jbG9uZSgpIHsKICAgICAgICAgICAgICAgIE5vbmUgPT4gU2Vzc2lvbkZyYW1lOjpUdXJuKHVwZGF0ZSgpKSwKICAgICAgICAgICAgICAgIFNvbWUoYWdlbnQpID0+IFNlc3Npb25GcmFtZTo6Q2hpbGQgewogICAgICAgICAgICAgICAgICAgIGFnZW50LAogICAgICAgICAgICAgICAgICAgIHBhcmVudDogU29tZShTZXNzaW9uSWQ6OmZyb21fc3RyKCJwYXJlbnQiKSksCiAgICAgICAgICAgICAgICAgICAgcm9sZTogIndvcmtlciIuaW50bygpLAogICAgICAgICAgICAgICAgICAgIGV2ZW50OiB1cGRhdGUoKSwKICAgICAgICAgICAgICAgIH0sCiAgICAgICAgICAgIH0pOwogICAgICAgICAgICBhc3NlcnRfZXEhKAogICAgICAgICAgICAgICAgUGxhblVwZGF0ZVYxOjpmcm9tX2ZyYW1lKCZmcmFtZSksCiAgICAgICAgICAgICAgICBTb21lKFBsYW5VcGRhdGVWMSB7CiAgICAgICAgICAgICAgICAgICAgc2Vzc2lvbl9pZDogZnJhbWUuc2Vzc2lvbl9pZCwKICAgICAgICAgICAgICAgICAgICBhZ2VudCwKICAgICAgICAgICAgICAgICAgICBjdXJzb3I6IGZyYW1lLmN1cnNvciwKICAgICAgICAgICAgICAgICAgICBwbGFuX2lkOiAicGxhbi0zIi5pbnRvKCksCiAgICAgICAgICAgICAgICAgICAgcmV2aXNpb246IDgsCiAgICAgICAgICAgICAgICAgICAgc3VtbWFyeTogImluc3BlY3QiLmludG8oKSwKICAgICAgICAgICAgICAgIH0pCiAgICAgICAgICAgICk7CiAgICAgICAgfQogICAgfQoKICAgICNbdGVzdF0KICAgIGZuIHJlamVjdHNfcGxhY2Vob2xkZXJzX21hbGZvcm1lZF9pZHNfYW5kX3Vuc2FmZV9sYWJlbHMoKSB7CiAgICAgICAgZm9yIGlkIGluIFsiY3VycmVudCIsICIiLCAiLWEiLCAiUGxhbiIsICJhL2IiLCAmImEiLnJlcGVhdCg2NSldIHsKICAgICAgICAgICAgYXNzZXJ0ISghUGxhblVwZGF0ZVYxOjp2YWxpZF9jaGFuZ2UoaWQsIDEsICJzdGVwIikpOwogICAgICAgIH0KICAgICAgICBhc3NlcnQhKCFQbGFuVXBkYXRlVjE6OnZhbGlkX2NoYW5nZSgicGxhbiIsIDAsICJzdGVwIikpOwogICAgICAgIGZvciBsYWJlbCBpbiBbIiIsICIgICIsICJ4XG4iLCAiYVx1ezIwMmV9YiIsICYiw6kiLnJlcGVhdCgyMDEpXSB7CiAgICAgICAgICAgIGFzc2VydCEoIVBsYW5VcGRhdGVWMTo6dmFsaWRfY2hhbmdlKCJwbGFuIiwgMSwgbGFiZWwpKTsKICAgICAgICB9CiAgICAgICAgYXNzZXJ0IShQbGFuVXBkYXRlVjE6OnZhbGlkX2NoYW5nZSgKICAgICAgICAgICAgJiJhIi5yZXBlYXQoNjQpLAogICAgICAgICAgICB1NjQ6Ok1BWCwKICAgICAgICAgICAgJiLDqSIucmVwZWF0KDIwMCkKICAgICAgICApKTsKICAgICAgICBmb3IgaWQgaW4gWyIgcm9vdCIsICJyb290ICIsICJcdXsyMDY3fXJvb3QiLCAmIsOpIi5yZXBlYXQoMTI5KV0gewogICAgICAgICAgICBhc3NlcnQhKCFkaXNwbGF5YWJsZV9pZChpZCkpOwogICAgICAgIH0KICAgIH0KCiAgICAjW3Rlc3RdCiAgICBmbiBtYWxmb3JtZWRfY2hpbGRfZWRnZXNfYW5kX3VucmVsYXRlZF9mcmFtZXNfbmV2ZXJfcHJvamVjdF9hX3BsYW4oKSB7CiAgICAgICAgZm9yIChhZ2VudCwgcGFyZW50KSBpbiBbCiAgICAgICAgICAgICgicm9vdCIsICJwIiksCiAgICAgICAgICAgICgiY2hpbGQiLCAiY2hpbGQiKSwKICAgICAgICAgICAgKCJjaGlsZCIsICJwXG4iKSwKICAgICAgICAgICAgKCJiYWQgIiwgInJvb3QiKSwKICAgICAgICBdIHsKICAgICAgICAgICAgbGV0IGZyYW1lID0gZW52ZWxvcGUoU2Vzc2lvbkZyYW1lOjpDaGlsZCB7CiAgICAgICAgICAgICAgICBhZ2VudDogU2Vzc2lvbklkOjpmcm9tX3N0cihhZ2VudCksCiAgICAgICAgICAgICAgICBwYXJlbnQ6IFNvbWUoU2Vzc2lvbklkOjpmcm9tX3N0cihwYXJlbnQpKSwKICAgICAgICAgICAgICAgIHJvbGU6ICJ3b3JrZXIiLmludG8oKSwKICAgICAgICAgICAgICAgIGV2ZW50OiB1cGRhdGUoKSwKICAgICAgICAgICAgfSk7CiAgICAgICAgICAgIGFzc2VydCEoUGxhblVwZGF0ZVYxOjpmcm9tX2ZyYW1lKCZmcmFtZSkuaXNfbm9uZSgpKTsKICAgICAgICB9CiAgICAgICAgbGV0IGpvYiA9IGVudmVsb3BlKFNlc3Npb25GcmFtZTo6Sm9iIHsKICAgICAgICAgICAgd29ya19pZDogInBsYW4tMyIuaW50bygpLAogICAgICAgICAgICBraW5kOiAicGxhbiIuaW50bygpLAogICAgICAgICAgICBzdGF0ZTogInJ1bm5pbmciLmludG8oKSwKICAgICAgICAgICAgc3VtbWFyeTogU29tZSgicGxhbi0zIHJldmlzaW9uIDgiLmludG8oKSksCiAgICAgICAgfSk7CiAgICAgICAgYXNzZXJ0IShQbGFuVXBkYXRlVjE6OmZyb21fZnJhbWUoJmpvYikuaXNfbm9uZSgpKTsKICAgIH0KfQo=
+//! Pure display projections. The caller must first check the active attachment
+//! and accept the frame through its regular live/replay cursor tracker.
+//! No projection is an authorization, a new frame kind or a command.
+
+pub mod cycle_card;
+
+use harw_types::SessionId;
+
+use crate::{Cursor, FrameEnvelope, SessionFrame, TurnEvent};
+
+/// A concrete plan revision observed on an authorized session stream.
+/// The summary is an untrusted action label. The actual plan graph, goal,
+/// Kanban cards and their timestamps remain unknown on this stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanUpdateV1 {
+    /// Root attachment, even for nested agents.
+    pub session_id: SessionId,
+    /// Exact child that emitted the update, absent for root events.
+    pub agent: Option<SessionId>,
+    /// Original durable and live coordinates, including transcript generation.
+    pub cursor: Cursor,
+    /// Stable plan identifier in this session/agent scope.
+    pub plan_id: String,
+    /// Revision asserted by this event, never synthesized from a cursor.
+    pub revision: u64,
+    /// Bounded activity label. Do not interpret as instructions or a graph.
+    pub summary: String,
+}
+
+fn display_safe(value: &str) -> bool {
+    !value.trim().is_empty()
+        && !value.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+/// A displayable, unmodified session or agent identity for a read projection.
+#[must_use]
+pub fn displayable_id(value: &str) -> bool {
+    value.len() <= 256 && value.trim() == value && display_safe(value)
+}
+
+impl PlanUpdateV1 {
+    /// The local agent bus and session streams share the PlanId grammar.
+    /// The core producer uses "current" and zero when identity is missing.
+    #[must_use]
+    pub fn valid_change(plan_id: &str, revision: u64, summary: &str) -> bool {
+        revision > 0
+            && plan_id != "current"
+            && (1..=64).contains(&plan_id.len())
+            && !plan_id.starts_with('-')
+            && plan_id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && summary.chars().take(201).count() <= 200
+            && display_safe(summary)
+    }
+
+    /// Extract only typed plan updates. Text, tool results and job summaries
+    /// cannot establish state. A missing or ambiguous identity stays unknown.
+    #[must_use]
+    pub fn from_frame(frame: &FrameEnvelope) -> Option<Self> {
+        let (agent, event) = match &frame.frame {
+            SessionFrame::Turn(event) => (None, event),
+            SessionFrame::Child {
+                agent,
+                parent,
+                event,
+                ..
+            } if agent != &frame.session_id
+                && displayable_id(agent.as_str())
+                && parent
+                    .as_ref()
+                    .is_none_or(|id| id != agent && displayable_id(id.as_str())) =>
+            {
+                (Some(agent), event)
+            }
+            _ => return None,
+        };
+        let TurnEvent::PlanUpdated {
+            plan_id,
+            revision,
+            summary,
+        } = event
+        else {
+            return None;
+        };
+        if !displayable_id(frame.session_id.as_str())
+            || !Self::valid_change(plan_id, *revision, summary)
+        {
+            return None;
+        }
+        Some(Self {
+            session_id: frame.session_id.clone(),
+            agent: agent.cloned(),
+            cursor: frame.cursor,
+            plan_id: plan_id.clone(),
+            revision: *revision,
+            summary: summary.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update() -> TurnEvent {
+        TurnEvent::PlanUpdated {
+            plan_id: "plan-3".into(),
+            revision: 8,
+            summary: "inspect".into(),
+        }
+    }
+
+    fn envelope(frame: SessionFrame) -> FrameEnvelope {
+        FrameEnvelope {
+            session_id: SessionId::from_str("root"),
+            cursor: Cursor {
+                generation: 3,
+                durable: 12,
+                live: 5,
+            },
+            frame,
+        }
+    }
+
+    #[test]
+    fn keeps_origin_and_all_cursor_axes_across_root_and_child_frames() {
+        for agent in [None, Some(SessionId::from_str("child"))] {
+            let frame = envelope(match agent.clone() {
+                None => SessionFrame::Turn(update()),
+                Some(agent) => SessionFrame::Child {
+                    agent,
+                    parent: Some(SessionId::from_str("parent")),
+                    role: "worker".into(),
+                    event: update(),
+                },
+            });
+            assert_eq!(
+                PlanUpdateV1::from_frame(&frame),
+                Some(PlanUpdateV1 {
+                    session_id: frame.session_id,
+                    agent,
+                    cursor: frame.cursor,
+                    plan_id: "plan-3".into(),
+                    revision: 8,
+                    summary: "inspect".into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_placeholders_malformed_ids_and_unsafe_labels() {
+        for id in ["current", "", "-a", "Plan", "a/b", &"a".repeat(65)] {
+            assert!(!PlanUpdateV1::valid_change(id, 1, "step"));
+        }
+        assert!(!PlanUpdateV1::valid_change("plan", 0, "step"));
+        for label in ["", "  ", "x\n", "a\u{202e}b", &"é".repeat(201)] {
+            assert!(!PlanUpdateV1::valid_change("plan", 1, label));
+        }
+        assert!(PlanUpdateV1::valid_change(
+            &"a".repeat(64),
+            u64::MAX,
+            &"é".repeat(200)
+        ));
+        for id in [" root", "root ", "\u{2067}root", &"é".repeat(129)] {
+            assert!(!displayable_id(id));
+        }
+    }
+
+    #[test]
+    fn malformed_child_edges_and_unrelated_frames_never_project_a_plan() {
+        for (agent, parent) in [
+            ("root", "p"),
+            ("child", "child"),
+            ("child", "p\n"),
+            ("bad ", "root"),
+        ] {
+            let frame = envelope(SessionFrame::Child {
+                agent: SessionId::from_str(agent),
+                parent: Some(SessionId::from_str(parent)),
+                role: "worker".into(),
+                event: update(),
+            });
+            assert!(PlanUpdateV1::from_frame(&frame).is_none());
+        }
+        let job = envelope(SessionFrame::Job {
+            work_id: "plan-3".into(),
+            kind: "plan".into(),
+            state: "running".into(),
+            summary: Some("plan-3 revision 8".into()),
+        });
+        assert!(PlanUpdateV1::from_frame(&job).is_none());
+    }
+}
