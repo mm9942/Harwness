@@ -742,7 +742,7 @@ pub(crate) fn handle_switch_core(
             // here, before the provider client is rebuilt, the controller is
             // mutated or anything is persisted. A deprecated one only warns.
             lifecycle_warning =
-                crate::live_model::enforce_lifecycle(&canonical_target, &configured.id)?;
+                crate::live_model::enforce_lifecycle(&config, &canonical_target, &configured.id)?;
             Some(configured.id.clone())
         }
         None => {
@@ -904,7 +904,7 @@ pub(crate) fn handle_uia_switch_core(
             // Wie beim generischen Wechsel: ein abgeschaltetes Modell wird vor
             // jeder Mutation abgelehnt, ein abgekündigtes nur mit Warnung.
             lifecycle_warning =
-                crate::live_model::enforce_lifecycle(&canonical_target, &configured.id)?;
+                crate::live_model::enforce_lifecycle(&config, &canonical_target, &configured.id)?;
             Some(configured.id.clone())
         }
         None => match current.model() {

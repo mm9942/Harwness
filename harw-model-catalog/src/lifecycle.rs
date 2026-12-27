@@ -586,7 +586,8 @@ pub fn lookup<'a>(
 }
 
 /// Formuliert die Warnung für ein abgekündigtes Angebot samt Ersatzmodellen.
-fn deprecation_warning(provider: &str, model: &str, replacements: &[ModelId]) -> String {
+#[must_use]
+pub fn deprecation_warning(provider: &str, model: &str, replacements: &[ModelId]) -> String {
     if replacements.is_empty() {
         return format!("Modell {provider}/{model} ist abgekündigt; ohne Ersatzhinweis");
     }

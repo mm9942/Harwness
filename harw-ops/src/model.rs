@@ -843,7 +843,8 @@ fn handle_uia_worker_model_switch(
     // ein abgekündigtes nur mit Warnung gespeichert. Geprüft wird gegen den
     // kanonischen Provider, dem das Modell im Katalog gehört.
     let provider = crate::models::canonical_provider_name(&config, &configured.provider);
-    let lifecycle_warning = crate::live_model::enforce_lifecycle(&provider, &configured_id)?;
+    let lifecycle_warning =
+        crate::live_model::enforce_lifecycle(&config, &provider, &configured_id)?;
     let mut text = format!("UIA worker model set to {configured_id}");
     if let Some(warning) = &lifecycle_warning {
         text.push_str("\nWarnung: ");

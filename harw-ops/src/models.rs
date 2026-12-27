@@ -631,7 +631,7 @@ fn handle_set(
     // Persistenz: ein abgeschaltetes Modell wird abgelehnt und lässt Profil-
     // Config und laufende Montage unverändert, ein abgekündigtes wird mit
     // Warnung gespeichert.
-    let lifecycle_warning = crate::live_model::enforce_lifecycle(&provider, &model)?;
+    let lifecycle_warning = crate::live_model::enforce_lifecycle(config, &provider, &model)?;
     let persistence = crate::config_util::selection_persistence(ctx);
     // Live-Übernahme: nur eine Stelle, deren Provider jetzt erreichbar ist,
     // wird überhaupt gespeichert (sonst bliebe eine unbrauchbare Wahl stehen).
@@ -1066,13 +1066,15 @@ fn auth_view(provider: &harw_config::ProviderToml) -> (AuthKind, Option<String>)
 }
 
 fn lifecycle_label(
+    config: &ResolvedConfig,
     entries: &[harw_model_catalog::lifecycle::LifecycleEntry],
     provider: &str,
     model: &str,
     now: harw_model_catalog::lifecycle::OffsetDateTime,
 ) -> &'static str {
     use harw_model_catalog::lifecycle::{LifecycleStatus, lookup};
-    match lookup(entries, provider, model).map(|entry| entry.lifecycle.status(now)) {
+    let vendor = crate::live_model::lifecycle_vendor(config, provider);
+    match lookup(entries, vendor, model).map(|entry| entry.lifecycle.status(now)) {
         Some(LifecycleStatus::Active) => "active",
         Some(LifecycleStatus::Deprecated) => "deprecated",
         Some(LifecycleStatus::RetirementWindow) => "retirement_window",
@@ -1150,7 +1152,7 @@ pub fn catalog_view(
         .iter()
         .map(|(key, entry)| {
             let provider = canonical_provider_name(config, &entry.provider);
-            let lifecycle = lifecycle_label(&entries, &provider, &entry.id, now);
+            let lifecycle = lifecycle_label(config, &entries, &provider, &entry.id, now);
             ModelView {
                 key: key.clone(),
                 id: entry.id.clone(),
@@ -1308,6 +1310,7 @@ fn profile_uia_destination(
     ))?;
     // Auch ein Wechsel ins Abschaltfenster kann denselben Warntext behalten.
     let status = lifecycle_label(
+        config,
         &harw_model_catalog::lifecycle::bundled_lifecycles(),
         provider,
         model,
@@ -1347,7 +1350,7 @@ fn profile_uia_plan(
 ) -> Result<ProfileUiaChange, OpError> {
     let config = profile_uia_config(home, document)?;
     let destination = profile_uia_destination(&config, provider, model)?;
-    let warning = crate::live_model::enforce_lifecycle(provider, model)?;
+    let warning = crate::live_model::enforce_lifecycle(&config, provider, model)?;
     let settings = &config.harness;
     let previous = match (
         settings.uia_provider.as_deref(),
@@ -1511,7 +1514,7 @@ fn check_set_target(
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
-    crate::live_model::enforce_lifecycle(&provider, &model)?;
+    crate::live_model::enforce_lifecycle(config, &provider, &model)?;
     Ok((provider, model))
 }
 
