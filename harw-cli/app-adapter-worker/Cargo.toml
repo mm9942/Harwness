@@ -12,4 +12,4 @@ harw-app-adapter = { path = "../../harw-app-adapter" }
 harw-app-adapter-host = { path = "../../harw-app-adapter/host" }
 harw-translation-memory = { path = "../../harw-translation-memory" }
 harw-secrets = { path = "../../harw-secrets" }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
