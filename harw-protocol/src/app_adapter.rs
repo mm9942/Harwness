@@ -11,13 +11,19 @@ pub enum Request {
     Submit { job: WorkId },
     Status { job: WorkId },
     Result { job: WorkId },
+    Pause { job: WorkId, revision: u64 },
+    Resume { job: WorkId, revision: u64 },
+    Cancel { job: WorkId, revision: u64 },
+    Resolve { job: WorkId, epoch: u64, digest: [u8; 32] },
 }
 
 impl Request {
     #[must_use]
     pub fn job(&self) -> &WorkId {
         match self {
-            Self::Submit { job } | Self::Status { job } | Self::Result { job } => job,
+            Self::Submit { job } | Self::Status { job } | Self::Result { job }
+            | Self::Pause { job, .. } | Self::Resume { job, .. }
+            | Self::Cancel { job, .. } | Self::Resolve { job, .. } => job,
         }
     }
 }
@@ -39,6 +45,7 @@ pub enum Status {
 pub enum Reply {
     Status { state: Status, revision: u64 },
     Result { receipt: SealedReceipt },
+    Encrypted { receipt: SealedReceipt, envelope: Vec<u8> },
 }
 
 /// Commitment to an encrypted receipt. Never a bearer capability.

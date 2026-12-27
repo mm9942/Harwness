@@ -13,3 +13,11 @@ harw-app-adapter-host = { path = "../../harw-app-adapter/host" }
 harw-translation-memory = { path = "../../harw-translation-memory" }
 harw-secrets = { path = "../../harw-secrets" }
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
+harw-job-core = { path = "../../harw-job-core" }
+harw-job-store = { path = "../../harw-job-store" }
+harw-protocol = { path = "../../harw-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1"
+zeroize = "1"
+jiff = "0.2"

@@ -3,6 +3,8 @@
 //! per-incarnation key. This library never starts a worker or opens a database.
 #![forbid(unsafe_code)]
 
+pub mod delivery;
+
 use harw_app_adapter::private_job::{Digest, Frontier, JobRef, Purpose, Role};
 use harw_app_adapter_host::Admission;
 use harw_secrets::DekWrapper;
@@ -31,17 +33,25 @@ pub struct Vault<'a> {
 
 impl Stage<'_> {
     fn check(&self, now: u64) -> Result<()> {
+        if !self.grant.opted_in || !self.grant.plan.retention.curated
+            || self.grant.subject == 0 || self.grant.sense == 0
+        {
+            return Err(Error::Denied);
+        }
+        self.check_translation(now)
+    }
+
+    fn check_translation(&self, now: u64) -> Result<()> {
         let principal = &self.admission.principal;
         let request = &self.admission.request;
         let grant = &self.grant;
-        if !grant.opted_in || !grant.plan.retention.curated
-            || grant.plan.purpose != Purpose::TranslationOnly
+        if grant.plan.purpose != Purpose::TranslationOnly
             || grant.job != self.job || grant.target != request.piece_ref
             || grant.scope != self.scope || grant.scope.owner != principal.owner
             || grant.scope.device != principal.device || grant.scope.profile != principal.profile
             || principal.package.trim().is_empty() || principal.signing_lineage == [0; 32]
             || [principal.tenant, principal.workspace, principal.installation,
-                principal.channel_epoch, self.admission.grant_epoch, grant.subject, grant.sense]
+                principal.channel_epoch, self.admission.grant_epoch, principal.device, principal.profile]
                 .contains(&0)
             || self.admission.projection == [0; 32] || self.admission.ceiling.tokens == 0
             || request.role != Role::Translate || grant.expires_at <= now

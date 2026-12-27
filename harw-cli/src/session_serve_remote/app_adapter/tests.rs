@@ -25,6 +25,7 @@ fn approved() -> ApprovedJob {
         binding: [2; 32],
         expires: Timestamp::MAX,
         tokens: 512,
+        recipient: [4; 32],
     }
 }
 
@@ -81,5 +82,27 @@ fn client_cannot_supply_private_execution_fields() -> TestResult {
         "action": "submit", "job": WorkId::new(), "claim_epoch": 1, "tokens": 999,
     });
     assert!(serde_json::from_value::<Request>(request).is_err());
+    Ok(())
+}
+
+#[test]
+fn controls_require_the_observed_revision_and_never_resurrect() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = FsJobRecordStore::create_ambient(tmp.path())?;
+    let job = approved();
+    let id = || job.id.clone();
+    job.submit(&store)?;
+    let revision = store.load(&id())?.revision;
+    let paused = job.handle(&store, &Request::Pause { job: id(), revision })?;
+    assert!(matches!(paused, Reply::Status { state: Status::Pending, .. }));
+    let stale = Request::Resume { job: id(), revision };
+    assert!(job.handle(&store, &stale).is_err());
+    let revision = store.load(&id())?.revision;
+    let resumed = job.handle(&store, &Request::Resume { job: id(), revision })?;
+    assert!(matches!(resumed, Reply::Status { state: Status::Ready, .. }));
+    let revision = store.load(&id())?.revision;
+    let cancelled = job.handle(&store, &Request::Cancel { job: id(), revision })?;
+    assert!(matches!(cancelled, Reply::Status { state: Status::Cancelled, .. }));
+    assert!(job.handle(&store, &stale).is_err());
     Ok(())
 }

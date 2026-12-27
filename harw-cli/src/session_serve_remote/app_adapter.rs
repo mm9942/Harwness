@@ -25,6 +25,7 @@ pub(super) struct ApprovedJob {
     pub(super) binding: [u8; 32],
     pub(super) expires: Timestamp,
     pub(super) tokens: u64,
+    pub(super) recipient: [u8; 32],
 }
 
 /// The trusted mount must verify the paired app and the requested right
@@ -55,6 +56,7 @@ impl ApprovedJob {
     fn check(&self, now: Timestamp) -> Result<(), HostError> {
         if now >= self.expires
             || self.binding == [0; 32]
+            || self.recipient == [0; 32]
             || self.scope.tenant() != &self.member.tenant
             || !(1..=4000).contains(&self.tokens)
         {
@@ -138,12 +140,67 @@ impl ApprovedJob {
         Ok(())
     }
 
+    /// Compare the exact revision again under the same lock as the worker.
+    /// Never pause a live call or represent an uncertain charge as unsent.
+    fn control(
+        &self,
+        store: &FsJobRecordStore,
+        request: &Request,
+        revision: u64,
+    ) -> Result<(), HostError> {
+        let before = self.load(store)?;
+        if before.revision != revision || revision == u64::MAX {
+            return Err(HostError::Revoked);
+        }
+        struct Refused;
+        impl From<StoreError> for Refused {
+            fn from(_: StoreError) -> Self { Self }
+        }
+        store.records().update_locked_checked(
+            self.id.as_str(),
+            |row| {
+                let now = Timestamp::now();
+                if row != &before || row.completion.is_some() || row.cancellation.is_some() {
+                    return Err(Refused);
+                }
+                match request {
+                    Request::Cancel { .. } => {
+                        harw_job_store::mechanics::cancel(row, harw_job_runtime::JobCancellation {
+                            cancelled_at: now,
+                            cancelled_by: self.scope.submitter().clone(),
+                            reason: "owner cancelled translation".into(),
+                        })?;
+                        return Ok(());
+                    }
+                    Request::Pause { .. } if row.job.state == JobState::Ready
+                        && row.lease.is_none() => {
+                        row.job.state = JobState::Pending;
+                        row.job.updated_at = now;
+                    }
+                    Request::Resume { .. } if row.job.state == JobState::Pending
+                        && row.lease.is_none() => {
+                        row.job.mark_ready(now).map_err(|_| Refused)?;
+                    }
+                    _ => return Err(Refused),
+                }
+                row.revision += 1;
+                Ok(())
+            },
+            || self.check(Timestamp::now()).map_err(|_| Refused),
+        ).map_err(|_| HostError::Revoked)
+    }
+
     fn handle(&self, store: &FsJobRecordStore, request: &Request) -> Result<Reply, HostError> {
         if request.job() != &self.id {
             return Err(HostError::Revoked);
         }
         if matches!(request, Request::Submit { .. }) {
             self.submit(store)?;
+        }
+        if let Request::Pause { revision, .. } | Request::Resume { revision, .. }
+            | Request::Cancel { revision, .. } = request
+        {
+            self.control(store, request, *revision)?;
         }
         let row = self.load(store)?;
         if row.job.state == JobState::Running {
@@ -161,7 +218,7 @@ impl ApprovedJob {
         {
             return Err(HostError::Revoked);
         }
-        if !matches!(request, Request::Result { .. }) {
+        if !matches!(request, Request::Result { .. } | Request::Resolve { .. }) {
             let state = match row.job.state {
                 JobState::Pending => Status::Pending,
                 JobState::Ready => Status::Ready,
@@ -179,11 +236,42 @@ impl ApprovedJob {
         let Some(JobOutcome::Succeeded { result }) = row.completion.map(|c| c.outcome) else {
             return Err(HostError::Revoked);
         };
-        let receipt: SealedReceipt = serde_json::from_value(result).map_err(|_| unavailable())?;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Published {
+            receipt: SealedReceipt,
+            envelope: Vec<u8>,
+        }
+        let Published { receipt, envelope } =
+            serde_json::from_value(result).map_err(|_| unavailable())?;
+        if envelope.is_empty() || envelope.len() > 65_536
+            || blake3::hash(&envelope).as_bytes() != &receipt.digest
+        {
+            return Err(HostError::Revoked);
+        }
+        let sealed: harw_secrets::SecretRecord =
+            serde_json::from_slice(&envelope).map_err(|_| HostError::Revoked)?;
+        let key = sealed.key_id.as_deref().ok_or(HostError::Revoked)?;
+        let profile = sealed.crypto_profile_id.as_deref().ok_or(HostError::Revoked)?;
+        let recipient = serde_json::to_vec(&(profile, key, sealed.key_generation))
+            .map_err(|_| unavailable())?;
+        if sealed.envelope_format != harw_secrets::SecretEnvelopeFormat::KmsWrappedV3
+            || sealed.ciphertext.is_empty() || sealed.wrapped_dek.is_empty()
+            || sealed.key_generation.is_none()
+            || blake3::derive_key("harwness.app-adapter.recipient.v1", &recipient) != self.recipient
+        {
+            return Err(HostError::Revoked);
+        }
         if receipt.job != self.id || receipt.binding != self.binding || receipt.epoch == 0
             || receipt.epoch != row.lease_epoch || receipt.digest == [0; 32]
         {
             return Err(HostError::Revoked);
+        }
+        if let Request::Resolve { epoch, digest, .. } = request {
+            if *epoch != receipt.epoch || *digest != receipt.digest {
+                return Err(HostError::Revoked);
+            }
+            return Ok(Reply::Encrypted { receipt, envelope });
         }
         Ok(Reply::Result { receipt })
     }

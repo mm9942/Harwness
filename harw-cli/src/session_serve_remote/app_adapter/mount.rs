@@ -30,12 +30,21 @@ struct Permit {
     host_epoch: u64,
     workspace: WorkspaceId,
     approval: [u8; 32],
+    recipient: [u8; 32],
     issued: Timestamp,
     expires: Timestamp,
     tokens: u64,
     submit: bool,
     status: bool,
     result: bool,
+    #[serde(default)]
+    pause: bool,
+    #[serde(default)]
+    resume: bool,
+    #[serde(default)]
+    cancel: bool,
+    #[serde(default)]
+    resolve: bool,
 }
 
 struct Index {
@@ -122,6 +131,10 @@ impl Index {
             Request::Submit { .. } => p.submit,
             Request::Status { .. } => p.status,
             Request::Result { .. } => p.result,
+            Request::Resolve { .. } => p.result && p.resolve,
+            Request::Pause { .. } => p.pause,
+            Request::Resume { .. } => p.resume,
+            Request::Cancel { .. } => p.cancel,
         };
         let now = Timestamp::now();
         if !allowed || request.job() != &p.job || p.profile != self.profile
@@ -143,6 +156,7 @@ impl Index {
             binding: blake3::derive_key("harwness.app-adapter.approval.v1", bytes),
             expires: p.expires,
             tokens: p.tokens,
+            recipient: p.recipient,
         };
         job.check(now)?;
         Ok((p, job))
