@@ -191,11 +191,9 @@ class RemoteTerminalTabLayoutTest {
         assertTrue(TerminalMenuAction.End !in actions)
     }
 
-    @Test
-    @Config(qualifiers = "de-w320dp-h720dp-mdpi")
-    fun narrowSingleTabKeepsBothNeighboringButtonsAndItsMenuReachable() {
-        val effects = mutableListOf<String>()
-        val name = "1 · root · gateway-mobile"
+    private fun renderNarrowTabs(
+        labels: List<String>, effects: MutableList<String>, active: () -> Int = { 0 }, select: (Int) -> Unit = {},
+    ) {
         ui.setContent {
             HarwTheme(dark = true) {
                 Row(
@@ -206,17 +204,30 @@ class RemoteTerminalTabLayoutTest {
                     TerminalTabStrip(
                         Modifier.weight(1f), false, false, null, { effects += "sources" }, { effects += "new" },
                     ) { width ->
-                        TerminalTabChip(
-                            label = name, selected = true, ending = false, tabWidth = width,
-                            menuLabel = stringResource(R.string.terminal_tab_menu),
-                            selectedLabel = stringResource(R.string.shell_selected),
-                            onClick = {}, onEnd = { effects += "end" }, onMenu = { effects += "menu" },
-                        )
+                        labels.forEachIndexed { index, name ->
+                            TerminalTabChip(
+                                label = name, selected = active() == index, ending = false, tabWidth = width,
+                                menuLabel = stringResource(R.string.terminal_tab_menu),
+                                selectedLabel = stringResource(
+                                    if (active() == index) R.string.shell_selected else R.string.shell_unselected,
+                                ),
+                                onClick = { select(index) }, onEnd = { effects += "end" },
+                                onMenu = { effects += "menu-$index" },
+                            )
+                        }
                     }
                     TerminalControl("", description = "Keyboard", icon = Icons.Outlined.Keyboard) {}
                 }
             }
         }
+    }
+
+    @Test
+    @Config(qualifiers = "de-w320dp-h720dp-mdpi")
+    fun narrowSingleTabKeepsBothNeighboringButtonsAndItsMenuReachable() {
+        val effects = mutableListOf<String>()
+        val name = "1 · root · gateway-mobile"
+        renderNarrowTabs(listOf(name), effects)
         val sources = ui.onNodeWithContentDescription(label(R.string.remote_terminal_sources))
         val add = ui.onNodeWithContentDescription(label(R.string.terminal_tab_new))
         val tab = ui.onNodeWithText(name)
@@ -228,7 +239,45 @@ class RemoteTerminalTabLayoutTest {
         ui.onNodeWithContentDescription(label(R.string.shell_end)).assertDoesNotExist()
         tab.performTouchInput { longClick() }
         add.performClick()
-        assertEquals(listOf("menu", "new"), effects)
+        assertEquals(listOf("menu-0", "new"), effects)
+    }
+
+    @Test
+    @Config(qualifiers = "de-w320dp-h720dp-mdpi")
+    fun fourLongTabsScrollWithoutTakingSourcesAndNewOffScreen() {
+        val effects = mutableListOf<String>()
+        val labels = (1..4).map { "$it · gateway-mobile-long-name" }
+        var active by mutableIntStateOf(0)
+        renderNarrowTabs(labels, effects, { active }) { active = it }
+        val sources = ui.onNodeWithContentDescription(label(R.string.remote_terminal_sources))
+        val add = ui.onNodeWithContentDescription(label(R.string.terminal_tab_new))
+        val left = sources.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val right = add.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val last = ui.onNodeWithText(labels.last())
+        last.performScrollTo().performTouchInput { longClick() }
+        assertEquals(0, active)
+        last.performClick()
+        assertEquals(labels.lastIndex, active)
+        assertEquals(left, sources.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
+        assertEquals(right, add.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
+        val tab = last.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(left.right <= tab.left && tab.right <= right.left)
+        sources.performClick()
+        add.performClick()
+        assertEquals(listOf("menu-3", "sources", "new"), effects)
+    }
+
+    @Test
+    @Config(qualifiers = "de-w256dp-h720dp-mdpi")
+    fun splitWindowStillScrollsToBothControlsAndEveryTab() {
+        val effects = mutableListOf<String>()
+        val labels = listOf("1 · gateway-mobile", "2 · gateway-secondary")
+        renderNarrowTabs(labels, effects)
+        ui.onNodeWithContentDescription(label(R.string.terminal_tab_new)).performScrollTo().performClick()
+        ui.onNodeWithText(labels.last()).performScrollTo().performTouchInput { longClick() }
+        ui.onNodeWithText(labels.first()).performScrollTo().performTouchInput { longClick() }
+        ui.onNodeWithContentDescription(label(R.string.remote_terminal_sources)).performScrollTo().performClick()
+        assertEquals(listOf("new", "menu-1", "menu-0", "sources"), effects)
     }
 
     @Test

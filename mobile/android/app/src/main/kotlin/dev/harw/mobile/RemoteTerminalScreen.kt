@@ -672,19 +672,32 @@ internal fun TerminalTabStrip(
     onSources: () -> Unit, onNew: () -> Unit, tabs: @Composable (Dp) -> Unit,
 ) {
     BoxWithConstraints(modifier) {
-        // Fit a single session between Sources and New. More sessions scroll
-        // independently of Back and the keyboard, with the selected tab revealed.
-        // Two 48 dp buttons and two 6 dp gaps. Reserve a usable tab even
-        // in a split window where the strip has to scroll.
-        val tabWidth = (maxWidth - 108.dp).coerceIn(88.dp, 215.dp)
+        // Keep both 48 dp controls and two 6 dp gaps outside the scrolling tabs.
+        // A narrow split window or a connecting host needs the entire strip.
+        val available = maxWidth - 108.dp
+        val tabWidth = available.coerceIn(88.dp, 215.dp)
         val stripWidth = maxWidth
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val pinActions = !showingSources && starting == null && constraints.hasBoundedWidth && available >= 88.dp
+        val stripScroll = rememberScrollState()
+        val sessionScroll = rememberScrollState()
+        val spacing = Arrangement.spacedBy(6.dp)
+        val strip = when {
+            pinActions -> Modifier.fillMaxWidth()
+            constraints.hasBoundedWidth -> Modifier.horizontalScroll(stripScroll)
+            else -> Modifier
+        }
+        Row(strip, horizontalArrangement = spacing) {
             val sources = stringResource(R.string.remote_terminal_sources)
             TerminalControl(
                 sources, description = sources, selected = showingSources,
                 icon = if (showingSources) null else Icons.Outlined.Dns, onClick = onSources,
             )
-            tabs(tabWidth)
+            if (showingSources) {
+                tabs(tabWidth)
+            } else {
+                val sessions = if (pinActions) Modifier.weight(1f).horizontalScroll(sessionScroll) else Modifier
+                Row(sessions, horizontalArrangement = spacing) { tabs(tabWidth) }
+            }
             if (starting != null) {
                 val reveal = remember { BringIntoViewRequester() }
                 LaunchedEffect(starting) {

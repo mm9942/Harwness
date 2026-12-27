@@ -315,9 +315,12 @@ Nimm dafür einen Testordner, in dem du ändern darfst.
    **Verbinde…** mit dem Namen direkt in dieser Zeile. Tippe erneut darauf und
    prüfe, dass nur ein Tab entsteht. Probiere das auch über **Quellen** mit
    einem Terminalprofil nach der Bestätigung.
-2. Öffne insgesamt vier Tabs und dann einen fünften.
-   Danach siehst du: „Vier Terminal-Tabs sind offen.“ Die vier bleiben, wie
-   sie sind.
+2. Öffne insgesamt vier Tabs mit langen Namen. Wische auf dem Telefon zum
+   letzten Tab und halte ihn gedrückt. Das Menü muss diesen Tab nennen.
+   **Quellen** und **+** bleiben auf dem Bildschirm. Im sehr schmalen
+   geteilten Fenster kannst du die gesamte Leiste verschieben. Versuche
+   dann, einen fünften Tab zu öffnen. Harw meldet „Vier Terminal-Tabs sind
+   offen.“ und lässt die vier Sitzungen unverändert.
 3. Schalte kurz den Flugmodus ein und wieder aus. Tippe dann auf **Terminal
    erneut verbinden**.
    Danach siehst du: denselben Stand wie vorher. Getipptes geht nicht doppelt
