@@ -191,6 +191,25 @@ impl DiscoveryProjection {
     }
 }
 
+/// Build instruction input only from the already revalidated wire surface.
+/// Discovery may add callable schemas for a visit. It must not rewrite the
+/// system instructions. Generated handoffs have no registered catalog entry.
+pub(super) fn instruction_names<'a>(
+    tools: &'a [ToolSpec],
+    projection: Option<&DiscoveryProjection>,
+) -> Vec<&'a str> {
+    tools
+        .iter()
+        .map(ToolSpec::name)
+        .filter(|name| {
+            projection.is_none_or(|view| {
+                RESIDENT_TOOL_NAMES.contains(name)
+                    || (!view.visible.contains_key(*name) && !view.deferred.contains(*name))
+            })
+        })
+        .collect()
+}
+
 /// All admitted specs for the workflow compiler, plus names to defer only
 /// when emitting the provider-bound array. Generated handoffs then remain
 /// resident since they are composed after this registered catalog.
@@ -652,6 +671,26 @@ mod tests {
             serde_json::to_vec(&select(after, RESIDENT_TOOL_NAMES))?,
             before
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reveal_changes_callability_without_rewriting_instruction_inputs() -> TestResult {
+        let mut session = fixture_session();
+        let before = visible(&session)?;
+        discover(&mut session, serde_json::json!({"query": DEFERRED[0]}))?;
+        let (mut tools, view) = prepare_model_catalog(&session)?;
+        let view = view.ok_or(TestError::Missing("discovery projection"))?;
+        tools.push(full_spec("transfer_to_fixture"));
+        tools.retain(|spec| view.allows_current(&session, spec));
+        assert!(instruction_names(&tools, None).contains(&DEFERRED[0]));
+        let mut expected = instruction_names(&before, None);
+        expected.push("transfer_to_fixture");
+        assert_eq!(instruction_names(&tools, Some(&view)), expected);
+
+        session.set_progressive_tool_metadata(false);
+        tools.retain(|spec| view.allows_current(&session, spec));
+        assert!(instruction_names(&tools, Some(&view)).is_empty());
         Ok(())
     }
 

@@ -443,7 +443,7 @@ pub(super) async fn assemble_round_request(
         }
     }
 
-    if let Some(projection) = projection {
+    if let Some(projection) = &projection {
         tools.retain(|spec| projection.allows_current(session, spec));
         if let Some(fragment) = instruction_fragment(
             "tool.discovery.v1",
@@ -461,26 +461,24 @@ pub(super) async fn assemble_round_request(
         }
     }
 
-    // Load the baseline only after tools and generated handoffs are composed.
+    // Recompute after live admission on every round. Revealed schemas remain
+    // callable in tools without changing baseline or workflow instructions.
+    let tool_names = super::discovery::instruction_names(&tools, projection.as_ref());
+    drop(projection);
     let mut selected = if personal.is_some() {
         super::InstructionAssembly {
             loaded: super::personal::PersonalTurn::baseline(),
             ..Default::default()
         }
     } else {
-        let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
         load_instructions_inner(session, Some(&tool_names)).await
     };
 
-    // Workflow guidance is derived from the final tool surface, not the
-    // baseline identity captured before composition. Static text only: no
-    // repository content or user text is promoted to instruction trust. The
-    // same admitted tool set/mode produces identical bytes for prompt caches.
-    // This guidance neither grants authority nor changes organization routing.
+    // Guidance is static text and grants no authority.
     if personal.is_none() && session.activation().is_instructions_enabled("workflow") {
-        let names: Vec<&str> = tools
+        let names: Vec<&str> = tool_names
             .iter()
-            .map(ToolSpec::name)
+            .copied()
             .filter(|name| *name != "delegate_wave" || workflow_delegation_available)
             .collect();
         let workflow = WorkflowInstructionsProvider::new(
