@@ -162,3 +162,46 @@ class HarwLocalDocumentTranslation private constructor(private val permit:uniffi
         }
     }
 }
+
+/** Typed compiler consumer for a verified app-owned external account. This
+ * bridge has no network method and never reads the external credential. The
+ * app owning the account and WebView independently validates both before every
+ * batch and before applying the entire compiled candidate. */
+class HarwExternalDocumentTranslation private constructor(
+    private val permit:uniffi.harw_mobile_ffi.ExternalDocumentPermit
+):AutoCloseable {
+    val review:uniffi.harw_mobile_ffi.ExternalDocumentReview=permit.review()
+    private val closed=AtomicBoolean(false)
+    fun isCurrent(frame:uniffi.harw_mobile_ffi.LocalPageFrame)=!closed.get() && permit.isCurrent(frame)
+    suspend fun takeConfirmedBatch(frame:uniffi.harw_mobile_ffi.LocalPageFrame,index:UInt)=
+        withContext(Dispatchers.IO){permit.takeConfirmedBatch(frame,index)}
+    suspend fun acceptBatch(frame:uniffi.harw_mobile_ffi.LocalPageFrame,index:UInt,json:String,tokens:ULong)=
+        withContext(Dispatchers.IO){permit.acceptBatch(frame,index,json,tokens)}
+    suspend fun finishConfirmed(frame:uniffi.harw_mobile_ffi.LocalPageFrame)=
+        withContext(Dispatchers.IO){permit.finishConfirmed(frame)}
+    fun cancel(){if(!closed.get())permit.cancel()}
+    override fun close(){if(closed.compareAndSet(false,true))try{permit.cancel()}finally{permit.close()}}
+    companion object {
+        data class Choice(val provider:String,val accountRef:String,val model:String)
+        suspend fun selected(context:Context,role:AppProviderRole):Choice?=withContext(Dispatchers.IO){
+            val app=context.applicationContext
+            ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use{store->
+                val assignment=store.appModelAssignment(AppFunction.valueOf(role.name))
+                (assignment.selection as? AppModelChoice.External)?.let{Choice(it.provider,it.account,it.model)}
+            }
+        }
+        suspend fun prepare(context:Context,choice:Choice,source:String,target:String,frame:uniffi.harw_mobile_ffi.LocalPageFrame):HarwExternalDocumentTranslation{
+            val retained=AtomicReference<HarwExternalDocumentTranslation?>()
+            try{
+                val result=withContext(Dispatchers.IO){
+                    val app=context.applicationContext
+                    ProviderStore(app.filesDir.absolutePath,AndroidPlatformKeystore(app)).use{store->
+                        val permit=store.prepareExternalDocumentTranslation(choice.provider,choice.accountRef,choice.model,source,target,frame)
+                        try{HarwExternalDocumentTranslation(permit).also{retained.set(it)}}catch(e:Throwable){permit.close();throw e}
+                    }
+                }
+                retained.set(null);return result
+            }finally{retained.getAndSet(null)?.close()}
+        }
+    }
+}

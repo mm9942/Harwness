@@ -3,11 +3,11 @@
 //! No browser URL, node ID, selector, navigation or fetching is sent to the model.
 use super::{ProviderStore, ensure_outside_runtime, internal, ROUTE_WRITES,
     local_translation::{Pin, unavailable, LocalPageFrame,LocalPageCandidate,LocalPagePatch}};
-use crate::{secrets::KeystoreSecretResolver,types::MobileError};
-use harw_config::app_models::AppModelRole;
+use crate::{home::AppHome,secrets::KeystoreSecretResolver,types::MobileError};
+use harw_config::app_models::{AppModelRole,AppModelSelection,profile};
 use harw_frontend_ir::document::{self,DocumentPlan,Limits,Measure};
 use harw_types::cancel::{CancelReason,CancelToken};
-use std::{sync::{Arc,Mutex},time::{Duration,Instant}};
+use std::{collections::VecDeque,sync::{Arc,Mutex},time::{Duration,Instant}};
 use zeroize::Zeroizing;
 
 const DOCUMENT_TTL:Duration=Duration::from_secs(180);
@@ -30,38 +30,46 @@ fn valid_locale(s:&str)->bool {s.len()<=35&&s.split('-').all(|p|!p.is_empty()&&p
 fn valid_literal(s:&str)->bool {!s.trim().is_empty()&&s.len()<=4096&&!s.contains(['<','>'])&&!s.chars().any(|c|c.is_control())}
 #[derive(serde::Serialize)] struct ModelDocument<'a>{source_locale:&'a str,target_locale:&'a str,groups:Vec<(&'a str,Vec<&'a str>)>}
 #[derive(serde::Deserialize)] #[serde(deny_unknown_fields)] struct Answer{values:Vec<String>}
+/// Shared deterministic plan and payload compiler: local API and app-owned
+/// external routes share the exact same IR, grouping, and budget boundaries.
+fn compile_payloads(source:&str,target:&str,frame:&LocalPageFrame,limits:Limits)
+    ->Result<(DocumentPlan,Vec<Payload>,u32),MobileError> {
+    if !valid_locale(source)||!valid_locale(target)||frame.literals.is_empty()||
+        frame.literals.len()>document::MAX_DOCUMENT_SLOTS||
+        !frame.literals.iter().all(|lit|valid_literal(&lit.text)){return Err(unavailable());}
+    let total=frame.literals.iter().try_fold(0usize,|sum,lit|sum.checked_add(lit.text.len())).ok_or_else(unavailable)?;
+    if total>document::MAX_DOCUMENT_SOURCE_BYTES{return Err(unavailable());}
+    let measures:Vec<_>=frame.literals.iter().map(|lit|Measure{
+        input:serde_json::to_string(&lit.text).map_or(usize::MAX,|s|s.len().saturating_add(32)),
+        output:lit.text.len().saturating_mul(2).saturating_add(8),
+    }).collect();
+    let plan=document::compile_document(frame.snapshot(),&measures,limits)
+        .map_err(|_|internal("Document exceeds selected model budget"))?;
+    let mut payloads=Vec::with_capacity(plan.batches().len());let mut reserved=0u32;
+    for batch in plan.batches(){
+        let mut groups:Vec<(&str,Vec<&str>)>=Vec::new();let mut previous=0;
+        for lit in &frame.literals[batch.range.clone()]{
+            if previous!=lit.group {groups.push((lit.role.name(),Vec::new()));previous=lit.group;}
+            groups.last_mut().ok_or_else(unavailable)?.1.push(&lit.text);
+        }
+        let text=Zeroizing::new(serde_json::to_string(&ModelDocument{source_locale:source,target_locale:target,groups})
+            .map_err(|_|unavailable())?);
+        if text.len()>batch.estimated_input{return Err(unavailable());}
+        let output=u32::try_from(batch.max_output_tokens).map_err(|_|unavailable())?;
+        reserved=reserved.checked_add(output).ok_or_else(unavailable)?;
+        payloads.push(Payload{text,output,count:batch.range.len()});
+    }
+    Ok((plan,payloads,reserved))
+}
 #[uniffi::export]
 impl ProviderStore {
     pub fn prepare_local_document_translation(&self,source_locale:String,target_locale:String,frame:LocalPageFrame)->Result<Arc<LocalDocumentPermit>,MobileError>{
         ensure_outside_runtime()?;
-        if !valid_locale(&source_locale)||!valid_locale(&target_locale)||frame.literals.is_empty()||frame.literals.len()>document::MAX_DOCUMENT_SLOTS||
-            !frame.literals.iter().all(|lit|valid_literal(&lit.text)){return Err(unavailable());}
-        let total=frame.literals.iter().try_fold(0usize,|sum,lit|sum.checked_add(lit.text.len())).ok_or_else(unavailable)?;
-        if total>document::MAX_DOCUMENT_SOURCE_BYTES{return Err(unavailable());}
         let _lock=ROUTE_WRITES.lock().map_err(|_|unavailable())?;
         let(pin,config)=Pin::capture(&self.home,&self.secrets,AppModelRole::Translation)?;
         let model=config.find_model(&pin.target).ok_or_else(unavailable)?;
-        let limits=Limits::from_model(model.context_window,model.max_tokens);
-        // UTF-8/JSON-byte conservative estimates, not provider tokenizer counts.
-        // Budget includes fixed instruction/wire overhead in the document compiler.
-        let measures:Vec<_>=frame.literals.iter().map(|lit|Measure{
-            input:serde_json::to_string(&lit.text).map_or(usize::MAX,|s|s.len().saturating_add(32)),
-            output:lit.text.len().saturating_mul(2).saturating_add(8),
-        }).collect();
-        let plan=document::compile_document(frame.snapshot(),&measures,limits).map_err(|_|internal("Document exceeds selected model budget"))?;
-        let mut payloads=Vec::with_capacity(plan.batches().len());let mut reserved=0u32;
-        for batch in plan.batches(){
-            let mut groups:Vec<(&str,Vec<&str>)>=Vec::new();let mut previous=0;
-            for lit in &frame.literals[batch.range.clone()]{
-                if previous!=lit.group {groups.push((lit.role.name(),Vec::new()));previous=lit.group;}
-                groups.last_mut().ok_or_else(unavailable)?.1.push(&lit.text);
-            }
-            let text=Zeroizing::new(serde_json::to_string(&ModelDocument{source_locale:&source_locale,target_locale:&target_locale,groups}).map_err(|_|unavailable())?);
-            if text.len()>batch.estimated_input{return Err(unavailable());}
-            let output=u32::try_from(batch.max_output_tokens).map_err(|_|unavailable())?;
-            reserved=reserved.checked_add(output).ok_or_else(unavailable)?;
-            payloads.push(Payload{text,output,count:batch.range.len()});
-        }
+        let(plan,payloads,reserved)=compile_payloads(&source_locale,&target_locale,&frame,
+            Limits::from_model(model.context_window,model.max_tokens))?;
         let review=LocalDocumentReview{provider:pin.target.provider.clone(),model:pin.target.id.clone(),endpoint:pin.endpoint.clone(),source_locale,target_locale,
             values_count:frame.literals.len() as u32,planned_requests:payloads.len() as u32,total_input_bytes:payloads.iter().map(|p|p.text.len() as u32).sum(),reserved_output_tokens:reserved};
         Ok(Arc::new(LocalDocumentPermit{pin,secrets:self.secrets.clone(),review,plan,payloads:Mutex::new(Some(payloads)),created:Instant::now(),cancel:CancelToken::new()}))
@@ -91,5 +99,118 @@ impl LocalDocumentPermit {
         if self.cancel.is_cancelled()||!self.pin.current(&self.secrets){return Err(unavailable());}
         let patch=self.plan.compile(&fresh,values).map_err(|_|unavailable())?;
         Ok(LocalPageCandidate{patches:patch.literals.into_iter().map(|p|LocalPagePatch{id:p.slot.id,group:p.slot.group,role:p.slot.role.into(),value:p.value}).collect(),input_tokens,output_tokens})
+    }
+}
+
+
+// External account references do NOT authorize network access. The app-owned
+// provider must verify the live account, eligible model/scope, consent and
+// request/response itself. This native object only seals the shared role,
+// source IR, exact batch order and compiler output. Never resolve a local API.
+#[derive(Clone,uniffi::Record)]
+pub struct ExternalDocumentReview{
+    pub provider:String,pub account:String,pub model:String,
+    pub source_locale:String,pub target_locale:String,
+    pub values_count:u32,pub planned_requests:u32,pub total_input_bytes:u32,pub reserved_output_tokens:u32,
+}
+#[derive(uniffi::Record)]
+pub struct ExternalDocumentBatch{
+    pub index:u32,pub input_json:String,pub instruction:String,
+    /// Local acceptance limit, not a guarantee of upstream usage/price.
+    pub output_limit:u32,pub count:u32,
+}
+struct Awaiting{index:u32,output:u32,count:usize}
+struct ExternalState{payloads:VecDeque<Payload>,awaiting:Option<Awaiting>,next:u32,values:Vec<String>}
+#[derive(uniffi::Object)]
+pub struct ExternalDocumentPermit{
+    home:AppHome,selection:AppModelSelection,assignment_epoch:u64,review:ExternalDocumentReview,
+    plan:DocumentPlan,created:Instant,state:Mutex<Option<ExternalState>>,
+}
+impl ExternalDocumentPermit{
+    fn current(&self,fresh:&LocalPageFrame)->bool{
+        if self.created.elapsed()>DOCUMENT_TTL||self.plan.snapshot()!=&fresh.snapshot(){return false;}
+        let Ok(_lock)=ROUTE_WRITES.lock() else{return false;};
+        let active=harw_home::active_profile_name(self.home.home());
+        harw_home::profile_dir(self.home.home(),&active).is_ok_and(|p|p==self.home.profile_dir())&&
+            super::app_models::assignment_epoch(self.home.profile_dir(),AppModelRole::Translation)==self.assignment_epoch&&
+            profile::load(self.home.profile_dir()).is_ok_and(|s|s.selection(AppModelRole::Translation)==self.selection)
+    }
+}
+#[uniffi::export]
+impl ProviderStore{
+    /// Locally compile the exact externally assigned model and document. There
+    /// is no provider request or secret read here, nor a fallback to any route.
+    pub fn prepare_external_document_translation(&self,provider:String,account:String,model:String,
+        source_locale:String,target_locale:String,frame:LocalPageFrame)->Result<Arc<ExternalDocumentPermit>,MobileError>{
+        ensure_outside_runtime()?;
+        let selection=AppModelSelection::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
+        if !selection.valid_external_reference(){return Err(unavailable());}
+        let _lock=ROUTE_WRITES.lock().map_err(|_|unavailable())?;
+        let active=harw_home::active_profile_name(self.home.home());
+        if harw_home::profile_dir(self.home.home(),&active).map_err(|_|unavailable())?!=self.home.profile_dir()||
+            profile::load(self.home.profile_dir()).map_err(|_|unavailable())?.selection(AppModelRole::Translation)!=selection{
+            return Err(unavailable());}
+        // The authorized external catalogue currently supplies IDs, not model
+        // limits. Use bounded conservative defaults rather than invented metadata.
+        let(plan,payloads,reserved)=compile_payloads(&source_locale,&target_locale,&frame,Limits::from_model(None,None))?;
+        let review=ExternalDocumentReview{provider,account,model,source_locale,target_locale,
+            values_count:frame.literals.len() as u32,planned_requests:payloads.len() as u32,
+            total_input_bytes:payloads.iter().map(|p|p.text.len() as u32).sum(),reserved_output_tokens:reserved};
+        Ok(Arc::new(ExternalDocumentPermit{home:self.home.clone(),selection,
+            assignment_epoch:super::app_models::assignment_epoch(self.home.profile_dir(),AppModelRole::Translation),
+            review,plan,created:Instant::now(),state:Mutex::new(Some(ExternalState{payloads:payloads.into(),
+            awaiting:None,next:0,values:Vec::new()}))}))
+    }
+}
+#[uniffi::export]
+impl ExternalDocumentPermit{
+    pub fn review(&self)->ExternalDocumentReview{self.review.clone()}
+    /// Recheck immediately before the app-owned provider performs its effect.
+    pub fn is_current(&self,fresh:LocalPageFrame)->bool{
+        self.current(&fresh)&&self.state.lock().is_ok_and(|s|s.is_some())
+    }
+    pub fn cancel(&self){if let Ok(mut state)=self.state.lock(){state.take();}}
+    /// Called only following an explicit user confirmation and fresh local
+    /// document probe. Each batch can be taken once and in plan order.
+    pub fn take_confirmed_batch(&self,fresh:LocalPageFrame,index:u32)->Result<ExternalDocumentBatch,MobileError>{
+        ensure_outside_runtime()?;
+        if !self.current(&fresh){self.cancel();return Err(unavailable());}
+        let mut guard=self.state.lock().map_err(|_|unavailable())?;
+        let mut state=guard.take().ok_or_else(unavailable)?;
+        if state.awaiting.is_some()||index!=state.next{return Err(unavailable());}
+        let payload=state.payloads.pop_front().ok_or_else(unavailable)?;
+        state.awaiting=Some(Awaiting{index,output:payload.output,count:payload.count});
+        let batch=ExternalDocumentBatch{index,input_json:payload.text.to_string(),instruction:INSTRUCTION.into(),
+            output_limit:payload.output,count:payload.count as u32};
+        *guard=Some(state);
+        Ok(batch)
+    }
+    /// Only a complete, validated provider response can advance the compiler.
+    /// No DOM patch is returned for individual responses.
+    pub fn accept_batch(&self,fresh:LocalPageFrame,index:u32,response_json:String,output_tokens:u64)->Result<(),MobileError>{
+        ensure_outside_runtime()?;
+        if !self.current(&fresh){self.cancel();return Err(unavailable());}
+        let mut guard=self.state.lock().map_err(|_|unavailable())?;
+        let mut state=guard.take().ok_or_else(unavailable)?;
+        let awaiting=state.awaiting.take().ok_or_else(unavailable)?;
+        let response=Zeroizing::new(response_json);
+        if awaiting.index!=index||index!=state.next||output_tokens==0||output_tokens>u64::from(awaiting.output)||
+            response.len()>256*1024{return Err(unavailable());}
+        let answer:Answer=serde_json::from_str(&response).map_err(|_|internal("Invalid document translation response"))?;
+        if answer.values.len()!=awaiting.count||!answer.values.iter().all(|v|valid_literal(v)){return Err(unavailable());}
+        state.values.extend(answer.values);
+        state.next=state.next.checked_add(1).ok_or_else(unavailable)?;
+        *guard=Some(state);
+        Ok(())
+    }
+    /// One final exact candidate; the renderer still owns authorization and
+    /// must independently validate and atomically apply the full patch.
+    pub fn finish_confirmed(&self,fresh:LocalPageFrame)->Result<Vec<LocalPagePatch>,MobileError>{
+        ensure_outside_runtime()?;
+        if !self.current(&fresh){self.cancel();return Err(unavailable());}
+        let state=self.state.lock().map_err(|_|unavailable())?.take().ok_or_else(unavailable)?;
+        if state.awaiting.is_some()||!state.payloads.is_empty()||state.next!=self.review.planned_requests{return Err(unavailable());}
+        let patch=self.plan.compile(&fresh.snapshot(),state.values).map_err(|_|unavailable())?;
+        Ok(patch.literals.into_iter().map(|p|LocalPagePatch{id:p.slot.id,group:p.slot.group,role:p.slot.role.into(),value:p.value}).collect())
     }
 }

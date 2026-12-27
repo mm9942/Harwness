@@ -46,10 +46,13 @@ pub fn set(
     }
     let mut writer = ConfigWriter::open_locked(&path)?;
     let mut saved = parse(&writer.document())?;
+    let external=selection.valid_external_reference();
     saved.set(role, selection);
-    saved.resolve(config, role).map_err(|_| {
-        ConfigError::Invalid("selected app provider or model is unavailable".into())
-    })?;
+    match saved.resolve(config,role) {
+        Ok(_) => {},
+        Err(super::SelectionError::ExternalOwnerRequired) if external=>{},
+        Err(_)=>return Err(ConfigError::Invalid("selected app provider or model is unavailable".into())),
+    }
     let text = toml::to_string(&saved).map_err(|_| invalid())?;
     if text.len() > MAX_BYTES { return Err(invalid()); }
     *writer.document_mut() = text.parse().map_err(|_| invalid())?;

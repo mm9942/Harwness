@@ -24,6 +24,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.*
 
+/** App-owned catalogue references; never OAuth credentials or native route keys. */
+public enum class AppProviderRole { CHAT,TRANSLATION,TERMINOLOGY,CONTINUITY,VERIFICATION }
+public data class AppExternalProvider(val provider:String,val accountRef:String,val label:String,val models:List<String>,
+    val executableRoles:Set<AppProviderRole> = emptySet())
+
 private data class AppProviderSnapshot(
     val routes: List<ProviderRoute>,
     val catalogue: List<AppModelProvider>,
@@ -62,6 +67,7 @@ private fun AppModelChoice.label() = when (this) {
     AppModelChoice.HostDefault -> "Harwness-Standard"
     AppModelChoice.Uia -> "UIA"
     is AppModelChoice.Exact -> "$provider / $model"
+    is AppModelChoice.External -> "$provider / $model"
 }
 
 /**
@@ -70,7 +76,8 @@ private fun AppModelChoice.label() = when (this) {
  * Configuring a choice does not grant remote access or establish inference.
  */
 @Composable
-fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
+fun HarwAppProviderSettings(modifier: Modifier = Modifier,externalProviders:List<AppExternalProvider> = emptyList(),
+    externalContent:@Composable ColumnScope.()->Unit = {}) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     var snapshot by remember { mutableStateOf<AppProviderSnapshot?>(null) }
@@ -111,11 +118,12 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         notice?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        externalContent()
         val state = snapshot
         if (state == null) {
             OutlinedButton(onClick = { perform { null } }, enabled = !busy) { Text("Neu laden") }
         } else {
-            if (state.routes.isEmpty()) Text("Noch keine lokalen Anbieter eingerichtet.")
+            if (state.routes.isEmpty() && externalProviders.isEmpty()) Text("Noch keine lokalen Anbieter eingerichtet.")
             state.routes.filter { it.kind != ProviderKind.LOCAL_GGUF }.forEach { route ->
                 val models = state.catalogue.firstOrNull { it.provider == route.id }
                 Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
@@ -148,6 +156,9 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
                 Column {
                     AppFunction.entries.forEachIndexed { index, role ->
                         val assignment = state.assignments.getValue(role)
+                        val external=assignment.selection as? AppModelChoice.External
+                        val externalOwner=external?.let { choice -> externalProviders.firstOrNull {it.provider==choice.provider && it.accountRef==choice.account && choice.model in it.models} }
+                        val executionAvailable=externalOwner!=null && AppProviderRole.valueOf(role.name) in externalOwner.executableRoles
                         if (index != 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp),
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f))
                         Row(Modifier.fillMaxWidth().clickable(enabled = !busy) { editingRole = role }
@@ -155,9 +166,11 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
                             verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(role.label(), style = MaterialTheme.typography.titleSmall)
-                                Text(assignment.selection.label(), style = MaterialTheme.typography.bodyMedium,
+                                Text(if(external!=null) "${externalOwner?.label ?: external.provider} / ${external.model}" else assignment.selection.label(), style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (assignment.unavailable) Text("Nicht verfügbar", color = MaterialTheme.colorScheme.error,
+                                if (external!=null && externalOwner!=null && !executionAvailable)
+                                    Text("Ausführung für diese Funktion noch nicht verbunden",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                else if (assignment.unavailable && !executionAvailable) Text("Nicht verfügbar", color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.labelSmall)
                             }
                             Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
@@ -192,9 +205,11 @@ fun HarwAppProviderSettings(modifier: Modifier = Modifier) {
     }
     editingRole?.let { role ->
         val catalogue = snapshot?.catalogue.orEmpty()
-        ModelChooser(role, catalogue, { editingRole = null }) { choice ->
+        ModelChooser(role, catalogue, externalProviders, { editingRole = null }) { choice ->
             editingRole = null
-            perform { it.setAppModelAssignment(role, choice); "Modellzuordnung gespeichert." }
+            if(choice is AppModelChoice.External && externalProviders.none {it.provider==choice.provider&&it.accountRef==choice.account&&choice.model in it.models})
+                notice="Das Konto oder Modell ist nicht mehr verfügbar."
+            else perform { it.setAppModelAssignment(role, choice); "Modellzuordnung gespeichert." }
         }
     }
 }
@@ -262,32 +277,34 @@ private fun ProviderField(label: String, value: String, change: (String) -> Unit
 }
 
 @Composable
-private fun ModelChooser(role: AppFunction, catalogue: List<AppModelProvider>, dismiss: () -> Unit,
+private fun ModelChooser(role: AppFunction, catalogue: List<AppModelProvider>, externalProviders:List<AppExternalProvider>, dismiss: () -> Unit,
                          select: (AppModelChoice) -> Unit) {
     var provider by remember { mutableStateOf<AppModelProvider?>(null) }
+    var external by remember {mutableStateOf<AppExternalProvider?>(null)}
     var query by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = dismiss, title = { Text(role.label()) },
         text = {
             Column {
-                if (provider == null) {
+                if (provider == null && external==null) {
                     listOf(AppModelChoice.Disabled, AppModelChoice.HostDefault, AppModelChoice.Uia).forEach { choice ->
                         TextButton(onClick = { select(choice) }) { Text(choice.label()) }
+                    }
+                    externalProviders.forEach { entry ->
+                        TextButton(onClick={external=entry}){Text("${entry.label} · ${entry.models.size}")}
                     }
                     catalogue.filter { it.enabled }.forEach { entry ->
                         TextButton(onClick = { provider = entry }) { Text("${entry.provider} · ${entry.models.size}") }
                     }
                 } else {
-                    val entry = requireNotNull(provider)
-                    TextButton(onClick = { provider = null; query = "" }) { Text("‹ Anbieter") }
-                    ProviderField("Modell suchen", query, { query = it }, "Name oder Modell-ID")
-                    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 300.dp)) {
-                        val models = entry.models.filter { it.contains(query, ignoreCase = true) }
-                        items(models.size) { i ->
-                            val model = models[i]
-                            TextButton(onClick = { select(AppModelChoice.Exact(entry.provider, model)) }) {
-                                Text(model)
-                            }
-                        }
+                    val selectedExternal=external?.let {selected->externalProviders.firstOrNull{it.provider==selected.provider&&it.accountRef==selected.accountRef}}
+                    val models=(selectedExternal?.models?:provider?.models.orEmpty()).filter{it.contains(query,ignoreCase=true)}
+                    TextButton(onClick = { provider=null;external=null;query="" }) {Text("‹ Anbieter")}
+                    ProviderField("Modell suchen",query,{query=it},"Name oder Modell-ID")
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=300.dp)) {
+                        items(models.size){i->val model=models[i];TextButton(onClick={
+                            if(selectedExternal!=null)select(AppModelChoice.External(selectedExternal.provider,selectedExternal.accountRef,model))
+                            else provider?.let {select(AppModelChoice.Exact(it.provider,model))}
+                        }){Text(model)}}
                     }
                 }
             }

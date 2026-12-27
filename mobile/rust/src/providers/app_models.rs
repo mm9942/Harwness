@@ -43,6 +43,7 @@ pub enum AppModelChoice {
     HostDefault,
     Uia,
     Exact { provider: String, model: String },
+    External { provider:String, account:String, model:String },
 }
 
 impl From<AppModelChoice> for AppModelSelection {
@@ -52,6 +53,7 @@ impl From<AppModelChoice> for AppModelSelection {
             AppModelChoice::HostDefault => Self::HostDefault,
             AppModelChoice::Uia => Self::Uia,
             AppModelChoice::Exact { provider, model } => Self::Exact { provider, model },
+            AppModelChoice::External {provider,account,model}=>Self::External{provider,account,model},
         }
     }
 }
@@ -63,6 +65,7 @@ impl From<AppModelSelection> for AppModelChoice {
             AppModelSelection::HostDefault => Self::HostDefault,
             AppModelSelection::Uia => Self::Uia,
             AppModelSelection::Exact { provider, model } => Self::Exact { provider, model },
+            AppModelSelection::External {provider,account,model}=>Self::External{provider,account,model},
         }
     }
 }

@@ -13,7 +13,7 @@ mod local_chat;
 #[cfg(feature = "app-provider-management")]
 mod local_document;
 #[cfg(feature = "app-provider-management")]
-pub use local_document::{LocalDocumentPermit,LocalDocumentReview};
+pub use local_document::{LocalDocumentPermit,LocalDocumentReview,ExternalDocumentPermit,ExternalDocumentReview,ExternalDocumentBatch};
 #[cfg(feature = "app-provider-management")]
 pub use local_chat::{LocalChatReview, LocalChatCandidate, LocalChatPermit};
 #[cfg(feature = "app-provider-management")]
@@ -2196,6 +2196,44 @@ mod tests {
         assert_eq!(missing.selection,second);
         assert!(missing.provider.is_none());
         assert_eq!(reopened.app_model_assignment(AppFunction::Chat)?.provider.as_deref(),Some("first"));
+        Ok(())
+    }
+
+    #[test]
+    fn external_document_compiler_keeps_owner_and_role_exact_and_never_uses_local_api() -> TestResult {
+        let(_dir,_keys,store)=store()?;
+        let provider="chatgpt-plan".to_owned();let account="a".repeat(64);let model="gpt-fixture".to_owned();
+        let selection=AppModelChoice::External{provider:provider.clone(),account:account.clone(),model:model.clone()};
+        for role in [AppFunction::Chat,AppFunction::Translation,AppFunction::Terminology,AppFunction::Continuity,AppFunction::Verification]{
+            let saved=store.set_app_model_assignment(role,selection.clone())?;
+            assert!(saved.unavailable && saved.provider.is_none() && saved.model.is_none());
+            assert_eq!(saved.selection,selection);
+        }
+        let frame=||LocalPageFrame{surface:"fixture-tab".into(),navigation:"fixture-visit".into(),epoch:1,revision:1,
+            literals:(1..=80).map(|id|LocalPageLiteral{id,group:id,role:LocalPageRole::Prose,text:format!("Synthetic {id}")}).collect()};
+        let prepare=||store.prepare_external_document_translation(provider.clone(),account.clone(),model.clone(),"und".into(),"de".into(),frame());
+        assert!(store.prepare_local_document_translation("und".into(),"de".into(),frame()).is_err());
+        assert!(store.prepare_external_document_translation(provider.clone(),"b".repeat(64),model.clone(),"und".into(),"de".into(),frame()).is_err());
+        let permit=prepare()?;
+        assert_eq!(permit.review().planned_requests,1);
+        let batch=permit.take_confirmed_batch(frame(),0)?;
+        assert_eq!(batch.count,80);
+        assert!(batch.input_json.contains("Synthetic 1") && !batch.input_json.contains("fixture-tab") && !batch.input_json.contains(&account));
+        let answer=serde_json::json!({"values":(1..=80).map(|i|format!("Text {i}")).collect::<Vec<_>>()}).to_string();
+        permit.accept_batch(frame(),0,answer.clone(),100)?;
+        assert_eq!(permit.finish_confirmed(frame())?.len(),80);
+        assert!(permit.finish_confirmed(frame()).is_err());
+        let stale=prepare()?;
+        store.set_app_model_assignment(AppFunction::Translation,AppModelChoice::Disabled)?;
+        store.set_app_model_assignment(AppFunction::Translation,selection.clone())?;
+        assert!(stale.take_confirmed_batch(frame(),0).is_err());
+        let changed=prepare()?;
+        let mut wrong=frame();wrong.literals[0].text="Changed".into();
+        assert!(changed.take_confirmed_batch(wrong,0).is_err());
+        let malformed=prepare()?;
+        malformed.take_confirmed_batch(frame(),0)?;
+        assert!(malformed.accept_batch(frame(),0,"{\"values\":[\"one\"]}".into(),1).is_err());
+        assert!(malformed.accept_batch(frame(),0,answer,100).is_err());
         Ok(())
     }
 

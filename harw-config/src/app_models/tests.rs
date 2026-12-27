@@ -82,3 +82,19 @@ fn profile_persistence_keeps_sibling_roles_and_does_not_overwrite_invalid_select
     assert_eq!(std::fs::read_to_string(profile.join(super::profile::FILE_NAME)).map_err(ctx("protected corrupt file"))?, "invalid = true");
     Ok(())
 }
+
+#[test]
+fn external_account_reference_is_persisted_per_role_but_never_native_authority()->TestResult {
+    let root=tempfile::tempdir().map_err(ctx("profile fixture"))?;
+    let config=ResolvedConfig::default();
+    let external=AppModelSelection::External{provider:"chatgpt-plan".into(),account:"a".repeat(64),model:"gpt-fixture".into()};
+    super::profile::set(root.path(),&config,AppModelRole::Translation,external.clone()).map_err(ctx("save external reference"))?;
+    let saved=super::profile::load(root.path()).map_err(ctx("reopen profile"))?;
+    assert_eq!(saved.selection(AppModelRole::Translation),external);
+    assert_eq!(saved.selection(AppModelRole::Chat),AppModelSelection::Disabled);
+    assert_eq!(saved.resolve(&config,AppModelRole::Translation),Err(SelectionError::ExternalOwnerRequired));
+    let invalid=AppModelSelection::External{provider:"chatgpt-plan".into(),account:"raw-secret-token".into(),model:"gpt-fixture".into()};
+    assert!(super::profile::set(root.path(),&config,AppModelRole::Chat,invalid).is_err());
+    assert_eq!(super::profile::load(root.path()).map_err(ctx("verify earlier selection"))?,saved);
+    Ok(())
+}

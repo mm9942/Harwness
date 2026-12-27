@@ -27,6 +27,20 @@ pub enum AppModelSelection {
     HostDefault,
     Uia,
     Exact { provider: String, model: String },
+    /// A locally verified app-owned account reference, not a native API route.
+    /// The account owner must independently resolve grants and model catalogue.
+    External { provider:String, account:String, model:String },
+}
+
+impl AppModelSelection {
+    /// Syntax only. Only opaque 256-bit lowercase hex local account references
+    /// can be stored; no access/refresh tokens, URLs or account identities.
+    pub fn valid_external_reference(&self)->bool {
+        let Self::External{provider,account,model}=self else{return false};
+        !provider.is_empty()&&provider.len()<=64&&provider.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||matches!(c,b'-'|b'_'|b'.'))&&
+            account.len()==64&&account.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&
+            !model.is_empty()&&model.len()<=128&& !model.starts_with("sk-")&&model.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'|b'.'|b':'|b'/'))
+    }
 }
 
 /// Per-profile references. No credentials, endpoints, or model content.
@@ -42,6 +56,7 @@ pub enum SelectionError {
     MissingDefault,
     UnavailableProvider,
     UnknownModel,
+    ExternalOwnerRequired,
 }
 
 /// Safe catalogue projection for an already authorized app configuration
@@ -91,6 +106,7 @@ impl AppModelBindings {
         let exact = match self.selection(role) {
             AppModelSelection::Disabled => return Ok(None),
             AppModelSelection::Exact { provider, model } => ModelRef::new(provider, model),
+            AppModelSelection::External { .. } => return Err(SelectionError::ExternalOwnerRequired),
             AppModelSelection::HostDefault => default_ref(config)?,
             AppModelSelection::Uia => match (&config.harness.uia_provider, &config.harness.uia_model) {
                 (Some(provider), Some(model)) => ModelRef::new(provider, model),
