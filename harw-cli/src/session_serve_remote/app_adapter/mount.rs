@@ -24,6 +24,9 @@ struct Permit {
     device: DeviceId,
     node: NodeId,
     installation_key: [u8; 32],
+    partition: [u8; 32],
+    signer: [u8; 32],
+    single_literal_slot: Option<std::num::NonZeroU64>,
     membership_revision: u64,
     session: SessionId,
     generation: u32,
@@ -167,6 +170,8 @@ impl Index {
             || p.tenant != member.tenant || p.user != member.user_id
             || p.device != member.device || p.node != member.node
             || p.installation_key != member.key_fingerprint
+            || [p.partition, p.signer, p.installation_key, p.gateway_key].contains(&[0; 32])
+            || p.membership_revision == 0 || p.resolve != p.single_literal_slot.is_some()
             || p.membership_revision != member.issued_revision
             || p.host_epoch != self.epoch || self.epoch == 0 || p.approval == [0; 32]
             || p.issued > now || p.expires <= now
@@ -238,6 +243,11 @@ struct ReviewedInstallation<'a> {
     pub generation: u32,
     pub workspace: WorkspaceId,
     pub installation_key: [u8; 32],
+    pub partition: [u8; 32],
+    pub signer: [u8; 32],
+    // Only supplied by the native owner's reviewed compiler projection.
+    pub single_literal_slot: Option<std::num::NonZeroU64>,
+    pub recipient_wrapper: &'a dyn harw_secrets::DekWrapper,
     pub workbench_revision: harw_types::ContentDigest,
     pub approval: [u8; 32],
     pub recipient: [u8; 32],
@@ -251,17 +261,22 @@ struct ReviewedInstallation<'a> {
 }
 
 impl Issuer {
-    /// Return the binding only after durable publication. An uncertain
+    /// Return native registration metadata only after durable publication. An uncertain
     /// acknowledgement can be reconciled with the identical reviewed effect.
     // Private until the typed Workbench approval callback can call this
     // under its live owner reservation. No crate-wide issuance entry.
     fn issue(
         &self, member: &VerifiedUserMembership, reviewed: ReviewedInstallation<'_>,
-    ) -> Result<[u8; 32], HostError> {
+    ) -> Result<IssuedRegistration, HostError> {
         let index = &self.0;
         let now = Timestamp::now();
         if reviewed.installation_key == [0; 32]
             || reviewed.installation_key != member.key_fingerprint
+            || reviewed.signer != reviewed.stage.admission.principal.signing_lineage
+            || reviewed.resolve != reviewed.single_literal_slot.is_some()
+            || reviewed.recipient != harw_app_adapter_worker::delivery::recipient(
+                reviewed.recipient_wrapper,
+            ).map_err(|_| HostError::Revoked)?
             // Publication requires Result. Never start an unfinishable job.
             || !reviewed.result
             || reviewed.stage.admission.ceiling.tokens != reviewed.tokens
@@ -276,6 +291,8 @@ impl Issuer {
             tenant: member.tenant.clone(), user: member.user_id.clone(),
             device: member.device.clone(), node: member.node.clone(),
             installation_key: reviewed.installation_key,
+            partition: reviewed.partition, signer: reviewed.signer,
+            single_literal_slot: reviewed.single_literal_slot,
             membership_revision: member.issued_revision, session: reviewed.session,
             generation: reviewed.generation, host_epoch: index.epoch,
             workbench_revision: reviewed.workbench_revision,
@@ -309,8 +326,46 @@ impl Issuer {
             binding = Some(job.binding);
             Ok(())
         }).map_err(|_| HostError::Revoked)?;
-        binding.ok_or(HostError::Revoked)
+        let binding = binding.ok_or(HostError::Revoked)?;
+        Ok(IssuedRegistration {
+            binding, job: permit.job, session: permit.session, generation: permit.generation,
+            expires: permit.expires, partition: permit.partition, signer: permit.signer,
+            installation_key: permit.installation_key, device: permit.device,
+            tenant: permit.tenant, profile: permit.profile, gateway: permit.gateway,
+            gateway_key: permit.gateway_key, membership_revision: permit.membership_revision,
+            host_epoch: permit.host_epoch, recipient: permit.recipient,
+            result: permit.result, resolve: permit.resolve, pause: permit.pause,
+            resume: permit.resume, cancel: permit.cancel,
+            single_literal_slot: permit.single_literal_slot,
+        })
     }
+}
+
+/// Local handoff to the authenticated enrollment owner. No serialization of
+/// the permit, approval, key wrapper, session content or owner allocation.
+struct IssuedRegistration {
+    binding: [u8; 32],
+    job: WorkId,
+    session: SessionId,
+    generation: u32,
+    expires: Timestamp,
+    partition: [u8; 32],
+    signer: [u8; 32],
+    installation_key: [u8; 32],
+    device: DeviceId,
+    tenant: TenantId,
+    profile: String,
+    gateway: NodeId,
+    gateway_key: [u8; 32],
+    membership_revision: u64,
+    host_epoch: u64,
+    recipient: [u8; 32],
+    result: bool,
+    resolve: bool,
+    pause: bool,
+    resume: bool,
+    cancel: bool,
+    single_literal_slot: Option<std::num::NonZeroU64>,
 }
 
 use harw_app_adapter_worker::{Authority, ExecutionError, Outcome, Stage};
