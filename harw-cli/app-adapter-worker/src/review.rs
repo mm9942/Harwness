@@ -181,7 +181,8 @@ mod tests {
         use crate::execution::Boundary;
         use harw_app_adapter::Error as AppError;
         use harw_app_adapter::private_job::{Charge, PieceReceipt, StageResult, State, Value};
-        use harw_app_adapter_host::{Authority, Outcome, VerifiedOutput};
+        use harw_app_adapter_host::{Authority, VerifiedOutput};
+        use crate::execution::settlement::{Dispatch, Opened, Readback};
         use harw_job_core::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob, WorkId};
         use harw_types::{ApprovalActor, TenantId, WorkspaceId};
         use jiff::{SignedDuration, Timestamp};
@@ -213,7 +214,7 @@ mod tests {
                 assert!(self.reserved.get());
                 self.calls.set(self.calls.get() + 1);
                 Ok(VerifiedOutput {
-                    actual: Cost { tokens: 2, micros: 1 }, digest: [19; 32],
+                    actual: Cost { tokens: 2, micros: 1 }, digest: *blake3::hash(b"result").as_bytes(),
                     result: StageResult {
                         operation_id: a.request.operation_id, status: State::Verified,
                         bounded_value: Value::ValidatedBatchRef(42),
@@ -232,7 +233,10 @@ mod tests {
 
         let (admission, plan, scope) = inputs();
         let stage = fixture(&admission, &plan, &scope, false);
-        for (lose_after_reserve, owner_current) in [(true, true), (false, true), (false, false)] {
+        for (lose_after_reserve, owner_current, change) in [
+            (true, true, 0), (false, false, 0), (false, true, 0),
+            (false, true, 1), (false, true, 2), (false, true, 3), (false, true, 4), (false, true, 5), (false, true, 6),
+        ] {
             let now = Timestamp::now();
             let mut job = Job::new(
                 WorkId::new(), JobKind::Custom("app-adapter.private-translate.v1".into()),
@@ -258,18 +262,59 @@ mod tests {
             let mut owner = Owner {
                 approved: stage.admission, reserved: &reserved, calls: &calls, settlements: 0,
             };
-            let outcome = stage.execute_claim(&claim, &mut owner, &(), &(), |boundary| {
+            let mut settlement_checks = 0;
+            let outcome = stage.execute_managed(&claim, &mut owner, &(), &(), |boundary| {
                 let connected = calls.get() == 0 && !(lose_after_reserve && reserved.get());
                 match boundary {
                     Boundary::Dispatch if connected => Ok(Timestamp::MAX),
-                    Boundary::Settlement if owner_current && calls.get() == 1 => Ok(Timestamp::MAX),
+                    Boundary::Settlement if owner_current && calls.get() == 1 => {
+                        // Reauthorization after the provider, at settlement,
+                        // and once more after the owner has committed.
+                        settlement_checks += 1;
+                        if change == 6 && settlement_checks == 3 {
+                            return Err(AppError::Revoked);
+                        }
+                        Ok(Timestamp::MAX)
+                    }
                     _ => Err(AppError::Revoked),
                 }
-            }).map_err(|_| Error::Denied)?;
+            });
             assert_eq!(calls.get(), u8::from(!lose_after_reserve));
             let committed = !lose_after_reserve && owner_current;
             assert_eq!(owner.settlements, u8::from(committed));
-            assert_eq!(matches!(outcome, Outcome::Committed(_)), committed);
+            if !committed || change == 6 {
+                assert!(matches!(outcome, Dispatch::Reconcile));
+                continue;
+            }
+            let Dispatch::Committed(commit) = outcome else { return Err(Error::Denied); };
+            let mut receipt = *commit.receipt();
+            if change == 3 { receipt.operation_id += 1; }
+            let output = VerifiedOutput {
+                actual: Cost { tokens: 2, micros: if change == 1 { 2 } else { 1 } },
+                digest: *blake3::hash(b"result").as_bytes(),
+                result: StageResult {
+                    operation_id: admission.request.operation_id, status: State::Verified,
+                    bounded_value: Value::ValidatedBatchRef(if change == 2 { 43 } else { 42 }),
+                    witnesses: vec![admission.request.piece_ref],
+                    actual_resolution_stamp: Some(admission.request.budget_reservation.resolution),
+                    usage: Some(2), charge_state: Charge::Reported,
+                },
+            };
+            let text = if change == 4 { "changed" } else { "result" };
+            let read = Readback {
+                receipt, output, value: Opened::Literal(zeroize::Zeroizing::new(text.to_owned())),
+            };
+            let mut delivered = false;
+            let mut delivery_claim = claim.clone();
+            if change == 5 { delivery_claim.job.attempts += 1; }
+            let result = commit.deliver(&stage, &delivery_claim, [3; 32], [4; 32], read, |delivery| {
+                assert!(delivery.claim.token == claim.token);
+                delivered = true;
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), change == 0);
+            assert_eq!(delivered, change == 0);
+            assert_eq!(calls.get(), 1);
         }
         Ok(())
     }
