@@ -3839,7 +3839,7 @@ mod remote_tests {
     use crate::testutil::toks;
     use harw_operations::context::ServiceMap;
     use harw_operations::operation::{RemoteCap, RemoteEffect, RemoteSlice};
-    use harw_operations::{OpContext, OpError};
+    use harw_operations::{OpContext, OpError, OpOutput};
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::path::Path;
