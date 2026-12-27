@@ -48,13 +48,13 @@ cargo run --locked --no-default-features --features bindgen --jobs "$jobs" \
 cp -- "$library" "$stage/jni/arm64-v8a/"
 "$bin/llvm-strip" --strip-debug "$stage/jni/arm64-v8a/libharw_mobile_ffi.so"
 "$bin/llvm-readelf" -h "$stage/jni/arm64-v8a/libharw_mobile_ffi.so" | grep -q AArch64
-for symbol in app_model_catalog app_model_assignment set_app_model_assignment refresh_route_catalog; do
+for symbol in app_model_catalog app_model_assignment set_app_model_assignment refresh_route_catalog prepare_local_translation; do
     "$bin/llvm-readelf" --dyn-syms --wide "$stage/jni/arm64-v8a/libharw_mobile_ffi.so" |
         awk -v name="uniffi_harw_mobile_ffi_fn_method_providerstore_$symbol" '$4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $NF == name { found=1 } END { exit !found }'
 done
 cp -- "$jna" "$stage/jna-5.17.0.aar"
 base="$mobile_root/android/app/src/main/kotlin/dev/harw/mobile"
-for name in AppProviderSettings AtomicFileStatus ProviderKeystore WrappedKeyDomain; do
+for name in AppProviderSettings AtomicFileStatus ProviderKeystore WrappedKeyDomain HarwLocalTranslation; do
     cp -- "$base/$name.kt" "$stage/source/dev/harw/mobile/"
 done
 # No source revision may change while exporting the package.
