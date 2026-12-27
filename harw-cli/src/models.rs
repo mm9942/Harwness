@@ -18,36 +18,67 @@
 //! Modul-Trennungsgründen jeweils lokal nachbauen, statt private Helfer
 //! eines Schwestermoduls zu importieren.
 //!
+//! # Modelle ändern
+//! Entfernen (`harw model remove`) und Scan laufen über
+//! [`harw_ops::model_admin`]: erst planen, dann genau diesen Plan einmal
+//! anwenden ([`run_change`]). Dort liegen die Regeln, was benutzt wird und
+//! bleiben muss; dieses Modul löscht und schreibt dafür selbst keine
+//! Modelldateien. `harw model default` setzt Anbieter und Modell zusammen
+//! unter der Dateisperre der `config.toml`.
+//!
 //! # Modell-Discovery
 //! [`crate::models::run_scan`] fragt `harw_provider_http::discovery::list_models`
 //! je konfiguriertem Provider ab; der API-Schlüssel kommt aus
 //! `harw_provider_http::discovery::resolve_provider_api_key`. Der Scan erhält
 //! dieselbe Home- und sealed-secret-Auflösung wie die Runtime. Das Ergebnis
-//! wird nie geloggt.
+//! wird nie geloggt. Die ungefilterte Antwort geht an die Modellverwaltung;
+//! `--free-only` filtert die Anzeige und begrenzt nur, was neu aufgenommen
+//! wird.
 //!
 //! # Concurrency
 //! Zustandslos; `harw models scan` baut für die Dauer des Befehls eine
 //! Single-Thread-`tokio`-Laufzeit (wie `crate::connect`/`crate::auth`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
-use std::fs;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use toml_edit::value;
 
-use harw_config::ConfigWriter;
+use harw_config::{ConfigWriter, ModelRef};
 // Zeitpunkt-Typ der Lebenszyklus-API (re-exportiert vom Modellkatalog, damit
 // `harw-cli` keine eigene `time`-Abhängigkeit braucht).
 use harw_model_catalog::lifecycle::OffsetDateTime as Timestamp;
+use harw_model_catalog::lifecycle::{
+    ExplicitSelection, bundled_lifecycles, deprecation_warning, lifecycle_vendor, lookup,
+};
+use harw_operations::{OpContext, OpError, OpOutput, ServiceMap};
+use harw_ops::model_admin::{
+    self, Blocked, ChangePlan, ModelChange, ScanCoverage, SharedModelTestBackend,
+    SharedModelUseSource,
+};
 use harw_provider_http::discovery::{self, DiscoveredModel};
+use harw_types::{IngressSurface, SessionId, TurnId};
 
 use crate::cli::{
     GlobalArgs, ImageModelAction, InternalAction, ModelsAction, OnOff, RoleModelAction,
 };
+use crate::output::{OutputFormat, Printer};
+
+// Vorläufig hier statt in `lib.rs` deklariert.
+#[path = "model_use_source.rs"]
+pub(crate) mod model_use_source;
+
+// Die Befehle sind noch nicht an clap angebunden; bis dahin laufen nur ihre
+// Tests.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "model_admin_cmd.rs"]
+mod model_admin_cmd;
 
 /// Monotoner Zähler für kollisionsfreie Temp-Dateinamen innerhalb dieses
 /// Prozesses (Uniqueness kommt letztlich von `create_new`).
@@ -96,6 +127,15 @@ pub enum ModelsError {
     ProviderDisabled {
         provider: String,
     },
+    /// Eine Modell-ID ohne Anbieter passt zu mehreren Anbietern.
+    AmbiguousModel {
+        id: String,
+        pairs: Vec<String>,
+    },
+    /// Kein aktivierter Anbieter kennt die Modell-ID.
+    UnknownModel {
+        id: String,
+    },
     ProfileOperation {
         reason: String,
     },
@@ -139,6 +179,15 @@ impl fmt::Display for ModelsError {
             Self::ProviderDisabled { provider } => {
                 write!(f, "Provider {provider:?} ist deaktiviert")
             }
+            Self::AmbiguousModel { id, pairs } => write!(
+                f,
+                "Modell {id:?} ist nicht eindeutig; bitte eines davon angeben: {}",
+                pairs.join(", ")
+            ),
+            Self::UnknownModel { id } => write!(
+                f,
+                "Modell {id:?} ist bei keinem aktivierten Provider bekannt; zuerst `harw model scan` ausführen"
+            ),
             Self::ProfileOperation { reason } => f.write_str(reason),
         }
     }
@@ -292,11 +341,14 @@ fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError>
             target: Some(target),
         }) => add_model(home, &target),
         Some(ModelsAction::Add { target: None }) => run_model_picker(home),
-        Some(ModelsAction::Remove { target }) => delete_model(home, &target),
+        Some(ModelsAction::Remove { target, .. }) => run_remove(home, &target),
         Some(ModelsAction::Internal { action }) => run_internal(home, action),
         Some(ModelsAction::Default { id }) => {
-            set_default_model(home, &id)?;
-            println!("Standardmodell auf {id:?} gesetzt.");
+            let target = set_default_model(home, &id)?;
+            println!(
+                "Standardmodell auf \"{}/{}\" gesetzt.",
+                target.provider, target.id
+            );
             Ok(())
         }
         // The local command bridge requires the original profile/cwd/output
@@ -324,7 +376,7 @@ fn execute(home: &Path, action: Option<ModelsAction>) -> Result<(), ModelsError>
 // ---------------------------------------------------------------------
 
 /// Lädt die aufgelöste Konfiguration und das aktive Profil-Verzeichnis.
-fn load_config_and_profile(
+pub(crate) fn load_config_and_profile(
     home: &Path,
 ) -> Result<(harw_config::ResolvedConfig, PathBuf), ModelsError> {
     let layers = harw_home::config_layers(home)?;
@@ -339,6 +391,255 @@ fn global_config_path(home: &Path) -> Result<PathBuf, ModelsError> {
     let profile_name = harw_home::active_profile_name(home);
     let profile = harw_home::profile_dir(home, &profile_name)?;
     Ok(profile.join("config.toml"))
+}
+
+// ---------------------------------------------------------------------
+// Modellverwaltung (`harw_ops::model_admin`): Kontext, Plan und Anwenden.
+// ---------------------------------------------------------------------
+
+/// Dienste und Sandbox für [`harw_ops::model_admin`] im Verzeichnis `cwd`.
+///
+/// # Errors
+/// Das Projekt oder das Profil ist nicht benutzbar.
+pub(crate) fn admin_context(home: &Path, cwd: &Path) -> Result<OpContext, String> {
+    let context = crate::runtime_entry::profile_memory_context(home, cwd)?;
+    let uses = personal_uses(&context);
+    admin_context_with(context, uses, None)
+}
+
+/// Wie [`admin_context`], mit vorgegebenen Diensten.
+///
+/// # Errors
+/// Die Sandbox lässt sich nicht an das Projekt binden.
+pub(crate) fn admin_context_with(
+    context: harw_home::ResolvedHomeContext,
+    uses: Option<SharedModelUseSource>,
+    test: Option<SharedModelTestBackend>,
+) -> Result<OpContext, String> {
+    let sandbox =
+        harw_runtime::root_sandbox(harw_runtime::EntryKind::Analyze, &context.project.root)
+            .map_err(|error| error.to_string())?;
+    let mut services = ServiceMap::new();
+    services.insert(crate::runtime_entry::local_principal(IngressSurface::Cli));
+    services.insert(Arc::new(context));
+    if let Some(uses) = uses {
+        services.insert::<SharedModelUseSource>(uses);
+    }
+    if let Some(test) = test {
+        services.insert::<SharedModelTestBackend>(test);
+    }
+    Ok(OpContext::new(
+        SessionId::new(),
+        TurnId::new(),
+        sandbox,
+        services,
+    ))
+}
+
+/// Die Quelle der persönlichen UIAs. Ist ihr Speicher nicht lesbar, lehnt die
+/// Modellverwaltung jedes Entfernen und jedes `--prune` ab.
+pub(crate) fn personal_uses(
+    context: &harw_home::ResolvedHomeContext,
+) -> Option<SharedModelUseSource> {
+    Some(model_use_source::shared(context))
+}
+
+/// Der Text eines Fehlers der Modellverwaltung ohne den Vorsatz seiner Art.
+pub(crate) fn admin_message(error: OpError) -> String {
+    match error {
+        OpError::InvalidArguments(text)
+        | OpError::Execution(text)
+        | OpError::NotAvailable(text) => text,
+    }
+}
+
+/// Liest `provider/modell`; nur der erste `/` trennt.
+pub(crate) fn parse_target(target: &str) -> Result<ModelRef, ModelsError> {
+    let (provider, model) = parse_model_target(target)?;
+    Ok(ModelRef::new(provider, model))
+}
+
+/// Arbeitsverzeichnis des Prozesses; `-C` ist schon angewendet.
+pub(crate) fn current_dir() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|error| format!("Arbeitsverzeichnis ist nicht lesbar: {error}"))
+}
+
+/// Wie eine Änderung ausgeführt und ausgegeben wird.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChangeOptions {
+    /// Nicht nachfragen. Ein Hindernis übergeht das nie.
+    pub(crate) yes: bool,
+    /// Nur die Vorschau zeigen.
+    pub(crate) dry_run: bool,
+    pub(crate) output: OutputFormat,
+}
+
+/// Rückfrage an die Nutzerin; `Ok(true)` heißt ja.
+pub(crate) type Ask<'a> = &'a mut dyn FnMut(&str) -> Result<bool, String>;
+
+/// Plant `change` und wendet genau diesen Plan höchstens einmal an.
+///
+/// Mit `question` wird vor einer wirksamen Änderung die Vorschau gezeigt und
+/// gefragt. Im JSON-Format steht auf der Standardausgabe genau ein Dokument.
+///
+/// # Errors
+/// Hindernis, Ablehnung, fehlendes Terminal oder ein Fehler der
+/// Modellverwaltung; nur im letzten Fall kann schon etwas gespeichert sein, und
+/// der Text nennt es dann.
+pub(crate) fn run_change(
+    ctx: &OpContext,
+    action: &str,
+    change: &ModelChange,
+    question: Option<&str>,
+    options: ChangeOptions,
+    ask: Ask<'_>,
+) -> Result<(), String> {
+    let plan = model_admin::plan(ctx, change).map_err(admin_message)?;
+    let printer = Printer::new(options.output);
+    if !plan.blocked_by.is_empty() {
+        if options.output == OutputFormat::Json {
+            printer.value("", change_json(&plan, action, false))?;
+        }
+        return Err(blocked_message(&plan));
+    }
+    if options.dry_run {
+        return printer.value(&plan.to_text(), change_json(&plan, action, false));
+    }
+    let mut shown = false;
+    if let Some(question) = question
+        && !plan.is_unchanged()
+        && !options.yes
+    {
+        match options.output {
+            OutputFormat::Text => println!("{}", plan.to_text()),
+            OutputFormat::Json => eprintln!("{}", plan.to_text()),
+        }
+        if !ask(question)? {
+            return Err("Abgebrochen; nichts geändert.".to_owned());
+        }
+        shown = true;
+    }
+    let output = model_admin::apply(ctx, &plan).map_err(admin_message)?;
+    let data = output.data.clone().unwrap_or_default();
+    let applied = data["status"].as_str() == Some("applied");
+    let mut document = change_json(&plan, action, applied);
+    document["saved"] = data["saved"].clone();
+    document["save_warnings"] = data["save_warnings"].clone();
+    let text = if shown {
+        // Die Vorschau steht schon da: nur das Ergebnis und neue Hinweise.
+        let mut lines = vec![output.text.lines().next().unwrap_or_default().to_owned()];
+        lines.extend(
+            save_warnings(&output)
+                .into_iter()
+                .map(|warning| format!("Hinweis: {warning}")),
+        );
+        lines.join("\n")
+    } else {
+        output.text.clone()
+    };
+    printer.value(&text, document)
+}
+
+/// Die JSON-Fassung eines Plans samt Ergebnis.
+fn change_json(plan: &ChangePlan, action: &str, applied: bool) -> serde_json::Value {
+    let mut document = plan.to_json();
+    document["ok"] = serde_json::Value::from(plan.blocked_by.is_empty());
+    document["action"] = serde_json::Value::from(action);
+    document["applied"] = serde_json::Value::from(applied);
+    document
+}
+
+/// Alle Hindernisse eines Plans als Fehlertext.
+pub(crate) fn blocked_message(plan: &ChangePlan) -> String {
+    let mut lines = vec!["Nicht geändert:".to_owned()];
+    lines.extend(plan.blocked_by.iter().map(Blocked::text));
+    if plan
+        .blocked_by
+        .iter()
+        .any(|blocked| matches!(blocked, Blocked::Used(_)))
+    {
+        lines.push("Zuerst dort ein anderes Modell wählen oder das Modell nur ausblenden.".into());
+    }
+    lines.join("\n")
+}
+
+/// Hinweise, die erst beim Speichern entstanden sind.
+fn save_warnings(output: &OpOutput) -> Vec<String> {
+    output
+        .data
+        .as_ref()
+        .and_then(|data| data.get("save_warnings"))
+        .and_then(serde_json::Value::as_array)
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rückfrage im Terminal; ohne Terminal wird nie zugestimmt.
+pub(crate) fn ask_terminal(question: &str) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "Ohne Terminal wird nichts entfernt; bitte in einem Terminal ausführen und dort \
+             bestätigen."
+                .to_owned(),
+        );
+    }
+    eprint!("{question} [j/N] ");
+    std::io::stderr()
+        .flush()
+        .map_err(|error| error.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| error.to_string())?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "j" | "ja" | "y" | "yes"
+    ))
+}
+
+fn operation_error(reason: String) -> ModelsError {
+    ModelsError::ProfileOperation { reason }
+}
+
+// ---------------------------------------------------------------------
+// `harw models remove`
+// ---------------------------------------------------------------------
+
+fn run_remove(home: &Path, target: &str) -> Result<(), ModelsError> {
+    let target = parse_target(target)?;
+    let context = current_dir()
+        .and_then(|cwd| admin_context(home, &cwd))
+        .map_err(operation_error)?;
+    remove_model(
+        &context,
+        &target,
+        ChangeOptions::default(),
+        &mut ask_terminal,
+    )
+    .map_err(operation_error)
+}
+
+/// Entfernt ein Modell nach Vorschau und Rückfrage.
+///
+/// # Errors
+/// Wie [`run_change`].
+pub(crate) fn remove_model(
+    ctx: &OpContext,
+    target: &ModelRef,
+    options: ChangeOptions,
+    ask: Ask<'_>,
+) -> Result<(), String> {
+    let change = ModelChange::Remove {
+        target: target.clone(),
+        replacement: None,
+    };
+    run_change(ctx, "remove", &change, Some("Entfernen?"), options, ask)
 }
 
 // ---------------------------------------------------------------------
@@ -423,7 +724,7 @@ fn run_scan(
     free_only: bool,
     prune: bool,
 ) -> Result<(), ModelsError> {
-    let (config, profile) = load_config_and_profile(home)?;
+    let (config, _profile) = load_config_and_profile(home)?;
     let resolver = crate::secret_store::open_configured_secret_resolver(home, &config)
         .map_err(|reason| ModelsError::SecretStore { reason })?;
     let resolver = resolver
@@ -459,10 +760,14 @@ fn run_scan(
             source,
         })?;
 
-    let models_dir = profile.join("models");
+    // Vor der ersten Netzabfrage: ohne benutzbares Projekt wird nicht gefragt.
+    let context = current_dir()
+        .and_then(|cwd| admin_context(home, &cwd))
+        .map_err(operation_error)?;
     if add {
         println!("--add ist nicht mehr nötig: erfolgreiche Scans synchronisieren Modell-Dateien.");
     }
+    let mut failed: Vec<String> = Vec::new();
     for (name, provider) in targets {
         let api_key =
             discovery::resolve_provider_api_key(name, provider, &config, Some(home), resolver);
@@ -473,234 +778,158 @@ fn run_scan(
             Some(home),
         )) {
             Ok(models) => {
-                let filtered: Vec<DiscoveredModel> = if free_only {
-                    models.into_iter().filter(is_free_model).collect()
-                } else {
-                    models
-                };
-                println!("{name}: verbunden ({} Modelle)", filtered.len());
-                for model in &filtered {
+                println!("{name}: verbunden ({} Modelle)", models.len());
+                for model in models
+                    .iter()
+                    .filter(|model| !free_only || is_free_model(model))
+                {
                     print_discovered_model(model);
                 }
-                if filtered.is_empty() {
+                if models.is_empty() {
                     // Ein Provider, der 0 Modelle meldet, ist fast immer ein
                     // Auth-/Endpunkt-Problem (siehe Modul-Doku) — niemals als
                     // "der Live-Stand ist jetzt leer" interpretieren und
                     // dementsprechend nichts löschen.
                     println!("  0 Modelle gemeldet — nichts entfernt; Anmeldung/Endpunkt prüfen.");
-                    add_catalog_fallback_models(&profile, name)?;
-                    continue;
                 }
-                let protected = protected_model_ids(&config, name);
-                sync_provider_model_list(&profile, name, &filtered, prune, &protected)?;
-                sync_discovered_model_files(&models_dir, name, &filtered, prune, &protected)?;
+                match apply_scan(
+                    &context,
+                    name,
+                    models,
+                    scan_coverage(provider),
+                    free_only,
+                    prune,
+                ) {
+                    Ok((plan, output)) => {
+                        for line in scan_lines(&plan) {
+                            println!("{line}");
+                        }
+                        for warning in save_warnings(&output) {
+                            println!("  Hinweis: {warning}");
+                        }
+                    }
+                    Err(reason) => {
+                        println!("{name}: {reason}");
+                        failed.push(name.clone());
+                    }
+                }
             }
-            Err(error) => println!("{name}: {error}"),
+            Err(error) => {
+                println!("{name}: {error}");
+                failed.push(name.clone());
+            }
         }
+    }
+    if !failed.is_empty() {
+        return Err(operation_error(format!(
+            "Scan fehlgeschlagen für: {}",
+            failed.join(", ")
+        )));
     }
     Ok(())
 }
 
-/// Grund, warum `--prune` eine Modell-ID nicht löschen darf.
+/// Übergibt die ungefilterte Antwort eines Anbieters an die Modellverwaltung.
 ///
-/// Handgeschrieben nach Projektkonvention (kein `anyhow`/`thiserror`);
-/// [`fmt::Display`] liefert den in der CLI-Ausgabe verwendeten Text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProtectionReason {
-    /// Aktiv als `default_model`, `uia_model`, `uia_worker_model`,
-    /// `session.title_model` oder eine interne Modellstelle
-    /// (`internal_models.*`) in Verwendung.
-    InUse,
-    /// Von einem anderen geladenen Provider oder einer Agent-Definition
-    /// referenziert, obwohl die Modell-ID formal einem anderen Provider
-    /// zugeordnet ist (siehe Modul-Doku: `providers/foundry.toml` kann
-    /// `openai/gpt-5.6-terra` referenzieren).
-    Referenced(String),
-}
-
-impl fmt::Display for ProtectionReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProtectionReason::InUse => write!(formatter, "in Verwendung"),
-            ProtectionReason::Referenced(source) => {
-                write!(formatter, "referenziert von {source}")
-            }
-        }
-    }
-}
-
-/// Sammelt die Modell-IDs, die `--prune` niemals löschen darf — unabhängig
-/// davon, ob der gerade gescannte Provider (`provider_name`) sie noch meldet.
-///
-/// Zwei Quellen werden zusammengeführt:
-/// 1. **In Verwendung**: `default_model` (unter `default_provider`),
-///    `uia_model` sowie `uia_worker_model` (beide unter `uia_provider`,
-///    sonst `default_provider`), das veraltete `session.title_model`
-///    (Fallback auf `default_provider`) sowie jede gesetzte interne
-///    Modellstelle (`internal_models.*`, siehe
-///    [`harw_config::InternalModelPoint::ALL`]).
-/// 2. **Cross-Referenz**: jede Modell-ID, die ein *anderer* geladener
-///    Provider in seiner eigenen `models`-Auswahl führt, oder die eine
-///    geladene Agent-Definition (`AgentToml::models`) referenziert. Das
-///    deckt den Fall ab, dass `providers/foundry.toml` `models =
-///    ["gpt-5.6-terra"]` führt, obwohl `models/gpt-5.6-terra.toml` formal
-///    dem Provider `openai` gehört — ein Prune von `openai` darf diese ID
-///    nicht löschen, sonst bricht der Start an der hängenden Referenz.
-///    `provider_name`s eigene Auswahlliste zählt hier bewusst nicht mit,
-///    sonst würde Prune der Auswahlliste selbst nie greifen (siehe
-///    `sync_provider_model_list`, das genau diese Liste durchläuft).
-fn protected_model_ids(
-    config: &harw_config::ResolvedConfig,
-    provider_name: &str,
-) -> BTreeMap<String, ProtectionReason> {
-    let mut protected = BTreeMap::new();
-    let harness = &config.harness;
-    let default_provider = harness.default_provider.as_deref();
-
-    if default_provider == Some(provider_name) {
-        if let Some(id) = &harness.default_model {
-            protected.insert(id.clone(), ProtectionReason::InUse);
-        }
-        if let Some(id) = &harness.session.title_model {
-            protected.insert(id.clone(), ProtectionReason::InUse);
-        }
-    }
-
-    let uia_provider = harness.uia_provider.as_deref().or(default_provider);
-    if uia_provider == Some(provider_name)
-        && let Some(id) = &harness.uia_model
-    {
-        protected.insert(id.clone(), ProtectionReason::InUse);
-    }
-
-    // uia_worker_model ist an uia_provider gekoppelt (dieselbe Or-Kette wie
-    // beim uia_model-Block oben, nicht default_provider direkt): geschützt
-    // wird die ID nur, wenn ihr im Katalog geführter Provider (der gerade
-    // gescannte `provider_name`) mit dem effektiven `uia_provider`
-    // übereinstimmt. Zeigt `uia_worker_model` inkonsistent auf ein anderes
-    // Provider-Katalog-Modell, greift dieser Block nicht — das ist reine
-    // Prune-Schutzlogik, die Ablehnung der Inkonsistenz selbst passiert an
-    // anderer Stelle.
-    if uia_provider == Some(provider_name)
-        && let Some(id) = &harness.uia_worker_model
-    {
-        protected.insert(id.clone(), ProtectionReason::InUse);
-    }
-
-    for point in harw_config::InternalModelPoint::ALL {
-        let Some(choice) = harness.internal_models.choice(point) else {
-            continue;
-        };
-        let choice_provider = choice.provider.as_deref().or(default_provider);
-        if choice_provider == Some(provider_name)
-            && let Some(id) = &choice.model
-        {
-            protected.insert(id.clone(), ProtectionReason::InUse);
-        }
-    }
-
-    let mut other_provider_names: Vec<&String> = config.providers.keys().collect();
-    other_provider_names.sort();
-    for name in other_provider_names {
-        if name == provider_name {
-            continue;
-        }
-        for id in &config.providers[name].models {
-            protected
-                .entry(id.clone())
-                .or_insert_with(|| ProtectionReason::Referenced(name.clone()));
-        }
-    }
-
-    let mut agent_names: Vec<&String> = config.agents.keys().collect();
-    agent_names.sort();
-    for name in agent_names {
-        for id in &config.agents[name].models {
-            protected
-                .entry(id.clone())
-                .or_insert_with(|| ProtectionReason::Referenced(format!("{name} (Agent)")));
-        }
-    }
-
-    protected
-}
-
-/// Ohne `prune`: lässt die TUI-Auswahl unverändert und meldet nur, welche
-/// bereits gewählten IDs der Provider nicht mehr führt ("nicht mehr
-/// gemeldet"). Mit `prune`: entfernt genau diese nicht mehr gemeldeten IDs —
-/// außer sie stehen in `protected` (dann "behalten (in Verwendung)"). Neue
-/// Live-Modelle werden nie automatisch gewählt; dafür dienen `harw models
-/// add` und der Picker. Bei leerem `discovered` (sollte den Aufrufer nie
-/// erreichen, siehe [`run_scan`]) wird zur Sicherheit ebenfalls nichts
-/// verändert.
-fn sync_provider_model_list(
-    profile: &Path,
-    provider_name: &str,
-    discovered: &[DiscoveredModel],
+/// # Errors
+/// Hindernis oder Fehler der Modellverwaltung.
+fn apply_scan(
+    ctx: &OpContext,
+    provider: &str,
+    reported: Vec<DiscoveredModel>,
+    coverage: ScanCoverage,
+    free_only: bool,
     prune: bool,
-    protected: &BTreeMap<String, ProtectionReason>,
-) -> Result<(), ModelsError> {
-    if discovered.is_empty() {
-        return Ok(());
+) -> Result<(ChangePlan, OpOutput), String> {
+    let change = ModelChange::Scan {
+        provider: provider.to_owned(),
+        reported,
+        coverage,
+        free_only,
+        prune,
+    };
+    let plan = model_admin::plan(ctx, &change).map_err(admin_message)?;
+    if !plan.blocked_by.is_empty() {
+        return Err(blocked_message(&plan));
     }
-    if !provider_name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(ModelsError::Toml {
-            path: profile.join("providers"),
-            reason: "ungültiger Provider-Name für Modell-Synchronisation".to_owned(),
-        });
-    }
-    let path = profile
-        .join("providers")
-        .join(format!("{provider_name}.toml"));
-    let document = open_document(&path)?;
-    let source = document.to_string();
-    let provider: harw_config::ProviderToml =
-        toml::from_str(&source).map_err(|error| ModelsError::Toml {
-            path: path.clone(),
-            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
-        })?;
-    let live = discovered
-        .iter()
-        .map(|model| model.id.as_str())
-        .collect::<BTreeSet<_>>();
-
-    if !prune {
-        for id in &provider.models {
-            if !live.contains(id.as_str()) {
-                println!("  nicht mehr gemeldet (Auswahl): {id}");
-            }
-        }
-        return Ok(());
-    }
-
-    let mut ids = BTreeSet::new();
-    for id in &provider.models {
-        if live.contains(id.as_str()) {
-            ids.insert(id.clone());
-        } else if let Some(reason) = protected.get(id.as_str()) {
-            println!("  behalten ({reason}): {id}");
-            ids.insert(id.clone());
-        } else {
-            println!("  entfernt (Auswahl): {id}");
-        }
-    }
-    write_provider_model_list(&path, ids)
+    let output = model_admin::apply(ctx, &plan).map_err(admin_message)?;
+    Ok((plan, output))
 }
 
-fn write_provider_model_list(
-    path: &Path,
-    ids: impl IntoIterator<Item = String>,
-) -> Result<(), ModelsError> {
-    let mut document = open_document(path)?;
-    let mut models = toml_edit::Array::new();
-    for id in ids.into_iter().collect::<BTreeSet<_>>() {
-        models.push(id);
+/// Ob die Liste des Anbieters vollständig ist. Beim ChatGPT-Plan fehlen
+/// versteckte Einträge, und Codex filtert nach Client-Version.
+fn scan_coverage(provider: &harw_config::ProviderToml) -> ScanCoverage {
+    if provider.api == harw_provider_http::CHATGPT_PLAN_API
+        || provider
+            .auth
+            .as_ref()
+            .is_some_and(harw_provider_http::is_codex_login_reference)
+    {
+        ScanCoverage::Filtered
+    } else {
+        ScanCoverage::Complete
     }
-    document["models"] = toml_edit::value(models);
-    write_atomic(path, document.to_string().as_bytes())
+}
+
+/// Was ein Scan geändert hat, ohne jeden einzelnen Dateischritt.
+fn scan_lines(plan: &ChangePlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(report) = &plan.scan {
+        lines.extend(report.added.iter().map(|id| format!("  hinzugefügt: {id}")));
+        lines.extend(report.updated.iter().map(|update| {
+            format!(
+                "  geändert: {} {}: {} -> {}",
+                update.id,
+                update.field,
+                update.before.as_deref().unwrap_or("unbekannt"),
+                update.after
+            )
+        }));
+        lines.extend(
+            report
+                .missing
+                .iter()
+                .filter(|id| {
+                    !report.pruned.contains(*id)
+                        && !report.kept_in_use.iter().any(|(kept, _)| kept == *id)
+                })
+                .map(|id| format!("  nicht mehr gemeldet: {id}")),
+        );
+        lines.extend(report.pruned.iter().map(|id| format!("  entfernt: {id}")));
+        lines.extend(report.kept_in_use.iter().map(|(id, uses)| {
+            if uses.is_empty() {
+                format!("  behalten (Verwendungen nicht vollständig lesbar): {id}")
+            } else {
+                let names: BTreeSet<&str> = uses.iter().map(|usage| usage.usage.name()).collect();
+                let names: Vec<&str> = names.into_iter().collect();
+                format!("  behalten (in Verwendung: {}): {id}", names.join(", "))
+            }
+        }));
+        lines.extend(
+            report
+                .removed_still_reported
+                .iter()
+                .map(|id| format!("  früher entfernt, wird weiter gemeldet: {id}")),
+        );
+        lines.extend(
+            report
+                .suggested
+                .iter()
+                .map(|id| format!("  Vorschlag aus dem Katalog, nicht übernommen: {id}")),
+        );
+        lines.extend(
+            report
+                .skipped
+                .iter()
+                .map(|(id, reason)| format!("  übersprungen ({reason}): {id}")),
+        );
+    }
+    lines.extend(
+        plan.warnings
+            .iter()
+            .map(|warning| format!("  Hinweis: {warning}")),
+    );
+    lines
 }
 
 fn parse_model_target(target: &str) -> Result<(&str, &str), ModelsError> {
@@ -721,54 +950,17 @@ fn provider_path(profile: &Path, provider: &str) -> PathBuf {
     profile.join("providers").join(format!("{provider}.toml"))
 }
 
-/// `true`, wenn `base_url` erkennbar ein unkonfigurierter Platzhalter ist
-/// (z. B. `cf-worker`: `https://<dein-worker>.example/v1`, `custom`:
-/// `https://example.invalid/v1`, siehe `harw-model-catalog/src/providers.toml`).
-/// Für einen solchen Endpunkt gibt es keinen echten Live-Host, gegen den ein
-/// Katalog-Fallback sinnvoll wäre.
-fn has_placeholder_base_url(base_url: &str) -> bool {
-    base_url.contains('<') || base_url.contains(".example/") || base_url.contains("example.invalid")
-}
-
-/// Ergänzt nach einem Scan mit 0 gemeldeten Live-Modellen (siehe [`run_scan`])
-/// die Provider-Auswahl (`providers/<name>.toml`, Feld `models`) additiv um
-/// die im eingebetteten Katalog (`harw_model_catalog::embedded_catalog`)
-/// geführten Modell-IDs dieses Providers, sofern sie dort noch nicht
-/// enthalten sind. Löscht niemals etwas. Ohne passenden Katalog-Eintrag oder
-/// bei einem erkennbaren Platzhalter-`base_url` (siehe
-/// [`has_placeholder_base_url`]) passiert nichts.
-fn add_catalog_fallback_models(profile: &Path, provider_name: &str) -> Result<(), ModelsError> {
-    let Some(catalog_entry) = harw_model_catalog::embedded_catalog()
-        .into_iter()
-        .find(|entry| entry.id == provider_name)
-    else {
-        return Ok(());
-    };
-
-    let path = provider_path(profile, provider_name);
-    let document = open_document(&path)?;
-    let source = document.to_string();
-    let provider: harw_config::ProviderToml =
-        toml::from_str(&source).map_err(|error| ModelsError::Toml {
-            path: path.clone(),
-            reason: harw_config::ConfigError::toml_reason(&source, error.span(), error.message()),
-        })?;
-    if has_placeholder_base_url(&provider.base_url) {
-        return Ok(());
+fn write_provider_model_list(
+    path: &Path,
+    ids: impl IntoIterator<Item = String>,
+) -> Result<(), ModelsError> {
+    let mut document = open_document(path)?;
+    let mut models = toml_edit::Array::new();
+    for id in ids.into_iter().collect::<BTreeSet<_>>() {
+        models.push(id);
     }
-
-    let mut ids = provider.models.iter().cloned().collect::<BTreeSet<_>>();
-    let mut added_any = false;
-    for id in &catalog_entry.models {
-        if ids.insert(id.clone()) {
-            println!("  hinzugefügt (Katalog, nicht live bestätigt): {id}");
-            added_any = true;
-        }
-    }
-    if added_any {
-        write_provider_model_list(&path, ids)?;
-    }
-    Ok(())
+    document["models"] = toml_edit::value(models);
+    write_atomic(path, document.to_string().as_bytes())
 }
 
 fn add_model(home: &Path, target: &str) -> Result<(), ModelsError> {
@@ -800,33 +992,6 @@ fn add_model(home: &Path, target: &str) -> Result<(), ModelsError> {
     selected.insert(model_id.to_owned());
     write_provider_model_list(&provider_path(&profile, provider_name), selected)?;
     println!("{provider_name}/{model_id} hinzugefügt.");
-    Ok(())
-}
-
-fn delete_model(home: &Path, target: &str) -> Result<(), ModelsError> {
-    let (provider_name, model_id) = parse_model_target(target)?;
-    let (config, profile) = load_config_and_profile(home)?;
-    let provider =
-        config
-            .providers
-            .get(provider_name)
-            .ok_or_else(|| ModelsError::ProviderNotFound {
-                name: provider_name.to_owned(),
-            })?;
-    let mut selected = provider.models.iter().cloned().collect::<BTreeSet<_>>();
-    selected.remove(model_id);
-    write_provider_model_list(&provider_path(&profile, provider_name), selected)?;
-    let model_path = profile.join("models").join(model_filename(model_id));
-    if let Ok(metadata) = fs::symlink_metadata(&model_path)
-        && metadata.file_type().is_file()
-        && !metadata.file_type().is_symlink()
-    {
-        fs::remove_file(&model_path).map_err(|source| ModelsError::Io {
-            path: model_path,
-            source,
-        })?;
-    }
-    println!("{provider_name}/{model_id} entfernt.");
     Ok(())
 }
 
@@ -864,8 +1029,13 @@ fn run_model_picker_with(
             // Abgeschaltete Angebote gar nicht erst anbieten (weder als Zeile noch
             // in der Anfangsauswahl); abgekündigte bleiben wählbar und werden
             // einmal vor dem Picker gemeldet.
-            let (picker_provider, deprecated, retired) =
-                lifecycle_filtered_picker_provider(name, models, &provider.models, now);
+            let (picker_provider, deprecated, retired) = lifecycle_filtered_picker_provider(
+                name,
+                &provider.base_url,
+                models,
+                &provider.models,
+                now,
+            );
             deprecated_warnings.extend(deprecated);
             retired_notes.extend(retired);
             picker_provider
@@ -914,19 +1084,29 @@ fn lifecycle_now() -> Timestamp {
 /// abgeschaltete Modelle fehlen in der wählbaren Liste und erscheinen als
 /// `"{provider}/{modell}: abgeschaltet — {Fehler}"`. Modelle ohne Eintrag in
 /// der Lebenszyklus-Tabelle bleiben unverändert wählbar.
+///
+/// Nachgeschlagen wird beim Anbieter hinter `base_url`
+/// ([`lifecycle_vendor`]); die Texte nennen den konfigurierten Namen.
 fn partition_lifecycle(
     provider: &str,
+    base_url: &str,
     models: Vec<String>,
     now: Timestamp,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut selectable = Vec::with_capacity(models.len());
     let mut deprecated_warnings = Vec::new();
     let mut retired_notes = Vec::new();
+    let vendor = lifecycle_vendor(provider, base_url);
+    let entries = bundled_lifecycles();
     for model in models {
-        match harw_model_catalog::lifecycle::enforce_explicit(provider, &model, now) {
-            Ok(None) => selectable.push(model),
-            Ok(Some(warning)) => {
-                deprecated_warnings.push(warning);
+        let Some(entry) = lookup(&entries, vendor, &model) else {
+            selectable.push(model);
+            continue;
+        };
+        match entry.lifecycle.check_explicit(provider, &model, now) {
+            Ok(ExplicitSelection::Ok) => selectable.push(model),
+            Ok(ExplicitSelection::Deprecated { replacements }) => {
+                deprecated_warnings.push(deprecation_warning(provider, &model, &replacements));
                 selectable.push(model);
             }
             Err(error) => retired_notes.push(format!("{provider}/{model}: abgeschaltet — {error}")),
@@ -947,13 +1127,15 @@ fn partition_lifecycle(
 /// zugleich Zeile und Teil der Auswahl sein kann.
 fn lifecycle_filtered_picker_provider(
     provider: &str,
+    base_url: &str,
     models: Vec<String>,
     configured: &[String],
     now: Timestamp,
 ) -> (harw_tui::ModelPickerProvider, Vec<String>, Vec<String>) {
-    let (models, mut deprecated, mut retired) = partition_lifecycle(provider, models, now);
+    let (models, mut deprecated, mut retired) =
+        partition_lifecycle(provider, base_url, models, now);
     let (selected, selected_deprecated, selected_retired) =
-        partition_lifecycle(provider, configured.to_vec(), now);
+        partition_lifecycle(provider, base_url, configured.to_vec(), now);
     deprecated.extend(selected_deprecated);
     retired.extend(selected_retired);
     deprecated.sort();
@@ -997,191 +1179,6 @@ fn print_discovered_model(model: &DiscoveredModel) {
         None => "",
     };
     println!("  {}{context}{output_limit}{price}{tools}", model.id);
-}
-
-/// Synchronisiert die Modell-Dateien eines Providers mit dessen erfolgreicher
-/// Live-Antwort. Vorhandene und neue IDs erhalten immer (auch ohne `prune`)
-/// eine frisch gerenderte Datei — das ist das "ADD". Ohne `prune` bleiben
-/// nicht mehr gemeldete Dateien unangetastet und werden nur als "nicht mehr
-/// gemeldet" ausgegeben. Mit `prune` werden sie gelöscht, außer ihre
-/// Modell-ID steht in `protected` (dann "behalten (in Verwendung)"). Fremde
-/// Provider, nicht lesbare TOML-Dateien und Symlinks bleiben absichtlich
-/// unangetastet. Bei leerem `discovered` (sollte den Aufrufer nie erreichen,
-/// siehe [`run_scan`]) wird zur Sicherheit ebenfalls nichts verändert.
-fn sync_discovered_model_files(
-    models_dir: &Path,
-    provider_name: &str,
-    discovered: &[DiscoveredModel],
-    prune: bool,
-    protected: &BTreeMap<String, ProtectionReason>,
-) -> Result<(), ModelsError> {
-    if discovered.is_empty() {
-        return Ok(());
-    }
-    let live: BTreeMap<&str, &DiscoveredModel> = discovered
-        .iter()
-        .map(|model| (model.id.as_str(), model))
-        .collect();
-    let mut existing = BTreeMap::<String, PathBuf>::new();
-
-    match fs::read_dir(models_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(|source| ModelsError::Io {
-                    path: models_dir.to_path_buf(),
-                    source,
-                })?;
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-                    continue;
-                }
-                let file_type = entry.file_type().map_err(|source| ModelsError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                if file_type.is_symlink() {
-                    println!("  übersprungen (Symlink): {}", path.display());
-                    continue;
-                }
-                let raw = fs::read_to_string(&path).map_err(|source| ModelsError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-                let model: harw_config::ModelToml = match toml::from_str(&raw) {
-                    Ok(model) => model,
-                    Err(_) => {
-                        println!(
-                            "  übersprungen (ungültiges Modell-TOML): {}",
-                            path.display()
-                        );
-                        continue;
-                    }
-                };
-                if model.provider != provider_name {
-                    continue;
-                }
-                if live.contains_key(model.id.as_str()) {
-                    existing.entry(model.id).or_insert(path);
-                } else if !prune {
-                    println!("  nicht mehr gemeldet: {}", path.display());
-                } else if let Some(reason) = protected.get(model.id.as_str()) {
-                    println!("  behalten ({reason}): {}", path.display());
-                } else {
-                    fs::remove_file(&path).map_err(|source| ModelsError::Io {
-                        path: path.clone(),
-                        source,
-                    })?;
-                    println!("  entfernt: {}", path.display());
-                }
-            }
-        }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ModelsError::Io {
-                path: models_dir.to_path_buf(),
-                source,
-            });
-        }
-    }
-
-    for model in live.values() {
-        let path = existing
-            .get(model.id.as_str())
-            .cloned()
-            .unwrap_or_else(|| models_dir.join(model_filename(&model.id)));
-        write_discovered_model_file(&path, provider_name, model)?;
-    }
-    Ok(())
-}
-
-/// Rendert einen durch einen erfolgreichen Provider-Scan bestätigten
-/// Modell-Eintrag atomar an seinen Zielpfad.
-fn write_discovered_model_file(
-    path: &Path,
-    provider_name: &str,
-    model: &DiscoveredModel,
-) -> Result<(), ModelsError> {
-    let models_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(models_dir).map_err(|source| ModelsError::Io {
-        path: models_dir.to_path_buf(),
-        source,
-    })?;
-    // Runde 7, Teil L3: Meldet der Server kein Kontextfenster (bzw. keine
-    // Werkzeug-Auskunft), bleibt ein von Hand eingetragener Wert der
-    // bisherigen Datei erhalten, statt beim erneuten Scan gelöscht zu werden.
-    // Das gilt nur für dasselbe Modell desselben Providers.
-    let previous = fs::read_to_string(path)
-        .ok()
-        .and_then(|content| toml::from_str::<harw_config::ModelToml>(&content).ok())
-        .filter(|previous| previous.provider == provider_name && previous.id == model.id);
-    let context_window = model.context_length.or_else(|| {
-        previous
-            .as_ref()
-            .and_then(|previous| previous.context_window)
-    });
-    let tool_calling = model.supports_tools.or_else(|| {
-        previous
-            .as_ref()
-            .and_then(|previous| previous.capabilities.tool_calling)
-    });
-    // Ein erneuter Scan hebt ein engeres lokales Ausgabelimit nicht an.
-    let max_tokens = previous
-        .as_ref()
-        .and_then(|previous| previous.max_tokens)
-        .into_iter()
-        .chain(model.max_output_tokens)
-        .filter(|limit| *limit > 0)
-        .min();
-    let toml_model = harw_config::ModelToml {
-        stream: None,
-        rate_limit: None,
-        id: model.id.clone(),
-        name: None,
-        provider: provider_name.to_owned(),
-        aliases: Vec::new(),
-        context_window,
-        max_tokens,
-        prompt_caching: None,
-        reasoning: false,
-        input_types: Vec::new(),
-        capabilities: harw_config::ModelCapabilitiesToml {
-            tool_use: model.supports_tools.unwrap_or(false),
-            streaming: false,
-            vision: false,
-            json_mode: false,
-            // Runde 7, Teil L7: `supported_parameters` ohne `"tools"` →
-            // `tool_calling = false`; der Provider bietet dann keine Werkzeuge an.
-            tool_calling,
-            // Unknown: images are sent and a model without image input answers
-            // with a visible server error (see `ModelCapabilitiesToml::image_input`).
-            image_input: None,
-            chat_reasoning_replay: None,
-            reasoning_replay: None,
-        },
-        default_reasoning_effort: None,
-    };
-    let rendered = toml::to_string_pretty(&toml_model).map_err(|error| ModelsError::Toml {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-    write_atomic(path, rendered.as_bytes())
-}
-
-/// Encode API identifiers as a single collision-free filename component.
-/// Minimal nachgebaut aus `crate::onboarding::model_filename` (siehe
-/// Modul-Doku): `onboarding.rs` gehört einem anderen Slice-Eigentümer.
-fn model_filename(id: &str) -> String {
-    let mut name = String::new();
-    for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
-            name.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(name, "%{byte:02X}");
-        }
-    }
-    name.push_str(".toml");
-    name
 }
 
 // ---------------------------------------------------------------------
@@ -1397,18 +1394,87 @@ fn ensure_table<'a>(
 }
 
 // ---------------------------------------------------------------------
-// `harw models default …` — derselbe Schreibpfad wie `harw settings model default`.
+// `harw models default …`
 // ---------------------------------------------------------------------
 
-/// Setzt `default_model` in der globalen Profil-Config. Minimal nachgebaut
-/// aus `crate::settings::set_default_model` (siehe Moduldoku): dasselbe
-/// Verhalten, ohne einen privaten Helfer des Schwestermoduls zu importieren.
-fn set_default_model(home: &Path, id: &str) -> Result<(), ModelsError> {
+/// Setzt `default_provider` und `default_model` zusammen in der globalen
+/// Profil-Config. Gelesen und geprüft wird unter der Dateisperre; bei einem
+/// Fehler wird nichts geschrieben.
+fn set_default_model(home: &Path, input: &str) -> Result<ModelRef, ModelsError> {
     let path = global_config_path(home)?;
-    let mut writer = ConfigWriter::open(&path)?;
-    writer.set_value("default_model", value(id))?;
+    let mut writer = ConfigWriter::open_locked(&path)?;
+    let (config, _profile) = load_config_and_profile(home)?;
+    let target = resolve_default_target(&config, input)?;
+    writer.set_value("default_provider", value(target.provider.as_str()))?;
+    writer.set_value("default_model", value(target.id.as_str()))?;
     writer.save()?;
-    Ok(())
+    Ok(target)
+}
+
+/// Liest `anbieter/modell`, eine Modell-ID oder einen Alias.
+///
+/// Eine ID kann selbst `/` enthalten. Ohne passenden Anbieter davor gilt die
+/// ganze Eingabe als ID, gesucht nur bei aktivierten Anbietern.
+fn resolve_default_target(
+    config: &harw_config::ResolvedConfig,
+    input: &str,
+) -> Result<ModelRef, ModelsError> {
+    let knows = |provider: &str, id: &str| {
+        config
+            .models_of(provider)
+            .iter()
+            .any(|model| model.id == id)
+            || config
+                .providers
+                .get(provider)
+                .is_some_and(|entry| entry.models.iter().any(|model| model == id))
+    };
+    if let Some((provider, id)) = input.split_once('/')
+        && let Some(entry) = config.providers.get(provider)
+        && knows(provider, id)
+    {
+        if !entry.enabled {
+            return Err(ModelsError::ProviderDisabled {
+                provider: provider.to_owned(),
+            });
+        }
+        return Ok(ModelRef::new(provider, id));
+    }
+    let enabled: Vec<&String> = config
+        .providers
+        .iter()
+        .filter(|(_, provider)| provider.enabled)
+        .map(|(name, _)| name)
+        .collect();
+    let mut matches: Vec<ModelRef> = enabled
+        .iter()
+        .filter(|name| knows(name, input))
+        .map(|name| ModelRef::new(name.as_str(), input))
+        .collect();
+    if matches.is_empty() {
+        for name in &enabled {
+            for model in config.models_of(name) {
+                if model.aliases.iter().any(|alias| alias == input) {
+                    matches.push(ModelRef::new(name.as_str(), model.id.as_str()));
+                }
+            }
+        }
+    }
+    matches.sort();
+    matches.dedup();
+    match matches.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(ModelsError::UnknownModel {
+            id: input.to_owned(),
+        }),
+        several => Err(ModelsError::AmbiguousModel {
+            id: input.to_owned(),
+            pairs: several
+                .iter()
+                .map(|target| format!("{}/{}", target.provider, target.id))
+                .collect(),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1460,8 +1526,144 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<(), ModelsError> {
     })
 }
 
+/// Ein Home mit Anbietern und Modellen für die Tests der Modellverwaltung.
+#[cfg(test)]
+pub(crate) mod admin_fixture {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use harw_config::ExternalUse;
+    use harw_operations::OpContext;
+    use harw_ops::model_admin::{ModelUseSource, SharedModelTestBackend, SharedModelUseSource};
+
+    use crate::test_support::{TestResult, ctx};
+
+    struct NoUses;
+
+    impl ModelUseSource for NoUses {
+        fn uses(&self) -> Result<Vec<ExternalUse>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Anbieter `a` (Liste `main`, `old`; `main` ist die Vorgabe) und `b`
+    /// (leere Liste, ebenfalls ein Modell `old`).
+    pub(crate) struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        pub(crate) fn new() -> TestResult<Self> {
+            let fixture = Self {
+                dir: tempfile::tempdir().map_err(ctx("tempdir"))?,
+            };
+            fixture.write(
+                "config.toml",
+                "default_provider = \"a\"\ndefault_model = \"main\"\n",
+            )?;
+            fixture.provider("a", "https://a.example.test/v1", &["main", "old"], "")?;
+            fixture.provider("b", "https://b.example.test/v1", &[], "")?;
+            fixture.model("a-main", "a", "main", "context_window = 1000\n")?;
+            fixture.model("a-old", "a", "old", "")?;
+            fixture.model("ganz-anders", "b", "old", "")?;
+            std::fs::create_dir_all(fixture.dir.path().join("project")).map_err(ctx("Projekt"))?;
+            Ok(fixture)
+        }
+
+        pub(crate) fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+
+        /// Pfad im Profil `default`.
+        pub(crate) fn path(&self, relative: &str) -> PathBuf {
+            self.home().join("profiles/default").join(relative)
+        }
+
+        pub(crate) fn write(&self, relative: &str, text: &str) -> TestResult {
+            let path = self.path(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(ctx("Verzeichnis"))?;
+            }
+            std::fs::write(path, text).map_err(ctx("Datei schreiben"))
+        }
+
+        pub(crate) fn read(&self, relative: &str) -> TestResult<String> {
+            std::fs::read_to_string(self.path(relative)).map_err(ctx("Datei lesen"))
+        }
+
+        pub(crate) fn provider(
+            &self,
+            name: &str,
+            base_url: &str,
+            models: &[&str],
+            extra: &str,
+        ) -> TestResult {
+            self.write(
+                &format!("providers/{name}.toml"),
+                &format!(
+                    "name = {name:?}\napi = \"openai-chat\"\nbase_url = {base_url:?}\n\
+                     auth = \"env:HARW_TEST_UNUSED\"\nmodels = {models:?}\n{extra}"
+                ),
+            )
+        }
+
+        pub(crate) fn model(
+            &self,
+            file: &str,
+            provider: &str,
+            id: &str,
+            extra: &str,
+        ) -> TestResult {
+            self.write(
+                &format!("models/{file}.toml"),
+                &format!("id = {id:?}\nprovider = {provider:?}\n{extra}"),
+            )
+        }
+
+        pub(crate) fn context_with(
+            &self,
+            uses: Option<SharedModelUseSource>,
+            test: Option<SharedModelTestBackend>,
+        ) -> TestResult<OpContext> {
+            let resolved = crate::runtime_entry::profile_memory_context(
+                &self.home(),
+                &self.dir.path().join("project"),
+            )
+            .map_err(ctx("Home-Kontext"))?;
+            super::admin_context_with(resolved, uses, test).map_err(ctx("Kontext"))
+        }
+
+        /// Kontext mit einer leeren Quelle der persönlichen UIAs.
+        pub(crate) fn context(&self) -> TestResult<OpContext> {
+            self.context_with(Some(Arc::new(NoUses)), None)
+        }
+
+        /// Alle Dateien mit Inhalt, ohne Sperrdateien.
+        pub(crate) fn snapshot(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+            let mut files = BTreeMap::new();
+            let mut open = vec![self.dir.path().to_path_buf()];
+            while let Some(directory) = open.pop() {
+                for entry in std::fs::read_dir(&directory).map_err(ctx("Verzeichnis lesen"))? {
+                    let path = entry.map_err(ctx("Eintrag"))?.path();
+                    if path.is_dir() {
+                        open.push(path);
+                    } else if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
+                        let bytes = std::fs::read(&path).map_err(ctx("Datei lesen"))?;
+                        files.insert(path, bytes);
+                    }
+                }
+            }
+            Ok(files)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use super::admin_fixture::Fixture;
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx, some_or};
 
@@ -1527,6 +1729,7 @@ mod tests {
         let now = lifecycle_test_now()?;
         let (selectable, deprecated, retired_notes) = partition_lifecycle(
             retired.provider,
+            "https://api.mistral.ai/v1",
             vec![retired.model.to_owned(), "unbekanntes-modell".to_owned()],
             now,
         );
@@ -1559,6 +1762,7 @@ mod tests {
         let now = lifecycle_test_now()?;
         let (selectable, deprecated, retired_notes) = partition_lifecycle(
             "anthropic",
+            "https://api.anthropic.com/v1",
             vec!["claude-sonnet-4-5-20250929".to_owned()],
             now,
         );
@@ -1591,6 +1795,7 @@ mod tests {
         // Zeile und Auswahl enthalten das abgeschaltete Angebot.
         let (picker, deprecated, retired_notes) = lifecycle_filtered_picker_provider(
             retired.provider,
+            "https://api.mistral.ai/v1",
             configured.clone(),
             &configured,
             now,
@@ -1622,6 +1827,7 @@ mod tests {
         // Das abgeschaltete Angebot steht nur in der Auswahl, nicht in den Zeilen.
         let (picker, _, retired_notes) = lifecycle_filtered_picker_provider(
             retired.provider,
+            "https://api.mistral.ai/v1",
             vec![live.clone()],
             &configured,
             now,
@@ -1638,8 +1844,13 @@ mod tests {
     fn deprecated_models_stay_in_the_initial_selection() -> TestResult {
         let now = lifecycle_test_now()?;
         let configured = vec!["claude-sonnet-4-5-20250929".to_owned()];
-        let (picker, deprecated, retired_notes) =
-            lifecycle_filtered_picker_provider("anthropic", configured.clone(), &configured, now);
+        let (picker, deprecated, retired_notes) = lifecycle_filtered_picker_provider(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            configured.clone(),
+            &configured,
+            now,
+        );
         assert_eq!(picker.models, configured);
         assert_eq!(
             picker.selected,
@@ -1653,76 +1864,268 @@ mod tests {
         Ok(())
     }
 
+    fn refused(result: Result<(), String>) -> TestResult<String> {
+        match result {
+            Err(message) => Ok(message),
+            Ok(()) => Err(TestError::Unexpected("Ablehnung erwartet".into())),
+        }
+    }
+
+    const YES: ChangeOptions = ChangeOptions {
+        yes: true,
+        dry_run: false,
+        output: OutputFormat::Text,
+    };
+
+    #[test]
+    fn remove_deletes_only_the_named_providers_file() -> TestResult {
+        let fixture = Fixture::new()?;
+        let other = fixture.read("models/ganz-anders.toml")?;
+        let context = fixture.context()?;
+        let mut asked = 0;
+        remove_model(
+            &context,
+            &ModelRef::new("a", "old"),
+            ChangeOptions::default(),
+            &mut |_| {
+                asked += 1;
+                Ok(true)
+            },
+        )
+        .map_err(ctx("entfernen"))?;
+        assert_eq!(asked, 1);
+        assert!(!fixture.path("models/a-old.toml").exists());
+        assert_eq!(fixture.read("models/ganz-anders.toml")?, other);
+        Ok(())
+    }
+
+    #[test]
+    fn a_used_model_stays_even_with_yes() -> TestResult {
+        let fixture = Fixture::new()?;
+        let context = fixture.context()?;
+        let before = fixture.snapshot()?;
+        let mut asked = false;
+        let message = refused(remove_model(
+            &context,
+            &ModelRef::new("a", "main"),
+            YES,
+            &mut |_| {
+                asked = true;
+                Ok(true)
+            },
+        ))?;
+        assert!(message.starts_with("Nicht geändert:"), "{message}");
+        assert!(message.contains("Wird benutzt"), "{message}");
+        assert!(!asked);
+        assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn removal_without_a_use_source_is_refused() -> TestResult {
+        let fixture = Fixture::new()?;
+        let context = fixture.context_with(None, None)?;
+        let before = fixture.snapshot()?;
+        refused(remove_model(
+            &context,
+            &ModelRef::new("a", "old"),
+            YES,
+            &mut |_| Ok(true),
+        ))?;
+        assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn removal_without_consent_changes_nothing_and_yes_does_not_ask() -> TestResult {
+        let fixture = Fixture::new()?;
+        let context = fixture.context()?;
+        let target = ModelRef::new("a", "old");
+        let before = fixture.snapshot()?;
+        for answer in [Ok(false), Err("kein Terminal".to_owned())] {
+            refused(remove_model(
+                &context,
+                &target,
+                ChangeOptions::default(),
+                &mut |_| answer.clone(),
+            ))?;
+            assert_eq!(fixture.snapshot()?, before);
+        }
+        let preview = ChangeOptions {
+            dry_run: true,
+            ..ChangeOptions::default()
+        };
+        remove_model(&context, &target, preview, &mut |_| {
+            Err("darf nicht fragen".to_owned())
+        })
+        .map_err(ctx("Vorschau"))?;
+        assert_eq!(fixture.snapshot()?, before);
+
+        remove_model(&context, &target, YES, &mut |_| {
+            Err("darf nicht fragen".to_owned())
+        })
+        .map_err(ctx("entfernen"))?;
+        assert!(!fixture.path("models/a-old.toml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_allow_list_entry_stays() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.provider("c", "https://c.example.test/v1", &["only"], "")?;
+        fixture.model("c-only", "c", "only", "")?;
+        let context = fixture.context()?;
+        let before = fixture.snapshot()?;
+        refused(remove_model(
+            &context,
+            &ModelRef::new("c", "only"),
+            YES,
+            &mut |_| Ok(true),
+        ))?;
+        assert_eq!(fixture.snapshot()?, before);
+        Ok(())
+    }
+
+    fn reported(id: &str, price: Option<f64>) -> DiscoveredModel {
+        DiscoveredModel {
+            id: id.to_owned(),
+            context_length: None,
+            max_output_tokens: None,
+            input_price_per_mtok: price,
+            output_price_per_mtok: price,
+            supports_tools: None,
+        }
+    }
+
+    #[test]
+    fn a_scan_with_zero_models_changes_nothing_and_only_suggests() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.provider("openai", "https://api.openai.com/v1", &["kept"], "")?;
+        fixture.model("openai-kept", "openai", "kept", "")?;
+        let context = fixture.context()?;
+        let before = fixture.snapshot()?;
+        let (plan, _output) = apply_scan(
+            &context,
+            "openai",
+            Vec::new(),
+            ScanCoverage::Complete,
+            false,
+            true,
+        )
+        .map_err(ctx("Scan"))?;
+        assert_eq!(fixture.snapshot()?, before);
+        let report = some_or(plan.scan.as_ref(), "Scanbericht")?;
+        assert!(!report.suggested.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn free_only_with_prune_keeps_reported_paid_models() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.provider(
+            "a",
+            "https://a.example.test/v1",
+            &["main", "old", "paid"],
+            "",
+        )?;
+        fixture.model("a-paid", "a", "paid", "")?;
+        let context = fixture.context()?;
+        apply_scan(
+            &context,
+            "a",
+            vec![
+                reported("main", None),
+                reported("paid", Some(1.0)),
+                reported("gratis", Some(0.0)),
+            ],
+            ScanCoverage::Complete,
+            true,
+            true,
+        )
+        .map_err(ctx("Scan"))?;
+        let provider: harw_config::ProviderToml =
+            toml::from_str(&fixture.read("providers/a.toml")?).map_err(ctx("Anbieter"))?;
+        assert!(provider.models.contains(&"paid".to_owned()));
+        assert!(provider.models.contains(&"main".to_owned()));
+        assert!(!provider.models.contains(&"old".to_owned()));
+        assert!(fixture.path("models/a-paid.toml").exists());
+        assert!(!fixture.path("models/a-old.toml").exists());
+        assert!(fixture.path("models/ganz-anders.toml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn default_sets_provider_and_model_together() -> TestResult {
+        let fixture = Fixture::new()?;
+        fixture.model("b-vendor", "b", "vendor/model", "")?;
+        fixture.provider(
+            "off",
+            "https://off.example.test/v1",
+            &["main"],
+            "enabled = false\n",
+        )?;
+        let home = fixture.home();
+        let saved = |fixture: &Fixture| -> TestResult<(Option<String>, Option<String>)> {
+            let writer = ConfigWriter::open(&fixture.path("config.toml")).map_err(ctx("Config"))?;
+            Ok((
+                writer.get_value("default_provider"),
+                writer.get_value("default_model"),
+            ))
+        };
+        let pair = |provider: &str, id: &str| (Some(provider.to_owned()), Some(id.to_owned()));
+
+        let before = fixture.read("config.toml")?;
+        let Err(error) = set_default_model(&home, "old") else {
+            return Err(TestError::Unexpected("mehrdeutige ID".into()));
+        };
+        assert!(matches!(error, ModelsError::AmbiguousModel { .. }));
+        let message = error.to_string();
+        assert!(message.contains("a/old, b/old"), "{message}");
+        assert!(matches!(
+            set_default_model(&home, "nirgends"),
+            Err(ModelsError::UnknownModel { .. })
+        ));
+        assert!(matches!(
+            set_default_model(&home, "off/main"),
+            Err(ModelsError::ProviderDisabled { .. })
+        ));
+        assert_eq!(fixture.read("config.toml")?, before);
+
+        set_default_model(&home, "b/old").map_err(ctx("Paar"))?;
+        assert_eq!(saved(&fixture)?, pair("b", "old"));
+        // Der deaktivierte Anbieter mit demselben Modell zählt nicht.
+        set_default_model(&home, "main").map_err(ctx("eindeutige ID"))?;
+        assert_eq!(saved(&fixture)?, pair("a", "main"));
+        set_default_model(&home, "vendor/model").map_err(ctx("ID mit Schrägstrich"))?;
+        assert_eq!(saved(&fixture)?, pair("b", "vendor/model"));
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_follows_the_service_address_and_names_the_provider() -> TestResult {
+        let now = lifecycle_test_now()?;
+        let model = vec!["claude-sonnet-4-5-20250929".to_owned()];
+        let (selectable, deprecated, _) = partition_lifecycle(
+            "claude-api",
+            "https://api.anthropic.com/v1",
+            model.clone(),
+            now,
+        );
+        assert_eq!(selectable, model);
+        let warning = some_or(deprecated.first(), "Warnung")?;
+        assert!(warning.contains("claude-api/"), "{warning}");
+
+        let (_, deprecated, retired_notes) =
+            partition_lifecycle("claude-api", "https://proxy.example/v1", model, now);
+        assert!(deprecated.is_empty() && retired_notes.is_empty());
+        Ok(())
+    }
+
     fn temp_home() -> TestResult<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let home = dir.path().join("harw-home");
         harw_home::ensure_home(&home).map_err(ctx("ensure_home"))?;
         Ok((dir, home))
-    }
-
-    /// Runde 7, Teil L3/L7: `harw provider scan` schreibt das gemeldete
-    /// Kontextfenster und `tool_calling`; ohne neue Angabe bleibt ein
-    /// vorhandener Wert erhalten. Beim Ausgabelimit gewinnt der engere Wert.
-    #[test]
-    fn test_scan_writes_context_window_and_keeps_manual_value() -> TestResult {
-        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
-        let path = dir.path().join("models").join("qwen3-8b.toml");
-        let scanned = DiscoveredModel {
-            id: "qwen3-8b".to_owned(),
-            context_length: Some(32_768),
-            max_output_tokens: None,
-            input_price_per_mtok: None,
-            output_price_per_mtok: None,
-            supports_tools: Some(false),
-        };
-        write_discovered_model_file(&path, "lmstudio", &scanned).map_err(ctx("first scan"))?;
-        let mut written: harw_config::ModelToml =
-            toml::from_str(&fs::read_to_string(&path).map_err(ctx("read model"))?)
-                .map_err(ctx("parse model"))?;
-        assert_eq!(written.context_window, Some(32_768));
-        assert_eq!(written.capabilities.tool_calling, Some(false));
-        assert_eq!(written.max_tokens, None);
-        written.max_tokens = Some(4_096);
-        fs::write(
-            &path,
-            toml::to_string(&written).map_err(ctx("serialize model"))?,
-        )
-        .map_err(ctx("set manual max_tokens"))?;
-
-        let rescanned = DiscoveredModel {
-            context_length: None,
-            max_output_tokens: Some(8_192),
-            supports_tools: None,
-            ..scanned
-        };
-        write_discovered_model_file(&path, "lmstudio", &rescanned).map_err(ctx("rescan"))?;
-        let kept: harw_config::ModelToml =
-            toml::from_str(&fs::read_to_string(&path).map_err(ctx("reread model"))?)
-                .map_err(ctx("reparse model"))?;
-        assert_eq!(kept.context_window, Some(32_768));
-        assert_eq!(kept.capabilities.tool_calling, Some(false));
-        assert_eq!(kept.max_tokens, Some(4_096));
-
-        for (reported, expected) in [(None, 4_096), (Some(2_048), 2_048)] {
-            let update = DiscoveredModel {
-                max_output_tokens: reported,
-                ..rescanned.clone()
-            };
-            write_discovered_model_file(&path, "lmstudio", &update).map_err(ctx("rescan"))?;
-            let saved: harw_config::ModelToml =
-                toml::from_str(&fs::read_to_string(&path).map_err(ctx("reread model"))?)
-                    .map_err(ctx("reparse model"))?;
-            assert_eq!(saved.max_tokens, Some(expected));
-        }
-
-        // Dieselbe Datei gehörte einem anderen Provider: dessen Limit gilt nicht.
-        write_discovered_model_file(&path, "vllm", &rescanned).map_err(ctx("other provider"))?;
-        let other: harw_config::ModelToml =
-            toml::from_str(&fs::read_to_string(&path).map_err(ctx("reread model"))?)
-                .map_err(ctx("reparse model"))?;
-        assert_eq!(other.provider, "vllm");
-        assert_eq!(other.max_tokens, Some(8_192));
-        Ok(())
     }
 
     #[test]
@@ -1732,14 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn test_model_filename_percent_encodes_slashes() {
-        assert_ne!(model_filename("a/b"), model_filename("a%2Fb"));
-        assert!(!model_filename("../../escape").contains('/'));
-        assert!(model_filename("nvidia/nemotron-3.5-lightning").ends_with(".toml"));
-    }
-
-    #[test]
-    fn add_then_delete_changes_only_the_selected_provider_models() -> TestResult {
+    fn add_selects_the_model_for_its_provider() -> TestResult {
         let (_guard, home) = temp_home()?;
         let profile = home.join("profiles/default");
         let providers = profile.join("providers");
@@ -1751,25 +2147,9 @@ mod tests {
             "name = \"acme\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/v1\"\nauth = \"env:ACME_TOKEN\"\nenabled = true\nmodels = []\n",
         )
         .map_err(ctx("provider"))?;
-        let live = harw_config::ModelToml {
-            stream: None,
-            rate_limit: None,
-            id: "model/with-slash".to_owned(),
-            name: None,
-            provider: "acme".to_owned(),
-            aliases: Vec::new(),
-            context_window: None,
-            max_tokens: None,
-            prompt_caching: None,
-            reasoning: false,
-            input_types: Vec::new(),
-            capabilities: harw_config::ModelCapabilitiesToml::default(),
-            default_reasoning_effort: None,
-        };
-        let cache_path = models.join(model_filename(&live.id));
         std::fs::write(
-            &cache_path,
-            toml::to_string(&live).map_err(ctx("serialize model"))?,
+            models.join("model.toml"),
+            "id = \"model/with-slash\"\nprovider = \"acme\"\n",
         )
         .map_err(ctx("model cache"))?;
 
@@ -1779,14 +2159,6 @@ mod tests {
         )
         .map_err(ctx("parse provider"))?;
         assert_eq!(provider.models, ["model/with-slash"]);
-
-        delete_model(&home, "acme/model/with-slash").map_err(ctx("delete model"))?;
-        let provider: harw_config::ProviderToml = toml::from_str(
-            &std::fs::read_to_string(providers.join("acme.toml")).map_err(ctx("read provider"))?,
-        )
-        .map_err(ctx("parse provider"))?;
-        assert!(provider.models.is_empty());
-        assert!(!cache_path.exists());
         Ok(())
     }
 
@@ -1824,568 +2196,6 @@ mod tests {
     }
 
     #[test]
-    fn scan_sync_replaces_live_models_and_removes_only_missing_provider_models() -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let models_dir = home.join("profiles/default/models");
-        std::fs::create_dir_all(&models_dir).map_err(ctx("models dir"))?;
-        let old = harw_config::ModelToml {
-            stream: None,
-            rate_limit: None,
-            id: "gone".to_owned(),
-            name: None,
-            provider: "acme".to_owned(),
-            aliases: Vec::new(),
-            context_window: None,
-            max_tokens: None,
-            prompt_caching: None,
-            reasoning: false,
-            input_types: Vec::new(),
-            capabilities: harw_config::ModelCapabilitiesToml::default(),
-            default_reasoning_effort: None,
-        };
-        let other = harw_config::ModelToml {
-            stream: None,
-            rate_limit: None,
-            provider: "other".to_owned(),
-            ..old.clone()
-        };
-        std::fs::write(
-            models_dir.join("gone.toml"),
-            toml::to_string(&old).map_err(ctx("serialize stale model"))?,
-        )
-        .map_err(ctx("write stale model"))?;
-        std::fs::write(
-            models_dir.join("other.toml"),
-            toml::to_string(&other).map_err(ctx("serialize other provider model"))?,
-        )
-        .map_err(ctx("write other provider model"))?;
-
-        let live = DiscoveredModel {
-            id: "current".to_owned(),
-            context_length: Some(262_144),
-            max_output_tokens: Some(128_000),
-            input_price_per_mtok: None,
-            output_price_per_mtok: None,
-            supports_tools: Some(true),
-        };
-        sync_discovered_model_files(&models_dir, "acme", &[live], true, &BTreeMap::new())
-            .map_err(ctx("sync models"))?;
-
-        assert!(!models_dir.join("gone.toml").exists());
-        assert!(models_dir.join("other.toml").exists());
-        let current: harw_config::ModelToml = toml::from_str(
-            &std::fs::read_to_string(models_dir.join("current.toml"))
-                .map_err(ctx("read current"))?,
-        )
-        .map_err(ctx("parse current"))?;
-        assert_eq!(current.provider, "acme");
-        assert_eq!(current.context_window, Some(262_144));
-        assert_eq!(current.max_tokens, Some(128_000));
-        assert!(current.capabilities.tool_use);
-        Ok(())
-    }
-
-    #[test]
-    fn scan_sync_updates_the_tui_provider_model_list_without_touching_auth() -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let profile = home.join("profiles/default");
-        let providers = profile.join("providers");
-        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
-        let path = providers.join("acme.toml");
-        std::fs::write(
-            &path,
-            "# keep this comment\nname = \"acme\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/v1\"\nauth = \"file:/home/test/.harw/secrets/acme.key\"\nmodels = [\"stale\", \"zeta\"]\n",
-        )
-        .map_err(ctx("write provider"))?;
-        let models = [
-            DiscoveredModel {
-                id: "zeta".to_owned(),
-                context_length: None,
-                max_output_tokens: None,
-                input_price_per_mtok: None,
-                output_price_per_mtok: None,
-                supports_tools: None,
-            },
-            DiscoveredModel {
-                id: "alpha".to_owned(),
-                context_length: None,
-                max_output_tokens: None,
-                input_price_per_mtok: None,
-                output_price_per_mtok: None,
-                supports_tools: None,
-            },
-        ];
-
-        sync_provider_model_list(&profile, "acme", &models, true, &BTreeMap::new())
-            .map_err(ctx("sync provider list"))?;
-
-        let content = std::fs::read_to_string(&path).map_err(ctx("read provider"))?;
-        assert!(content.contains("# keep this comment"));
-        assert!(content.contains("auth = \"file:/home/test/.harw/secrets/acme.key\""));
-        let provider: harw_config::ProviderToml =
-            toml::from_str(&content).map_err(ctx("parse provider"))?;
-        assert_eq!(provider.models, ["zeta"]);
-        Ok(())
-    }
-
-    /// Baut das Provider-Datei-Fixture für die `--prune`-Regressionstests:
-    /// eine `models`-Auswahl mit einem veralteten und einem noch verwendeten
-    /// (protected) Eintrag, plus die passenden `models/*.toml`-Caches.
-    fn prune_fixture(home: &Path) -> TestResult<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-        let profile = home.join("profiles/default");
-        let providers = profile.join("providers");
-        let models_dir = profile.join("models");
-        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
-        std::fs::create_dir_all(&models_dir).map_err(ctx("models dir"))?;
-        let provider_path = providers.join("acme.toml");
-        std::fs::write(
-            &provider_path,
-            "name = \"acme\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/v1\"\nauth = \"env:ACME_TOKEN\"\nenabled = true\nmodels = [\"stale-model\", \"gpt-5.6-terra\"]\n",
-        )
-        .map_err(ctx("write provider"))?;
-
-        let stale = harw_config::ModelToml {
-            stream: None,
-            rate_limit: None,
-            id: "stale-model".to_owned(),
-            name: None,
-            provider: "acme".to_owned(),
-            aliases: Vec::new(),
-            context_window: None,
-            max_tokens: None,
-            prompt_caching: None,
-            reasoning: false,
-            input_types: Vec::new(),
-            capabilities: harw_config::ModelCapabilitiesToml::default(),
-            default_reasoning_effort: None,
-        };
-        let default_model = harw_config::ModelToml {
-            stream: None,
-            rate_limit: None,
-            id: "gpt-5.6-terra".to_owned(),
-            ..stale.clone()
-        };
-        let stale_path = models_dir.join(model_filename(&stale.id));
-        let default_path = models_dir.join(model_filename(&default_model.id));
-        std::fs::write(
-            &stale_path,
-            toml::to_string(&stale).map_err(ctx("serialize stale cache"))?,
-        )
-        .map_err(ctx("stale cache"))?;
-        std::fs::write(
-            &default_path,
-            toml::to_string(&default_model).map_err(ctx("serialize default cache"))?,
-        )
-        .map_err(ctx("default cache"))?;
-
-        Ok((profile, provider_path, stale_path, default_path))
-    }
-
-    #[test]
-    fn test_sync_functions_delete_nothing_when_discovered_is_empty() -> TestResult {
-        // Regression: ein Provider-Scan, der 0 Modelle meldet (z. B. wegen
-        // eines Auth-Problems), darf weder die Auswahl noch den Datei-Cache
-        // leerräumen — selbst wenn `--prune` gesetzt ist.
-        let (_guard, home) = temp_home()?;
-        let (profile, provider_path, stale_path, default_path) = prune_fixture(&home)?;
-        let models_dir = profile.join("models");
-        let protected: BTreeMap<String, ProtectionReason> = BTreeMap::new();
-
-        sync_provider_model_list(&profile, "acme", &[], true, &protected)
-            .map_err(ctx("empty sync of provider list must succeed"))?;
-        sync_discovered_model_files(&models_dir, "acme", &[], true, &protected)
-            .map_err(ctx("empty sync of model files must succeed"))?;
-
-        let provider: harw_config::ProviderToml =
-            toml::from_str(&std::fs::read_to_string(&provider_path).map_err(ctx("read provider"))?)
-                .map_err(ctx("parse provider"))?;
-        // Bei leerem `discovered` kehrt `sync_provider_model_list` sofort
-        // zurück (siehe Funktionskommentar), ohne die Datei anzufassen — die
-        // Auswahl bleibt exakt in der Reihenfolge erhalten, in der das
-        // Fixture sie geschrieben hat (nicht alphabetisch sortiert).
-        assert_eq!(provider.models, ["stale-model", "gpt-5.6-terra"]);
-        assert!(stale_path.exists());
-        assert!(default_path.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn test_sync_without_prune_adds_live_but_deletes_nothing() -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let (profile, provider_path, stale_path, default_path) = prune_fixture(&home)?;
-        let models_dir = profile.join("models");
-        let live = [DiscoveredModel {
-            id: "new-model".to_owned(),
-            context_length: None,
-            max_output_tokens: None,
-            input_price_per_mtok: None,
-            output_price_per_mtok: None,
-            supports_tools: None,
-        }];
-        let protected: BTreeMap<String, ProtectionReason> = BTreeMap::new();
-
-        sync_provider_model_list(&profile, "acme", &live, false, &protected)
-            .map_err(ctx("sync provider list without prune"))?;
-        sync_discovered_model_files(&models_dir, "acme", &live, false, &protected)
-            .map_err(ctx("sync model files without prune"))?;
-
-        let provider: harw_config::ProviderToml =
-            toml::from_str(&std::fs::read_to_string(&provider_path).map_err(ctx("read provider"))?)
-                .map_err(ctx("parse provider"))?;
-        // Ohne `--prune` schreibt `sync_provider_model_list` die Auswahl
-        // nicht zurück (nur "nicht mehr gemeldet"-Meldungen) — die
-        // ursprüngliche, unsortierte Fixture-Reihenfolge bleibt erhalten.
-        assert_eq!(provider.models, ["stale-model", "gpt-5.6-terra"]);
-        assert!(
-            stale_path.exists(),
-            "ohne --prune bleibt Alt-Cache erhalten"
-        );
-        assert!(default_path.exists());
-        assert!(models_dir.join(model_filename("new-model")).exists());
-        Ok(())
-    }
-
-    #[test]
-    fn test_sync_with_prune_removes_unreferenced_but_keeps_protected() -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let (profile, provider_path, stale_path, default_path) = prune_fixture(&home)?;
-        let models_dir = profile.join("models");
-        let mut protected = BTreeMap::new();
-        protected.insert("gpt-5.6-terra".to_owned(), ProtectionReason::InUse);
-        // Live-Antwort meldet nur ein drittes, bisher unbekanntes Modell —
-        // "stale-model" fehlt (nicht mehr live) und "gpt-5.6-terra" fehlt
-        // ebenfalls, ist aber `protected` und muss trotzdem überleben.
-        let live = [DiscoveredModel {
-            id: "keep-alive".to_owned(),
-            context_length: None,
-            max_output_tokens: None,
-            input_price_per_mtok: None,
-            output_price_per_mtok: None,
-            supports_tools: None,
-        }];
-
-        sync_provider_model_list(&profile, "acme", &live, true, &protected)
-            .map_err(ctx("sync provider list with prune"))?;
-        sync_discovered_model_files(&models_dir, "acme", &live, true, &protected)
-            .map_err(ctx("sync model files with prune"))?;
-
-        let provider: harw_config::ProviderToml =
-            toml::from_str(&std::fs::read_to_string(&provider_path).map_err(ctx("read provider"))?)
-                .map_err(ctx("parse provider"))?;
-        assert!(!provider.models.contains(&"stale-model".to_owned()));
-        assert!(provider.models.contains(&"gpt-5.6-terra".to_owned()));
-        assert!(
-            !stale_path.exists(),
-            "unreferenziertes Modell wird entfernt"
-        );
-        assert!(default_path.exists(), "default_model bleibt erhalten");
-        Ok(())
-    }
-
-    #[test]
-    fn test_protected_model_ids_collects_default_uia_session_and_internal_models() {
-        let mut config = harw_config::ResolvedConfig::default();
-        config.harness.default_provider = Some("acme".to_owned());
-        config.harness.default_model = Some("gpt-5.6-terra".to_owned());
-        config.harness.session.title_model = Some("gpt-5.6-nano".to_owned());
-        config.harness.uia_provider = Some("other".to_owned());
-        config.harness.uia_model = Some("uia-only-model".to_owned());
-        config.harness.uia_worker_model = Some("uia-worker-only-model".to_owned());
-        config.harness.internal_models.set_choice(
-            harw_config::InternalModelPoint::Explorer,
-            Some(harw_config::InternalModelChoice {
-                provider: None,
-                model: Some("explorer-model".to_owned()),
-            }),
-        );
-        config.harness.internal_models.set_choice(
-            harw_config::InternalModelPoint::Research,
-            Some(harw_config::InternalModelChoice {
-                provider: Some("other".to_owned()),
-                model: Some("research-model".to_owned()),
-            }),
-        );
-
-        let acme_protected = protected_model_ids(&config, "acme");
-        assert!(acme_protected.contains_key("gpt-5.6-terra"));
-        assert!(acme_protected.contains_key("gpt-5.6-nano"));
-        assert!(acme_protected.contains_key("explorer-model"));
-        assert!(!acme_protected.contains_key("uia-only-model"));
-        assert!(!acme_protected.contains_key("uia-worker-only-model"));
-        assert!(!acme_protected.contains_key("research-model"));
-        assert_eq!(
-            acme_protected.get("gpt-5.6-terra"),
-            Some(&ProtectionReason::InUse)
-        );
-
-        let other_protected = protected_model_ids(&config, "other");
-        assert!(other_protected.contains_key("uia-only-model"));
-        assert!(other_protected.contains_key("uia-worker-only-model"));
-        assert!(other_protected.contains_key("research-model"));
-        assert!(!other_protected.contains_key("gpt-5.6-terra"));
-        assert_eq!(
-            other_protected.get("uia-worker-only-model"),
-            Some(&ProtectionReason::InUse)
-        );
-    }
-
-    #[test]
-    fn test_protected_model_ids_ignores_uia_worker_model_when_its_provider_does_not_match_uia_provider()
-     {
-        // `uia_worker_model` hat kein eigenes Provider-Feld (siehe
-        // `harw-config/src/harness_config.rs`: "Der Provider ist hier
-        // bewusst nicht separat wählbar — er muss zwingend mit dem
-        // effektiven `uia_provider` übereinstimmen"). Im Katalog gehört die
-        // ID hier formal zu Provider `mismatch` (dort in `models` gelistet),
-        // während der effektive `uia_provider` `other` ist — eine
-        // inkonsistente Konfiguration. Die eigentliche
-        // Kopplungsprüfung/Ablehnung dafür passiert an anderer Stelle; diese
-        // Katalog-Schutzlogik darf die ID beim Scan von `mismatch` aber
-        // nicht fälschlich vor Löschung schützen, sonst bleibt ein
-        // verwaistes Modell für immer im Katalog von `mismatch` hängen.
-        let mut config = harw_config::ResolvedConfig::default();
-        config.harness.uia_provider = Some("other".to_owned());
-        config.harness.uia_worker_model = Some("mismatched-worker-model".to_owned());
-        config.providers.insert(
-            "mismatch".to_owned(),
-            test_provider_toml(
-                "https://mismatch.example.com/v1",
-                &["mismatched-worker-model"],
-            ),
-        );
-
-        let mismatch_protected = protected_model_ids(&config, "mismatch");
-        assert!(!mismatch_protected.contains_key("mismatched-worker-model"));
-
-        // Gegenprobe: beim Scan des tatsächlich effektiven `uia_provider`
-        // ("other") greift der Block wie vorgesehen und schützt die ID.
-        let other_protected = protected_model_ids(&config, "other");
-        assert!(other_protected.contains_key("mismatched-worker-model"));
-        assert_eq!(
-            other_protected.get("mismatched-worker-model"),
-            Some(&ProtectionReason::InUse)
-        );
-    }
-
-    /// Baut eine minimale `ProviderToml` für Tests, die nur die `models`-Auswahl
-    /// und den `base_url` benötigen.
-    fn test_provider_toml(base_url: &str, models: &[&str]) -> harw_config::ProviderToml {
-        harw_config::ProviderToml {
-            stream: None,
-            name: "test".to_owned(),
-            api: "openai-chat".to_owned(),
-            base_url: base_url.to_owned(),
-            auth: None,
-            auth_header: None,
-            api_key: None,
-            originator: None,
-            headers: std::collections::HashMap::new(),
-            models: models.iter().map(|id| (*id).to_owned()).collect(),
-            enabled: true,
-            origin_allowlist: harw_config::OriginAllowlistToml::default(),
-            rate_limit: None,
-            max_concurrency: None,
-            default_reasoning_effort: None,
-            gateway_identity_headers: false,
-            request_timeout_secs: None,
-            stream_idle_timeout_secs: None,
-            retry_timeouts: None,
-            max_tokens_field: None,
-            send_reasoning_effort: None,
-            strict_tools: None,
-            parallel_tool_calls: None,
-            allow_insecure_lan: false,
-        }
-    }
-
-    /// Baut eine minimale `AgentToml` für Tests, die nur `models` benötigen.
-    fn test_agent_toml(models: &[&str]) -> harw_config::AgentToml {
-        harw_config::AgentToml {
-            name: "test-agent".to_owned(),
-            role: "worker".to_owned(),
-            description: String::new(),
-            system_file: None,
-            providers: Vec::new(),
-            models: models.iter().map(|id| (*id).to_owned()).collect(),
-            skills: Vec::new(),
-            suggestions: harw_config::AgentSuggestionsToml::default(),
-            primary_provider: None,
-            secondary_providers: Vec::new(),
-            timeout_seconds: 120,
-            max_retries: 2,
-        }
-    }
-
-    #[test]
-    fn test_protected_model_ids_keeps_ids_referenced_by_another_provider() {
-        // Realfall aus der Modul-Doku: `providers/foundry.toml` führt
-        // `models = ["gpt-5.6-terra"]`, obwohl `gpt-5.6-terra.toml` formal
-        // dem Provider `openai` gehört. Ein Prune von `openai` darf diese ID
-        // nicht löschen.
-        let mut config = harw_config::ResolvedConfig::default();
-        config.providers.insert(
-            "foundry".to_owned(),
-            test_provider_toml("https://foundry.example.com/v1", &["gpt-5.6-terra"]),
-        );
-
-        let protected = protected_model_ids(&config, "openai");
-        assert_eq!(
-            protected.get("gpt-5.6-terra"),
-            Some(&ProtectionReason::Referenced("foundry".to_owned()))
-        );
-    }
-
-    #[test]
-    fn test_protected_model_ids_ignores_the_scanned_providers_own_model_list() {
-        // Die eigene Auswahlliste des gerade gescannten Providers darf nicht
-        // als Cross-Referenz zählen, sonst würde Prune der Auswahlliste nie
-        // greifen.
-        let mut config = harw_config::ResolvedConfig::default();
-        config.providers.insert(
-            "openai".to_owned(),
-            test_provider_toml("https://api.openai.com/v1", &["gpt-5.6-terra"]),
-        );
-
-        let protected = protected_model_ids(&config, "openai");
-        assert!(!protected.contains_key("gpt-5.6-terra"));
-    }
-
-    #[test]
-    fn test_protected_model_ids_keeps_ids_referenced_by_an_agent_definition() {
-        let mut config = harw_config::ResolvedConfig::default();
-        config
-            .agents
-            .insert("planner".to_owned(), test_agent_toml(&["gpt-5.6-terra"]));
-
-        let protected = protected_model_ids(&config, "openai");
-        assert_eq!(
-            protected.get("gpt-5.6-terra"),
-            Some(&ProtectionReason::Referenced("planner (Agent)".to_owned()))
-        );
-    }
-
-    #[test]
-    fn test_sync_provider_model_list_reports_referenced_reason_in_output() -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let profile = home.join("profiles/default");
-        let providers = profile.join("providers");
-        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
-        std::fs::write(
-            providers.join("openai.toml"),
-            "name = \"openai\"\napi = \"openai-chat\"\nbase_url = \"https://api.openai.com/v1\"\nauth = \"env:OPENAI_TOKEN\"\nmodels = [\"gpt-5.6-terra\"]\n",
-        )
-        .map_err(ctx("write provider"))?;
-        let mut protected = BTreeMap::new();
-        protected.insert(
-            "gpt-5.6-terra".to_owned(),
-            ProtectionReason::Referenced("foundry".to_owned()),
-        );
-        // Ein nicht-leeres `discovered` ist Voraussetzung dafür, dass
-        // `sync_provider_model_list` überhaupt in den Prune-Zweig läuft
-        // (leeres `discovered` bricht immer sicherheitshalber früh ab).
-        // "gpt-5.6-terra" selbst ist bewusst NICHT live, um die
-        // Cross-Referenz-Protection zu erzwingen.
-        let live = [DiscoveredModel {
-            id: "some-other-live-model".to_owned(),
-            context_length: None,
-            max_output_tokens: None,
-            input_price_per_mtok: None,
-            output_price_per_mtok: None,
-            supports_tools: None,
-        }];
-
-        sync_provider_model_list(&profile, "openai", &live, true, &protected)
-            .map_err(ctx("sync provider list with cross-reference protection"))?;
-
-        let provider: harw_config::ProviderToml = toml::from_str(
-            &std::fs::read_to_string(providers.join("openai.toml"))
-                .map_err(ctx("read provider"))?,
-        )
-        .map_err(ctx("parse provider"))?;
-        assert_eq!(provider.models, ["gpt-5.6-terra"]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_has_placeholder_base_url_detects_known_placeholder_patterns() {
-        assert!(has_placeholder_base_url("https://<dein-worker>.example/v1"));
-        assert!(has_placeholder_base_url("https://example.invalid/v1"));
-        assert!(!has_placeholder_base_url("https://api.openai.com/v1"));
-    }
-
-    #[test]
-    fn test_add_catalog_fallback_models_adds_unconfigured_catalog_ids_without_removing()
-    -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let profile = home.join("profiles/default");
-        let providers = profile.join("providers");
-        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
-        std::fs::write(
-            providers.join("openai.toml"),
-            "name = \"openai\"\napi = \"openai-chat\"\nbase_url = \"https://api.openai.com/v1\"\nauth = \"env:OPENAI_TOKEN\"\nmodels = [\"kept-existing-model\"]\n",
-        )
-        .map_err(ctx("write provider"))?;
-
-        add_catalog_fallback_models(&profile, "openai").map_err(ctx("add catalog fallback"))?;
-
-        let provider: harw_config::ProviderToml = toml::from_str(
-            &std::fs::read_to_string(providers.join("openai.toml"))
-                .map_err(ctx("read provider"))?,
-        )
-        .map_err(ctx("parse provider"))?;
-        assert!(provider.models.contains(&"kept-existing-model".to_owned()));
-        assert!(
-            provider.models.len() > 1,
-            "Katalog-Modelle für openai müssen additiv ergänzt werden"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_add_catalog_fallback_models_skips_unknown_provider_and_placeholder_base_url()
-    -> TestResult {
-        let (_guard, home) = temp_home()?;
-        let profile = home.join("profiles/default");
-        let providers = profile.join("providers");
-        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
-        std::fs::write(
-            providers.join("cf-worker.toml"),
-            "name = \"cf-worker\"\napi = \"openai-chat\"\nbase_url = \"https://<dein-worker>.example/v1\"\nauth = \"env:CF_TOKEN\"\nmodels = []\n",
-        )
-        .map_err(ctx("write provider"))?;
-        std::fs::write(
-            providers.join("ghost.toml"),
-            "name = \"ghost\"\napi = \"openai-chat\"\nbase_url = \"https://ghost.example.com/v1\"\nauth = \"env:GHOST_TOKEN\"\nmodels = []\n",
-        )
-        .map_err(ctx("write provider"))?;
-
-        add_catalog_fallback_models(&profile, "cf-worker")
-            .map_err(ctx("placeholder base_url must not error"))?;
-        add_catalog_fallback_models(&profile, "ghost")
-            .map_err(ctx("unknown catalog entry must not error"))?;
-
-        let cf_worker: harw_config::ProviderToml = toml::from_str(
-            &std::fs::read_to_string(providers.join("cf-worker.toml"))
-                .map_err(ctx("read provider"))?,
-        )
-        .map_err(ctx("parse provider"))?;
-        assert!(
-            cf_worker.models.is_empty(),
-            "Platzhalter-base_url darf keine Katalog-Modelle hinzufügen"
-        );
-
-        let ghost: harw_config::ProviderToml = toml::from_str(
-            &std::fs::read_to_string(providers.join("ghost.toml")).map_err(ctx("read provider"))?,
-        )
-        .map_err(ctx("parse provider"))?;
-        assert!(
-            ghost.models.is_empty(),
-            "unbekannter Provider ohne Katalog-Eintrag darf nichts hinzufügen"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn test_parse_point_rejects_unknown_key_and_lists_valid_ones() -> TestResult {
         let result = parse_point("does-not-exist");
         let Err(error) = result else {
@@ -2402,6 +2212,13 @@ mod tests {
     #[test]
     fn test_set_default_model_round_trips_through_global_config() -> TestResult {
         let (_guard, home) = temp_home()?;
+        let providers = home.join("profiles/default/providers");
+        std::fs::create_dir_all(&providers).map_err(ctx("providers dir"))?;
+        std::fs::write(
+            providers.join("acme.toml"),
+            "name = \"acme\"\napi = \"openai-chat\"\nbase_url = \"https://api.example.test/v1\"\nauth = \"env:ACME_TOKEN\"\nenabled = true\nmodels = [\"gpt-5.4\"]\n",
+        )
+        .map_err(ctx("write provider"))?;
         set_default_model(&home, "gpt-5.4").map_err(ctx("set default model"))?;
 
         let path = global_config_path(&home).map_err(ctx("global config path"))?;
@@ -2409,6 +2226,10 @@ mod tests {
         assert_eq!(
             writer.get_value("default_model"),
             Some("gpt-5.4".to_owned())
+        );
+        assert_eq!(
+            writer.get_value("default_provider"),
+            Some("acme".to_owned())
         );
         Ok(())
     }
