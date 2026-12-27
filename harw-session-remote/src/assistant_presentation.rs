@@ -408,24 +408,26 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             legacy_features = Some(&features[..1]);
             ClientCaps::OBSERVE
         }
-        [base, extra, release, rescan]
+        [base, extra, release, rescan, broad]
             if base == harw_protocol::channel::ASSISTANT_MEMORY_FEATURE
                 && extra == harw_protocol::channel::ASSISTANT_MEMORY_SPACES_FEATURE
                 && release == harw_protocol::channel::ASSISTANT_MEMORY_RELEASE_FEATURE
-                && rescan == harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_FEATURE =>
+                && rescan == harw_protocol::channel::ASSISTANT_MEMORY_RESCAN_FEATURE
+                && broad == harw_protocol::channel::ASSISTANT_MEMORY_BROAD_RESCAN_FEATURE =>
         {
             use harw_protocol::channel::{
-                ASSISTANT_MEMORY_RELEASE_MINOR, ASSISTANT_MEMORY_RESCAN_MINOR,
-                ASSISTANT_MEMORY_SPACES_MINOR,
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR, ASSISTANT_MEMORY_RELEASE_MINOR,
+                ASSISTANT_MEMORY_RESCAN_MINOR, ASSISTANT_MEMORY_SPACES_MINOR,
             };
 
             let minor = ack.wire_minor;
             let count = acknowledged.len();
             let version = match count {
-                1 => (1..=ASSISTANT_MEMORY_RESCAN_MINOR).contains(&minor),
+                1 => (1..=ASSISTANT_MEMORY_BROAD_RESCAN_MINOR).contains(&minor),
                 2 => minor == ASSISTANT_MEMORY_SPACES_MINOR,
                 3 => minor == ASSISTANT_MEMORY_RELEASE_MINOR,
                 4 => minor == ASSISTANT_MEMORY_RESCAN_MINOR,
+                5 => minor == ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
                 _ => false,
             };
             let required = crate::assistant_conversation::SUBMIT_CAPS;

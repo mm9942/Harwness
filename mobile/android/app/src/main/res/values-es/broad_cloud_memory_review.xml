@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="broad_memory_review_title">Revisión amplia de chats</string>
+    <string name="broad_memory_review_scope">Este servidor revisa tus chats con la UIA y los chats de trabajo aptos que iniciaron tus dispositivos, incluidos los archivados. Omite las exclusiones de memoria, los chats de proyecto y los chats temporales. En los chats de trabajo solo se identifica a quien los creó. Pueden incluir mensajes de otras personas.</string>
+    <string name="broad_memory_review_excerpts">Esta revisión envía al modelo elegido frases filtradas que no necesitan empezar de una forma concreta. Puede hacer hasta 4 solicitudes. Cada una incluye un máximo de 24 fragmentos textuales y hasta 8 KiB contando las instrucciones.</string>
+    <string name="broad_memory_review_consent">El modelo solo puede seleccionar fragmentos. En total, hasta 24 sugerencias quedan pendientes de tu revisión. Tú decides cuáles guardar.</string>
+    <string name="broad_memory_review_scanning">El servidor busca fragmentos en los chats aptos.</string>
+    <string name="broad_memory_review_progress">%1$s de %2$s solicitudes al modelo completadas.</string>
+    <string name="broad_memory_review_stop">Detener la revisión amplia</string>
+    <string name="broad_memory_review_stop_warning">¿Quieres detener futuras solicitudes y descartar las selecciones pendientes? El modelo puede haber recibido ya algunos fragmentos. No se pueden retirar. Las sugerencias ya publicadas seguirán visibles.</string>
+    <string name="broad_memory_review_cancelled">Revisión amplia detenida. No se publicaron sugerencias de esta revisión.</string>
+    <string name="broad_memory_review_expiry">El servidor puede seguir trabajando al cerrar esta vista o al agotarse el tiempo. Consulta el progreso antes de que se agote para poder detener la revisión.</string>
+</resources>

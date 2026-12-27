@@ -66,9 +66,32 @@ pub fn local_memory_suggestions(
     messages: Vec<String>,
     saved: Vec<String>,
 ) -> MobileLocalMemoryPage {
+    room_memory_suggestions(messages, saved, false)
+}
+
+/// Finds suggestions for an explicitly broader review of an authorized room segment.
+#[uniffi::export]
+pub fn local_broad_memory_suggestions(
+    messages: Vec<String>,
+    saved: Vec<String>,
+) -> MobileLocalMemoryPage {
+    room_memory_suggestions(messages, saved, true)
+}
+
+#[cfg(feature = "local-host")]
+fn chat_review(saved: &[String], broader: bool) -> harw_memory::chat_review::ChatReview {
+    let review = harw_memory::chat_review::ChatReview::excluding(saved);
+    if broader { review.broader() } else { review }
+}
+
+fn room_memory_suggestions(
+    messages: Vec<String>,
+    saved: Vec<String>,
+    broader: bool,
+) -> MobileLocalMemoryPage {
     #[cfg(feature = "local-host")]
     {
-        let mut review = harw_memory::chat_review::ChatReview::excluding(&saved);
+        let mut review = chat_review(&saved, broader);
         for message in messages {
             review.observe(&message);
         }
@@ -83,12 +106,32 @@ pub fn local_memory_suggestions(
     }
     #[cfg(not(feature = "local-host"))]
     {
-        let _ = (messages, saved);
+        let _ = (messages, saved, broader);
         MobileLocalMemoryPage {
             skipped: 1,
             limited: true,
             ..MobileLocalMemoryPage::default()
         }
+    }
+}
+
+/// Exclusive cumulative ends for independently submitted broader-review prompts.
+#[uniffi::export]
+pub fn broad_memory_page_ends(excerpts: Vec<String>) -> Option<Vec<u32>> {
+    #[cfg(feature = "local-host")]
+    {
+        harw_memory::chat_review::review_pages_with_context(
+            &excerpts,
+            crate::temporary_chat::REVIEW_SYSTEM_BYTES,
+        )?
+        .into_iter()
+        .map(|page| u32::try_from(page.end).ok())
+        .collect()
+    }
+    #[cfg(not(feature = "local-host"))]
+    {
+        let _ = excerpts;
+        None
     }
 }
 
@@ -98,6 +141,7 @@ pub fn memory_review_prompt(excerpts: Vec<String>) -> Option<String> {
     #[cfg(feature = "local-host")]
     {
         harw_memory::chat_review::review_prompt(&excerpts)
+            .filter(|prompt| prompt.len() + crate::temporary_chat::REVIEW_SYSTEM_BYTES <= 8192)
     }
     #[cfg(not(feature = "local-host"))]
     {
@@ -123,6 +167,29 @@ pub fn memory_review_selection(excerpts: Vec<String>, answer: String) -> Option<
     }
 }
 
+impl MobileCore {
+    fn memory_page(
+        &self,
+        access: Arc<LocalAssistantSessionAccess>,
+        cursor: Option<String>,
+        uia_id: String,
+        saved: Vec<String>,
+        broader: bool,
+    ) -> Result<MobileLocalMemoryPage, MobileError> {
+        #[cfg(feature = "local-host")]
+        {
+            self.scan_local_memory_page(access, cursor, uia_id, saved, broader)
+        }
+        #[cfg(not(feature = "local-host"))]
+        {
+            let _ = (access, cursor, uia_id, saved, broader);
+            Err(MobileError::Session {
+                detail: crate::local::LOCAL_HOST_UNAVAILABLE.into(),
+            })
+        }
+    }
+}
+
 #[uniffi::export]
 impl MobileCore {
     /// Reads one bounded page of ordinary, on-device conversations.
@@ -133,17 +200,18 @@ impl MobileCore {
         uia_id: String,
         saved: Vec<String>,
     ) -> Result<MobileLocalMemoryPage, MobileError> {
-        #[cfg(feature = "local-host")]
-        {
-            self.scan_local_memory_page(access, cursor, uia_id, saved)
-        }
-        #[cfg(not(feature = "local-host"))]
-        {
-            let _ = (access, cursor, uia_id, saved);
-            Err(MobileError::Session {
-                detail: crate::local::LOCAL_HOST_UNAVAILABLE.into(),
-            })
-        }
+        self.memory_page(access, cursor, uia_id, saved, false)
+    }
+
+    /// Reads one bounded page of ordinary, on-device conversations for a broader review.
+    pub fn local_assistant_broad_memory_page(
+        &self,
+        access: Arc<LocalAssistantSessionAccess>,
+        cursor: Option<String>,
+        uia_id: String,
+        saved: Vec<String>,
+    ) -> Result<MobileLocalMemoryPage, MobileError> {
+        self.memory_page(access, cursor, uia_id, saved, true)
     }
 
     pub fn local_assistant_session_access(&self) -> Option<Arc<LocalAssistantSessionAccess>> {

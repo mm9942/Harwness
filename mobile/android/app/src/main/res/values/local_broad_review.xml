@@ -1,0 +1,9 @@
+<resources>
+    <string name="local_broad_expand">Review more wording</string>
+    <string name="local_broad_quick">Back to quick review</string>
+    <string name="local_broad_scope">Broader review includes statements beyond common phrases. Up to 4 requests, each with at most 24 excerpts and an 8 KiB prompt. You choose which of up to 24 suggestions to save.</string>
+    <string name="local_broad_phone">Selected excerpts on this phone: %1$d · Requests: %2$d</string>
+    <string name="local_broad_external">Select excerpts to send to this provider. Nothing is selected initially. Selected: %1$d · Requests: %2$d</string>
+    <string name="local_broad_progress">Reviewing page %1$d of %2$d. Cancelling stops further requests. It cannot recall excerpts already sent.</string>
+    <string name="local_broad_clear">Clear selection</string>
+</resources>

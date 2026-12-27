@@ -76,7 +76,8 @@ internal fun Command.changesMemory(): Boolean = when (this) {
     is Command.Create, is Command.Update, is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
     is Command.SelectMemoryProfile, is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant,
-    Command.ConfirmMemorySettings, Command.RescanMemory -> true
+    Command.ConfirmMemorySettings, Command.RescanMemory,
+    Command.BroadRescanMemory, Command.CancelBroadMemoryRescan -> true
     else -> false
 }
 
@@ -243,6 +244,9 @@ internal fun Outcome.Sources.cloudRescanTarget(): MobileMemorySource? {
     }
 }
 
+internal fun Outcome.Sources.broadCloudRescanTarget(): MobileMemorySource? =
+    if (access.broadRescan) cloudRescanTarget() else null
+
 internal fun Outcome.Sources.canPreviewCloudRescan(canReviewWaiting: Boolean): Boolean =
     canReviewWaiting && cloudRescanTarget() != null
 
@@ -296,6 +300,10 @@ internal fun MemorySources(result: Outcome.Sources, actions: OwnerActions) {
             enabled = available && actions.canChange && !changed,
             onClick = { actions.load(Command.PreviewMemoryRescan) },
         ) { Text(stringResource(R.string.memory_rescan_cloud_title)) }
+        if (result.broadCloudRescanTarget() != null) OutlinedButton(
+            enabled = actions.canChange && !changed,
+            onClick = { actions.load(Command.PreviewBroadMemoryRescan) },
+        ) { Text(stringResource(R.string.broad_memory_review_title)) }
         // A server-side review can outlive this secure dialog. Load the waiting
         // list with a fresh grant without retaining the old proof or resubmitting.
         if (result.access.rescan) OutlinedButton(
@@ -1265,6 +1273,75 @@ internal fun CloudMemoryCheckLater() {
 
 @Composable
 internal fun CloudMemoryRescanResult(result: Outcome.MemoryRescanned, actions: OwnerActions) {
+    Text(stringResource(R.string.memory_rescan_cloud_counts,
+        result.scanned.toString(), result.skipped.toString(), result.added.toString(), result.existing.toString()))
+    if (result.limited) Text(stringResource(R.string.memory_rescan_cloud_limited))
+    Text(stringResource(if (result.added == 0u) R.string.local_review_empty else R.string.memory_rescan_cloud_waiting))
+    OutlinedButton(enabled = actions.canReviewWaitingMemories, onClick = actions.waitingMemories) {
+        Text(stringResource(R.string.memory_rescan_cloud_review))
+    }
+}
+
+@Composable
+internal fun BroadCloudMemoryRescanPreview(result: Outcome.BroadMemoryRescanPreview, actions: OwnerActions) {
+    val title = stringResource(R.string.broad_memory_review_title)
+    val destination = stringResource(R.string.memory_rescan_cloud_space, result.space)
+    val model = stringResource(R.string.memory_rescan_cloud_model, result.provider, result.model)
+    val server = stringResource(R.string.memory_rescan_cloud_server, actions.memoryServer)
+    val origin = result.origin?.let { stringResource(R.string.memory_rescan_cloud_origin, it) }
+        ?: stringResource(R.string.memory_rescan_cloud_origin_host)
+    val scope = stringResource(R.string.broad_memory_review_scope)
+    val excerpts = stringResource(R.string.broad_memory_review_excerpts)
+    val consent = stringResource(R.string.broad_memory_review_consent)
+    val expiry = stringResource(R.string.broad_memory_review_expiry)
+    Text(title, style = MaterialTheme.typography.titleMedium)
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(destination, style = MaterialTheme.typography.titleSmall)
+            Text(model, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+            Text(origin, style = MaterialTheme.typography.bodyMedium)
+            Text(server, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    Text(scope)
+    Text(excerpts)
+    Text(consent)
+    Text(expiry)
+    val summary = listOf(title, destination, model, origin, server, scope, excerpts, consent, expiry).joinToString("\n\n")
+    FilledTonalButton(enabled = actions.canChange && actions.canReviewWaitingMemories, onClick = {
+        actions.review(Command.BroadRescanMemory, summary)
+    }) { Text(stringResource(R.string.memory_rescan_cloud_confirm)) }
+}
+
+@Composable
+private fun BroadCloudMemoryProgress(completed: UInt, pages: UInt) {
+    Text(
+        if (pages == 0u) stringResource(R.string.broad_memory_review_scanning)
+        else stringResource(R.string.broad_memory_review_progress, completed.toString(), pages.toString()),
+    )
+}
+
+@Composable
+internal fun BroadCloudMemoryRescanPending(result: Outcome.BroadMemoryRescanPending, actions: OwnerActions) {
+    BroadCloudMemoryProgress(result.completed, result.pages)
+    OutlinedButton(onClick = { actions.load(Command.BroadMemoryRescanStatus) }) {
+        Text(stringResource(R.string.memory_rescan_cloud_status))
+    }
+    val stop = stringResource(R.string.broad_memory_review_stop_warning)
+    TextButton(enabled = actions.canChange, onClick = {
+        actions.review(Command.CancelBroadMemoryRescan, stop)
+    }) { Text(stringResource(R.string.broad_memory_review_stop)) }
+    Text(stringResource(R.string.broad_memory_review_expiry))
+    CloudMemoryCheckLater()
+}
+
+@Composable
+internal fun BroadCloudMemoryRescanResult(result: Outcome.BroadMemoryRescanned, actions: OwnerActions) {
+    if (result.pages > 0u) BroadCloudMemoryProgress(result.completed, result.pages)
+    if (result.cancelled && result.added == 0u) {
+        Text(stringResource(R.string.broad_memory_review_cancelled))
+        return
+    }
     Text(stringResource(R.string.memory_rescan_cloud_counts,
         result.scanned.toString(), result.skipped.toString(), result.added.toString(), result.existing.toString()))
     if (result.limited) Text(stringResource(R.string.memory_rescan_cloud_limited))

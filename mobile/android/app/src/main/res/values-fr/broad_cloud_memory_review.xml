@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="broad_memory_review_title">Revue élargie des conversations</string>
+    <string name="broad_memory_review_scope">Ce serveur examine vos conversations avec l’UIA et les conversations de travail admissibles ouvertes sur vos appareils, y compris les archives. Il ignore les exclusions de mémoire, les conversations de projet et les conversations temporaires. Seule la personne qui a créé une conversation de travail est identifiée. Les messages rédigés par d’autres personnes peuvent être inclus.</string>
+    <string name="broad_memory_review_excerpts">Cette revue envoie au modèle choisi des phrases filtrées, même sans formule d’introduction particulière. Elle peut effectuer jusqu’à 4 requêtes. Chacune comporte au maximum 24 extraits mot pour mot et ne dépasse pas 8 Kio, instructions comprises.</string>
+    <string name="broad_memory_review_consent">Le modèle peut uniquement sélectionner des extraits. Au total, jusqu’à 24 suggestions attendent votre validation. Vous décidez lesquelles enregistrer.</string>
+    <string name="broad_memory_review_scanning">Le serveur recherche des extraits dans les conversations admissibles.</string>
+    <string name="broad_memory_review_progress">%1$s requêtes sur %2$s au modèle terminées.</string>
+    <string name="broad_memory_review_stop">Arrêter la revue élargie</string>
+    <string name="broad_memory_review_stop_warning">Arrêter les prochaines requêtes et écarter les sélections non publiées ? Le modèle a peut-être déjà reçu certains extraits. Ils ne peuvent pas être récupérés. Les suggestions déjà publiées resteront visibles.</string>
+    <string name="broad_memory_review_cancelled">Revue élargie arrêtée. Aucune suggestion de cette revue n’a été publiée.</string>
+    <string name="broad_memory_review_expiry">Si tu fermes cette vue ou si le délai expire, le serveur peut continuer. Consulte la progression avant la fin du délai pour garder la possibilité de tout arrêter.</string>
+</resources>

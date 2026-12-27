@@ -14,11 +14,14 @@ use harw_types::SessionId;
 
 use super::{
     LocalAssistantSessionAccess, MobileCore, MobileError, MobileLocalMemoryPage,
-    MobileLocalReviewSource, is_local, link_supports_projects,
+    MobileLocalReviewSource, chat_review, is_local, link_supports_projects,
 };
 use crate::home::AppHome;
 
 const CHAT_PAGE_SIZE: u32 = 8;
+const MAX_QUICK_SOURCES: usize = 24;
+const MAX_BROAD_SOURCES: usize = 96;
+const BROAD_CURSOR_PREFIX: &str = "broader\n";
 
 impl MobileCore {
     pub(super) fn scan_local_memory_page(
@@ -27,6 +30,7 @@ impl MobileCore {
         cursor: Option<String>,
         uia_id: String,
         saved: Vec<String>,
+        broader: bool,
     ) -> Result<MobileLocalMemoryPage, MobileError> {
         let link = access.link.upgrade().ok_or(MobileError::Disconnected)?;
         if !is_local(&self.shared.state(), &link) {
@@ -42,7 +46,8 @@ impl MobileCore {
                 detail: "The on-device host does not offer a scoped chat history".into(),
             })?;
         let revision = crate::uia::memory_review_revision(&home, &uia_id)?;
-        let cursor_scope = format!("{}\n{uia_id}\n{revision}\n", link.overview_id);
+        let mode = if broader { BROAD_CURSOR_PREFIX } else { "" };
+        let cursor_scope = format!("{mode}{}\n{uia_id}\n{revision}\n", link.overview_id);
         let cursor = cursor
             .map(|cursor| unbind_cursor(&cursor_scope, &cursor).map(str::to_owned))
             .transpose()?;
@@ -103,7 +108,9 @@ impl MobileCore {
                         continue;
                     }
                     let before = review_source(&store, id);
-                    let Some(review) = read_chat(&store, &source, id, &saved, &current) else {
+                    let Some(review) =
+                        read_chat(&store, &source, id, chat_review(&saved, broader), &current)
+                    else {
                         result.skipped += 1;
                         result.limited = true;
                         continue;
@@ -139,6 +146,10 @@ impl MobileCore {
                 excerpts.sort_by_key(|(rank, _, _)| *rank);
                 for (_, text, witness) in excerpts {
                     if !result.suggestions.contains(&text) {
+                        if broader && result.suggestions.len() == MAX_BROAD_SOURCES {
+                            result.limited = true;
+                            break;
+                        }
                         result.suggestions.push(text);
                         result.sources.push(witness);
                     }
@@ -190,17 +201,23 @@ fn review_source(store: &TranscriptStore, id: &SessionId) -> Option<MobileLocalR
     })
 }
 
-/// Called again at model admission. The bounded shortlist has at most 24
-/// ordinary sources; the private room is covered separately by its live lease.
+/// Called again at model admission. The private room is covered separately
+/// by its live lease. The broader run can bind all four pages at once.
 pub(crate) fn review_sources_current(
     home: &AppHome,
     uia: &str,
     sources: &[MobileLocalReviewSource],
+    broader: bool,
 ) -> bool {
     if sources.is_empty() {
         return true;
     }
-    if sources.len() > 24 {
+    let limit = if broader {
+        MAX_BROAD_SOURCES
+    } else {
+        MAX_QUICK_SOURCES
+    };
+    if sources.len() > limit {
         return false;
     }
     let config = home.local_host_config();
@@ -268,12 +285,12 @@ fn read_chat(
     store: &TranscriptStore,
     source: &DurableTranscripts,
     session: &SessionId,
-    saved: &[String],
+    mut review: ChatReview,
     current: &dyn Fn() -> bool,
 ) -> Option<ChatReview> {
     let horizon = head(store, session).ok()?.next_sequence;
     if horizon == 0 {
-        return Some(ChatReview::default());
+        return Some(review);
     }
 
     // Snapshot cost is bounded per JSONL record. Every retained record is
@@ -282,7 +299,6 @@ fn read_chat(
     let floor = source.canonical_floor(session, horizon).ok()?;
     let hosted_thread = format!("session-host:{session}");
     let mut next = 0;
-    let mut review = ChatReview::excluding(saved);
     for record in snapshot.by_ref() {
         let record = record.ok()?;
         if !current() || record.session_id != *session || record.sequence != next || next >= horizon
@@ -377,6 +393,14 @@ mod tests {
         ));
         assert!(unbind_cursor("link-one\nuia-two\n", cursor).is_err());
         assert!(unbind_cursor("link-two\nuia-one\n", cursor).is_err());
+        let broad_scope = format!("{BROAD_CURSOR_PREFIX}link-one\nuia-one\n");
+        let broad_cursor = format!("{broad_scope}p1.abcdef");
+        assert!(unbind_cursor(&broad_scope, cursor).is_err());
+        assert!(unbind_cursor("link-one\nuia-one\n", &broad_cursor).is_err());
+        assert!(matches!(
+            unbind_cursor(&broad_scope, &broad_cursor),
+            Ok("p1.abcdef")
+        ));
     }
 
     #[test]
@@ -385,25 +409,8 @@ mod tests {
         let records = RecordStore::new(directory.path());
         let session = SessionId::try_from_str("chat")?;
         assert!(!owner_record(&records, &session));
-        let mut record = HostedSessionRecord {
-            session_id: session.clone(),
-            tenant: None,
-            owner_principal: crate::home::PHONE_OWNER_ID.into(),
-            fresh_human_origin: false,
-            creator_execution: None,
-            manual_cloud_work_receipt: None,
-            exact_rewrites: Vec::new(),
-            workspace: None,
-            title: None,
-            created_at: jiff::Timestamp::UNIX_EPOCH,
-            updated_at: jiff::Timestamp::UNIX_EPOCH,
-            state: HostedState::Closed,
-            host_epoch: 1,
-            generation: 0,
-            owner_agent: None,
-            tool_agents: Vec::new(),
-            agent: None,
-        };
+        let mut record = owner_hosted_record(&session);
+        record.fresh_human_origin = false;
         records.save(&record)?;
         // A fork can contain seeded text from a source with No Memory.
         assert!(!owner_record(&records, &session));
@@ -422,6 +429,65 @@ mod tests {
         records.save(&record)?;
         assert!(!owner_record(&records, &session));
         Ok(())
+    }
+
+    #[test]
+    fn broader_admission_accepts_four_pages_of_current_witnesses() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let home = AppHome::open(directory.path())?;
+        let config = home.local_host_config();
+        let store = TranscriptStore::new(&config.sessions_root());
+        let records = RecordStore::new(&config.host_state_dir());
+        let session = SessionId::try_from_str("chat")?;
+        let uia = crate::home::PHONE_UIA_ID;
+        records.save(&owner_hosted_record(&session))?;
+        store.append(&notice(&session, 0, "For my projects I use Kotlin."))?;
+        let witness = review_source(&store, &session).ok_or("missing source witness")?;
+        let many = vec![witness; MAX_BROAD_SOURCES + 1];
+        assert!(review_sources_current(
+            &home,
+            uia,
+            &many[..MAX_QUICK_SOURCES],
+            false
+        ));
+        assert!(!review_sources_current(
+            &home,
+            uia,
+            &many[..MAX_QUICK_SOURCES + 1],
+            false
+        ));
+        assert!(review_sources_current(
+            &home,
+            uia,
+            &many[..MAX_BROAD_SOURCES],
+            true
+        ));
+        assert!(!review_sources_current(&home, uia, &many, true));
+        store.append(&notice(&session, 1, "Do not save anything from this chat."))?;
+        assert!(!review_sources_current(&home, uia, &many[..1], true));
+        Ok(())
+    }
+
+    fn owner_hosted_record(session: &SessionId) -> HostedSessionRecord {
+        HostedSessionRecord {
+            session_id: session.clone(),
+            tenant: None,
+            owner_principal: crate::home::PHONE_OWNER_ID.into(),
+            fresh_human_origin: true,
+            creator_execution: None,
+            manual_cloud_work_receipt: None,
+            exact_rewrites: Vec::new(),
+            workspace: None,
+            title: None,
+            created_at: jiff::Timestamp::UNIX_EPOCH,
+            updated_at: jiff::Timestamp::UNIX_EPOCH,
+            state: HostedState::Closed,
+            host_epoch: 1,
+            generation: 0,
+            owner_agent: None,
+            tool_agents: Vec::new(),
+            agent: None,
+        }
     }
 
     #[test]
@@ -508,12 +574,18 @@ mod tests {
             ),
         ];
         store.append_group(&rows)?;
-        let review =
-            read_chat(&store, &source, &session, &[], &|| true).ok_or("chat unavailable")?;
+        let review = read_chat(&store, &source, &session, ChatReview::default(), &|| true)
+            .ok_or("chat unavailable")?;
         assert_eq!(review.finish(), ["I prefer jasmine tea."]);
         let saved = ["I prefer jasmine tea!".to_owned()];
-        let again =
-            read_chat(&store, &source, &session, &saved, &|| true).ok_or("chat unavailable")?;
+        let again = read_chat(
+            &store,
+            &source,
+            &session,
+            ChatReview::excluding(&saved),
+            &|| true,
+        )
+        .ok_or("chat unavailable")?;
         assert_eq!(again.existing().count(), 1);
         assert!(again.finish().is_empty());
         Ok(())
@@ -554,7 +626,7 @@ mod tests {
             RecordKind::Item,
             message("first", "user_message", "I prefer jasmine tea."),
         ))?;
-        assert!(read_chat(&store, &source, &session, &[], &|| false).is_none());
+        assert!(read_chat(&store, &source, &session, ChatReview::default(), &|| false).is_none());
         store.append(&record(
             &session,
             "chat",
@@ -562,7 +634,76 @@ mod tests {
             RecordKind::Lifecycle,
             json!({"marker": "history_replace_started", "item_count": 1}),
         ))?;
-        assert!(read_chat(&store, &source, &session, &[], &|| true).is_none());
+        assert!(read_chat(&store, &source, &session, ChatReview::default(), &|| true).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn broader_room_bridge_plans_four_pages_and_honors_opt_out() {
+        use super::super::{
+            broad_memory_page_ends, local_broad_memory_suggestions, local_memory_suggestions,
+        };
+
+        let mut messages: Vec<_> = (0..=96)
+            .map(|index| format!("For my projects I use editor {index}."))
+            .collect();
+        assert!(
+            local_memory_suggestions(messages.clone(), Vec::new())
+                .suggestions
+                .is_empty()
+        );
+        let page = local_broad_memory_suggestions(messages.clone(), Vec::new());
+        assert!(page.limited);
+        assert_eq!(
+            broad_memory_page_ends(page.suggestions),
+            Some(vec![24, 48, 72, 96])
+        );
+        messages.push("Do not save anything from this chat.".into());
+        let page = local_broad_memory_suggestions(messages, Vec::new());
+        assert!(page.suppressed);
+        assert_eq!(broad_memory_page_ends(page.suggestions), Some(Vec::new()));
+    }
+
+    #[test]
+    fn broader_ordinary_scan_keeps_only_current_owner_material() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let store = TranscriptStore::new(directory.path());
+        let source = DurableTranscripts::open(directory.path())?;
+        let session = SessionId::try_from_str("chat")?;
+        let owner = notice(&session, 0, "For my projects I use Kotlin.");
+        let reply = record(
+            &session,
+            "session-host:chat",
+            1,
+            RecordKind::Item,
+            message("reply", "assistant_message", "For my projects I use Go."),
+        );
+        store.append_group(&[owner, reply])?;
+        let read = || {
+            read_chat(
+                &store,
+                &source,
+                &session,
+                ChatReview::default().broader(),
+                &|| true,
+            )
+            .ok_or("chat unavailable")
+        };
+        assert_eq!(read()?.finish(), ["For my projects I use Kotlin."]);
+        store.append(&notice(&session, 2, "Do not save anything from this chat."))?;
+        let removed = read()?;
+        assert!(removed.suppressed());
+        assert!(removed.finish().is_empty());
+        Ok(())
+    }
+
+    fn notice(session: &SessionId, sequence: u64, text: &str) -> TranscriptRecord {
+        record(
+            session,
+            "session-host:chat",
+            sequence,
+            RecordKind::Item,
+            message(&format!("message-{sequence}"), "user_message", text),
+        )
     }
 }

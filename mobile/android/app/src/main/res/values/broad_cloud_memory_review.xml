@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="broad_memory_review_title">Broader chat review</string>
+    <string name="broad_memory_review_scope">This server checks your UIA chats and eligible work chats started by your devices, including archives. It skips memory exclusions, project chats and temporary chats. Work chats identify the creator only. Messages from other writers may be included.</string>
+    <string name="broad_memory_review_excerpts">This review sends screened sentences that do not need a specific opening phrase to the selected model. It can make up to 4 requests. Each contains at most 24 literal excerpts and up to 8 KiB including instructions.</string>
+    <string name="broad_memory_review_consent">The model can only select excerpts. Up to 24 suggestions wait for your review across the whole run. You decide which to save.</string>
+    <string name="broad_memory_review_scanning">The server is checking eligible chats for excerpts.</string>
+    <string name="broad_memory_review_progress">%1$s of %2$s model requests completed.</string>
+    <string name="broad_memory_review_stop">Stop broader review</string>
+    <string name="broad_memory_review_stop_warning">Stop future requests and discard unpublished selections? The model may already have received some excerpts. Those cannot be recalled. Suggestions already published will still be shown.</string>
+    <string name="broad_memory_review_cancelled">Broader review stopped. No suggestions from this run were published.</string>
+    <string name="broad_memory_review_expiry">If you close this view or the timer expires, the server can keep working. Check progress before time runs out to keep the stop button available.</string>
+</resources>

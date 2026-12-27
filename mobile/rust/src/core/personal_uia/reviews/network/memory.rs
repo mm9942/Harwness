@@ -71,7 +71,18 @@ pub(super) enum Bound {
         proof: ContentDigest,
     },
     /// Only this proof may be used to read an in-flight rescan.
-    RescanPending { proof: ContentDigest },
+    RescanPending {
+        proof: ContentDigest,
+    },
+    /// A separate mode and proof: quick reviews can never authorize a broader pass.
+    BroadRescanReview {
+        space: String,
+        expected: u64,
+        proof: ContentDigest,
+    },
+    BroadRescanPending {
+        proof: ContentDigest,
+    },
     Rows {
         access: Access,
         rows: Vec<AssistantMemoryRow>,
@@ -592,6 +603,53 @@ impl Bound {
             }),
             (Self::RescanPending { proof }, Command::MemoryRescanStatus) => {
                 Ok(Action::RescanStatus { proof })
+            }
+            (
+                Self::Sources {
+                    complete: true,
+                    access,
+                    revision,
+                    sources,
+                },
+                Command::PreviewBroadMemoryRescan,
+            ) if access.save
+                && access.share
+                && access.rescan
+                && access.broad_rescan
+                && revision > 0 =>
+            {
+                let mut selected = sources.into_iter().filter(|source| source.selected_write);
+                let target = selected.next().ok_or(Status::RefreshRequired)?;
+                if selected.next().is_some()
+                    || target.project
+                    || target.shared
+                    || !target.online
+                    || !target.writable
+                {
+                    return Err(Status::Denied);
+                }
+                Ok(Action::PreviewBroadRescan {
+                    space: target.space,
+                    expected: revision,
+                })
+            }
+            (
+                Self::BroadRescanReview {
+                    space,
+                    expected,
+                    proof,
+                },
+                Command::BroadRescanMemory,
+            ) => Ok(Action::BroadRescan {
+                space,
+                expected,
+                proof,
+            }),
+            (Self::BroadRescanPending { proof }, Command::BroadMemoryRescanStatus) => {
+                Ok(Action::BroadRescanStatus { proof })
+            }
+            (Self::BroadRescanPending { proof }, Command::CancelBroadMemoryRescan) => {
+                Ok(Action::CancelBroadRescan { proof })
             }
             (Self::Sources { .. }, Command::Search { query }) => {
                 Ok(Action::Search { query, offset: 0 })
@@ -1643,6 +1701,7 @@ pub(super) fn project(
         share,
         release: known.release,
         rescan: known.rescan && share,
+        broad_rescan: known.broad_rescan && known.rescan && share,
         // Before `select` is narrowed to what this overview can replace.
         settings: share && reply.access.select,
     };
@@ -1764,6 +1823,67 @@ pub(super) fn project(
             },
             None,
         ),
+        Outcome::BroadRescanPreview {
+            space,
+            expected,
+            provider,
+            model,
+            origin,
+            proof,
+        } if access.broad_rescan && !reply.partial => (
+            View::BroadMemoryRescanPreview {
+                space: space.clone(),
+                provider,
+                model,
+                origin,
+            },
+            Some(Binding::Memory(Bound::BroadRescanReview {
+                space,
+                expected,
+                proof,
+            })),
+        ),
+        Outcome::BroadRescanPending {
+            proof,
+            completed,
+            pages,
+        } if access.broad_rescan && !reply.partial && completed <= pages && pages <= 4 => (
+            View::BroadMemoryRescanPending { completed, pages },
+            Some(Binding::Memory(Bound::BroadRescanPending { proof })),
+        ),
+        Outcome::BroadRescanned {
+            scanned,
+            skipped,
+            added,
+            existing,
+            limited,
+            completed,
+            pages,
+            cancelled,
+        } if access.broad_rescan
+            && !reply.partial
+            && completed <= pages
+            && pages <= 4
+            && if cancelled {
+                added == 0 && existing == 0
+            } else {
+                completed == pages
+            } =>
+        {
+            (
+                View::BroadMemoryRescanned {
+                    scanned,
+                    skipped,
+                    added,
+                    existing,
+                    limited,
+                    completed,
+                    pages,
+                    cancelled,
+                },
+                None,
+            )
+        }
         Outcome::Changed { revision, replay } => (View::Applied { revision, replay }, None),
         Outcome::Conflict { current_revision } => (View::Conflict { current_revision }, None),
         Outcome::Shared { result } if share => {
@@ -1786,7 +1906,10 @@ pub(super) fn project(
             let (view, next) = project_releases(*result, access, reply.checked_at)?;
             (view, Some(Binding::Memory(next)))
         }
-        Outcome::RescanPreview { .. }
+        Outcome::BroadRescanPreview { .. }
+        | Outcome::BroadRescanPending { .. }
+        | Outcome::BroadRescanned { .. }
+        | Outcome::RescanPreview { .. }
         | Outcome::RescanPending { .. }
         | Outcome::Rescanned { .. }
         | Outcome::Shared { .. }
@@ -1817,6 +1940,7 @@ mod tests {
             spaces: all,
             release: all,
             rescan: all,
+            broad_rescan: all,
         }
     }
 
@@ -1831,6 +1955,7 @@ mod tests {
                 share: false,
                 release: false,
                 rescan: false,
+                broad_rescan: false,
                 settings: false,
             },
             rows: vec![AssistantMemoryRow {
@@ -2090,6 +2215,7 @@ mod tests {
                 share,
                 release: share,
                 rescan: share,
+                broad_rescan: share,
                 settings: share,
             },
             revision: 1,
@@ -2353,6 +2479,367 @@ mod tests {
         }
     }
 
+    #[test]
+    fn broad_preview_requires_its_own_feature_and_the_same_exact_personal_target() {
+        assert!(
+            matches!(rescan_overview().action(Command::PreviewBroadMemoryRescan),
+            Ok(Action::PreviewBroadRescan { space, expected: 7 }) if space == "host-selected")
+        );
+        let changes: [fn(&mut Source); 5] = [
+            |source| source.selected_write = false,
+            |source| source.writable = false,
+            |source| source.online = false,
+            |source| source.shared = true,
+            |source| source.project = true,
+        ];
+        for change in changes {
+            let mut bound = rescan_overview();
+            if let Bound::Sources { sources, .. } = &mut bound {
+                change(&mut sources[0]);
+            }
+            assert!(bound.action(Command::PreviewBroadMemoryRescan).is_err());
+        }
+        let changes: [fn(&mut Bound); 7] = [
+            |bound| {
+                if let Bound::Sources { access, .. } = bound {
+                    access.save = false;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { access, .. } = bound {
+                    access.share = false;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { access, .. } = bound {
+                    access.rescan = false;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { access, .. } = bound {
+                    access.broad_rescan = false;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { revision, .. } = bound {
+                    *revision = 0;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { complete, .. } = bound {
+                    *complete = false;
+                }
+            },
+            |bound| {
+                if let Bound::Sources { sources, .. } = bound {
+                    sources.push(sources[0].clone());
+                }
+            },
+        ];
+        for change in changes {
+            let mut bound = rescan_overview();
+            change(&mut bound);
+            assert!(bound.action(Command::PreviewBroadMemoryRescan).is_err());
+        }
+        let mut quick_only = rescan_overview();
+        if let Bound::Sources { access, .. } = &mut quick_only {
+            access.broad_rescan = false;
+        }
+        assert!(matches!(
+            quick_only.action(Command::PreviewMemoryRescan),
+            Ok(Action::PreviewRescan { .. })
+        ));
+        assert!(
+            sources(true)
+                .action(Command::PreviewBroadMemoryRescan)
+                .is_err()
+        );
+        assert!(
+            metadata()
+                .action(Command::PreviewBroadMemoryRescan)
+                .is_err()
+        );
+        assert!(
+            inspected(|_| {})
+                .1
+                .action(Command::PreviewBroadMemoryRescan)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn broad_start_status_and_cancel_never_accept_quick_or_unreviewed_proofs() {
+        let proof = ContentDigest::of(b"broad-preview");
+        let preview = || Bound::BroadRescanReview {
+            space: "host-selected".into(),
+            expected: 7,
+            proof,
+        };
+        let pending = || Bound::BroadRescanPending { proof };
+        assert!(matches!(preview().action(Command::BroadRescanMemory),
+            Ok(Action::BroadRescan { space, expected: 7, proof: held }) if space == "host-selected" && held == proof));
+        assert!(matches!(pending().action(Command::BroadMemoryRescanStatus),
+            Ok(Action::BroadRescanStatus { proof: held }) if held == proof));
+        assert!(matches!(pending().action(Command::CancelBroadMemoryRescan),
+            Ok(Action::CancelBroadRescan { proof: held }) if held == proof));
+        for command in [
+            Command::PreviewMemoryRescan,
+            Command::RescanMemory,
+            Command::MemoryRescanStatus,
+            Command::BroadMemoryRescanStatus,
+            Command::CancelBroadMemoryRescan,
+        ] {
+            assert!(preview().action(command).is_err());
+        }
+        for command in [
+            Command::PreviewMemoryRescan,
+            Command::RescanMemory,
+            Command::MemoryRescanStatus,
+            Command::PreviewBroadMemoryRescan,
+            Command::BroadRescanMemory,
+        ] {
+            assert!(pending().action(command).is_err());
+        }
+        for command in [
+            Command::BroadRescanMemory,
+            Command::BroadMemoryRescanStatus,
+            Command::CancelBroadMemoryRescan,
+        ] {
+            assert!(rescan_overview().action(command).is_err());
+        }
+        for command in [
+            Command::PreviewBroadMemoryRescan,
+            Command::BroadRescanMemory,
+            Command::BroadMemoryRescanStatus,
+            Command::CancelBroadMemoryRescan,
+        ] {
+            assert!(
+                Bound::RescanReview {
+                    space: "host-selected".into(),
+                    expected: 7,
+                    proof
+                }
+                .action(command)
+                .is_err()
+            );
+        }
+        for command in [
+            Command::BroadRescanMemory,
+            Command::BroadMemoryRescanStatus,
+            Command::CancelBroadMemoryRescan,
+        ] {
+            assert!(Bound::RescanPending { proof }.action(command).is_err());
+        }
+    }
+
+    #[test]
+    fn broad_commands_all_require_fresh_bound_sharing_authority() {
+        let now = Instant::now();
+        let proof = ContentDigest::of(b"broad-preview");
+        for step in 0..4 {
+            for (sharing, until) in [
+                (None, now + Duration::from_secs(5)),
+                (Some(NonZeroU64::MIN), now),
+            ] {
+                let (bound, command) = match step {
+                    0 => (rescan_overview(), Command::PreviewBroadMemoryRescan),
+                    1 => (
+                        Bound::BroadRescanReview {
+                            space: "host-selected".into(),
+                            expected: 7,
+                            proof,
+                        },
+                        Command::BroadRescanMemory,
+                    ),
+                    2 => (
+                        Bound::BroadRescanPending { proof },
+                        Command::BroadMemoryRescanStatus,
+                    ),
+                    _ => (
+                        Bound::BroadRescanPending { proof },
+                        Command::CancelBroadMemoryRescan,
+                    ),
+                };
+                let page = Authority {
+                    grant: NonZeroU64::MIN,
+                    sharing,
+                    until,
+                    state: Binding::Memory(bound),
+                };
+                assert!(matches!(
+                    page.resolve(command, now),
+                    Err(Status::RefreshRequired)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn broad_projection_keeps_progress_cancellation_and_the_publication_race_receipt() -> TestResult
+    {
+        let proof = ContentDigest::of(b"broad-preview");
+        let preview = || Outcome::BroadRescanPreview {
+            space: "host-selected".into(),
+            expected: 7,
+            provider: "selected-provider".into(),
+            model: "selected-model".into(),
+            origin: Some("https://example.test".into()),
+            proof,
+        };
+        let shown = project(rescan_reply(preview(), false)?, None, known(true))
+            .map_err(|_| "preview refused")?;
+        assert!(
+            matches!(shown.result, View::BroadMemoryRescanPreview { space, provider, model, origin }
+            if space == "host-selected" && provider == "selected-provider" && model == "selected-model"
+                && origin.as_deref() == Some("https://example.test"))
+        );
+        assert!(
+            matches!(shown.next, Some(Binding::Memory(Bound::BroadRescanReview { expected: 7, proof: held, .. })) if held == proof)
+        );
+        for (completed, pages) in [(0, 0), (1, 4), (4, 4)] {
+            let pending = project(
+                rescan_reply(
+                    Outcome::BroadRescanPending {
+                        proof,
+                        completed,
+                        pages,
+                    },
+                    false,
+                )?,
+                None,
+                known(true),
+            )
+            .map_err(|_| "pending refused")?;
+            assert!(
+                matches!(pending.result, View::BroadMemoryRescanPending { completed: done, pages: total } if done == completed && total == pages)
+            );
+            assert!(
+                matches!(pending.next, Some(Binding::Memory(Bound::BroadRescanPending { proof: held })) if held == proof)
+            );
+        }
+        let receipt = |cancelled, added| Outcome::BroadRescanned {
+            scanned: 8,
+            skipped: 2,
+            added,
+            existing: if cancelled { 0 } else { 3 },
+            limited: true,
+            completed: if cancelled { 2 } else { 4 },
+            pages: 4,
+            cancelled,
+        };
+        // A winning cancel creates no candidates; a losing cancel can return the published receipt.
+        for (cancelled, added) in [(true, 0), (false, 2)] {
+            let done = project(
+                rescan_reply(receipt(cancelled, added), false)?,
+                None,
+                known(true),
+            )
+            .map_err(|_| "receipt refused")?;
+            assert!(
+                matches!(done.result, View::BroadMemoryRescanned { scanned: 8, skipped: 2, added: kept, existing,
+                limited: true, completed, pages: 4, cancelled: stopped }
+                    if kept == added && stopped == cancelled
+                        && existing == (if cancelled { 0 } else { 3 })
+                        && completed == (if cancelled { 2 } else { 4 }))
+            );
+            assert!(done.next.is_none());
+        }
+        for (completed, pages) in [(1, 0), (5, 4), (0, 5)] {
+            assert!(matches!(
+                project(
+                    rescan_reply(
+                        Outcome::BroadRescanPending {
+                            proof,
+                            completed,
+                            pages
+                        },
+                        false
+                    )?,
+                    None,
+                    known(true)
+                ),
+                Err(Status::Unavailable)
+            ));
+        }
+        assert!(matches!(
+            project(rescan_reply(receipt(true, 1), false)?, None, known(true)),
+            Err(Status::Unavailable)
+        ));
+        for outcome in [
+            Outcome::BroadRescanned {
+                scanned: 8,
+                skipped: 2,
+                added: 0,
+                existing: 1,
+                limited: false,
+                completed: 2,
+                pages: 4,
+                cancelled: true,
+            },
+            Outcome::BroadRescanned {
+                scanned: 8,
+                skipped: 2,
+                added: 0,
+                existing: 0,
+                limited: false,
+                completed: 2,
+                pages: 4,
+                cancelled: false,
+            },
+        ] {
+            assert!(matches!(
+                project(rescan_reply(outcome, false)?, None, known(true)),
+                Err(Status::Unavailable)
+            ));
+        }
+        let mut quick_only = known(true);
+        quick_only.broad_rescan = false;
+        let mut missing_base = known(true);
+        missing_base.rescan = false;
+        let mut missing_spaces = known(true);
+        missing_spaces.spaces = false;
+        for (partial, features) in [
+            (true, known(true)),
+            (false, known(false)),
+            (false, quick_only),
+            (false, missing_base),
+            (false, missing_spaces),
+        ] {
+            for outcome in [
+                preview(),
+                Outcome::BroadRescanPending {
+                    proof,
+                    completed: 0,
+                    pages: 0,
+                },
+                receipt(false, 2),
+            ] {
+                assert!(matches!(
+                    project(rescan_reply(outcome, partial)?, None, features),
+                    Err(Status::Unavailable)
+                ));
+            }
+        }
+        assert!(
+            project(
+                rescan_reply(
+                    Outcome::Rescanned {
+                        scanned: 1,
+                        skipped: 0,
+                        added: 1,
+                        existing: 0,
+                        limited: false
+                    },
+                    false
+                )?,
+                None,
+                quick_only
+            )
+            .is_ok()
+        );
+        Ok(())
+    }
+
     fn spaces(checked: Timestamp) -> Result<Bound, Box<dyn std::error::Error>> {
         let (_, next) = project_shared(
             SharedOutcome::Spaces {
@@ -2596,6 +3083,7 @@ mod tests {
             share,
             release: share,
             rescan: share,
+            broad_rescan: share,
             settings: share,
         }
     }

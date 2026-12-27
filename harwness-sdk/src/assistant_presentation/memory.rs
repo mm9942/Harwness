@@ -34,6 +34,14 @@ impl AssistantPresentationClient {
     /// to check a confirmed scan. These actions require `assistant.memory.rescan.v1`
     /// and the current sharing revision. The scan stages candidates for review.
     ///
+    /// `PreviewBroadRescan` requires the additional `assistant.memory.rescan.v2`
+    /// acknowledgement and a separate owner decision. Explain the wider wording
+    /// filter and show the destination before `BroadRescan`. At most four calls
+    /// each use 24 original excerpts and 8 KiB of prompt text. A quick preview
+    /// cannot authorize this mode. Check progress with `BroadRescanStatus` and
+    /// use `CancelBroadRescan` to stop future pages. A completed publication
+    /// wins a late cancellation. Already submitted text cannot be recalled.
+    ///
     /// # Errors
     /// Refuses older peers, stale epochs, changed grants and foreign selections.
     /// Without the server's acknowledgement of the extension, `Shared` and

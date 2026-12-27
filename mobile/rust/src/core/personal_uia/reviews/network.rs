@@ -59,7 +59,13 @@ impl Authority {
         if now >= self.until
             || (matches!(
                 command,
-                Command::PreviewMemoryRescan | Command::RescanMemory | Command::MemoryRescanStatus
+                Command::PreviewMemoryRescan
+                    | Command::RescanMemory
+                    | Command::MemoryRescanStatus
+                    | Command::PreviewBroadMemoryRescan
+                    | Command::BroadRescanMemory
+                    | Command::BroadMemoryRescanStatus
+                    | Command::CancelBroadMemoryRescan
             ) && self.sharing.is_none())
         {
             return Err(Status::RefreshRequired);
@@ -298,7 +304,12 @@ impl MobilePersonalUiaVisit {
                 };
                 request.validate().map_err(|_| Status::Denied)?;
                 // Only this exact connection can say whether it knows shared memory.
-                let rescanning = matches!(request.action, AssistantMemoryAction::Rescan { .. });
+                let rescanning = matches!(
+                    request.action,
+                    AssistantMemoryAction::Rescan { .. }
+                        | AssistantMemoryAction::BroadRescan { .. }
+                        | AssistantMemoryAction::CancelBroadRescan { .. }
+                );
                 let (reply, known) = match self.exchange_memory(request, (writing, until)).await {
                     Err(Status::Revoked | Status::Denied | Status::Busy) if rescanning => {
                         return Err(Status::Unconfirmed);

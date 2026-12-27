@@ -1,0 +1,9 @@
+<resources>
+    <string name="local_broad_expand">Vérifier plus de formulations</string>
+    <string name="local_broad_quick">Retour à la vérification rapide</string>
+    <string name="local_broad_scope">La vérification étendue inclut aussi les phrases formulées librement. Jusqu’à 4 requêtes de 24 extraits et 8 Kio de texte maximum chacune. Vous décidez quoi enregistrer parmi 24 suggestions maximum.</string>
+    <string name="local_broad_phone">Extraits sélectionnés sur ce téléphone : %1$d · Requêtes : %2$d</string>
+    <string name="local_broad_external">Choisissez les extraits à envoyer à ce fournisseur. Aucun extrait n’est présélectionné. Sélection : %1$d · Requêtes : %2$d</string>
+    <string name="local_broad_progress">Vérification de la partie %1$d sur %2$d. Annuler arrête les requêtes suivantes, sans pouvoir retirer les extraits déjà envoyés.</string>
+    <string name="local_broad_clear">Tout désélectionner</string>
+</resources>

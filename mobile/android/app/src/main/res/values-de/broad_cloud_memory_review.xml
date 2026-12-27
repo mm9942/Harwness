@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="broad_memory_review_title">Breitere Chat-Prüfung</string>
+    <string name="broad_memory_review_scope">Dieser Server prüft deine UIA-Chats und geeignete Arbeitschats, die deine Geräte eröffnet haben, auch im Archiv. Ausgeschlossene Chats und Nachrichten sowie Projektchats und temporäre Chats bleiben außen vor. Arbeitschats weisen nur aus, wer sie eröffnet hat. Sie können Nachrichten anderer Personen enthalten.</string>
+    <string name="broad_memory_review_excerpts">Diese Prüfung sendet vorab geprüfte Sätze auch ohne bestimmte Einleitungsformulierung an das gewählte Modell. Sie kann bis zu 4 Anfragen senden. Jede enthält höchstens 24 wörtliche Auszüge und umfasst einschließlich der Anweisungen höchstens 8 KiB.</string>
+    <string name="broad_memory_review_consent">Das Modell kann nur Auszüge auswählen. Insgesamt warten bis zu 24 Vorschläge auf deine Prüfung. Du entscheidest, welche du speicherst.</string>
+    <string name="broad_memory_review_scanning">Der Server sucht in geeigneten Chats nach Auszügen.</string>
+    <string name="broad_memory_review_progress">%1$s von %2$s Modellanfragen abgeschlossen.</string>
+    <string name="broad_memory_review_stop">Breitere Prüfung stoppen</string>
+    <string name="broad_memory_review_stop_warning">Weitere Anfragen stoppen und unveröffentlichte Auswahlen verwerfen? Das Modell hat möglicherweise schon Auszüge erhalten. Sie lassen sich nicht zurückrufen. Bereits veröffentlichte Vorschläge bleiben sichtbar.</string>
+    <string name="broad_memory_review_cancelled">Breitere Prüfung gestoppt. Aus diesem Lauf wurden keine Vorschläge veröffentlicht.</string>
+    <string name="broad_memory_review_expiry">Beim Schließen oder nach Ablauf der Anzeige kann der Server weiterarbeiten. Ruf vor dem Ablauf den Fortschritt ab, um den Lauf weiterhin stoppen zu können.</string>
+</resources>

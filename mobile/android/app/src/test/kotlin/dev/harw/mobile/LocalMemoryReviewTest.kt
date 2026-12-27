@@ -26,6 +26,9 @@ class LocalMemoryReviewTest {
         var batch = LocalMemoryBatch(listOf("I prefer tea.", "I speak German."), 4, 2, 0, false)
         var sends = 0
         var ends = 0
+        var stops = 0
+        var pageEnds: List<UInt>? = null
+        val requests = mutableListOf<String>()
         var wait = false
         var cut = false
         var prompt = "I prefer tea. I speak German."
@@ -47,21 +50,24 @@ class LocalMemoryReviewTest {
                     ): MobileTemporaryChatReply {
                         assertEquals(destination.binding, confirmedDestination)
                         assertTrue(memories.isEmpty())
-                        assertEquals(prompt, text)
+                        if (!approved.broader) assertEquals(prompt, text)
+                        requests += text
                         sends++
                         started.complete(Unit)
                         if (wait) awaitCancellation()
                         return MobileTemporaryChatReply(answer, cut, 0u)
                     }
-                    override fun stop() = Unit
+                    override fun stop() { stops++ }
                     override fun end() { ended = true }
                     override fun close() { check(ended); ends++ }
                 }
             },
             promptFor = { it.joinToString(" ") },
-            selectedIndexes = { _, answer -> when (answer) {
+            pageEnds = { pageEnds },
+            selectedIndexes = { texts, answer -> when (answer) {
                 "[0]" -> listOf(0u)
                 "[1]" -> listOf(1u)
+                "all" -> texts.indices.map { it.toUInt() }
                 else -> null
             } },
         )
@@ -102,6 +108,7 @@ class LocalMemoryReviewTest {
         val job = launch { visit.review.confirm(pending) }
         visit.started.await()
         job.cancelAndJoin()
+        assertEquals(1, visit.stops)
         assertEquals(2, visit.ends)
         assertTrue(runCatching { visit.review.confirm(pending) }.exceptionOrNull() is ReviewChanged)
         assertEquals(1, visit.sends)
@@ -109,6 +116,89 @@ class LocalMemoryReviewTest {
         val preview = partial.review.preview()
         assertTrue(runCatching { partial.review.confirm(preview) }.exceptionOrNull() is ReviewInvalidAnswer)
         assertEquals(2, partial.ends)
+    }
+
+    private fun broadVisit() = Visit().apply {
+        batch = LocalMemoryBatch(
+            listOf("For work I use Kotlin.", "My favourite drink is tea.", "I read at home.", "I like hiking."),
+            4, 0, 0, false, broader = true,
+        )
+        pageEnds = listOf(2u, 3u, 4u)
+        answer = "[0]"
+    }
+
+    @Test fun broadExternalReviewOnlySendsSelectedTextInIndependentPages() = runBlocking {
+        val visit = broadVisit()
+        val preview = visit.review.preview()
+        assertTrue(preview.initialSelection().isEmpty())
+        assertTrue(runCatching { visit.review.confirm(preview) }.exceptionOrNull() is ReviewChanged)
+        assertEquals(0, visit.sends)
+        val progress = mutableListOf<Pair<Int, Int>>()
+        val chosen = visit.review.confirm(preview, setOf(1, 3), progress = { page, count -> progress += page to count })
+        assertEquals(listOf("My favourite drink is tea.", "I like hiking."), chosen)
+        assertEquals(chosen, visit.requests)
+        assertEquals(listOf(1 to 2, 2 to 2), progress)
+        assertEquals(3, visit.ends)
+        assertTrue(runCatching { visit.review.confirm(preview, setOf(0)) }.exceptionOrNull() is ReviewChanged)
+    }
+
+    @Test fun eachPageRechecksSourceAndDestinationAndNeverChangesModes() = runBlocking {
+        for (change in listOf<Visit.() -> Unit>(
+            { online = false },
+            { destination = destination.copy(binding = "other place") },
+            { batch = LocalMemoryBatch(batch.excerpts, 4, 0, 0, false, broader = false) },
+            { batch = LocalMemoryBatch(batch.excerpts, 4, 0, 0, false, "changed", broader = true) },
+        )) {
+            val visit = broadVisit()
+            val preview = visit.review.preview()
+            val refused = runCatching {
+                visit.review.confirm(preview, setOf(0, 2), progress = { page, _ -> if (page == 2) visit.change() })
+            }
+            assertTrue(refused.exceptionOrNull() is ReviewChanged)
+            assertEquals(1, visit.sends)
+        }
+    }
+
+    @Test fun aCancelledBroadReviewNeverStartsAnotherPage() = runBlocking {
+        val visit = broadVisit().apply { wait = true }
+        val preview = visit.review.preview()
+        val task = launch { visit.review.confirm(preview, setOf(0, 2, 3)) }
+        visit.started.await()
+        task.cancelAndJoin()
+        assertEquals(1, visit.stops)
+        assertEquals(1, visit.sends)
+        assertEquals(2, visit.ends)
+        assertTrue(runCatching { visit.review.confirm(preview, setOf(0)) }.exceptionOrNull() is ReviewChanged)
+    }
+
+    @Test fun malformedOrOversizedPagePlansAreRejectedBeforeDispatch() = runBlocking {
+        for (ends in listOf(null, emptyList(), listOf(0u, 4u), listOf(2u, 2u, 4u), listOf(1u, 3u), listOf(5u))) {
+            val visit = broadVisit().apply { pageEnds = ends }
+            assertTrue(runCatching { visit.review.preview() }.exceptionOrNull() is ReviewChanged)
+            assertEquals(0, visit.sends)
+        }
+        val visit = broadVisit().apply {
+            batch = LocalMemoryBatch(List(25) { "Text $it" }, 1, 0, 0, false, broader = true)
+            pageEnds = listOf(25u)
+        }
+        assertTrue(runCatching { visit.review.preview() }.exceptionOrNull() is ReviewChanged)
+        visit.pageEnds = listOf(5u, 10u, 15u, 20u, 25u)
+        assertTrue(runCatching { visit.review.preview() }.exceptionOrNull() is ReviewChanged)
+        assertEquals(0, visit.sends)
+    }
+
+    @Test fun broadReviewCapsSuggestionsAcrossAllPagesAndReportsOmission() = runBlocking {
+        val visit = broadVisit().apply {
+            batch = LocalMemoryBatch(List(30) { "My project $it." }, 1, 0, 0, false, broader = true)
+            pageEnds = listOf(16u, 30u)
+            answer = "all"
+        }
+        val preview = visit.review.preview()
+        var limited = false
+        val result = visit.review.confirm(preview, (0 until 30).toSet(), onLimited = { limited = true })
+        assertEquals(preview.batch.excerpts.take(24), result)
+        assertEquals(2, visit.sends)
+        assertTrue(limited)
     }
 
     private val book = LocalUiaBookResult.Book(5, listOf(

@@ -243,12 +243,21 @@ impl AssistantMemoryProvider for Fleet {
             pending: match &reply.result {
                 ResultView::RescanPreview { proof, .. } | ResultView::RescanPending { proof } => {
                     Some(Pending {
+                        broad: false,
                         preview: matches!(&reply.result, ResultView::RescanPreview { .. }),
                         reviews: Arc::clone(&self.scans),
                         proof: *proof,
                         sharing: reply.sharing_revision,
                     })
                 }
+                ResultView::BroadRescanPreview { proof, .. }
+                | ResultView::BroadRescanPending { proof, .. } => Some(Pending {
+                    broad: true,
+                    preview: matches!(&reply.result, ResultView::BroadRescanPreview { .. }),
+                    reviews: Arc::clone(&self.scans),
+                    proof: *proof,
+                    sharing: reply.sharing_revision,
+                }),
                 _ => None,
             },
         };
@@ -471,6 +480,7 @@ struct Witness {
 }
 
 struct Pending {
+    broad: bool,
     preview: bool,
     reviews: Arc<rescan::Reviews>,
     proof: ContentDigest,
@@ -612,7 +622,7 @@ fn release_with_pending(
             context,
             &state,
             (pending.proof, pending.sharing),
-            pending.preview,
+            (pending.broad, pending.preview),
             &mut publish,
         )
     } else {
@@ -658,6 +668,7 @@ mod delivery_tests {
             expiry: Timestamp::MAX,
         };
         let pending = Pending {
+            broad: false,
             preview: false,
             reviews: Arc::default(),
             proof: ContentDigest::of(b"test proof without a ticket"),

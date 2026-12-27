@@ -254,6 +254,15 @@ impl From<(bool, Option<std::time::Instant>)> for ReviewedOperation {
 }
 
 #[cfg(feature = "onion")]
+fn memory_rescan_supported(
+    action: &harw_protocol::uia::AssistantMemoryAction,
+    known: harw_session_remote::AssistantMemoryExtensions,
+) -> bool {
+    !action.requires_rescan()
+        || known.spaces && known.rescan && (!action.requires_broad_rescan() || known.broad_rescan)
+}
+
+#[cfg(feature = "onion")]
 macro_rules! reviewed_exchange {
     // An exchange can also return one fact about its connection.
     (@reply $reply:ty) => {
@@ -338,8 +347,7 @@ macro_rules! reviewed_exchange {
                                 let $shared = connection.$shared();
                                 // Only memory exchanges carry negotiated extensions.
                                 // Refuse locally before sending a rescan to an older host.
-                                if request.action.requires_rescan()
-                                    && (!$shared.spaces || !$shared.rescan)
+                                if !memory_rescan_supported(&request.action, $shared)
                                 {
                                     return Ok(Err(Status::Unsupported));
                                 }
@@ -674,6 +682,91 @@ reviewed_exchange!(
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broader_rescans_require_the_additive_feature_without_downgrading_quick_actions() {
+        use harw_protocol::uia::AssistantMemoryAction as Action;
+        use harw_session_remote::AssistantMemoryExtensions as Extensions;
+        let proof = harw_types::ContentDigest::of(b"preview");
+        let quick = [
+            Action::PreviewRescan {
+                space: "home".into(),
+                expected: 7,
+            },
+            Action::Rescan {
+                space: "home".into(),
+                expected: 7,
+                proof,
+            },
+            Action::RescanStatus { proof },
+        ];
+        let broad = [
+            Action::PreviewBroadRescan {
+                space: "home".into(),
+                expected: 7,
+            },
+            Action::BroadRescan {
+                space: "home".into(),
+                expected: 7,
+                proof,
+            },
+            Action::BroadRescanStatus { proof },
+            Action::CancelBroadRescan { proof },
+        ];
+        let v1 = Extensions {
+            spaces: true,
+            release: true,
+            rescan: true,
+            broad_rescan: false,
+        };
+        let v2 = Extensions {
+            broad_rescan: true,
+            ..v1
+        };
+        assert!(
+            quick
+                .iter()
+                .all(|action| memory_rescan_supported(action, v1))
+        );
+        assert!(
+            quick
+                .iter()
+                .all(|action| memory_rescan_supported(action, v2))
+        );
+        assert!(
+            broad
+                .iter()
+                .all(|action| !memory_rescan_supported(action, v1))
+        );
+        assert!(
+            broad
+                .iter()
+                .all(|action| memory_rescan_supported(action, v2))
+        );
+        for features in [
+            Extensions::default(),
+            Extensions {
+                spaces: false,
+                ..v2
+            },
+            Extensions {
+                rescan: false,
+                ..v2
+            },
+        ] {
+            assert!(
+                broad
+                    .iter()
+                    .all(|action| !memory_rescan_supported(action, features))
+            );
+        }
+        assert!(memory_rescan_supported(
+            &Action::Overview,
+            Extensions::default()
+        ));
+        assert!(broad[1].writes() && broad[3].writes());
+        assert!(!broad[0].writes() && !broad[2].writes());
+    }
 
     #[test]
     fn lost_mutation_reply_is_uncertain_but_dial_failure_is_not() {

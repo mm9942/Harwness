@@ -120,6 +120,10 @@ pub const ASSISTANT_MEMORY_RELEASE_FEATURE: &str = "assistant.memory.release.v1"
 /// The Memory carrier acknowledges it with minor 8 and all four ordered names.
 pub const ASSISTANT_MEMORY_RESCAN_MINOR: u32 = 8;
 pub const ASSISTANT_MEMORY_RESCAN_FEATURE: &str = "assistant.memory.rescan.v1";
+/// Broader, cancellable scans. Acknowledged on the Memory carrier with this
+/// minor and all five ordered feature names.
+pub const ASSISTANT_MEMORY_BROAD_RESCAN_MINOR: u32 = 9;
+pub const ASSISTANT_MEMORY_BROAD_RESCAN_FEATURE: &str = "assistant.memory.rescan.v2";
 pub const ASSISTANT_PLANNING_FEATURE: &str = "assistant.planning.v1";
 pub const ASSISTANT_OUTREACH_FEATURE: &str = "assistant.outreach.v1";
 pub const ASSISTANT_SCHEDULING_FEATURE: &str = "assistant.scheduling.v1";

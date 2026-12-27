@@ -4,6 +4,7 @@
 use super::*;
 use harw_protocol::{
     channel::{
+        ASSISTANT_MEMORY_BROAD_RESCAN_FEATURE, ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
         ASSISTANT_MEMORY_RELEASE_FEATURE, ASSISTANT_MEMORY_RELEASE_MINOR,
         ASSISTANT_MEMORY_RESCAN_FEATURE, ASSISTANT_MEMORY_RESCAN_MINOR,
         ASSISTANT_MEMORY_SPACES_FEATURE, ASSISTANT_MEMORY_SPACES_MINOR, AssistantReview as Domain,
@@ -88,6 +89,7 @@ pub(super) async fn hello(
     let spaces = domain == Domain::Memory && params.wire_minor >= ASSISTANT_MEMORY_SPACES_MINOR;
     let release = spaces && params.wire_minor >= ASSISTANT_MEMORY_RELEASE_MINOR;
     let rescan = spaces && params.wire_minor >= ASSISTANT_MEMORY_RESCAN_MINOR;
+    let broad_rescan = rescan && params.wire_minor >= ASSISTANT_MEMORY_BROAD_RESCAN_MINOR;
     if domain == Domain::Memory {
         params.wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
     }
@@ -98,6 +100,7 @@ pub(super) async fn hello(
     let memory_spaces = spaces && ack.wire_minor == SESSION_WIRE_MINOR;
     let memory_release = release && memory_spaces;
     let memory_rescan = rescan && memory_spaces;
+    let memory_broad_rescan = broad_rescan && memory_rescan;
     carrier
         .features
         .set(AssistantFeatures {
@@ -105,6 +108,7 @@ pub(super) async fn hello(
             memory_spaces,
             memory_release,
             memory_rescan,
+            memory_broad_rescan,
             ..AssistantFeatures::default()
         })
         .map_err(|_| denied())?;
@@ -123,6 +127,11 @@ pub(super) async fn hello(
         ack.wire_minor = ASSISTANT_MEMORY_RESCAN_MINOR;
         ack.features
             .push(ASSISTANT_MEMORY_RESCAN_FEATURE.to_owned());
+    }
+    if memory_broad_rescan {
+        ack.wire_minor = ASSISTANT_MEMORY_BROAD_RESCAN_MINOR;
+        ack.features
+            .push(ASSISTANT_MEMORY_BROAD_RESCAN_FEATURE.to_owned());
     }
     Ok(ack)
 }
@@ -183,6 +192,23 @@ pub(super) async fn execute(
             .features
             .get()
             .is_some_and(|features| features.memory_rescan)
+    {
+        return invalid(id);
+    }
+    if domain == Domain::Memory
+        && matches!(
+            params.pointer("/action/kind").and_then(Value::as_str),
+            Some(
+                "preview_broad_rescan"
+                    | "broad_rescan"
+                    | "broad_rescan_status"
+                    | "cancel_broad_rescan"
+            )
+        )
+        && !carrier
+            .features
+            .get()
+            .is_some_and(|features| features.memory_broad_rescan)
     {
         return invalid(id);
     }
@@ -480,6 +506,17 @@ mod tests {
                     ASSISTANT_MEMORY_RESCAN_FEATURE,
                 ],
             ),
+            (
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+                vec![
+                    base,
+                    extra,
+                    ASSISTANT_MEMORY_RELEASE_FEATURE,
+                    ASSISTANT_MEMORY_RESCAN_FEATURE,
+                    ASSISTANT_MEMORY_BROAD_RESCAN_FEATURE,
+                ],
+            ),
         ] {
             let ack = greet(&open().0, minor, &[base]).await?.ok_or("refused")?;
             assert_eq!(ack.wire_minor, wire);
@@ -489,11 +526,13 @@ mod tests {
         let minor = ASSISTANT_MEMORY_SPACES_MINOR;
         assert!(greet(&open().0, minor, &[base, extra]).await?.is_none());
         // Another review keeps its own minor and gains no feature.
-        let ack = greet(&open().0, minor, &[ASSISTANT_LEARNING_FEATURE])
-            .await?
-            .ok_or("refused")?;
-        assert_eq!(ack.wire_minor, minor);
-        assert_eq!(ack.features, [ASSISTANT_LEARNING_FEATURE]);
+        for minor in [minor, ASSISTANT_MEMORY_BROAD_RESCAN_MINOR] {
+            let ack = greet(&open().0, minor, &[ASSISTANT_LEARNING_FEATURE])
+                .await?
+                .ok_or("refused")?;
+            assert_eq!(ack.wire_minor, minor);
+            assert_eq!(ack.features, [ASSISTANT_LEARNING_FEATURE]);
+        }
         Ok(())
     }
 
@@ -529,17 +568,44 @@ mod tests {
     #[tokio::test]
     async fn a_rescan_reaches_the_reader_only_with_its_own_minor() -> TestResult {
         let proof = "ab".repeat(32);
-        for action in [
-            json!({"kind": "preview_rescan", "space": "ideas", "expected": 4}),
-            json!({"kind": "rescan", "space": "ideas", "expected": 4, "proof": proof}),
-            json!({"kind": "rescan_status", "proof": proof}),
+        for (action, required) in [
+            (
+                json!({"kind": "preview_rescan", "space": "ideas", "expected": 4}),
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "rescan", "space": "ideas", "expected": 4, "proof": proof}),
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "rescan_status", "proof": proof}),
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "preview_broad_rescan", "space": "ideas", "expected": 4}),
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "broad_rescan", "space": "ideas", "expected": 4, "proof": proof}),
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "broad_rescan_status", "proof": proof}),
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+            ),
+            (
+                json!({"kind": "cancel_broad_rescan", "proof": proof}),
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
+            ),
         ] {
-            for (minor, admitted) in [
-                (SESSION_WIRE_MINOR, false),
-                (ASSISTANT_MEMORY_SPACES_MINOR, false),
-                (ASSISTANT_MEMORY_RELEASE_MINOR, false),
-                (ASSISTANT_MEMORY_RESCAN_MINOR, true),
+            for minor in [
+                SESSION_WIRE_MINOR,
+                ASSISTANT_MEMORY_SPACES_MINOR,
+                ASSISTANT_MEMORY_RELEASE_MINOR,
+                ASSISTANT_MEMORY_RESCAN_MINOR,
+                ASSISTANT_MEMORY_BROAD_RESCAN_MINOR,
             ] {
+                let admitted = minor >= required;
                 let (ports, reader) = open();
                 greet(&ports, minor, &[ASSISTANT_MEMORY_FEATURE])
                     .await?

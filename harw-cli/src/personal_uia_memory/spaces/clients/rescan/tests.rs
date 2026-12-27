@@ -199,7 +199,7 @@ fn preview_delivery_rechecks_the_current_ticket_route_and_capture_policy() -> Te
             &context,
             &state,
             (proof, sharing),
-            true,
+            (false, true),
             &mut || {
                 sent = true;
                 Ok(())
@@ -230,6 +230,13 @@ fn preview_delivery_rechecks_the_current_ticket_route_and_capture_policy() -> Te
     ));
     assert!(matches!(
         fixture.request(Request::PreviewRescan {
+            space: "a".into(),
+            expected: 1
+        }),
+        Err(HostError::Revoked)
+    ));
+    assert!(matches!(
+        fixture.request(Request::PreviewBroadRescan {
             space: "a".into(),
             expected: 1
         }),
@@ -363,6 +370,7 @@ fn duplicate_confirmation_and_status_replay_the_same_run() -> TestResult {
         added: 1,
         existing: 0,
         limited: true,
+        ..Counts::default()
     })))?;
     for action in [confirm("a", 1, proof), Request::RescanStatus { proof }] {
         assert!(matches!(
@@ -432,7 +440,7 @@ fn a_pending_reply_survives_its_own_write_but_keeps_exact_authority() -> TestRes
             &context,
             state,
             (proof, sharing),
-            false,
+            (false, false),
             &mut || {
                 sent = true;
                 Ok(())
@@ -598,5 +606,285 @@ fn staging_under_automatic_learning_still_requires_owner_review() -> TestResult 
     assert!(result.saved.is_empty());
     let state = fixture.rig.f.state()?;
     assert!(state.spaces["a"].records.is_empty() && state.saved.is_empty());
+    Ok(())
+}
+
+fn broad_preview(fixture: &ScanFixture) -> TestResult<ContentDigest> {
+    let ResultView::BroadRescanPreview {
+        proof,
+        provider,
+        model,
+        ..
+    } = fixture.request(Request::PreviewBroadRescan {
+        space: "a".into(),
+        expected: 1,
+    })?
+    else {
+        return Err("expected a broad preview".into());
+    };
+    assert_eq!(
+        (provider.as_str(), model.as_str()),
+        ("fixture-provider", "fixture-model")
+    );
+    Ok(proof)
+}
+
+#[test]
+fn broader_consent_proofs_cannot_be_used_for_normal_review_or_the_reverse() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let narrow = fixture.preview("a", 1)?;
+    for action in [
+        Request::BroadRescan {
+            space: "a".into(),
+            expected: 1,
+            proof: narrow,
+        },
+        Request::BroadRescanStatus { proof: narrow },
+        Request::CancelBroadRescan { proof: narrow },
+    ] {
+        assert!(matches!(fixture.request(action), Err(HostError::Revoked)));
+    }
+    let broad = broad_preview(&fixture)?;
+    for action in [
+        confirm("a", 1, broad),
+        Request::RescanStatus { proof: broad },
+    ] {
+        assert!(matches!(fixture.request(action), Err(HostError::Revoked)));
+    }
+    assert!(matches!(
+        fixture.request(Request::BroadRescanStatus { proof: broad }),
+        Err(HostError::Revoked)
+    ));
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_preview_is_final_without_starting_a_worker() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let proof = broad_preview(&fixture)?;
+    for action in [
+        Request::CancelBroadRescan { proof },
+        Request::BroadRescan {
+            space: "a".into(),
+            expected: 1,
+            proof,
+        },
+        Request::BroadRescanStatus { proof },
+    ] {
+        assert!(matches!(
+            fixture.request(action)?,
+            ResultView::BroadRescanned {
+                added: 0,
+                existing: 0,
+                completed: 0,
+                pages: 0,
+                cancelled: true,
+                ..
+            }
+        ));
+    }
+    assert!(fixture.rig.f.state()?.candidates.is_empty());
+    Ok(())
+}
+
+#[test]
+fn broad_progress_replays_and_cancel_does_not_restart_or_publish() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let proof = broad_preview(&fixture)?;
+    {
+        let mut tickets = fixture.reviews.tickets.lock().map_err(|_| "tickets")?;
+        let ticket = tickets
+            .values_mut()
+            .find(|row| row.proof == proof)
+            .ok_or("ticket")?;
+        ticket.phase = Phase::Running {
+            started: Instant::now(),
+        };
+        ticket.run.set_pages(
+            4,
+            Counts {
+                existing: 7,
+                ..Counts::default()
+            },
+        )?;
+        ticket.run.begin_page(0)?;
+        ticket.run.page_completed(0)?;
+    }
+    for action in [
+        Request::BroadRescanStatus { proof },
+        Request::BroadRescan {
+            space: "a".into(),
+            expected: 1,
+            proof,
+        },
+    ] {
+        assert!(matches!(
+            fixture.request(action)?,
+            ResultView::BroadRescanPending {
+                completed: 1,
+                pages: 4,
+                ..
+            }
+        ));
+    }
+    for action in [
+        Request::CancelBroadRescan { proof },
+        Request::BroadRescanStatus { proof },
+        Request::BroadRescan {
+            space: "a".into(),
+            expected: 1,
+            proof,
+        },
+    ] {
+        assert!(matches!(
+            fixture.request(action)?,
+            ResultView::BroadRescanned {
+                completed: 1,
+                pages: 4,
+                cancelled: true,
+                added: 0,
+                existing: 0,
+                ..
+            }
+        ));
+    }
+    assert!(fixture.rig.f.state()?.candidates.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_completed_broad_review_wins_a_later_cancel() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let proof = broad_preview(&fixture)?;
+    {
+        let mut tickets = fixture.reviews.tickets.lock().map_err(|_| "tickets")?;
+        let ticket = tickets
+            .values_mut()
+            .find(|row| row.proof == proof)
+            .ok_or("ticket")?;
+        ticket.phase = Phase::Finished(Some(Counts {
+            added: 2,
+            completed: 4,
+            pages: 4,
+            ..Counts::default()
+        }));
+    }
+    assert!(matches!(
+        fixture.request(Request::CancelBroadRescan { proof })?,
+        ResultView::BroadRescanned {
+            added: 2,
+            completed: 4,
+            pages: 4,
+            cancelled: false,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn four_pages_share_one_twenty_four_candidate_limit() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let context = fixture.rig.f.context(true);
+    let mut state = fixture.rig.f.state()?;
+    let enrollment = &state.clients[&context.identity.slot()?];
+    let target = approved_target(enrollment, &state, &context)?;
+    let proposals: Vec<_> = (0..96)
+        .map(|i| chat_sources::Proposal {
+            text: format!("I prefer tea blend {i:02}."),
+            evidence: ContentDigest::of(format!("page-item-{i}").as_bytes()),
+            source: example_source(&context),
+        })
+        .collect();
+    let mut counts = Counts {
+        completed: 4,
+        pages: 4,
+        ..Counts::default()
+    };
+    let evidence = stage_selection(
+        &context,
+        &mut state,
+        &target,
+        &proposals,
+        &(0..96).collect::<Vec<_>>(),
+        &mut counts,
+    )?;
+    assert_eq!(evidence.len(), 24);
+    assert_eq!(counts.added, 24);
+    assert!(counts.limited);
+    assert_eq!(state.candidates.len(), 24);
+    assert!(state.spaces["a"].records.is_empty() && state.saved.is_empty());
+    // Staging is only in this private in-memory snapshot; publication remains
+    // the caller's single atomic commit after final source revalidation.
+    assert!(fixture.rig.f.state()?.candidates.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_prepared_broad_pending_frame_is_withheld_after_cancel() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let proof = broad_preview(&fixture)?;
+    let context = fixture.rig.f.context(true);
+    let mut state = fixture.rig.f.state()?;
+    let slot = context.identity.slot()?;
+    let enrollment = state.clients.get_mut(&slot).ok_or("enrollment")?;
+    enrollment.binding = digest(&(
+        fixture.source.profile.as_str(),
+        fixture.source.identity,
+        context.record(),
+    ))?;
+    let sharing = enrollment.revision;
+    let run = {
+        let mut tickets = fixture.reviews.tickets.lock().map_err(|_| "tickets")?;
+        let ticket = tickets
+            .values_mut()
+            .find(|row| row.proof == proof)
+            .ok_or("ticket")?;
+        ticket.phase = Phase::Running {
+            started: Instant::now(),
+        };
+        Arc::clone(&ticket.run)
+    };
+    let deliver = || {
+        let mut sent = false;
+        let result = fixture.reviews.deliver_ticket(
+            &fixture.source,
+            &context,
+            &state,
+            (proof, sharing),
+            (true, false),
+            &mut || {
+                sent = true;
+                Ok(())
+            },
+        );
+        assert_eq!(sent, matches!(result, Ok(Poll::Ready(()))));
+        result
+    };
+    assert_eq!(deliver()?, Poll::Ready(()));
+    run.cancel()?;
+    assert!(deliver().is_err());
+    Ok(())
+}
+
+#[test]
+fn page_metering_identity_binds_run_page_and_source_evidence() -> TestResult {
+    let fixture = ScanFixture::new()?;
+    let context = fixture.rig.f.context(true);
+    let mut proposals = vec![chat_sources::Proposal {
+        text: EXCERPT.into(),
+        evidence: ContentDigest::of(b"original source"),
+        source: example_source(&context),
+    }];
+    let proof = ContentDigest::of(b"confirmed broad run");
+    let first = page_call_id(proof, 0, &proposals)?;
+    assert_eq!(first, page_call_id(proof, 0, &proposals)?);
+    assert_ne!(first, page_call_id(proof, 1, &proposals)?);
+    assert_ne!(
+        first,
+        page_call_id(ContentDigest::of(b"another run"), 0, &proposals)?
+    );
+    proposals[0].evidence = ContentDigest::of(b"changed source");
+    assert_ne!(first, page_call_id(proof, 0, &proposals)?);
     Ok(())
 }

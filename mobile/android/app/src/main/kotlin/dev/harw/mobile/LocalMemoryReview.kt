@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,11 +13,14 @@ import uniffi.harw_mobile_ffi.MobileTemporaryChatDestination
 import uniffi.harw_mobile_ffi.TemporaryChat
 import uniffi.harw_mobile_ffi.TemporaryChatInterface
 import uniffi.harw_mobile_ffi.TemporaryChatObserver
+import uniffi.harw_mobile_ffi.broadMemoryPageEnds
+import uniffi.harw_mobile_ffi.localBroadMemorySuggestions
 import uniffi.harw_mobile_ffi.localMemorySuggestions
 import uniffi.harw_mobile_ffi.memoryReviewPrompt
 import uniffi.harw_mobile_ffi.memoryReviewSelection
 
 private const val MaxExcerpts = 24
+private const val MaxReviewPages = 4
 private val separators = Regex("[^\\p{L}\\p{N}\\u0300-\\u036f]+")
 
 internal fun memoryKey(text: String): String = text.lowercase().replace(separators, " ").trim()
@@ -30,14 +34,16 @@ internal class LocalMemoryBatch(
     val limited: Boolean,
     val revision: String? = null,
     val sources: List<MobileLocalReviewSource> = emptyList(),
+    val broader: Boolean = false,
 ) {
     fun matches(other: LocalMemoryBatch): Boolean = excerpts == other.excerpts &&
         scanned == other.scanned && skipped == other.skipped && existing == other.existing &&
-        limited == other.limited && revision == other.revision && sources == other.sources
+        limited == other.limited && revision == other.revision && sources == other.sources && broader == other.broader
 }
 
 /** Traversal continues through every eligible page after the model input fills up. */
-internal class LocalMemoryCollector(book: LocalUiaBookResult.Book) {
+internal class LocalMemoryCollector(book: LocalUiaBookResult.Book, private val broader: Boolean = false) {
+    private val capacity = if (broader) MaxReviewPages * MaxExcerpts else MaxExcerpts
     val saved = book.entries.filter { it.kind == LocalUiaBookKind.Memory }.map { it.text }
     private val savedKeys = saved.map(::memoryKey).toSet()
     private val existing = mutableSetOf<String>()
@@ -86,7 +92,7 @@ internal class LocalMemoryCollector(book: LocalUiaBookResult.Book) {
                 known != null -> known.support++
                 else -> {
                     val candidate = Ranked(text, previousPartSize + index / width, page.sources.getOrNull(index))
-                    if (excerpts.size == MaxExcerpts) {
+                    if (excerpts.size == capacity) {
                         limited = true
                         val last = excerpts.entries.reduce { a, b -> if (order.compare(a.value, b.value) > 0) a else b }
                         if (order.compare(candidate, last.value) >= 0) continue
@@ -108,7 +114,7 @@ internal class LocalMemoryCollector(book: LocalUiaBookResult.Book) {
             limited = true
         }
         val sources = ranked.take(batch.size).mapNotNull { it.source }.distinct()
-        return LocalMemoryBatch(batch, scanned, skipped, existing.size, limited, revision, sources)
+        return LocalMemoryBatch(batch, scanned, skipped, existing.size, limited, revision, sources, broader)
     }
 }
 
@@ -120,8 +126,8 @@ internal class LocalMemorySource(
     private val uiaId: String,
     val current: () -> Boolean,
 ) {
-    suspend fun collect(book: LocalUiaBookResult.Book): LocalMemoryBatch {
-        val collector = LocalMemoryCollector(book)
+    suspend fun collect(book: LocalUiaBookResult.Book, broader: Boolean = false): LocalMemoryBatch {
+        val collector = LocalMemoryCollector(book, broader)
         val target = connection.localAssistantSearchTarget(generation, current) ?: throw ReviewChanged()
         try {
             // The open room is one conversation, including all its sealed earlier parts.
@@ -131,7 +137,9 @@ internal class LocalMemorySource(
                 val pairs = if (part == snapshot.segment) snapshot.pairs
                 else room.earlierPart(snapshot.lease, part) ?: throw ReviewChanged()
                 val page = withContext(Dispatchers.Default) {
-                    localMemorySuggestions(pairs.asReversed().map { it.user }, collector.saved)
+                    val messages = pairs.asReversed().map { it.user }
+                    if (broader) localBroadMemorySuggestions(messages, collector.saved)
+                    else localMemorySuggestions(messages, collector.saved)
                 }
                 if (page.suppressed) {
                     collector.excludeRoom()
@@ -143,14 +151,16 @@ internal class LocalMemorySource(
             val visited = mutableSetOf<String>()
             do {
                 currentCoroutineContext().ensureActive()
-                val page = connection.localMemoryPage(target, cursor, uiaId, collector.saved, current)
+                val page = connection.localMemoryPage(target, cursor, uiaId, collector.saved, current, broader)
                 if (page.revision == null || page.suppressed) throw ReviewChanged()
                 collector.add(page)
                 cursor = page.nextCursor
                 if (cursor != null && !visited.add(cursor)) throw ReviewChanged()
             } while (cursor != null)
             if (!connection.localAssistantSearchTargetCurrent(target, current)) throw ReviewChanged()
-            return withContext(Dispatchers.Default) { collector.finish { memoryReviewPrompt(it) != null } }
+            return withContext(Dispatchers.Default) {
+                collector.finish { if (broader) broadMemoryPageEnds(it) != null else memoryReviewPrompt(it) != null }
+            }
         } finally {
             target.access.close()
         }
@@ -186,7 +196,32 @@ internal class LocalMemoryPreview(
     val model: LocalReviewModel,
     val destination: MobileTemporaryChatDestination,
     val batch: LocalMemoryBatch,
-)
+    private val pageEnds: List<Int> = if (batch.excerpts.isEmpty()) emptyList() else listOf(batch.excerpts.size),
+) {
+    init {
+        var start = 0
+        val maxPages = if (batch.broader) MaxReviewPages else 1
+        if (pageEnds.size > maxPages) throw ReviewChanged()
+        for (end in pageEnds) {
+            if (end <= start || end > batch.excerpts.size || end - start > MaxExcerpts) throw ReviewChanged()
+            start = end
+        }
+        if (start != batch.excerpts.size) throw ReviewChanged()
+    }
+
+    fun initialSelection(): Set<Int> =
+        if (batch.broader && !destination.onDevice) emptySet() else batch.excerpts.indices.toSet()
+
+    /** A deselection can only shrink a displayed page. Never mix in text from another page. */
+    fun pages(permitted: Set<Int>): List<List<String>> {
+        var start = 0
+        return pageEnds.mapNotNull { end ->
+            val page = (start until end).filter { it in permitted }.map { batch.excerpts[it] }
+            start = end
+            page.takeIf { it.isNotEmpty() }
+        }
+    }
+}
 
 /** One visit, one book, one authenticated room. Only confirm() may invoke a model. */
 internal class LocalMemoryReview(
@@ -196,10 +231,11 @@ internal class LocalMemoryReview(
     private val open: (String, LocalMemoryBatch) -> TemporaryChatInterface,
     private val promptFor: (List<String>) -> String? = ::memoryReviewPrompt,
     private val selectedIndexes: (List<String>, String) -> List<UInt>? = ::memoryReviewSelection,
+    private val pageEnds: (List<String>) -> List<UInt>? = ::broadMemoryPageEnds,
 ) {
     constructor(
         context: Context, uia: LocalPersonalUiaChoice, source: LocalMemorySource,
-        book: LocalUiaBookResult.Book, currentBook: () -> Boolean,
+        book: LocalUiaBookResult.Book, broader: Boolean = false, currentBook: () -> Boolean,
     ) : this(
         current = { currentBook() && source.current() },
         readModel = {
@@ -207,12 +243,16 @@ internal class LocalMemoryReview(
             if (setup.missing || setup.persona == null) throw ReviewChanged()
             setup.model.reviewModel() ?: throw ReviewModelMissing()
         },
-        collect = { source.collect(book) },
+        collect = { source.collect(book, broader) },
         open = { selection, batch ->
-            TemporaryChat.openMemoryReview(
-                context.filesDir.path, AndroidPlatformKeystore(context), selection, uia.id,
-                batch.revision ?: throw ReviewChanged(), batch.sources,
-            )
+            if (batch.broader != broader) throw ReviewChanged()
+            val revision = batch.revision ?: throw ReviewChanged()
+            val key = AndroidPlatformKeystore(context)
+            if (broader) {
+                TemporaryChat.openBroadMemoryReview(context.filesDir.path, key, selection, uia.id, revision, batch.sources)
+            } else {
+                TemporaryChat.openMemoryReview(context.filesDir.path, key, selection, uia.id, revision, batch.sources)
+            }
         },
     )
 
@@ -251,32 +291,57 @@ internal class LocalMemoryReview(
     }
 
     suspend fun preview(): LocalMemoryPreview {
+        pending = null
         val model = selected()
         val batch = collect()
         guard()
         return withDestination(model, batch) { _, place ->
-            LocalMemoryPreview(model, place, batch).also { pending = it }
+            val preview = if (batch.broader) {
+                val ends = pageEnds(batch.excerpts)?.map { it.toInt() } ?: throw ReviewChanged()
+                LocalMemoryPreview(model, place, batch, ends)
+            } else LocalMemoryPreview(model, place, batch)
+            preview.also { pending = it }
         }
     }
 
     suspend fun confirm(
         preview: LocalMemoryPreview,
-        permitted: Set<Int> = preview.batch.excerpts.indices.toSet(),
+        permitted: Set<Int> = preview.initialSelection(),
+        progress: (Int, Int) -> Unit = { _, _ -> },
+        onLimited: () -> Unit = {},
     ): List<String> {
         if (pending !== preview || permitted.isEmpty() || permitted.any { it !in preview.batch.excerpts.indices }) {
             throw ReviewChanged()
         }
         pending = null
-        val texts = preview.batch.excerpts.filterIndexed { index, _ -> index in permitted }
+        val pages = preview.pages(permitted)
+        val chosen = mutableListOf<String>()
+        for ((index, texts) in pages.withIndex()) {
+            progress(index + 1, pages.size)
+            chosen += selectPage(preview, texts)
+            guard()
+        }
+        if (preview.batch.broader) recheck(preview)
+        if (chosen.size > MaxExcerpts) onLimited()
+        return chosen.take(MaxExcerpts)
+    }
+
+    private suspend fun selectPage(preview: LocalMemoryPreview, texts: List<String>): List<String> {
         recheck(preview)
         val prompt = promptFor(texts) ?: throw ReviewChanged()
+        if (prompt.encodeToByteArray().size > 8192) throw ReviewChanged()
         return withDestination(preview.model, preview.batch) { chat, place ->
             if (place != preview.destination) throw ReviewChanged()
             guard()
-            val answer = withTimeout(120_000L) {
-                chat.send(prompt, emptyList(), place.binding, object : TemporaryChatObserver {
-                    override fun onText(delta: String) = Unit
-                })
+            val answer = try {
+                withTimeout(120_000L) {
+                    chat.send(prompt, emptyList(), place.binding, object : TemporaryChatObserver {
+                        override fun onText(delta: String) = Unit
+                    })
+                }
+            } catch (cancelled: CancellationException) {
+                chat.stop()
+                throw cancelled
             }
             if (!selected().sameAs(preview.model)) throw ReviewChanged()
             if (answer.cut) throw ReviewInvalidAnswer()

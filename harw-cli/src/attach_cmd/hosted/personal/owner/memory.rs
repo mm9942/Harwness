@@ -34,8 +34,8 @@ const INSPECT: Fact = Fact::Profile {
 
 fn target_scope(action: &Fact) -> Scope<'_> {
     match action {
-        // Every change of the last nine also names an exact revision or
-        // preview proof.
+        // A change under the generic memory scope also names an exact
+        // revision or preview proof. Rescan actions need a dedicated view.
         Fact::Overview
         | Fact::Search { .. }
         | Fact::Shared { .. }
@@ -46,7 +46,11 @@ fn target_scope(action: &Fact) -> Scope<'_> {
         | Fact::Release { .. }
         | Fact::PreviewRescan { .. }
         | Fact::Rescan { .. }
-        | Fact::RescanStatus { .. } => Scope::Memory,
+        | Fact::RescanStatus { .. }
+        | Fact::PreviewBroadRescan { .. }
+        | Fact::BroadRescan { .. }
+        | Fact::BroadRescanStatus { .. }
+        | Fact::CancelBroadRescan { .. } => Scope::Memory,
         Fact::Get { space, fact } => Scope::MemoryGet(space, fact),
         Fact::Save {
             space, expected: 0, ..
@@ -1052,6 +1056,17 @@ mod tests {
                 proof,
             },
             Fact::RescanStatus { proof },
+            Fact::PreviewBroadRescan {
+                space: "private".into(),
+                expected: 4,
+            },
+            Fact::BroadRescan {
+                space: "private".into(),
+                expected: 4,
+                proof,
+            },
+            Fact::BroadRescanStatus { proof },
+            Fact::CancelBroadRescan { proof },
         ] {
             assert!(attached_scope(&action).is_none());
         }

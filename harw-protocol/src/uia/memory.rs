@@ -72,6 +72,7 @@ pub const ASSISTANT_MEMORY_CANDIDATE_RECEIPTS: usize = 16;
 pub const ASSISTANT_MEMORY_RELEASE_SECONDS: i64 = 120;
 const MAX_RELEASE_OFFSET: usize = 1024;
 const MAX_ORIGIN: usize = 300;
+const MAX_BROAD_RESCAN_PAGES: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,9 +124,14 @@ impl AssistantMemoryAccess {
             // knows the current limit and checks that.
             Settings { .. } => self.select,
             // Waiting candidates and explicit rescans are governed by save access.
-            Candidates { .. } | PreviewRescan { .. } | Rescan { .. } | RescanStatus { .. } => {
-                self.save
-            }
+            Candidates { .. }
+            | PreviewRescan { .. }
+            | Rescan { .. }
+            | RescanStatus { .. }
+            | PreviewBroadRescan { .. }
+            | BroadRescan { .. }
+            | BroadRescanStatus { .. }
+            | CancelBroadRescan { .. } => self.save,
             // The host also checks who may grant, and every single right.
             Release { action } => match action {
                 AssistantMemoryReleaseAction::List { .. } => true,
@@ -214,6 +220,25 @@ pub enum AssistantMemoryAction {
     RescanStatus {
         proof: ContentDigest,
     },
+    /// Review the selected write space and model before authorizing a broader scan.
+    PreviewBroadRescan {
+        space: String,
+        expected: u64,
+    },
+    /// Confirm only the exact destination approved for this broader scan.
+    BroadRescan {
+        space: String,
+        expected: u64,
+        proof: ContentDigest,
+    },
+    /// Check the progress or receipt of one broader scan.
+    BroadRescanStatus {
+        proof: ContentDigest,
+    },
+    /// Discard the selections of one broader scan that is still in progress.
+    CancelBroadRescan {
+        proof: ContentDigest,
+    },
 }
 
 impl AssistantMemoryAction {
@@ -224,7 +249,9 @@ impl AssistantMemoryAction {
             | Self::Forget { .. }
             | Self::Select { .. }
             | Self::Revoke { .. }
-            | Self::Rescan { .. } => true,
+            | Self::Rescan { .. }
+            | Self::BroadRescan { .. }
+            | Self::CancelBroadRescan { .. } => true,
             Self::Shared { action } => action.writes(),
             Self::Profile { action } => action.writes(),
             Self::Rights { action } => action.writes(),
@@ -235,7 +262,9 @@ impl AssistantMemoryAction {
             | Self::Search { .. }
             | Self::Get { .. }
             | Self::PreviewRescan { .. }
-            | Self::RescanStatus { .. } => false,
+            | Self::RescanStatus { .. }
+            | Self::PreviewBroadRescan { .. }
+            | Self::BroadRescanStatus { .. } => false,
         }
     }
 
@@ -250,10 +279,7 @@ impl AssistantMemoryAction {
                 | Self::Settings { .. }
                 | Self::Candidates { .. }
                 | Self::Release { .. }
-                | Self::PreviewRescan { .. }
-                | Self::Rescan { .. }
-                | Self::RescanStatus { .. }
-        )
+        ) || self.requires_rescan()
     }
 
     /// Only for a peer that acknowledged `assistant.memory.release.v1` too.
@@ -268,6 +294,18 @@ impl AssistantMemoryAction {
         matches!(
             self,
             Self::PreviewRescan { .. } | Self::Rescan { .. } | Self::RescanStatus { .. }
+        ) || self.requires_broad_rescan()
+    }
+
+    /// Only for a peer that acknowledged `assistant.memory.rescan.v2` too.
+    #[must_use]
+    pub fn requires_broad_rescan(&self) -> bool {
+        matches!(
+            self,
+            Self::PreviewBroadRescan { .. }
+                | Self::BroadRescan { .. }
+                | Self::BroadRescanStatus { .. }
+                | Self::CancelBroadRescan { .. }
         )
     }
 
@@ -1132,13 +1170,22 @@ impl AssistantMemoryAction {
             Settings { action } => action.valid(sharing),
             Candidates { action } => action.valid(sharing),
             Release { action } => action.valid(sharing),
-            PreviewRescan { space, expected } => sharing.is_some() && name(space) && *expected != 0,
+            PreviewRescan { space, expected } | PreviewBroadRescan { space, expected } => {
+                sharing.is_some() && name(space) && *expected != 0
+            }
             Rescan {
                 space,
                 expected,
                 proof,
+            }
+            | BroadRescan {
+                space,
+                expected,
+                proof,
             } => sharing.is_some() && name(space) && *expected != 0 && digest_set(proof),
-            RescanStatus { proof } => sharing.is_some() && digest_set(proof),
+            RescanStatus { proof } | BroadRescanStatus { proof } | CancelBroadRescan { proof } => {
+                sharing.is_some() && digest_set(proof)
+            }
         };
         valid.then_some(()).ok_or(UiaProtocolError::Capabilities)
     }
@@ -1262,6 +1309,33 @@ pub enum AssistantMemoryResult {
         /// Already saved, waiting or dismissed, counted before the 24-item model limit.
         existing: u32,
         limited: bool,
+    },
+    /// A preview for the broader mode, with its own confirmation proof.
+    BroadRescanPreview {
+        space: String,
+        expected: u64,
+        provider: String,
+        model: String,
+        /// The reviewed origin, or `None` for a provider-managed route.
+        origin: Option<String>,
+        proof: ContentDigest,
+    },
+    /// The confirmed scan is in progress. Both page counts are zero during scanning.
+    BroadRescanPending {
+        proof: ContentDigest,
+        completed: u32,
+        pages: u32,
+    },
+    /// Counts from a completed or cancelled broader scan.
+    BroadRescanned {
+        scanned: u32,
+        skipped: u32,
+        added: u32,
+        existing: u32,
+        limited: bool,
+        completed: u32,
+        pages: u32,
+        cancelled: bool,
     },
 }
 
@@ -2368,6 +2442,12 @@ impl AssistantMemoryReply {
     }
 }
 
+fn valid_rescan_counts(scanned: u32, added: u32, existing: u32) -> bool {
+    // At most 24 selections. Older entries come from a separate
+    // bounded set of receipts, candidates and records.
+    added <= 24 && existing <= 4096 && (scanned != 0 || (added == 0 && existing == 0))
+}
+
 impl AssistantMemoryResult {
     fn validate(
         &self,
@@ -2478,6 +2558,17 @@ impl AssistantMemoryResult {
                     origin: address,
                     proof,
                 },
+            )
+            | (
+                A::PreviewBroadRescan { space, expected },
+                R::BroadRescanPreview {
+                    space: preview_space,
+                    expected: preview_revision,
+                    provider,
+                    model,
+                    origin: address,
+                    proof,
+                },
             ) => {
                 preview_space == space
                     && preview_revision == expected
@@ -2500,12 +2591,37 @@ impl AssistantMemoryResult {
                     existing,
                     ..
                 },
+            ) => valid_rescan_counts(*scanned, *added, *existing),
+            (
+                A::BroadRescan { proof, .. }
+                | A::BroadRescanStatus { proof }
+                | A::CancelBroadRescan { proof },
+                R::BroadRescanPending {
+                    proof: pending_proof,
+                    completed,
+                    pages,
+                },
+            ) => proof == pending_proof && completed <= pages && *pages <= MAX_BROAD_RESCAN_PAGES,
+            (
+                A::BroadRescan { .. } | A::BroadRescanStatus { .. } | A::CancelBroadRescan { .. },
+                R::BroadRescanned {
+                    scanned,
+                    added,
+                    existing,
+                    completed,
+                    pages,
+                    cancelled,
+                    ..
+                },
             ) => {
-                // At most 24 selections. Older entries come from a separate
-                // bounded set of receipts, candidates and records.
-                *added <= 24
-                    && *existing <= 4096
-                    && (*scanned != 0 || (*added == 0 && *existing == 0))
+                valid_rescan_counts(*scanned, *added, *existing)
+                    && completed <= pages
+                    && *pages <= MAX_BROAD_RESCAN_PAGES
+                    && if *cancelled {
+                        *added == 0 && *existing == 0
+                    } else {
+                        completed == pages
+                    }
             }
             (action, R::Conflict { current_revision }) => {
                 action.writes() && *current_revision != Some(0)
@@ -2758,6 +2874,165 @@ mod tests {
             r#"{"kind":"rescanned","scanned":1,"skipped":3,"added":12,"existing":12,"limited":true}"#
         );
         assert!(serde_json::from_str::<AssistantMemoryResult>(&encoded)? == result);
+        Ok(())
+    }
+
+    #[test]
+    fn broad_rescan_actions_require_both_extensions_and_exact_scope() -> TestResult {
+        use AssistantMemoryAction as A;
+        let space = "ideas".to_owned();
+        let proof = ContentDigest::of(b"broad review");
+        let sharing = Some(NonZeroU64::MIN);
+        let save = AssistantMemoryAccess {
+            save: true,
+            ..AssistantMemoryAccess::default()
+        };
+        for (action, kind, writes) in [
+            (
+                A::PreviewBroadRescan {
+                    space: space.clone(),
+                    expected: 4,
+                },
+                "preview_broad_rescan",
+                false,
+            ),
+            (
+                A::BroadRescan {
+                    space: space.clone(),
+                    expected: 4,
+                    proof,
+                },
+                "broad_rescan",
+                true,
+            ),
+            (A::BroadRescanStatus { proof }, "broad_rescan_status", false),
+            (A::CancelBroadRescan { proof }, "cancel_broad_rescan", true),
+        ] {
+            assert!(
+                action.requires_spaces_v2()
+                    && action.requires_rescan()
+                    && action.requires_broad_rescan()
+            );
+            assert_eq!(action.writes(), writes);
+            assert!(action.validate(sharing).is_ok());
+            assert!(action.validate(None).is_err());
+            assert!(save.admits(&action));
+            assert!(!AssistantMemoryAccess::default().admits(&action));
+            let encoded = serde_json::to_value(&action)?;
+            assert_eq!(encoded["kind"], kind);
+            assert!(serde_json::from_value::<A>(encoded)? == action);
+        }
+
+        for action in [
+            A::PreviewBroadRescan {
+                space: "../ideas".into(),
+                expected: 4,
+            },
+            A::PreviewBroadRescan {
+                space: space.clone(),
+                expected: 0,
+            },
+            A::BroadRescan {
+                space,
+                expected: 4,
+                proof: empty_digest(),
+            },
+            A::BroadRescanStatus {
+                proof: empty_digest(),
+            },
+            A::CancelBroadRescan {
+                proof: empty_digest(),
+            },
+        ] {
+            assert!(action.validate(sharing).is_err());
+        }
+        assert!(!A::RescanStatus { proof }.requires_broad_rescan());
+        Ok(())
+    }
+
+    #[test]
+    fn broad_rescan_replies_match_the_mode_and_bound_progress() -> TestResult {
+        use AssistantMemoryAction as A;
+        use AssistantMemoryResult as R;
+        let space = "ideas".to_owned();
+        let proof = ContentDigest::of(b"broad review");
+        let now = Timestamp::now();
+        let preview = A::PreviewBroadRescan {
+            space: space.clone(),
+            expected: 4,
+        };
+        let quick = A::RescanStatus { proof };
+        let preview_reply = |expected| R::BroadRescanPreview {
+            space: space.clone(),
+            expected,
+            provider: "provider".into(),
+            model: "model".into(),
+            origin: Some("https://example.com".into()),
+            proof,
+        };
+        assert!(preview_reply(4).validate(&preview, now).is_ok());
+        assert!(preview_reply(5).validate(&preview, now).is_err());
+        assert!(preview_reply(4).validate(&quick, now).is_err());
+        let reply = |completed, pages, added, existing, cancelled| R::BroadRescanned {
+            scanned: 1,
+            skipped: 0,
+            added,
+            existing,
+            limited: false,
+            completed,
+            pages,
+            cancelled,
+        };
+        for action in [
+            A::BroadRescan {
+                space: space.clone(),
+                expected: 4,
+                proof,
+            },
+            A::BroadRescanStatus { proof },
+            A::CancelBroadRescan { proof },
+        ] {
+            for (completed, pages, valid) in
+                [(0, 0, true), (2, 4, true), (3, 2, false), (2, 5, false)]
+            {
+                let pending = R::BroadRescanPending {
+                    proof,
+                    completed,
+                    pages,
+                };
+                assert_eq!(pending.validate(&action, now).is_ok(), valid);
+            }
+            let foreign = R::BroadRescanPending {
+                proof: ContentDigest::of(b"other"),
+                completed: 0,
+                pages: 0,
+            };
+            assert!(foreign.validate(&action, now).is_err());
+            for (completed, pages, added, existing, cancelled, valid) in [
+                (0, 0, 0, 0, false, true),
+                (4, 4, 24, 48, false, true),
+                (3, 4, 0, 0, false, false),
+                (5, 5, 0, 0, false, false),
+                (4, 4, 25, 0, false, false),
+                (3, 4, 0, 0, true, true),
+                (3, 4, 1, 0, true, false),
+                (3, 4, 0, 1, true, false),
+                (4, 3, 0, 0, true, false),
+            ] {
+                assert_eq!(
+                    reply(completed, pages, added, existing, cancelled)
+                        .validate(&action, now)
+                        .is_ok(),
+                    valid
+                );
+            }
+        }
+        let receipt = reply(3, 4, 0, 0, true);
+        assert!(receipt.validate(&quick, now).is_err());
+        assert!(receipt.validate(&preview, now).is_err());
+        let encoded = serde_json::to_value(&receipt)?;
+        assert_eq!(encoded["kind"], "broad_rescanned");
+        assert!(serde_json::from_value::<R>(encoded)? == receipt);
         Ok(())
     }
 

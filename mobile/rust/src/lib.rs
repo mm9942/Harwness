@@ -344,7 +344,8 @@ pub use core::cloud_library::{
 };
 pub use core::local_assistant_sessions::{
     LocalAssistantSessionAccess, MobileLocalMemoryPage, MobileLocalReviewSource,
-    local_memory_suggestions, memory_review_prompt, memory_review_selection,
+    broad_memory_page_ends, local_broad_memory_suggestions, local_memory_suggestions,
+    memory_review_prompt, memory_review_selection,
 };
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::media_preview::{MobileMediaPreview, MobileMediaPreviewMode, MobileMediaScope};

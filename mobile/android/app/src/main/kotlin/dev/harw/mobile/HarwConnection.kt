@@ -4022,12 +4022,15 @@ internal class HarwConnection(private val context: Context, private val localBac
     /** A local review never follows a reconnect or a tab change to another host. */
     suspend fun localMemoryPage(
         target: LocalAssistantSearchTarget, cursor: String?, uiaId: String, saved: List<String>,
-        stillAuthorized: () -> Boolean,
+        stillAuthorized: () -> Boolean, broader: Boolean = false,
     ): uniffi.harw_mobile_ffi.MobileLocalMemoryPage {
         val native = core ?: throw MobileException.Disconnected()
         if (!canUseLocalUiaWork(target.generation) || !stillAuthorized()) throw MobileException.Disconnected()
         val page = coroutineScope {
-            val read = async(Dispatchers.IO) { native.localAssistantMemoryPage(target.access, cursor, uiaId, saved) }
+            val read = async(Dispatchers.IO) {
+                if (broader) native.localAssistantBroadMemoryPage(target.access, cursor, uiaId, saved)
+                else native.localAssistantMemoryPage(target.access, cursor, uiaId, saved)
+            }
             try {
                 read.await()
             } finally {

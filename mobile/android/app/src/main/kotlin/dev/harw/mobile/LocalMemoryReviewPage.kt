@@ -20,6 +20,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,6 +36,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileTemporaryChatException
 
@@ -43,11 +45,24 @@ import uniffi.harw_mobile_ffi.MobileTemporaryChatException
 internal fun LocalMemoryReviewPage(
     extras: LocalUiaRoomExtras, book: LocalUiaBookResult.Book, editor: LocalUiaBookEditor, onClose: () -> Unit,
 ) {
+    var broader by remember(extras.review, book) { mutableStateOf(false) }
+    // Disposing one visit cancels its reader and any in-flight call. A new
+    // scope starts with its own destination, excerpts and confirmation.
+    key(extras.review, book, broader) {
+        LocalMemoryVisit(extras, book, editor, broader, { broader = !broader }, onClose)
+    }
+}
+
+@Composable
+private fun LocalMemoryVisit(
+    extras: LocalUiaRoomExtras, book: LocalUiaBookResult.Book, editor: LocalUiaBookEditor,
+    broader: Boolean, changeMode: () -> Unit, onClose: () -> Unit,
+) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val review = remember(extras.review, book) {
         extras.review?.let { source ->
-            LocalMemoryReview(context, extras.uia, source, book) {
+            LocalMemoryReview(context, extras.uia, source, book, broader) {
                 val now = editor.view.value
                 now.book === book && now.writable && now.draft == null
             }
@@ -57,6 +72,8 @@ internal fun LocalMemoryReviewPage(
     var result by remember(review) { mutableStateOf<List<String>?>(null) }
     var busy by remember(review) { mutableStateOf<Int?>(R.string.local_review_scanning) }
     var issue by remember(review) { mutableStateOf<Int?>(null) }
+    var progress by remember(review) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var clipped by remember(review) { mutableStateOf(false) }
 
     suspend fun attempt(action: suspend () -> Unit) {
         try {
@@ -88,10 +105,22 @@ internal fun LocalMemoryReviewPage(
     val shown = preview
     LocalMemoryReviewContent(
         name = extras.uia.name, book = book, preview = shown, result = result, busy = busy, issue = issue,
+        progress = progress, clipped = clipped,
+        onChangeMode = {
+            if (busy == null && issue == null && result == null) changeMode()
+        },
         onConfirm = { permitted ->
             if (review != null && shown != null && busy == null && issue == null && result == null) {
                 busy = R.string.local_review_selecting
-                scope.launch { attempt { result = review.confirm(shown, permitted) } }
+                scope.launch {
+                    attempt {
+                        result = review.confirm(
+                            shown, permitted,
+                            progress = { page, count -> if (broader) progress = page to count },
+                            onLimited = { clipped = true },
+                        )
+                    }
+                }
             }
         },
         onSave = { checked ->
@@ -110,7 +139,12 @@ internal fun LocalMemoryReviewPage(
                 }
             }
         },
-        onClose = onClose,
+        onClose = {
+            if (busy != R.string.local_uia_book_saving) {
+                scope.cancel()
+                onClose()
+            }
+        },
     )
 }
 
@@ -119,11 +153,14 @@ internal fun LocalMemoryReviewContent(
     name: String, book: LocalUiaBookResult.Book, preview: LocalMemoryPreview?, result: List<String>?,
     @StringRes busy: Int?, @StringRes issue: Int?,
     onConfirm: (Set<Int>) -> Unit, onSave: (Set<Int>) -> Unit, onClose: () -> Unit,
+    onChangeMode: (() -> Unit)? = null, progress: Pair<Int, Int>? = null, clipped: Boolean = false,
 ) {
-    var checked by remember(result) { mutableStateOf(emptySet<Int>()) }
+    var checked by remember(preview, result) { mutableStateOf(emptySet<Int>()) }
     val batch = preview?.batch
     var expanded by remember(preview) { mutableStateOf(preview?.destination?.onDevice == false) }
-    var permitted by remember(preview) { mutableStateOf(batch?.excerpts?.indices?.toSet().orEmpty()) }
+    var permitted by remember(preview) {
+        mutableStateOf(preview?.initialSelection().orEmpty())
+    }
     val saving = busy == R.string.local_uia_book_saving
     LazyColumn(
         Modifier.fillMaxSize(), contentPadding = pageListPadding(top = 16.dp),
@@ -147,15 +184,26 @@ internal fun LocalMemoryReviewContent(
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(stringResource(busy), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    if (progress != null && busy == R.string.local_review_selecting) {
+                        Text(
+                            stringResource(R.string.local_broad_progress, progress.first, progress.second),
+                            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
                 }
             }
             preview != null && batch != null -> {
+                if (onChangeMode != null && result == null) item {
+                    TextButton(onClick = onChangeMode) {
+                        Text(stringResource(if (batch.broader) R.string.local_broad_quick else R.string.local_broad_expand))
+                    }
+                }
                 item {
                     Text(
                         stringResource(R.string.local_review_count, batch.scanned, batch.skipped, batch.existing),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (batch.limited) Text(
+                    if (batch.limited || clipped) Text(
                         stringResource(R.string.local_review_limited), style = MaterialTheme.typography.bodyMedium,
                     )
                 }
@@ -169,7 +217,7 @@ internal fun LocalMemoryReviewContent(
                             Surface(
                                 shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             ) {
-                                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.fillMaxWidth().padding(cardInset), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
                                         if (destination.onDevice) {
                                             stringResource(R.string.temporary_chat_target_phone, destination.model)
@@ -182,7 +230,15 @@ internal fun LocalMemoryReviewContent(
                                         style = MaterialTheme.typography.titleMedium,
                                     )
                                     Text(stringResource(R.string.local_review_source))
-                                    Text(
+                                    if (batch.broader) {
+                                        Text(stringResource(R.string.local_broad_scope))
+                                        Text(
+                                            stringResource(
+                                                if (destination.onDevice) R.string.local_broad_phone else R.string.local_broad_external,
+                                                permitted.size, preview.pages(permitted).size,
+                                            ),
+                                        )
+                                    } else Text(
                                         stringResource(
                                             if (destination.onDevice) R.string.local_review_phone else R.string.local_review_provider,
                                             permitted.size,
@@ -194,6 +250,11 @@ internal fun LocalMemoryReviewContent(
                         item {
                             TextButton(onClick = { expanded = !expanded }) {
                                 Text(stringResource(if (expanded) R.string.local_review_hide else R.string.local_review_show))
+                            }
+                            if (batch.broader && expanded && permitted.isNotEmpty()) {
+                                TextButton(onClick = { permitted = emptySet() }) {
+                                    Text(stringResource(R.string.local_broad_clear))
+                                }
                             }
                         }
                         if (expanded) itemsIndexed(batch.excerpts) { index, text ->

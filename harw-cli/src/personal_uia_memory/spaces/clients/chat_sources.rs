@@ -3,7 +3,7 @@
 //! mutate state or log conversation contents here.
 use std::{collections::BTreeSet, fs::File, path::Path};
 
-use harw_memory::chat_review::{ChatReview, review_prompt};
+use harw_memory::chat_review::ChatReview;
 use harw_protocol::uia::{AssistantSessionRight, AssistantSessionScope, AssistantThreadId};
 use harw_session_host::{
     HostError, membership::VerifiedUserMembership, record::HostedSessionRecord,
@@ -55,6 +55,31 @@ pub(super) fn collect(
     known: &dyn Fn(&str) -> Result<bool, HostError>,
     current: &dyn Fn() -> Result<(), HostError>,
 ) -> Result<Collected, HostError> {
+    collect_mode(source, record, member, sessions, known, current, false)
+}
+
+/// Separate owner-confirmed mode. Its broader sentence filter and four-page
+/// ceiling never change the normal scan's consent or selection.
+pub(super) fn collect_broad(
+    source: &Source,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    sessions: Option<(&Sessions<'_>, &SessionAccess)>,
+    known: &dyn Fn(&str) -> Result<bool, HostError>,
+    current: &dyn Fn() -> Result<(), HostError>,
+) -> Result<Collected, HostError> {
+    collect_mode(source, record, member, sessions, known, current, true)
+}
+
+fn collect_mode(
+    source: &Source,
+    record: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    sessions: Option<(&Sessions<'_>, &SessionAccess)>,
+    known: &dyn Fn(&str) -> Result<bool, HostError>,
+    current: &dyn Fn() -> Result<(), HostError>,
+    broad: bool,
+) -> Result<Collected, HostError> {
     current()?;
     source.current()?;
     if !record.is_active()
@@ -65,6 +90,7 @@ pub(super) fn collect(
         return Err(HostError::Revoked);
     }
     let mut pass = Pass::new(known);
+    pass.broad = broad;
     let dir = source.directory.as_ref();
     let permissions = ReviewPermissions::read(dir)?;
     // Excluding the main conversation closes learning everywhere for this
@@ -255,6 +281,7 @@ struct Pass<'a> {
     skipped: u32,
     limited: bool,
     checking: Option<acceptance::Check>,
+    broad: bool,
 }
 
 impl<'a> Pass<'a> {
@@ -268,11 +295,13 @@ impl<'a> Pass<'a> {
             skipped: 0,
             limited: false,
             checking: None,
+            broad: false,
         }
     }
 
     fn chat(&self) -> ChatReview {
-        ChatReview::default()
+        let chat = ChatReview::default();
+        if self.broad { chat.broader() } else { chat }
     }
 
     fn ordinary(
@@ -370,7 +399,7 @@ impl<'a> Pass<'a> {
             }
             self.pool.push(candidate);
             self.pool.sort_by(|a, b| a.priority().cmp(&b.priority()));
-            if self.pool.len() > SHORTLIST {
+            if self.pool.len() > SHORTLIST * if self.broad { 4 } else { 1 } {
                 self.pool.pop();
                 self.limited = true;
             }
@@ -387,7 +416,13 @@ impl<'a> Pass<'a> {
             .unzip();
         // Different chats can contribute a larger combined encoding than
         // either local shortlist. Respect the shared model prompt limit.
-        while !texts.is_empty() && review_prompt(&texts).is_none() {
+        while !texts.is_empty()
+            && if self.broad {
+                super::chat_model::pages(&texts).is_none()
+            } else {
+                !super::chat_model::fits_page(&texts)
+            }
+        {
             texts.pop();
             self.limited = true;
         }
@@ -601,6 +636,67 @@ mod tests {
             ChatReview::key(&result.proposals[0].text),
             "i prefer mint tea"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn broader_mode_has_four_bounded_pages_and_keeps_source_proofs() -> Result<(), HostError> {
+        let statements: Vec<String> = (0..120)
+            .map(|i| format!("For my projects I use Kotlin module{i:03}."))
+            .collect();
+        let mut broad = Pass::new(&|_| Ok(false));
+        broad.broad = true;
+        add_chat(&mut broad, "broad", &statements)?;
+        let broad = broad.finish()?;
+        assert_eq!(broad.proposals.len(), 96);
+        assert!(broad.limited);
+        let texts: Vec<String> = broad.proposals.iter().map(|p| p.text.clone()).collect();
+        let pages = super::super::chat_model::pages(&texts).ok_or(HostError::Revoked)?;
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages.first().map(|p| p.start), Some(0));
+        assert_eq!(pages.last().map(|p| p.end), Some(texts.len()));
+        for page in pages {
+            assert!(page.len() <= 24);
+            assert!(super::super::chat_model::fits_page(&texts[page]));
+        }
+        assert!(
+            broad
+                .proposals
+                .iter()
+                .all(|p| p.source.session.as_str() == "broad")
+        );
+        let mut normal = Pass::new(&|_| Ok(false));
+        add_chat(&mut normal, "broad", &statements)?;
+        assert!(normal.finish()?.proposals.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn broader_mode_still_excludes_known_and_suppressed_chats() -> Result<(), HostError> {
+        let known = |text: &str| Ok(text == "For my projects I use Kotlin.");
+        let mut pass = Pass::new(&known);
+        pass.broad = true;
+        add_chat(
+            &mut pass,
+            "suppressed",
+            &[
+                "For my projects I use Rust.".into(),
+                "Do not learn from this chat.".into(),
+            ],
+        )?;
+        add_chat(
+            &mut pass,
+            "allowed",
+            &[
+                "For my projects I use Kotlin.".into(),
+                "My keyboard layout is Dvorak.".into(),
+            ],
+        )?;
+        let result = pass.finish()?;
+        assert_eq!(result.existing, 1);
+        assert_eq!((result.scanned, result.skipped), (1, 1));
+        assert_eq!(result.proposals.len(), 1);
+        assert_eq!(result.proposals[0].text, "My keyboard layout is Dvorak.");
         Ok(())
     }
 

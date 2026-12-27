@@ -11,7 +11,7 @@ use std::{
 use harw_config::ResolvedConfig;
 use harw_core::{ConversationHistory, ModelRequest, model::StopReason};
 use harw_extension_api::LoadedInstructions;
-use harw_memory::chat_review::{review_prompt, review_selection};
+use harw_memory::chat_review::{review_pages_with_context, review_prompt, review_selection};
 use harw_provider_http::ExactRequestAdmission;
 use harw_runtime::personal_recall::processor_route_for_config;
 use harw_session_host::{
@@ -117,18 +117,37 @@ fn safe_origin(endpoint: &str) -> Option<String> {
     .then_some(origin)
 }
 
+/// Bound the complete text sent for one call, including its system prompt.
+pub(super) fn fits_page(excerpts: &[String]) -> bool {
+    review_prompt(excerpts).is_some_and(|prompt| prompt.len().saturating_add(SYSTEM.len()) <= 8192)
+}
+
+/// The core validates the broader sentence set. Reserve this adapter's
+/// system bytes as well, keeping stable contiguous ranges and at most 4 calls.
+pub(super) fn pages(excerpts: &[String]) -> Option<Vec<std::ops::Range<usize>>> {
+    review_pages_with_context(excerpts, SYSTEM.len()).filter(|pages| pages.len() <= 4)
+}
+
 /// The caller has reserved a single attempt and checks the live admission and
 /// excerpts through `current`. Also recheck the selected destination after
 /// provider pacing and before accepting any response.
-pub(super) async fn select(
+pub(super) async fn select_page(
     source: &Source,
     target: &Target,
     approved: &Destination,
     excerpts: &[String],
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    gate: Arc<dyn Fn() -> bool + Send + Sync>,
     run: ContentDigest,
 ) -> Result<Vec<usize>, HostError> {
-    let prompt = Zeroizing::new(review_prompt(excerpts).ok_or_else(unavailable)?);
+    if !gate() {
+        return Err(HostError::Revoked);
+    }
+    let prompt = Zeroizing::new(
+        review_prompt(excerpts)
+            .filter(|prompt| prompt.len().saturating_add(SYSTEM.len()) <= 8192)
+            .ok_or_else(unavailable)?,
+    );
     // The caller has just taken the authorized snapshot. Re-read all text
     // at HTTP admission and result validation, not during model construction.
     if target.remote_dir() != source.remote || target.profile_name() != source.profile {
@@ -184,8 +203,9 @@ pub(super) async fn select(
         let current = Arc::clone(&current);
         let dispatched = Arc::clone(&dispatched);
         Arc::new(move || {
-            let allowed =
-                current() && destination(&source, &record).is_ok_and(|actual| actual == approved);
+            let allowed = current()
+                && destination(&source, &record).is_ok_and(|actual| actual == approved)
+                && gate();
             if allowed {
                 dispatched.store(true, Ordering::Release);
             }
@@ -281,6 +301,28 @@ fn unavailable() -> HostError {
 #[cfg(test)]
 mod tests {
     use super::safe_origin;
+
+    #[test]
+    fn every_page_reserves_system_bytes_and_remains_bounded() {
+        let mut excerpts: Vec<String> = (0..96)
+            .map(|i| format!("I prefer thé {i:02} {}.", "ü".repeat(145)))
+            .collect();
+        while !excerpts.is_empty() && super::pages(&excerpts).is_none() {
+            excerpts.pop();
+        }
+        assert!(excerpts.len() > 24);
+        let pages = super::pages(&excerpts).expect("bounded pages");
+        assert!(pages.len() <= 4);
+        assert_eq!(pages.first().map(|page| page.start), Some(0));
+        assert_eq!(pages.last().map(|page| page.end), Some(excerpts.len()));
+        for page in pages {
+            assert!(page.len() <= 24);
+            let prompt = super::review_prompt(&excerpts[page.clone()]).expect("valid page");
+            assert!(prompt.len() + super::SYSTEM.len() <= 8192);
+            assert!(super::fits_page(&excerpts[page]));
+        }
+        assert!(super::pages(&[]).is_some_and(|pages| pages.is_empty()));
+    }
 
     #[test]
     fn only_a_display_origin_leaves_the_provider_configuration() {

@@ -1,0 +1,9 @@
+<resources>
+    <string name="local_broad_expand">Revisar más expresiones</string>
+    <string name="local_broad_quick">Volver a la revisión rápida</string>
+    <string name="local_broad_scope">La revisión ampliada también incluye frases de redacción libre. Hasta 4 solicitudes con un máximo de 24 fragmentos y 8 KiB de texto por solicitud. Tú decides qué guardar de un máximo de 24 sugerencias.</string>
+    <string name="local_broad_phone">Fragmentos seleccionados en el teléfono: %1$d · Solicitudes: %2$d</string>
+    <string name="local_broad_external">Elige los fragmentos que quieras enviar a este proveedor. Al principio no hay ninguno seleccionado. Selección: %1$d · Solicitudes: %2$d</string>
+    <string name="local_broad_progress">Revisando la parte %1$d de %2$d. Cancelar detiene las siguientes solicitudes. Los fragmentos ya enviados no se pueden retirar.</string>
+    <string name="local_broad_clear">Borrar selección</string>
+</resources>

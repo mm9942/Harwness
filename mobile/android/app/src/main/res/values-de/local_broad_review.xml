@@ -1,0 +1,9 @@
+<resources>
+    <string name="local_broad_expand">Weitere Formulierungen prüfen</string>
+    <string name="local_broad_quick">Zurück zur Schnellprüfung</string>
+    <string name="local_broad_scope">Die erweiterte Prüfung berücksichtigt auch frei formulierte Aussagen. Sie umfasst bis zu 4 Anfragen mit je höchstens 24 Auszügen und 8 KiB Eingabetext. Du entscheidest, welche der bis zu 24 Vorschläge gespeichert werden.</string>
+    <string name="local_broad_phone">Auf diesem Handy ausgewählte Auszüge: %1$d · Anfragen: %2$d</string>
+    <string name="local_broad_external">Wähle die Auszüge für diesen Anbieter aus. Anfangs ist nichts ausgewählt. Ausgewählt: %1$d · Anfragen: %2$d</string>
+    <string name="local_broad_progress">Prüfe Abschnitt %1$d von %2$d. Abbrechen stoppt weitere Anfragen. Bereits übermittelte Auszüge lassen sich nicht zurückholen.</string>
+    <string name="local_broad_clear">Auswahl aufheben</string>
+</resources>

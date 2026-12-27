@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -55,6 +54,7 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     Command.MemoryGrants, is Command.PreviewMemoryGrant,
     Command.MemorySettings, is Command.PreviewMemorySettings,
     Command.PreviewMemoryRescan, Command.MemoryRescanStatus,
+    Command.PreviewBroadMemoryRescan, Command.BroadMemoryRescanStatus,
     is Command.Search, is Command.Get, is Command.PreviewGoal, is Command.PreviewTask,
     Command.GoalDraft, is Command.PreviewGoalEdit, is Command.PreviewGoalCreate, Command.PreviewGoalActivate -> false
     is Command.Automation -> step.changesSchedule()
@@ -62,23 +62,47 @@ internal fun Command.writesOwnerState(): Boolean = when (this) {
     is Command.Forget, is Command.Revoke, is Command.Select,
     is Command.CreateShared, Command.ConfirmSharedGrant, is Command.WithdrawShared,
     is Command.ConfirmMemoryGrant, is Command.WithdrawMemoryGrant, Command.ConfirmMemorySettings,
-    is Command.SelectMemoryProfile, Command.RescanMemory -> true
+    is Command.SelectMemoryProfile, Command.RescanMemory,
+    Command.BroadRescanMemory, Command.CancelBroadMemoryRescan -> true
+}
+
+private fun Command.isBroadCloudMemoryRescan(): Boolean = when (this) {
+    Command.PreviewBroadMemoryRescan, Command.BroadRescanMemory,
+    Command.BroadMemoryRescanStatus, Command.CancelBroadMemoryRescan -> true
+    else -> false
 }
 
 internal fun Command.isCloudMemoryRescan(): Boolean =
-    this === Command.PreviewMemoryRescan || this === Command.RescanMemory || this === Command.MemoryRescanStatus
+    this === Command.PreviewMemoryRescan || this === Command.RescanMemory || this === Command.MemoryRescanStatus ||
+        isBroadCloudMemoryRescan()
 
 /** Kotlin keeps the visible sequence; Rust retains and checks the actual authority. */
 internal fun Command.matchesCloudMemoryPage(result: Outcome?): Boolean = when (this) {
     Command.PreviewMemoryRescan -> (result as? Outcome.Sources)?.cloudRescanTarget() != null
     Command.RescanMemory -> result is Outcome.MemoryRescanPreview
     Command.MemoryRescanStatus -> result === Outcome.MemoryRescanPending
+    Command.PreviewBroadMemoryRescan -> (result as? Outcome.Sources)?.broadCloudRescanTarget() != null
+    Command.BroadRescanMemory -> result is Outcome.BroadMemoryRescanPreview
+    Command.BroadMemoryRescanStatus, Command.CancelBroadMemoryRescan -> result is Outcome.BroadMemoryRescanPending
     else -> true
 }
 
+/** A broad proof never continues a quick review or a different kind of owner request. */
+internal fun Command.matchesBroadMemoryReply(from: Outcome?, result: Outcome?): Boolean = when (this) {
+    Command.PreviewBroadMemoryRescan -> result is Outcome.BroadMemoryRescanPreview &&
+        (from as? Outcome.Sources)?.broadCloudRescanTarget()?.space == result.space
+    Command.BroadRescanMemory, Command.BroadMemoryRescanStatus, Command.CancelBroadMemoryRescan ->
+        result is Outcome.BroadMemoryRescanPending || result is Outcome.BroadMemoryRescanned
+    else -> result !is Outcome.BroadMemoryRescanPreview && result !is Outcome.BroadMemoryRescanPending &&
+        result !is Outcome.BroadMemoryRescanned
+}
+
 /** A pending scan can only be observed, never started again by refreshing. */
-internal fun cloudMemoryRefresh(initial: Command, result: Outcome?): Command =
-    if (result === Outcome.MemoryRescanPending) Command.MemoryRescanStatus else initial
+internal fun cloudMemoryRefresh(initial: Command, result: Outcome?): Command = when (result) {
+    Outcome.MemoryRescanPending -> Command.MemoryRescanStatus
+    is Outcome.BroadMemoryRescanPending -> Command.BroadMemoryRescanStatus
+    else -> initial
+}
 
 internal class OwnerActions(
     val canChange: Boolean,
@@ -126,7 +150,8 @@ private val ownerDialog = DialogProperties(
 
 /** Expiry cannot establish whether a pending scan or an extra run completed. */
 private fun Outcome?.leavesRunOpen(): Boolean =
-    this === Outcome.MemoryRescanPending || ((this as? Outcome.Automation)?.view as? MobileAutomationView.RunNow)?.state == MobileRunNowState.UNCONFIRMED
+    this === Outcome.MemoryRescanPending || this is Outcome.BroadMemoryRescanPending ||
+        ((this as? Outcome.Automation)?.view as? MobileAutomationView.RunNow)?.state == MobileRunNowState.UNCONFIRMED
 
 @Composable
 internal fun PersonalUiaOwnerReviews(
@@ -167,7 +192,8 @@ internal fun PersonalUiaOwnerReviews(
             window.notice = R.string.uia_notes_expired
             return
         }
-        if ((command === Command.PreviewMemoryRescan || command === Command.RescanMemory) &&
+        if ((command === Command.PreviewMemoryRescan || command === Command.RescanMemory ||
+                command === Command.PreviewBroadMemoryRescan || command === Command.BroadRescanMemory) &&
             MobilePersonalUiaFunction.REMEMBER !in access.offeredFunctions()) {
             window.clear()
             window.notice = R.string.uia_management_unsupported
@@ -183,7 +209,7 @@ internal fun PersonalUiaOwnerReviews(
         window.clear()
         window.notice = null
         window.writing = command.writesOwnerState()
-        if (command === Command.RescanMemory) window.rescanStarted = true
+        if (command === Command.RescanMemory || command === Command.BroadRescanMemory) window.rescanStarted = true
         if (command.changesMemory()) access.memoryPicks.expire()
         if (command is Command.Select || command is Command.SelectMemoryProfile) forgetMemoryProfileLabel(entry.slot)
         val failure = if (window.writing) R.string.uia_management_unconfirmed else R.string.uia_management_unavailable
@@ -200,12 +226,17 @@ internal fun PersonalUiaOwnerReviews(
                         // Any other answer keeps the typed goal for a new preview.
                         val answer = result?.result
                         if (answer is Outcome.Applied || answer is Outcome.GoalActivated) window.goals.open = null
-                        if (result?.result == null) window.notice = failure else {
+                        val needsProof = answer is Outcome.BroadMemoryRescanPreview || answer is Outcome.BroadMemoryRescanPending
+                        if (result?.result == null || !command.matchesBroadMemoryReply(expected?.response?.result, answer) ||
+                            (needsProof && result.review == null)
+                        ) window.notice = failure else {
                             val next = OwnerPage(result, started)
                             if (next.remaining() == 0L) {
                                 window.notice = if (window.writing) failure else R.string.uia_notes_expired
                             } else {
-                                if (answer is Outcome.MemoryRescanned) window.rescanStarted = false
+                                if (answer is Outcome.MemoryRescanned || answer is Outcome.BroadMemoryRescanned) {
+                                    window.rescanStarted = false
+                                }
                                 window.page = next
                                 pending = null
                             }
@@ -318,7 +349,7 @@ internal fun PersonalUiaOwnerReviews(
         },
     )
     CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-        AlertDialog(
+        HarwAlertDialog(
             properties = ownerDialog,
             onDismissRequest = ::dismiss,
             title = { Text(stringResource(window.title)) },
@@ -357,7 +388,9 @@ internal fun PersonalUiaOwnerReviews(
                 if (window.initial !is Command.Suggest && window.running == null && !window.dirty &&
                     window.notice != R.string.uia_management_unconfirmed &&
                     (!window.rescanStarted || page?.response?.result === Outcome.MemoryRescanPending ||
-                        page?.response?.result is Outcome.MemoryRescanned)) {
+                        page?.response?.result is Outcome.MemoryRescanned ||
+                        page?.response?.result is Outcome.BroadMemoryRescanPending ||
+                        page?.response?.result is Outcome.BroadMemoryRescanned)) {
                     TextButton(enabled = idle(), onClick = { request(window, cloudMemoryRefresh(window.initial, page?.response?.result), page) }) {
                         Text(stringResource(R.string.owner_refresh))
                     }
@@ -369,7 +402,7 @@ internal fun PersonalUiaOwnerReviews(
         )
         val intent = window.pending
         if ((intent != null || window.discard) && page != null && remaining > 0L) {
-            AlertDialog(
+            HarwAlertDialog(
                 properties = ownerDialog,
                 onDismissRequest = ::dismiss,
                 title = { Text(stringResource(window.title)) },
@@ -470,6 +503,9 @@ private fun OwnerResults(
         is Outcome.MemoryRescanPreview -> CloudMemoryRescanPreview(result, actions)
         Outcome.MemoryRescanPending -> CloudMemoryRescanPending(actions)
         is Outcome.MemoryRescanned -> CloudMemoryRescanResult(result, actions)
+        is Outcome.BroadMemoryRescanPreview -> BroadCloudMemoryRescanPreview(result, actions)
+        is Outcome.BroadMemoryRescanPending -> BroadCloudMemoryRescanPending(result, actions)
+        is Outcome.BroadMemoryRescanned -> BroadCloudMemoryRescanResult(result, actions)
         is Outcome.MemorySettings -> MemorySettingsView(result, actions)
         is Outcome.MemorySettingsPreview -> MemorySettingsPreview(result, actions)
         is Outcome.MemoryProfile -> MemoryProfileView(result, actions)

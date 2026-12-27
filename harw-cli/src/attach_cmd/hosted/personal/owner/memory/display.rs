@@ -191,7 +191,10 @@ impl Chat {
             | Outcome::Release { .. }
             | Outcome::RescanPreview { .. }
             | Outcome::RescanPending { .. }
-            | Outcome::Rescanned { .. } => {
+            | Outcome::Rescanned { .. }
+            | Outcome::BroadRescanPreview { .. }
+            | Outcome::BroadRescanPending { .. }
+            | Outcome::BroadRescanned { .. } => {
                 return Err(CHANGED.into());
             }
         }

@@ -1,6 +1,7 @@
 //! A one-shot, owner-initiated pass. Tickets live only on this mounted host.
 //! No transcript or model reply goes into the ticket, a log, or a job file.
-//! A confirmation launches at most one inference. Status is always read-only.
+//! A confirmation launches one normal call or up to four broader pages.
+//! Each page starts at most once. Status is always read-only.
 
 use std::{
     collections::HashMap,
@@ -25,6 +26,9 @@ use crate::{
     personal_uia_workbench::setup::Source,
 };
 
+mod control;
+use control::Run;
+
 const MAX_TICKETS: usize = 64;
 const RUN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
@@ -34,6 +38,8 @@ pub(super) struct Reviews {
 }
 
 struct Ticket {
+    broad: bool,
+    run: Arc<Run>,
     proof: ContentDigest,
     destination: Destination,
     space: String,
@@ -55,6 +61,34 @@ struct Counts {
     added: u32,
     existing: u32,
     limited: bool,
+    completed: u32,
+    pages: u32,
+    cancelled: bool,
+}
+
+impl Counts {
+    fn result(self, broad: bool) -> ResultView {
+        if broad {
+            ResultView::BroadRescanned {
+                scanned: self.scanned,
+                skipped: self.skipped,
+                added: self.added,
+                existing: self.existing,
+                limited: self.limited,
+                completed: self.completed,
+                pages: self.pages,
+                cancelled: self.cancelled,
+            }
+        } else {
+            ResultView::Rescanned {
+                scanned: self.scanned,
+                skipped: self.skipped,
+                added: self.added,
+                existing: self.existing,
+                limited: self.limited,
+            }
+        }
+    }
 }
 
 impl Ticket {
@@ -64,17 +98,22 @@ impl Ticket {
     }
 
     fn result(&self) -> Result<ResultView, HostError> {
+        if let Some(counts) = self.run.result()? {
+            return Ok(counts.result(self.broad));
+        }
         match &self.phase {
             Phase::Preview => Err(HostError::Revoked),
+            Phase::Running { .. } if self.broad => {
+                let (completed, pages) = self.run.progress()?;
+                Ok(ResultView::BroadRescanPending {
+                    proof: self.proof,
+                    completed,
+                    pages,
+                })
+            }
             Phase::Running { .. } => Ok(ResultView::RescanPending { proof: self.proof }),
             Phase::Finished(None) => Err(unavailable()),
-            Phase::Finished(Some(n)) => Ok(ResultView::Rescanned {
-                scanned: n.scanned,
-                skipped: n.skipped,
-                added: n.added,
-                existing: n.existing,
-                limited: n.limited,
-            }),
+            Phase::Finished(Some(n)) => Ok(n.result(self.broad)),
         }
     }
 }
@@ -142,7 +181,7 @@ impl Reviews {
         context: &Context<'_>,
         state: &State,
         (proof, sharing): (ContentDigest, NonZeroU64),
-        preview: bool,
+        (broad, preview): (bool, bool),
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<Poll<()>, PortError> {
         let context = context.installed()?;
@@ -157,7 +196,11 @@ impl Reviews {
             .filter(|row| {
                 row.revision == sharing
                     && row.stands(&context, binding, grant.0, grant.1)
-                    && row.access.admits(&Request::RescanStatus { proof })
+                    && row.access.admits(&if broad {
+                        Request::BroadRescanStatus { proof }
+                    } else {
+                        Request::RescanStatus { proof }
+                    })
             })
             .ok_or(HostError::Revoked)?;
         let target = approved_target(enrollment, state, &context)?;
@@ -175,6 +218,8 @@ impl Reviews {
         if now >= grant.1.min(target.until).min(enrollment.expires_at)
             || !tickets.get(&key).is_some_and(|entry| {
                 entry.live(now)
+                    && entry.broad == broad
+                    && (!broad || !entry.run.cancelled())
                     && matches!(entry.phase, Phase::Preview) == preview
                     && entry.proof == proof
                     && entry.destination == destination
@@ -198,9 +243,13 @@ impl Reviews {
         deadline: &mut Timestamp,
         current: &dyn Fn() -> Result<(), HostError>,
     ) -> Result<ResultView, HostError> {
+        let broad = action.requires_broad_rescan();
         if matches!(
             action,
-            Request::PreviewRescan { .. } | Request::Rescan { .. }
+            Request::PreviewRescan { .. }
+                | Request::Rescan { .. }
+                | Request::PreviewBroadRescan { .. }
+                | Request::BroadRescan { .. }
         ) {
             require_capture(source, context.catalog)?;
         }
@@ -224,6 +273,10 @@ impl Reviews {
             Request::PreviewRescan {
                 space: chosen,
                 expected,
+            }
+            | Request::PreviewBroadRescan {
+                space: chosen,
+                expected,
             } => {
                 if *chosen != space || *expected != target.selection {
                     return Err(HostError::Revoked);
@@ -241,6 +294,8 @@ impl Reviews {
                 tickets.insert(
                     key,
                     Ticket {
+                        broad,
+                        run: Arc::default(),
                         proof,
                         destination: destination.clone(),
                         space: space.clone(),
@@ -249,20 +304,44 @@ impl Reviews {
                         phase: Phase::Preview,
                     },
                 );
-                return Ok(ResultView::RescanPreview {
-                    space,
-                    expected: *expected,
-                    provider: destination.provider,
-                    model: destination.model,
-                    origin: destination.origin,
-                    proof,
+                return Ok(if broad {
+                    ResultView::BroadRescanPreview {
+                        space,
+                        expected: *expected,
+                        provider: destination.provider,
+                        model: destination.model,
+                        origin: destination.origin,
+                        proof,
+                    }
+                } else {
+                    ResultView::RescanPreview {
+                        space,
+                        expected: *expected,
+                        provider: destination.provider,
+                        model: destination.model,
+                        origin: destination.origin,
+                        proof,
+                    }
                 });
             }
             Request::Rescan {
                 proof,
                 space: chosen,
                 expected,
+            }
+            | Request::BroadRescan {
+                proof,
+                space: chosen,
+                expected,
             } => {
+                // A proof from another mode never turns even a mismatched
+                // target into an actionable confirmation or conflict receipt.
+                if !tickets
+                    .get(&key)
+                    .is_some_and(|entry| entry.proof == *proof && entry.broad == broad)
+                {
+                    return Err(HostError::Revoked);
+                }
                 if *chosen != space || *expected != target.selection {
                     return Ok(ResultView::Conflict {
                         current_revision: Some(target.selection),
@@ -270,22 +349,38 @@ impl Reviews {
                 }
                 *proof
             }
-            Request::RescanStatus { proof } => *proof,
+            Request::RescanStatus { proof }
+            | Request::BroadRescanStatus { proof }
+            | Request::CancelBroadRescan { proof } => *proof,
             _ => return Err(HostError::Revoked),
         };
         let ticket = tickets
             .get_mut(&key)
             .filter(|entry| {
                 entry.proof == proof
+                    && entry.broad == broad
                     && entry.destination == destination
                     && entry.space == space
                     && entry.expected == target.selection
             })
             .ok_or(HostError::Revoked)?;
-        if matches!(action, Request::Rescan { .. }) && matches!(ticket.phase, Phase::Preview) {
+        if matches!(action, Request::CancelBroadRescan { .. }) {
+            if !matches!(ticket.phase, Phase::Finished(Some(_))) {
+                ticket.run.cancel()?;
+                if matches!(ticket.phase, Phase::Preview) {
+                    ticket.phase = Phase::Finished(ticket.run.result()?);
+                }
+            }
+            return ticket.result();
+        }
+        if matches!(action, Request::Rescan { .. } | Request::BroadRescan { .. })
+            && matches!(ticket.phase, Phase::Preview)
+        {
             let handle = Handle::try_current().map_err(|_| unavailable())?;
             let started = Instant::now();
             let job = Arc::new(Job {
+                broad,
+                run: Arc::clone(&ticket.run),
                 source: source.clone(),
                 record: context.catalog.clone(),
                 member: context.member.clone(),
@@ -304,7 +399,8 @@ impl Reviews {
             // Do not wait, resolve credentials, or call a model under the
             // delivery locks. The job obtains independent live authority.
             handle.clone().spawn_blocking(move || {
-                let report = job.run(handle).ok();
+                let report = Arc::clone(&job).run(handle).ok();
+                let report = job.run.result().ok().flatten().or(report);
                 if let Ok(mut tickets) = reviews.tickets.lock()
                     && let Some(entry) = tickets.get_mut(&key)
                     && entry.proof == proof
@@ -323,6 +419,8 @@ impl Reviews {
 }
 
 struct Job {
+    broad: bool,
+    run: Arc<Run>,
     source: Source,
     member: VerifiedUserMembership,
     record: PersonalUiaRecord,
@@ -378,7 +476,10 @@ impl Job {
     }
 
     fn current(&self) -> Result<(), HostError> {
-        if self.started.elapsed() >= RUN_LIFETIME || Timestamp::now() >= self.until {
+        if self.run.cancelled()
+            || self.started.elapsed() >= RUN_LIFETIME
+            || Timestamp::now() >= self.until
+        {
             return Err(HostError::Revoked);
         }
         provider::current(&self.source, &self.record, &self.member)
@@ -399,21 +500,6 @@ impl Job {
         }
         let (collected, _) = self.visit(&target, None, None)?;
         let collected = Arc::new(collected);
-        if collected.proposals.is_empty() {
-            return Ok(Counts {
-                scanned: collected.scanned,
-                skipped: collected.skipped,
-                limited: collected.limited,
-                existing: collected.existing,
-                ..Counts::default()
-            });
-        }
-        let current = {
-            let job = Arc::clone(&self);
-            let target = Arc::clone(&target);
-            let collected = Arc::clone(&collected);
-            Arc::new(move || job.visit(&target, Some(&collected), None).is_ok())
-        };
         let excerpts = Zeroizing::new(
             collected
                 .proposals
@@ -421,14 +507,67 @@ impl Job {
                 .map(|proposal| proposal.text.clone())
                 .collect::<Vec<_>>(),
         );
-        let chosen = handle.block_on(chat_model::select(
-            &self.source,
-            &target,
-            &self.destination,
-            &excerpts,
-            current,
-            self.proof,
-        ))?;
+        let pages = if self.broad {
+            chat_model::pages(&excerpts).ok_or_else(unavailable)?
+        } else if excerpts.is_empty() {
+            Vec::new()
+        } else {
+            vec![0..excerpts.len()]
+        };
+        let baseline = Counts {
+            scanned: collected.scanned,
+            skipped: collected.skipped,
+            limited: collected.limited,
+            existing: collected.existing,
+            ..Counts::default()
+        };
+        self.run.set_pages(
+            u32::try_from(pages.len()).map_err(|_| unavailable())?,
+            baseline,
+        )?;
+        if pages.is_empty() {
+            return self.run.finish_empty(baseline);
+        }
+        let mut chosen = Vec::new();
+        for (page, range) in pages.into_iter().enumerate() {
+            self.current()?;
+            // Revalidate the exact evidence and ordering before every call.
+            self.visit(&target, Some(&collected), None)?;
+            self.run.begin_page(page as u32)?;
+            let current = {
+                let job = Arc::clone(&self);
+                let target = Arc::clone(&target);
+                let collected = Arc::clone(&collected);
+                Arc::new(move || job.visit(&target, Some(&collected), None).is_ok())
+            };
+            let gate = {
+                let run = Arc::clone(&self.run);
+                Arc::new(move || run.admit_page(page as u32))
+            };
+            let call = if self.broad {
+                page_call_id(self.proof, page, &collected.proposals[range.clone()])?
+            } else {
+                self.proof
+            };
+            let selected = handle.block_on(chat_model::select_page(
+                &self.source,
+                &target,
+                &self.destination,
+                &excerpts[range.clone()],
+                current,
+                gate,
+                call,
+            ))?;
+            self.run.page_completed(page as u32)?;
+            for index in selected {
+                let global = range.start.checked_add(index).ok_or(HostError::Revoked)?;
+                if global >= range.end {
+                    return Err(HostError::Revoked);
+                }
+                chosen.push(global);
+            }
+        }
+        // One atomic publication, never one commit per model page.
         let (_, counts) = self.visit(&target, Some(&collected), Some(&chosen))?;
         Ok(counts)
     }
@@ -522,7 +661,12 @@ impl Job {
                 let known = |text: &str| {
                     learning::review_id(&context, &state, &self.space, text).map(|id| id.is_none())
                 };
-                let collected = chat_sources::collect(
+                let collect = if self.broad {
+                    chat_sources::collect_broad
+                } else {
+                    chat_sources::collect
+                };
+                let collected = collect(
                     &self.source,
                     record,
                     &self.member,
@@ -541,27 +685,20 @@ impl Job {
                     ..Counts::default()
                 };
                 if let Some(selected) = publish {
-                    let mut evidence = Vec::new();
-                    for &index in selected {
-                        let proposal = collected.proposals.get(index).ok_or(HostError::Revoked)?;
-                        match learning::stage_review(
-                            &context,
-                            &mut state,
-                            &write,
-                            &proposal.text,
-                            &proposal.source,
-                        )? {
-                            learning::Kept::Waiting => {
-                                counts.added += 1;
-                                evidence.push(proposal.evidence);
-                            }
-                            learning::Kept::Duplicate => counts.existing += 1,
-                            learning::Kept::Closed => return Err(HostError::Revoked),
-                            learning::Kept::NoRoom | learning::Kept::Screened => {
-                                counts.limited = true
-                            }
-                        }
+                    let mut publication = self.run.active()?;
+                    counts.completed = publication.counts.completed;
+                    counts.pages = publication.counts.pages;
+                    if counts.completed != counts.pages {
+                        return Err(HostError::Revoked);
                     }
+                    let evidence = stage_selection(
+                        &context,
+                        &mut state,
+                        &write,
+                        &collected.proposals,
+                        selected,
+                        &mut counts,
+                    )?;
                     if !evidence.is_empty() {
                         // Only the frozen owner selection can contribute a row.
                         // Recheck its evidence inside the final commit callback.
@@ -591,6 +728,9 @@ impl Job {
                             NonZeroU64::MIN,
                             store.head(),
                         )?;
+                        // This mutex makes cancel vs commit a single local
+                        // decision. An uncertain commit can never claim cancel.
+                        publication.sealed = true;
                         store.commit(&state, self.until.min(write.until), || {
                             chat_sources::require_page(&self.source, &context, &sources)?;
                             current()?;
@@ -600,6 +740,7 @@ impl Job {
                             Ok(())
                         })?;
                     }
+                    publication.published = Some(counts);
                 }
                 store.current()?;
                 current()?;
@@ -607,6 +748,48 @@ impl Job {
             })
         })
     }
+}
+
+/// Every page reserves its own model budget entry, bound to the exact
+/// frozen evidence rather than a mutable offset or a caller-supplied ID.
+fn page_call_id(
+    proof: ContentDigest,
+    page: usize,
+    proposals: &[chat_sources::Proposal],
+) -> Result<ContentDigest, HostError> {
+    digest(&(
+        "uia-broad-review-page/v1",
+        proof,
+        page,
+        proposals.iter().map(|p| p.evidence).collect::<Vec<_>>(),
+    ))
+}
+
+/// The final owner review queue is bounded across the entire run, not once
+/// per model page. The caller holds its cancellation/publication boundary.
+fn stage_selection(
+    context: &Context<'_>,
+    state: &mut State,
+    write: &WriteTarget,
+    proposals: &[chat_sources::Proposal],
+    selected: &[usize],
+    counts: &mut Counts,
+) -> Result<Vec<ContentDigest>, HostError> {
+    counts.limited |= selected.len() > 24;
+    let mut evidence = Vec::new();
+    for &index in selected.iter().take(24) {
+        let proposal = proposals.get(index).ok_or(HostError::Revoked)?;
+        match learning::stage_review(context, state, write, &proposal.text, &proposal.source)? {
+            learning::Kept::Waiting => {
+                counts.added = counts.added.saturating_add(1);
+                evidence.push(proposal.evidence);
+            }
+            learning::Kept::Duplicate => counts.existing = counts.existing.saturating_add(1),
+            learning::Kept::Closed => return Err(HostError::Revoked),
+            learning::Kept::NoRoom | learning::Kept::Screened => counts.limited = true,
+        }
+    }
+    Ok(evidence)
 }
 
 #[cfg(test)]

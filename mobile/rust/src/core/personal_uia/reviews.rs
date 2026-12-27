@@ -60,6 +60,12 @@ pub enum MobilePersonalUiaOwnerCommand {
     RescanMemory,
     /// Read the outcome of the pending rescan without starting it again.
     MemoryRescanStatus,
+    /// Preview the optional broader pass; never falls back to the quick pass.
+    PreviewBroadMemoryRescan,
+    BroadRescanMemory,
+    BroadMemoryRescanStatus,
+    /// Cancel only the exact pending broader pass that was reviewed.
+    CancelBroadMemoryRescan,
     Search {
         query: String,
     },
@@ -658,6 +664,9 @@ pub struct MobileMemoryAccess {
     /// This exact host negotiated owner-confirmed chat review.
     #[uniffi(default = false)]
     pub rescan: bool,
+    /// This exact host also negotiated the optional broader chat review.
+    #[uniffi(default = false)]
+    pub broad_rescan: bool,
 }
 
 /// How new entries reach a private space.
@@ -1153,6 +1162,26 @@ pub enum MobilePersonalUiaOwnerResult {
         existing: u32,
         limited: bool,
     },
+    BroadMemoryRescanPreview {
+        space: String,
+        provider: String,
+        model: String,
+        origin: Option<String>,
+    },
+    BroadMemoryRescanPending {
+        completed: u32,
+        pages: u32,
+    },
+    BroadMemoryRescanned {
+        scanned: u32,
+        skipped: u32,
+        added: u32,
+        existing: u32,
+        limited: bool,
+        completed: u32,
+        pages: u32,
+        cancelled: bool,
+    },
     MemorySettings {
         access: MobileMemoryAccess,
         rows: Vec<MobileMemorySettingsRow>,
@@ -1227,6 +1256,8 @@ impl MobilePersonalUiaVisit {
                     | MobilePersonalUiaOwnerCommand::ConfirmMemoryGrant { .. }
                     | MobilePersonalUiaOwnerCommand::WithdrawMemoryGrant { .. }
                     | MobilePersonalUiaOwnerCommand::RescanMemory
+                    | MobilePersonalUiaOwnerCommand::BroadRescanMemory
+                    | MobilePersonalUiaOwnerCommand::CancelBroadMemoryRescan
                     | MobilePersonalUiaOwnerCommand::ConfirmMemorySettings
             );
             match self.review_owner_request(command, reviewed).await {

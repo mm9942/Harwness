@@ -353,6 +353,7 @@ mod tests {
             share,
             release: share,
             rescan: false,
+            broad_rescan: false,
             settings: false,
         };
         Authority {
